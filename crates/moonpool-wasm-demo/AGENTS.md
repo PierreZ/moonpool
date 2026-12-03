@@ -16,8 +16,16 @@ wasm32-unknown-unknown` then `wasm-bindgen` to generate the JS glue.
   node.
 - `tests/exploration_tree.rs` explores seed 7 with the bug natively
   (`workers: 0`, `record_exploration_tree`) and writes
-  `website/site/src/runs/exploration.json`. The explorer forks, so the tree is
-  never run on wasm; the bug timeline replays there from its `recipe`.
+  `website/site/src/runs/exploration.json`; the bug timeline replays on wasm
+  from its `recipe`.
+- `src/dungeon.rs` is the dungeon of the `sim-dungeon-explore` example
+  (`moonpool-sim-examples` re-exports it). Its `record` module keeps what each
+  run did (floors, keys, the end, and for one replayed timeline the floor
+  maps) on the `rng_draws` axis. `src/explore.rs` runs the explorer on it in
+  process, the mode it has on wasm32 where there is no fork (wasm exports
+  `explore` and `timeline`; `explore` calls `globalThis.dungeonProgress`).
+  `tests/dungeon.rs` checks the tree for any seed and writes
+  `website/site/src/runs/dungeon.json`.
 - `coverage` (`src/coverage.rs`, wasm export `coverage`) runs seeds until the
   checks of `register::CHECKS` are stable. Keep `CHECKS` in step with the
   `assert_sometimes!` / `assert_reachable!` sites of `src/register.rs`: a test

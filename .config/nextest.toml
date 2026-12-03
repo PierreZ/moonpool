@@ -19,6 +19,14 @@ test-threads = "num-cpus"
 filter = 'binary(metastable_grpc_retry_storm)'
 slow-timeout = { period = "10s", terminate-after = 6 }
 
+# The dungeon page's recorded exploration runs 2,000 dungeon timelines of up
+# to 10,000 steps each, in process: about a second in release, several in
+# the debug profile tests are built with. A wider budget for that binary,
+# still far short of a genuine hang.
+[[profile.default.overrides]]
+filter = 'package(moonpool-wasm-demo) and binary(dungeon)'
+slow-timeout = { period = "10s", terminate-after = 6 }
+
 # The storage fault-mask test writes 400 blocks on a simulated disk for each
 # of 24 seeds: about 2.6s in the debug profile locally, and past the 10s kill
 # on a loaded CI runner (its stack, sampled at 8s, was still landing writes,

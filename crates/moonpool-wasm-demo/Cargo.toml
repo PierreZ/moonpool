@@ -25,18 +25,17 @@ path = "src/bin/site_run.rs"
 
 [dependencies]
 # The simulator without its production (tokio net/fs) features is wasm-able.
-moonpool-sim = { path = "../moonpool-sim", version = "0.8.0", default-features = false }
+# The explorer runs every timeline in process where there is no fork (wasm32),
+# so the dungeon page explores in the browser.
+moonpool-sim = { path = "../moonpool-sim", version = "0.8.0", default-features = false, features = ["exploration"] }
+# The dungeon draws its levels through moonpool-sim's seeded RNG; no OS entropy.
+rand = { version = "0.10", default-features = false }
 async-trait = "0.1"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The scenario emits ordinary tracing events; the recorder reads them back.
 tracing = "0.1"
-
-[dev-dependencies]
-# The exploration tree of the site (tests/exploration_tree.rs) runs the
-# fork-based explorer natively; the library itself stays wasm-able.
-moonpool-sim = { path = "../moonpool-sim", version = "0.8.0", default-features = false, features = ["exploration"] }
 
 # wasm-only glue. The crate version MUST exactly match the flake's
 # wasm-bindgen-cli (0.2.130) — a mismatch is the #1 wasm-bindgen footgun and

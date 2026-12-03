@@ -3,6 +3,9 @@
 //! [`SharedMemory`] keeps the pointer and allocation length together, so an
 //! error path cannot leak an earlier mapping and callers cannot unmap with the
 //! wrong length. The mapping remains visible across `fork()` as before.
+//!
+//! On a target without `fork` (wasm32), the explorer runs every timeline in
+//! process, so the same type holds a zeroed heap allocation instead.
 
 use std::io;
 use std::ptr::NonNull;
@@ -53,14 +56,22 @@ impl SharedMemory {
             Ok(Self { ptr, len })
         }
 
+        // Without fork (wasm32), nothing crosses a process boundary: a zeroed
+        // heap allocation serves the in-process explorer.
         #[cfg(not(unix))]
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "shared memory requires unix",
-        ))
+        {
+            let layout = heap_layout(len)?;
+            // Safety: `layout` has a non-zero size (checked above).
+            let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+            let Some(ptr) = NonNull::new(ptr) else {
+                std::alloc::handle_alloc_error(layout)
+            };
+            Ok(Self { ptr, len })
+        }
     }
 
     /// Allocate a checked `count * element_size` byte mapping.
+    #[cfg(unix)]
     pub(crate) fn array(count: usize, element_size: usize) -> io::Result<Self> {
         let len = count.checked_mul(element_size).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "shared memory size overflow")
@@ -84,7 +95,21 @@ impl Drop for SharedMemory {
                 libc::munmap(self.ptr.as_ptr().cast::<libc::c_void>(), self.len);
             }
         }
+
+        #[cfg(not(unix))]
+        if let Ok(layout) = heap_layout(self.len) {
+            // Safety: `new` allocated `ptr` with this same layout.
+            unsafe { std::alloc::dealloc(self.ptr.as_ptr(), layout) };
+        }
     }
+}
+
+/// The layout of the heap fallback: aligned like a page start would be for
+/// every table the crate stores in it.
+#[cfg(not(unix))]
+fn heap_layout(len: usize) -> io::Result<std::alloc::Layout> {
+    std::alloc::Layout::from_size_align(len, 64)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
 }
 
 #[cfg(test)]

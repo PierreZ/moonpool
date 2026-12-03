@@ -11,7 +11,7 @@ racing, the attrition preset, the binaries' report-and-exit) lives in
 | Module | Shows |
 |---|---|
 | `maze.rs` | frontier exploration through nested low-probability gates |
-| `dungeon.rs` | forked-worker exploration and the reference operation-alphabet swarm (`swarm_enabled_actions`, `pick_action_index`) |
+| `dungeon` (re-exported from `moonpool-wasm-demo/src/dungeon.rs`, where the site explores it in a browser) | forked-worker exploration and the reference operation-alphabet swarm (`swarm_enabled_actions`, `pick_action_index`) |
 | `axum_web.rs` | an unmodified axum/hyper HTTP/1 service over simulated TCP via `moonpool_hyper::HyperIo` |
 | `metrics_service.rs` | application metrics through `.metrics_factory()` / `.metric()` |
 | `topology.rs` | failure domains with `.cluster(LocalityConfig, ..)` and machine-scoped attrition |
