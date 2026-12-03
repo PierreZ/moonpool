@@ -4,7 +4,7 @@ A guide to building and testing distributed systems with **moonpool**, a determi
 
 Moonpool takes ideas from FoundationDB, TigerBeetle and Antithesis and puts them in one set of Rust crates. You write your system once against provider traits. In production the traits are backed by `TokioProviders`: real TCP, a real disk, a real clock. In tests the same code runs inside a simulator that is deliberately worse than production: partitions, torn writes, slow machines, reboots, all driven by one seed. No `#[cfg(test)]`. No mocks. No `Sim*` copies of your types.
 
-The book has six parts and an appendix:
+On the site, each chapter sits in the section of its subject (Start, Simulation, Faults, Bug finding, Reference, Extras). In reading order, the book has six parts and an appendix:
 
 - **Part I** explains why simulation testing exists and what moonpool offers. You can read it without any code.
 - **Part II** covers the foundations: determinism, the provider pattern, and the split between the system under test and the test driver.

@@ -283,6 +283,14 @@ pre {
 
 /* A technique page: the live run is wider than the text. */
 .breakout { --wide: min(1180px, calc(100vw - 48px)); width: var(--wide); margin: 1.4em 0 1.4em calc((100% - var(--wide)) / 2); }
+/* Beside the sidebar of a place, the live run starts at the text and goes to the right. */
+@media (min-width: 1001px) {
+  .placed .breakout {
+    --left: calc(max(24px, (100vw - var(--measure) - 8ch - 17rem - 40px) / 2) + 17rem + 40px);
+    --wide: max(100%, min(1180px, calc(100vw - 40px - var(--left))));
+    margin-left: 0;
+  }
+}
 .compare-ctl { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 12px; margin-bottom: 12px; }
 .compare-ctl label { color: var(--muted); }
 .compare-ctl input { width: 11ch; height: 28px; padding: 0 6px; border: 1px solid var(--rule-strong); border-radius: 0; background: var(--bg); color: var(--fg); font: inherit; font-size: 13px; }
@@ -393,10 +401,10 @@ pre {
 .report-box { margin: 0; padding: 10px 12px; border-bottom: 1px solid var(--rule); font-family: var(--font-mono); font-size: 12.5px; white-space: pre-wrap; }
 .report-box .bad { color: var(--fail); font-weight: 600; }
 
-/* ---- the Guide: a sidebar from SUMMARY.md, the chapter, a search ---- */
+/* ---- a place: a sidebar (its pages, its chapters) beside the page; the search of the site ---- */
 
-.guide { display: grid; grid-template-columns: 17rem minmax(0, 1fr); gap: 40px; max-width: calc(var(--measure) + 8ch + 17rem + 40px); margin: 0 auto; }
-.guide .page { max-width: calc(var(--measure) + 8ch); margin: 0; min-width: 0; }
+.placed { display: grid; grid-template-columns: 17rem minmax(0, 1fr); gap: 40px; max-width: calc(var(--measure) + 8ch + 17rem + 40px); margin: 0 auto; }
+.placed .page { max-width: calc(var(--measure) + 8ch); margin: 0; min-width: 0; }
 .sidebar { position: sticky; top: calc(var(--bar) + 16px); align-self: start; max-height: calc(100vh - var(--bar) - 32px); overflow-y: auto; font-size: 13px; }
 .sidebar > summary { display: none; }
 .sidebar ol { list-style: none; margin: 0; padding: 0; }
@@ -406,7 +414,16 @@ pre {
 .sidebar a:hover { color: var(--accent-fg); }
 .sidebar a[aria-current="page"] { color: var(--accent); background: var(--accent-tint); }
 .sidebar .part { margin: 14px 0 4px; padding: 0 6px; color: var(--fg); }
-.search { margin: 0 0 12px; }
+.search {
+  position: sticky; top: var(--bar); z-index: 39; margin: 0; padding: 12px 16px;
+  background: var(--bg); border-bottom: 1px solid var(--rule); font-size: 13px;
+  max-height: calc(100vh - var(--bar)); overflow-y: auto;
+}
+.search[hidden] { display: none; }
+.search label { display: block; margin: 0 0 6px; color: var(--muted); }
+.search-status { margin: 6px 0 0; color: var(--muted); }
+.search-status:empty { display: none; }
+.search input, .search-results { max-width: calc(var(--measure) + 8ch); }
 .search input {
   width: 100%; height: 32px; padding: 0 8px; border: 1px solid var(--rule-strong); border-radius: 0;
   background: var(--bg); color: var(--fg); font: inherit; font-size: 13px;
@@ -415,7 +432,7 @@ pre {
 .search-results:empty { display: none; }
 .search-results li { padding: 6px 8px; border-bottom: 1px solid var(--rule); }
 .search-results li:last-child { border-bottom: 0; }
-.search-results a { padding: 0; color: var(--accent); }
+.search-results a { color: var(--accent); }
 .search-results p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
 .search-results mark { background: var(--accent-tint); color: var(--fg); }
 
@@ -429,7 +446,8 @@ pre {
 .demo-frame { display: block; width: 100%; height: 640px; border: 1px solid var(--rule-strong); background: var(--panel); }
 
 @media (max-width: 1000px) {
-  .guide { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .placed { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .placed .page { margin: 0 auto; width: 100%; }
   .sidebar { position: static; max-height: none; margin: 0 0 24px; border: 1px solid var(--rule); }
   .sidebar > summary { display: block; padding: 8px 12px; cursor: pointer; color: var(--fg); }
   .sidebar > .sidebar-body { padding: 0 12px 12px; }

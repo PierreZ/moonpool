@@ -2,8 +2,9 @@
 
 The moonpool website (#414 (website makeover), plan approved by Pierre on
 2026-11-11). One Astro app, one style for every page, after the paros site
-(`PierreZ/paros`, `website/site/` and `website/shared/`). The Sim Book is in it
-as the Guide.
+(`PierreZ/paros`, `website/site/` and `website/shared/`). The Sim Book is in it:
+each chapter sits in one place of the top bar, beside the live pages of its
+subject (Pierre, 2026-12-03: no site inside the site).
 
 Build: `scripts/build-wasm-demo.sh` (from any folder, it stages the wasm demo in
 `public/wasm-demo/`), then `npm ci && npm run build` here (output in `dist/`).
@@ -17,14 +18,15 @@ The site presents moonpool as an engineering tool. The book is its manual.
 | Path | Source | Job |
 |---|---|---|
 | `/` | `src/pages/index.astro`, `public/home.js` | sells the tool: a hero with a live run, what you get, timeline exploration (`DungeonChart.astro`), a test, your code and the providers, the techniques, used by paros |
-| `/simulation/`, `/faults/`, `/bugs/` | `src/lib/sections.mjs`, `src/components/SectionIndex.astro`, `src/layouts/Technique.astro`, `src/pages/<section>/` | the three sections (Simulation, Faults, Bug finding): an index per section, and one page per technique with the problem, the technique, the live run, the code, the Guide chapters. The layout finds the section of a page from its address (`placeOf`) and gives it the pager of its section |
+| `/simulation/`, `/faults/`, `/bugs/` | `src/lib/sections.mjs`, `src/components/SectionIndex.astro`, `src/layouts/Technique.astro`, `src/pages/<section>/` | the three sections (Simulation, Faults, Bug finding): an index per section, and one page per technique with the problem, the technique, the live run, the code, the chapters. The layout finds the section of a page from its address (`placeOf`) and gives it the pager of its section |
 | `/playground/` | `src/pages/playground/index.astro`, `public/playground.js` | the full config in the address (`playConfig` / `playQuery` of `public/run-model.js`), Run, Hunt (seeds one after the other in the worker, stoppable), Replay, the report |
 | `/faults/` | `src/pages/faults/index.astro`, `src/components/FaultCatalogue.astro`, `src/lib/faults.mjs` | the fault catalogue: one entry per variant of `NetworkFault`, `StorageFault` and `RebootKind`, read from the code. What a family does comes from the table of `book/src/appendix/04-fault-reference.md` (or the doc comment of a `RebootKind` variant); `NOTES` of `faults.mjs` holds, by hand, the real failure it models and the bug it finds. A variant with no row or no note fails the build. A network family links to `/faults/network/?only=<name>`, which runs it alone (`public/network.js`) |
 | `/bugs/exploration/` | `src/pages/bugs/exploration/index.astro`, `public/dungeon.js`, `src/components/DungeonChart.astro` | timeline exploration, the technique first (the problem, the fork at a discovery, the recipe), then the explorer on the dungeon of the exploration example as its live example, in the browser (the engine's `explore` and `timeline` exports, `src/explore.rs`): every timeline on one chart (draws to the right, floors up), the path of the selected timeline (the farthest by default: each fork numbered on the chart, with the discovery that caused it, `dungeonPath` of `public/run-model.js`), a replay of the search, and the floor maps of the selected timeline with the player's path. The recorded exploration is `src/runs/dungeon.json` and the replay of its farthest timeline `src/runs/dungeon-timeline.json` (`tests/dungeon.rs`), so the page is complete before the wasm loads. The mode "seeds only" (`forks: false` of the engine's `ExploreConfig`, `?forks=0`) runs the same count of runs as plain seeds, with no explorer; "The numbers" counts the runs that reach each floor in the two recorded modes (`dungeonReach`, `src/runs/dungeon-seeds.json`). It is named for the technique and not for the example (Pierre, 2026-12-03: "show the technology, not the demo"); its first address `/playground/dungeon/` redirects (`REDIRECTS` of `scripts/redirects.mjs`). `DungeonChart.astro` draws the recorded exploration at build time, with no script: the home page shows it |
-| `/extras/` | `src/pages/extras/`, `src/lib/extras.mjs`, `src/layouts/Extra.astro` | the index lists every extra of `EXTRAS` in its group (built on moonpool, integrations) and links to its page or, with no page, to its Guide chapter; `Extra.astro` puts the label "extra" and the name of the crate on a page; one page per crate, in depth: its module docs, its byte layouts and its code, read with `src/lib/rustdoc.mjs` (`moduleDoc`, `docSection`, `unlink`, `readerCode`, `encodeLayout`, `writerLayout`, `fillBytes`, `constValue`, `itemDoc`, `fieldDocs`, `variantDocs`) and drawn by `src/components/ByteLayout.astro`; the rpc page lays each frame its encoder writes over a golden vector of `crates/moonpool-rpc/tests/fixtures/` (`src/components/FrameLayout.astro`) and reads its status table and admission order with `src/lib/rpc.mjs` |
+| `/extras/` | `src/pages/extras/`, `src/lib/extras.mjs`, `src/layouts/Extra.astro` | the index lists every extra of `EXTRAS` in its group (built on moonpool, integrations) and links to its page or, with no page, to its chapter of the book; `Extra.astro` puts the label "extra" and the name of the crate on a page; one page per crate, in depth: its module docs, its byte layouts and its code, read with `src/lib/rustdoc.mjs` (`moduleDoc`, `docSection`, `unlink`, `readerCode`, `encodeLayout`, `writerLayout`, `fillBytes`, `constValue`, `itemDoc`, `fieldDocs`, `variantDocs`) and drawn by `src/components/ByteLayout.astro`; the rpc page lays each frame its encoder writes over a golden vector of `crates/moonpool-rpc/tests/fixtures/` (`src/components/FrameLayout.astro`) and reads its status table and admission order with `src/lib/rpc.mjs` |
 | `/extras/crates/` | `src/pages/extras/crates/index.astro`, `src/lib/crates.mjs` | one entry per crate of the two README tables, in the groups of the README (the simulator, then the extras): what it is for, when to depend on it, docs.rs, its chapter; `/crates/` redirects |
-| `/guide/` | `src/pages/guide/index.astro` | `book/src/welcome.md`, then the map of `book/src/index.md` |
-| `/guide/quick-start/` | `src/pages/guide/quick-start/index.astro` | install, the first test, run it, read the report, replay a seed |
+| `/start/` | `src/pages/start/index.astro` | the routes for a new reader, `book/src/welcome.md`, and the count of chapters in each place; `/guide/` redirects |
+| `/start/quick-start/` | `src/pages/start/quick-start/index.astro` | install, the first test, run it, read the report, replay a seed; `/guide/quick-start/` redirects |
+| `/reference/` | `src/pages/reference/index.astro` | the chapters of the appendix, then the map of `book/src/index.md` |
 | `/<part>/<chapter>.html`, `/llms.html` | `src/pages/[...slug].astro` | each chapter of `book/src/SUMMARY.md`, at its mdbook address |
 
 The site is organised by what moonpool does, not by its examples and its
@@ -38,10 +40,20 @@ its old address in `REDIRECTS` (`scripts/redirects.mjs`). `moonpool-journal`,
 `/extras/` (`EXTRAS`) and in the "Extras" table of the README, never in the
 three main sections.
 
-## The Guide
+## The chapters of the book
 
+- There is no "Guide" on the site. The top bar is Start, Simulation, Faults,
+  Bug finding, Playground, Reference, Extras, and each chapter is in one of
+  these places (`src/lib/places.mjs`: `HEADS` gives the place of a chapter of
+  depth 0 and of its children, `MOVED` the chapters that leave their parent).
+  A chapter with no place fails the build. In visible text, write "the
+  chapters" or "the book", not "the Guide".
+- A page of a place (`place="faults"` on `src/layouts/Doc.astro`) has the
+  sidebar of the place (`src/components/Sidebar.astro`): its pages first, then
+  its chapters. A live page and a chapter of one place show the same sidebar.
+  The pager of a chapter goes through the chapters of its place.
 - The chapters stay in `book/src/`. `src/lib/book.mjs` reads `SUMMARY.md` (the
-  one source of the order: sidebar and pager), makes each relative link
+  one source of the order of the chapters), makes each relative link
   absolute (`.md` becomes `.html`), takes the `# Title` off for the title
   block, and puts the table of contents where the chapter has `<!-- toc -->`.
 - A link to a `.md` file that is not in `SUMMARY.md` fails the build.
@@ -49,8 +61,10 @@ three main sections.
 - The URLs of the book never change: the crate READMEs, `Cargo.toml` and
   docs.rs link to them. `llms.html` keeps its address and its content (the
   paros agents read it). `welcome.html`, `print.html` and `toc.html` redirect.
-- The search is Pagefind: `npm run build` indexes the elements with
-  `data-pagefind-body` (the chapter text) into `dist/pagefind/`.
+- The search covers the whole site and opens from the top bar
+  (`src/layouts/Base.astro`, `public/site.js`). It is Pagefind: `npm run
+  build` indexes the `<main>` of each page (`data-pagefind-body`) into
+  `dist/pagefind/`.
 - Only plain Markdown in a chapter. The voice of the chapters is in
   `book/AGENTS.md`.
 
@@ -110,14 +124,14 @@ per page of a section:
 A page of a section reads its code samples and names from the files
 (`excerpt` (with `after` to keep lines past the end marker), `lineWith`, `constList`, `constNames`, `constStr`, `hintLabels` in
 `src/lib/source.mjs`), so a sample never goes stale: a marker that is gone
-fails the build. Each page links to its Guide chapters, and each chapter links
+fails the build. Each page lists its chapters, and each chapter links
 back to the page.
 
 ## One style
 
 - Every page uses `src/layouts/Base.astro` (top bar, footer). A reading page
-  uses `src/layouts/Doc.astro`, a page of the Guide `src/layouts/Guide.astro`
-  (sidebar from `SUMMARY.md`, search, pager).
+  uses `src/layouts/Doc.astro`; with a `place` it has the sidebar of the place.
+  A chapter is `src/pages/[...slug].astro` on the same layout.
 - Colours, fonts and components come from `website/shared/`.
   `website/shared/tokens.css` is the only file with a colour. `base.css`,
   `theme.js` and the fonts are a copy of the paros files: keep them a copy.

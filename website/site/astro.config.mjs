@@ -1,5 +1,5 @@
 // The moonpool site (#415 (new site with the book)): one Astro app in the
-// paros style, with The Sim Book in it as the Guide. Every page uses
+// paros style, with the chapters of The Sim Book in its sections. Every page uses
 // src/layouts/Base.astro and the shared design system in website/shared/
 // (copied to public/shared/ by scripts/sync-shared.mjs).
 import { defineConfig } from "astro/config";
@@ -15,6 +15,6 @@ export default defineConfig({
   markdown: {
     shikiConfig: { theme: "css-variables" },
   },
-  // The Guide reads book/src/ at build time, one folder above the app.
+  // The chapter pages read book/src/ at build time, one folder above the app.
   vite: { server: { fs: { allow: ["../.."] } } },
 });

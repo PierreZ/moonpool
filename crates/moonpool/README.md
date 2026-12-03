@@ -72,7 +72,7 @@ moonpool = { version = "0.9", default-features = false, features = ["tokio"] }
 
 ## Documentation
 
-- [The site](https://pierrez.github.io/moonpool/): a live run, the [quick start](https://pierrez.github.io/moonpool/guide/quick-start/) and [The Sim Book](https://pierrez.github.io/moonpool/guide/)
+- [The site](https://pierrez.github.io/moonpool/): a live run, the [quick start](https://pierrez.github.io/moonpool/start/quick-start/) and [The Sim Book](https://pierrez.github.io/moonpool/start/)
 - [Simulation](https://pierrez.github.io/moonpool/simulation/), [faults](https://pierrez.github.io/moonpool/faults/) and [bug finding](https://pierrez.github.io/moonpool/bugs/), each page with a live run, and the [playground](https://pierrez.github.io/moonpool/playground/)
 - [API documentation](https://docs.rs/moonpool)
 - [Repository](https://github.com/PierreZ/moonpool)

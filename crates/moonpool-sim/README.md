@@ -177,7 +177,7 @@ surface and the assertion accounting still work.
 
 ## Documentation
 
-- [The Sim Book](https://pierrez.github.io/moonpool/guide/): the user guide
+- [The Sim Book](https://pierrez.github.io/moonpool/start/): the user guide
 - [The faults](https://pierrez.github.io/moonpool/faults/) on the website: network and storage faults, reboots, swarm testing, each with a live run
 - [API documentation](https://docs.rs/moonpool-sim)
 - [Repository](https://github.com/PierreZ/moonpool)

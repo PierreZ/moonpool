@@ -1,12 +1,12 @@
 ---
 name: update-the-site
-description: Change the moonpool website (website/site/, an Astro app with The Sim Book in it as the Guide) - a page, the home run, a technique page, the playground, an extra page, the crate list (/extras/crates/), the mark and the icons, the Guide's sidebar or search, the design tokens, CI and deploy - and check it at 390 and 1280 px in light and dark. Use when touching website/, when a chapter link or SUMMARY.md change breaks the site build, or when a change moves a fact that a page reads from the code (the moonpool doc test, the two README crate tables, the Chaos variants, the engine's recorded runs).
+description: Change the moonpool website (website/site/, an Astro app with the chapters of The Sim Book in its sections) - a page, the home run, a technique page, the playground, an extra page, the crate list (/extras/crates/), the mark and the icons, the sidebar of a place or the search, the design tokens, CI and deploy - and check it at 390 and 1280 px in light and dark. Use when touching website/, when a chapter link or SUMMARY.md change breaks the site build, or when a change moves a fact that a page reads from the code (the moonpool doc test, the two README crate tables, the Chaos variants, the engine's recorded runs).
 ---
 
 # Update the site
 
 Read `website/site/AGENTS.md` first: it has the map of the pages, the rules of
-the Guide, the facts that pages read from the code, and the style rules. The
+the chapters of the book, the facts that pages read from the code, and the style rules. The
 shared rules of the makeover (site map, tokens, animation and URL rules) are
 in issue #414 (website makeover).
 
@@ -48,19 +48,19 @@ named for a technique or a fault family, never for an example.
    its `path`; the home page, the section index and the pager read that list.
 2. Write `src/pages/<section>/<name>/index.astro` on
    `src/layouts/Technique.astro`: the problem, the technique, the live run
-   (above), the code, the Guide chapters. Read each code sample and each
+   (above), the code, the chapters. Read each code sample and each
    name from the files (`excerpt`, `lineWith`, `constNames` of
    `src/lib/source.mjs`), never copy it.
 3. Put the page's script in `public/<name>.js` and add its row to the table
    of pages in `website/site/AGENTS.md`.
-4. Link each Guide chapter of the page back to it.
+4. Link each chapter of the page back to it.
 
 ## An extra page
 
 An extra page describes one crate in depth from its own code
 (`src/pages/extras/<name>/index.astro` on `src/layouts/Extra.astro` with its
 `crate`, and `path` set on its entry of `src/lib/extras.mjs`; an extra with no
-page links to its Guide chapter). Render its module docs with `moduleDoc`,
+page links to its chapter of the book). Render its module docs with `moduleDoc`,
 `docSection`, `unlink` and `readerCode` of `src/lib/rustdoc.mjs` and
 `renderMarkdown` of `src/lib/book.mjs`. Draw an on-disk structure from its
 `encode` function (`encodeLayout`, `src/components/ByteLayout.astro`) and a

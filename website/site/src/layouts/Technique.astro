@@ -1,7 +1,7 @@
 ---
 // A page of one of the three sections (src/lib/sections.mjs): the problem,
-// the technique, the live run, the code, then the Guide chapters that hold
-// the detail. The section comes from the address of the page. The chapters
+// the technique, the live run, the code, then the chapters of the book that
+// hold the detail. The section comes from the address of the page. The chapters
 // are named by their file in book/src/; a file that SUMMARY.md does not list
 // fails the build.
 import Doc from "./Doc.astro";
@@ -14,7 +14,7 @@ interface Props {
   description: string;
   /** The line above the title; the name of the section when left out. */
   kicker?: string;
-  /** The book files of the Guide chapters, as SUMMARY.md names them. */
+  /** The book files of the chapters, as SUMMARY.md names them. */
   guide: string[];
 }
 const { title, description, guide } = Astro.props;
@@ -29,9 +29,9 @@ const links = guide.map((file) => {
   return { title: c.title, href: url(pathOf(file)) };
 });
 ---
-<Doc title={title} description={description} kicker={Astro.props.kicker ?? section.name.toLowerCase()} section={section.path} prev={sibling(prev)} next={sibling(next)}>
+<Doc title={title} description={description} kicker={Astro.props.kicker ?? section.name.toLowerCase()} place={section.key} prev={sibling(prev)} next={sibling(next)}>
   <slot />
-  <h2>In the Guide</h2>
+  <h2>The chapters</h2>
   <ul>
     {links.map((l) => <li><a href={l.href}>{l.title}</a></li>)}
   </ul>

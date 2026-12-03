@@ -1,0 +1,25 @@
+---
+// Reference: the tables of the appendix, then the map of the book
+// (book/src/index.md, unchanged): every chapter in reading order.
+import Doc from "../../layouts/Doc.astro";
+import { url } from "../../nav";
+import { renderChapter } from "../../lib/book.mjs";
+import { shelf } from "../../lib/places.mjs";
+
+const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
+const map = await renderChapter("index.md", base);
+const { chapters } = shelf("reference");
+---
+<Doc
+  title="Reference"
+  kicker="moonpool"
+  place="reference"
+  description="The tables: every assertion, every setting, every fault with its default. Then the map of the book."
+  next={chapters[0] && { title: chapters[0].title, path: chapters[0].path }}
+>
+  <ol class="index-list">
+    {chapters.map((c) => <li><a class="n" href={url(c.path)}>{c.title}</a></li>)}
+  </ol>
+  <h2 id="the-map-of-the-book">The map of the book</h2>
+  <Fragment set:html={map.html} />
+</Doc>

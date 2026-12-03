@@ -44,13 +44,13 @@ const count = (n: number) => n.toLocaleString("en-US");
       <div class="actions">
         <a class="btn primary" href={url("playground/")}>▶ Run a seed</a>
         <a class="btn" href={url("bugs/exploration/")}>Explore timelines</a>
-        <a class="btn" href={url("guide/quick-start/")}>Quick start</a>
-        <a class="btn" href={url("guide/")}>The Sim Book</a>
+        <a class="btn" href={url("start/quick-start/")}>Quick start</a>
+        <a class="btn" href={url("start/")}>Start</a>
       </div>
     </section>
 
     <section class="run" aria-label="A live run" id="run">
-      <noscript><p class="aside">The live run needs JavaScript. The <a href={url("guide/")}>Guide</a> explains each part of it.</p></noscript>
+      <noscript><p class="aside">The live run needs JavaScript. <a href={url("start/")}>Start</a> explains each part of it.</p></noscript>
     </section>
     <p class="aside">The small system of the site (<a href={url("extras/crates/#moonpool-wasm-demo")}><code>moonpool-wasm-demo</code></a>):
       three servers keep one value on disk, and a client writes it to a quorum and reads it back, with network
@@ -106,7 +106,7 @@ const count = (n: number) => n.toLocaleString("en-US");
         <div class="term-head label"><span>rust</span><span>a seed failed: replay it alone</span></div>
         <Code theme="css-variables" lang="rust" code={"SimulationBuilder::new()\n    .set_debug_seeds(vec![failing_seed])\n    .set_iterations(1)"} />
       </div>
-      <p class="aside"><a href={url("guide/quick-start/")}>Quick start</a>: the whole file, how to run it and how to read the report.</p>
+      <p class="aside"><a href={url("start/quick-start/")}>Quick start</a>: the whole file, how to run it and how to read the report.</p>
     </Panel>
 
     <Panel num="04" title="Your code and the providers">
@@ -129,7 +129,7 @@ const count = (n: number) => n.toLocaleString("en-US");
           </ol>
         </>
       ))}
-      <p class="aside">The <a href={url("guide/")}>Guide</a> explains each part in full. The crates that are not the simulator are the <a href={url("extras/")}>extras</a>.</p>
+      <p class="aside">Each section has the chapters of the book that explain it in full. The crates that are not the simulator are the <a href={url("extras/")}>extras</a>.</p>
     </Panel>
 
     <Panel num="06" title="Used by paros">
