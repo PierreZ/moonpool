@@ -15,6 +15,10 @@ import { pathOf } from "../../../lib/book.mjs";
 const test = moonpoolDocTest();
 const call = builderCall(test);
 const items = test.slice(0, test.indexOf(call)).trimEnd();
+// The count of seeds of the test, from its builder.
+const iterations = call.match(/set_iterations\((\d+)\)/);
+if (!iterations) throw new Error("no `set_iterations(N)` in the doc test of moonpool");
+const seedCount = iterations[1];
 const testFile = `${items}
 
 #[test]
@@ -53,7 +57,7 @@ const first = bookChapters().find((c) => !c.file.endsWith("llms.md"));
   <h2 id="the-first-test">2. Write the first test</h2>
   <p>Put this file in <code>tests/chaos.rs</code>. <code>Server</code> is the system under test: a
     <code>Process</code> that the simulator boots again after each reboot. <code>Client</code> is the test driver: a
-    <code>Workload</code> that survives the reboots and judges the run. The builder runs ten seeds with network
+    <code>Workload</code> that survives the reboots and judges the run. The builder runs {seedCount} seeds with network
     faults on.</p>
   <Code theme="css-variables" lang="rust" code={testFile} />
 
@@ -67,7 +71,7 @@ const first = bookChapters().find((c) => !c.file.endsWith("llms.md"));
   <pre><code>{report}</code></pre>
   <ul>
     <li><strong>✓ 100.0%</strong>: no seed failed, panicked or stopped.</li>
-    <li><strong>Base seed</strong>: the seed of the whole campaign. <code>.base_seed(…)</code> runs the same ten seeds again.</li>
+    <li><strong>Base seed</strong>: the seed of the whole campaign. <code>.base_seed(…)</code> runs the same {seedCount} seeds again.</li>
     <li><strong>always</strong> with <strong>0 fail</strong>: the invariant held each time.</li>
     <li><strong>sometimes</strong> and <strong>reachable</strong> with ✓: the rare path fired at least once. The
       <code>network:</code> rows come from the simulator: they show that the faults happened.</li>
