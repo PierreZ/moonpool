@@ -2,15 +2,16 @@
 //
 // 1. Write the redirects of the old mdbook addresses that have no page now:
 //    `welcome.html` goes to the home page, `print.html` and `toc.html` to the
-//    Guide. An mdbook chapter keeps its own address, so it needs none.
+//    Guide. An mdbook chapter keeps its own address, so it needs none. A site
+//    page that moved (`REDIRECTS`) keeps its first address too.
 // 2. Check each link inside the site: a link to a page or a file of the site
 //    that is not in dist/ fails the build.
 // 3. Check that each old book address still answers (#420 (finish)): the
 //    `.html` of each chapter of SUMMARY.md, and each redirect.
 // 4. Check each link to the site in the READMEs and the Cargo.toml files of
 //    the repository: the crates and docs.rs link to these pages.
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chapters, pathOf, ROOT } from "../src/lib/book.mjs";
 
@@ -19,10 +20,22 @@ const SITE = "https://pierrez.github.io/moonpool/";
 const BASE = "/moonpool/";
 const dist = fileURLToPath(new URL("../dist/", import.meta.url));
 
-export const REDIRECTS = { "welcome.html": "", "print.html": "guide/", "toc.html": "guide/" };
+// The pages of the three sections (src/lib/sections.mjs) were one list
+// under /techniques/, and the explorer on the dungeon started under the
+// playground (#578): each first address goes to the page it is now.
+export const REDIRECTS = {
+  "welcome.html": "", "print.html": "guide/", "toc.html": "guide/",
+  "playground/dungeon/index.html": "bugs/exploration/",
+  "techniques/index.html": "",
+  "techniques/determinism/index.html": "simulation/determinism/", "techniques/same-code/index.html": "simulation/same-code/", "techniques/network/index.html": "faults/network/", "techniques/storage/index.html": "faults/storage/", "techniques/reboots/index.html": "faults/reboots/", "techniques/swarm/index.html": "faults/swarm/", "techniques/assertions/index.html": "bugs/assertions/", "techniques/debugging/index.html": "bugs/replay/", "techniques/exploration/index.html": "bugs/exploration/",
+};
 
+// The script keeps the query and the fragment of the old address (a link to
+// one exploration is `?seed=..&runs=..`); the meta tag is for a browser
+// without scripts.
 export function redirectPage(to) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Moved</title>` +
+    `<script>location.replace(${JSON.stringify(to)} + location.search + location.hash)</script>` +
     `<meta http-equiv="refresh" content="0; url=${to}"><link rel="canonical" href="${to}"></head>` +
     `<body><a href="${to}">${to}</a></body></html>\n`;
 }
@@ -74,6 +87,7 @@ function walk(dir) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   for (const [from, to] of Object.entries(REDIRECTS)) {
     if (existsSync(join(dist, from))) throw new Error(`${from} is a page: it needs no redirect`);
+    mkdirSync(dirname(join(dist, from)), { recursive: true });
     writeFileSync(join(dist, from), redirectPage(BASE + to));
   }
   const bad = [];

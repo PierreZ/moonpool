@@ -79,9 +79,9 @@ pub struct ExploredDiscovery {
 }
 ```
 
-A timeline's parent is the timeline whose recipe is its recipe without the last segment, and the last segment's draw count is where it forked. With `workers: 0` the order is deterministic, so a test can write the tree to a file and compare it on the next run. The website's [Multiverse exploration](../techniques/exploration/) page draws a tree recorded this way.
+A timeline's parent is the timeline whose recipe is its recipe without the last segment, and the last segment's draw count is where it forked. With `workers: 0` the order is deterministic, so a test can write the tree to a file and compare it on the next run. The website's [Timeline exploration](../bugs/exploration/) page draws a tree recorded this way.
 
-The count of each segment restarts at its fork, so a draw count names a place only inside one segment. `moonpool_sim::rng_draws()` counts the draws since the seed across all the segments: in a replayed timeline it is the parent's draws up to the fork, plus the draws since. Every timeline of a tree is on that one axis, and the [dungeon](../playground/dungeon/) page draws them so.
+The count of each segment restarts at its fork, so a draw count names a place only inside one segment. `moonpool_sim::rng_draws()` counts the draws since the seed across all the segments: in a replayed timeline it is the parent's draws up to the fork, plus the draws since. Every timeline of a tree is on that one axis, and the [dungeon](../bugs/exploration/) page draws them so.
 
 The dungeon binary uses `set_iterations(3)` instead. Three multiverses are enough to show that the treasure depends on accumulated progress and not on a lucky root seed, and a fixed count keeps the CI wall clock predictable.
 

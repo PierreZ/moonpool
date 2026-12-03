@@ -436,7 +436,29 @@ export function dungeonFigures(tree) {
   };
 }
 
-/** The dungeon page's config from the address: `seed` and `runs`. */
+/**
+ * How many runs of a tree reach each floor: entry `k` is the count for floor
+ * `k + 1`. A fork starts on the floor where its parent was at the fork.
+ */
+export function dungeonReach(tree) {
+  return Array.from({ length: tree.floors }, (_, k) => tree.nodes.filter((n) => n.journey.floor > k).length);
+}
+
+/**
+ * The first run of a tree on each floor: entry `k` is its index for floor
+ * `k + 1`, or `null` when no run reaches that floor.
+ */
+export function dungeonFirst(tree) {
+  return Array.from({ length: tree.floors }, (_, k) => {
+    const i = tree.nodes.findIndex((n) => n.journey.floor > k);
+    return i < 0 ? null : i;
+  });
+}
+
+/**
+ * The dungeon page's config from the address: `seed`, `runs`, and `forks=0`
+ * for the same runs as plain seeds, with no explorer.
+ */
 export function dungeonConfig(search, defaults) {
   const p = new URLSearchParams(search);
   const seed = seedFrom(search);
@@ -444,6 +466,7 @@ export function dungeonConfig(search, defaults) {
   return {
     seed: seed === null ? defaults.seed : seed,
     runs: defaults.choices.includes(runs) ? runs : defaults.runs,
+    forks: p.get("forks") !== "0",
   };
 }
 
@@ -469,4 +492,28 @@ export function dungeonPath(tree, i) {
     const marks = n.journey.marks.filter((m) => m.at > from && m.at <= to && (next !== undefined ? m.what === "floor" || m.what === "key" : true));
     return { index: k, from, to, cause, floor: dungeonFloorAt(n.journey, from), marks };
   });
+}
+
+/** A fixed place for a timeline inside the band of a floor (0 to 1), so the lines of a floor spread. */
+export function dungeonLane(i) {
+  if (i === 0) return 0.5;
+  const h = Math.imul(i ^ 0x9e3779b9, 0x85ebca6b) >>> 0;
+  return 0.1 + 0.8 * ((h % 997) / 997);
+}
+
+/**
+ * The step line of a journey from draw `from` to draw `to`, as `[draw,
+ * floor]` points: flat on a floor, then straight down at each new floor.
+ */
+export function dungeonSteps(journey, from, to) {
+  let f = dungeonFloorAt(journey, from);
+  const pts = [[from, f]];
+  for (const m of journey.marks) {
+    if (m.what !== "floor" || m.floor === f || m.at <= from || m.at > to) continue;
+    pts.push([m.at, f]);
+    f = m.floor;
+    pts.push([m.at, f]);
+  }
+  pts.push([to, f]);
+  return pts;
 }

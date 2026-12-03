@@ -173,3 +173,36 @@ test("excerpt takes the lines between two markers, without their indent", async 
   assert.throws(() => excerpt(text, "nope", "}"));
   assert.equal(excerpt(text, "y();", "y();", 1), "    y();\n}", "after takes more lines");
 });
+
+test("a page of a section knows its section and its neighbours", async () => {
+  const { SECTIONS, placeOf } = await import("./sections.mjs");
+  assert.deepEqual(SECTIONS.map((s) => s.path), ["simulation/", "faults/", "bugs/"]);
+  for (const section of SECTIONS) {
+    section.pages.forEach((page, i) => {
+      assert.ok(page.path.startsWith(section.path), `${page.path} is under ${section.path}`);
+      const place = placeOf(page.path);
+      assert.equal(place.section, section);
+      assert.equal(place.prev, section.pages[i - 1]);
+      assert.equal(place.next, section.pages[i + 1]);
+    });
+  }
+  assert.throws(() => placeOf("faults/nothing/"), /not a page of SECTIONS/);
+});
+
+test("the fault catalogue has each fault family of the code, with its notes", async () => {
+  const { catalogue, NOTES, referenceRows, snake } = await import("./faults.mjs");
+  const surfaces = catalogue();
+  assert.deepEqual(surfaces.map((s) => s.type), ["NetworkFault", "StorageFault", "RebootKind"]);
+  const families = surfaces.flatMap((s) => s.families);
+  // A note for a variant that is gone from the code is deleted with it.
+  assert.deepEqual(Object.keys(NOTES).sort(), families.map((f) => f.variant).sort());
+  for (const f of families) assert.ok(f.what.length > 10 && f.models && f.finds, f.variant);
+  // The names are the ones the engine of the site takes in a config.
+  const engine = readFileSync(new URL("../../../../crates/moonpool-wasm-demo/src/engine.rs", import.meta.url), "utf8");
+  for (const s of surfaces.slice(0, 2)) for (const f of s.families) assert.match(engine, new RegExp(`"${f.name}",\\s*${s.type}::${f.variant}\\b`), f.name);
+  assert.equal(snake("DroppedMutationDiscard"), "dropped_mutation_discard");
+  const md = "## A\n\n| `X` | Bit | What happens |\n|---|---|---|\n| `Clog` | 1 | Held. |\n\n## B\n\n| `Y` | What happens |\n|---|---|\n| `Eio` | Fails. |\n";
+  assert.deepEqual(referenceRows(md, "A"), { Clog: "Held." });
+  assert.deepEqual(referenceRows(md, "B"), { Eio: "Fails." });
+  assert.throws(() => referenceRows(md, "C"), /no "## C"/);
+});

@@ -1,8 +1,10 @@
-// The dungeon page (/playground/dungeon/): the timelines of an exploration of
+// The timeline exploration page (/bugs/exploration/): the timelines of an exploration of
 // the 10-floor dungeon, and the floors of one timeline. The engine
 // (crates/moonpool-wasm-demo/src/explore.rs) runs the explorer in the Web
 // Worker; this file only draws what it returns. The page starts on the
-// recorded exploration (src/runs/dungeon.json, tests/dungeon.rs).
+// recorded exploration and the recorded replay of its farthest timeline
+// (src/runs/dungeon.json and dungeon-timeline.json, tests/dungeon.rs), so it
+// is complete before the wasm loads.
 import { runExplore, runTimeline, warm } from "./engine.js";
 import { reduceMotion } from "./player.js";
 import * as model from "./run-model.js";
@@ -10,10 +12,12 @@ import * as model from "./run-model.js";
 const $ = (id) => document.getElementById(id);
 const RUNS = [...$("dg-runs").options].map((o) => Number(o.value));
 const recorded = JSON.parse($("dg-tree").textContent);
+const recordedBest = JSON.parse($("dg-best").textContent);
 
 const form = $("dg-form");
 const seedIn = $("dg-seed");
 const runsIn = $("dg-runs");
+const modeIn = $("dg-mode");
 const goBtn = $("dg-go");
 const strip = $("dg-strip");
 const share = $("dg-share");
@@ -48,6 +52,9 @@ let walking = 0;
 let focus = true; // the selected path in front, the other timelines faint
 
 const fmt = (n) => Number(n).toLocaleString("en");
+/** With no explorer, each run is a plain seed: the page says "seed", not "timeline". */
+const forked = () => tree.config.forks !== false;
+const noun = () => (forked() ? "timeline" : "seed");
 
 // ---- colours: the tokens of the page, read again when the theme changes ----
 
@@ -78,36 +85,19 @@ function fit(canvas, cssW, cssH) {
 const PAD = { l: 30, r: 12, t: 10, b: 22 };
 let geo = null;
 
-/** A fixed place for a timeline inside the band of a floor, so lines spread. */
-function lane(i) {
-  if (i === 0) return 0.5;
-  const h = Math.imul(i ^ 0x9e3779b9, 0x85ebca6b) >>> 0;
-  return 0.1 + 0.8 * ((h % 997) / 997);
-}
-
 function geometry() {
   const w = chart.parentElement.clientWidth;
   const band = w < 600 ? 22 : 30;
   const floors = tree.floors;
   const maxDraw = Math.max(1, ...tree.nodes.map((n) => n.journey.end));
   const x = (d) => PAD.l + (d / maxDraw) * (w - PAD.l - PAD.r);
-  const y = (f, i) => PAD.t + (floors - f + lane(i)) * band;
+  const y = (f, i) => PAD.t + (floors - f + model.dungeonLane(i)) * band;
   return { w, h: PAD.t + floors * band + PAD.b, band, floors, maxDraw, x, y };
 }
 
 /** The points of timeline `i` from draw `from` to draw `to`: a step line. */
 function points(i, from, to) {
-  const n = tree.nodes[i];
-  let f = model.dungeonFloorAt(n.journey, from);
-  const pts = [[geo.x(from), geo.y(f, i)]];
-  for (const m of n.journey.marks) {
-    if (m.what !== "floor" || m.at <= from || m.at > to) continue;
-    pts.push([geo.x(m.at), geo.y(f, i)]);
-    f = m.floor;
-    pts.push([geo.x(m.at), geo.y(f, i)]);
-  }
-  pts.push([geo.x(to), geo.y(f, i)]);
-  return pts;
+  return model.dungeonSteps(tree.nodes[i].journey, from, to).map(([d, f]) => [geo.x(d), geo.y(f, i)]);
 }
 
 function stroke(ctx, pts) {
@@ -271,7 +261,7 @@ function journeyText(n) {
   const how = { dead: "the monsters won", treasure: "it found the treasure: the bug", steps: "the step limit" }[end.what] || "";
   return (
     "It reaches floor " + n.journey.floor + " in " + fmt(n.journey.steps) + " steps, and ends on floor " + end.floor +
-    (how ? ": " + how : "") + "." + (keys.length ? " New keys after its fork: " + keys.join(", ") + "." : "")
+    (how ? ": " + how : "") + "." + (keys.length ? (forked() ? " New keys after its fork: " : " Keys: ") + keys.join(", ") + "." : "")
   );
 }
 
@@ -280,14 +270,16 @@ function describe() {
   const forks = selected === 0 ? 0 : model.dungeonRecipe(tree.nodes, selected).split(" -> ").length;
   const lines = [];
   lines.push(
-    selected === 0
+    !forked()
+      ? "Run " + fmt(selected) + " is seed " + n.seed + " alone: no explorer, so nothing of it is kept for the next run."
+      : selected === 0
       ? "Timeline 0 is the root: seed " + tree.config.seed + ", with no fork."
       : "Timeline " + fmt(selected) + " forks from timeline " + fmt(n.parent) + " at draw " + fmt(n.fork_at) + " (" + forks + " fork" + (forks === 1 ? "" : "s") + " from the root)."
   );
   lines.push(journeyText(n));
   const named = [...new Set(n.found.map((f) => (f[2] === null ? tree.kinds[f[1]].replace(/_/g, " ") : tree.assertions[f[2]])))];
   if (n.found.length) lines.push("+ " + n.found.length + " new discoveries: " + named.slice(0, 6).join(", ") + (named.length > 6 ? ", …" : "") + ".");
-  else if (!n.failed) lines.push("○ Nothing new: the explorer does not fork it.");
+  else if (!n.failed && forked()) lines.push("○ Nothing new: the explorer does not fork it.");
   info.textContent = lines.join(" ");
 }
 
@@ -298,7 +290,7 @@ const floorText = (marks) =>
 
 function drawPath() {
   const path = model.dungeonPath(tree, selected);
-  pathTitle.textContent = "the path of timeline " + fmt(selected);
+  pathTitle.textContent = "the path of " + (forked() ? "timeline " : "run ") + fmt(selected);
   pathN.textContent = path.length - 1 + " fork" + (path.length === 2 ? "" : "s");
   pathList.replaceChildren(
     ...path.map((leg, c) => {
@@ -308,7 +300,7 @@ function drawPath() {
       why.className = "why";
       why.textContent =
         c === 0
-          ? "The root, seed " + tree.config.seed + ": it starts on F1."
+          ? (forked() ? "The root, seed " : "Seed ") + tree.nodes[leg.index].seed + ": it starts on F1."
           : "Draw " + fmt(leg.from) + ", on F" + leg.floor + ": timeline " + fmt(leg.index) + " forks from timeline " + fmt(path[c - 1].index) +
             (leg.cause.length ? ", because there it found " + leg.cause.join(", ") + "." : ".");
       const then = document.createElement("span");
@@ -326,10 +318,10 @@ function drawPath() {
 function drawStrip() {
   const cells = [
     ["seed", tree.config.seed],
-    ["timelines", fmt(figures.timelines)],
-    ["root timeline", "floor " + figures.rootFloor],
+    [forked() ? "timelines" : "seeds, no forks", fmt(figures.timelines)],
+    [forked() ? "root timeline" : "first seed", "floor " + figures.rootFloor],
     ["deepest", "floor " + figures.floor],
-    ["treasure", figures.bug === null ? "not found" : "✗ timeline " + fmt(figures.bug)],
+    ["treasure", figures.bug === null ? "not found" : "✗ " + (forked() ? "timeline " : "run ") + fmt(figures.bug)],
   ];
   strip.replaceChildren(
     ...cells.map(([k, v]) => {
@@ -345,11 +337,13 @@ function drawStrip() {
 function drawAll() {
   shownIn.max = String(tree.nodes.length);
   shownIn.value = String(shown);
-  shownN.textContent = fmt(shown) + " of " + fmt(tree.nodes.length) + " timelines";
+  shownN.textContent = fmt(shown) + " of " + fmt(tree.nodes.length) + " " + noun() + "s";
   drawChart();
   describe();
   drawPath();
   $("dg-bug").disabled = figures.bug === null;
+  $("dg-root").textContent = forked() ? "The root" : "The first seed";
+  if (!playing) playBtn.textContent = forked() ? "▶ Replay the search" : "▶ Replay the runs";
 }
 
 // ---- the floors of the selected timeline ----
@@ -432,28 +426,34 @@ function drawStepText() {
   stepN.textContent = fmt(step) + " / " + fmt(timeline ? timeline.maps[floor].path.length - 1 : 0);
 }
 
+function showTimeline(run) {
+  timeline = run;
+  mapSteps.textContent = fmt(run.journey.steps) + " steps · " + run.maps.length + " floor" + (run.maps.length === 1 ? "" : "s");
+  floorsBox.replaceChildren(
+    Object.assign(document.createElement("span"), { className: "label", textContent: "floor" }),
+    ...run.maps.map((m, k) => {
+      const b = Object.assign(document.createElement("button"), { type: "button", className: "btn small", textContent: String(m.floor) });
+      b.dataset.k = String(k);
+      b.addEventListener("click", () => showFloor(k));
+      return b;
+    })
+  );
+  showFloor(run.maps.length - 1);
+}
+
 async function loadTimeline() {
   const want = selected;
+  const of = tree;
+  mapTitle.textContent = "the floors of " + (forked() ? "timeline " : "run ") + fmt(want);
+  // The recorded replay of the recorded tree's farthest timeline needs no engine.
+  if (tree === recorded && want === recordedBest.index) return showTimeline(recordedBest.timeline);
   const recipe = model.dungeonRecipe(tree.nodes, want);
-  mapTitle.textContent = "the floors of timeline " + fmt(want);
-  mapOut.textContent = "Replaying the timeline in your browser…";
+  mapOut.textContent = "Replaying the " + (forked() ? "timeline" : "run") + " in your browser…";
   try {
-    const { run } = await runTimeline({ seed: tree.config.seed, recipe });
-    if (want !== selected) return;
-    timeline = run;
-    mapSteps.textContent = fmt(run.journey.steps) + " steps · " + run.maps.length + " floor" + (run.maps.length === 1 ? "" : "s");
-    floorsBox.replaceChildren(
-      Object.assign(document.createElement("span"), { className: "label", textContent: "floor" }),
-      ...run.maps.map((m, k) => {
-        const b = Object.assign(document.createElement("button"), { type: "button", className: "btn small", textContent: String(m.floor) });
-        b.dataset.k = String(k);
-        b.addEventListener("click", () => showFloor(k));
-        return b;
-      })
-    );
-    showFloor(run.maps.length - 1);
+    const { run } = await runTimeline({ seed: tree.nodes[want].seed, recipe });
+    if (want === selected && of === tree) showTimeline(run);
   } catch (e) {
-    if (want === selected) mapOut.textContent = "The engine did not replay it: " + e.message;
+    if (want === selected && of === tree) mapOut.textContent = "The engine did not replay it: " + e.message;
   }
 }
 
@@ -472,7 +472,7 @@ function select(i) {
 function stopPlay() {
   cancelAnimationFrame(playing);
   playing = 0;
-  playBtn.textContent = "▶ Replay the search";
+  playBtn.textContent = forked() ? "▶ Replay the search" : "▶ Replay the runs";
 }
 
 function play() {
@@ -513,10 +513,10 @@ function walk() {
 // ---- the explorer ----
 
 function setAddress(c) {
-  const q = "?seed=" + c.seed + "&runs=" + c.runs;
+  const q = "?seed=" + c.seed + "&runs=" + c.runs + (c.forks ? "" : "&forks=0");
   history.replaceState(null, "", q);
   share.textContent = "";
-  const a = Object.assign(document.createElement("a"), { href: q, textContent: "link to this exploration" });
+  const a = Object.assign(document.createElement("a"), { href: q, textContent: c.forks ? "link to this exploration" : "link to these runs" });
   share.append(a);
 }
 
@@ -527,15 +527,17 @@ async function explore() {
     info.textContent = "A seed is a whole number of 1 to 15 digits.";
     return;
   }
-  const config = { seed, runs: Number(runsIn.value) };
+  const config = { seed, runs: Number(runsIn.value), forks: modeIn.value === "1" };
+  const what = config.forks ? "timelines" : "seeds";
   busy = true;
   goBtn.disabled = true;
+  modeIn.disabled = true;
   stopPlay();
   setAddress(config);
-  info.textContent = "Exploring seed " + seed + " in your browser…";
+  info.textContent = (config.forks ? "Exploring seed " : "Running seeds from ") + seed + " in your browser…";
   try {
     const { run } = await runExplore(config, (p) => {
-      info.textContent = "Exploring seed " + seed + ": " + fmt(p.runs) + " of " + fmt(config.runs) + " timelines, deepest floor " + p.floor + "…";
+      info.textContent = (config.forks ? "Exploring seed " : "Running seeds from ") + seed + ": " + fmt(p.runs) + " of " + fmt(config.runs) + " " + what + ", deepest floor " + p.floor + "…";
     });
     tree = run;
     figures = model.dungeonFigures(tree);
@@ -554,6 +556,7 @@ async function explore() {
   } finally {
     busy = false;
     goBtn.disabled = false;
+    modeIn.disabled = false;
   }
 }
 
@@ -563,6 +566,8 @@ form.addEventListener("submit", (e) => {
   e.preventDefault();
   explore();
 });
+// The other mode runs at once: the same seed and the same count of runs.
+modeIn.addEventListener("change", explore);
 $("dg-random").addEventListener("click", () => {
   seedIn.value = String(Math.floor(Math.random() * 1e9));
   explore();
@@ -612,15 +617,18 @@ new ResizeObserver(() => {
 const start = model.dungeonConfig(location.search, { seed: recorded.config.seed, runs: recorded.config.runs, choices: RUNS });
 seedIn.value = String(start.seed);
 runsIn.value = String(start.runs);
+modeIn.value = start.forks ? "1" : "0";
 readInk();
 drawStrip();
 drawAll();
-// The map needs the engine: load it when the page is near it.
+// The recorded exploration and its farthest timeline need no engine. The
+// engine loads when the page is near the chart, or at once for an address
+// that asks for another exploration.
+const asked = start.seed !== recorded.config.seed || start.runs !== recorded.config.runs || !start.forks;
+if (asked) explore();
+else loadTimeline();
 new IntersectionObserver((entries, obs) => {
   if (!entries.some((e) => e.isIntersecting)) return;
   obs.disconnect();
   warm();
-  const asked = start.seed !== recorded.config.seed || start.runs !== recorded.config.runs;
-  if (asked) explore();
-  else loadTimeline();
 }, { rootMargin: "200px" }).observe(form);

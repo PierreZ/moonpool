@@ -91,6 +91,15 @@ form.querySelector("#families-none").addEventListener("click", () => {
   for (const i of form.querySelectorAll("input[name=family]")) i.checked = false;
 });
 
+// `?only=<family>` (the fault catalogue of /faults/): run the seed with that
+// family alone. A name that is not a family changes nothing.
+const only = new URLSearchParams(location.search).get("only");
+const boxes = [...form.querySelectorAll("input[name=family]")];
+if (boxes.some((i) => i.value === only)) {
+  for (const i of boxes) i.checked = i.value === only;
+  form.requestSubmit();
+}
+
 root.addEventListener("run", (e) => {
   const run = e.detail;
   if (run.config.network_faults === null) full = run;

@@ -16,18 +16,24 @@ The site presents moonpool as an engineering tool. The book is its manual.
 
 | Path | Source | Job |
 |---|---|---|
-| `/` | `src/pages/index.astro`, `public/home.js` | sells the tool: a hero with a live run, what you get, a test, your code and the providers, the techniques, used by paros |
-| `/techniques/` | `src/pages/techniques/`, `src/lib/techniques.mjs`, `src/layouts/Technique.astro` | one page per technique: the problem, the technique, the live run, the code, the Guide chapters |
+| `/` | `src/pages/index.astro`, `public/home.js` | sells the tool: a hero with a live run, what you get, timeline exploration (`DungeonChart.astro`), a test, your code and the providers, the techniques, used by paros |
+| `/simulation/`, `/faults/`, `/bugs/` | `src/lib/sections.mjs`, `src/components/SectionIndex.astro`, `src/layouts/Technique.astro`, `src/pages/<section>/` | the three sections (Simulation, Faults, Bug finding): an index per section, and one page per technique with the problem, the technique, the live run, the code, the Guide chapters. The layout finds the section of a page from its address (`placeOf`) and gives it the pager of its section |
 | `/playground/` | `src/pages/playground/index.astro`, `public/playground.js` | the full config in the address (`playConfig` / `playQuery` of `public/run-model.js`), Run, Hunt (seeds one after the other in the worker, stoppable), Replay, the report |
-| `/playground/dungeon/` | `src/pages/playground/dungeon/index.astro`, `public/dungeon.js` | the explorer on the dungeon of the exploration example, in the browser (the engine's `explore` and `timeline` exports, `src/explore.rs`): every timeline on one chart (draws to the right, floors up), the path of the selected timeline (the farthest by default: each fork numbered on the chart, with the discovery that caused it, `dungeonPath` of `public/run-model.js`), a replay of the search, and the floor maps of the selected timeline with the player's path. The recorded exploration is `src/runs/dungeon.json` (`tests/dungeon.rs`) |
+| `/faults/` | `src/pages/faults/index.astro`, `src/components/FaultCatalogue.astro`, `src/lib/faults.mjs` | the fault catalogue: one entry per variant of `NetworkFault`, `StorageFault` and `RebootKind`, read from the code. What a family does comes from the table of `book/src/appendix/04-fault-reference.md` (or the doc comment of a `RebootKind` variant); `NOTES` of `faults.mjs` holds, by hand, the real failure it models and the bug it finds. A variant with no row or no note fails the build. A network family links to `/faults/network/?only=<name>`, which runs it alone (`public/network.js`) |
+| `/bugs/exploration/` | `src/pages/bugs/exploration/index.astro`, `public/dungeon.js`, `src/components/DungeonChart.astro` | timeline exploration, the technique first (the problem, the fork at a discovery, the recipe), then the explorer on the dungeon of the exploration example as its live example, in the browser (the engine's `explore` and `timeline` exports, `src/explore.rs`): every timeline on one chart (draws to the right, floors up), the path of the selected timeline (the farthest by default: each fork numbered on the chart, with the discovery that caused it, `dungeonPath` of `public/run-model.js`), a replay of the search, and the floor maps of the selected timeline with the player's path. The recorded exploration is `src/runs/dungeon.json` and the replay of its farthest timeline `src/runs/dungeon-timeline.json` (`tests/dungeon.rs`), so the page is complete before the wasm loads. The mode "seeds only" (`forks: false` of the engine's `ExploreConfig`, `?forks=0`) runs the same count of runs as plain seeds, with no explorer; "The numbers" counts the runs that reach each floor in the two recorded modes (`dungeonReach`, `src/runs/dungeon-seeds.json`). It is named for the technique and not for the example (Pierre, 2026-12-03: "show the technology, not the demo"); its first address `/playground/dungeon/` redirects (`REDIRECTS` of `scripts/redirects.mjs`). `DungeonChart.astro` draws the recorded exploration at build time, with no script: the home page shows it |
 | `/extras/` | `src/pages/extras/`, `src/lib/extras.mjs`, `src/layouts/Extra.astro` | one page per crate, in depth: its module docs, its byte layouts and its code, read with `src/lib/rustdoc.mjs` (`moduleDoc`, `docSection`, `unlink`, `readerCode`, `encodeLayout`, `writerLayout`, `fillBytes`, `constValue`, `itemDoc`, `fieldDocs`, `variantDocs`) and drawn by `src/components/ByteLayout.astro`; the rpc page lays each frame its encoder writes over a golden vector of `crates/moonpool-rpc/tests/fixtures/` (`src/components/FrameLayout.astro`) and reads its status table and admission order with `src/lib/rpc.mjs` |
 | `/crates/` | `src/pages/crates/index.astro`, `src/lib/crates.mjs` | one entry per crate of the README table: what it is for, when to depend on it, docs.rs, its chapter |
 | `/guide/` | `src/pages/guide/index.astro` | `book/src/welcome.md`, then the map of `book/src/index.md` |
 | `/guide/quick-start/` | `src/pages/guide/quick-start/index.astro` | install, the first test, run it, read the report, replay a seed |
 | `/<part>/<chapter>.html`, `/llms.html` | `src/pages/[...slug].astro` | each chapter of `book/src/SUMMARY.md`, at its mdbook address |
 
-Add a
-section to the top bar (`src/nav.ts`) in the issue that adds its page.
+The site is organised by what moonpool does, not by its examples and its
+crates (Pierre, 2026-12-03; plan: https://claude.ai/artifact/TEd21NFYguUw7pM69aTGyg).
+A page is named for a technique or a fault family. An example (the register,
+the dungeon) never names a page or an entry of the top bar. A new page of a
+section goes in `SECTIONS` (`src/lib/sections.mjs`); a page that moves keeps
+its old address in `REDIRECTS` (`scripts/redirects.mjs`). `moonpool-journal`,
+`moonpool-rpc`, `moonpool-walk` and `moonpool-tla` are extras.
 
 ## The Guide
 
@@ -84,21 +90,21 @@ small system of the site (a replicated register) and returns the run as JSON
 
 Pages: the home hero (`public/home.js`), `/embed/register.html` (the run
 alone in the frame of the chapter "Simulation in the Browser"), and one script
-per technique page:
+per page of a section:
 
 | Page | Script | What it adds under the player |
 |---|---|---|
-| `/techniques/determinism/` | `public/compare.js` | a second run of a seed, side by side |
-| `/techniques/same-code/` | `public/same-code.js` | the server's lines and the events of each; a search for a seed that strikes at a hint |
-| `/techniques/network/` | `public/network.js` | a switch per network fault family (`NETWORK_FAULTS` of the engine) and the faults of each kind |
-| `/techniques/storage/` | `public/storage.js` | the log of each server as a row of sectors (`log_written`, `log_synced`, `storage_crash_sectors`) |
-| `/techniques/reboots/` | `public/reboots.js` | each reboot: kind, down, back, the version on its disk |
-| `/techniques/swarm/` | `public/swarm.js` | eight swarm seeds as rows, a dot per family each drew (`Run.families`, from the `chaos_families` event); a row opens its run |
-| `/techniques/assertions/` | `public/assertions.js` | the register's checks (`CHECKS`) turning green seed after seed, a coverage bar; the stop rule is the engine's `coverage` export |
-| `/techniques/exploration/` | `public/exploration.js` | the recorded tree of an exploration (`tests/exploration_tree.rs`); the bug timeline replays from its `recipe` |
-| `/techniques/debugging/` | `public/debugging.js` | the report of a failing seed, its replay, and the walk back from the broken invariant (`walkBack` in `public/run-model.js`) |
+| `/simulation/determinism/` | `public/compare.js` | a second run of a seed, side by side |
+| `/simulation/same-code/` | `public/same-code.js` | the server's lines and the events of each; a search for a seed that strikes at a hint |
+| `/faults/network/` | `public/network.js` | a switch per network fault family (`NETWORK_FAULTS` of the engine) and the faults of each kind |
+| `/faults/storage/` | `public/storage.js` | the log of each server as a row of sectors (`log_written`, `log_synced`, `storage_crash_sectors`) |
+| `/faults/reboots/` | `public/reboots.js` | each reboot: kind, down, back, the version on its disk |
+| `/faults/swarm/` | `public/swarm.js` | eight swarm seeds as rows, a dot per family each drew (`Run.families`, from the `chaos_families` event); a row opens its run |
+| `/bugs/assertions/` | `public/assertions.js` | the register's checks (`CHECKS`) turning green seed after seed, a coverage bar; the stop rule is the engine's `coverage` export |
+| `/bugs/exploration/` (second live run) | `public/exploration.js` | the recorded tree of an exploration (`tests/exploration_tree.rs`); the bug timeline replays from its `recipe` |
+| `/bugs/replay/` | `public/debugging.js` | the report of a failing seed, its replay, and the walk back from the broken invariant (`walkBack` in `public/run-model.js`) |
 
-A technique page reads its code samples and names from the files
+A page of a section reads its code samples and names from the files
 (`excerpt` (with `after` to keep lines past the end marker), `lineWith`, `constList`, `constNames`, `constStr`, `hintLabels` in
 `src/lib/source.mjs`), so a sample never goes stale: a marker that is gone
 fails the build. Each page links to its Guide chapters, and each chapter links

@@ -1,0 +1,53 @@
+---
+// The recorded exploration of the dungeon (src/runs/dungeon.json) as a still
+// chart: every timeline faint, the path of the farthest one in the accent,
+// a tick at each of its forks. The same lines as the live chart of
+// /bugs/exploration/ (public/dungeon.js), from the same functions of
+// public/run-model.js, drawn at build time: no script.
+import * as model from "../../public/run-model.js";
+import tree from "../runs/dungeon.json";
+
+const W = 1000;
+const BAND = 20;
+const floors = tree.floors;
+const H = floors * BAND;
+const figures = model.dungeonFigures(tree);
+const far = figures.bug ?? figures.deepest;
+const maxDraw = Math.max(...tree.nodes.map((n) => n.journey.end));
+const x = (d: number) => Math.round((d / maxDraw) * W * 10) / 10;
+const y = (f: number, i: number) => Math.round((floors - f + model.dungeonLane(i)) * BAND * 10) / 10;
+const d = (pts: number[][]) => pts.map(([px, py], k) => (k ? "L" : "M") + px + " " + py).join("");
+const line = (i: number, from: number, to: number) => model.dungeonSteps(tree.nodes[i].journey, from, to).map(([dr, f]) => [x(dr), y(f, i)]);
+
+const all = tree.nodes
+  .map((n, i) => {
+    const from = n.fork_at ?? 0;
+    const pts = line(i, from, n.journey.end);
+    if (n.parent !== null) pts.unshift([x(from), y(model.dungeonFloorAt(tree.nodes[n.parent].journey, from), n.parent)]);
+    return d(pts);
+  })
+  .join("");
+const chain = model.dungeonChain(tree.nodes, far);
+const pathPts = chain.flatMap((k, c) => {
+  const n = tree.nodes[k];
+  const next = chain[c + 1];
+  return line(k, n.fork_at ?? 0, next === undefined ? n.journey.end : tree.nodes[next].fork_at);
+});
+const forks = chain.slice(1).map((k) => {
+  const n = tree.nodes[k];
+  return [x(n.fork_at), y(model.dungeonFloorAt(n.journey, n.fork_at), k)];
+});
+const rows = Array.from({ length: floors }, (_, k) => floors - k);
+const label =
+  `The recorded exploration of seed ${tree.config.seed}: ${figures.timelines} timelines. The root stays on floor ${figures.rootFloor}. ` +
+  `The farthest timeline reaches floor ${figures.floor} after ${chain.length - 1} forks.`;
+---
+<div class="dgc">
+  <div class="dgc-floors label" aria-hidden="true">{rows.map((f) => <span class={f === floors ? "goal" : undefined}>{f === floors ? "$" + f : "F" + f}</span>)}</div>
+  <svg class="dgc-svg" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" role="img" aria-label={label}>
+    {rows.map((_, k) => <line class="dgc-rule" x1="0" x2={W} y1={k * BAND} y2={k * BAND} />)}
+    <path class="dgc-all" d={all} />
+    <path class="dgc-path" d={d(pathPts)} />
+    {forks.map(([fx, fy]) => <line class="dgc-fork" x1={fx} x2={fx} y1={fy - 5} y2={fy + 5} />)}
+  </svg>
+</div>

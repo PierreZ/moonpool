@@ -4,7 +4,7 @@
 
 A simulation campaign runs many seeds. Each seed is one timeline. For most bugs, many seeds are enough. Some bugs are different. They need a **sequence** of rare events, and no single seed produces that exact sequence. Multiverse exploration is the answer. It is the capstone of moonpool, and the `moonpool-explorer` crate implements it.
 
-[Multiverse exploration](../techniques/exploration/) draws a recorded tree on the website: the timelines of one seed of a small replicated register with a planted bug, where each forks, and the one that finds the bug. Your browser replays that timeline from its recipe. The [dungeon](../playground/dungeon/) runs the explorer itself in your browser, on the 10-floor game of `sim-dungeon-explore`, and draws every timeline it tries.
+[Timeline exploration](../bugs/exploration/) on the website runs the explorer itself in your browser, on the 10-floor game of `sim-dungeon-explore`, and draws every timeline it tries. The same page draws a recorded tree: the timelines of one seed of a small replicated register with a planted bug, where each forks, and the one that finds the bug. Your browser replays that timeline from its recipe.
 
 ## The Core Idea
 
@@ -57,7 +57,7 @@ let report = SimulationBuilder::new()
     .run()?;
 ```
 
-This is the `sim-maze-explore` binary in `moonpool-sim-examples`. The `exploration` feature of `moonpool-sim` is on by default. It pulls in `moonpool-explorer`, which uses `libc` for `fork`, `waitpid` and `mmap`. On a target without `fork`, such as `wasm32-unknown-unknown`, the explorer builds without its worker pool and runs every timeline in process, as with `workers: 0`. The [dungeon page](../playground/dungeon/) of the site runs it so in a browser. Without the feature, the assertion macros still count in a heap table, and `UntilCoverageStable` still works.
+This is the `sim-maze-explore` binary in `moonpool-sim-examples`. The `exploration` feature of `moonpool-sim` is on by default. It pulls in `moonpool-explorer`, which uses `libc` for `fork`, `waitpid` and `mmap`. On a target without `fork`, such as `wasm32-unknown-unknown`, the explorer builds without its worker pool and runs every timeline in process, as with `workers: 0`. The [dungeon page](../bugs/exploration/) of the site runs it so in a browser. Without the feature, the assertion macros still count in a heap table, and `UntilCoverageStable` still works.
 
 ## What This Part Covers
 

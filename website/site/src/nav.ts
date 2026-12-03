@@ -1,11 +1,14 @@
-// The sections of the site, in the order of the top bar (#414 (website
-// makeover)): Techniques, Playground, Guide, Crates. A section that has no
-// page yet has no link; the issue that adds the page adds its link.
+// The sections of the site, in the order of the top bar (Pierre, 2026-12-03:
+// the technology and the faults first): Simulation, Faults, Bug finding
+// (src/lib/sections.mjs), then Playground, Guide, Extras, Crates. A section
+// that has no page yet has no link; the change that adds the page adds its link.
 export const NAV = [
-  { name: "Techniques", path: "techniques/" },
+  { name: "Simulation", path: "simulation/" },
+  { name: "Faults", path: "faults/" },
+  { name: "Bug finding", path: "bugs/" },
   { name: "Playground", path: "playground/" },
-  { name: "Extras", path: "extras/" },
   { name: "Guide", path: "guide/" },
+  { name: "Extras", path: "extras/" },
   { name: "Crates", path: "crates/" },
 ] as const;
 

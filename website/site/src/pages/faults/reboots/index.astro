@@ -30,7 +30,7 @@ const boot = excerpt(repoFile("crates/moonpool-wasm-demo/src/register.rs"), "let
 
   <h2>The technique</h2>
   <p>A <b>process</b> is the system under test. Each boot makes a new instance from its factory, so nothing in
-    memory survives a reboot. The disk survives, with the crash model of the <a href={url("techniques/storage/")}>storage page</a>. A <b>workload</b> is the test driver. It survives
+    memory survives a reboot. The disk survives, with the crash model of the <a href={url("faults/storage/")}>storage page</a>. A <b>workload</b> is the test driver. It survives
     each reboot, keeps its requests going and checks the answers.</p>
   <p><b>Attrition</b> reboots the processes during the chaos time. Each reboot is <b>graceful</b> (a signal,
     a grace period, then a kill), a <b>crash</b> (a kill at once), or a <b>crash and wipe</b> (a kill, then an

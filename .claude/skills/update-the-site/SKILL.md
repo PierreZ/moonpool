@@ -39,11 +39,14 @@ were stale, and writes them again: commit `src/runs/*.json`.
    (`src/engine.rs`, bump `MODEL`), then read it in `public/run-model.js`
    with a test in `src/lib/player.test.mjs`. Never compute it in JavaScript.
 
-## A technique page
+## A page of a section
 
-1. Add the technique to `TECHNIQUES` in `src/lib/techniques.mjs` with its
-   `path`; the home page, the techniques index and the nav read that list.
-2. Write `src/pages/techniques/<name>/index.astro` on
+The site has three sections: Simulation, Faults, Bug finding. A page is
+named for a technique or a fault family, never for an example.
+
+1. Add the page to its section in `SECTIONS` in `src/lib/sections.mjs` with
+   its `path`; the home page, the section index and the pager read that list.
+2. Write `src/pages/<section>/<name>/index.astro` on
    `src/layouts/Technique.astro`: the problem, the technique, the live run
    (above), the code, the Guide chapters. Read each code sample and each
    name from the files (`excerpt`, `lineWith`, `constNames` of

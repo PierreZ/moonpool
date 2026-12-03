@@ -1,5 +1,5 @@
-//! The exploration tree of the website's Multiverse page (#418 (technique
-//! pages, part 2)).
+//! The exploration tree of the website's timeline exploration page (#418
+//! (technique pages, part 2)).
 //!
 //! `moonpool-explorer` forks and maps shared memory, so it does not run in a
 //! browser. This test runs it natively on the site's register with the

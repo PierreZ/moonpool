@@ -173,6 +173,6 @@ const protocol = excerpt(journal, "async fn write_protocol<", "    Ok(())", 1);
 
   <h2>How it is tested</h2>
   <Fragment set:html={tests} />
-  <p>The crash model behind these tests is the simulator's: <a href={url("techniques/storage/")}>Storage faults</a> shows
+  <p>The crash model behind these tests is the simulator's: <a href={url("faults/storage/")}>Storage faults</a> shows
     what a crash does to each sector written after the last sync.</p>
 </Extra>
