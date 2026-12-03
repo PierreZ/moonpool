@@ -130,6 +130,15 @@ fn serve(
                 .is_some_and(moonpool_rpc::PeerContext::is_encrypted);
             let anonymous_peer = reply.peer().is_some_and(|peer| peer.identity().is_none());
             assert!(encrypted && anonymous_peer, "TLS, no client certificate");
+            // TLS 1.3 with the hybrid post-quantum key exchange: the two
+            // ends of this crate never fall back to X25519 alone.
+            let protection = reply.peer().and_then(|peer| peer.protection());
+            assert!(
+                protection.is_some_and(|how| {
+                    how.starts_with("TLSv1_3/") && how.ends_with("/X25519MLKEM768")
+                }),
+                "{protection:?}"
+            );
             executed.fetch_add(1, Ordering::SeqCst);
             let _ = reply.send(&request);
         }

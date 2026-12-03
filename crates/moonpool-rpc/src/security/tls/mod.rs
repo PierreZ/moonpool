@@ -2,7 +2,11 @@
 //!
 //! [`Tls`] is a session upgrade ([`Connector`] and [`Acceptor`]) that runs
 //! TLS 1.3 over the provider's stream through `futures-rustls` (rustls with
-//! the `ring` provider). It implements no cryptography itself.
+//! the `aws-lc-rs` provider). It implements no cryptography itself.
+//!
+//! - **The key exchange is post-quantum first**: both sides offer the hybrid
+//!   `X25519MLKEM768`, then `X25519`. Two ends of this crate always agree on
+//!   the hybrid.
 //!
 //! - **The server is authenticated**: the client verifies the server's
 //!   certificate chain against its own roots and the name it expects
@@ -31,7 +35,7 @@
 //!   [`UtcClock`], never the host clock unless it is
 //!   [`SystemUtc`](super::SystemUtc). No session tickets are issued (their
 //!   rotation would read the host clock); cryptographic randomness comes
-//!   from `ring`, never from the runtime's `RandomProvider`, so a
+//!   from `aws-lc-rs`, never from the runtime's `RandomProvider`, so a
 //!   simulation cannot make TLS ciphertext reproducible and does not try
 //!   to.
 //! - **Rotation**: [`RotatingCertificate::replace`] swaps a certificate and
@@ -67,7 +71,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use futures::io::{AsyncRead, AsyncWrite};
 use futures_rustls::rustls::client::{ClientConfig, ResolvesClientCert};
-use futures_rustls::rustls::crypto::{CryptoProvider, SecureRandom, ring};
+use futures_rustls::rustls::crypto::{CryptoProvider, SecureRandom, aws_lc_rs};
 use futures_rustls::rustls::server::{
     ClientHello, ResolvesServerCert, ServerConfig, WebPkiClientVerifier,
 };
@@ -132,15 +136,16 @@ pub fn install_secure_random(random: &'static dyn SecureRandom) -> bool {
     SECURE_RANDOM.set(random).is_ok()
 }
 
-// rustls 0.23.48 deprecates the ring provider because ring has no
-// post-quantum key exchange. The one other provider of rustls is aws-lc-rs,
-// which needs a C toolchain: a change of dependency, not a fix of a lint.
-#[expect(
-    deprecated,
-    reason = "the ring provider is the TLS backend of this crate until it moves to another one"
-)]
+/// The provider of every TLS configuration: aws-lc-rs, with the hybrid
+/// post-quantum key exchange first. The order is set here, so it does not
+/// depend on a feature of rustls that another crate of the build may turn
+/// on or leave off.
 fn provider() -> Arc<CryptoProvider> {
-    let mut provider = ring::default_provider();
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        aws_lc_rs::kx_group::X25519MLKEM768,
+        aws_lc_rs::kx_group::X25519,
+    ];
     if let Some(random) = SECURE_RANDOM.get() {
         provider.secure_random = *random;
     }
@@ -646,16 +651,21 @@ impl Tls {
     }
 }
 
-fn describe(
-    version: Option<rustls_crate::ProtocolVersion>,
-    suite: Option<rustls_crate::SupportedCipherSuite>,
-) -> String {
+/// The protection of a session, as text: the protocol version, the cipher
+/// suite and the key exchange group that the two sides agreed on.
+fn describe(connection: &rustls_crate::CommonState) -> String {
     format!(
-        "{}/{}",
-        version.map_or_else(|| "TLS".to_string(), |version| format!("{version:?}")),
-        suite.map_or_else(
+        "{}/{}/{}",
+        connection
+            .protocol_version()
+            .map_or_else(|| "TLS".to_string(), |version| format!("{version:?}")),
+        connection.negotiated_cipher_suite().map_or_else(
             || "unknown".to_string(),
             |suite| format!("{:?}", suite.suite())
+        ),
+        connection.negotiated_key_exchange_group().map_or_else(
+            || "unknown".to_string(),
+            |group| format!("{:?}", group.name())
         )
     )
 }
@@ -697,10 +707,7 @@ where
             .map(|leaf| CertificateNames::of(leaf))
             .and_then(|names| names.uris.first().cloned())
             .unwrap_or(expected);
-        let protection = describe(
-            connection.protocol_version(),
-            connection.negotiated_cipher_suite(),
-        );
+        let protection = describe(connection);
         Ok((
             session,
             PeerContext::new(peer)
@@ -725,10 +732,7 @@ where
         })?;
         let session = TlsAcceptor::from(server.current()).accept(stream).await?;
         let (_, connection) = session.get_ref();
-        let protection = describe(
-            connection.protocol_version(),
-            connection.negotiated_cipher_suite(),
-        );
+        let protection = describe(connection);
         // A client certificate is only here when the verifier accepted it.
         let identity = connection
             .peer_certificates()

@@ -178,11 +178,14 @@ when the upgrade authenticated its dialer (mutual TLS, below). Without that,
 nothing authenticated the dialer.
 
 **TLS** (feature `tls`). `security::tls::Tls` is a session upgrade over the
-provider's own streams (rustls through `futures-rustls`, TLS 1.3, the `ring`
-provider), passed to `RpcDriver::listen_with` or `client_only_with`. The
+provider's own streams (rustls through `futures-rustls`, TLS 1.3, the
+`aws-lc-rs` provider, which needs a C compiler to build), passed to `RpcDriver::listen_with` or `client_only_with`. The
 client verifies the server's chain and the name it expects (`ServerNames`,
 by default the IP it dialed). `RotatingCertificate::replace` and
-`TlsClient::replace_roots` rotate for new sessions.
+`TlsClient::replace_roots` rotate for new sessions. The key exchange is the
+hybrid post-quantum `X25519MLKEM768` first, then `X25519`. A session says
+what it agreed on in `PeerContext::protection`, for example
+`TLSv1_3/TLS13_AES_256_GCM_SHA384/X25519MLKEM768`.
 
 **Mutual TLS.** A server asks for client certificates with
 `TlsServer::with_client_auth`: `ClientAuth::Required(roots)` refuses a client

@@ -183,7 +183,7 @@ jobs:
         run: nix develop --command cargo clippy -p moonpool-rpc --no-default-features --all-targets -- --deny warnings
       - name: moonpool-rpc with its optional derive
         run: nix develop --command cargo clippy -p moonpool-rpc -p moonpool-rpc-derive --features moonpool-rpc/derive --all-targets -- --deny warnings
-      # The native TLS adapter (rustls + ring, rcgen) is a non-default
+      # The native TLS adapter (rustls + aws-lc-rs, rcgen) is a non-default
       # feature: it does not build for wasm32. The workspace test run
       # enables it through moonpool-rpc-sim; its real-TLS tests run here.
       - name: moonpool-rpc with its native security features
@@ -265,7 +265,7 @@ jobs:
           done
           # Declining the native security features keeps their crates out.
           tree=$(nix develop --command cargo tree -p moonpool-rpc -e no-dev)
-          if echo "$tree" | grep -qE "rustls|ring v|rcgen"; then
+          if echo "$tree" | grep -qE "rustls|ring v|aws-lc|rcgen"; then
             echo "::error::moonpool-rpc pulled in TLS crates without their features"
             exit 1
           fi
@@ -282,7 +282,7 @@ jobs:
             echo "::error::the rpc facade feature did not pull in moonpool-rpc"
             exit 1
           fi
-          if echo "$rpc" | grep -qE "moonpool-sim|moonpool-explorer|moonpool-hyper|moonpool-rpc-derive|rustls|ring v|jsonwebtoken"; then
+          if echo "$rpc" | grep -qE "moonpool-sim|moonpool-explorer|moonpool-hyper|moonpool-rpc-derive|rustls|ring v|aws-lc|jsonwebtoken"; then
             echo "::error::the rpc facade feature pulled in more than moonpool-rpc"
             exit 1
           fi

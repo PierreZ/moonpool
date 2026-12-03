@@ -110,7 +110,7 @@
 //! |---|---|---|
 //! | `prost` | on | Protobuf bodies: every `prost::Message + Default` type is [`Wire`] |
 //! | `derive` | off | `#[moonpool_rpc::service]`: interfaces, dispatchers and clients from a trait (`moonpool-rpc-derive`) |
-//! | `tls` | off | Server-authenticated TLS 1.3 sessions (`security::tls`, rustls with `ring`); native only |
+//! | `tls` | off | Server-authenticated TLS 1.3 sessions (`security::tls`, rustls with `aws-lc-rs`, post-quantum key exchange first); native only, needs a C compiler |
 //!
 //! The frame envelope is hand-written and codec-independent. With
 //! `--no-default-features` the transport still works, applications
