@@ -41,19 +41,25 @@ export function moonpoolDocTest() {
 }
 
 /**
- * The crate table of the root README.md (`| Crate | Purpose | Published |`).
- * @returns {{ name: string, purpose: string, published: boolean }[]}
+ * The crate tables of the root README.md (`| Crate | Purpose | Published |`).
+ * The README has one table per group; the heading above a table gives the
+ * group of its rows: "Extras" for the crates that are not the simulator.
+ * @returns {{ name: string, purpose: string, published: boolean, group: "simulator" | "extras" }[]}
  */
 export function readmeCrates(text) {
-  const lines = text.split("\n");
-  const head = lines.findIndex((l) => /^\|\s*Crate\s*\|\s*Purpose\s*\|\s*Published\s*\|/.test(l));
-  if (head < 0) throw new Error("README.md has no crate table");
   const rows = [];
-  for (const line of lines.slice(head + 2)) {
-    if (!line.startsWith("|")) break;
-    const cells = line.split("|").slice(1, -1).map((c) => c.trim());
-    rows.push({ name: cells[0].replace(/`/g, ""), purpose: cells[1], published: cells[2] === "yes" });
+  let group = "simulator";
+  let inTable = false;
+  for (const line of text.split("\n")) {
+    if (/^#+ /.test(line)) group = /extras/i.test(line) ? "extras" : "simulator";
+    if (/^\|\s*Crate\s*\|\s*Purpose\s*\|\s*Published\s*\|/.test(line)) inTable = true;
+    else if (!line.startsWith("|")) inTable = false;
+    else if (inTable && !/^\|[\s|:-]+\|$/.test(line)) {
+      const cells = line.split("|").slice(1, -1).map((c) => c.trim());
+      rows.push({ name: cells[0].replace(/`/g, ""), purpose: cells[1], published: cells[2] === "yes", group });
+    }
   }
+  if (!rows.length) throw new Error("README.md has no crate table");
   return rows;
 }
 

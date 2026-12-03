@@ -21,8 +21,8 @@ The site presents moonpool as an engineering tool. The book is its manual.
 | `/playground/` | `src/pages/playground/index.astro`, `public/playground.js` | the full config in the address (`playConfig` / `playQuery` of `public/run-model.js`), Run, Hunt (seeds one after the other in the worker, stoppable), Replay, the report |
 | `/faults/` | `src/pages/faults/index.astro`, `src/components/FaultCatalogue.astro`, `src/lib/faults.mjs` | the fault catalogue: one entry per variant of `NetworkFault`, `StorageFault` and `RebootKind`, read from the code. What a family does comes from the table of `book/src/appendix/04-fault-reference.md` (or the doc comment of a `RebootKind` variant); `NOTES` of `faults.mjs` holds, by hand, the real failure it models and the bug it finds. A variant with no row or no note fails the build. A network family links to `/faults/network/?only=<name>`, which runs it alone (`public/network.js`) |
 | `/bugs/exploration/` | `src/pages/bugs/exploration/index.astro`, `public/dungeon.js`, `src/components/DungeonChart.astro` | timeline exploration, the technique first (the problem, the fork at a discovery, the recipe), then the explorer on the dungeon of the exploration example as its live example, in the browser (the engine's `explore` and `timeline` exports, `src/explore.rs`): every timeline on one chart (draws to the right, floors up), the path of the selected timeline (the farthest by default: each fork numbered on the chart, with the discovery that caused it, `dungeonPath` of `public/run-model.js`), a replay of the search, and the floor maps of the selected timeline with the player's path. The recorded exploration is `src/runs/dungeon.json` and the replay of its farthest timeline `src/runs/dungeon-timeline.json` (`tests/dungeon.rs`), so the page is complete before the wasm loads. The mode "seeds only" (`forks: false` of the engine's `ExploreConfig`, `?forks=0`) runs the same count of runs as plain seeds, with no explorer; "The numbers" counts the runs that reach each floor in the two recorded modes (`dungeonReach`, `src/runs/dungeon-seeds.json`). It is named for the technique and not for the example (Pierre, 2026-12-03: "show the technology, not the demo"); its first address `/playground/dungeon/` redirects (`REDIRECTS` of `scripts/redirects.mjs`). `DungeonChart.astro` draws the recorded exploration at build time, with no script: the home page shows it |
-| `/extras/` | `src/pages/extras/`, `src/lib/extras.mjs`, `src/layouts/Extra.astro` | one page per crate, in depth: its module docs, its byte layouts and its code, read with `src/lib/rustdoc.mjs` (`moduleDoc`, `docSection`, `unlink`, `readerCode`, `encodeLayout`, `writerLayout`, `fillBytes`, `constValue`, `itemDoc`, `fieldDocs`, `variantDocs`) and drawn by `src/components/ByteLayout.astro`; the rpc page lays each frame its encoder writes over a golden vector of `crates/moonpool-rpc/tests/fixtures/` (`src/components/FrameLayout.astro`) and reads its status table and admission order with `src/lib/rpc.mjs` |
-| `/crates/` | `src/pages/crates/index.astro`, `src/lib/crates.mjs` | one entry per crate of the README table: what it is for, when to depend on it, docs.rs, its chapter |
+| `/extras/` | `src/pages/extras/`, `src/lib/extras.mjs`, `src/layouts/Extra.astro` | the index lists every extra of `EXTRAS` in its group (built on moonpool, integrations) and links to its page or, with no page, to its Guide chapter; `Extra.astro` puts the label "extra" and the name of the crate on a page; one page per crate, in depth: its module docs, its byte layouts and its code, read with `src/lib/rustdoc.mjs` (`moduleDoc`, `docSection`, `unlink`, `readerCode`, `encodeLayout`, `writerLayout`, `fillBytes`, `constValue`, `itemDoc`, `fieldDocs`, `variantDocs`) and drawn by `src/components/ByteLayout.astro`; the rpc page lays each frame its encoder writes over a golden vector of `crates/moonpool-rpc/tests/fixtures/` (`src/components/FrameLayout.astro`) and reads its status table and admission order with `src/lib/rpc.mjs` |
+| `/extras/crates/` | `src/pages/extras/crates/index.astro`, `src/lib/crates.mjs` | one entry per crate of the two README tables, in the groups of the README (the simulator, then the extras): what it is for, when to depend on it, docs.rs, its chapter; `/crates/` redirects |
 | `/guide/` | `src/pages/guide/index.astro` | `book/src/welcome.md`, then the map of `book/src/index.md` |
 | `/guide/quick-start/` | `src/pages/guide/quick-start/index.astro` | install, the first test, run it, read the report, replay a seed |
 | `/<part>/<chapter>.html`, `/llms.html` | `src/pages/[...slug].astro` | each chapter of `book/src/SUMMARY.md`, at its mdbook address |
@@ -33,7 +33,10 @@ A page is named for a technique or a fault family. An example (the register,
 the dungeon) never names a page or an entry of the top bar. A new page of a
 section goes in `SECTIONS` (`src/lib/sections.mjs`); a page that moves keeps
 its old address in `REDIRECTS` (`scripts/redirects.mjs`). `moonpool-journal`,
-`moonpool-rpc`, `moonpool-walk` and `moonpool-tla` are extras.
+`moonpool-rpc`, `moonpool-walk` and `moonpool-tla` are extras, and `moonpool-hyper` and
+`moonpool-prometheus` are extras as integrations: they are listed only under
+`/extras/` (`EXTRAS`) and in the "Extras" table of the README, never in the
+three main sections.
 
 ## The Guide
 
@@ -58,7 +61,7 @@ A page never holds a copy of code or of a figure that can go stale.
 
 - the crate-level doc test of `moonpool` (`crates/moonpool/src/lib.rs`): the
   test of the home page and the quick start;
-- the crate table of the root `README.md`: the crates page;
+- the two crate tables of the root `README.md` ("The simulator" and "Extras"): the crate list and the group of each crate;
 - the figures of the home page: the `Providers` types, the `Chaos` variants,
   the `assert_*` macros;
 - the workspace version: the dependency lines.

@@ -1,18 +1,30 @@
 ---
-// The extras (#428 (journal page)): one page per crate, on how it works.
+// The extras (Pierre, 2026-12-03): what is built on moonpool and is not the
+// simulator. An extra with a page in depth links to it; each one links to its
+// Guide chapter. The list of all the crates is a page of this section.
 import Doc from "../../layouts/Doc.astro";
 import { url } from "../../nav";
-import { EXTRAS } from "../../lib/extras.mjs";
+import { EXTRAS, EXTRA_KINDS } from "../../lib/extras.mjs";
+import { pathOf } from "../../lib/book.mjs";
 ---
-<Doc title="Extras" description="How the crates built on moonpool work, in depth: their files, their wire formats, their rules." kicker="extras" section="extras/">
-  <p>Each page reads its facts from the crate's code when the site builds: the byte layouts, the constants and the
-    rules are the ones in the source, so a page cannot fall behind it.</p>
-  <ol class="index-list">
-    {EXTRAS.map((e) => (
-      <li>
-        {e.path ? <a class="n" href={url(e.path)}>{e.name}</a> : <span class="n">{e.name} <span class="chip-status">to come</span></span>}
-        <span class="desc">{e.line}</span>
-      </li>
-    ))}
-  </ol>
+<Doc title="Extras" description="The crates that are built on moonpool or work beside it. They are not the simulator: a simulation does not need them." kicker="extras" section="extras/">
+  {EXTRA_KINDS.map((k) => (
+    <>
+      <h2>{k.name}</h2>
+      <p>{k.line}</p>
+      <ol class="index-list">
+        {EXTRAS.filter((e) => e.kind === k.kind).map((e) => (
+          <li>
+            <a class="n" href={url(e.path ?? pathOf(e.chapter))}>{e.name}</a>
+            <span class="desc">{e.line} {e.path
+              ? <>A page in depth, read from the code of the crate.</>
+              : <>Its chapter of the Guide.</>}</span>
+          </li>
+        ))}
+      </ol>
+    </>
+  ))}
+  <h2>All the crates</h2>
+  <p>The <a href={url("extras/crates/")}>crate list</a> has one entry per crate of the repository, in two groups:
+    the simulator, then the extras. Each entry says when to depend on the crate.</p>
 </Doc>

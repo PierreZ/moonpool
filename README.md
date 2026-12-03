@@ -319,6 +319,10 @@ and under the simulator in its own `#[test]`.
 
 ## Crates
 
+### The simulator
+
+Most code depends only on `moonpool`, the facade.
+
 | Crate | Purpose | Published |
 |-------|---------|-----------|
 | `moonpool` | Facade: features `sim`, `tokio`, `hyper`, `prometheus`, `rpc`, `rpc-derive`, `rpc-tls`, `rpc-tls-pki` | yes |
@@ -326,19 +330,27 @@ and under the simulator in its own `#[test]`.
 | `moonpool-sim` | Simulator, runner, chaos, assertion macros | yes |
 | `moonpool-buggify` | `buggify!`, `hint!`, `cpu_charge`; zero dependencies | yes |
 | `moonpool-assertions` | Assertion accounting; zero dependencies, wasm-clean | yes |
-| `moonpool-tla` | Check a run's trace against a TLA+ spec with TLC, after the run or live in chunks; zero dependencies | yes |
 | `moonpool-explorer` | Frontier exploration with forked workers (Linux, macOS) | yes |
-| `moonpool-hyper` | hyper 1.x, tonic and axum over the providers | yes |
-| `moonpool-prometheus` | Prometheus registry in the simulation report | yes |
-| `moonpool-rpc` | Typed dynamic-endpoint RPC | yes |
-| `moonpool-rpc-derive` | `#[service]` interface generation | yes |
-| `moonpool-journal` | CLSTORE journal: crash vs. corruption | yes |
-| `moonpool-walk` | Seeded random walk over sans-I/O state machines; no simulator | yes |
-| `moonpool-rpc-sim` | RPC simulation campaigns and oracles | no |
 | `moonpool-sim-examples` | Example simulations (maze, dungeon, axum, tonic, journal) | no |
 | `moonpool-wasm-demo` | Website run engine (wasm) | no |
 | `moonpool-calibrate` | Latency calibration tool | no |
 | `xtask` | Simulation binary runner | no |
+
+### Extras
+
+These crates are built on moonpool or work beside it. They are not the
+simulator: a simulation does not need them.
+
+| Crate | Purpose | Published |
+|-------|---------|-----------|
+| `moonpool-tla` | Check a run's trace against a TLA+ spec with TLC, after the run or live in chunks; zero dependencies | yes |
+| `moonpool-hyper` | hyper 1.x, tonic and axum over the providers | yes |
+| `moonpool-prometheus` | Prometheus registry in the simulation report | yes |
+| `moonpool-rpc` | Typed dynamic-endpoint RPC | yes |
+| `moonpool-rpc-derive` | `#[service]` interface generation | yes |
+| `moonpool-rpc-sim` | RPC simulation campaigns and oracles | no |
+| `moonpool-journal` | CLSTORE journal: crash vs. corruption | yes |
+| `moonpool-walk` | Seeded random walk over sans-I/O state machines; no simulator | yes |
 
 ## Using in production
 
@@ -372,9 +384,9 @@ nix develop --command cargo xtask sim run-all
 - [**Simulation**](https://pierrez.github.io/moonpool/simulation/), [**faults**](https://pierrez.github.io/moonpool/faults/) and
   [**bug finding**](https://pierrez.github.io/moonpool/bugs/): one page per technique, each with a
   live run; the [playground](https://pierrez.github.io/moonpool/playground/) runs any seed of the site's small
-  system in your browser; the [extras](https://pierrez.github.io/moonpool/extras/) describe
-  [moonpool-journal](https://pierrez.github.io/moonpool/extras/journal/) and [moonpool-rpc](https://pierrez.github.io/moonpool/extras/rpc/)
-  byte by byte.
+  system in your browser; the [extras](https://pierrez.github.io/moonpool/extras/) are the crates that are not the
+  simulator, with [moonpool-journal](https://pierrez.github.io/moonpool/extras/journal/) and
+  [moonpool-rpc](https://pierrez.github.io/moonpool/extras/rpc/) byte by byte.
 - API documentation on docs.rs: [`moonpool`](https://docs.rs/moonpool),
   [`moonpool-core`](https://docs.rs/moonpool-core),
   [`moonpool-sim`](https://docs.rs/moonpool-sim),

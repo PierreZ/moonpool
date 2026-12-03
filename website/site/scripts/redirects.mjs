@@ -22,11 +22,13 @@ const dist = fileURLToPath(new URL("../dist/", import.meta.url));
 
 // The pages of the three sections (src/lib/sections.mjs) were one list
 // under /techniques/, and the explorer on the dungeon started under the
-// playground (#578): each first address goes to the page it is now.
+// playground (#578): each first address goes to the page it is now. The crate
+// list was a section of its own; it is a page of the extras.
 export const REDIRECTS = {
   "welcome.html": "", "print.html": "guide/", "toc.html": "guide/",
   "playground/dungeon/index.html": "bugs/exploration/",
   "techniques/index.html": "",
+  "crates/index.html": "extras/crates/",
   "techniques/determinism/index.html": "simulation/determinism/", "techniques/same-code/index.html": "simulation/same-code/", "techniques/network/index.html": "faults/network/", "techniques/storage/index.html": "faults/storage/", "techniques/reboots/index.html": "faults/reboots/", "techniques/swarm/index.html": "faults/swarm/", "techniques/assertions/index.html": "bugs/assertions/", "techniques/debugging/index.html": "bugs/replay/", "techniques/exploration/index.html": "bugs/exploration/",
 };
 

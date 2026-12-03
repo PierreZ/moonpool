@@ -1,5 +1,6 @@
-// The crates page (#415 (new site with the book)). The list of crates and
-// what each one is for come from the table of the root README.md; this file
+// The crate list, /extras/crates/ (#415 (new site with the book)). The list
+// of crates, the group of each one (the simulator or the extras) and what it
+// is for come from the two tables of the root README.md; this file
 // adds, for each crate, when to depend on it and its Guide chapter.
 // `crateEntries` fails when the README and this file do not name the same
 // crates, so a new crate cannot miss its entry.
