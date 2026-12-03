@@ -24,8 +24,12 @@ const dist = fileURLToPath(new URL("../dist/", import.meta.url));
 // section now: its first address goes to the new one.
 export const REDIRECTS = { "welcome.html": "", "print.html": "guide/", "toc.html": "guide/", "playground/dungeon/index.html": "dungeon/" };
 
+// The script keeps the query and the fragment of the old address (a link to
+// one exploration is `?seed=..&runs=..`); the meta tag is for a browser
+// without scripts.
 export function redirectPage(to) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Moved</title>` +
+    `<script>location.replace(${JSON.stringify(to)} + location.search + location.hash)</script>` +
     `<meta http-equiv="refresh" content="0; url=${to}"><link rel="canonical" href="${to}"></head>` +
     `<body><a href="${to}">${to}</a></body></html>\n`;
 }

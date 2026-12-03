@@ -435,6 +435,7 @@ function showTimeline(run) {
 
 async function loadTimeline() {
   const want = selected;
+  const of = tree;
   mapTitle.textContent = "the floors of timeline " + fmt(want);
   // The recorded replay of the recorded tree's farthest timeline needs no engine.
   if (tree === recorded && want === recordedBest.index) return showTimeline(recordedBest.timeline);
@@ -442,9 +443,9 @@ async function loadTimeline() {
   mapOut.textContent = "Replaying the timeline in your browser…";
   try {
     const { run } = await runTimeline({ seed: tree.config.seed, recipe });
-    if (want === selected) showTimeline(run);
+    if (want === selected && of === tree) showTimeline(run);
   } catch (e) {
-    if (want === selected) mapOut.textContent = "The engine did not replay it: " + e.message;
+    if (want === selected && of === tree) mapOut.textContent = "The engine did not replay it: " + e.message;
   }
 }
 

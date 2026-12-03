@@ -5,6 +5,7 @@ import { brokenLinks, deadBookUrls, siteLinks, redirectPage, REDIRECTS } from ".
 test("the old mdbook pages with no page now redirect", () => {
   assert.equal(REDIRECTS["welcome.html"], "");
   assert.match(redirectPage("/moonpool/"), /url=\/moonpool\//);
+  assert.match(redirectPage("/moonpool/"), /location\.replace\("\/moonpool\/" \+ location\.search \+ location\.hash\)/);
 });
 
 test("brokenLinks checks only the links inside the site", () => {

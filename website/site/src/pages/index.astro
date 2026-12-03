@@ -84,7 +84,7 @@ const count = (n: number) => n.toLocaleString("en-US");
         <p>A game of {dungeon.floors} floors with a treasure on the last one. Each floor needs a rare key, so one
           seed alone stays near the entrance. The explorer forks a timeline at each discovery, and each fork
           goes on from there with another future.</p>
-        <a class="dgc-link" href={url("dungeon/")} aria-label="Open the dungeon page"><DungeonChart /></a>
+        <a class="dgc-link" href={url("dungeon/")}><DungeonChart /></a>
         <div class="strip" aria-label="The recorded exploration in figures">
           <div><span class="k">Seed</span><span class="v">{dungeon.config.seed}</span></div>
           <div><span class="k">Timelines</span><span class="v">{count(dg.timelines)}</span></div>
