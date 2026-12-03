@@ -54,10 +54,15 @@ const runs = [600, 2000, 8000, 20000];
         <button class="btn small" type="button" id="dg-root">The root</button>
         <button class="btn small" type="button" id="dg-deep">The deepest</button>
         <button class="btn small" type="button" id="dg-bug">The treasure</button>
+        <button class="btn small" type="button" id="dg-focus" aria-pressed="true">Only its path</button>
         <span class="dg-key label"><i class="k-floor"></i> floor <i class="k-key"></i> key <i class="k-dead"></i> dead <i class="k-bug"></i> treasure</span>
       </div>
       <p class="run-out" id="dg-info" aria-live="polite"></p>
     </form>
+    <section class="run run-under" aria-label="The path of the selected timeline">
+      <div class="run-head label"><span id="dg-path-title">the path of a timeline</span><span id="dg-path-n"></span></div>
+      <ol class="dg-path" id="dg-path"></ol>
+    </section>
     <section class="run run-under dg-map" aria-label="The floors of the selected timeline">
       <div class="run-head label"><span id="dg-map-title">the floors of a timeline</span><span id="dg-map-steps"></span></div>
       <div class="switches" id="dg-floors"></div>
@@ -75,8 +80,10 @@ const runs = [600, 2000, 8000, 20000];
   <h2>How to read it</h2>
   <p>Right is the random stream: the number of random draws since the seed. Up is the floor. A line is one
     timeline. A child line leaves its parent at the draw where the parent made a discovery: up to there, it is
-    the same run, then it takes other random numbers. Select a line to see its floors and the path of the
-    player, replayed in your browser from the recipe of the timeline.</p>
+    the same run, then it takes other random numbers. The page selects the timeline that goes the farthest and
+    shows its path: the root, then each fork, numbered, with the discovery that made the explorer fork there.
+    Select another line to see its path. "Only its path" puts the other timelines in the background. Under the
+    path, the floors of the timeline and the walk of the player, replayed in your browser from its recipe.</p>
 
   <h2>The code</h2>
   <p>The rare thing is a plain <code>assert_sometimes!</code> behind a 2% chance. The explorer sees the first

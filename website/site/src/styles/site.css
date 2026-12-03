@@ -506,5 +506,12 @@ body.bare .main { padding: 0; max-width: none; }
 .dg-key .k-key { background: var(--info); transform: rotate(45deg) scale(0.7); }
 .dg-key .k-dead::before { content: "×"; color: var(--muted); font-style: normal; font-weight: 700; line-height: 10px; }
 .dg-key .k-bug::before { content: "✗"; color: var(--fail); font-style: normal; font-weight: 700; line-height: 10px; }
+.dg-path { margin: 0; padding: 0; list-style: none; font-size: 13.5px; max-height: 28em; overflow-y: auto; }
+.dg-path li { display: grid; grid-template-columns: 2.2em 1fr; gap: 2px 8px; padding: 6px 12px; border-bottom: 1px solid var(--rule); }
+.dg-path li:last-child { border-bottom: 0; }
+.dg-path .n { grid-row: span 2; font-family: var(--font-mono); font-weight: 700; color: var(--accent); }
+.dg-path .why { color: var(--fg); }
+.dg-path .then { color: var(--muted); }
+.dg-path .end.bug { color: var(--fail); }
 .dg-grid-wrap { padding: 8px 12px; border-bottom: 1px solid var(--rule); }
 .dg-grid { display: block; margin: 0 auto; }

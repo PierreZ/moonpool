@@ -446,3 +446,27 @@ export function dungeonConfig(search, defaults) {
     runs: defaults.choices.includes(runs) ? runs : defaults.runs,
   };
 }
+
+/**
+ * The path of a dungeon timeline, from the root: one leg per timeline of its
+ * chain. Each leg runs from where that timeline forked (`from`, 0 for the
+ * root) to where the next one forks from it (`to`, its end for the last).
+ * `cause` names the discoveries of the parent at the fork draw: why the
+ * explorer forked there. `marks` are the floors, keys and the end inside
+ * the leg.
+ */
+export function dungeonPath(tree, i) {
+  const chain = dungeonChain(tree.nodes, i);
+  return chain.map((k, c) => {
+    const n = tree.nodes[k];
+    const from = n.fork_at ?? 0;
+    const next = chain[c + 1];
+    const to = next === undefined ? n.journey.end : tree.nodes[next].fork_at;
+    const parent = n.parent === null ? null : tree.nodes[n.parent];
+    const cause = parent
+      ? [...new Set(parent.found.filter((f) => f[0] === from).map((f) => (f[2] === null ? tree.kinds[f[1]].replace(/_/g, " ") : tree.assertions[f[2]])))]
+      : [];
+    const marks = n.journey.marks.filter((m) => m.at > from && m.at <= to && (next !== undefined ? m.what === "floor" || m.what === "key" : true));
+    return { index: k, from, to, cause, floor: dungeonFloorAt(n.journey, from), marks };
+  });
+}
