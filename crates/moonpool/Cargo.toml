@@ -39,7 +39,7 @@ rpc = ["dep:moonpool-rpc"]
 # reachable as `moonpool::rpc::service`; its generated code names the
 # `moonpool_rpc` crate, so a crate using it depends on moonpool-rpc directly.
 rpc-derive = ["rpc", "moonpool-rpc/derive"]
-# Server-authenticated TLS sessions (rustls + ring). Native targets only.
+# Server-authenticated TLS sessions (rustls + aws-lc-rs). Native targets only; needs a C compiler.
 rpc-tls = ["rpc", "moonpool-rpc/tls"]
 # A small certificate authority for those sessions (Ed25519). Native only.
 rpc-tls-pki = ["rpc-tls", "moonpool-rpc/tls-pki"]

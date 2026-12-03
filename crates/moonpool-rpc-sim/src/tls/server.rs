@@ -85,6 +85,16 @@ where
                 encrypted,
                 "a request reaches a TLS server over an encrypted session"
             );
+            // The campaign installed its random source, so the sessions use
+            // the classical key exchange: a seed replays.
+            let classical = reply
+                .peer()
+                .and_then(|peer| peer.protection())
+                .is_some_and(|how| how.ends_with("/X25519"));
+            assert_always!(
+                classical,
+                "a simulated TLS session uses the X25519 key exchange"
+            );
             if reply.peer().is_some_and(|peer| peer.identity().is_some()) {
                 assert_reachable!("rpc tls public endpoint saw a verified client");
             }

@@ -52,7 +52,7 @@ impl PeerContext {
     }
 
     /// Record that the session is encrypted and integrity-protected, and
-    /// how (for example `"TLSv1_3/TLS13_AES_256_GCM_SHA384"`). Bearer
+    /// how (for example `"TLSv1_3/TLS13_AES_256_GCM_SHA384/X25519MLKEM768"`). Bearer
     /// credentials are accepted only over such sessions unless the server
     /// opts out
     /// ([`SecurityConfig::accept_credentials_over_plaintext`](crate::security::SecurityConfig::accept_credentials_over_plaintext)).
