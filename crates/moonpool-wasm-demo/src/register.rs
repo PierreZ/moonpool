@@ -19,8 +19,8 @@
 //! Each fact that a picture of the site needs is an ordinary `tracing` event:
 //! `msg_send` and `msg_recv` for each message, `log_written`, `log_synced`,
 //! `write_applied`, `read_served`, `reply_dropped`, `server_boot` and
-//! `server_stop` on a server, `write_committed`, `write_failed`,
-//! `read_returned` and `read_failed` on the client. The code has no drawing
+//! `server_stop` on a server, `call_timed_out`, `write_committed`,
+//! `write_failed`, `read_returned` and `read_failed` on the client. The code has no drawing
 //! code.
 
 use std::cell::Cell;
@@ -31,8 +31,8 @@ use futures::io::{AsyncReadExt, AsyncWriteExt};
 use futures::stream::{FuturesUnordered, StreamExt};
 use moonpool_sim::{
     Invariant, NetworkProvider, OpenOptions, Process, SimContext, SimulationError,
-    SimulationResult, StorageFile, StorageProvider, TcpListenerTrait, TimeProvider, TraceQuery,
-    Workload, assert_always, assert_reachable, assert_sometimes, buggify, hint,
+    SimulationResult, StorageFile, StorageProvider, TcpListenerTrait, TimeError, TimeProvider,
+    TraceQuery, Workload, assert_always, assert_reachable, assert_sometimes, buggify, hint,
 };
 
 /// The messages of the register's coverage checks (`assert_sometimes!` and
@@ -347,7 +347,16 @@ async fn call(ctx: &SimContext, server: String, frame: Frame) -> Option<Frame> {
         tracing::info!(msg = reply_id(frame.rid), from = %server, kind = answer.op.label(), "msg_recv");
         Some(answer)
     };
-    ctx.time().timeout(TIMEOUT, exchange).await.ok().flatten()
+    match ctx.time().timeout(TIMEOUT, exchange).await {
+        Ok(answer) => answer,
+        Err(TimeError::Elapsed) => {
+            // The call waited to the end of its timeout.
+            tracing::info!(to = %server, kind = frame.op.label(), "call_timed_out");
+            None
+        }
+        // The simulator ended the timer (shutdown).
+        Err(_) => None,
+    }
 }
 
 #[async_trait]
@@ -455,6 +464,7 @@ pub const EVENTS: &[&str] = &[
     "log_written",
     "log_synced",
     "reply_dropped",
+    "call_timed_out",
     "msg_send",
     "msg_recv",
     "write_applied",

@@ -1,0 +1,113 @@
+---
+// Faults inside your code (site rebuild, step 7): `buggify!` and `hint!`,
+// the faults that the code under test asks for. The two recorded runs of
+// src/runs/in-your-code.json have no chaos surface: one seed where the
+// `buggify!` of the register drops replies, one seed where it drops none.
+// public/in-your-code.js draws the drops. The numbers are
+// src/runs/numbers/buggify.json.
+import { Code } from "astro:components";
+import Technique from "../../../layouts/Technique.astro";
+import { url } from "../../../nav";
+import { excerpt, lineWith, repoFile } from "../../../lib/source.mjs";
+import { count, numbers } from "../../../lib/numbers.mjs";
+import runs from "../../../runs/in-your-code.json";
+
+const register = repoFile("crates/moonpool-wasm-demo/src/register.rs");
+const site = excerpt(register, "// A lost answer", "let _ = stream.write_all(&reply.encode()).await;");
+const hint = excerpt(register, "tracing::info!(sector, \"log_written\");", "tracing::info!(sector, \"log_synced\");");
+const macro = excerpt(repoFile("crates/moonpool-buggify/src/lib.rs"), "macro_rules! buggify {", "}", 1);
+const init = excerpt(repoFile("crates/moonpool-sim/src/runner/run_loop.rs"), "// Use moderate probabilities", "buggify_init(");
+const n = numbers("buggify");
+const groups = [
+  { label: "the site dropped a reply", g: n.dropped },
+  { label: "the site dropped none", g: n.quiet },
+];
+const [fires, quiet] = runs;
+---
+<Technique
+  title="Faults inside your code"
+  description="Your code names the places where it can break. The simulator decides when."
+  guide={[
+    "part3-building/08-buggify.md",
+    "part3-building/29-hints.md",
+    "part3-building/33-aimed-faults.md",
+  ]}
+>
+  <h2>The problem</h2>
+  <p>The simulator breaks what it can see: the network, the disk, a process. It does not see inside your
+    code. A branch that runs only when a queue is full, a retry that runs only after a rare error, the moment
+    between a write and its sync: the faults from outside reach these places rarely, or never. The code that
+    handles them ships with no test.</p>
+
+  <h2>What moonpool does</h2>
+  <p>The code names its own weak places. <code>buggify!()</code> is a condition that is false in production.
+    In a simulation, each <code>buggify!</code> site is on or off for the whole seed. A site that is on fires
+    on a part of its calls. So one seed has many faults at a few sites, and another seed has none at the same
+    sites. The seed decides each draw, so the same seed fires at the same calls.</p>
+  <p><code>hint!("label")</code> names a moment and does nothing more. The simulator can reboot the process
+    there: see the hints of <a href={url("simulation/same-code/")}>the same code in production and
+    simulation</a>.</p>
+
+  <h2>See it</h2>
+  <p>The register has one <code>buggify!</code>: a server drops its reply. These two runs have no chaos
+    surface: no partition, no crash, no disk fault. This site is the only fault that loses a message. In seed {fires.config.seed} the site is on, and the table lists each
+    reply that a server dropped. In seed {quiet.config.seed} it drops none: each write gets an answer from
+    each server. Give the player another seed to see which of the two it is.</p>
+  <div class="breakout">
+    <section class="run" id="run" aria-label="A live run"></section>
+    <div class="run run-under">
+      <div class="run-head label"><span>the replies that the code dropped</span></div>
+      <div class="switches">
+        <span class="with-without" role="group" aria-label="The seed of the run">
+          <button class="btn small" type="button" id="seed-fires" aria-pressed="true">seed {fires.config.seed}: the site fires</button>
+          <button class="btn small" type="button" id="seed-quiet" aria-pressed="false">seed {quiet.config.seed}: the site is quiet</button>
+        </span>
+      </div>
+      <div class="table-wrap"><table class="run-table" id="drop-table"></table></div>
+      <p class="run-out" id="drop-out" aria-live="polite"></p>
+    </div>
+    <noscript><p>The live run needs JavaScript.</p></noscript>
+  </div>
+  <script is:inline type="application/json" id="runs" set:html={JSON.stringify(runs).replace(/</g, "\\u003c")} />
+
+  <h2>The numbers</h2>
+  <p>A Rust test runs seeds {n.first} to {n.first + n.seeds - 1} of the register with no chaos surface, and
+    puts each seed in one of two groups:</p>
+  <div class="table-wrap">
+    <table class="reach numbers">
+      <thead>
+        <tr>
+          <th>seeds {n.first} to {n.first + n.seeds - 1}</th>
+          <th>seeds</th>
+          <th>replies dropped</th>
+          <th>checks reached</th>
+          <th>found the planted bug</th>
+        </tr>
+      </thead>
+      <tbody>
+        {groups.map(({ label, g }) => (
+          <tr>
+            <td>{label}</td>
+            <td>{g.seeds} of {n.seeds}</td>
+            <td>{count(g.drops)} of {count(g.drops + g.replies)}</td>
+            <td>{g.checks_hit} of {g.checks.length}</td>
+            <td>{g.bug_found} of {g.seeds_with_bug}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  </div>
+  <p class="aside">The test runs each seed one time without the planted bug (the first three columns) and one
+    time with it (the last column, with the groups of those runs). The checks are the coverage checks of the
+    register. A reply that was not dropped was sent.</p>
+  <h2>The code</h2>
+  <p>The site of the register, in the loop of a server:</p>
+  <Code theme="css-variables" lang="rust" code={site} />
+  <p>The macro, and the line of the runner that starts a seed. The figure of the macro is the part of the
+    calls where a site that is on fires. The figure of the runner is the part of the sites that are on in a
+    seed:</p>
+  <Code theme="css-variables" lang="rust" code={macro + "\n\n" + init} />
+  <p>A hint between the write of a record and its sync:</p>
+  <Code theme="css-variables" lang="rust" code={hint} />
+  <script is:inline type="module" src={url("in-your-code.js")}></script>
+</Technique>

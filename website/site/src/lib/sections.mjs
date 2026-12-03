@@ -13,6 +13,7 @@ export const SECTIONS = [
     pages: [
       { name: "One thread, one clock, one seed", path: "simulation/determinism/", line: "Run a seed twice and compare the two runs." },
       { name: "Same code in production and simulation", path: "simulation/same-code/", line: "One function, two sets of providers." },
+      { name: "Simulated time", path: "simulation/time/", line: "A wait takes no real time: the clock jumps to the next event." },
     ],
   },
   {
@@ -26,6 +27,7 @@ export const SECTIONS = [
       { name: "Storage faults", path: "faults/storage/", line: "What a crash does to each sector after the last sync." },
       { name: "Reboots", path: "faults/reboots/", line: "A process starts again with fresh memory." },
       { name: "Swarm testing", path: "faults/swarm/", line: "Each seed draws its own set of faults." },
+      { name: "Faults inside your code", path: "faults/in-your-code/", line: "The code names where it can break." },
     ],
   },
   {
@@ -35,6 +37,7 @@ export const SECTIONS = [
     line: "How a run becomes a found bug, and then a fix.",
     lede: "A fault finds nothing alone. Assertions say what must never happen and what must happen at least one time, the explorer goes after the states that plain seeds do not reach, and a red seed replays until the bug is fixed.",
     pages: [
+      { name: "Invariants", path: "bugs/invariants/", line: "A property of the whole system, checked after each step." },
       { name: "Assertions that must fire", path: "bugs/assertions/", line: "The coverage fills seed after seed." },
       { name: "Timeline exploration", path: "bugs/exploration/", line: "The run forks at each discovery." },
       { name: "From a red seed to the bug", path: "bugs/replay/", line: "Replay, then walk back to the first wrong event." },

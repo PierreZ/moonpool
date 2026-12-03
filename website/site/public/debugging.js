@@ -6,7 +6,7 @@ import { mount } from "./player.js";
 import * as model from "./run-model.js";
 
 const [recorded] = JSON.parse(document.getElementById("runs").textContent);
-const player = mount(document.getElementById("run"), recorded, { label: "replicated register · bug on", autoplay: false, without: { name: "the bug", off: { bug: false } } });
+const player = mount(document.getElementById("run"), recorded, { label: "replicated register · bug on", autoplay: false, without: { name: "the bug", off: { bug: false }, label: "replicated register · bug off" } });
 const report = document.getElementById("debug-report");
 const replay = document.getElementById("debug-replay");
 const back = document.getElementById("debug-back");
