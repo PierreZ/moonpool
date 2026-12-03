@@ -7,7 +7,7 @@ import Rot from "../../../components/figures/Rot.astro";
 import { crateDocTest, excerpt, repoFile } from "../../../lib/source.mjs";
 
 const test = crateDocTest(repoFile("crates/moonpool-journal/src/lib.rs"));
-const commit = excerpt(test, "let mut batch = Batch::new();", "journal.commit(batch)");
+const commit = excerpt(test, "let ballot =", "journal.commit(batch)");
 const open = excerpt(test, "let (journal, recovery) =", "recovery.corrupt.is_empty()");
 ---
 <Extra path="extras/journal/" description="A write-ahead journal that tells a crash apart from corruption and names the damaged entry.">
@@ -33,12 +33,14 @@ const open = excerpt(test, "let (journal, recovery) =", "recovery.corrupt.is_emp
     <li>
       <h2>Open, and read what recovery found.</h2>
       <Code theme="css-variables" lang="rust" code={open} />
-      <p>A position is <code>Live</code>, <code>Corrupt</code> or <code>Ambiguous</code>. Your replication layer
-        gets a corrupt entry again from a peer.</p>
+      <p>A damaged position is <code>Corrupt</code> or <code>Ambiguous</code>. Your replication layer gets a
+        corrupt entry again from a peer.</p>
     </li>
   </ol>
   <aside class="limits">
     <h2>What it does not do</h2>
+    <p>It cannot always tell. With one sync per commit (<code>Durability::Batched</code>), a damaged entry of the
+      last batch is <code>Ambiguous</code>: a crash or rot, and nothing on the machine says which.</p>
     <p>It does not replicate and it knows no protocol. It names the damage on one machine; the repair from a peer is
       your code. The design is CLSTORE, from the paper "Protocol-Aware Recovery for Consensus-Based Storage"
       (FAST '18).</p>

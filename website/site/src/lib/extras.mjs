@@ -8,7 +8,7 @@ import { moonpoolReadmeCrates } from "./source.mjs";
 export const EXTRAS = [
   { name: "RPC", crate: "moonpool-rpc", path: "extras/rpc/", chapter: "part4-networking/02-rpc.html", title: "No reply. Did the call run?", line: "Typed calls where each error says what it proves." },
   { name: "Journal", crate: "moonpool-journal", path: "extras/journal/", chapter: "part5-building-on-top/08-journal.html", title: "A bad checksum. Crash or rot?", line: "A write-ahead log that names its damage." },
-  { name: "Walk", crate: "moonpool-walk", path: "extras/walk/", chapter: "part5-building-on-top/09-walk.html", title: "Test the protocol before the I/O.", line: "A seeded schedule over pure state machines." },
+  { name: "Walk", crate: "moonpool-walk", path: "extras/walk/", chapter: "part5-building-on-top/09-walk.html", title: "Test the protocol before the I/O.", line: "A seeded schedule over pure state machines. No simulator." },
 ];
 
 /** A page of the extras and the pages before and after it. */

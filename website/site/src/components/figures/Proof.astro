@@ -1,7 +1,7 @@
 ---
 // A drawing: a call with no reply has three possible stories, and the error
 // says which of them are possible.
-const rows = [["NotAdmitted", "the bank never saw it", "send it again", "ok"], ["MaybeExecuted", "no outcome came back", "ask before you pay again", "ft"], ["Executed", "it ran, the reply was not usable", "do not send it again", "bg"]] as const;
+const rows = [["NotAdmitted", "the handler never ran", "safe to send again", "ok"], ["MaybeExecuted", "no outcome came back", "ask before you pay again", "ft"], ["Executed", "it ran, the reply was not usable", "do not send it again", "bg"]] as const;
 ---
 <figure class="fig">
   <svg viewBox="0 0 340 132" role="img" aria-label="A call to pay gets no reply. The error holds one of three values: not admitted, maybe executed, executed. Each tells the caller what it can do.">

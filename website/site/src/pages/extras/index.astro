@@ -1,17 +1,18 @@
 ---
-// The extras: the crates that are built on the simulator and that you can
-// use alone. One card each (src/lib/extras.mjs).
+// The extras: the crates that are built on the providers, or beside the
+// simulator, and that you can use alone. One card each (src/lib/extras.mjs).
 import Base from "../../layouts/Base.astro";
 import { url } from "../../nav";
 import { EXTRAS } from "../../lib/extras.mjs";
 ---
-<Base title="Extras" description="Three libraries that are built with the simulator: typed RPC, a journal, a random walk." section="extras/">
+<Base title="Extras" description="Three libraries beside the simulator: typed RPC, a journal, a random walk." section="extras/">
   <div class="page lesson">
     <div class="titleblock">
       <div class="kicker label">Extras</div>
-      <h1>Built with the simulator.</h1>
-      <p class="lede">You do not need these to simulate your system. Each one is a library that was written with the
-        simulator from its first line, and each one solves a problem that you will meet.</p>
+      <h1>Three libraries beside the simulator.</h1>
+      <p class="lede">You do not need these to simulate your system. The RPC and the journal are written on the
+        providers, so they run in production and in simulation. The walk needs no simulator. Each one solves a
+        problem that you will meet.</p>
     </div>
     <ul class="cards">
       {EXTRAS.map((e) => (

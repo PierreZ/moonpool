@@ -1,7 +1,7 @@
 // The top bar (Pierre, 2026-12-03): the five pages of the tour, in the order
 // a reader who is new to simulation takes them (src/lib/tour.mjs), then the
-// fault catalogue, the extras (src/lib/extras.mjs) and the documentation. The book has no entry of its own: it
-// is behind Docs, with its own sidebar.
+// fault catalogue, the extras (src/lib/extras.mjs) and the documentation. The
+// book has no entry of its own: it is behind Docs, with its own sidebar.
 import { TOUR } from "./lib/tour.mjs";
 
 export const NAV = [
