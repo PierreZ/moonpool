@@ -231,3 +231,14 @@ test("each extra is a crate of the Extras table of the README, with a chapter of
   });
   assert.throws(() => extraStop("extras/nothing/"), /not a page of EXTRAS/);
 });
+
+test("the faults that the transfer can show are cards of the catalogue", async () => {
+  const { catalogue, strikes } = await import("./faults.mjs");
+  const live = strikes();
+  assert.ok(live.includes("Clog") && live.includes("Crash"), live.join(" "));
+  assert.equal(new Set(live).size, live.length);
+  const cards = catalogue().flatMap((g) => g.faults).filter((f) => f.strike);
+  assert.deepEqual(cards.map((f) => f.strike).sort(), [...live].sort());
+  assert.deepEqual(strikes('pub const STRIKES: &[Strike] = &[\n    strike("A", x),\n    Strike {\n        fault: "B",\n    },\n];\nstrike("C")'), ["A", "B"]);
+  assert.throws(() => strikes("nothing"), /no `pub const STRIKES`/);
+});

@@ -67,6 +67,15 @@ export function runExplore(config, progress) {
   return ask("explore", config, progress);
 }
 
+/**
+ * Run seeds with one fault on until it strikes (`find` of the engine,
+ * crates/moonpool-wasm-demo/src/strike.rs): resolves to `{ run, ms }`, where
+ * `run` is the result: the count of seeds, and the first run with the fault.
+ */
+export function runFind(config) {
+  return ask("find", config);
+}
+
 /** Replay one timeline of the dungeon with its floor maps: `{ run, ms }`. */
 export function runTimeline(config) {
   return ask("timeline", config);

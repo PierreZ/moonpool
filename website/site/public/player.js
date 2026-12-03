@@ -43,6 +43,7 @@ export class Player {
    * @param {HTMLElement} root an empty `<section class="run">`
    * @param {object} opts
    *   run: the first run (a recorded one)
+   *   source: "live" when the first run comes from the engine
    *   label: what the run shows, after the seed in the title bar
    *   controls: show the controls (default true)
    *   seedField: show the seed field and "run again" (default true)
@@ -66,7 +67,7 @@ export class Player {
     this.listeners = [];
     this.prints = new Map(); // config -> the first print seen for it
     this.build();
-    this.show(opts.run, { source: "recorded" });
+    this.show(opts.run, { source: opts.source || "recorded" });
     if (!active) active = this;
     root.addEventListener("pointerdown", () => (active = this));
     root.addEventListener("focusin", () => (active = this));
@@ -216,7 +217,9 @@ export class Player {
       : "✗ " + (run.report.first_violation ? run.report.first_violation.message : run.report.violations[0] || "failed");
     let note = "";
     if (info.source === "live") {
-      note = (f.simMs / 1000).toFixed(2) + " s of simulated time in " + Math.max(1, Math.round(info.ms)) + " ms of real time.";
+      note = (f.simMs / 1000).toFixed(2) + " s of simulated time";
+      // A run that a search found has no real time of its own.
+      note += Number.isFinite(info.ms) ? " in " + Math.max(1, Math.round(info.ms)) + " ms of real time." : ".";
       if (first) note += first === print ? " Same print as the first run of this seed ✓" : " A different print: report it, this is a bug.";
     } else {
       note = "Recorded by a Rust test. The engine runs it again in your browser.";

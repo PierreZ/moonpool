@@ -388,3 +388,14 @@ body.bare .main { padding: 0; max-width: none; }
 .tr-seed input { width: 9ch; height: 28px; padding: 0 6px; border: 1px solid var(--rule-strong); border-radius: 0; background: var(--bg); color: var(--fg); font: inherit; }
 .fig .tr-foot { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 16px; text-align: left; }
 @media (prefers-reduced-motion: reduce) { .tr-dot { transition: none; } }
+
+/* The live faults of the catalogue (public/strike.js). */
+.card.fault .strike-go { align-self: flex-start; margin-top: 8px; }
+dialog.strike { width: min(100vw - 16px, 920px); max-height: calc(100dvh - 16px); padding: 0; border: 1px solid var(--rule-strong); border-radius: 0; background: var(--bg); color: var(--fg); overflow: auto; }
+dialog.strike::backdrop { background: var(--bg); opacity: 0.8; }
+.strike-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 12px; border-bottom: 1px solid var(--rule); }
+.strike-head strong { color: var(--fault); }
+.strike-say { margin: 0; padding: 10px 12px; font-size: 14px; }
+.strike-say.bad { color: var(--fail); }
+.strike-ev { display: block; margin-top: 6px; color: var(--fault); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+dialog.strike .run { border-width: 1px 0 0; }
