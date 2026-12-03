@@ -536,3 +536,27 @@ body.bare .main { padding: 0; max-width: none; }
 .dg-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0; padding: 8px 12px; border-bottom: 1px solid var(--rule); list-style: none; font-family: var(--font-mono); font-size: 12.5px; color: var(--muted); }
 .dg-legend b { color: var(--fg); margin-right: 4px; }
 .dg-legend li::before { content: none !important; }
+
+/* The fault catalogue (/faults/, src/components/FaultCatalogue.astro). */
+.faults-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; margin: 28px 0 0; padding: 8px 12px; border: 1px solid var(--rule); border-bottom: 0; background: var(--panel); font-weight: 400; }
+.faults-head span:last-child { color: var(--muted); }
+.prose ul.fault-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 0; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--rule); border-left: 1px solid var(--rule); }
+.prose ul.fault-grid > li { margin: 0; padding: 12px; border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule); display: flex; flex-direction: column; gap: 6px; font-size: 13.5px; scroll-margin-top: 80px; }
+.prose ul.fault-grid > li::before { content: none; }
+.prose ul.fault-grid > li:target { background: var(--fault-tint); }
+.fault-name { font-family: var(--font-mono); font-weight: 600; color: var(--fault); }
+.fault-grid .fault-what { margin: 0; }
+.fault-grid dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 10px; margin: 0; color: var(--muted); }
+.fault-grid dt { font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; line-height: 1.9; }
+.fault-grid dd { margin: 0; }
+.fault-alone { margin-top: auto; padding-top: 4px; }
+
+/* The runs per floor of the exploration page (/bugs/exploration/). */
+.reach { width: 100%; }
+.reach td { position: relative; width: 44%; font-family: var(--font-mono); }
+.reach th[scope="row"] { font-family: var(--font-mono); font-weight: 400; color: var(--muted); }
+.reach .goal th { color: var(--fail); }
+.reach-bar { position: absolute; left: 0; top: 4px; bottom: 4px; background: var(--accent-tint); border-right: 2px solid var(--accent); }
+.reach-bar.plain { background: var(--fault-tint); border-right-color: var(--rule-strong); }
+.reach-bar[style="width: 0%"] { display: none; }
+.reach .n { position: relative; padding-left: 8px; }

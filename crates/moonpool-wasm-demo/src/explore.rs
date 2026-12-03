@@ -11,6 +11,9 @@
 //! the [`Journey`] of the dungeon in it. [`timeline`] replays one timeline
 //! from its recipe and returns the map of each floor with the path of the
 //! player.
+//!
+//! With `forks: false`, [`explore`] runs the same number of runs as plain
+//! seeds, with no explorer: the page compares the two.
 
 use moonpool_sim::{ExplorationConfig, SimulationBuilder, WorkloadCount, format_timeline};
 use std::collections::BTreeMap;
@@ -23,7 +26,7 @@ use crate::engine::{ConfigError, parse_recipe};
 
 /// The version of [`Exploration`] and [`Timeline`]. The page reads these
 /// fields; a change to them bumps it.
-pub const MODEL: u32 = 1;
+pub const MODEL: u32 = 2;
 
 /// The most timelines one exploration may run in a browser tab.
 pub const MAX_RUNS: u64 = 20_000;
@@ -41,6 +44,9 @@ pub struct ExploreConfig {
     pub branching: u32,
     /// The deepest recipe, in forks (`max_recipe_len`).
     pub depth: usize,
+    /// `false` runs no explorer: `runs` seeds, one run each, from `seed` up.
+    /// The page compares that with the exploration of the same size.
+    pub forks: bool,
     /// For [`timeline`]: the recipe of the timeline to replay, as
     /// `format_timeline` writes it (`"count@seed -> count@seed"`). Empty is
     /// the root.
@@ -54,6 +60,7 @@ impl Default for ExploreConfig {
             runs: 2000,
             branching: 4,
             depth: 64,
+            forks: true,
             recipe: None,
         }
     }
@@ -89,6 +96,9 @@ pub struct Node {
     /// `moonpool_sim::rng_draws` (the recipe's count is relative to the
     /// parent's own fork).
     pub fork_at: Option<u64>,
+    /// The seed of its root: [`timeline`] replays it from that seed and its
+    /// recipe. Without forks, each node is a root with its own seed.
+    pub seed: u64,
     /// It found the treasure: the planted bug.
     pub failed: bool,
     /// Its globally new discoveries, in order.
@@ -197,6 +207,9 @@ pub fn explore_with(
     progress: Option<record::Progress>,
 ) -> Result<Exploration, ConfigError> {
     check(config)?;
+    if !config.forks {
+        return seeds_only(config, progress);
+    }
     record::journeys(progress);
     let report = dungeon()
         .set_iterations(1)
@@ -247,6 +260,7 @@ pub fn explore_with(
                 .and_then(|(_, up)| index.get(up).copied()),
             fork: t.recipe.last().map(|&last| format_timeline(&[last])),
             fork_at: (!t.recipe.is_empty()).then_some(start[i]),
+            seed: config.seed,
             failed: t.failed,
             found: t
                 .discoveries
@@ -262,9 +276,26 @@ pub fn explore_with(
             journey,
         })
         .collect();
-    Ok(Exploration {
-        kinds: kinds.0,
-        assertions: assertions.0,
+    Ok(tree(
+        config,
+        (kinds.0, assertions.0),
+        nodes,
+        Totals {
+            timelines: exp.total_timelines,
+            expansions: exp.expansions,
+            discoveries: exp.discoveries,
+            bugs: exp.bugs_found,
+        },
+    ))
+}
+
+fn tree(
+    config: &ExploreConfig,
+    (kinds, assertions): (Vec<String>, Vec<String>),
+    nodes: Vec<Node>,
+    totals: Totals,
+) -> Exploration {
+    Exploration {
         model: MODEL,
         config: ExploreConfig {
             recipe: None,
@@ -272,14 +303,62 @@ pub fn explore_with(
         },
         floors: DEFAULT_TARGET_LEVEL,
         max_steps: DEFAULT_MAX_STEPS,
+        kinds,
+        assertions,
         nodes,
-        totals: Totals {
-            timelines: exp.total_timelines,
-            expansions: exp.expansions,
-            discoveries: exp.discoveries,
-            bugs: exp.bugs_found,
+        totals,
+    }
+}
+
+/// The same number of runs with no explorer: seed `seed`, then `seed + 1`,
+/// and so on, one run each. Each node is a root. A run that reaches the
+/// treasure fails, as a timeline of the explorer does.
+fn seeds_only(
+    config: &ExploreConfig,
+    progress: Option<record::Progress>,
+) -> Result<Exploration, ConfigError> {
+    record::journeys(progress);
+    let seeds = (0..config.runs).map(|i| config.seed.wrapping_add(i));
+    for seed in seeds.clone() {
+        // The report of a seed that finds the treasure is a failed run, not
+        // an error of the simulation: the journey has it.
+        let _ = dungeon()
+            .set_iterations(1)
+            .set_debug_seeds(vec![seed])
+            .run();
+    }
+    let journeys = record::take_journeys();
+    if journeys.len() as u64 != config.runs {
+        return Err(ConfigError(format!(
+            "{} journeys for {} seeds",
+            journeys.len(),
+            config.runs
+        )));
+    }
+    let nodes: Vec<Node> = seeds
+        .zip(journeys)
+        .map(|(seed, journey)| Node {
+            parent: None,
+            fork: None,
+            fork_at: None,
+            seed,
+            failed: journey.marks.iter().any(|m| m.what == "treasure"),
+            found: Vec::new(),
+            journey,
+        })
+        .collect();
+    let bugs = nodes.iter().filter(|n| n.failed).count() as u64;
+    Ok(tree(
+        config,
+        (Vec::new(), Vec::new()),
+        nodes,
+        Totals {
+            timelines: config.runs,
+            expansions: 0,
+            discoveries: 0,
+            bugs,
         },
-    })
+    ))
 }
 
 /// Replay one timeline of a seed from its recipe, with the maps.

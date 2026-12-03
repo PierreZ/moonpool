@@ -26,7 +26,9 @@ wasm32-unknown-unknown` then `wasm-bindgen` to generate the JS glue.
   `explore` and `timeline`; `explore` calls `globalThis.dungeonProgress`).
   `tests/dungeon.rs` checks the tree for any seed and writes
   `website/site/src/runs/dungeon.json` and, for its farthest timeline,
-  `website/site/src/runs/dungeon-timeline.json`.
+  `website/site/src/runs/dungeon-timeline.json`. With `forks: false` in the
+  config, `explore` runs no explorer: the same count of runs as plain seeds
+  (`dungeon-seeds.json`), which the page compares with the exploration.
 - `coverage` (`src/coverage.rs`, wasm export `coverage`) runs seeds until the
   checks of `register::CHECKS` are stable. Keep `CHECKS` in step with the
   `assert_sometimes!` / `assert_reachable!` sites of `src/register.rs`: a test

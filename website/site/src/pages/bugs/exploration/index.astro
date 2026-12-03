@@ -20,6 +20,8 @@ import { excerpt, repoFile } from "../../../lib/source.mjs";
 import tree from "../../../runs/dungeon.json";
 import best from "../../../runs/dungeon-timeline.json";
 import register from "../../../runs/exploration.json";
+import seeds from "../../../runs/dungeon-seeds.json";
+import { dungeonReach } from "../../../../public/run-model.js";
 
 const dungeon = repoFile("crates/moonpool-wasm-demo/src/dungeon.rs");
 const explore = repoFile("crates/moonpool-wasm-demo/src/explore.rs");
@@ -27,6 +29,11 @@ const gate = excerpt(dungeon, "if self.game.on_key_tile() && !self.game.has_key(
 const settings = excerpt(explore, "pub fn exploration(config: &ExploreConfig) -> ExplorationConfig {", "max_recipe_len: config.depth,", 2);
 const call = excerpt(explore, "let report = dungeon()", ".run();");
 const runs = [600, 2000, 8000, 20000];
+// The numbers: the same count of runs with and without the explorer.
+const reach = { forks: dungeonReach(tree), seeds: dungeonReach(seeds) };
+const count = (n: number) => n.toLocaleString("en-US");
+const bar = (n: number) => `width: ${Math.round((n / tree.nodes.length) * 1000) / 10}%`;
+const deepest = (r: number[]) => r.filter((n) => n > 0).length;
 
 const test = repoFile("crates/moonpool-wasm-demo/tests/exploration_tree.rs");
 const config = excerpt(test, "fn exploration() -> ExplorationConfig {", "max_recipe_len: 6,", 2);
@@ -82,7 +89,8 @@ const bug = register.nodes[bugIndex];
       <div class="switches dg-config">
         <label>seed <input id="dg-seed" inputmode="numeric" pattern="[0-9]*" maxlength="15" autocomplete="off" /></label>
         <button class="btn small" type="button" id="dg-random">Random seed</button>
-        <label>timelines <select id="dg-runs">{runs.map((n) => <option value={n}>{n.toLocaleString("en")}</option>)}</select></label>
+        <label>runs <select id="dg-runs">{runs.map((n) => <option value={n}>{n.toLocaleString("en")}</option>)}</select></label>
+        <label>mode <select id="dg-mode"><option value="1">with forks</option><option value="0">seeds only</option></select></label>
         <button class="btn primary small" type="submit" id="dg-go">▶ Explore</button>
       </div>
       <div class="strip dg-strip" id="dg-strip" aria-live="polite"></div>
@@ -124,6 +132,32 @@ const bug = register.nodes[bugIndex];
   </div>
   <script is:inline type="application/json" id="dg-tree" set:html={JSON.stringify(tree).replace(/</g, "\\u003c")} />
   <script is:inline type="application/json" id="dg-best" set:html={JSON.stringify(best).replace(/</g, "\\u003c")} />
+
+  <h2>The numbers</h2>
+  <p>The same dungeon, the same {count(tree.nodes.length)} runs, with and without the explorer. Without it, each run
+    is a new seed that starts from zero (seeds {seeds.config.seed} to {count(seeds.config.seed + seeds.nodes.length - 1)}). With it, the
+    runs are the timelines of seed {tree.config.seed}. The table counts the runs that reach each floor.</p>
+  <div class="table-wrap">
+    <table class="reach">
+      <thead><tr><th>floor</th><th>seeds only</th><th>with forks</th></tr></thead>
+      <tbody>
+        {reach.forks.map((n, k) => (
+          <tr class={k + 1 === tree.floors ? "goal" : undefined}>
+            <th scope="row">{k + 1 === tree.floors ? "$" + (k + 1) : "F" + (k + 1)}</th>
+            <td><span class="reach-bar plain" style={bar(reach.seeds[k])}></span><span class="n">{count(reach.seeds[k])}</span></td>
+            <td><span class="reach-bar" style={bar(n)}></span><span class="n">{count(n)}</span></td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  </div>
+  <p>With seeds only, the deepest run is on floor {deepest(reach.seeds)}. With forks, it is on floor {deepest(reach.forks)}.
+    The reason is in how the chances combine. Say that a run finds the key of a floor with a chance of
+    1 in <i>n</i>. A new seed must find <i>k</i> keys in the same run, so about <i>n</i><sup><i>k</i></sup> seeds
+    reach floor <i>k</i> + 1: the cost multiplies at each floor. The explorer keeps the run that has a key and
+    forks it, so the next key costs about <i>n</i> runs more: the cost adds up, about <i>k</i> × <i>n</i>.
+    A fork starts on the floor of its parent, so a floor that one timeline reaches is the start of many.</p>
+  <p>Select "seeds only" above to run the same count of runs with no explorer, in your browser.</p>
 
   <h2>How to read it</h2>
   <p>Right is the random stream: the number of random draws since the seed. Up is the floor. A child line

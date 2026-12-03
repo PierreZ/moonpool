@@ -256,8 +256,10 @@ test("the step line of a dungeon journey is flat on a floor and goes down at eac
 
 test("the dungeon config comes from the address, with defaults", () => {
   const d = { seed: 1, runs: 2000, choices: [600, 2000] };
-  assert.deepEqual(model.dungeonConfig("?seed=42&runs=600", d), { seed: 42, runs: 600 });
-  assert.deepEqual(model.dungeonConfig("?seed=x&runs=7", d), { seed: 1, runs: 2000 });
+  assert.deepEqual(model.dungeonConfig("?seed=42&runs=600", d), { seed: 42, runs: 600, forks: true });
+  assert.deepEqual(model.dungeonConfig("?seed=x&runs=7&forks=0", d), { seed: 1, runs: 2000, forks: false });
+  const reach = model.dungeonReach({ floors: 3, nodes: [{ journey: { floor: 1 } }, { journey: { floor: 3 } }, { journey: { floor: 2 } }] });
+  assert.deepEqual(reach, [3, 2, 1]);
 });
 
 test("the path of a dungeon timeline covers its draws, leg after leg, each fork with its cause", () => {

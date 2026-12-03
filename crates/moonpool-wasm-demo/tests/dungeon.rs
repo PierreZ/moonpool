@@ -4,7 +4,8 @@
 //! so the tree here is the tree the browser draws. These tests check that
 //! the tree and the journeys fit together for any seed, and write the
 //! recorded exploration of the page in `website/site/src/runs/dungeon.json`,
-//! with the replay of its farthest timeline in `dungeon-timeline.json`.
+//! with the replay of its farthest timeline in `dungeon-timeline.json`, and
+//! the same number of runs with no explorer in `dungeon-seeds.json`.
 
 use std::fs;
 use std::path::PathBuf;
@@ -107,6 +108,40 @@ fn a_timeline_replays_from_its_recipe() {
 }
 
 #[test]
+fn without_forks_each_run_is_its_own_seed() {
+    for seed in SEEDS {
+        let plain = ExploreConfig {
+            forks: false,
+            ..small(seed)
+        };
+        let runs = explore(&plain).expect("valid config");
+        assert_eq!(runs.nodes.len(), 150, "seed {seed}: one node per run");
+        assert_eq!(runs.totals.expansions, 0, "seed {seed}: nothing forks");
+        for (i, node) in runs.nodes.iter().enumerate() {
+            assert!(node.parent.is_none() && node.fork.is_none() && node.fork_at.is_none());
+            assert_eq!(node.seed, seed + i as u64, "seed {seed}: run {i}");
+            assert_eq!(
+                node.failed,
+                node.journey.floor == runs.floors,
+                "seed {seed}: run {i} fails when it reaches the treasure"
+            );
+        }
+        // The first run is the root timeline of the exploration of that seed.
+        let tree = explore(&small(seed)).expect("valid config");
+        assert_eq!(runs.nodes[0].journey, tree.nodes[0].journey, "seed {seed}");
+        assert!(tree.nodes.iter().all(|n| n.seed == seed));
+        // A run replays from its own seed, with no recipe.
+        let last = &runs.nodes[149];
+        let again = timeline(&ExploreConfig {
+            seed: last.seed,
+            ..plain.clone()
+        })
+        .expect("a seed replays");
+        assert_eq!(again.journey, last.journey, "seed {seed}: run 149");
+    }
+}
+
+#[test]
 fn a_bad_config_is_refused() {
     for runs in [0, 20_001] {
         let refused = explore(&ExploreConfig {
@@ -170,10 +205,18 @@ fn the_page_exploration_is_recorded() {
     assert_eq!(replay.journey, tree.nodes[index].journey);
     let fresh = serde_json::to_string(&tree).expect("a tree serializes") + "\n";
     let best = serde_json::json!({ "index": index, "timeline": replay }).to_string() + "\n";
-    // Both files, so one run of the test writes all that was stale.
+    // The same number of runs with no explorer: the page compares the two.
+    let plain = explore(&ExploreConfig {
+        forks: false,
+        ..page()
+    })
+    .expect("valid config");
+    let seeds = serde_json::to_string(&plain).expect("the runs serialize") + "\n";
+    // Every file, so one run of the test writes all that was stale.
     let stale = [
         record("dungeon.json", &fresh),
         record("dungeon-timeline.json", &best),
+        record("dungeon-seeds.json", &seeds),
     ];
     assert!(
         !stale.contains(&true),

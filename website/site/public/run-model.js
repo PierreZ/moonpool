@@ -436,7 +436,18 @@ export function dungeonFigures(tree) {
   };
 }
 
-/** The dungeon page's config from the address: `seed` and `runs`. */
+/**
+ * How many runs of a tree reach each floor: entry `k` is the count for floor
+ * `k + 1`. A fork starts on the floor where its parent was at the fork.
+ */
+export function dungeonReach(tree) {
+  return Array.from({ length: tree.floors }, (_, k) => tree.nodes.filter((n) => n.journey.floor > k).length);
+}
+
+/**
+ * The dungeon page's config from the address: `seed`, `runs`, and `forks=0`
+ * for the same runs as plain seeds, with no explorer.
+ */
 export function dungeonConfig(search, defaults) {
   const p = new URLSearchParams(search);
   const seed = seedFrom(search);
@@ -444,6 +455,7 @@ export function dungeonConfig(search, defaults) {
   return {
     seed: seed === null ? defaults.seed : seed,
     runs: defaults.choices.includes(runs) ? runs : defaults.runs,
+    forks: p.get("forks") !== "0",
   };
 }
 
