@@ -338,8 +338,10 @@ Most code depends only on `moonpool`, the facade.
 
 ### Extras
 
-These crates are built on moonpool or work beside it. They are not the
-simulator: a simulation does not need them.
+These crates are not the simulator. They are libraries and adapters built
+on the providers or beside them. `moonpool-sim` uses `moonpool-tla` to write
+a run as a TLA+ trace; you need TLC only when you check a run against a
+specification.
 
 | Crate | Purpose | Published |
 |-------|---------|-----------|

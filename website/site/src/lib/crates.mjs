@@ -87,7 +87,7 @@ export function crateEntries(rows, notes = CRATE_NOTES) {
   const missing = names.filter((n) => !notes[n]);
   const extra = Object.keys(notes).filter((n) => !names.includes(n));
   if (missing.length || extra.length) {
-    throw new Error(`crates page: no note for [${missing}], a note for no crate [${extra}] (src/lib/crates.mjs)`);
+    throw new Error(`crate list: no note for [${missing}], a note for no crate [${extra}] (src/lib/crates.mjs)`);
   }
   return rows.map((r) => ({ ...r, ...notes[r.name] }));
 }

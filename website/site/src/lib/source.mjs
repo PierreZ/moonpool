@@ -48,12 +48,21 @@ export function moonpoolDocTest() {
  */
 export function readmeCrates(text) {
   const rows = [];
-  let group = "simulator";
+  let group = "";
   let inTable = false;
-  for (const line of text.split("\n")) {
-    if (/^#+ /.test(line)) group = /extras/i.test(line) ? "extras" : "simulator";
-    if (/^\|\s*Crate\s*\|\s*Purpose\s*\|\s*Published\s*\|/.test(line)) inTable = true;
-    else if (!line.startsWith("|")) inTable = false;
+  let heading = "";
+  let fenced = false;
+  for (const raw of text.split("\n")) {
+    const line = raw.trimEnd();
+    if (line.startsWith("```")) fenced = !fenced;
+    if (fenced) continue;
+    if (/^#+ /.test(line)) heading = line.replace(/^#+ /, "");
+    if (/^\|\s*Crate\s*\|\s*Purpose\s*\|\s*Published\s*\|/.test(line)) {
+      const known = { "The simulator": "simulator", Extras: "extras" }[heading];
+      if (!known) throw new Error(`README.md: a crate table under "${heading}"; the headings are "The simulator" and "Extras"`);
+      group = known;
+      inTable = true;
+    } else if (!line.startsWith("|")) inTable = false;
     else if (inTable && !/^\|[\s|:-]+\|$/.test(line)) {
       const cells = line.split("|").slice(1, -1).map((c) => c.trim());
       rows.push({ name: cells[0].replace(/`/g, ""), purpose: cells[1], published: cells[2] === "yes", group });

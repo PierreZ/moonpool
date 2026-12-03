@@ -1,13 +1,13 @@
 ---
 // The extras (Pierre, 2026-12-03): what is built on moonpool and is not the
-// simulator. An extra with a page in depth links to it; each one links to its
-// Guide chapter. The list of all the crates is a page of this section.
+// simulator. An extra with a page in depth links to it; the others link to
+// their Guide chapter. The list of all the crates is a page of this section.
 import Doc from "../../layouts/Doc.astro";
 import { url } from "../../nav";
 import { EXTRAS, EXTRA_KINDS } from "../../lib/extras.mjs";
 import { pathOf } from "../../lib/book.mjs";
 ---
-<Doc title="Extras" description="The crates that are built on moonpool or work beside it. They are not the simulator: a simulation does not need them." kicker="extras" section="extras/">
+<Doc title="Extras" description="The libraries and adapters that are built on the providers or beside them. They are not the simulator." kicker="extras" section="extras/">
   {EXTRA_KINDS.map((k) => (
     <>
       <h2>{k.name}</h2>

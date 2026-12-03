@@ -12,8 +12,8 @@ import { pathOf } from "../../../lib/book.mjs";
 const v = workspaceVersion();
 const crates = crateEntries(moonpoolReadmeCrates());
 const groups = [
-  { name: "The simulator", line: "What a simulation needs. Most code depends only on the facade.", list: crates.filter((c) => c.group === "simulator") },
-  { name: "Extras", line: "Built on moonpool or beside it. A simulation does not need them.", list: crates.filter((c) => c.group === "extras") },
+  { name: "The simulator", line: "The simulator, with its examples and its tools. Most code depends only on the facade.", list: crates.filter((c) => c.group === "simulator") },
+  { name: "Extras", line: "Libraries and adapters on the providers or beside them. They are not the simulator.", list: crates.filter((c) => c.group === "extras") },
 ];
 // `code` spans of the README table become <code>.
 const md = (s: string) =>

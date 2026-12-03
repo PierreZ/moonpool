@@ -1,6 +1,6 @@
 ---
 name: update-the-site
-description: Change the moonpool website (website/site/, an Astro app with The Sim Book in it as the Guide) - a page, the home run, a technique page, the playground, an extra page, the crates page, the mark and the icons, the Guide's sidebar or search, the design tokens, CI and deploy - and check it at 390 and 1280 px in light and dark. Use when touching website/, when a chapter link or SUMMARY.md change breaks the site build, or when a change moves a fact that a page reads from the code (the moonpool doc test, the README crate table, the Chaos variants, the engine's recorded runs).
+description: Change the moonpool website (website/site/, an Astro app with The Sim Book in it as the Guide) - a page, the home run, a technique page, the playground, an extra page, the crate list (/extras/crates/), the mark and the icons, the Guide's sidebar or search, the design tokens, CI and deploy - and check it at 390 and 1280 px in light and dark. Use when touching website/, when a chapter link or SUMMARY.md change breaks the site build, or when a change moves a fact that a page reads from the code (the moonpool doc test, the two README crate tables, the Chaos variants, the engine's recorded runs).
 ---
 
 # Update the site

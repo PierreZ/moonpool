@@ -113,6 +113,10 @@ test("readmeCrates takes the group of a row from the heading of its table", () =
   const rows = readmeCrates(`## Crates\n\n### The simulator\n\n${table("a")}\n### Extras\n\ntext\n\n${table("b")}\n## After\n\n| \`c\` | not a crate table | no |\n`);
   assert.deepEqual(rows.map((r) => [r.name, r.group]), [["a", "simulator"], ["b", "extras"]]);
   assert.throws(() => readmeCrates("no table"), /no crate table/);
+  assert.throws(() => readmeCrates(`### Add-ons\n\n${table("a")}`), /a crate table under "Add-ons"/);
+  // A separator row with a space after it, and a heading inside a code block.
+  const odd = readmeCrates("### Extras\n\n```sh\n# The simulator\n```\n\n| Crate | Purpose | Published |\n|--|--|--| \r\n| `b` | x | no |\n");
+  assert.deepEqual(odd.map((r) => [r.name, r.group]), [["b", "extras"]]);
 });
 
 test("every extra names a chapter of the Guide, and a crate of the extras table", () => {
@@ -123,10 +127,15 @@ test("every extra names a chapter of the Guide, and a crate of the extras table"
     assert.equal(rows.find((r) => r.name === e.crate)?.group, "extras", `${e.crate} is not in the Extras table of the README`);
     assert.ok(EXTRA_KINDS.some((k) => k.kind === e.kind), `${e.name}: kind ${e.kind}`);
   }
+  // The other direction: a published crate of the Extras table is on the extras page.
+  // `moonpool-rpc-derive` is a part of the entry of `moonpool-rpc`.
+  for (const r of rows.filter((r) => r.group === "extras" && r.published && r.name !== "moonpool-rpc-derive")) {
+    assert.ok(EXTRAS.some((e) => e.crate === r.name), `${r.name} has no entry in EXTRAS`);
+  }
 });
 
 test("crateEntries fails on a crate with no note", () => {
-  const rows = readmeCrates("| Crate | Purpose | Published |\n|--|--|--|\n| `new-crate` | x | yes |\n");
+  const rows = readmeCrates("### Extras\n\n| Crate | Purpose | Published |\n|--|--|--|\n| `new-crate` | x | yes |\n");
   assert.throws(() => crateEntries(rows, CRATE_NOTES), /no note for \[new-crate\]/);
 });
 
