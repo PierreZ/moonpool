@@ -220,7 +220,7 @@ test("the fault catalogue has each fault of the code, with its notes", async () 
 
 test("each extra is a crate of the Extras table of the README, with a chapter of the book", () => {
   assert.deepEqual(unknownExtras(), []);
-  assert.deepEqual(unknownExtras([{ name: "moonpool-rpc", group: "extras" }]), ["moonpool-journal", "moonpool-walk", "moonpool-tla"]);
+  assert.deepEqual(unknownExtras([{ name: "moonpool-rpc", group: "extras" }]), ["moonpool-journal", "moonpool-walk", "moonpool-tla", "moonpool-hyper"]);
   const files = chapters().map((c) => pathOf(c.file));
   EXTRAS.forEach((e, i) => {
     assert.ok(files.includes(e.chapter), e.chapter);

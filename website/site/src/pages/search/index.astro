@@ -1,6 +1,6 @@
 ---
 // Page 5 of the tour: how the code and the simulator search together for
-// the rare bug. Five tools, from the simplest; each line of code comes from a
+// the rare bug. First the rule that a bug breaks, then five tools, from the simplest; each line of code comes from a
 // file that CI compiles.
 import { Code } from "astro:components";
 import Lesson from "../../layouts/Lesson.astro";
@@ -10,6 +10,9 @@ import { excerpt, lineWith, moonpoolDocTest, repoFile } from "../../lib/source.m
 
 // The bank of the home page: a compiled file, so the samples cannot go stale.
 const transfer = repoFile("crates/moonpool-wasm-demo/src/transfer.rs");
+// The line that the bank writes when it pays, and the rule that reads it.
+const fact = excerpt(excerpt(transfer, "Self::append(&file, &mut ledger, request.transfer", '"transfer_applied"', 1).split("\n").slice(1).join("\n"), "tracing::info!(", ");");
+const always = lineWith(transfer, "assert_always!(once");
 const sometimes = lineWith(transfer, "a transfer needs a second try");
 const buggify = excerpt(transfer, "if buggify!()", "}");
 const hint = excerpt(transfer, "The record is in the page cache", "sync_all()");
@@ -19,6 +22,15 @@ const swarm = lineWith(moonpoolDocTest(), "ChaosMode::Swarm");
   <p class="lede">A rare bug needs three accidents in one run. Random seeds almost never get all three. Thus your
     code and the simulator work together.</p>
   <ol class="beats">
+    <li>
+      <h2>Say what must always be true.</h2>
+      <p>A search needs a target. The bank writes one line each time it pays, the same line that you read in
+        production.</p>
+      <Code theme="css-variables" lang="rust" code={fact} />
+      <p>An invariant reads these lines after each step of the simulation. The run that breaks the rule fails,
+        and the report gives its seed.</p>
+      <Code theme="css-variables" lang="rust" code={always} />
+    </li>
     <li>
       <h2>Say what must happen.</h2>
       <p><code>assert_sometimes!</code> marks a moment that a good test reaches. If no run reaches it, the report

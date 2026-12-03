@@ -5,13 +5,13 @@ import Base from "../../layouts/Base.astro";
 import { url } from "../../nav";
 import { EXTRAS } from "../../lib/extras.mjs";
 ---
-<Base title="Extras" description="Four libraries beside the simulator: typed RPC, a journal, a random walk, a check of a run against a TLA+ spec." section="extras/">
+<Base title="Extras" description="Five libraries beside the simulator: typed RPC, a journal, a random walk, a check of a run against a TLA+ spec, an adapter for hyper." section="extras/">
   <div class="page lesson">
     <div class="titleblock">
       <div class="kicker label">Extras</div>
-      <h1>Four libraries beside the simulator.</h1>
+      <h1>Five libraries beside the simulator.</h1>
       <p class="lede">You do not need these to simulate your system. The RPC and the journal are written on the
-        providers, so they run in production and in simulation. The walk and the TLA+ check need no simulator. Each
+        providers, so they run in production and in simulation. The hyper adapter does the same for tonic and axum. The walk and the TLA+ check need no simulator. Each
         one solves a problem that you will meet.</p>
     </div>
     <ul class="cards">

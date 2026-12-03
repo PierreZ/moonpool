@@ -1,0 +1,46 @@
+---
+// Extras, the hyper adapter: hyper asks its user for a runtime, and this
+// crate gives it the providers. The code is the doc test of the crate.
+import { Code } from "astro:components";
+import Extra from "../../../layouts/Extra.astro";
+import Hooks from "../../../components/figures/Hooks.astro";
+import { crateDocTest, excerpt, repoFile } from "../../../lib/source.mjs";
+
+const test = crateDocTest(repoFile("crates/moonpool-hyper/src/lib.rs"));
+const serve = excerpt(test, "pub async fn serve<P: Providers>", ".detach();", 2);
+const channel = excerpt(test, "pub fn channel<P: Providers>", "ReconnectingChannel::new", 1);
+---
+<Extra path="extras/hyper/" description="hyper 1.x on the provider traits: tonic gRPC, axum and plain hyper run on Tokio in production and on the simulated network in a test.">
+  <p class="lede">Your service speaks gRPC or HTTP. You do not want to write it again to simulate it. You do not
+    have to: hyper lets its user bring the runtime.</p>
+  <Hooks />
+  <ol class="beats">
+    <li>
+      <h2>hyper asks for three things.</h2>
+      <p>A way to start a task, a clock, and a stream of bytes. In production, each one comes from Tokio. This
+        crate gives the three from the providers, so the simulator owns them in a test.</p>
+    </li>
+    <li>
+      <h2>The server: one call for each connection.</h2>
+      <p>The service is a tower service: a server that tonic generates, an axum router, or your own.</p>
+      <Code theme="css-variables" lang="rust" code={serve} />
+    </li>
+    <li>
+      <h2>The client: one channel that connects again.</h2>
+      <p>It dials at the first request, and connects again with a backoff after a loss. A tonic client takes it
+        as its transport.</p>
+      <Code theme="css-variables" lang="rust" code={channel} />
+    </li>
+    <li>
+      <h2>Then the faults are real.</h2>
+      <p>The keepalive pings read the simulated clock. A partition, a reboot or a slow link hits your HTTP/2
+        connections as it hits them in production, and the seed replays it.</p>
+    </li>
+  </ol>
+  <aside class="limits">
+    <h2>What it does not do</h2>
+    <p>The server and the channel are HTTP/2 only. The channel does not send a request again after a loss: only
+      your code knows if that is safe. <code>tonic::transport::Channel</code> does not run in a simulation,
+      because it starts its tasks on Tokio; use this channel in its place.</p>
+  </aside>
+</Extra>
