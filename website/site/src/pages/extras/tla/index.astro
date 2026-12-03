@@ -1,0 +1,49 @@
+---
+// Extras, the TLA+ check: the events of a run, followed by TLC on a spec.
+// The spec, the trace spec and the code are the counter of the tests of the
+// crate (crates/moonpool-tla/tests/), which CI runs with TLC.
+import { Code } from "astro:components";
+import Extra from "../../../layouts/Extra.astro";
+import Follow from "../../../components/figures/Follow.astro";
+import { excerpt, repoFile } from "../../../lib/source.mjs";
+
+const spec = excerpt(repoFile("crates/moonpool-tla/tests/counter/Counter.tla"), "VARIABLE x", "Inc ==");
+const step = excerpt(repoFile("crates/moonpool-tla/tests/counter/CounterTrace.tla"), "e == Trace[l]", "TraceNext ==");
+const test = repoFile("crates/moonpool-tla/tests/tlc.rs");
+const record = excerpt(test, "let mut trace = Trace::new();", "    }");
+const verdict = excerpt(test, "let verdict = check().check(&incs(&[1, 2, 4, 5]))", "assert!(rejection.state");
+---
+<Extra path="extras/tla/" description="Model-based trace checking: a run of the real code writes its events, and TLC says if your TLA+ spec allows them.">
+  <p class="lede">You wrote a TLA+ spec, and TLC checked it. But that is a check of the spec, not of your code.
+    This check takes one run of the real code and asks TLC a smaller question: is this run a behaviour of the spec?</p>
+  <Follow />
+  <ol class="beats">
+    <li>
+      <h2>The spec says what can happen.</h2>
+      <p>A counter that goes up by one. This is the full spec of the example.</p>
+      <Code theme="css-variables" lang="text" code={spec} />
+    </li>
+    <li>
+      <h2>The run writes its events.</h2>
+      <p>An event has a name and fields. In a simulation, the events are the <code>tracing</code> lines that the
+        code has already: the simulator keeps them in one order.</p>
+      <Code theme="css-variables" lang="rust" code={record} />
+    </li>
+    <li>
+      <h2>A small trace spec joins the two.</h2>
+      <p>You write it one time: for each event name, the step of the spec that it must be.</p>
+      <Code theme="css-variables" lang="text" code={step} />
+    </li>
+    <li>
+      <h2>TLC follows the events, one by one.</h2>
+      <p>A run that jumps from 2 to 4 is rejected at that event, with the state of the model before it. In a
+        simulation, a rejected run is a seed: run it again.</p>
+      <Code theme="css-variables" lang="rust" code={verdict} />
+    </li>
+  </ol>
+  <aside class="limits">
+    <h2>What it does not do</h2>
+    <p>It checks the runs that you give it, not all the behaviours of your code. It needs TLC, thus Java, on the
+      machine. A long run is checked in chunks while it goes on (<code>TraceCheck::live</code>).</p>
+  </aside>
+</Extra>
