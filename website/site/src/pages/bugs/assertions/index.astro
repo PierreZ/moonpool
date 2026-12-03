@@ -14,6 +14,9 @@ const checks = constList(register, "CHECKS");
 const damaged = excerpt(register, "let Some(request) = Frame::decode(&bytes) else {", "continue;", 1);
 const always = lineWith(register, "assert_always!(");
 const sometimes = lineWith(register, "assert_sometimes!(oldest < seen");
+import { count, numbers } from "../../../lib/numbers.mjs";
+const failed = ["none", "all", "swarm"].reduce((n, name) => n + numbers(name).failed, 0);
+const sets = [["no chaos surface", numbers("none")], ["every family", numbers("all")], ["swarm", numbers("swarm")]] as const;
 ---
 <Technique
   title="Assertions that must fire"
@@ -30,7 +33,7 @@ const sometimes = lineWith(register, "assert_sometimes!(oldest < seen");
     reply, the read that sees two versions, the check of a damaged frame: if no run reached them, they are
     not tested. A green run cannot tell you this.</p>
 
-  <h2>The technique</h2>
+  <h2>What moonpool does</h2>
   <p>Two kinds of assertions. <code>assert_always!</code> is an invariant: it must hold each time, and one
     failure fails the seed. <code>assert_sometimes!</code> and <code>assert_reachable!</code> are coverage:
     each one must fire in at least one seed of the run. The runner counts them across the seeds.</p>
@@ -39,7 +42,7 @@ const sometimes = lineWith(register, "assert_sometimes!(oldest < seen");
     1000 seeds). An assertion that never fired is in the report (<code>coverage_violations</code>), and the
     run fails. A run that hits the cap before the coverage is stable fails too.</p>
 
-  <h2>The live run</h2>
+  <h2>See it</h2>
   <p>The register has {checks.length} coverage checks. This run removes the <code>bit_flip</code> network
     family, so no frame is ever damaged: one check can never fire. The checks turn green at their first
     hit; the last one stays red, and the run stops at its cap of {coverage.config.max_seeds} seeds and
@@ -61,6 +64,22 @@ const sometimes = lineWith(register, "assert_sometimes!(oldest < seen");
   </div>
   <script is:inline type="application/json" id="coverage" set:html={JSON.stringify(coverage).replace(/</g, "\\u003c")} />
 
+  <h2>The numbers</h2>
+  <p>For each coverage check of the register, the seeds that hit it, over the same {sets[0][1].seeds} seeds:</p>
+  <div class="table-wrap">
+    <table class="reach numbers">
+      <thead><tr><th>check</th>{sets.map(([label]) => <th>{label}</th>)}</tr></thead>
+      <tbody>
+        {sets[0][1].checks.map(([check]: [string, number], i: number) => (
+          <tr><td>{check}</td>{sets.map(([, n]) => <td class={n.checks[i][1] === 0 ? "none" : undefined}>{n.checks[i][1]}</td>)}</tr>
+        ))}
+        <tr><td>checks reached</td>{sets.map(([, n]) => <td>{n.checks_hit} of {n.checks.length}</td>)}</tr>
+      </tbody>
+    </table>
+  </div>
+  <p>{failed === 0 ? "No seed of these columns failed." : `${failed} runs of these columns failed.`}{" "}
+    Only the count of checks says which column reached a damaged frame or a boot from a disk: a check with 0
+    is a case that no seed reached.</p>
   <h2>The code</h2>
   <p>The check that no seed reaches here. Only a flipped bit makes a frame fail its check word:</p>
   <Code theme="css-variables" lang="rust" code={damaged} />

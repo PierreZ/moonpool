@@ -15,6 +15,7 @@ in issue #414 (website makeover).
 ```bash
 nix develop --command website/site/scripts/build-wasm-demo.sh   # the wasm demo, once
 nix develop --command cargo test -p moonpool-wasm-demo --test site_runs
+nix develop --command cargo nextest run -p moonpool-wasm-demo --test site_numbers
 nix develop --command scripts/check-site-wasm.sh 1 7 42 256   # native = wasm32
 nix develop --command bash -c 'cd website/site && npm ci && npm test && npm run build'
 ```
@@ -24,7 +25,8 @@ the site, on an old book address that no longer answers, on a link to the
 site in a README or a `Cargo.toml` that has no page, on a crate of the two README
 tables ("The simulator", "Extras") with no entry in `src/lib/crates.mjs`, and on a marker or a doc section
 that a page reads from the code and that is gone. `site_runs` fails once when the recorded runs of a page
-were stale, and writes them again: commit `src/runs/*.json`.
+were stale, and writes them again: commit `src/runs/*.json`. `site_numbers` does the same for the numbers of
+the pages: commit `src/runs/numbers/*.json`.
 
 ## A live run on a new page
 
@@ -47,8 +49,11 @@ named for a technique or a fault family, never for an example.
 1. Add the page to its section in `SECTIONS` in `src/lib/sections.mjs` with
    its `path`; the home page, the section index and the pager read that list.
 2. Write `src/pages/<section>/<name>/index.astro` on
-   `src/layouts/Technique.astro`: the problem, the technique, the live run
-   (above), the code, the chapters. Read each code sample and each
+   `src/layouts/Technique.astro`, with the five parts in this order: "The
+   problem", "What moonpool does", "See it" (the live run, above, with a
+   switch for the same seed with and without the subject), "The numbers"
+   (recorded by `tests/site_numbers.rs`, read with `src/lib/numbers.mjs`),
+   "The code". The layout adds the chapters. Read each code sample and each
    name from the files (`excerpt`, `lineWith`, `constNames` of
    `src/lib/source.mjs`), never copy it.
 3. Put the page's script in `public/<name>.js` and add its row to the table

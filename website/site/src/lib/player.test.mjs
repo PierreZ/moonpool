@@ -278,3 +278,18 @@ test("the path of a dungeon timeline covers its draws, leg after leg, each fork 
   assert.deepEqual(floors, [...floors].sort((a, b) => a - b), "the path only goes down");
   assert.equal(Math.max(1, ...floors), f.floor);
 });
+
+test("the with-and-without switch patches a config and puts the first values back", () => {
+  const config = { seed: 6, bug: true, chaos: { network: true, storage: false, reboots: true } };
+  const off = { chaos: { reboots: false } };
+  const without = model.withPatch(config, off);
+  assert.deepEqual(without, { seed: 6, bug: true, chaos: { network: true, storage: false, reboots: false } });
+  assert.equal(model.hasPatch(without, off), true);
+  assert.equal(model.hasPatch(config, off), false);
+  // Back to the values of the first config, with the seed the reader chose.
+  const back = model.withPatch({ ...without, seed: 9 }, model.patchFrom(config, off));
+  assert.deepEqual(back, { ...config, seed: 9 });
+  assert.deepEqual(model.withPatch(config, { bug: false }).bug, false);
+  assert.deepEqual(model.patchFrom(config, { bug: false }), { bug: true });
+  assert.equal(config.chaos.reboots, true, "the first config is not changed");
+});

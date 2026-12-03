@@ -11,7 +11,7 @@ const [recorded] = JSON.parse(document.getElementById("runs").textContent);
 const root = document.getElementById("run");
 const table = document.getElementById("reboot-table");
 const out = document.getElementById("reboot-out");
-const player = mount(root, recorded, { label: "replicated register · reboots and wipes" });
+const player = mount(root, recorded, { label: "replicated register · reboots and wipes", without: { name: "reboots", off: { chaos: { reboots: false } } } });
 
 function cell(text, cls) {
   const td = document.createElement("td");

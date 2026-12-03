@@ -18,7 +18,7 @@ The site presents moonpool as an engineering tool. The book is its manual.
 | Path | Source | Job |
 |---|---|---|
 | `/` | `src/pages/index.astro`, `public/home.js` | sells the tool: a hero with a live run, what you get, timeline exploration (`DungeonChart.astro`), a test, your code and the providers, the techniques, used by paros |
-| `/simulation/`, `/faults/`, `/bugs/` | `src/lib/sections.mjs`, `src/components/SectionIndex.astro`, `src/layouts/Technique.astro`, `src/pages/<section>/` | the three sections (Simulation, Faults, Bug finding): an index per section, and one page per technique with the problem, the technique, the live run, the code, the chapters. The layout finds the section of a page from its address (`placeOf`) and gives it the pager of its section |
+| `/simulation/`, `/faults/`, `/bugs/` | `src/lib/sections.mjs`, `src/components/SectionIndex.astro`, `src/layouts/Technique.astro`, `src/pages/<section>/` | the three sections (Simulation, Faults, Bug finding): an index per section, and one page per technique with five parts (the problem, what moonpool does, the live run with its switch, the numbers, the code), then the chapters. The layout finds the section of a page from its address (`placeOf`) and gives it the pager of its section |
 | `/playground/` | `src/pages/playground/index.astro`, `public/playground.js` | the full config in the address (`playConfig` / `playQuery` of `public/run-model.js`), Run, Hunt (seeds one after the other in the worker, stoppable), Replay, the report |
 | `/faults/` | `src/pages/faults/index.astro`, `src/components/FaultCatalogue.astro`, `src/lib/faults.mjs` | the fault catalogue: one entry per variant of `NetworkFault`, `StorageFault` and `RebootKind`, read from the code. What a family does comes from the table of `book/src/appendix/04-fault-reference.md` (or the doc comment of a `RebootKind` variant); `NOTES` of `faults.mjs` holds, by hand, the real failure it models and the bug it finds. A variant with no row or no note fails the build. A network family links to `/faults/network/?only=<name>`, which runs it alone (`public/network.js`) |
 | `/bugs/exploration/` | `src/pages/bugs/exploration/index.astro`, `public/dungeon.js`, `src/components/DungeonChart.astro` | timeline exploration, the technique first (the problem, the fork at a discovery, the recipe), then the explorer on the dungeon of the exploration example as its live example, in the browser (the engine's `explore` and `timeline` exports, `src/explore.rs`): every timeline on one chart (draws to the right, floors up), the path of the selected timeline (the farthest by default: each fork numbered on the chart, with the discovery that caused it, `dungeonPath` of `public/run-model.js`), a replay of the search, and the floor maps of the selected timeline with the player's path. The recorded exploration is `src/runs/dungeon.json` and the replay of its farthest timeline `src/runs/dungeon-timeline.json` (`tests/dungeon.rs`), so the page is complete before the wasm loads. The mode "seeds only" (`forks: false` of the engine's `ExploreConfig`, `?forks=0`) runs the same count of runs as plain seeds, with no explorer; "The numbers" counts the runs that reach each floor in the two recorded modes (`dungeonReach`, `src/runs/dungeon-seeds.json`). It is named for the technique and not for the example (Pierre, 2026-12-03: "show the technology, not the demo"); its first address `/playground/dungeon/` redirects (`REDIRECTS` of `scripts/redirects.mjs`). `DungeonChart.astro` draws the recorded exploration at build time, with no script: the home page shows it |
@@ -102,6 +102,26 @@ small system of the site (a replicated register) and returns the run as JSON
   for it and `src/lib/player.test.mjs` tests that part.
 - `tests/site_runs.rs` writes the recorded runs of each page in `src/runs/`
   (one file per page) and fails when a file was stale: commit it.
+- `tests/site_numbers.rs` writes the numbers of the pages in
+  `src/runs/numbers/`: seeds 1 to 100 of the register under each set of chaos
+  surfaces, with and without the planted bug (fault events, replies dropped,
+  seeds that found the bug, coverage checks reached), the hints, and seeds
+  run two times. A fault event is each event of the simulator's chaos, a
+  heal and a restart too, so it is not a count of damage. The `buggify!` of
+  the register stays on in each row, the row "none" too. The switch of a
+  page gives another run (the seed makes other choices), not the same run
+  less one fault: a page never says that the rest of the run stays the same. `src/lib/numbers.mjs` reads a file, `src/components/Numbers.astro`
+  draws the rows of a fault page. No figure of a page is typed by hand, and a
+  sentence that compares two figures must stay true when they change: give
+  the two figures, not "more" or "less".
+- Each page of a section has the same five parts, in this order: "The
+  problem", "What moonpool does", "See it", "The numbers", "The code"
+  (`src/layouts/Technique.astro` adds "The chapters"). "See it" has a switch
+  that plays the same seed with and without the subject of the page: the
+  `without` option of the player (`{ name, off }`, `withPatch` in
+  `public/run-model.js`), or the page's own switch (the families of the
+  network page, `bit_flip` of the assertions page, the seeds-only mode of
+  exploration, the second seed of determinism).
 - `scripts/check-site-wasm.sh` (repository root) proves that one config gives
   the same JSON natively and on wasm32. CI runs it.
 
@@ -171,4 +191,4 @@ back to the page.
 
 ASD-STE100 Simplified Technical English for the new pages. Name a symbol only
 if it exists in the code. A code sample comes from a file that CI compiles. No
-bench figures and no performance numbers.
+bench figures and no performance numbers: the numbers of a page count seeds, faults and checks, never time.

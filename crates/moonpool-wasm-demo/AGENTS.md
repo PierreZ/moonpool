@@ -11,6 +11,10 @@ wasm32-unknown-unknown` then `wasm-bindgen` to generate the JS glue.
 - `tests/site_runs.rs` records the runs of each page in
   `website/site/src/runs/`. A change to what a run does makes that test fail
   once and write the files again: commit them.
+- `tests/site_numbers.rs` records the numbers of the pages in
+  `website/site/src/runs/numbers/` in the same way, one test per file: the
+  same 100 seeds under each set of chaos surfaces. It records what the seeds
+  do and asserts no figure; it asserts only that one seed gives one print.
 - `scripts/check-site-wasm.sh <seed>...` (repository root) proves that one
   config gives the same JSON natively (`--bin site-run`) and on wasm32 under
   node.

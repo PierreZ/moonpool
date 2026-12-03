@@ -48,6 +48,11 @@ export class Player {
    *   seedField: show the seed field and "run again" (default true)
    *   address: keep the seed in the address, `?seed=` (default true)
    *   logOpen: open the list of events (default false)
+   *   without: the "with and without" switch of the page, `{ name, off }`:
+   *     `name` is what the switch takes away ("reboots"), `off` the part of
+   *     the config that takes it away (`{ chaos: { reboots: false } }`). The
+   *     same seed runs again with it or without it. The address keeps the
+   *     seed only: a reload shows the run with it.
    */
   constructor(root, opts) {
     this.root = root;
@@ -128,6 +133,20 @@ export class Player {
         ctl.append(form);
         btn("Run again", "Run this seed again", () => this.runLive(this.run.config));
       }
+      if (this.opts.without) {
+        const w = this.opts.without;
+        ctl.append(html("span", { class: "sep", "aria-hidden": "true" }));
+        const group = html("span", { class: "with-without", role: "group", "aria-label": "The same seed, with or without " + w.name });
+        const side = (off) => {
+          const b = html("button", { class: "btn small", type: "button", "aria-pressed": "false" }, (off ? "without " : "with ") + w.name);
+          b.addEventListener("click", () => this.runLive(model.withPatch(this.run.config, off ? w.off : model.patchFrom(this.opts.run.config, w.off))));
+          group.append(b);
+          return b;
+        };
+        this.withBtn = side(false);
+        this.withoutBtn = side(true);
+        ctl.append(group);
+      }
       r.append(ctl);
     }
 
@@ -164,8 +183,14 @@ export class Player {
 
     this.title.innerHTML = "";
     this.title.append("seed ", html("b", {}, String(run.config.seed)), " · " + (this.opts.label || run.config.scenario));
+    if (this.opts.without && model.hasPatch(run.config, this.opts.without.off)) this.title.append(" · without " + this.opts.without.name);
     this.badge.textContent = info.source === "live" ? "live, in your browser" : "recorded run";
     if (this.seedInput) this.seedInput.value = String(run.config.seed);
+    if (this.opts.without) {
+      const off = model.hasPatch(run.config, this.opts.without.off);
+      this.withBtn.setAttribute("aria-pressed", String(!off));
+      this.withoutBtn.setAttribute("aria-pressed", String(off));
+    }
 
     const f = model.figures(run);
     this.stats.replaceChildren(

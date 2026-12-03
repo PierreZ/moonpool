@@ -517,3 +517,30 @@ export function dungeonSteps(journey, from, to) {
   pts.push([to, f]);
   return pts;
 }
+
+// ---- the "with and without" switch of a page ----
+// A patch is a part of a config: `{ chaos: { reboots: false } }` or
+// `{ bug: false }`. One level of nesting, as the config has.
+
+const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+
+/** The config with the patch on it. */
+export function withPatch(config, patch) {
+  const out = { ...config };
+  for (const [k, v] of Object.entries(patch)) out[k] = isObject(v) ? { ...config[k], ...v } : v;
+  return out;
+}
+
+/** The same keys as `patch`, with the values that `config` has: the patch that puts them back. */
+export function patchFrom(config, patch) {
+  const out = {};
+  for (const [k, v] of Object.entries(patch)) {
+    out[k] = isObject(v) ? Object.fromEntries(Object.keys(v).map((kk) => [kk, (config[k] ?? {})[kk]])) : config[k];
+  }
+  return out;
+}
+
+/** True when the config already has each value of the patch. */
+export function hasPatch(config, patch) {
+  return JSON.stringify(patchFrom(config, patch)) === JSON.stringify(patch);
+}
