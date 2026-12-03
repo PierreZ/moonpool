@@ -35,6 +35,13 @@ slow-timeout = { period = "10s", terminate-after = 6 }
 filter = 'package(moonpool-wasm-demo) and binary(strike)'
 slow-timeout = { period = "10s", terminate-after = 6 }
 
+# The tree of timelines of the site explores seeds of the transfer and runs
+# each timeline again from its recipe: about 4 s in the debug profile
+# locally. A wider budget for that binary, still far short of a genuine hang.
+[[profile.default.overrides]]
+filter = 'package(moonpool-wasm-demo) and binary(forks)'
+slow-timeout = { period = "10s", terminate-after = 6 }
+
 # The storage fault-mask test writes 400 blocks on a simulated disk for each
 # of 24 seeds: about 2.6s in the debug profile locally, and past the 10s kill
 # on a loaded CI runner (its stack, sampled at 8s, was still landing writes,

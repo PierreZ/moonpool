@@ -1,0 +1,32 @@
+---
+// A real tree, not a drawing of one: the explorer on the transfer of money,
+// recorded by crates/moonpool-wasm-demo/tests/forks.rs. public/forks.js runs
+// the next seed in the browser and plays the timeline of the bug.
+import tree from "../../runs/forks.json";
+import { url } from "../../nav";
+import { forksLabel, forksPath, forksSay, forksSvg } from "../../../public/forks-model.js";
+
+const svg = forksSvg(tree);
+const path = forksPath(tree);
+const bug = tree.bug === null ? null : tree.lines[tree.bug];
+---
+<div data-forks>
+<figure class="fig forks">
+  <p class="forks-say" data-forks-say aria-live="polite">{forksSay(tree)}</p>
+  <svg viewBox={`0 0 ${svg.width} ${svg.height}`} role="img" aria-label={forksLabel(tree)} data-forks-svg set:html={svg.body} />
+  <ol class="forks-path" data-forks-path>
+    {path.slice(1).map((p) => (
+      <li>Draw {p.forkAt}{p.cause && <>: <q>{p.cause}</q></>}. A new timeline starts here with seed <code>{p.seed}</code>.{p.failed && <strong> It has the bug.</strong>}</li>
+    ))}
+  </ol>
+  <p class="forks-recipe" data-forks-recipe hidden={!bug}>The timeline of the bug, as text: <code data-forks-text>{bug?.recipe}</code></p>
+  <p class="forks-acts">
+    <button class="btn small" type="button" data-forks-play hidden>▶ Replay the bug</button>
+    <button class="btn small" type="button" data-forks-next hidden>Explore another seed</button>
+  </p>
+  <figcaption>Each line is a timeline of the transfer of money. A new timeline keeps the past of its parent and takes a new seed.</figcaption>
+  <script is:inline type="application/json" data-forks-tree set:html={JSON.stringify(tree).replace(/</g, "\\u003c")} />
+</figure>
+<div class="forks-run" data-forks-run></div>
+</div>
+<script is:inline type="module" src={url("forks.js")}></script>

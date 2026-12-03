@@ -19,7 +19,7 @@ where other libraries hide it.
 | Path | Source | Job |
 |---|---|---|
 | `/` | `src/pages/index.astro`, `src/components/TransferRun.astro`, `public/transfer.js` | one sentence, one run (a transfer of money that is paid two times, with the bug and fixed, any seed live), one card per feature (each goes to the page that explains it), who moonpool is for with the comparison with madsim and turmoil, the first test |
-| `/simulation/`, `/how-it-works/`, `/providers/`, `/fakes/`, `/search/` | `src/lib/tour.mjs`, `src/layouts/Lesson.astro`, `src/pages/<name>/index.astro` | the tour: five pages in order, each answers one question, which is its title. What simulation is; everything is a wait and the clock jumps; the providers; your own fake; how the code guides the search |
+| `/simulation/`, `/how-it-works/`, `/providers/`, `/fakes/`, `/search/` | `src/lib/tour.mjs`, `src/layouts/Lesson.astro`, `src/pages/<name>/index.astro` | the tour: five pages in order, each answers one question, which is its title. What simulation is; everything is a wait and the clock jumps; the providers; your own fake; how the code guides the search. The last beat of `/search/` is a real tree of timelines of the transfer (`src/components/figures/Forks.astro`, `public/forks.js`, `public/forks-model.js`): recorded first (`src/runs/forks.json`, written by `tests/forks.rs`), then the engine's `forks` export explores another seed and `run` replays the timeline of the bug from its recipe |
 | `/search/dungeon/` | `src/pages/search/dungeon/index.astro`, `public/dungeon.js` | the explorer on the dungeon of the exploration example, in the browser (the engine's `explore` and `timeline` exports): every timeline on one chart, the path of the selected one, its floor maps, and the same count of runs with and without the explorer. Recorded first (`src/runs/dungeon*.json`, written by `tests/dungeon.rs`). Pierre asked to keep it (2026-12-03): it is the one page that an example names |
 | `/faults/` | `src/pages/faults/index.astro`, `src/components/FaultCatalogue.astro`, `src/lib/faults.mjs` | every fault, one card each, in four groups (network, disk, machines, time and CPU): the real failure it models and the bug it finds; on the cards of the faults that the transfer can show, a live run where the fault strikes (`public/strike.js`) |
 | `/extras/`, `/extras/rpc/`, `/extras/journal/`, `/extras/walk/` | `src/lib/extras.mjs`, `src/layouts/Extra.astro`, `src/pages/extras/` | the extras (Pierre, 2026-12-03): three crates beside the simulator (the RPC and the journal on the providers, the walk with no simulator). One card each on the index, then one page each. A page has the address of its crate and the title of its question; it has one drawing, the code of the doc test of the crate, its limits, and the link to its chapter. A crate that leaves the "Extras" table of the README fails the build |
@@ -128,7 +128,7 @@ Web Worker), `public/player.js` (the one player) and `public/run-model.js`
 run first (`src/runs/`, written by a Rust test, never by hand), so it is
 complete before the wasm loads. With "reduce motion" on, nothing plays alone.
 `/embed/transfer.html` uses the player, the home page `public/transfer.js`,
-and `/search/dungeon/` its own script (`public/dungeon.js`). The seed of a
+`/search/` the tree of timelines (`public/forks.js`), and `/search/dungeon/` its own script (`public/dungeon.js`). The seed of a
 recorded run is never typed: the Rust test searches the first seed whose run
 tells the story of the page.
 

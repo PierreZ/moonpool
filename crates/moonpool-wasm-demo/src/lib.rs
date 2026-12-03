@@ -55,6 +55,7 @@ pub mod coverage;
 pub mod dungeon;
 pub mod engine;
 pub mod explore;
+pub mod forks;
 pub mod strike;
 pub mod transfer;
 
@@ -92,6 +93,16 @@ pub fn coverage_wasm(config: &str) -> String {
 pub fn find_wasm(config: &str) -> String {
     console_error_panic_hook::set_once();
     strike::find_json(config)
+}
+
+/// JavaScript entry point exported as `forks(config)` on wasm: a
+/// [`forks::ForksConfig`] as JSON in, the [`forks::Forks`] tree as JSON out.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(js_name = forks)]
+#[must_use]
+pub fn forks_wasm(config: &str) -> String {
+    console_error_panic_hook::set_once();
+    forks::forks_json(config)
 }
 
 /// JavaScript entry point exported as `explore(config)` on wasm: an

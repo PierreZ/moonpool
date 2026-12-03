@@ -389,6 +389,18 @@ body.bare .main { padding: 0; max-width: none; }
 .fig .tr-foot { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 16px; text-align: left; }
 @media (prefers-reduced-motion: reduce) { .tr-dot { transition: none; } }
 
+/* The tree of timelines of "Guide the search" (public/forks.js). */
+.fig.forks { max-width: 560px; }
+.fig .fk { fill: var(--bg); font-size: 9.5px; font-weight: 700; }
+.forks-say { margin: 0 0 8px; font-size: 14px; }
+.forks-say.bad { color: var(--fail); }
+.prose .fig ol.forks-path { margin: 8px 0 0; padding-left: 1.6em; font-size: 13.5px; }
+.forks-path li { margin: 2px 0; }
+.forks-path code, .forks-recipe code { overflow-wrap: anywhere; }
+.forks-recipe { margin: 8px 0 0; font-size: 13.5px; }
+.forks-acts { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 0; }
+.forks-run .run { margin-top: 0.6em; }
+
 /* The live faults of the catalogue (public/strike.js). */
 .card.fault .strike-go { align-self: flex-start; margin-top: 8px; }
 dialog.strike { width: min(100vw - 16px, 920px); max-height: calc(100dvh - 16px); padding: 0; border: 1px solid var(--rule-strong); border-radius: 0; background: var(--bg); color: var(--fg); overflow: auto; }
