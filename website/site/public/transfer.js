@@ -33,6 +33,8 @@ function mount(root) {
   // The runs of the seed on the stage, by "bug" or "fixed".
   let runs = { bug: recorded[0], fixed: recorded[1] };
   let bug = true;
+  // The count of the seeds that the reader asked for.
+  let asked = 0;
   let beats = [];
   let end = 0;
   let at = 0;
@@ -42,7 +44,7 @@ function mount(root) {
 
   function draw(moving) {
     const b = beats[at];
-    const start = runs.bug.events.find((e) => e.name === "bank_boot");
+    const start = (bug ? runs.bug : runs.fixed).events.find((e) => e.name === "bank_boot");
     const alice = b.alice ?? start?.fields.alice ?? "";
     const down = beats.slice(0, at + 1).reduce((d, x) => (x.kind === "down" ? true : x.kind === "up" ? false : d), false);
     const g = el("g");
@@ -55,10 +57,8 @@ function mount(root) {
       el("text", { class: "mu", x: 288, y: 102, "text-anchor": "middle" }, "disk"),
       el("text", { class: mark("broken") ? "bg strong" : mark("duplicate") ? "ok strong" : "", x: 288, y: 122, "text-anchor": "middle" }, "Alice " + alice)
     );
-    if (b.transfer != null || beats[at].kind !== "start") {
-      const t = beats.slice(0, at + 1).findLast((x) => x.transfer != null)?.transfer;
-      if (t != null) g.append(el("text", { class: "mu small", x: 52, y: 98, "text-anchor": "middle" }, "transfer " + t));
-    }
+    const t = beats.slice(0, at + 1).findLast((x) => x.transfer != null)?.transfer;
+    if (t != null) g.append(el("text", { class: "mu small", x: 52, y: 98, "text-anchor": "middle" }, "transfer " + t));
     const dot = (cls, from, to, label, lost) => {
       const d = el("g", { class: "tr-dot" });
       d.append(el("circle", { class: cls, cx: 0, cy: 57, r: 6 }), el("text", { x: 0, y: 44, "text-anchor": "middle" }, label));
@@ -108,12 +108,11 @@ function mount(root) {
     timer = setInterval(next, BEAT_MS);
   }
 
-  function show(restart) {
+  function show() {
     const run = bug ? runs.bug : runs.fixed;
     beats = transferBeats(run);
     end = storyEnd(beats);
-    if (restart) at = 0;
-    at = Math.min(at, end);
+    at = 0;
     modes.forEach((m) => m.setAttribute("aria-pressed", String((m.dataset.bug === "1") === bug)));
     const verdict = run.report.passed ? "✓ the invariant holds" : "✗ " + run.report.first_violation?.message + ": broken";
     foot.replaceChildren(
@@ -134,7 +133,8 @@ function mount(root) {
     m.addEventListener("click", () => {
       stop();
       bug = m.dataset.bug === "1";
-      show(false);
+      // The two runs do not have the same beats: the other one starts again.
+      show();
     })
   );
   form.addEventListener("submit", async (event) => {
@@ -145,16 +145,19 @@ function mount(root) {
     say.textContent = "The simulator runs this seed in your browser.";
     try {
       const config = { ...recorded[0].config, seed: Number(seed.value.trim()) };
+      const mine = ++asked;
       const [a, b] = await Promise.all([runConfig({ ...config, bug: true }), runConfig({ ...config, bug: false })]);
+      // A later seed was asked for in the meantime: this answer is old.
+      if (mine !== asked) return;
       runs = { bug: a.run, fixed: b.run };
-      show(true);
+      show();
       if (!reduceMotion.matches) start();
     } catch (e) {
       say.textContent = "The engine did not run: " + e.message;
     }
   });
 
-  show(true);
+  show();
   // Play when the stage is on the screen, and load the engine then.
   new IntersectionObserver((entries, observer) => {
     if (!entries.some((e) => e.isIntersecting)) return;

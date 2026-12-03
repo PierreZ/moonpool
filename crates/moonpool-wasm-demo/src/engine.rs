@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::transfer::{
-    self, BANK, Bank, CUSTOMER, Customer, INVARIANT, LedgerInvariant, OncePerTransfer, START,
+    self, BANK, Bank, CUSTOMER, Customer, INVARIANT, LedgerInvariant, OncePerTransfer,
 };
 
 /// The version of the [`Run`] model. Bump it when a field changes meaning.
@@ -634,12 +634,19 @@ fn take_families(raw: &mut Vec<TraceEvent>) -> Option<Families> {
 /// The first event that breaks the scenario's invariant, with the rule the
 /// invariant uses.
 pub(crate) fn first_violation(events: &[Event]) -> Option<Violation> {
+    fn ledger(e: &Event) -> &str {
+        e.fields.get("ledger").and_then(Value::as_str).unwrap_or("")
+    }
     let mut rule = OncePerTransfer::default();
-    let number =
-        |e: &Event, k: &str, or: u64| e.fields.get(k).and_then(Value::as_u64).unwrap_or(or);
+    let transfer = |e: &Event| {
+        e.fields
+            .get("transfer")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
     events
         .iter()
-        .find(|e| !rule.observe(&e.name, number(e, "transfer", 0), number(e, "alice", START)))
+        .find(|e| !rule.observe(&e.name, transfer(e), ledger(e)))
         .map(|e| Violation {
             seq: e.seq,
             time_ms: e.time_ms,

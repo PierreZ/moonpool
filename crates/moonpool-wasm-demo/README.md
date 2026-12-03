@@ -18,8 +18,8 @@ A transfer of money (`src/transfer.rs`):
   times;
 - the bank knows the ids of its ledger: it applies a transfer one time and
   answers "ok" to each copy;
-- `LedgerInvariant` checks, from the trace events alone, that Alice never
-  pays more than one amount per transfer that the customer started.
+- `LedgerInvariant` checks, from the trace events alone, that no transfer
+  is paid two times.
 
 The code has `assert_sometimes!` on its rare paths, a `hint!` between the
 write and its sync, a `hint!` between the durable write and the answer, and a

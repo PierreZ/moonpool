@@ -282,7 +282,6 @@ export function hasPatch(config, patch) {
 export function transferBeats(run) {
   const broken = violationAt(run);
   const arrived = new Map(run.messages.map((m) => [m.id, m.received_ms !== null]));
-  const tries = new Map();
   const beats = [];
   let alice = null;
   let boots = 0;
@@ -295,8 +294,7 @@ export function transferBeats(run) {
     } else if (e.name === "transfer_started") {
       beat("start", `The customer pays ${f.amount}. It is transfer ${f.transfer}.`, { transfer: f.transfer });
     } else if (e.name === "msg_send" && f.kind === "pay") {
-      const n = (tries.get(f.transfer) || 0) + 1;
-      tries.set(f.transfer, n);
+      const n = f.tries;
       const what = n === 1 ? "The request goes to the bank." : `The customer sends transfer ${f.transfer} again.`;
       if (arrived.get(f.msg)) beat("send", what, { transfer: f.transfer, again: n > 1 });
       else beat("lost", what + " It is lost.", { transfer: f.transfer, again: n > 1 });

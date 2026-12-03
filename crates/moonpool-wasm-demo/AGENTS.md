@@ -16,10 +16,12 @@ wasm32-unknown-unknown` then `wasm-bindgen` to generate the JS glue.
   the sync, and between the sync and the reply; a `buggify!` drops a reply.
   The pages of the site read these lines (`website/site/src/pages/search/`):
   a marker that is gone fails the site build.
-- The invariant (`LedgerInvariant`, rule `OncePerTransfer`): Alice never pays
-  more than one amount for each transfer that the customer started. It counts
-  the transfers that the customer started, not the replies, because a crash
-  can keep a record that the bank never reported.
+- The invariant (`LedgerInvariant`, rule `OncePerTransfer`): no transfer is
+  paid two times. It counts the payments by transfer id from
+  `transfer_applied`, and starts again at each `bank_boot` from the ids that
+  the bank read from its file (the `ledger` field), because a crash can keep
+  a record that the bank never reported and can lose one that was not
+  durable.
 - The planted bug (`bug: true`): the bank ignores the id of a transfer. It
   breaks the invariant on about half of the seeds with the default chaos, and
   no seed fails with it off. Measure again with

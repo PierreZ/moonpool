@@ -26,7 +26,7 @@
 //! drawing code.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -168,6 +168,9 @@ fn decode_record(bytes: &[u8; RECORD_LEN]) -> Option<(u64, u64)> {
 struct Ledger {
     /// The ids of the transfers of the ledger.
     transfers: BTreeSet<u64>,
+    /// The id of each record, in the order of the file. With the planted
+    /// bug an id can be there two times.
+    records: Vec<u64>,
     /// The sum of the amounts of the records.
     paid: u64,
     /// The sector of the next record.
@@ -181,7 +184,14 @@ impl Ledger {
 
     fn add(&mut self, transfer: u64, amount: u64) {
         self.transfers.insert(transfer);
+        self.records.push(transfer);
         self.paid += amount;
+    }
+
+    /// The ids of the records, as one field of a trace event.
+    fn ids(&self) -> String {
+        let ids: Vec<String> = self.records.iter().map(u64::to_string).collect();
+        ids.join(" ")
     }
 }
 
@@ -261,7 +271,7 @@ impl Process for Bank {
         storage.sync_dir(".").await.map_err(|e| io_error(&e))?;
         let mut ledger = Self::load(&file).await?;
         assert_sometimes!(ledger.next > 0, "the bank boots with a ledger");
-        tracing::info!(alice = ledger.alice(), "bank_boot");
+        tracing::info!(alice = ledger.alice(), ledger = %ledger.ids(), "bank_boot");
 
         let listener = ctx.network().bind(ctx.my_ip()).await?;
         let shutdown = ctx.shutdown().clone();
@@ -337,11 +347,12 @@ pub struct Customer {
     next_rid: u64,
 }
 
-/// One request and its answer, bounded by [`TIMEOUT`].
-async fn call(ctx: &SimContext, bank: &str, frame: Frame) -> Option<Frame> {
+/// One request and its answer, bounded by [`TIMEOUT`]. `tries` is the number
+/// of this try of the transfer: the event of the request carries it.
+async fn call(ctx: &SimContext, bank: &str, frame: Frame, tries: u32) -> Option<Frame> {
     let exchange = async {
         let mut stream = ctx.network().connect(bank).await.ok()?;
-        tracing::info!(msg = frame.rid * 2, to = %bank, kind = frame.op.label(), transfer = frame.transfer, "msg_send");
+        tracing::info!(msg = frame.rid * 2, to = %bank, kind = frame.op.label(), transfer = frame.transfer, tries, "msg_send");
         stream.write_all(&frame.encode()).await.ok()?;
         let mut bytes = [0; FRAME_LEN];
         stream.read_exact(&mut bytes).await.ok()?;
@@ -383,7 +394,7 @@ impl Workload for Customer {
                     transfer,
                     amount: AMOUNT,
                 };
-                if call(ctx, &bank, frame).await.is_some() {
+                if call(ctx, &bank, frame, tries).await.is_some() {
                     break true;
                 }
                 if tries == TRIES {
@@ -404,47 +415,56 @@ impl Workload for Customer {
     }
 }
 
-/// The rule of the invariant, fed with three events in order: the
-/// customer's `transfer_started`, and the balance that the bank gives at
-/// `transfer_applied` and at `bank_boot`. Alice never pays more than one
-/// amount per transfer that the customer started. The invariant and the
-/// site's engine (which marks the first event that breaks it) share it.
+/// The rule of the invariant, fed with two events of the bank in order:
+/// `transfer_applied`, with the id of the transfer that Alice paid, and
+/// `bank_boot`, with the ids of the records that the bank read from its
+/// file. No id is paid two times. The invariant and the site's engine (which
+/// marks the first event that breaks it) share it.
 ///
-/// The rule reads the balance, not the count of `transfer_applied`. A crash
-/// can keep a record that the bank wrote and did not report, and can lose a
-/// record that was not durable: the two are correct, and the balance shows
-/// what Alice paid.
+/// The rule starts again from the file at each boot. A crash can keep a
+/// record that the bank wrote and did not report, and can lose a record that
+/// was not durable: the two are correct, and the file shows what Alice paid.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct OncePerTransfer {
-    started: BTreeSet<u64>,
+    paid: BTreeMap<u64, u32>,
 }
 
 impl OncePerTransfer {
-    /// Take one event. `false` means a balance where Alice paid more than
-    /// one amount per transfer that the customer started.
-    pub fn observe(&mut self, name: &str, transfer: u64, alice: u64) -> bool {
+    /// Take one event: its name, its `transfer` field and its `ledger`
+    /// field. `false` means that Alice paid one transfer two times.
+    pub fn observe(&mut self, name: &str, transfer: u64, ledger: &str) -> bool {
         match name {
-            "transfer_started" => {
-                self.started.insert(transfer);
-                true
-            }
-            "transfer_applied" | "bank_boot" => {
-                START.saturating_sub(alice) <= AMOUNT * self.started.len() as u64
+            "transfer_applied" => self.pay(transfer),
+            "bank_boot" => {
+                self.paid.clear();
+                // Each id is counted, also after the first one that is there
+                // two times.
+                let mut once = true;
+                for id in ledger.split(' ').filter_map(|id| id.parse().ok()) {
+                    once &= self.pay(id);
+                }
+                once
             }
             _ => true,
         }
     }
+
+    fn pay(&mut self, transfer: u64) -> bool {
+        let count = self.paid.entry(transfer).or_default();
+        *count += 1;
+        *count == 1
+    }
 }
 
 /// The events that [`OncePerTransfer`] reads.
-pub const RULE_EVENTS: [&str; 3] = ["transfer_started", "transfer_applied", "bank_boot"];
+pub const RULE_EVENTS: [&str; 2] = ["transfer_applied", "bank_boot"];
 
 /// The safety property of the bank, checked from the trace events: Alice
 /// pays each transfer one time.
 #[derive(Default)]
 pub struct LedgerInvariant {
     rule: RefCell<OncePerTransfer>,
-    cursors: [Cell<usize>; 3],
+    cursors: [Cell<usize>; 2],
 }
 
 /// The message of the invariant's assertion.
@@ -456,7 +476,7 @@ impl Invariant for LedgerInvariant {
     }
 
     fn observe(&self, query: &dyn TraceQuery, _sim_time_ms: u64) {
-        // Merge the streams of the customer and of the bank in event order.
+        // Merge the two streams of the bank in event order.
         let mut events = Vec::new();
         for (name, cursor) in RULE_EVENTS.iter().zip(&self.cursors) {
             events.extend(query.since(name, cursor));
@@ -467,7 +487,7 @@ impl Invariant for LedgerInvariant {
             let once = rule.observe(
                 &event.name,
                 event.u64("transfer").unwrap_or(0),
-                event.u64("alice").unwrap_or(START),
+                event.str("ledger").unwrap_or(""),
             );
             assert_always!(once, "Alice pays each transfer one time");
         }
@@ -497,9 +517,7 @@ pub const EVENTS: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AMOUNT, Frame, OncePerTransfer, Op, START, decode_record, encode_record, reply_id,
-    };
+    use super::{Frame, OncePerTransfer, Op, decode_record, encode_record, reply_id};
 
     #[test]
     fn a_frame_roundtrips_and_a_flipped_bit_is_refused() {
@@ -535,15 +553,22 @@ mod tests {
     #[test]
     fn alice_pays_one_amount_per_transfer_and_a_second_one_breaks_the_rule() {
         let mut rule = OncePerTransfer::default();
-        assert!(rule.observe("transfer_started", 1, 0));
-        assert!(rule.observe("transfer_applied", 1, START - AMOUNT));
-        assert!(rule.observe("transfer_started", 2, 0));
+        assert!(rule.observe("bank_boot", 0, ""));
+        assert!(rule.observe("transfer_applied", 1, ""));
         // A crash kept a record that the bank did not report: the boot shows it.
-        assert!(rule.observe("bank_boot", 0, START - 2 * AMOUNT));
-        // A record that a crash lost is applied again: the balance is the same.
-        assert!(rule.observe("transfer_applied", 2, START - 2 * AMOUNT));
+        assert!(rule.observe("bank_boot", 0, "1 2"));
         // The same transfer, and Alice pays again.
-        assert!(!rule.observe("transfer_applied", 2, START - 3 * AMOUNT));
-        assert!(rule.observe("transfer_done", 2, 0));
+        assert!(!rule.observe("transfer_applied", 2, ""));
+        assert!(rule.observe("transfer_done", 2, ""));
+        // A record that a crash lost is applied again: one payment.
+        assert!(rule.observe("bank_boot", 0, "1"));
+        assert!(rule.observe("transfer_applied", 2, ""));
+        // A transfer that was never paid does not hide a second payment of
+        // the next one.
+        let mut rule = OncePerTransfer::default();
+        assert!(rule.observe("transfer_applied", 2, ""));
+        assert!(!rule.observe("transfer_applied", 2, ""));
+        // The file of a bank with the bug holds an id two times.
+        assert!(!rule.observe("bank_boot", 0, "1 3 3"));
     }
 }
