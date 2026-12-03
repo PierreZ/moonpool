@@ -51,7 +51,8 @@ export class Player {
    *   without: the "with and without" switch of the page, `{ name, off }`:
    *     `name` is what the switch takes away ("reboots"), `off` the part of
    *     the config that takes it away (`{ chaos: { reboots: false } }`). The
-   *     same seed runs again with it or without it.
+   *     same seed runs again with it or without it. The address keeps the
+   *     seed only: a reload shows the run with it.
    */
   constructor(root, opts) {
     this.root = root;
@@ -182,6 +183,7 @@ export class Player {
 
     this.title.innerHTML = "";
     this.title.append("seed ", html("b", {}, String(run.config.seed)), " · " + (this.opts.label || run.config.scenario));
+    if (this.opts.without && model.hasPatch(run.config, this.opts.without.off)) this.title.append(" · without " + this.opts.without.name);
     this.badge.textContent = info.source === "live" ? "live, in your browser" : "recorded run";
     if (this.seedInput) this.seedInput.value = String(run.config.seed);
     if (this.opts.without) {

@@ -15,7 +15,8 @@ const damaged = excerpt(register, "let Some(request) = Frame::decode(&bytes) els
 const always = lineWith(register, "assert_always!(");
 const sometimes = lineWith(register, "assert_sometimes!(oldest < seen");
 import { count, numbers } from "../../../lib/numbers.mjs";
-const sets = [["no fault", numbers("none")], ["every family", numbers("all")], ["swarm", numbers("swarm")]] as const;
+const failed = ["none", "all", "swarm"].reduce((n, name) => n + numbers(name).failed, 0);
+const sets = [["no chaos surface", numbers("none")], ["every family", numbers("all")], ["swarm", numbers("swarm")]] as const;
 ---
 <Technique
   title="Assertions that must fire"
@@ -76,8 +77,9 @@ const sets = [["no fault", numbers("none")], ["every family", numbers("all")], [
       </tbody>
     </table>
   </div>
-  <p>Each seed of each column passed. Only the count of checks says which column tested the code that handles
-    a damaged frame or a boot from a disk: a check with 0 is code that no seed ran.</p>
+  <p>{failed === 0 ? "No seed of these columns failed." : `${failed} runs of these columns failed.`}{" "}
+    Only the count of checks says which column reached a damaged frame or a boot from a disk: a check with 0
+    is a case that no seed reached.</p>
   <h2>The code</h2>
   <p>The check that no seed reaches here. Only a flipped bit makes a frame fail its check word:</p>
   <Code theme="css-variables" lang="rust" code={damaged} />

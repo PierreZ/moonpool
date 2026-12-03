@@ -68,11 +68,12 @@ const net = numbers("network");
   <script is:inline type="application/json" id="runs" set:html={JSON.stringify(runs).replace(/</g, "\\u003c")} />
 
   <h2>The numbers</h2>
-  <p>The same seeds, with no fault and with the network faults alone:</p>
-  <Numbers rows={[{ name: "none", label: "no fault" }, { name: "network", label: "network faults" }]} />
-  <p>The planted bug needs a server that missed a write: the read then takes its old answer. With no fault,
-    {none.bug_found} of {none.seeds} seeds get there. With the network faults, {net.bug_found} of {net.seeds}
-    do: a clog or a partition makes a server miss a write.</p>
+  <p>The same seeds, with no chaos surface and with the network faults alone:</p>
+  <Numbers rows={[{ name: "none", label: "no chaos surface" }, { name: "network", label: "network faults" }]} />
+  <p>The planted bug needs a server that missed a write: the read then takes its old answer. With no chaos
+    surface, {none.bug_found} of {none.seeds} seeds find it: the <code>buggify!</code> of the register drops
+    replies in each row. With the network faults, {net.bug_found} of {net.seeds} seeds find it. The count is
+    the seeds that find the bug. It does not name the fault behind each one.</p>
   <h2>The code</h2>
   <p>The site's engine turns on network chaos with one entry of the builder:</p>
   <Code theme="css-variables" lang="rust" code={chaos} />

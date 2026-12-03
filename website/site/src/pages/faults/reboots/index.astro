@@ -47,7 +47,8 @@ const storedNone = none.checks.find(([c]: [string, number]) => c === "a server b
   <p>Three servers and one client. At 122 ms a server is crashed and wiped at its own hint, after it wrote a
     record and before the sync. It boots again with version 0: its disk is empty. Later a crash hits another
     server, and it boots with the version it synced. The client did not stop, and each read returned the last
-    committed write. The switch <b>without reboots</b> runs the same seed with each server up from start to end.</p>
+    committed write. The switch <b>without reboots</b> runs the same seed with each server
+    up from start to end. Without the reboots the seed makes other choices, so it is another run.</p>
   <div class="breakout">
     <section class="run" id="run" aria-label="A live run"></section>
     <div class="run run-under">
@@ -60,11 +61,12 @@ const storedNone = none.checks.find(([c]: [string, number]) => c === "a server b
   <script is:inline type="application/json" id="runs" set:html={JSON.stringify(runs).replace(/</g, "\\u003c")} />
 
   <h2>The numbers</h2>
-  <p>The same seeds, with no fault and with the reboots alone:</p>
-  <Numbers rows={[{ name: "none", label: "no fault" }, { name: "reboots", label: "reboots" }]} />
-  <p>In these seeds, reboots alone find the planted bug in {boots.bug_found} of {boots.seeds} seeds. What the
-    reboots add is the boot path: a server boots with a stored value in {stored} of the seeds, against
-    {storedNone} with no fault. A bug in recovery is found only by the seeds that reach that path.</p>
+  <p>The same seeds, with no chaos surface and with the reboots alone:</p>
+  <Numbers rows={[{ name: "none", label: "no chaos surface" }, { name: "reboots", label: "reboots" }]} />
+  <p>With the reboots alone, {boots.bug_found} of {boots.seeds} seeds find the planted bug. With no chaos
+    surface, {none.bug_found} of {none.seeds} seeds find it. A server boots with a stored value in {stored} of{" "}
+    {boots.seeds} seeds with the reboots, and in {storedNone} of {none.seeds} seeds without them. A bug in
+    recovery is found only by the seeds that reach that path.</p>
   <h2>The code</h2>
   <p>The attrition of the site's engine. A wipe needs a budget: a wiped server of the register has no repair,
     so one wipe at a time can stay unhealed, and each later wipe becomes a crash:</p>

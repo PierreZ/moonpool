@@ -64,13 +64,13 @@ const twice = numbers("determinism");
   <div class="table-wrap">
     <table class="reach numbers">
       <tbody>
-        <tr><td>seeds whose two runs are the same, event for event</td><td>{twice.same} of {twice.seeds}</td></tr>
+        <tr><td>seeds run two times</td><td>{twice.seeds}</td></tr>
         <tr><td>events compared</td><td>{count(twice.events)}</td></tr>
         <tr><td>different runs over the {twice.seeds} seeds</td><td>{twice.prints}</td></tr>
       </tbody>
     </table>
   </div>
-  <p>The test fails if one seed gives two prints.</p>
+  <p>The test fails if the two runs of one seed differ in one event, so each of these seeds gave the same run two times.</p>
   <h2>The code</h2>
   <p>The small system of this page is also an example simulation of the repository
     (<code>cargo xtask sim run register</code>). <code>check_determinism()</code> runs each seed two times and

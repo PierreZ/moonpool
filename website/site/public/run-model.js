@@ -535,7 +535,7 @@ export function withPatch(config, patch) {
 export function patchFrom(config, patch) {
   const out = {};
   for (const [k, v] of Object.entries(patch)) {
-    out[k] = isObject(v) ? Object.fromEntries(Object.keys(v).map((kk) => [kk, config[k][kk]])) : config[k];
+    out[k] = isObject(v) ? Object.fromEntries(Object.keys(v).map((kk) => [kk, (config[k] ?? {})[kk]])) : config[k];
   }
   return out;
 }

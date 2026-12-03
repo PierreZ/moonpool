@@ -11,13 +11,15 @@ interface Props {
 const rows = Astro.props.rows.map((r) => ({ ...numbers(r.name), label: r.label }));
 const { seeds, first } = rows[0];
 const checks = rows[0].checks.length;
+const failed = rows.reduce((n, r) => n + r.failed, 0);
 ---
 <div class="table-wrap">
   <table class="reach numbers">
     <thead>
       <tr>
         <th>seeds {first} to {first + seeds - 1}</th>
-        <th>faults injected</th>
+        <th>fault events of the simulator</th>
+        <th>replies that the code's buggify! dropped</th>
         <th>seeds that found the planted bug</th>
         <th>coverage checks reached</th>
       </tr>
@@ -26,7 +28,8 @@ const checks = rows[0].checks.length;
       {rows.map((r) => (
         <tr>
           <td>{r.label}</td>
-          <td>{count(r.faults)}</td>
+          <td>{count(r.fault_events)}</td>
+          <td>{count(r.reply_drops)}</td>
           <td>{r.bug_found} of {r.seeds}</td>
           <td>{r.checks_hit} of {checks}</td>
         </tr>
@@ -36,4 +39,6 @@ const checks = rows[0].checks.length;
 </div>
 <p class="aside">A Rust test runs these {seeds} seeds of the replicated register under each set of faults, one time with the
   planted bug (a read takes the first reply in place of a quorum) and one time without it, and records the
-  counts. Without the bug, no seed fails in any row.</p>
+  counts. A fault event is each event of the simulator's chaos: a crash or a partition, and also the heal of
+  the partition and the restart of the process. The <code>buggify!</code> of the register is on in each row.{" "}
+  {failed === 0 ? "Without the bug, no seed fails in any row." : `Without the bug, ${failed} runs fail.`}</p>

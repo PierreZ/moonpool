@@ -16,6 +16,7 @@ import { count, numbers } from "../../../lib/numbers.mjs";
 const every = numbers("all");
 const swarm = numbers("swarm");
 const missed = every.checks.filter(([, n]: [string, number]) => n === 0).map(([c]: [string, number]) => c);
+const differ = every.checks.some(([, n]: [string, number], i: number) => n > 0 !== swarm.checks[i][1] > 0);
 const onlySwarm = swarm.checks.filter(([c, n]: [string, number]) => n > 0 && missed.includes(c));
 ---
 <Technique
@@ -68,7 +69,7 @@ const onlySwarm = swarm.checks.filter(([c, n]: [string, number]) => n > 0 && mis
     family at once in {every.bug_found}. Swarm mode reaches {swarm.checks_hit} of the {swarm.checks.length} coverage
     checks, and every family at once {every.checks_hit}.{" "}
     {onlySwarm.length > 0 && <>Only a swarm seed reached: {onlySwarm.map(([c, n]: [string, number], i: number) => <>{i > 0 && ", "}“{c}” ({n} {n === 1 ? "seed" : "seeds"})</>)}.{" "}</>}
-    The two modes do not find the same things, so a campaign needs seeds of the two kinds.</p>
+    {differ && "In these seeds the two modes do not reach the same checks."}</p>
   <h2>The code</h2>
   <p>One mode for each surface. The site's engine picks <code>Swarm</code> or <code>Random</code> for the
     network and the storage:</p>

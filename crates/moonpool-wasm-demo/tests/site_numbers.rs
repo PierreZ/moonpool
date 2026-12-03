@@ -10,7 +10,21 @@
 //! commit them. One test per row, so the rows run side by side.
 //!
 //! No figure here is a target: a test records what the seeds do. The one
-//! thing asserted is what must hold for every seed: one seed gives one print.
+//! thing asserted is what must hold for every seed: one seed gives one
+//! print, and a seed that breaks the invariant breaks it at the same event
+//! when it runs again.
+//!
+//! What a row counts:
+//! - `fault_events`: every event that the simulator recorded for its chaos
+//!   (`Run::faults`): a crash, a partition, and also the heal of the
+//!   partition and the restart of the process. It is not a count of the
+//!   faults that did damage.
+//! - `reply_drops`: the `reply_dropped` events of the register. They come
+//!   from the `buggify!` of the code under test, which stays on in every
+//!   row, the row with no chaos surface too.
+//! - `bug_found`: the seeds where the invariant of the register broke
+//!   (`first_violation`). The count says that the seed found the bug; it
+//!   does not say which fault, if any, caused it.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -39,10 +53,10 @@ struct Row {
     chaos: ChaosSet,
     /// `ChaosMode::Swarm` on the network and storage surfaces.
     swarm: bool,
-    /// The faults the simulator injected, summed over the seeds.
-    faults: usize,
-    /// The seeds with one fault or more.
-    seeds_with_faults: usize,
+    /// The fault events of the simulator, summed over the seeds (no bug).
+    fault_events: usize,
+    /// The replies that the `buggify!` of the register dropped (no bug).
+    reply_drops: usize,
     /// With the planted bug: the seeds that broke the invariant.
     bug_found: usize,
     /// Without the bug: the seeds that failed.
@@ -80,8 +94,8 @@ fn row(name: &'static str, chaos: ChaosSet, swarm: bool) -> Row {
         seeds: SEEDS,
         chaos,
         swarm,
-        faults: 0,
-        seeds_with_faults: 0,
+        fault_events: 0,
+        reply_drops: 0,
         bug_found: 0,
         failed: 0,
         checks: CHECKS.iter().map(|c| ((*c).to_string(), 0)).collect(),
@@ -92,8 +106,12 @@ fn row(name: &'static str, chaos: ChaosSet, swarm: bool) -> Row {
     for seed in FIRST..FIRST + SEEDS {
         let clean =
             run(&config(seed, chaos, swarm, false)).expect("the configs of the site are valid");
-        out.faults += clean.faults.len();
-        out.seeds_with_faults += usize::from(!clean.faults.is_empty());
+        out.fault_events += clean.faults.len();
+        out.reply_drops += clean
+            .events
+            .iter()
+            .filter(|e| e.name == "reply_dropped")
+            .count();
         out.failed += usize::from(!clean.report.passed);
         for (check, count) in &mut out.checks {
             let hit = clean
@@ -105,7 +123,7 @@ fn row(name: &'static str, chaos: ChaosSet, swarm: bool) -> Row {
         prints.insert((clean.fingerprint.events, clean.fingerprint.draws));
         let buggy =
             run(&config(seed, chaos, swarm, true)).expect("the configs of the site are valid");
-        out.bug_found += usize::from(!buggy.report.passed);
+        out.bug_found += usize::from(buggy.report.first_violation.is_some());
     }
     out.checks_hit = out.checks.iter().filter(|(_, n)| *n > 0).count();
     out.prints = prints.len();
@@ -146,7 +164,8 @@ fn numbers_with_reboots() {
 
 #[test]
 fn numbers_with_storage_faults_and_reboots() {
-    record("storage", &row("storage", set(false, true, true), false));
+    let name = "storage-and-reboots";
+    record(name, &row(name, set(false, true, true), false));
 }
 
 #[test]
@@ -159,13 +178,12 @@ fn numbers_with_swarm() {
     record("swarm", &row("swarm", set(true, true, true), true));
 }
 
-/// The same seeds, each one run two times: the two runs have one print.
+/// The same seeds, each one run two times. The test fails when the two runs
+/// of a seed differ, so the file holds only how much was compared.
 #[derive(Serialize)]
 struct Twice {
     first: u64,
     seeds: u64,
-    /// The seeds whose two runs had the same print.
-    same: usize,
     /// The different prints over the seeds.
     prints: usize,
     /// The events of all the first runs.
@@ -177,7 +195,6 @@ fn numbers_of_one_seed_run_two_times() {
     let mut out = Twice {
         first: FIRST,
         seeds: SEEDS,
-        same: 0,
         prints: 0,
         events: 0,
     };
@@ -190,7 +207,7 @@ fn numbers_of_one_seed_run_two_times() {
             one.fingerprint, two.fingerprint,
             "seed {seed} gave two prints"
         );
-        out.same += usize::from(one.events == two.events);
+        assert_eq!(one.events, two.events, "seed {seed} gave two runs");
         out.events += one.events.len();
         prints.insert((one.fingerprint.events, one.fingerprint.draws));
     }
@@ -220,7 +237,7 @@ fn numbers_of_a_red_seed_run_two_times() {
     for seed in FIRST..FIRST + SEEDS {
         let chaos = set(true, true, true);
         let one = run(&config(seed, chaos, false, true)).expect("the config is valid");
-        if one.report.passed {
+        if one.report.first_violation.is_none() {
             continue;
         }
         let two = run(&config(seed, chaos, false, true)).expect("the config is valid");
@@ -239,7 +256,7 @@ fn numbers_of_a_red_seed_run_two_times() {
 struct Hints {
     first: u64,
     seeds: u64,
-    /// For each hint label, the seeds where a reboot struck there.
+    /// For each `hint!` of the register, the seeds where a reboot struck there.
     struck: Vec<(String, usize)>,
     /// The seeds with a strike at one hint or more.
     seeds_struck: usize,
@@ -261,7 +278,14 @@ fn strikes(config: &RunConfig) -> BTreeSet<String> {
 
 #[test]
 fn numbers_of_the_hints() {
-    let mut by_label: Vec<(String, usize)> = Vec::new();
+    // Every `hint!` of the register has a row, a hint that no reboot struck too.
+    let mut by_label: Vec<(String, usize)> = include_str!("../src/register.rs")
+        .split("hint!(\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .map(|label| (label.to_string(), 0))
+        .collect();
+    assert!(!by_label.is_empty(), "the register has hints");
     let mut out = Hints {
         first: FIRST,
         seeds: SEEDS,
@@ -273,10 +297,9 @@ fn numbers_of_the_hints() {
         let with = strikes(&config(seed, set(true, false, true), false, false));
         out.seeds_struck += usize::from(!with.is_empty());
         for label in with {
-            match by_label.iter_mut().find(|(l, _)| *l == label) {
-                Some((_, n)) => *n += 1,
-                None => by_label.push((label, 1)),
-            }
+            let row = by_label.iter_mut().find(|(l, _)| *l == label);
+            let (_, n) = row.expect("a strike names a hint of the register");
+            *n += 1;
         }
         let without = strikes(&config(seed, set(true, false, false), false, false));
         out.seeds_struck_without_reboots += usize::from(!without.is_empty());

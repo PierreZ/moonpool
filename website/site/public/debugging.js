@@ -13,6 +13,8 @@ const back = document.getElementById("debug-back");
 const reset = document.getElementById("debug-reset");
 const walk = document.getElementById("debug-walk");
 let taken = 0;
+// The config of the run that the walk is on: another seed or the other side of the switch starts the walk again.
+let shown = JSON.stringify(recorded.config);
 
 function drawReport(run) {
   const v = run.report.first_violation;
@@ -20,7 +22,7 @@ function drawReport(run) {
   if (run.report.passed) {
     report.replaceChildren(
       line("seed " + run.config.seed + "  ✓ passed", "on"),
-      line(run.config.bug ? "This seed does not reach the bug." : "Without the bug, each read returned the last committed write: the same seed, the same faults, no violation.")
+      line(run.config.bug ? "This seed does not reach the bug." : "Without the bug, each read returned the last committed write: the same seed, no violation.")
     );
     return;
   }
@@ -58,11 +60,13 @@ reset.addEventListener("click", () => {
   player.seek(player.run.events.length - 1);
   drawWalk();
 });
-replay.addEventListener("click", () => player.runLive({ ...recorded.config, seed: player.run.config.seed }));
+replay.addEventListener("click", () => player.runLive(player.run.config));
 document.getElementById("run").addEventListener("run", (e) => {
   drawReport(e.detail);
   const steps = model.walkBack(e.detail);
-  if (steps.length === 0) taken = 0;
+  const config = JSON.stringify(e.detail.config);
+  if (config !== shown || steps.length === 0) taken = 0;
+  shown = config;
   if (taken > 0 && steps[taken - 1]) player.seek(steps[taken - 1].index);
   drawWalk();
 });

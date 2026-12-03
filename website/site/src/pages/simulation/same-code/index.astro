@@ -55,8 +55,8 @@ const hints = numbers("hints");
   <p>Each row is one line of the register's server. The middle column is what it does in production. The
     right column counts what it did in this run, up to the cursor. At 364 ms the simulator reboots
     10.0.1.1 at its first hint, between the write and the sync. Select a hint and find the next seed that
-    strikes there. The switch <b>without reboots</b> runs the same seed with no injector: the two hints do nothing, as in
-    production.</p>
+    strikes there. The switch <b>without reboots</b> runs the same seed with no attrition regime: no hint reboots a process,
+    and the code runs as in production. The seed then makes other choices, so it is another run.</p>
   <div class="breakout">
     <section class="run" id="run" aria-label="A live run"></section>
     <div class="run run-under">
@@ -99,7 +99,7 @@ const hints = numbers("hints");
       </tbody>
     </table>
   </div>
-  <p>With no injector that listens, a hint does nothing: this is also what it does in production.</p>
+  <p>With no attrition regime, no hint reboots a process. In production a hint does nothing.</p>
   <h2>The code</h2>
   <p>The server gets its providers from its context. It does not know if they are real or simulated:</p>
   <Code theme="css-variables" lang="rust" code={boot} />
