@@ -20,30 +20,34 @@ const verdict = excerpt(test, "let verdict = check().check(&incs(&[1, 2, 4, 5]))
   <ol class="beats">
     <li>
       <h2>The spec says what can happen.</h2>
-      <p>A counter that goes up by one. This is the full spec of the example.</p>
+      <p>The example is a counter that goes up by one, to 5.</p>
       <Code theme="css-variables" lang="text" code={spec} />
     </li>
     <li>
       <h2>The run writes its events.</h2>
       <p>An event has a name and fields. In a simulation, the events are the <code>tracing</code> lines that the
-        code has already: the simulator keeps them in one order.</p>
+        code has already: the simulator keeps them in one order (<code>trace_from_timeline</code>). You can also
+        record them by hand, here one event for each value:</p>
       <Code theme="css-variables" lang="rust" code={record} />
     </li>
     <li>
       <h2>A small trace spec joins the two.</h2>
-      <p>You write it one time: for each event name, the step of the spec that it must be.</p>
+      <p>You write it one time: for each event name, the step of the spec that it must be. <code>l</code> is the
+        position in the trace.</p>
       <Code theme="css-variables" lang="text" code={step} />
     </li>
     <li>
       <h2>TLC follows the events, one by one.</h2>
       <p>A run that jumps from 2 to 4 is rejected at that event, with the state of the model before it. In a
-        simulation, a rejected run is a seed: run it again.</p>
+        simulation, a rejected run is a seed: run it again. Here <code>check()</code> is a
+        <code>TraceCheck</code> on the folder of the two specs.</p>
       <Code theme="css-variables" lang="rust" code={verdict} />
     </li>
   </ol>
   <aside class="limits">
     <h2>What it does not do</h2>
-    <p>It checks the runs that you give it, not all the behaviours of your code. It needs TLC, thus Java, on the
-      machine. A long run is checked in chunks while it goes on (<code>TraceCheck::live</code>).</p>
+    <p>It checks the runs that you give it, not all the behaviours of your code. It needs TLC, so Java, on the
+      machine, and a check costs about a second: check a sample of the seeds. For a long run, use
+      <code>TraceCheck::live</code>, which checks in chunks while the run goes on.</p>
   </aside>
 </Extra>

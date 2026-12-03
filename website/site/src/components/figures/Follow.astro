@@ -4,7 +4,7 @@
 const events = [["inc", "x = 1", true], ["inc", "x = 2", true], ["inc", "x = 4", false], ["inc", "x = 5", null]] as const;
 ---
 <figure class="fig">
-  <svg viewBox="0 0 340 128" role="img" aria-label="Four events of a run, in order: x = 1, x = 2, x = 4, x = 5. The spec allows the first two. The third is not a step of the spec: the counter goes up by one, and 2 to 4 is two. The check stops there.">
+  <svg viewBox="0 0 340 128" role="img" aria-label="Four events of a run, in order: x = 1, x = 2, x = 4, x = 5. The spec allows the first two. The third is not a step of the spec: the counter goes up by one, and 2 to 4 is two. The check stops there. The fourth is not checked.">
     <text class="mu small" x="6" y="14">the run</text>
     {events.map(([name, field, ok], i) => (
       <g>
@@ -16,7 +16,7 @@ const events = [["inc", "x = 1", true], ["inc", "x = 2", true], ["inc", "x = 4",
         {ok === false && <text class="bg strong" x={44 + i * 84} y="94" text-anchor="middle">✗ no step</text>}
       </g>
     ))}
-    <text class="mu small" x="6" y="120">the spec: Inc == x' = x + 1</text>
+    <text class="mu small" x="6" y="120">the spec: Inc == x &lt; 5 /\ x' = x + 1</text>
   </svg>
   <figcaption>TLC stops at the first event that is not a step of the spec, and gives the state before it: x = 2.</figcaption>
 </figure>
