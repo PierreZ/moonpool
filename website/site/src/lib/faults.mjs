@@ -50,7 +50,7 @@ export const words = (name) => name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLow
 export const MORE = {
   disk: [
     ["disk full", "pub fn set_disk_capacity", "crates/moonpool-sim/src/runner/fault_injector.rs", "A disk with no space left: a write that grows a file fails.", "A write path that takes free space as given. A node that cannot start because it cannot write."],
-    ["lost synced write", "LostSyncedWrite", "crates/moonpool-sim/src/storage/faults.rs", "A disk that loses data after it said that the data was safe.", "Code that has one copy only of the data it must keep."],
+    ["lost synced write", "pub barrier_violation_probability", "crates/moonpool-sim/src/storage/config.rs", "A disk that loses data after it said that the data was safe. Off by default: you turn it on.", "Code that has one copy only of the data it must keep."],
   ],
   machines: [
     ["outage", "Outage {", "crates/moonpool-sim/src/runner/config.rs", "A whole zone loses power at one instant. Each machine comes back at its own time.", "A system that starts well machine by machine, and not all at once."],

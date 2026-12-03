@@ -96,8 +96,7 @@ every continuation starts from state it can rebuild. A bug recipe in
 None. On unix the crate uses `libc` (`fork`, `waitpid`, `mmap`). On a target
 without `fork`, such as `wasm32-unknown-unknown`, it builds with the worker
 pool left out: every timeline runs in process (`workers` is ignored) and the
-shared tables are heap allocations. The site's dungeon page runs it so in a
-browser. `moonpool-sim` depends on it behind its `exploration` feature (on by
+shared tables are heap allocations. `moonpool-sim` depends on it behind its `exploration` feature (on by
 default).
 
 ## Platform and scope

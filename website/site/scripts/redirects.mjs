@@ -42,9 +42,9 @@ export const REDIRECTS = {
   "faults/in-your-code/index.html": "search/",
   "bugs/index.html": "search/",
   "bugs/assertions/index.html": "search/", "techniques/assertions/index.html": "search/",
-  "bugs/invariants/index.html": "search/",
+  "bugs/invariants/index.html": "part3-building/17-events-and-invariants.html",
   "bugs/exploration/index.html": "search/", "techniques/exploration/index.html": "search/",
-  "bugs/replay/index.html": "simulation/", "techniques/debugging/index.html": "simulation/",
+  "bugs/replay/index.html": "part3-building/20-debugging.html", "techniques/debugging/index.html": "part3-building/20-debugging.html",
 };
 
 // The script keeps the query and the fragment of the old address (a link to

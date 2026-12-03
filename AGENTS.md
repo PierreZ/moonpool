@@ -156,8 +156,8 @@ crates/
 ├── moonpool-calibrate/    - Measures real storage and network latency and emits
 │                            LatencyDistribution constants (not published).
 ├── moonpool-sim-examples/ - Runnable simulation workloads discovered by xtask.
-├── moonpool-wasm-demo/    - Browser demo: the live runs of the site, and the dungeon that the
-│                            site's dungeon page explores in the browser.
+├── moonpool-wasm-demo/    - Browser demo: the engine of the live runs of the site, and the
+│                            dungeon that its explorer walks in process on wasm.
 └── xtask/                 - Cargo xtask automation (simulation runner)
 ```
 

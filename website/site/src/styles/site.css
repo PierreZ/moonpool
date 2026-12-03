@@ -349,3 +349,7 @@ body.bare .main { padding: 0; max-width: none; }
 .prose ol.beats > li > h2, .prose ol.beats > li > h3 { margin-bottom: 0.3em; font-size: 1.15rem; }
 .prose ol.beats > li > .fig { margin: 1em 0 0.4em; }
 .prose .limits h2 { font-size: 1rem; }
+.fig-pause { display: inline-flex; align-items: center; gap: 4px; margin-left: 10px; cursor: pointer; }
+.fig-pause input { accent-color: var(--accent); }
+.fig-transfer:has(.fig-pause input:checked) [class*="t-"] { animation-play-state: paused; }
+@media (prefers-reduced-motion: reduce) { .fig-pause { display: none; } }
