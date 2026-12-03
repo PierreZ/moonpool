@@ -1,0 +1,22 @@
+---
+// A drawing: three seeds give three runs, and one seed two times gives the
+// same run. Each mark is an event; an amber mark is a fault.
+const runs = [
+  ["seed 1", [20, 52, 61, 104, 150, 171], [104]],
+  ["seed 2", [14, 40, 88, 97, 133, 180], [40, 133]],
+  ["seed 2", [14, 40, 88, 97, 133, 180], [40, 133]],
+  ["seed 3", [30, 44, 75, 120, 158, 166], [158]],
+] as const;
+---
+<figure class="fig">
+  <svg viewBox="0 0 340 128" role="img" aria-label="Seed 1, seed 2 and seed 3 give three different runs. Seed 2, run two times, gives the same run.">
+    {runs.map(([name, marks, faults], i) => (
+      <>
+        <text x="10" y={24 + i * 28} class={i === 1 || i === 2 ? "ac" : undefined}>{name}</text>
+        <line class="ln" x1="80" y1={20 + i * 28} x2="330" y2={20 + i * 28} />
+        {marks.map((m) => <rect class={(faults as readonly number[]).includes(m) ? "ft" : "fgm"} x={80 + m * 1.25} y={13 + i * 28} width="5" height="14" />)}
+      </>
+    ))}
+  </svg>
+  <figcaption>One seed, one run. The same seed, the same run.</figcaption>
+</figure>

@@ -1,11 +1,10 @@
-// The fault catalogue of /faults/ (Pierre, 2026-12-03: the site shows the
-// faults of moonpool). The families come from the code: the variants of
-// `NetworkFault`, `StorageFault` and `RebootKind`. What a family does comes
-// from the table of the book's fault reference (network, storage) or from
-// the doc comment of the variant (reboots). `NOTES` adds, by hand, the real
-// failure a family models and the class of bug it finds. A variant with no
-// row or no note fails the build, so a new fault is on the site when it
-// merges.
+// The fault catalogue of /faults/ (Pierre, 2026-12-03: the site shows every
+// fault of moonpool). The families of three enums come from the code:
+// `NetworkFault`, `StorageFault` and `RebootKind`. `NOTES` adds, by hand, the
+// real failure a family models and the class of bug it finds. A variant with
+// no note fails the build, so a new fault is on the site when it merges.
+// `MORE` holds the faults that are not a variant of these enums: each names a
+// symbol and its file, and the build fails when the symbol is gone.
 import { repoFile } from "./source.mjs";
 import { variantDocs } from "./rustdoc.mjs";
 
@@ -41,53 +40,52 @@ export const NOTES = {
   CrashAndWipe: ["A machine that is replaced: its disk is empty.", "A replica that comes back empty and answers as if it remembered."],
 };
 
-/** `CamelCase` as the `snake_case` name the fault events and the masks use. */
-export const snake = (name) => name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+/** `CamelCase` as the words of a card title: `BlackHole` is "black hole". */
+export const words = (name) => name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
 
-/** The "What happens" cell of each row of a fault table of the reference, by variant. */
-export function referenceRows(markdown, heading) {
-  const at = markdown.indexOf(`## ${heading}`);
-  if (at < 0) throw new Error(`no "## ${heading}" in the fault reference`);
-  const next = markdown.indexOf("\n## ", at + 1);
-  const rows = {};
-  const what = (line) => line.split("|").map((c) => c.trim());
-  const lines = markdown.slice(at, next < 0 ? undefined : next).split("\n").filter((l) => l.startsWith("|"));
-  const col = what(lines[0] ?? "").indexOf("What happens");
-  if (col < 0) throw new Error(`no "What happens" column under "## ${heading}"`);
-  for (const line of lines.slice(1)) {
-    const cells = what(line);
-    const name = /^`(\w+)`$/.exec(cells[1] ?? "");
-    if (name) rows[name[1]] = cells[col];
-  }
-  return rows;
-}
+/**
+ * The faults that are not a variant of the three enums, by group:
+ * `[title, symbol, file, models, finds]`.
+ */
+export const MORE = {
+  disk: [
+    ["disk full", "pub fn set_disk_capacity", "crates/moonpool-sim/src/runner/fault_injector.rs", "A disk with no space left: a write that grows a file fails.", "A write path that takes free space as given. A node that cannot start because it cannot write."],
+    ["lost synced write", "pub barrier_violation_probability", "crates/moonpool-sim/src/storage/config.rs", "A disk that loses data after it said that the data was safe. Off by default: you turn it on.", "Code that has one copy only of the data it must keep."],
+  ],
+  machines: [
+    ["outage", "Outage {", "crates/moonpool-sim/src/runner/config.rs", "A whole zone loses power at one instant. Each machine comes back at its own time.", "A system that starts well machine by machine, and not all at once."],
+    ["self crash", "pub fn crash_self", "crates/moonpool-sim/src/runner/context.rs", "A process that stops itself, as on a fatal error.", "A restart path that the tests never take."],
+    ["reboot at a named moment", "macro_rules! hint", "crates/moonpool-buggify/src/lib.rs", "A crash at the moment that the code names as dangerous, for example between a write and its sync.", "A window of a few instructions that a random crash almost never hits."],
+  ],
+  time: [
+    ["clocks", "Clocks(ChaosMode)", "crates/moonpool-sim/src/runner/config.rs", "Each machine has its own clock, and it runs fast or slow.", "A lease or an order of events that trusts two clocks to agree."],
+    ["cpu time", "Cpu(ChaosMode)", "crates/moonpool-sim/src/runner/config.rs", "Work takes time on the one core of a machine.", "A busy loop that starves a heartbeat. A timeout that is correct only on an idle machine."],
+    ["slow cpu", "pub cpu: bool", "crates/moonpool-sim/src/runner/gray_failure.rs", "A machine that is alive and slow: its CPU does less work.", "A slow node that no failure detector removes."],
+    ["slow disk", "pub disk: bool", "crates/moonpool-sim/src/runner/gray_failure.rs", "A machine that is alive and slow: its disk answers late.", "A quorum that waits for its slowest disk."],
+    ["slow network", "pub network: bool", "crates/moonpool-sim/src/runner/gray_failure.rs", "A machine that is alive and slow: its messages come late.", "A leader that keeps its role and serves nobody in time."],
+  ],
+};
 
-function family(variant, what, alone) {
+function family(variant) {
   const note = NOTES[variant.name];
   if (!note) throw new Error(`${variant.name}: no entry in NOTES (src/lib/faults.mjs)`);
-  if (!what) throw new Error(`${variant.name}: no row in book/src/appendix/04-fault-reference.md`);
-  return { variant: variant.name, name: snake(variant.name), what, models: note[0], finds: note[1], alone };
+  return { id: words(variant.name).replace(/ /g, "-"), name: words(variant.name), models: note[0], finds: note[1] };
 }
 
-/** The surfaces of the catalogue, each with its families in the order of the code. */
+function more(key) {
+  return MORE[key].map(([name, symbol, file, models, finds]) => {
+    if (!repoFile(file).includes(symbol)) throw new Error(`${name}: no "${symbol}" in ${file} (MORE of src/lib/faults.mjs)`);
+    return { id: name.replace(/ /g, "-"), name, models, finds };
+  });
+}
+
+/** The groups of the catalogue, by the place where a fault strikes, each with its faults. */
 export function catalogue() {
-  const reference = repoFile("book/src/appendix/04-fault-reference.md");
-  const network = referenceRows(reference, "Network Faults");
-  const storage = referenceRows(reference, "Storage Faults");
-  const firstParagraph = (doc) => doc.split("\n\n")[0].replace(/\s+/g, " ").replace(/\[`([^`\]]+)`\]\([^)]*\)/g, "`$1`");
+  const variants = (file, type) => variantDocs(repoFile(file), type).map(family);
   return [
-    {
-      key: "network", name: "Network", type: "NetworkFault", page: "faults/network/",
-      families: variantDocs(repoFile("crates/moonpool-sim/src/network/config.rs"), "NetworkFault")
-        .map((v) => family(v, network[v.name], `faults/network/?only=${snake(v.name)}`)),
-    },
-    {
-      key: "storage", name: "Storage", type: "StorageFault", page: "faults/storage/",
-      families: variantDocs(repoFile("crates/moonpool-sim/src/storage/config.rs"), "StorageFault").map((v) => family(v, storage[v.name])),
-    },
-    {
-      key: "processes", name: "Processes", type: "RebootKind", page: "faults/reboots/",
-      families: variantDocs(repoFile("crates/moonpool-sim/src/runner/process.rs"), "RebootKind").map((v) => family(v, firstParagraph(v.doc))),
-    },
+    { key: "network", name: "Network", faults: variants("crates/moonpool-sim/src/network/config.rs", "NetworkFault") },
+    { key: "disk", name: "Disk", faults: [...variants("crates/moonpool-sim/src/storage/config.rs", "StorageFault"), ...more("disk")] },
+    { key: "machines", name: "Machines", faults: [...variants("crates/moonpool-sim/src/runner/process.rs", "RebootKind"), ...more("machines")] },
+    { key: "time", name: "Time and CPU", faults: more("time") },
   ];
 }

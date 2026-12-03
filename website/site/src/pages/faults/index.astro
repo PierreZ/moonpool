@@ -1,7 +1,22 @@
 ---
-// The index of the Faults section, with the fault catalogue
+// The fault catalogue: every fault that moonpool can inject, one card each
 // (src/components/FaultCatalogue.astro).
-import SectionIndex from "../../components/SectionIndex.astro";
+import Base from "../../layouts/Base.astro";
 import FaultCatalogue from "../../components/FaultCatalogue.astro";
+import { url } from "../../nav";
+import { catalogue } from "../../lib/faults.mjs";
+
+const total = catalogue().reduce((n: number, g: { faults: unknown[] }) => n + g.faults.length, 0);
 ---
-<SectionIndex section="faults"><FaultCatalogue /></SectionIndex>
+<Base title="Every fault" description={`The ${total} faults that moonpool injects into the network, the disks, the machines and the clocks.`} section="faults/">
+  <div class="page wide">
+    <div class="titleblock">
+      <div class="kicker label">{total} faults</div>
+      <h1>Every way the world can fail.</h1>
+      <p class="lede">The seed decides when each fault starts and where it strikes. The same seed decides the same again.</p>
+    </div>
+    <FaultCatalogue />
+    <p class="more">Each probability and each knob is in the <a href={url("appendix/04-fault-reference.html")}>fault reference</a>.
+      Your own code adds its faults with <a href={url("search/")}><code>buggify!</code> and <code>hint!</code></a>.</p>
+  </div>
+</Base>

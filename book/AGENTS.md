@@ -42,9 +42,8 @@ When adding, removing, or renaming chapters, update **all** of these:
 
 The book is part of the site: one Astro app in `website/site/` reads the
 chapters from `book/src/` and keeps the old address of each one
-(`part3-building/08-buggify.html`). Each chapter sits in one place of the
-top bar (`website/site/src/lib/places.mjs`); a new chapter of depth 0 needs
-its place there, or the build fails. Read `website/site/AGENTS.md`.
+(`part3-building/08-buggify.html`). The chapters are behind Docs, in the
+order and the parts of `SUMMARY.md`. Read `website/site/AGENTS.md`.
 
 ```bash
 # Build the site with the book (links between chapters are checked)

@@ -4,6 +4,11 @@ import { brokenLinks, deadBookUrls, siteLinks, redirectPage, REDIRECTS } from ".
 
 test("the old mdbook pages with no page now redirect", () => {
   assert.equal(REDIRECTS["welcome.html"], "");
+  // The pages before the restart of 2026-12-03 keep their addresses.
+  assert.equal(REDIRECTS["start/quick-start/index.html"], "docs/quick-start/");
+  assert.equal(REDIRECTS["bugs/exploration/index.html"], "search/dungeon/");
+  assert.equal(REDIRECTS["bugs/replay/index.html"], "part3-building/20-debugging.html");
+  for (const to of Object.values(REDIRECTS)) assert.ok(!(to + "index.html" in REDIRECTS), `${to} is a redirect too`);
   assert.match(redirectPage("/moonpool/"), /url=\/moonpool\//);
   assert.match(redirectPage("/moonpool/"), /location\.replace\("\/moonpool\/" \+ location\.search \+ location\.hash\)/);
 });

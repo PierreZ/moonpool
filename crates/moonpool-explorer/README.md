@@ -96,8 +96,7 @@ every continuation starts from state it can rebuild. A bug recipe in
 None. On unix the crate uses `libc` (`fork`, `waitpid`, `mmap`). On a target
 without `fork`, such as `wasm32-unknown-unknown`, it builds with the worker
 pool left out: every timeline runs in process (`workers` is ignored) and the
-shared tables are heap allocations. The site's dungeon page runs it so in a
-browser. `moonpool-sim` depends on it behind its `exploration` feature (on by
+shared tables are heap allocations. `moonpool-sim` depends on it behind its `exploration` feature (on by
 default).
 
 ## Platform and scope
@@ -112,7 +111,7 @@ processes only from a standalone single-threaded simulation binary: raw
 ## Documentation
 
 - [Multiverse Exploration](https://pierrez.github.io/moonpool/part5-building-on-top/01-exploration.html) in the Sim Book
-- [Timeline exploration](https://pierrez.github.io/moonpool/bugs/exploration/) on the website: a recorded exploration tree
+- [Guide the search](https://pierrez.github.io/moonpool/search/) on the website
 - [API documentation](https://docs.rs/moonpool-explorer)
 
 ## License

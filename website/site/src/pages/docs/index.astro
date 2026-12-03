@@ -1,0 +1,42 @@
+---
+// Docs: the door to the long text (Pierre, 2026-12-03: the book is one link).
+// The quick start, the chapters of the book part by part, the API, the
+// crates. The chapters come from SUMMARY.md and the crates from the two
+// tables of the README: this page has no list of its own.
+import Doc from "../../layouts/Doc.astro";
+import { url } from "../../nav";
+import { shelf } from "../../lib/docs.mjs";
+import { moonpoolReadmeCrates } from "../../lib/source.mjs";
+
+type Node = { title: string; path: string; children: Node[] };
+const crates = moonpoolReadmeCrates().filter((c: { published: boolean }) => c.published);
+---
+<Doc title="Docs" book description="The quick start, the book, the API.">
+  <h2 id="start">Start</h2>
+  <ul>
+    <li><a href={url("docs/quick-start/")}>Quick start</a>: one test, one report, one replay.</li>
+    <li><a href="https://docs.rs/moonpool">The API on docs.rs</a></li>
+  </ul>
+
+  <h2 id="book">The book</h2>
+  {shelf().map(({ part, chapters }) => (
+    <>
+      {part && <h3>{part}</h3>}
+      <ul class="shelf">
+        {chapters.map((n: Node) => <li><a href={url(n.path)}>{n.title}</a></li>)}
+      </ul>
+    </>
+  ))}
+
+  <h2 id="crates">The crates</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Crate</th><th>Purpose</th></tr></thead>
+      <tbody>
+        {crates.map((c: { name: string; purpose: string }) => (
+          <tr><td><a href={`https://docs.rs/${c.name}`}><code>{c.name}</code></a></td><td set:html={c.purpose.replace(/`([^`]+)`/g, "<code>$1</code>")} /></tr>
+        ))}
+      </tbody>
+    </table>
+  </div>
+</Doc>

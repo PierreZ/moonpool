@@ -48,7 +48,7 @@ export function pathOf(file) {
   return slugOf(file) + ".html";
 }
 
-/** The two book files that are not chapter pages: `/start/` shows welcome.md, `/reference/` shows index.md. */
+/** The two book files that are not chapter pages: a link to one of them goes to `/docs/`. */
 export const GUIDE_INDEX = ["welcome.md", "index.md"];
 
 const EXTERNAL = /^(?:[a-z][a-z0-9+.-]*:|#|\/)/i;
@@ -72,7 +72,7 @@ export function rewriteLinks(md, file, base, known) {
     if (resolved.startsWith("..")) throw new Error(`${file}: link ${target} leaves the book`);
     if (path.endsWith(".md")) {
       if (!known.has(resolved)) throw new Error(`${file}: link to ${target}, which is not a chapter`);
-      if (GUIDE_INDEX.includes(resolved)) return `${base}${resolved === "index.md" ? "reference/" : "start/"}${hash}`;
+      if (GUIDE_INDEX.includes(resolved)) return `${base}docs/${hash}`;
       return base + pathOf(resolved) + hash;
     }
     return base + resolved + hash;

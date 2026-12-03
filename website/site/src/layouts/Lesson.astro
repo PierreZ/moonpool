@@ -1,0 +1,31 @@
+---
+// A page of the tour (src/lib/tour.mjs): its number, its title, a few steps
+// with one drawing each, then the link to the next page. A page of the tour
+// has at most 300 words: what does not fit is in the book.
+import Base from "./Base.astro";
+import { url } from "../nav";
+import { TOUR, tourStop } from "../lib/tour.mjs";
+
+interface Props {
+  /** The address of the page in TOUR ("how-it-works/"). */
+  path: string;
+  description: string;
+}
+const { path, description } = Astro.props;
+const { stop, number, prev, next } = tourStop(path);
+---
+<Base title={stop.title.replace(/\.$/, "")} description={description} section={path}>
+  <div class="page lesson">
+    <div class="titleblock">
+      <div class="kicker label">{number} of {TOUR.length} · {stop.name}</div>
+      <h1>{stop.title}</h1>
+    </div>
+    <article class="prose">
+      <slot />
+    </article>
+    <nav class="pager label" aria-label="Next and previous pages">
+      {prev ? <a href={url(prev.path)}>← {prev.name}</a> : <a href={url()}>← Home</a>}
+      {next ? <a href={url(next.path)}>Next: {next.name} →</a> : <a href={url("faults/")}>Next: every fault →</a>}
+    </nav>
+  </div>
+</Base>

@@ -1,0 +1,36 @@
+---
+// Page 2 of the tour: the mechanism. Each wait is an event, one thread runs
+// the tasks, and the clock jumps when each task waits.
+import Lesson from "../../layouts/Lesson.astro";
+import Clock from "../../components/figures/Clock.astro";
+import Queue from "../../components/figures/Queue.astro";
+import { url } from "../../nav";
+---
+<Lesson path="how-it-works/" description="In the simulation, each wait is an event with a time. When each task waits, the clock jumps to the next event.">
+  <ol class="beats">
+    <li>
+      <h2>A distributed program waits most of the time.</h2>
+      <p>For a message. For a disk. For a timer.</p>
+    </li>
+    <li>
+      <h2>Each wait is an event with a time.</h2>
+      <p>All the events are in one queue, in the order of their times.</p>
+    </li>
+    <li>
+      <h2>One thread runs the tasks, one at a time.</h2>
+      <p>The seed gives the order. No two tasks run at the same instant, so a run has one order of events only.</p>
+    </li>
+    <li>
+      <h2>When each task waits, nothing can change.</h2>
+      <p>Thus the clock jumps to the next event. A timeout of 30 seconds costs no time.</p>
+      <Clock />
+    </li>
+    <li>
+      <h2>A fault is one more event in the queue.</h2>
+      <p>"Drop this reply." "Stop this machine at 12.410 s."</p>
+      <Queue />
+    </li>
+  </ol>
+  <p class="more">More in the book: <a href={url("part2-foundations/11-executor.html")}>the executor</a> and{" "}
+    <a href={url("part2-foundations/03-seeds.html")}>seeds</a>.</p>
+</Lesson>

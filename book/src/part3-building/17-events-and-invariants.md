@@ -8,8 +8,6 @@ Both need the same two parts: an append-only timeline of events, and a watcher t
 
 How would you find a dual leader in production? You would query your traces: every `leader_elected` event, grouped by term, flagged when two nodes claim the same one. Moonpool runs that query, on those traces, inside the simulation. **The instrumentation you ship for observability is the test oracle.**
 
-[Invariants](../bugs/invariants/) shows one on the website: the facts that the invariant of a small replicated register reads, one by one, and the read where a planted bug breaks it.
-
 ## Emitting Events
 
 A correctness fact is a plain `tracing` event. No marker, no derive, no moonpool API:

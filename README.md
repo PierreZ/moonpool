@@ -379,16 +379,13 @@ nix develop --command cargo xtask sim run-all
 
 ## Documentation
 
-- [**The site**](https://pierrez.github.io/moonpool/): a live run of a seed,
-  the [quick start](https://pierrez.github.io/moonpool/start/quick-start/) and
-  [The Sim Book](https://pierrez.github.io/moonpool/start/), the user guide
-  from philosophy to fault reference.
-- [**Simulation**](https://pierrez.github.io/moonpool/simulation/), [**faults**](https://pierrez.github.io/moonpool/faults/) and
-  [**bug finding**](https://pierrez.github.io/moonpool/bugs/): one page per technique, each with a
-  live run; the [playground](https://pierrez.github.io/moonpool/playground/) runs any seed of the site's small
-  system in your browser; the [extras](https://pierrez.github.io/moonpool/extras/) are the crates that are not the
-  simulator, with [moonpool-journal](https://pierrez.github.io/moonpool/extras/journal/) and
-  [moonpool-rpc](https://pierrez.github.io/moonpool/extras/rpc/) byte by byte.
+- [**The site**](https://pierrez.github.io/moonpool/): what simulation is, in
+  five short pages, from [the idea](https://pierrez.github.io/moonpool/simulation/)
+  to [the search for rare bugs](https://pierrez.github.io/moonpool/search/), and
+  [every fault](https://pierrez.github.io/moonpool/faults/) that moonpool injects.
+- [**Docs**](https://pierrez.github.io/moonpool/docs/): the
+  [quick start](https://pierrez.github.io/moonpool/docs/quick-start/) and The Sim
+  Book, the user guide from philosophy to fault reference.
 - API documentation on docs.rs: [`moonpool`](https://docs.rs/moonpool),
   [`moonpool-core`](https://docs.rs/moonpool-core),
   [`moonpool-sim`](https://docs.rs/moonpool-sim),

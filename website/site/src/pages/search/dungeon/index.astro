@@ -1,0 +1,134 @@
+---
+// The dungeon (Pierre, 2026-12-03: "keep the dungeon example"): the explorer
+// of moonpool-explorer on the 10-floor dungeon of the exploration example,
+// run in the browser. On wasm32 there is no fork, so the explorer runs every
+// timeline in process (crates/moonpool-wasm-demo/src/explore.rs). The page
+// shows a recorded exploration first, with the recorded replay of its
+// farthest timeline (tests/dungeon.rs writes src/runs/dungeon.json,
+// dungeon-timeline.json and dungeon-seeds.json), then the visitor's own.
+// public/dungeon.js draws the timelines and the floor maps; it holds no
+// simulation logic.
+import { Code } from "astro:components";
+import Doc from "../../../layouts/Doc.astro";
+import { url } from "../../../nav";
+import { excerpt, repoFile } from "../../../lib/source.mjs";
+import tree from "../../../runs/dungeon.json";
+import best from "../../../runs/dungeon-timeline.json";
+import seeds from "../../../runs/dungeon-seeds.json";
+import { dungeonFirst, dungeonReach } from "../../../../public/run-model.js";
+
+const dungeon = repoFile("crates/moonpool-wasm-demo/src/dungeon.rs");
+const gate = excerpt(dungeon, "if self.game.on_key_tile() && !self.game.has_key() {", "moonpool_sim::assert_sometimes!(true, KEY_FOUND_MSGS[lvl]);", 3);
+const runs = [600, 2000, 8000, 20000];
+// The numbers: the same count of runs with and without the explorer.
+const reach = { forks: dungeonReach(tree), seeds: dungeonReach(seeds) };
+const count = (n: number) => n.toLocaleString("en-US");
+const bar = (n: number) => `width: ${Math.round((n / tree.nodes.length) * 1000) / 10}%`;
+const deepest = (r: number[]) => r.filter((n) => n > 0).length;
+const first = { forks: dungeonFirst(tree), seeds: dungeonFirst(seeds) };
+const run = (i: number | null) => (i === null ? "never" : i === 0 ? "the first run" : "run " + count(i + 1));
+---
+<Doc
+  title="The dungeon"
+  kicker="guide the search · live"
+  section="search/"
+  description="A game that needs ten rare things in a row. Watch the explorer find the treasure in your browser."
+  prev={{ title: "Guide the search", path: "search/" }}
+  next={{ title: "Every fault", path: "faults/" }}
+>
+  <h2>The game</h2>
+  <ul>
+    <li>A player walks at random through the rooms of a floor.</li>
+    <li>A key is hidden in one room. On the key tile, the player finds it with a chance of 2 in 100.</li>
+    <li>The stairs go down only with the key.</li>
+    <li>Monsters hit the player. The run ends when the player has no health left.</li>
+    <li>The treasure is on floor 10. It is the planted bug: a run that reaches it fails.</li>
+  </ul>
+  <p>One seed alone stays on floor 1 or 2. The explorer keeps each run that finds something new, and starts
+    new timelines from that moment.</p>
+
+  <h2>See it</h2>
+  <p>Each line is one timeline. The random draws go to the right, and the floors go up. The blue line is the
+    path of the selected timeline: at first, the one that goes the farthest.</p>
+  <div class="breakout">
+    <form class="run dg" id="dg-form" aria-label="The exploration of the dungeon">
+      <div class="run-head label"><span>the exploration</span><span id="dg-share"></span></div>
+      <div class="switches dg-config">
+        <label>seed <input id="dg-seed" inputmode="numeric" pattern="[0-9]*" maxlength="15" autocomplete="off" /></label>
+        <button class="btn small" type="button" id="dg-random">Random seed</button>
+        <label>runs <select id="dg-runs">{runs.map((n) => <option value={n}>{n.toLocaleString("en")}</option>)}</select></label>
+        <label>mode <select id="dg-mode"><option value="1">with forks</option><option value="0">seeds only</option></select></label>
+        <button class="btn primary small" type="submit" id="dg-go">▶ Explore</button>
+      </div>
+      <div class="strip dg-strip" id="dg-strip" aria-live="polite"></div>
+      <div class="dg-chart-wrap">
+        <canvas id="dg-chart" class="dg-chart" role="img" aria-label="The timelines of the exploration: draws to the right, floors up"></canvas>
+      </div>
+      <div class="switches dg-scrub">
+        <button class="btn small" type="button" id="dg-play">▶ Replay the search</button>
+        <label class="dg-range">after <input type="range" id="dg-shown" min="1" value="1" /> <span id="dg-shown-n"></span></label>
+      </div>
+      <div class="switches">
+        <span class="label">select</span>
+        <button class="btn small" type="button" id="dg-root">The root</button>
+        <button class="btn small" type="button" id="dg-deep">The deepest</button>
+        <button class="btn small" type="button" id="dg-bug">The treasure</button>
+        <button class="btn small" type="button" id="dg-focus" aria-pressed="true">Only its path</button>
+        <span class="dg-key label"><i class="k-floor"></i> floor <i class="k-key"></i> key <i class="k-dead"></i> dead <i class="k-bug"></i> treasure</span>
+      </div>
+      <p class="run-out" id="dg-info" aria-live="polite"></p>
+    </form>
+    <section class="run run-under" aria-label="The path of the selected timeline">
+      <div class="run-head label"><span id="dg-path-title">the path of a timeline</span><span id="dg-path-n"></span></div>
+      <ol class="dg-path" id="dg-path"></ol>
+    </section>
+    <section class="run run-under dg-map" aria-label="The floors of the selected timeline">
+      <div class="run-head label"><span id="dg-map-title">the floors of a timeline</span><span id="dg-map-steps"></span></div>
+      <div class="switches" id="dg-floors"></div>
+      <ul class="dg-legend" aria-label="The signs of the map">
+        <li><b>@</b>player</li><li><b>k</b>hidden key</li><li><b>&gt;</b>stairs down</li><li><b>!</b>potion</li><li><b>^</b>trap</li><li><b>$</b>treasure</li>
+      </ul>
+      <div class="dg-grid-wrap"><canvas id="dg-grid" class="dg-grid" role="img" aria-label="The map of the floor with the path of the player"></canvas></div>
+      <div class="switches dg-walk">
+        <button class="btn small" type="button" id="dg-walk">▶ Walk</button>
+        <label class="dg-range">step <input type="range" id="dg-step" min="0" value="0" /> <span id="dg-step-n"></span></label>
+      </div>
+      <p class="run-out" id="dg-map-out"></p>
+    </section>
+    <noscript><p>The live exploration needs JavaScript.</p></noscript>
+  </div>
+  <script is:inline type="application/json" id="dg-tree" set:html={JSON.stringify(tree).replace(/</g, "\\u003c")} />
+  <script is:inline type="application/json" id="dg-best" set:html={JSON.stringify(best).replace(/</g, "\\u003c")} />
+
+  <h2>With and without the explorer</h2>
+  <p>The same dungeon, the same {count(tree.nodes.length)} runs. Without the explorer, each run is a new seed
+    that starts from zero. With it, the runs are the timelines of seed {tree.config.seed}. The table counts the
+    runs that reach each floor.</p>
+  <div class="table-wrap">
+    <table class="reach">
+      <thead><tr><th>floor</th><th>seeds only: runs there</th><th>first</th><th>with forks: runs there</th><th>first</th></tr></thead>
+      <tbody>
+        {reach.forks.map((n, k) => (
+          <tr class={k + 1 === tree.floors ? "goal" : undefined}>
+            <th scope="row">{k + 1 === tree.floors ? "$" + (k + 1) : "F" + (k + 1)}</th>
+            <td class="bars"><span class="reach-bar plain" style={bar(reach.seeds[k])}></span><span class="n">{count(reach.seeds[k])}</span></td>
+            <td>{run(first.seeds[k])}</td>
+            <td class="bars"><span class="reach-bar" style={bar(n)}></span><span class="n">{count(n)}</span></td>
+            <td>{run(first.forks[k])}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  </div>
+  <p>With seeds only, the deepest run is on floor {deepest(reach.seeds)}. With forks, it is on floor{" "}
+    {deepest(reach.forks)}. A new seed needs all its luck in one run, so the chances multiply. The explorer
+    keeps each step, so the costs add up.</p>
+
+  <h2>The code</h2>
+  <p>The rare thing is a plain <code>assert_sometimes!</code> behind a chance of 2 in 100. The explorer sees
+    the first time that each assertion passes, and starts new timelines there:</p>
+  <Code theme="css-variables" lang="rust" code={gate} />
+  <p class="more">More in the book: <a href={url("part5-building-on-top/01-exploration.html")}>exploration</a>.
+    The same dungeon runs natively as <code>cargo xtask sim run dungeon</code>.</p>
+  <script is:inline type="module" src={url("dungeon.js")}></script>
+</Doc>

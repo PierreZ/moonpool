@@ -4,9 +4,8 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { chapters, parseSummary, pathOf, placeToc, rewriteLinks, splitCode, takeTitle, tocHtml } from "./book.mjs";
-import { CRATE_NOTES, crateEntries } from "./crates.mjs";
-import { EXTRAS, EXTRA_KINDS } from "./extras.mjs";
-import { PLACES, placed, placedChapters, placeOfChapter, shelf } from "./places.mjs";
+import { bookChapters, DOCS_PAGES, neighbours, shelf } from "./docs.mjs";
+import { TOUR, tourStop } from "./tour.mjs";
 import { builderCall, crateDocTest, moonpoolDocTest, moonpoolReadmeCrates, readmeCrates } from "./source.mjs";
 
 const BASE = "/moonpool/";
@@ -39,7 +38,7 @@ test("rewriteLinks makes links absolute and keeps anchors", () => {
   const md = "See [b](../part2/b.md#x), [w](../welcome.md), [img](images/l.png) and [web](https://x.y/a.md).";
   assert.equal(
     rewriteLinks(md, "part1/a.md", BASE, KNOWN),
-    "See [b](/moonpool/part2/b.html#x), [w](/moonpool/start/), [img](/moonpool/part1/images/l.png) and [web](https://x.y/a.md).",
+    "See [b](/moonpool/part2/b.html#x), [w](/moonpool/docs/), [img](/moonpool/part1/images/l.png) and [web](https://x.y/a.md).",
   );
 });
 
@@ -79,41 +78,31 @@ test("the table of contents nests levels 2 to 4 and replaces the marker", () => 
   assert.equal(placeToc("<p>x</p><!-- toc --><p>y</p>", []), "<p>x</p><p>y</p>");
 });
 
-test("each chapter of the book has one place, and the pager stays in the place", () => {
-  const list = placedChapters();
+test("each chapter of the book is in Docs once, and the pager follows SUMMARY.md", () => {
+  const list = bookChapters();
   assert.equal(list.length, chapters().length - 2, "every chapter but the two index files");
-  for (const p of PLACES) assert.ok(list.some((c) => c.place === p.key), `${p.name} has no chapter`);
-  const of = (file) => list.find((c) => c.file === file).place;
-  assert.equal(of("part3-building/10-network-faults.md"), "faults");
-  assert.equal(of("part5-building-on-top/03-frontier-controller.md"), "bugs");
-  assert.equal(of("part4-networking/01-simulating-network.md"), "simulation");
-  for (const e of EXTRAS) assert.equal(of(e.chapter), "extras", e.chapter);
-  // The pager of a chapter goes through the chapters of its place only.
-  const { place, prev, next } = placeOfChapter("part3-building/10-network-faults.md");
-  assert.equal(place.key, "faults");
-  assert.equal(of(prev.file), "faults");
-  assert.equal(of(next.file), "faults");
-  assert.equal(placeOfChapter(list.find((c) => c.place === "reference").file).prev, undefined);
+  const tree = shelf();
+  const flat = (nodes) => nodes.flatMap((n) => [n.path, ...flat(n.children)]);
+  assert.deepEqual(tree.flatMap((p) => flat(p.chapters)), list.map((c) => pathOf(c.file)));
+  const chaos = flat(tree.flatMap((p) => p.chapters.filter((n) => n.path === "part3-building/07-chaos.html")));
+  assert.ok(chaos.includes("part3-building/10-network-faults.html"), "a chapter keeps its children");
+  assert.equal(neighbours(list[0].file).prev, undefined);
+  assert.deepEqual(neighbours(list[1].file).prev, list[0]);
+  assert.deepEqual(neighbours(list[1].file).next, list[2]);
+  assert.throws(() => neighbours("nope.md"), /not a chapter/);
+  assert.deepEqual(DOCS_PAGES.map((p) => p.path), ["docs/", "docs/quick-start/"]);
 });
 
-test("placed gives a child the place of its parent, and a moved chapter its own", () => {
-  const list = parseSummary("[W](./welcome.md)\n- [A](./a.md)\n  - [B](./b.md)\n  - [C](./c.md)\n  - [D](./d.md)\n");
-  const out = placed(list, { "a.md": "faults" }, { "c.md": "extras" });
-  assert.deepEqual(out.map((c) => [c.file, c.place, c.depth]), [["a.md", "faults", 0], ["b.md", "faults", 1], ["c.md", "extras", 0], ["d.md", "faults", 1]]);
-  // The children of a moved chapter go with it, one level under it.
-  const deep = parseSummary("- [A](./a.md)\n  - [B](./b.md)\n    - [C](./c.md)\n  - [D](./d.md)\n- [E](./e.md)\n");
-  const lifted = placed(deep, { "a.md": "faults", "e.md": "bugs" }, { "b.md": "extras" });
-  assert.deepEqual(lifted.map((c) => [c.file, c.place, c.depth]), [["a.md", "faults", 0], ["b.md", "extras", 0], ["c.md", "extras", 1], ["d.md", "faults", 1], ["e.md", "bugs", 0]]);
-  assert.throws(() => placed(list, {}, {}), /a\.md has no place/);
-  assert.throws(() => placed(list, { "a.md": "faults", "gone.md": "bugs" }, {}), /names \[gone\.md\]/);
-});
-
-test("the sidebar of a place has its pages, then its chapters as a tree", () => {
-  const { pages, chapters: tree } = shelf("faults");
-  assert.deepEqual(pages.map((p) => p.path).slice(0, 2), ["faults/", "faults/network/"]);
-  const chaos = tree.find((n) => n.path === "part3-building/07-chaos.html");
-  assert.ok(chaos.children.some((n) => n.path === "part3-building/10-network-faults.html"));
-  assert.ok(shelf("extras").pages.some((p) => p.path === "extras/crates/"));
+test("the tour has five pages in order, each with its number and its neighbours", () => {
+  assert.deepEqual(TOUR.map((t) => t.path), ["simulation/", "how-it-works/", "providers/", "fakes/", "search/"]);
+  TOUR.forEach((t, i) => {
+    const { stop, number, prev, next } = tourStop(t.path);
+    assert.equal(stop, t);
+    assert.equal(number, i + 1);
+    assert.equal(prev, TOUR[i - 1]);
+    assert.equal(next, TOUR[i + 1]);
+  });
+  assert.throws(() => tourStop("nothing/"), /not a page of TOUR/);
 });
 
 test("crateDocTest takes the first rust block and drops hidden lines", () => {
@@ -128,16 +117,12 @@ test("the moonpool doc test has the builder call the home page shows", () => {
   assert.match(call, /assert_eq!\(report\.failed_runs, 0\);$/);
 });
 
-test("the crate table of the README and the notes name the same crates", () => {
+test("the two crate tables of the README give each crate its group", () => {
   const rows = moonpoolReadmeCrates();
   assert.ok(rows.length >= 10);
-  const entries = crateEntries(rows);
-  // The two tables of the README: the simulator, then the extras.
   const group = (name) => rows.find((r) => r.name === name)?.group;
   for (const name of ["moonpool", "moonpool-core", "moonpool-sim", "moonpool-explorer"]) assert.equal(group(name), "simulator", name);
   for (const name of ["moonpool-journal", "moonpool-rpc", "moonpool-walk", "moonpool-tla", "moonpool-hyper", "moonpool-prometheus"]) assert.equal(group(name), "extras", name);
-  const names = new Set(chapters().map((c) => c.file));
-  for (const e of entries) assert.ok(names.has(e.chapter), `${e.name}: chapter ${e.chapter} is not in SUMMARY.md`);
 });
 
 test("readmeCrates takes the group of a row from the heading of its table", () => {
@@ -149,26 +134,6 @@ test("readmeCrates takes the group of a row from the heading of its table", () =
   // A separator row with a space after it, and a heading inside a code block.
   const odd = readmeCrates("### Extras\n\n```sh\n# The simulator\n```\n\n| Crate | Purpose | Published |\n|--|--|--| \r\n| `b` | x | no |\n");
   assert.deepEqual(odd.map((r) => [r.name, r.group]), [["b", "extras"]]);
-});
-
-test("every extra names a chapter of the book, and a crate of the extras table", () => {
-  const files = new Set(chapters().map((c) => c.file));
-  const rows = moonpoolReadmeCrates();
-  for (const e of EXTRAS) {
-    assert.ok(files.has(e.chapter), `${e.name}: ${e.chapter} is not in SUMMARY.md`);
-    assert.equal(rows.find((r) => r.name === e.crate)?.group, "extras", `${e.crate} is not in the Extras table of the README`);
-    assert.ok(EXTRA_KINDS.some((k) => k.kind === e.kind), `${e.name}: kind ${e.kind}`);
-  }
-  // The other direction: a published crate of the Extras table is on the extras page.
-  // `moonpool-rpc-derive` is a part of the entry of `moonpool-rpc`.
-  for (const r of rows.filter((r) => r.group === "extras" && r.published && r.name !== "moonpool-rpc-derive")) {
-    assert.ok(EXTRAS.some((e) => e.crate === r.name), `${r.name} has no entry in EXTRAS`);
-  }
-});
-
-test("crateEntries fails on a crate with no note", () => {
-  const rows = readmeCrates("### Extras\n\n| Crate | Purpose | Published |\n|--|--|--|\n| `new-crate` | x | yes |\n");
-  assert.throws(() => crateEntries(rows, CRATE_NOTES), /no note for \[new-crate\]/);
 });
 
 test("tokens.css: each text colour has 4.5:1 or more on the page and on a panel", () => {
@@ -208,7 +173,8 @@ test("rustFn takes one top-level function, and the pages' functions exist", asyn
   const src = "use x;\n\nfn main() {\n    if a {\n    }\n}\n\nfn other() {}\n";
   assert.equal(rustFn(src, "main"), "fn main() {\n    if a {\n    }\n}");
   assert.throws(() => rustFn(src, "nope"));
-  assert.match(repoFn("crates/moonpool-wasm-demo/src/bin/sim_register.rs", "main"), /check_determinism\(\)/);
+  assert.equal(rustFn("pub async fn a() {\n}\n", "a"), "pub async fn a() {\n}");
+  assert.match(repoFn("crates/moonpool/examples/retrying_worker.rs", "fetch_with_retry"), /sleep/);
 });
 
 test("the engine's fault tables and the register's hints read from the code", async () => {
@@ -237,35 +203,16 @@ test("excerpt takes the lines between two markers, without their indent", async 
   assert.equal(excerpt(text, "y();", "y();", 1), "    y();\n}", "after takes more lines");
 });
 
-test("a page of a section knows its section and its neighbours", async () => {
-  const { SECTIONS, placeOf } = await import("./sections.mjs");
-  assert.deepEqual(SECTIONS.map((s) => s.path), ["simulation/", "faults/", "bugs/"]);
-  for (const section of SECTIONS) {
-    section.pages.forEach((page, i) => {
-      assert.ok(page.path.startsWith(section.path), `${page.path} is under ${section.path}`);
-      const place = placeOf(page.path);
-      assert.equal(place.section, section);
-      assert.equal(place.prev, section.pages[i - 1]);
-      assert.equal(place.next, section.pages[i + 1]);
-    });
-  }
-  assert.throws(() => placeOf("faults/nothing/"), /not a page of SECTIONS/);
-});
-
-test("the fault catalogue has each fault family of the code, with its notes", async () => {
-  const { catalogue, NOTES, referenceRows, snake } = await import("./faults.mjs");
-  const surfaces = catalogue();
-  assert.deepEqual(surfaces.map((s) => s.type), ["NetworkFault", "StorageFault", "RebootKind"]);
-  const families = surfaces.flatMap((s) => s.families);
+test("the fault catalogue has each fault of the code, with its notes", async () => {
+  const { catalogue, NOTES, MORE, words } = await import("./faults.mjs");
+  const groups = catalogue();
+  assert.deepEqual(groups.map((g) => g.key), ["network", "disk", "machines", "time"]);
+  const faults = groups.flatMap((g) => g.faults);
   // A note for a variant that is gone from the code is deleted with it.
-  assert.deepEqual(Object.keys(NOTES).sort(), families.map((f) => f.variant).sort());
-  for (const f of families) assert.ok(f.what.length > 10 && f.models && f.finds, f.variant);
-  // The names are the ones the engine of the site takes in a config.
-  const engine = readFileSync(new URL("../../../../crates/moonpool-wasm-demo/src/engine.rs", import.meta.url), "utf8");
-  for (const s of surfaces.slice(0, 2)) for (const f of s.families) assert.match(engine, new RegExp(`"${f.name}",\\s*${s.type}::${f.variant}\\b`), f.name);
-  assert.equal(snake("DroppedMutationDiscard"), "dropped_mutation_discard");
-  const md = "## A\n\n| `X` | Bit | What happens |\n|---|---|---|\n| `Clog` | 1 | Held. |\n\n## B\n\n| `Y` | What happens |\n|---|---|\n| `Eio` | Fails. |\n";
-  assert.deepEqual(referenceRows(md, "A"), { Clog: "Held." });
-  assert.deepEqual(referenceRows(md, "B"), { Eio: "Fails." });
-  assert.throws(() => referenceRows(md, "C"), /no "## C"/);
+  const more = Object.values(MORE).flat().length;
+  assert.equal(faults.length, Object.keys(NOTES).length + more);
+  for (const name of Object.keys(NOTES)) assert.ok(faults.some((f) => f.name === words(name)), name);
+  for (const f of faults) assert.ok(f.models.length > 10 && f.finds.length > 10, f.name);
+  assert.equal(new Set(faults.map((f) => f.id)).size, faults.length, "each fault has its own anchor");
+  assert.equal(words("DroppedMutationDiscard"), "dropped mutation discard");
 });

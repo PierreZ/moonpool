@@ -54,9 +54,8 @@ nix develop --command bash -c 'cd website/site && npm ci && npm run build'
 ```
 
 The book is part of the site (`website/site/`, an Astro app; read
-`website/site/AGENTS.md`). The build renders each chapter at its old address
-in its place of the top bar (`src/lib/places.mjs`: a new chapter of depth 0
-needs its place there), fails on a link to a chapter that does not exist, and
+`website/site/AGENTS.md`). The build renders each chapter at its old address,
+behind Docs, in the order of `SUMMARY.md`, fails on a link to a chapter that does not exist, and
 indexes every page for the search. `npm run dev` in `website/site/` serves it with reload.
 
 The wasm demo embedded in the book is built by

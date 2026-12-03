@@ -1,0 +1,61 @@
+---
+// Page 4 of the tour: how you write the simulated twin of a thing that is
+// yours. The ideas are those of two posts of Pierre (2026): the boundary of
+// what you own, the small surface, the verified fake, and the fake that is
+// worse than production. The code is the `Resolver` trait and its two
+// implementations.
+import { Code } from "astro:components";
+import Lesson from "../../layouts/Lesson.astro";
+import Fake from "../../components/figures/Fake.astro";
+import { excerpt, repoFile } from "../../lib/source.mjs";
+
+const trait = excerpt(repoFile("crates/moonpool-core/src/resolver.rs"), "pub trait Resolver", "}");
+const real = excerpt(repoFile("crates/moonpool-core/src/resolver.rs"), "impl Resolver for TokioResolver", "lookup_host");
+const fake = excerpt(repoFile("crates/moonpool-sim/src/providers/resolver.rs"), "impl Resolver for ScriptedResolver", "self.answer(target)");
+---
+<Lesson path="fakes/" description="Put a trait in front of a thing you do not control, and give it a simulated twin that fails on demand.">
+  <p class="lede">A container is up or down. Production fails in part: one partition of three, one read of ten.
+    A fake can fail in part. A container cannot.</p>
+  <ol class="beats">
+    <li>
+      <h2>Find the boundary.</h2>
+      <p>Which code do you own? Where does it give control to a thing that can fail? Put the fake there.</p>
+    </li>
+    <li>
+      <h2>Keep only what your code sees.</h2>
+      <p>S3 is hundreds of services. Your code sees four verbs: GET, PUT, LIST, DELETE. A fake S3 is a{" "}
+        <code>HashMap</code>.</p>
+    </li>
+    <li>
+      <h2>Prove that the fake is honest.</h2>
+      <p>Write one test suite. Run it on the fake at each commit. Run it on the real service each night.</p>
+    </li>
+    <li>
+      <h2>Make the fake worse than production.</h2>
+      <p>Lose a write and answer "ok". Return old data. Return an error after the write landed. Never answer.
+        The seed replays each of these.</p>
+      <Fake />
+    </li>
+  </ol>
+  <h2>A small one from moonpool</h2>
+  <p>A DNS lookup is a thing that you do not control. The trait has one method:</p>
+  <Code theme="css-variables" lang="rust" code={trait} />
+  <p>The real one asks the operating system:</p>
+  <Code theme="css-variables" lang="rust" code={real + "\n        // ...\n    }\n}"} />
+  <p>The fake answers from a table that the test changes while the system runs:</p>
+  <Code theme="css-variables" lang="rust" code={fake + "\n    }\n}"} />
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th></th><th>Mocks</th><th>Containers</th><th>Fakes</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">State</th><td>none</td><td>the real service</td><td>in memory</td></tr>
+        <tr><th scope="row">Partial failure</th><td>by hand, in each test</td><td>not possible</td><td>built in</td></tr>
+        <tr><th scope="row">Speed</th><td>microseconds</td><td>minutes to start</td><td>microseconds</td></tr>
+        <tr><th scope="row">Replay</th><td>yes</td><td>no</td><td>yes, from the seed</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="more">More: <a href="https://pierrezemb.fr/posts/why-fakes-beat-mocks-and-testcontainers/">Why fakes beat
+    mocks and Testcontainers</a> and <a href="https://pierrezemb.fr/posts/designing-fakes-that-prove-correctness/">Designing
+    fakes that prove correctness</a>.</p>
+</Lesson>

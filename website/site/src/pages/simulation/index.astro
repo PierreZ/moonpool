@@ -1,5 +1,40 @@
 ---
-// The index of the section (src/components/SectionIndex.astro).
-import SectionIndex from "../../components/SectionIndex.astro";
+// Page 1 of the tour: the idea of simulation, for a reader who does not know
+// it. Five steps, each with one sentence to remember.
+import Lesson from "../../layouts/Lesson.astro";
+import World from "../../components/figures/World.astro";
+import Seeds from "../../components/figures/Seeds.astro";
 ---
-<SectionIndex section="simulation" />
+<Lesson path="simulation/" description="Your code runs in a world that one seed decides. A failure becomes a number that you can replay.">
+  <ol class="beats">
+    <li>
+      <h2>Your tests pass. Production fails.</h2>
+      <p>Your tests use a network that loses nothing, a disk that tells the truth and a clock that does not jump.
+        Production has none of these.</p>
+    </li>
+    <li>
+      <h2>Your program asks the world for five things.</h2>
+      <p>The time. The network. The disk. Random numbers. The order of its tasks.</p>
+      <World />
+    </li>
+    <li>
+      <h2>Moonpool gives it a different world.</h2>
+      <p>The code does not change. The world is a simulation.</p>
+      <World sim />
+    </li>
+    <li>
+      <h2>One number decides everything.</h2>
+      <p>Each delay, each fault and each task order comes from one seed.</p>
+      <Seeds />
+    </li>
+    <li>
+      <h2>Thus a failure is a number.</h2>
+      <p>Seed 4217 fails today. It fails the same way tomorrow, on your machine, under a debugger.</p>
+    </li>
+  </ol>
+  <aside class="limits">
+    <h2>What simulation does not do</h2>
+    <p>It does not measure performance. It finds only the faults that the simulated world can make. Use it with
+      tests on real hardware.</p>
+  </aside>
+</Lesson>

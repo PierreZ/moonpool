@@ -1,168 +1,89 @@
 ---
-// The home page (site rebuild, step 8; Pierre's plan of 2026-12-03): the
-// hero and a live run of one seed, then one panel per section of the site,
-// each with what the technology does, figures that a Rust test recorded and
-// the pages of the section: the exact run (src/runs/numbers/), the fault
-// families read from the code (src/lib/faults.mjs), and seeds against forks
-// (the recorded exploration of /bugs/exploration/ as a still chart,
-// src/components/DungeonChart.astro). Then a test and who uses it.
-//
-// The run is the small system of the site (crates/moonpool-wasm-demo): the
-// page shows the run that `cargo test -p moonpool-wasm-demo --test site_runs`
-// recorded in src/runs/home.json, then the player (public/player.js) runs the
-// same seed in the engine, compiled to wasm, in a Web Worker.
+// The home page (Pierre, 2026-12-03: the home page shows the features). One
+// sentence, one drawing, then one card per feature: each card goes to the
+// page that explains it. Then who moonpool is for, with the comparison, and
+// the first test.
 import { Code } from "astro:components";
 import Base from "../layouts/Base.astro";
-import Panel from "../components/Panel.astro";
-import DungeonChart from "../components/DungeonChart.astro";
+import Transfer from "../components/figures/Transfer.astro";
 import { url } from "../nav";
-import { dungeonChain, dungeonFigures, dungeonReach } from "../../public/run-model.js";
-import dungeon from "../runs/dungeon.json";
-import { builderCall, homeFigures, moonpoolDocTest } from "../lib/source.mjs";
-import runs from "../runs/home.json";
-import PageList from "../components/PageList.astro";
-import Numbers from "../components/Numbers.astro";
-import { numbers } from "../lib/numbers.mjs";
+import { TOUR } from "../lib/tour.mjs";
 import { catalogue } from "../lib/faults.mjs";
-import seedsOnly from "../runs/dungeon-seeds.json";
+import { builderCall, moonpoolDocTest, workspaceVersion } from "../lib/source.mjs";
 
+const groups = catalogue();
+const faults = groups.reduce((n: number, g: { faults: unknown[] }) => n + g.faults.length, 0);
+const disk = groups.find((g: { key: string }) => g.key === "disk").faults.length;
 const call = builderCall(moonpoolDocTest());
-const test = `#[test]
-fn server_accepts_under_chaos() -> Result<(), moonpool::SimulationError> {
-${call.split("\n").map((l) => "    " + l).join("\n")}
-    Ok(())
-}`;
-const figures = homeFigures();
-const dg = dungeonFigures(dungeon);
-const dgFar = dg.bug ?? dg.deepest;
-const dgForks = dungeonChain(dungeon.nodes, dgFar).length - 1;
-const count = (n: number) => n.toLocaleString("en-US");
-// The deepest floor that the same count of plain seeds reaches (0: none).
-const seedsDeepest = dungeonReach(seedsOnly).filter((n: number) => n > 0).length;
-const twice = numbers("determinism");
-const clock = numbers("time").rows.find((r: { name: string }) => r.name === "every surface");
-if (!clock) throw new Error("src/runs/numbers/time.json has no row \"every surface\"");
-if (seedsOnly.config.seed !== dungeon.config.seed || seedsOnly.nodes.length !== dungeon.nodes.length) {
-  throw new Error("dungeon-seeds.json is not the same seed and the same count of runs as dungeon.json");
-}
-const surfaces = catalogue();
-const faultCount = surfaces.reduce((n: number, f: { families: unknown[] }) => n + f.families.length, 0);
+const features = [
+  ["Exact replay", "One seed gives one run. The seed that fails, fails again each time.", "simulation/"],
+  ["Time that jumps", "When each task waits, the clock jumps. One hour of timeouts runs in milliseconds.", "how-it-works/"],
+  [`${faults} faults`, "Lost messages, dead machines, disks that lie, clocks that drift.", "faults/"],
+  ["The same code", "The code that you test is the code that you ship. Only the world changes.", "providers/"],
+  ["Your own fakes", "A fake S3 is a HashMap that can lie. The seed decides when.", "fakes/"],
+  ["Code that guides the search", "Your code tells the simulator what must happen and where a crash hurts.", "search/"],
+  ["In your browser", "The simulator compiles to WebAssembly. Watch the explorer walk a dungeon.", "search/dungeon/"],
+  ["Your stack", "Tokio in production. An adapter for hyper; tonic and axum run on it.", "part4-integration/08-hyper-stack.html"],
+];
+// Read in the code of the two libraries on 2026-12-03 (turmoil ea2af43, madsim 519950e).
+const compare = [
+  ["Your code and the simulator", "written together, on traits", "the simulator replaces tokio at build time", "the simulator replaces tokio::net"],
+  ["Tokio code that exists", "you port it", "runs as it is", "runs almost as it is"],
+  ["The code opens its rare branches", "buggify!", "buggify()", "no"],
+  ["The code names a dangerous moment", "hint!", "no", "barriers (unstable)"],
+  ["The code says what must happen", "assert_sometimes!", "no", "no"],
+  ["A search with a guide", "swarm testing, timelines", "random seeds", "random seeds"],
+  ["Disk faults", `${disk} faults and a crash model`, "files in memory", "turmoil-fs (unstable)"],
+];
 ---
 <Base>
   <div class="home">
     <section class="hero">
-      <div class="kicker label"><span class="prompt">$</span> moonpool · deterministic simulation testing for Rust</div>
-      <h1>One seed, one exact run<span class="cursor" aria-hidden="true"></span></h1>
-      <p class="lede">Write your system once against provider traits. In tests, moonpool runs it in one thread on
-        a simulated network, disk and clock, and injects faults. In production, the same code runs on Tokio.
-        A failure gives you a seed, and the seed replays the failure.</p>
+      <h1>Break your distributed system on your laptop. Before production does.</h1>
+      <p class="lede">Moonpool runs your Rust services in a simulated world. It controls the time, the network and
+        the disks. It injects faults, and it replays each failure exactly. You write your code with the simulator,
+        not around it.</p>
       <div class="actions">
-        <a class="btn primary" href={url("playground/")}>▶ Run a seed</a>
-        <a class="btn" href={url("bugs/exploration/")}>Explore timelines</a>
-        <a class="btn" href={url("start/quick-start/")}>Quick start</a>
-        <a class="btn" href={url("start/")}>Start</a>
+        <a class="btn primary" href={url(TOUR[0].path)}>What is simulation? →</a>
+        <a class="btn" href={url("docs/quick-start/")}>Quick start</a>
       </div>
     </section>
 
-    <section class="run" aria-label="A live run" id="run">
-      <noscript><p class="aside">The live run needs JavaScript. <a href={url("start/")}>Start</a> explains each part of it.</p></noscript>
+    <Transfer />
+
+    <section aria-labelledby="features">
+      <h2 class="label" id="features">What moonpool gives you</h2>
+      <ul class="cards">
+        {features.map(([name, line, path]) => (
+          <li class="card"><a class="card-link" href={url(path)}><strong class="card-name">{name}</strong><p>{line}</p></a></li>
+        ))}
+      </ul>
     </section>
-    <p class="aside">The small system of the site (<a href={url("extras/crates/#moonpool-wasm-demo")}><code>moonpool-wasm-demo</code></a>):
-      three servers keep one value on disk, and a client writes it to a quorum and reads it back, with network
-      faults and reboots on. The page first shows the run that a Rust test recorded. Then it loads moonpool,
-      compiled to wasm, and runs the same seed in your browser. The network, the disk and the clock are simulated.
-      Type another seed to see another run.</p>
-    <script is:inline type="application/json" id="runs" set:html={JSON.stringify(runs).replace(/</g, "\\u003c")} />
 
-    <div class="strip" aria-label="moonpool in figures">
-      <div><span class="k">Provider traits</span><span class="v">{figures.providers.length}</span></div>
-      <div><span class="k">Chaos surfaces</span><span class="v">{figures.chaos.length}</span></div>
-      <div><span class="k">Assertion macros</span><span class="v">{figures.assertions.length}</span></div>
-      <div><span class="k">Mocks</span><span class="v">none</span></div>
-    </div>
-
-    <Panel num="01" title="Simulation: one seed, one exact run" meta="one thread · one clock · one seed">
-      <p>moonpool runs your system in one thread, on a simulated network, disk and clock. One seed feeds each
-        random draw: the order of the tasks, the latency of each message, each fault. So the same seed gives
-        the same run, event for event. Your code is generic over the provider traits, and the code under test
-        is the code you ship: no <code>Sim*</code> copy of your types, no test-only hook in the product.</p>
-      <div class="arch" role="img" aria-label="Your code is generic over the provider traits. In production the traits are TokioProviders: real TCP, a real disk, a real clock. In tests they are SimProviders: a simulated network, disk and clock, all driven by one seed.">
-        <div class="box">your code <small>generic over <code>P: Providers</code></small></div>
-        <div class="arrow">▼ {figures.providers.map((p) => p.replace("Provider", "").toLowerCase()).join(" · ")}</div>
-        <div class="two">
-          <div class="box">TokioProviders <small>production: real TCP, disk and clock</small></div>
-          <div class="box sim">SimProviders <small>tests: one thread, one seed, faults on</small></div>
+    <section aria-labelledby="for-you">
+      <h2 class="label" id="for-you">Is moonpool for you?</h2>
+      <p><strong>Yes</strong>, if you start a distributed system in Rust and you want the fault model of
+        FoundationDB and TigerBeetle in <code>cargo test</code>.</p>
+      <p><strong>Not yet</strong>, if you have a large Tokio code base that you cannot change. Look at madsim or
+        turmoil first: they hide the simulator under the code that you have.</p>
+      <p>Moonpool is young. Its API changes between releases.</p>
+      <details class="compare">
+        <summary class="label">Moonpool, madsim and turmoil</summary>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th></th><th>moonpool</th><th>madsim</th><th>turmoil</th></tr></thead>
+            <tbody>{compare.map((row) => <tr>{row.map((cell, i) => (i === 0 ? <th scope="row">{cell}</th> : <td>{cell}</td>))}</tr>)}</tbody>
+          </table>
         </div>
-      </div>
-      <div class="strip" aria-label="The recorded runs in figures">
-        <div><span class="k">Seeds run two times</span><span class="v">{twice.seeds}</span></div>
-        <div><span class="k">Events compared</span><span class="v">{count(twice.events)}</span></div>
-        <div><span class="k">Seeds with two different runs</span><span class="v">0</span></div>
-        <div><span class="k">Simulated time, in total</span><span class="v">{count(Math.round(clock.sim_ms / 1000))} s</span></div>
-      </div>
-      <p class="aside">A Rust test runs these seeds of the small system above with network faults, storage faults and
-        reboots on, and
-        fails if the two runs of one seed differ in one event. A wait takes no real time: the clock jumps to
-        the next event. The simulator has no syscall on its path, so it also compiles to wasm: the run above is
-        one.</p>
-      <PageList section="simulation" />
-    </Panel>
+        <p class="aside">Read in the code of the two libraries on 2026-12-03. They change: check them.</p>
+      </details>
+    </section>
 
-    <Panel num="02" title="Faults: what moonpool does to your system" meta={`${faultCount} fault families, read from the code`}>
-      <p>While your system runs, moonpool breaks the network, the disk and the processes under it. The seed decides
-        when each fault starts and where it strikes, and the same seed decides the same again. In swarm mode
-        each seed also draws its own set of fault families. Your code can also name its
-        own weak places: <code>buggify!</code> forces a rare branch and <code>hint!</code> names a moment where a
-        reboot hurts. Both do nothing in production.</p>
-      {surfaces.map((f) => (
-        <div class="fault-chips">
-          <h3 class="label"><a href={url(f.page)}>{f.name}</a> <span>{f.families.length} families</span></h3>
-          <ul>{f.families.map((x) => <li><a href={url("faults/#" + x.name)}>{x.name}</a></li>)}</ul>
-        </div>
-      ))}
-      <Numbers rows={[{ name: "none", label: "no chaos surface" }, { name: "all", label: "network, storage, reboots" }, { name: "swarm", label: "swarm" }]} />
-      <PageList section="faults" />
-    </Panel>
-
-    <Panel num="03" title="Bug finding: seeds and forks" meta="moonpool-explorer · in your browser">
-      <div class="dg-feature">
-        <p>A fault finds nothing alone. An invariant says what must never happen. An assertion names a rare
-          path: if no seed reaches it, the run fails. A red seed replays until the fix. Some bugs need many rare things in a
-          row, and a new seed starts from zero each time. The explorer keeps what a run found: at each discovery it forks the run, and each fork goes on from that moment
-          with another future. Here it is on a game of {dungeon.floors} floors where each floor needs a rare key.</p>
-        <a class="dgc-link" href={url("bugs/exploration/")}><DungeonChart /></a>
-        <div class="strip" aria-label="The recorded exploration in figures">
-          <div><span class="k">Seed</span><span class="v">{dungeon.config.seed}</span></div>
-          <div><span class="k">Timelines</span><span class="v">{count(dg.timelines)}</span></div>
-          <div><span class="k">The root alone</span><span class="v">floor {dg.rootFloor}</span></div>
-          <div><span class="k">The farthest</span><span class="v">floor {dungeon.nodes[dgFar].journey.floor}, {dgForks} forks</span></div>
-          <div><span class="k">The same count of plain seeds</span><span class="v">floor {seedsDeepest}</span></div>
-        </div>
-        <p class="aside">Each line is one timeline: draws to the right, floors up. The blue line is the path to the
-          farthest timeline, with a mark at each fork. A Rust test recorded this exploration.{" "}
-          <a href={url("bugs/exploration/")}>Timeline exploration</a> explains the technique and runs the same explorer
-          in your browser, compiled to wasm.</p>
-      </div>
-      <PageList section="bugs" />
-    </Panel>
-
-    <Panel num="04" title="A test" meta="from the crate-level doc test">
-      <div class="term">
-        <div class="term-head label"><span>rust</span><span>ten seeds, network faults on</span></div>
-        <Code theme="css-variables" lang="rust" code={test} />
-      </div>
-      <div class="term">
-        <div class="term-head label"><span>rust</span><span>a seed failed: replay it alone</span></div>
-        <Code theme="css-variables" lang="rust" code={"SimulationBuilder::new()\n    .set_debug_seeds(vec![failing_seed])\n    .set_iterations(1)"} />
-      </div>
-      <p class="aside"><a href={url("start/quick-start/")}>Quick start</a>: the whole file, how to run it and how to read the report.</p>
-    </Panel>
-
-    <Panel num="05" title="Used by paros">
-      <p><a href="https://pierrez.github.io/paros/">paros</a>, a journal service on Paxos, runs whole cells of
-        machines on moonpool: the shipped daemon, on the simulated disk and network, with each fault family on.
-        Its CI runs a sweep of seeds on each pull request.</p>
-    </Panel>
+    <section aria-labelledby="first-test">
+      <h2 class="label" id="first-test">The first test</h2>
+      <Code theme="css-variables" lang="toml" code={`[dev-dependencies]\nmoonpool = "${workspaceVersion()}"`} />
+      <Code theme="css-variables" lang="rust" code={call} />
+      <p><a href={url("docs/quick-start/")}>The quick start</a> has the whole file and its report.</p>
+    </section>
   </div>
-  <script is:inline type="module" src={url("home.js")}></script>
 </Base>
