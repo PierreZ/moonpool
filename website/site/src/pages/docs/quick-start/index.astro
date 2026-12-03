@@ -36,6 +36,7 @@ const report = readFileSync(ROOT + "website/site/src/samples/quick-start-report.
   .trimEnd()
   .replace(/^ *Wall Time.*\n/m, "")
   .replace(/^( *#\d+ +seed=\d+) +\d+ms/gm, "$1");
+if (!report.includes(`${seedCount} iterations`)) throw new Error("the sample report of the quick start does not have the count of `set_iterations`: run it again");
 if (/\dms\b/.test(report)) throw new Error("the report of the quick start still has a wall time");
 const base = url();
 // The first chapter for a person: the guide for AI agents is not it.

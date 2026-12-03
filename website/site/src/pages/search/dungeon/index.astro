@@ -22,7 +22,9 @@ const gate = excerpt(dungeon, "if self.game.on_key_tile() && !self.game.has_key(
 // The chance of a key, from the constant of the game.
 const keyChance = dungeon.match(/const KEY_FIND_P: f64 = ([0-9.]+);/);
 if (!keyChance) throw new Error("no `KEY_FIND_P` in dungeon.rs");
-const chance = `${Math.round(Number(keyChance[1]) * 100)} in 100`;
+const percent = Number(keyChance[1]) * 100;
+if (Math.abs(percent - Math.round(percent)) > 1e-9) throw new Error("`KEY_FIND_P` is not a whole count in 100: change the words of the page");
+const chance = `${Math.round(percent)} in 100`;
 const runs = [600, 2000, 8000, 20000];
 // The numbers: the same count of runs with and without the explorer.
 const reach = { forks: dungeonReach(tree), seeds: dungeonReach(seeds) };
