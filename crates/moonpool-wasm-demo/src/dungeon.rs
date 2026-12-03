@@ -818,10 +818,10 @@ impl Dungeon {
 }
 
 /// What the site's dungeon page keeps of each run: the floors it reached, the
-/// keys it found and how it ended ([`Journey`]), and for one replayed timeline
-/// the map of each floor with the player's path ([`FloorMap`]).
+/// keys it found and how it ended ([`record::Journey`]), and for one replayed timeline
+/// the map of each floor with the player's path ([`record::FloorMap`]).
 ///
-/// Off by default: [`record::journeys`] keeps one [`Journey`] per run (an
+/// Off by default: [`record::journeys`] keeps one [`record::Journey`] per run (an
 /// exploration runs many), [`record::detail`] keeps the maps too. The marks
 /// carry the RNG draws, the clock of an exploration: a child timeline is its
 /// parent up to a draw, then other draws. Recording draws no random number,

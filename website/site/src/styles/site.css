@@ -308,30 +308,6 @@ body.bare .main { padding: 0; max-width: none; }
 .fig .big { font-size: 18px; }
 .fig .strong { font-weight: 700; }
 
-/* The transfer: one loop of 12 s. Each part is visible for its share of the
-   loop; a part that moves has its own path. */
-.fig-transfer [class*="t-"] { opacity: 0; }
-.fig-transfer .t-req1 { animation: t-req1 12s linear infinite; }
-.fig-transfer .t-s100 { animation: t-s100 12s linear infinite; }
-.fig-transfer .t-s90 { animation: t-s90 12s linear infinite; }
-.fig-transfer .t-rep { animation: t-rep 12s linear infinite; }
-.fig-transfer .t-lost { animation: t-lost 12s linear infinite; }
-.fig-transfer .t-retry { animation: t-retry 12s linear infinite; }
-.fig-transfer .t-req2 { animation: t-req2 12s linear infinite; }
-.fig-transfer .t-s80 { animation: t-s80 12s linear infinite; }
-@keyframes t-req1 { 0%, 3% { opacity: 1; transform: translateX(0); } 16% { opacity: 1; transform: translateX(136px); } 17%, 100% { opacity: 0; transform: translateX(136px); } }
-@keyframes t-s100 { 0%, 16% { opacity: 1; } 17%, 100% { opacity: 0; } }
-@keyframes t-s90 { 0%, 16% { opacity: 0; } 17%, 66% { opacity: 1; } 67%, 100% { opacity: 0; } }
-@keyframes t-rep { 0%, 21% { opacity: 0; transform: translateX(0); } 22% { opacity: 1; transform: translateX(0); } 30% { opacity: 1; transform: translateX(-68px); } 31%, 100% { opacity: 0; transform: translateX(-68px); } }
-@keyframes t-lost { 0%, 30% { opacity: 0; } 31%, 50% { opacity: 1; } 51%, 100% { opacity: 0; } }
-@keyframes t-retry { 0%, 38% { opacity: 0; } 39%, 66% { opacity: 1; } 67%, 100% { opacity: 0; } }
-@keyframes t-req2 { 0%, 52% { opacity: 0; transform: translateX(0); } 53% { opacity: 1; transform: translateX(0); } 66% { opacity: 1; transform: translateX(136px); } 67%, 100% { opacity: 0; transform: translateX(136px); } }
-@keyframes t-s80 { 0%, 66% { opacity: 0; } 67%, 100% { opacity: 1; } }
-@media (prefers-reduced-motion: reduce) {
-  .fig-transfer [class*="t-"] { animation: none; }
-  .fig-transfer .t-lost, .fig-transfer .t-retry, .fig-transfer .t-s80 { opacity: 1; }
-}
-
 /* ---- the index of Docs ---- */
 
 .prose ul.shelf { padding: 0; columns: 2 16rem; column-gap: 32px; }
@@ -349,10 +325,6 @@ body.bare .main { padding: 0; max-width: none; }
 .prose ol.beats > li > h2, .prose ol.beats > li > h3 { margin-bottom: 0.3em; font-size: 1.15rem; }
 .prose ol.beats > li > .fig { margin: 1em 0 0.4em; }
 .prose .limits h2 { font-size: 1rem; }
-.fig-pause { display: inline-flex; align-items: center; gap: 4px; margin-left: 10px; cursor: pointer; }
-.fig-pause input { accent-color: var(--accent); }
-.fig-transfer:has(.fig-pause input:checked) [class*="t-"] { animation-play-state: paused; }
-@media (prefers-reduced-motion: reduce) { .fig-pause { display: none; } }
 
 /* ---- the dungeon page (/search/dungeon/, public/dungeon.js) ---- */
 
@@ -401,3 +373,18 @@ body.bare .main { padding: 0; max-width: none; }
 .reach-bar.plain { background: var(--fault-tint); border-right-color: var(--rule-strong); }
 .reach-bar[style="width: 0%"] { display: none; }
 .reach .n { position: relative; padding-left: 8px; }
+
+/* ---- a run of the transfer, beat by beat (public/transfer.js) ---- */
+
+.fig.tr { max-width: 560px; }
+.tr-dot { transition: transform 0.9s linear; }
+.tr-say { min-height: 3.2em; margin: 8px 0 0; padding-top: 8px; border-top: 1px solid var(--rule); text-align: center; font-size: 14.5px; }
+.tr-say.bad, .tr-foot .bad { color: var(--fail); }
+.tr-say.good, .tr-foot .good { color: var(--pass); }
+.tr-ctl { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 8px; margin-top: 8px; }
+.tr-modes { display: inline-flex; gap: 4px; }
+.tr-seed { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 12.5px; }
+.tr-seed label { color: var(--muted); }
+.tr-seed input { width: 9ch; height: 28px; padding: 0 6px; border: 1px solid var(--rule-strong); border-radius: 0; background: var(--bg); color: var(--fg); font: inherit; }
+.fig .tr-foot { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 16px; text-align: left; }
+@media (prefers-reduced-motion: reduce) { .tr-dot { transition: none; } }

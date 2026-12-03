@@ -1,13 +1,11 @@
-//! Coverage over seeds (#418 (technique pages, part 2)): run the seeds of a
-//! config one after the other until each check of the register
-//! ([`CHECKS`](crate::register::CHECKS)) has fired and the coverage is
-//! stable, as `UntilCoverageStable` does, or until a cap. The site's
-//! Assertions page plays the result seed by seed.
+//! Coverage over seeds: run the seeds of a config one after the other until
+//! each check of the scenario ([`CHECKS`]) has fired
+//! and the coverage is stable, as `UntilCoverageStable` does, or until a cap.
 
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{ConfigError, RunConfig, run};
-use crate::register::CHECKS;
+use crate::transfer::CHECKS;
 
 /// What to run: the config of the first seed, the plateau, the cap.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,7 +48,7 @@ pub struct CoverageSeed {
 pub struct Coverage {
     /// The config.
     pub config: CoverageConfig,
-    /// The checks of the register, in the order of the code.
+    /// The checks of the scenario, in the order of the code.
     pub checks: Vec<String>,
     /// Each seed that ran, in order.
     pub seeds: Vec<CoverageSeed>,

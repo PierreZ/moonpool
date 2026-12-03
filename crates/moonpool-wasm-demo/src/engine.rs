@@ -1,5 +1,5 @@
-//! The run engine of the website (#416 (engine and player)): `run(config)`
-//! runs one seed of a scenario and returns what the run recorded.
+//! The run engine of the website: `run(config)` runs one seed of the
+//! scenario and returns what the run recorded.
 //!
 //! The recorder is an ordinary [`Invariant`] that reads the trace events of
 //! the run through [`TraceQuery`], as any oracle does. The scenario code has no
@@ -15,17 +15,17 @@ use moonpool_sim::runner::builder::{ProcessCount, WorkloadCount};
 use moonpool_sim::{
     Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, FieldValue, Invariant,
     NetworkFault, NetworkFaultMask, SIM_FAULT_EVENT_NAME, SimulationBuilder, StorageFault,
-    StorageFaultMask, TraceEvent, TraceQuery, WipeBudget, WipeHeal, rng_call_count,
+    StorageFaultMask, TraceEvent, TraceQuery, rng_call_count,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::register::{
-    self, CLIENT, Freshness, INVARIANT, RegisterClient, RegisterInvariant, RegisterServer, SERVER,
+use crate::transfer::{
+    self, BANK, Bank, CUSTOMER, Customer, INVARIANT, LedgerInvariant, OncePerTransfer,
 };
 
 /// The version of the [`Run`] model. Bump it when a field changes meaning.
-pub const MODEL: u32 = 3;
+pub const MODEL: u32 = 4;
 
 /// The event that the simulator emits, in the process, when attrition reboots
 /// it at its own `hint!` (fields `ip` and `label`).
@@ -39,7 +39,7 @@ pub struct ChaosSet {
     pub network: bool,
     /// Storage faults: errors, torn and lost writes, crashes.
     pub storage: bool,
-    /// Reboots: a server crashes or stops and starts again.
+    /// Reboots: the bank crashes or stops and starts again.
     pub reboots: bool,
 }
 
@@ -58,15 +58,14 @@ impl Default for ChaosSet {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RunConfig {
-    /// The scenario. Today one: `"register"`, the replicated register.
+    /// The scenario. Today one: `"transfer"`, the transfer of money.
     pub scenario: String,
     /// The seed of the run.
     pub seed: u64,
     /// The chaos surfaces that are on.
     pub chaos: ChaosSet,
-    /// The number of server processes (1 to 5).
-    pub servers: usize,
-    /// The planted bug: the client reads from one server, not from a quorum.
+    /// The planted bug: the bank does not look at the id of a transfer, so
+    /// a transfer that the customer sends again is paid again.
     pub bug: bool,
     /// The network fault families that stay on, by name ([`NETWORK_FAULTS`]);
     /// `None` keeps them all.
@@ -74,8 +73,6 @@ pub struct RunConfig {
     /// The storage fault families that stay on, by name ([`STORAGE_FAULTS`]);
     /// `None` keeps them all.
     pub storage_faults: Option<Vec<String>>,
-    /// Reboots can also wipe a server's disk, one server per run.
-    pub wipes: bool,
     /// The network and storage surfaces use `ChaosMode::Swarm`: each seed
     /// keeps a random subset of the fault families ([`Run::families`]).
     pub swarm: bool,
@@ -86,6 +83,9 @@ pub struct RunConfig {
     /// seed's root timeline.
     pub recipe: Option<String>,
 }
+
+/// The name of the one scenario.
+pub const SCENARIO: &str = "transfer";
 
 /// The network fault families a config can name, and their mask bits.
 pub const NETWORK_FAULTS: &[(&str, NetworkFault)] = &[
@@ -136,14 +136,12 @@ fn families<T: Copy>(table: &[(&str, T)], names: &[String]) -> Result<Vec<T>, St
 impl Default for RunConfig {
     fn default() -> Self {
         Self {
-            scenario: "register".into(),
+            scenario: SCENARIO.into(),
             seed: 256,
             chaos: ChaosSet::default(),
-            servers: 3,
             bug: false,
             network_faults: None,
             storage_faults: None,
-            wipes: false,
             swarm: false,
             recipe: None,
         }
@@ -155,7 +153,7 @@ impl Default for RunConfig {
 pub struct ProcessInfo {
     /// Its address, the `source` of its events.
     pub ip: String,
-    /// Its group (`"register"`) or its workload name (`"client"`).
+    /// Its group (`"bank"`) or its workload name (`"customer"`).
     pub name: String,
     /// `"process"` (the system under test) or `"workload"` (the test driver).
     pub role: &'static str,
@@ -170,7 +168,7 @@ pub struct Event {
     pub time_ms: u64,
     /// The address of the process that emitted it, or `"sim"` for a fault.
     pub source: String,
-    /// The event name (`"write_committed"`, `"sim_fault"` …).
+    /// The event name (`"transfer_applied"`, `"sim_fault"` …).
     pub name: String,
     /// Its fields.
     pub fields: BTreeMap<String, Value>,
@@ -194,7 +192,7 @@ pub struct Fault {
 pub struct Message {
     /// Its id: `2 * rid` for a request, `2 * rid + 1` for its answer.
     pub id: u64,
-    /// `"write"`, `"read"`, `"write_ack"` or `"read_reply"`.
+    /// `"pay"` or `"pay_ok"`.
     pub kind: String,
     /// The sender's address.
     pub from: String,
@@ -371,7 +369,7 @@ pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
-fn chaos_surfaces(chaos: ChaosSet, servers: usize, wipes: bool, swarm: bool) -> Vec<Chaos> {
+fn chaos_surfaces(chaos: ChaosSet, swarm: bool) -> Vec<Chaos> {
     let mut out = Vec::new();
     let mode = if swarm {
         ChaosMode::Swarm
@@ -387,24 +385,18 @@ fn chaos_surfaces(chaos: ChaosSet, servers: usize, wipes: bool, swarm: bool) -> 
     if chaos.reboots {
         out.push(Chaos::Attrition {
             config: Attrition {
-                // A minority at a time, so a quorum can stay up.
-                max_dead: (servers - 1) / 2,
+                // The one bank: a reboot stops the whole service.
+                max_dead: 1,
                 prob_graceful: 0.3,
-                prob_crash: if wipes { 0.5 } else { 0.7 },
-                prob_wipe: if wipes { 0.2 } else { 0.0 },
-                // With wipes, a server comes back within the run, so the
-                // page can show a wiped server boot on an empty disk.
-                recovery_delay_ms: wipes.then_some(500..2000),
+                prob_crash: 0.7,
+                prob_wipe: 0.0,
+                // The bank comes back while the customer still tries, so a
+                // run shows a transfer that is sent again after a reboot.
+                recovery_delay_ms: Some(200..1000),
                 grace_period_ms: None,
                 scope: AttritionScope::PerProcess,
-                victims: AttritionVictims::group(SERVER),
-                // A wiped server lost its log and has no repair: one wipe
-                // per run, never healed, so the others keep each committed
-                // write and every later wipe becomes a crash.
-                wipe_budget: wipes.then_some(WipeBudget {
-                    max_unhealed: 1,
-                    heal: WipeHeal::Signal,
-                }),
+                victims: AttritionVictims::group(BANK),
+                wipe_budget: None,
             },
             mode: ChaosMode::Random,
         });
@@ -414,20 +406,16 @@ fn chaos_surfaces(chaos: ChaosSet, servers: usize, wipes: bool, swarm: bool) -> 
 
 /// The simulation of a config, with no seed and no recorder: the small
 /// system, its invariant, its chaos. `run` adds one seed and the recorder;
-/// the example binary `sim-register` runs it over many seeds.
+/// the example binary `sim-transfer` runs it over many seeds.
 ///
 /// The config must be valid ([`check`]).
 #[must_use]
 pub fn simulation(config: &RunConfig) -> SimulationBuilder {
     let bug = config.bug;
     let builder = SimulationBuilder::new()
-        .processes(ProcessCount::Fixed(config.servers), || {
-            Box::new(RegisterServer)
-        })
-        .workloads(WorkloadCount::Fixed(1), move |_| {
-            Box::new(RegisterClient::new(bug))
-        })
-        .invariant(RegisterInvariant::default())
+        .processes(ProcessCount::Fixed(1), move || Box::new(Bank { bug }))
+        .workloads(WorkloadCount::Fixed(1), |_| Box::new(Customer::default()))
+        .invariant(LedgerInvariant::default())
         .chaos_duration(Duration::from_secs(4));
     // check() refused unknown names, so these fall back only for a config
     // that skipped it.
@@ -449,7 +437,7 @@ pub fn simulation(config: &RunConfig) -> SimulationBuilder {
         ),
         None => builder,
     };
-    let surfaces = chaos_surfaces(config.chaos, config.servers, config.wipes, config.swarm);
+    let surfaces = chaos_surfaces(config.chaos, config.swarm);
     if surfaces.is_empty() {
         builder
     } else {
@@ -483,23 +471,17 @@ pub fn parse_recipe(text: &str) -> Result<Vec<(u64, u64)>, ConfigError> {
         .collect()
 }
 
-/// Check a config: a known scenario and 1 to 5 servers, known fault
-/// families and a recipe that parses.
+/// Check a config: the scenario, known fault families and a recipe that
+/// parses.
 ///
 /// # Errors
 ///
 /// The reason the config is not valid.
 pub fn check(config: &RunConfig) -> Result<(), ConfigError> {
-    if config.scenario != "register" {
+    if config.scenario != SCENARIO {
         return Err(ConfigError(format!(
-            "unknown scenario {:?}: the one scenario is \"register\"",
+            "unknown scenario {:?}: the one scenario is {SCENARIO:?}",
             config.scenario
-        )));
-    }
-    if !(1..=5).contains(&config.servers) {
-        return Err(ConfigError(format!(
-            "servers is {}: it must be 1 to 5",
-            config.servers
         )));
     }
     if let Some(names) = &config.network_faults {
@@ -528,7 +510,7 @@ pub fn check(config: &RunConfig) -> Result<(), ConfigError> {
 pub fn run(config: &RunConfig) -> Result<Run, ConfigError> {
     check(config)?;
     let out = Arc::new(Mutex::new(Captured::default()));
-    let mut names: Vec<&'static str> = register::EVENTS.to_vec();
+    let mut names: Vec<&'static str> = transfer::EVENTS.to_vec();
     names.push(SIM_FAULT_EVENT_NAME);
     names.push(HINT_STRUCK);
     let recorder = Recorder {
@@ -581,18 +563,18 @@ pub fn run(config: &RunConfig) -> Result<Run, ConfigError> {
         })
         .collect();
     let messages = pair_messages(&events);
-    let processes = (1..=config.servers)
-        .map(|i| ProcessInfo {
-            ip: format!("10.0.1.{i}"),
-            name: SERVER.into(),
+    let processes = vec![
+        ProcessInfo {
+            ip: "10.0.1.1".into(),
+            name: BANK.into(),
             role: "process",
-        })
-        .chain(std::iter::once(ProcessInfo {
+        },
+        ProcessInfo {
             ip: "10.0.0.1".into(),
-            name: CLIENT.into(),
+            name: CUSTOMER.into(),
             role: "workload",
-        }))
-        .collect();
+        },
+    ];
     let assertions = report
         .assertion_details
         .iter()
@@ -649,16 +631,22 @@ fn take_families(raw: &mut Vec<TraceEvent>) -> Option<Families> {
     families
 }
 
-/// The first event that breaks the register's invariant, with the rule the
+/// The first event that breaks the scenario's invariant, with the rule the
 /// invariant uses.
 pub(crate) fn first_violation(events: &[Event]) -> Option<Violation> {
-    let mut rule = Freshness::default();
+    fn ledger(e: &Event) -> &str {
+        e.fields.get("ledger").and_then(Value::as_str).unwrap_or("")
+    }
+    let mut rule = OncePerTransfer::default();
+    let transfer = |e: &Event| {
+        e.fields
+            .get("transfer")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
     events
         .iter()
-        .find(|e| {
-            let version = e.fields.get("version").and_then(Value::as_u64).unwrap_or(0);
-            !rule.observe(&e.name, version)
-        })
+        .find(|e| !rule.observe(&e.name, transfer(e), ledger(e)))
         .map(|e| Violation {
             seq: e.seq,
             time_ms: e.time_ms,

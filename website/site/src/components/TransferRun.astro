@@ -1,0 +1,31 @@
+---
+// A run of the transfer, beat by beat (public/transfer.js): the seed that a
+// Rust test recorded (crates/moonpool-wasm-demo/tests/site_runs.rs writes
+// src/runs/home.json), with the planted bug and without it. The visitor can
+// run another seed in the browser. One idea: a reply is lost, the customer
+// sends the transfer again, and the bug makes Alice pay two times.
+import { url } from "../nav";
+import runs from "../runs/home.json";
+---
+<figure class="fig tr" data-transfer>
+  <svg viewBox="0 0 340 150" role="img" aria-label="A customer, a bank and the disk of the bank. The text under the picture says what happens at each step.">
+    <g data-stage></g>
+  </svg>
+  <p class="tr-say" data-say aria-live="polite"></p>
+  <div class="tr-ctl">
+    <button class="btn small" type="button" data-play>▶ Play</button>
+    <button class="btn small" type="button" data-step>Step ›</button>
+    <span class="tr-modes" role="group" aria-label="The bank">
+      <button class="btn small" type="button" data-bug="1" aria-pressed="true">With the bug</button>
+      <button class="btn small" type="button" data-bug="0" aria-pressed="false">Fixed</button>
+    </span>
+    <form class="tr-seed" data-seed-form>
+      <label>seed <input data-seed inputmode="numeric" pattern="[0-9]*" maxlength="15" autocomplete="off" /></label>
+      <button class="btn small" type="submit">Run</button>
+    </form>
+  </div>
+  <figcaption class="tr-foot label" data-foot></figcaption>
+  <noscript><p>A lost reply. A retry. Alice pays two times. The run needs JavaScript.</p></noscript>
+  <script is:inline type="application/json" set:html={JSON.stringify(runs).replace(/</g, "\\u003c")} />
+</figure>
+<script is:inline type="module" src={url("transfer.js")}></script>

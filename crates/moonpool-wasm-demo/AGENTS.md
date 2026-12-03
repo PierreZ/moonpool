@@ -1,27 +1,42 @@
 # moonpool-wasm-demo
 
 The run engine of the website: `run(config)` runs one seed of the small
-system of the site (a replicated register, `src/register.rs`) and returns the
+system of the site (a transfer of money, `src/transfer.rs`) and returns the
 run as JSON (`Run` in `src/engine.rs`, versioned by `MODEL`). Every live run of
 the site is this engine, compiled to wasm and loaded in a Web Worker. Built and
 staged in `website/site/public/wasm-demo/pkg/` by
 `website/site/scripts/build-wasm-demo.sh`: `cargo build --target
 wasm32-unknown-unknown` then `wasm-bindgen` to generate the JS glue.
 
+- The system: one bank process (`Bank`) with a ledger file, one 512-byte
+  sector per applied transfer, synced before the reply; one customer workload
+  (`Customer`) that pays from Alice and sends a transfer again, with the same
+  id, when no reply comes. The bank emits `ledger_written` and
+  `ledger_synced` per sector. Its two `hint!` sites are between the write and
+  the sync, and between the sync and the reply; a `buggify!` drops a reply.
+  The pages of the site read these lines (`website/site/src/pages/search/`):
+  a marker that is gone fails the site build.
+- The invariant (`LedgerInvariant`, rule `OncePerTransfer`): no transfer is
+  paid two times. It counts the payments by transfer id from
+  `transfer_applied`, and starts again at each `bank_boot` from the ids that
+  the bank read from its file (the `ledger` field), because a crash can keep
+  a record that the bank never reported and can lose one that was not
+  durable.
+- The planted bug (`bug: true`): the bank ignores the id of a transfer. It
+  breaks the invariant on about half of the seeds with the default chaos, and
+  no seed fails with it off. Measure again with
+  `SEEDS=2000 cargo test -p moonpool-wasm-demo --test engine -- --ignored`
+  after a change to the scenario: "no seed fails with the bug off" is the
+  figure that must hold.
 - `tests/site_runs.rs` records the runs of each page in
   `website/site/src/runs/`. A change to what a run does makes that test fail
-  once and write the files again: commit them.
-- `tests/site_numbers.rs` records the numbers of the pages in
-  `website/site/src/runs/numbers/` in the same way, one test per file: the
-  same 100 seeds under each set of chaos surfaces. It records what the seeds
-  do and asserts no figure; it asserts only that one seed gives one print.
+  once and write the files again: commit them. The seed of a recorded run is
+  never typed: the test takes the first seed whose run tells the story of the
+  page (for the home page: a reply is lost first, the transfer goes again,
+  and Alice pays two times), and records the same seed without the bug.
 - `scripts/check-site-wasm.sh <seed>...` (repository root) proves that one
   config gives the same JSON natively (`--bin site-run`) and on wasm32 under
   node.
-- `tests/exploration_tree.rs` explores seed 7 with the bug natively
-  (`workers: 0`, `record_exploration_tree`) and writes
-  `website/site/src/runs/exploration.json`; the bug timeline replays on wasm
-  from its `recipe`.
 - `src/dungeon.rs` is the dungeon of the `sim-dungeon-explore` example
   (`moonpool-sim-examples` re-exports it). Its `record` module keeps what each
   run did (floors, keys, the end, and for one replayed timeline the floor
@@ -34,26 +49,16 @@ wasm32-unknown-unknown` then `wasm-bindgen` to generate the JS glue.
   config, `explore` runs no explorer: the same count of runs as plain seeds
   (`dungeon-seeds.json`), which the page compares with the exploration.
 - `coverage` (`src/coverage.rs`, wasm export `coverage`) runs seeds until the
-  checks of `register::CHECKS` are stable. Keep `CHECKS` in step with the
-  `assert_sometimes!` / `assert_reachable!` sites of `src/register.rs`: a test
+  checks of `transfer::CHECKS` are stable. Keep `CHECKS` in step with the
+  `assert_sometimes!` / `assert_reachable!` sites of `src/transfer.rs`: a test
   compares them.
-- `--bin sim-register` is the same system as an example simulation
-  (`cargo xtask sim run register`, with `check_determinism`).
+- `--bin sim-transfer` is the same system as an example simulation
+  (`cargo xtask sim run transfer`, with `check_determinism`).
 - A config can narrow the chaos: `network_faults` and `storage_faults` keep
   only the named families (`NETWORK_FAULTS`, `STORAGE_FAULTS` in
-  `src/engine.rs`; an unknown name is refused), and `wipes` lets attrition
-  wipe a server's disk (one unhealed wipe, restarts within 0.5 to 2 s).
-- Each server keeps its register in `register.log`, one 512-byte sector per
-  version, and emits `log_written` and `log_synced` per sector. Its two
-  `hint!` sites are between the write and the sync, and between the sync and
-  the reply. The site's storage and same-code pages read these events.
-- The client emits `call_timed_out` when a call waited to the end of its
+  `src/engine.rs`; an unknown name is refused).
+- The customer emits `call_timed_out` when a call waited to the end of its
   timeout (`TimeError::Elapsed`), not when the simulator ended the timer.
-  The site's time page reads it.
-- The planted bug (`bug: true`) breaks the invariant on about 11% of seeds
-  with the default chaos, and no seed fails with it off. Measure again with
-  `SEEDS=2000 cargo test -p moonpool-wasm-demo --test engine -- --ignored`
-  after a change to the scenario, and keep it between 5% and 20%.
 - A change to a field of `Run` that the player reads
   (`website/site/public/run-model.js`) bumps `MODEL` and updates the player.
 

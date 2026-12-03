@@ -25,6 +25,7 @@ const dist = fileURLToPath(new URL("../dist/", import.meta.url));
 // subject now. The crates and docs.rs link to some of them.
 export const REDIRECTS = {
   "welcome.html": "", "print.html": "docs/", "toc.html": "docs/",
+  "embed/register.html": "embed/transfer.html",
   "guide/index.html": "docs/", "guide/quick-start/index.html": "docs/quick-start/",
   "start/index.html": "docs/", "start/quick-start/index.html": "docs/quick-start/",
   "reference/index.html": "docs/", "crates/index.html": "docs/",

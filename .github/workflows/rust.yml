@@ -355,7 +355,7 @@ jobs:
           - operator
           - tonic-grpc
           - journal
-          - register
+          - transfer
           - rpc-foundations
           - rpc-delivery
           - rpc-interfaces

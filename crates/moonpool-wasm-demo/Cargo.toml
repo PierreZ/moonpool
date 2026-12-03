@@ -7,16 +7,16 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "The run engine of the moonpool website: a replicated register simulated natively and in the browser"
+description = "The run engine of the moonpool website: a transfer of money simulated natively and in the browser"
 
 [lib]
 # cdylib for the wasm32 build (wasm-bindgen), rlib for the native bins + tests.
 crate-type = ["cdylib", "rlib"]
 
-# The small system of the website as an example simulation (cargo xtask sim run register).
+# The small system of the website as an example simulation (cargo xtask sim run transfer).
 [[bin]]
-name = "sim-register"
-path = "src/bin/sim_register.rs"
+name = "sim-transfer"
+path = "src/bin/sim_transfer.rs"
 
 # Prints a run of the site's engine as JSON (scripts/check-site-wasm.sh).
 [[bin]]

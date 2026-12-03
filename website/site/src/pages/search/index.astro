@@ -8,10 +8,11 @@ import Tree from "../../components/figures/Tree.astro";
 import { url } from "../../nav";
 import { excerpt, lineWith, moonpoolDocTest, repoFile } from "../../lib/source.mjs";
 
-const register = repoFile("crates/moonpool-wasm-demo/src/register.rs");
-const sometimes = lineWith(moonpoolDocTest(), "assert_sometimes!");
-const buggify = excerpt(register, "if buggify!()", "}");
-const hint = excerpt(register, "The record is in the page cache", "sync_all()");
+// The bank of the home page: a compiled file, so the samples cannot go stale.
+const transfer = repoFile("crates/moonpool-wasm-demo/src/transfer.rs");
+const sometimes = lineWith(transfer, "a transfer needs a second try");
+const buggify = excerpt(transfer, "if buggify!()", "}");
+const hint = excerpt(transfer, "The record is in the page cache", "sync_all()");
 const swarm = lineWith(moonpoolDocTest(), "ChaosMode::Swarm");
 ---
 <Lesson path="search/" description="A rare bug needs many accidents in one run. Your code tells the simulator where to look.">

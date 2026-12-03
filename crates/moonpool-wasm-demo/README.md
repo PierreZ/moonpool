@@ -2,29 +2,31 @@
 
 The run engine of the moonpool website. It runs **one deterministic seed** of
 a small moonpool simulation, natively or as wasm in a browser tab, and returns
-what the run recorded as JSON. Every live run of the site is this crate. The
+what the run recorded as JSON. The live runs of the site are this crate. The
 crate is not published.
 
 ## The small system
 
-A replicated register (`src/register.rs`):
+A transfer of money (`src/transfer.rs`):
 
-- three server `Process`es keep each `(version, value)` record in a log
-  file, one 512-byte sector per version, and `sync_all` it before they answer.
-  At boot a server reads the log and keeps the newest record that passes its
-  check word;
-- one client `Workload` writes versions 1 to 8 to all servers and calls a
-  write committed when a quorum answered, then reads from a quorum;
-- `RegisterInvariant` checks across the processes, from the trace events
-  alone, that a read returns the last committed write.
+- one bank `Process` keeps a ledger in a file, one 512-byte sector per
+  transfer that it applied, and `sync_all` each record before it answers. At
+  boot the bank reads the ledger and keeps each record that passes its check
+  word. Alice starts with 100, less the amounts of the ledger;
+- one customer `Workload` pays 10 from Alice six times. Each transfer has an
+  id. With no answer, the customer sends the same transfer again, up to four
+  times;
+- the bank knows the ids of its ledger: it applies a transfer one time and
+  answers "ok" to each copy;
+- `LedgerInvariant` checks, from the trace events alone, that no transfer
+  is paid two times.
 
 The code has `assert_sometimes!` on its rare paths, a `hint!` between the
 write and its sync, a `hint!` between the durable write and the answer, and a
-`buggify!` that drops an answer. A planted
-bug, off by default, makes the client read from one server in place of a
-quorum: with the default chaos (network faults and reboots), about 11% of
-seeds break the invariant. With the bug off, no seed of a 2,000-seed run
-fails.
+`buggify!` that drops an answer. A planted bug, off by default, makes the bank
+ignore the id of a transfer: a transfer that is sent again is paid again. With
+the default chaos (network faults and reboots), about half of the seeds break
+the invariant. With the bug off, no seed of a 1,000-seed run fails.
 
 ## The engine
 
@@ -36,16 +38,15 @@ the trace events through `TraceQuery`, with the injected faults under
 The config:
 
 ```json
-{ "scenario": "register", "seed": 256, "servers": 3, "bug": false,
+{ "scenario": "transfer", "seed": 256, "bug": false,
   "chaos": { "network": true, "storage": false, "reboots": true },
-  "network_faults": null, "storage_faults": null, "wipes": false,
+  "network_faults": null, "storage_faults": null,
   "swarm": false, "recipe": null }
 ```
 
 Each field is optional. `network_faults` and `storage_faults` keep only the
 named fault families (`NETWORK_FAULTS` and `STORAGE_FAULTS` in
-`src/engine.rs`); `null` keeps them all. `wipes` lets attrition wipe the disk
-of one server, which comes back within the run on an empty log. `swarm`
+`src/engine.rs`); `null` keeps them all. `swarm`
 runs the network and storage chaos in `ChaosMode::Swarm`, and the run then
 names the families the seed drew in `families`. `recipe` replays one timeline
 of an exploration (`replay_timeline`) in place of the plain seed. The run (`Run` in `src/engine.rs`, versioned by
@@ -58,11 +59,11 @@ draws.
 
 `coverage(&CoverageConfig)` (and `coverage_json`, exported to wasm as
 `coverage`) runs seeds one after another from a run config and records which
-of the register's checks (`register::CHECKS`, its `assert_sometimes!` and
+of the scenario's checks (`transfer::CHECKS`, its `assert_sometimes!` and
 `assert_reachable!` sites) each seed hit first. It stops when every check
 fired and `plateau` seeds in a row hit nothing new, as `UntilCoverageStable`
 does, or at `max_seeds`, with the checks still missing. With the `bit_flip`
-family off, "a server drops a damaged frame" can never fire.
+family off, "the bank drops a damaged frame" can never fire.
 
 ## Run it
 
@@ -74,7 +75,7 @@ cargo run -p moonpool-wasm-demo --bin site-run -- '{"seed": 42}'
 scripts/check-site-wasm.sh 1 7 42 256
 
 # The system as an example simulation, each seed run twice
-cargo xtask sim run register
+cargo xtask sim run transfer
 ```
 
 In a browser: `website/site/scripts/build-wasm-demo.sh` builds the wasm and

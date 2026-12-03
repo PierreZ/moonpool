@@ -27,13 +27,6 @@ slow-timeout = { period = "10s", terminate-after = 6 }
 filter = 'package(moonpool-wasm-demo) and binary(dungeon)'
 slow-timeout = { period = "10s", terminate-after = 6 }
 
-# The numbers of the site's pages run 100 seeds two times for each set of
-# chaos surfaces, one test per set: about 5 s in the debug profile locally.
-# A wider budget for that binary, still far short of a genuine hang.
-[[profile.default.overrides]]
-filter = 'package(moonpool-wasm-demo) and binary(site_numbers)'
-slow-timeout = { period = "10s", terminate-after = 6 }
-
 # The storage fault-mask test writes 400 blocks on a simulated disk for each
 # of 24 seeds: about 2.6s in the debug profile locally, and past the 10s kill
 # on a loaded CI runner (its stack, sampled at 8s, was still landing writes,
