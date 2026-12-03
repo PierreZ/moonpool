@@ -9,10 +9,8 @@ export function forksPath(tree) {
   for (let i = tree.bug; i !== null && i !== undefined; i = tree.lines[i].parent) chain.unshift(i);
   return chain.map((i, k) => {
     const line = tree.lines[i];
-    const parent = line.parent === null ? null : tree.lines[line.parent];
-    // The discovery of the parent at the draw of the fork, when it names an assertion.
-    const cause = parent ? (parent.found.find((f) => f.at === line.fork_at)?.what ?? null) : null;
-    return { step: k, index: i, forkAt: line.fork_at, seed: line.seed, cause, failed: line.failed };
+    // The engine names the discovery of the fork, when it can.
+    return { step: k, index: i, forkAt: line.fork_at, seed: line.seed, cause: line.cause, failed: line.failed };
   });
 }
 
@@ -21,9 +19,9 @@ export function forksSay(tree) {
   const n = tree.lines.length;
   const seed = tree.config.seed;
   if (tree.lines[0].failed) return `The first run of seed ${seed} has the bug already. Explore another seed.`;
-  if (tree.bug === null || tree.bug === undefined) return `Seed ${seed}: ${n} timelines, and no one has the bug. Explore another seed.`;
+  if (tree.bug === null || tree.bug === undefined) return `Seed ${seed}: ${n} timelines, and no timeline has the bug. Explore another seed.`;
   const at = tree.lines[tree.bug].depth;
-  return `Seed ${seed}: the first run has no bug. The explorer ran ${n} timelines from its discoveries. The bug is ${at} ${at === 1 ? "fork" : "forks"} from the start.`;
+  return `Seed ${seed}: the first run has no bug. The explorer ran ${n - 1} more timelines from discoveries. The bug is ${at} ${at === 1 ? "fork" : "forks"} from the start.`;
 }
 
 /** The rows of the drawing: each line once, a parent above its children. */
@@ -90,5 +88,5 @@ export function forksSvg(tree) {
 export function forksLabel(tree) {
   const path = forksPath(tree);
   const causes = path.filter((p) => p.cause).map((p) => p.cause);
-  return `A tree of ${tree.lines.length} timelines of seed ${tree.config.seed}.` + (path.length ? ` The way to the bug has ${path.length - 1} forks${causes.length ? ": " + causes.join(", then ") : ""}.` : " No fork of this tree found the bug.");
+  return `A tree of ${tree.lines.length} timelines of seed ${tree.config.seed}.` + (path.length ? ` The way to the bug has ${path.length - 1} ${path.length === 2 ? "fork" : "forks"}${causes.length ? ": " + causes.join(", then ") : ""}.` : " No fork of this tree found the bug.");
 }

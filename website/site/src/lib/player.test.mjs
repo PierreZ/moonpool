@@ -192,6 +192,7 @@ test("the tree of timelines of the transfer: the way to the bug, the rows, the w
   path.slice(1).forEach((p, k) => {
     assert.equal(tree.lines[p.index].parent, path[k].index);
     assert.ok(tree.lines[p.index].recipe.endsWith("@" + p.seed));
+    assert.equal(p.cause, tree.lines[p.index].cause);
   });
   // Each line has one row, and a parent is above its children.
   const rows = forks.forksRows(tree);
@@ -201,11 +202,12 @@ test("the tree of timelines of the transfer: the way to the bug, the rows, the w
   assert.equal((svg.body.match(/class="ln"/g) || []).length, tree.lines.length);
   assert.equal((svg.body.match(/class="fk"/g) || []).length, path.length - 1);
   assert.match(forks.forksSay(tree), /the first run has no bug/);
+  assert.ok(forks.forksSay(tree).includes(`ran ${tree.lines.length - 1} more timelines`));
   // The other trees: a root that fails, and a tree with no bug.
   const failed = { ...tree, bug: null, lines: tree.lines.map((l, i) => (i === 0 ? { ...l, failed: true } : l)) };
   assert.deepEqual(forks.forksPath(failed), []);
   assert.match(forks.forksSay(failed), /has the bug already/);
   const clean = { ...tree, bug: null, lines: tree.lines.map((l) => ({ ...l, failed: false })) };
-  assert.match(forks.forksSay(clean), /no one has the bug/);
+  assert.match(forks.forksSay(clean), /no timeline has the bug/);
   assert.match(forks.forksLabel(clean), /No fork of this tree found the bug/);
 });

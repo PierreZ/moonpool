@@ -23,7 +23,7 @@ use crate::engine::{ConfigError, RunConfig, simulation};
 pub const MODEL: u32 = 1;
 
 /// The most seeds one search may explore in a browser tab.
-pub const MAX_SEARCH: u64 = 200;
+pub const MAX_SEARCH: u64 = 50;
 
 /// The most timelines one tree may hold: the page draws one row each.
 pub const MAX_RUNS: u64 = 64;
@@ -60,13 +60,13 @@ impl Default for ForksConfig {
     }
 }
 
-/// One discovery of a timeline that names an assertion.
+/// One globally new discovery of a timeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Found {
     /// The draw of the discovery, on one axis for the whole tree.
     pub at: u64,
-    /// The message of the assertion.
-    pub what: String,
+    /// The message of the assertion, when the discovery names one.
+    pub what: Option<String>,
 }
 
 /// One timeline of the tree.
@@ -82,11 +82,16 @@ pub struct Line {
     /// The draw where it forked from its parent, on one axis for the whole
     /// tree (a recipe's count restarts at each fork). `None` for the root.
     pub fork_at: Option<u64>,
+    /// The discovery of its parent at the draw of its fork, when the parent
+    /// has one discovery there and no more, and it names an assertion. With
+    /// two discoveries at one draw, the tree does not say which one the
+    /// explorer took, so this is `None`.
+    pub cause: Option<String>,
     /// The forks from the root to it: 0 for the root.
     pub depth: usize,
     /// It broke the invariant.
     pub failed: bool,
-    /// Its globally new discoveries that name an assertion, in order.
+    /// Its globally new discoveries, in order.
     pub found: Vec<Found>,
 }
 
@@ -171,13 +176,26 @@ pub fn forks(config: &ForksConfig) -> Result<Forks, ConfigError> {
     let mut start = vec![0_u64; timelines.len()];
     let mut lines: Vec<Line> = Vec::with_capacity(timelines.len());
     for (i, t) in timelines.iter().enumerate() {
-        let parent = t
-            .recipe
-            .split_last()
-            .and_then(|(_, up)| index.get(up).copied());
-        if let Some(&(count, _)) = t.recipe.last() {
-            start[i] = parent.map_or(0, |p| start[p]) + count;
-        }
+        let parent = match t.recipe.split_last() {
+            None => None,
+            Some((&(count, _), up)) => {
+                let p = *index.get(up).ok_or_else(|| {
+                    ConfigError(format!(
+                        "the timeline {} has no parent in the tree",
+                        format_timeline(&t.recipe)
+                    ))
+                })?;
+                start[i] = start[p] + count;
+                Some(p)
+            }
+        };
+        let cause = parent.and_then(|p: usize| {
+            let mut here = lines[p].found.iter().filter(|f| f.at == start[i]);
+            match (here.next(), here.next()) {
+                (Some(one), None) => one.what.clone(),
+                _ => None,
+            }
+        });
         lines.push(Line {
             parent,
             recipe: format_timeline(&t.recipe),
@@ -187,16 +205,15 @@ pub fn forks(config: &ForksConfig) -> Result<Forks, ConfigError> {
                 .map_or(config.seed, |&(_, seed)| seed)
                 .to_string(),
             fork_at: (!t.recipe.is_empty()).then_some(start[i]),
+            cause,
             depth: t.recipe.len(),
             failed: t.failed,
             found: t
                 .discoveries
                 .iter()
-                .filter_map(|d| {
-                    Some(Found {
-                        at: start[i] + d.call_count,
-                        what: d.assertion.clone()?,
-                    })
+                .map(|d| Found {
+                    at: start[i] + d.call_count,
+                    what: d.assertion.clone(),
                 })
                 .collect(),
         });
@@ -204,7 +221,7 @@ pub fn forks(config: &ForksConfig) -> Result<Forks, ConfigError> {
     let bug = lines
         .iter()
         .position(|l| l.failed && l.parent.is_some_and(|p| !lines[p].failed))
-        .filter(|_| !lines[0].failed);
+        .filter(|_| lines.first().is_some_and(|root| !root.failed));
     Ok(Forks {
         model: MODEL,
         config: ForksConfig {

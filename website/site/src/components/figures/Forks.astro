@@ -16,7 +16,7 @@ const bug = tree.bug === null ? null : tree.lines[tree.bug];
   <svg viewBox={`0 0 ${svg.width} ${svg.height}`} role="img" aria-label={forksLabel(tree)} data-forks-svg set:html={svg.body} />
   <ol class="forks-path" data-forks-path>
     {path.slice(1).map((p) => (
-      <li>Draw {p.forkAt}{p.cause && <>: <q>{p.cause}</q></>}. A new timeline starts here with seed <code>{p.seed}</code>.{p.failed && <strong> It has the bug.</strong>}</li>
+      <li>Random draw {p.forkAt}{p.cause && <>: <q>{p.cause}</q></>}. A new timeline starts here with seed <code>{p.seed}</code>.{p.failed && <strong> It has the bug.</strong>}</li>
     ))}
   </ol>
   <p class="forks-recipe" data-forks-recipe hidden={!bug}>The timeline of the bug, as text: <code data-forks-text>{bug?.recipe}</code></p>

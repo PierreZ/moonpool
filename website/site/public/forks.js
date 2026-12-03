@@ -36,7 +36,7 @@ if (root) {
     list.replaceChildren(
       ...path.slice(1).map((p) => {
         const li = document.createElement("li");
-        li.append("Draw " + p.forkAt);
+        li.append("Random draw " + p.forkAt);
         if (p.cause) li.append(": ", el("q", p.cause));
         li.append(". A new timeline starts here with seed ", el("code", p.seed), ".");
         if (p.failed) li.append(el("strong", " It has the bug."));
@@ -50,9 +50,15 @@ if (root) {
     box.replaceChildren();
   }
 
+  // One ask at a time: the two buttons are off until the engine answers.
+  function busy(on) {
+    play.disabled = on;
+    next.disabled = on;
+  }
+
   async function replay() {
     const mine = ++asked;
-    play.disabled = true;
+    busy(true);
     try {
       const { run } = await runConfig({ ...tree.run, recipe: tree.lines[tree.bug].recipe });
       if (mine !== asked) return;
@@ -69,20 +75,19 @@ if (root) {
       say.className = "forks-say bad";
       say.textContent = "The engine did not run: " + e.message;
     } finally {
-      play.disabled = false;
+      if (mine === asked) busy(false);
     }
   }
 
   async function explore() {
     const mine = ++asked;
-    next.disabled = true;
-    play.disabled = true;
+    busy(true);
     say.className = "forks-say";
     say.textContent = "The explorer runs the next seeds.";
     try {
       // The engine explores the next seeds and stops at the first one whose
       // first run has no bug and whose tree has the bug two forks deep.
-      const { run: found } = await runForks({ ...tree.config, seed: tree.config.seed + 1, search: 200 });
+      const { run: found } = await runForks({ ...tree.config, seed: tree.config.seed + 1, search: 50 });
       if (mine !== asked) return;
       tree = found;
       draw();
@@ -91,8 +96,7 @@ if (root) {
       say.className = "forks-say bad";
       say.textContent = "The engine did not run: " + e.message;
     } finally {
-      next.disabled = false;
-      play.disabled = false;
+      if (mine === asked) busy(false);
     }
   }
 

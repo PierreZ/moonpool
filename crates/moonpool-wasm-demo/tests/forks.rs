@@ -48,7 +48,18 @@ fn a_child_forks_from_a_discovery_of_its_parent() {
             let parent = &tree.lines[p];
             assert_eq!(line.depth, parent.depth + 1);
             let fork = line.fork_at.expect("a child forks");
-            assert!(fork > parent.fork_at.unwrap_or(0), "seed {seed}: line {i}");
+            // The fork is at a discovery of the parent: the explorer starts a
+            // new timeline nowhere else.
+            let at: Vec<&_> = parent.found.iter().filter(|f| f.at == fork).collect();
+            assert!(
+                !at.is_empty(),
+                "seed {seed}: line {i} forks at draw {fork}, where its parent found nothing"
+            );
+            // The cause is named only when one discovery is there.
+            match at.as_slice() {
+                [one] => assert_eq!(line.cause, one.what, "seed {seed}: line {i}"),
+                _ => assert_eq!(line.cause, None, "seed {seed}: line {i}"),
+            }
             assert!(
                 line.recipe.starts_with(&parent.recipe) && line.recipe.ends_with(&line.seed),
                 "seed {seed}: line {i} has the recipe of its parent, then its own seed"
@@ -88,6 +99,30 @@ fn the_engine_runs_each_line_again_from_its_recipe() {
 }
 
 #[test]
+fn a_recipe_that_is_one_draw_off_is_another_timeline() {
+    // The control of the replay: the recipe is what makes the bug come back.
+    // With the last fork one draw sooner, the run is not the same run.
+    let story = first_story(&ForksConfig::default(), 50)
+        .expect("a valid config")
+        .expect("a story");
+    let recipe = &story.lines[story.bug.expect("a bug line")].recipe;
+    let (head, last) = recipe.rsplit_once(" -> ").expect("two forks or more");
+    let (count, seed) = last.split_once('@').expect("count@seed");
+    let count: u64 = count.parse().expect("a count");
+    let play = |recipe: String| {
+        run(&RunConfig {
+            recipe: Some(recipe),
+            ..story.run.clone()
+        })
+        .expect("a valid config")
+    };
+    let same = play(recipe.clone());
+    let moved = play(format!("{head} -> {}@{seed}", count - 1));
+    assert!(!same.report.passed);
+    assert_ne!(same.events, moved.events);
+}
+
+#[test]
 fn one_seed_gives_one_tree_and_a_bad_config_is_refused() {
     assert_eq!(tree(3), tree(3));
     for bad in [
@@ -95,7 +130,7 @@ fn one_seed_gives_one_tree_and_a_bad_config_is_refused() {
         r#"{"runs":65}"#,
         r#"{"branching":5}"#,
         r#"{"depth":9}"#,
-        r#"{"search":201}"#,
+        r#"{"search":51}"#,
         r#"{"x":1}"#,
     ] {
         assert!(forks_json(bad).starts_with(r#"{"error""#), "{bad}");
@@ -104,10 +139,10 @@ fn one_seed_gives_one_tree_and_a_bad_config_is_refused() {
 
 #[test]
 fn a_search_gives_the_first_story_from_its_seed() {
-    let story = first_story(&ForksConfig::default(), 200)
+    let story = first_story(&ForksConfig::default(), 50)
         .expect("a valid config")
         .expect("a story");
-    let json = forks_json(r#"{"search":200}"#);
+    let json = forks_json(r#"{"search":50}"#);
     assert_eq!(json, serde_json::to_string(&story).expect("a tree is JSON"));
     // The seeds before it are not stories: the search skipped them with cause.
     for seed in 1..story.config.seed {
@@ -123,9 +158,9 @@ fn a_search_gives_the_first_story_from_its_seed() {
 
 #[test]
 fn the_tree_of_the_page_is_recorded() {
-    let story = first_story(&ForksConfig::default(), 200)
+    let story = first_story(&ForksConfig::default(), 50)
         .expect("a valid config")
-        .expect("a seed of the first 200 has the bug two forks deep");
+        .expect("a seed of the first 50 has the bug two forks deep");
     let bug = story.bug.expect("the story has a bug line");
     assert!(!story.lines[0].failed && story.lines[bug].depth >= 2);
     let fresh = serde_json::to_string(&story).expect("a tree is JSON") + "\n";
