@@ -4,9 +4,11 @@
  * the fonts are a copy of the paros files (PierreZ/paros, website/shared/);
  * base.css reads only these tokens.
  *
- * One colour has one meaning: green is the accent and "passed", amber is a
- * fault that the simulator injected, red is a failed assertion or a dead
- * process, cyan is simulated time. Each text colour has a contrast of 4.5 to 1
+ * The page takes the colours of the logo (book/src/images/logo.png): the navy
+ * of its sky, the cream of its banner, and the blue of its Earth as the accent
+ * (Pierre, 2026-12-03). One colour has one meaning: blue is the accent, green
+ * is "passed", amber is a fault that the simulator injected, red is a failed
+ * assertion or a dead process, violet is simulated time. Each text colour has a contrast of 4.5 to 1
  * or more on --bg and on --panel; keep it so when a token changes.
  *
  * Theme: <html data-theme> is "goyo-light"/"light" or "goyo-dark"/"dark"
@@ -69,33 +71,35 @@
   --measure: 72ch;
   --bar: 52px;
 
-  --bg: #f3f6f1;
-  --panel: #e8ede6;
-  --fg: #16201a;
-  --muted: #56635a;
-  --rule: #cdd5cb;
-  --rule-strong: #7a877c;
-  --accent: #14692f;
+  --bg: #f2efe4;
+  --panel: #e7e3d5;
+  --fg: #1e272e;
+  --muted: #515d64;
+  --rule: #cfc9b7;
+  --rule-strong: #7c8689;
+  --accent: #1f6a8c;
   --accent-fg: #ffffff;
-  --accent-tint: rgba(20, 105, 47, 0.1);
-  --button: #dde4da;
-  --shadow: #16201a;
-  --fault: #8a5606;
-  --fault-tint: rgba(138, 86, 6, 0.12);
-  --fail: #a33a36;
-  --fail-tint: rgba(163, 58, 54, 0.1);
-  --info: #1b6678;
-  --info-tint: rgba(27, 102, 120, 0.1);
-  --syn-keyword: #14692f;
+  --accent-tint: rgba(31, 106, 140, 0.1);
+  --button: #ddd8c8;
+  --shadow: #1e272e;
+  --pass: #1b6e36;
+  --pass-tint: rgba(27, 110, 54, 0.1);
+  --fault: #7d4e05;
+  --fault-tint: rgba(125, 78, 5, 0.12);
+  --fail: #a02e2a;
+  --fail-tint: rgba(160, 46, 42, 0.1);
+  --info: #5b4fa3;
+  --info-tint: rgba(91, 79, 163, 0.1);
+  --syn-keyword: #1f6a8c;
   --syn-string: #3d5e44;
-  --syn-comment: #56635a;
-  --syn-constant: #1b6678;
-  --syn-name: #16201a;
+  --syn-comment: #515d64;
+  --syn-constant: #5b4fa3;
+  --syn-name: #1e272e;
 
   /* The status names of the shared components (base.css): "done" is
      passed, "gap" is failed, "shared" is an injected fault, "open" is idle. */
-  --done: var(--accent);
-  --done-tint: var(--accent-tint);
+  --done: var(--pass);
+  --done-tint: var(--pass-tint);
   --gap: var(--fail);
   --gap-tint: var(--fail-tint);
   --shared: var(--fault);
@@ -106,7 +110,7 @@
      stays a plain copy of the paros file). */
   --block-fg: var(--accent-fg);
   --block-bootstrap: var(--info);
-  --block-resources: var(--accent);
+  --block-resources: var(--pass);
   --block-workloads: var(--info);
   --block-machines: var(--muted);
   --block-faults: var(--fault);
@@ -115,54 +119,58 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="goyo-light"]):not([data-theme="light"]) {
     color-scheme: dark;
-    --bg: #0a0f0b;
-    --panel: #111812;
-    --fg: #d3dcd2;
-    --muted: #8a9689;
-    --rule: #1f2a21;
-    --rule-strong: #5b6b5e;
-    --accent: #3fd97f;
-    --accent-fg: #06130a;
-    --accent-tint: rgba(63, 217, 127, 0.12);
-    --button: #1a231c;
-    --shadow: #3b4a3e;
-    --fault: #e0a94a;
-    --fault-tint: rgba(224, 169, 74, 0.13);
-    --fail: #e8736f;
-    --fail-tint: rgba(232, 115, 111, 0.13);
-    --info: #6cb8c9;
-    --info-tint: rgba(108, 184, 201, 0.12);
-    --syn-keyword: #3fd97f;
+    --bg: #1e272e;
+    --panel: #263138;
+    --fg: #ece7d8;
+    --muted: #9eabaf;
+    --rule: #34414a;
+    --rule-strong: #6c7b82;
+    --accent: #7cc1de;
+    --accent-fg: #10202a;
+    --accent-tint: rgba(124, 193, 222, 0.13);
+    --button: #2d3a42;
+    --shadow: #4a5a63;
+    --pass: #5fd08a;
+    --pass-tint: rgba(95, 208, 138, 0.12);
+    --fault: #e3ad4f;
+    --fault-tint: rgba(227, 173, 79, 0.13);
+    --fail: #f28d87;
+    --fail-tint: rgba(242, 141, 135, 0.13);
+    --info: #b7abf5;
+    --info-tint: rgba(183, 171, 245, 0.12);
+    --syn-keyword: #7cc1de;
     --syn-string: #a9c7a4;
-    --syn-comment: #8a9689;
-    --syn-constant: #6cb8c9;
-    --syn-name: #d3dcd2;
+    --syn-comment: #9eabaf;
+    --syn-constant: #b7abf5;
+    --syn-name: #ece7d8;
   }
 }
 
 :root[data-theme="goyo-dark"],
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #0a0f0b;
-  --panel: #111812;
-  --fg: #d3dcd2;
-  --muted: #8a9689;
-  --rule: #1f2a21;
-  --rule-strong: #5b6b5e;
-  --accent: #3fd97f;
-  --accent-fg: #06130a;
-  --accent-tint: rgba(63, 217, 127, 0.12);
-  --button: #1a231c;
-  --shadow: #3b4a3e;
-  --fault: #e0a94a;
-  --fault-tint: rgba(224, 169, 74, 0.13);
-  --fail: #e8736f;
-  --fail-tint: rgba(232, 115, 111, 0.13);
-  --info: #6cb8c9;
-  --info-tint: rgba(108, 184, 201, 0.12);
-  --syn-keyword: #3fd97f;
+  --bg: #1e272e;
+  --panel: #263138;
+  --fg: #ece7d8;
+  --muted: #9eabaf;
+  --rule: #34414a;
+  --rule-strong: #6c7b82;
+  --accent: #7cc1de;
+  --accent-fg: #10202a;
+  --accent-tint: rgba(124, 193, 222, 0.13);
+  --button: #2d3a42;
+  --shadow: #4a5a63;
+  --pass: #5fd08a;
+  --pass-tint: rgba(95, 208, 138, 0.12);
+  --fault: #e3ad4f;
+  --fault-tint: rgba(227, 173, 79, 0.13);
+  --fail: #f28d87;
+  --fail-tint: rgba(242, 141, 135, 0.13);
+  --info: #b7abf5;
+  --info-tint: rgba(183, 171, 245, 0.12);
+  --syn-keyword: #7cc1de;
   --syn-string: #a9c7a4;
-  --syn-comment: #8a9689;
-  --syn-constant: #6cb8c9;
-  --syn-name: #d3dcd2;
+  --syn-comment: #9eabaf;
+  --syn-constant: #b7abf5;
+  --syn-name: #ece7d8;
 }

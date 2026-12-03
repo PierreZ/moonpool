@@ -268,7 +268,7 @@ pre {
 .run-legend .m-msg { color: var(--fg); }
 .run-legend .m-fault { color: var(--fault); }
 .run-legend .m-down, .run-legend .m-fail { color: var(--fail); }
-.run-legend .m-ok { color: var(--accent); }
+.run-legend .m-ok { color: var(--pass); }
 .run-ctl select { height: 28px; border: 1px solid var(--rule-strong); border-radius: 0; background: var(--bg); color: var(--fg); font: inherit; font-size: 13px; }
 .run-ctl .seed-form { display: inline-flex; gap: 6px; align-items: center; }
 .run-foot .bad { color: var(--fail); }
@@ -303,7 +303,7 @@ pre {
 .compare-ctl label { color: var(--muted); }
 .compare-ctl input { width: 11ch; height: 28px; padding: 0 6px; border: 1px solid var(--rule-strong); border-radius: 0; background: var(--bg); color: var(--fg); font: inherit; font-size: 13px; }
 .compare-out { flex-basis: 100%; margin: 4px 0 0; color: var(--muted); font-size: 13.5px; }
-.compare-out.same { color: var(--accent); }
+.compare-out.same { color: var(--pass); }
 .compare-out.diff { color: var(--fg); }
 .compare-runs { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .compare-runs > * { min-width: 0; }
@@ -319,12 +319,12 @@ pre {
 .cells { display: flex; flex-wrap: wrap; gap: 3px; }
 .cell { display: inline-grid; place-items: center; width: 22px; height: 22px; border: 1px dashed var(--rule-strong); color: var(--muted); font-family: var(--font-mono); font-size: 12px; line-height: 1; }
 .cell.s-written { border: 1px solid var(--fg); color: var(--fg); }
-.cell.s-durable, .cell.s-kept_new { border: 1px solid var(--accent); background: var(--accent-tint); color: var(--accent); }
+.cell.s-durable, .cell.s-kept_new { border: 1px solid var(--pass); background: var(--pass-tint); color: var(--pass); }
 .cell.s-kept_old { border: 1px solid var(--muted); color: var(--muted); }
 .cell.s-lost, .cell.s-latent, .cell.s-shorn, .cell.s-lost_synced { border: 1px solid var(--fail); background: var(--fail-tint); color: var(--fail); font-weight: 600; }
 .run-legend .cell { width: 16px; height: 16px; font-size: 10px; vertical-align: -3px; }
 .oracle { margin: 0; padding: 8px 12px; border-top: 1px solid var(--rule); font-size: 13.5px; }
-.oracle.ok { color: var(--accent); }
+.oracle.ok { color: var(--pass); }
 .oracle.bad { color: var(--fail); font-weight: 600; }
 @media (max-width: 620px) { .disk { grid-template-columns: minmax(0, 1fr); } }
 
@@ -334,7 +334,7 @@ pre {
 .run-table th { color: var(--muted); font-weight: 400; text-transform: uppercase; letter-spacing: var(--tracking); font-size: 11px; }
 .run-table tr:last-child td { border-bottom: 0; }
 .run-table .later { color: var(--muted); }
-.run-table .on { color: var(--accent); }
+.run-table .on { color: var(--pass); }
 .run-table .hit { color: var(--fault); font-weight: 600; }
 .run-table .bad { color: var(--fail); font-weight: 600; }
 .table-wrap { overflow-x: auto; }
@@ -345,7 +345,7 @@ pre {
 .run-out:empty { display: none; }
 .run-out { margin: 0; padding: 8px 12px; border-top: 1px solid var(--rule); color: var(--muted); font-size: 13.5px; }
 .run-out.diff { color: var(--fg); }
-.run-out.same { color: var(--accent); }
+.run-out.same { color: var(--pass); }
 .run-out.bad { color: var(--fail); }
 .run-under { margin-top: 12px; }
 
@@ -364,7 +364,7 @@ pre {
 .fam-legend li::before { content: none !important; }
 .fam-legend b { color: var(--fg); font-weight: 600; }
 .bar { height: 10px; margin: 10px 12px 4px; border: 1px solid var(--rule-strong); }
-.bar-fill { height: 100%; width: 0; background: var(--accent); }
+.bar-fill { height: 100%; width: 0; background: var(--pass); }
 .bar-fill.bad { background: var(--fail); }
 .bar-text { margin: 0; padding: 0 12px 8px; color: var(--muted); }
 
@@ -408,7 +408,7 @@ pre {
 .walk li.current { color: var(--fg); font-weight: 600; }
 .report-box { margin: 0; padding: 10px 12px; border-bottom: 1px solid var(--rule); font-family: var(--font-mono); font-size: 12.5px; white-space: pre-wrap; }
 .report-box .bad { color: var(--fail); font-weight: 600; }
-.report-box .on { color: var(--accent); font-weight: 600; }
+.report-box .on { color: var(--pass); font-weight: 600; }
 
 /* ---- a place: a sidebar (its pages, its chapters) beside the page; the search of the site ---- */
 

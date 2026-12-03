@@ -184,7 +184,7 @@ test("tokens.css: each text colour has 4.5:1 or more on the page and on a panel"
   const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };
   for (const block of themes) {
     const tok = Object.fromEntries([...block.matchAll(/--([a-z-]+):\s*(#[0-9a-f]{6});/g)].map((m) => [m[1], m[2]]));
-    for (const fg of ["fg", "muted", "accent", "fault", "fail", "info", "syn-keyword", "syn-string", "syn-comment", "syn-constant"]) {
+    for (const fg of ["fg", "muted", "accent", "pass", "fault", "fail", "info", "syn-keyword", "syn-string", "syn-comment", "syn-constant"]) {
       for (const bg of ["bg", "panel"]) {
         const r = ratio(tok[fg], tok[bg]);
         assert.ok(r >= 4.5, `--${fg} on --${bg}: ${r.toFixed(2)}:1`);

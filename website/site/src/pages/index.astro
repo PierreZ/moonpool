@@ -138,7 +138,7 @@ const faultCount = surfaces.reduce((n: number, f: { families: unknown[] }) => n 
           <div><span class="k">The farthest</span><span class="v">floor {dungeon.nodes[dgFar].journey.floor}, {dgForks} forks</span></div>
           <div><span class="k">The same count of plain seeds</span><span class="v">floor {seedsDeepest}</span></div>
         </div>
-        <p class="aside">Each line is one timeline: draws to the right, floors up. The green line is the path to the
+        <p class="aside">Each line is one timeline: draws to the right, floors up. The blue line is the path to the
           farthest timeline, with a mark at each fork. A Rust test recorded this exploration.{" "}
           <a href={url("bugs/exploration/")}>Timeline exploration</a> explains the technique and runs the same explorer
           in your browser, compiled to wasm.</p>
