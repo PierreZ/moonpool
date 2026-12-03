@@ -306,9 +306,9 @@ and under the simulator in its own `#[test]`.
 ### WebAssembly
 
 - `moonpool-sim` with `--no-default-features` compiles for
-  `wasm32-unknown-unknown`. `moonpool-wasm-demo` runs a replicated
-  register in the browser, the same run as natively: it is the engine of every
-  live run of the website.
+  `wasm32-unknown-unknown`. `moonpool-wasm-demo` runs a transfer of
+  money in the browser, the same run as natively: it is the engine of the
+  live runs of the website.
 
 ### Tooling
 

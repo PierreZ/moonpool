@@ -82,25 +82,21 @@ never drags the explorer into the bundle.
 
 The repository ships one:
 [`crates/moonpool-wasm-demo`](https://github.com/PierreZ/moonpool/tree/main/crates/moonpool-wasm-demo).
-It is the engine behind every live run of this site. The system is a small
-replicated register: three server `Process`es keep one value on disk with
-`sync_all`, and one client `Workload` writes it to a quorum and reads it back.
-It is ordinary moonpool code with no browser awareness, and the builder is the
-one any test would write:
+It is the engine behind the live runs of this site. The system is a transfer
+of money: one bank `Process` keeps a ledger on disk with `sync_all`, and one
+customer `Workload` pays from Alice and sends a transfer again when no answer
+comes back. It is ordinary moonpool code with no browser awareness, and the
+builder is the one any test would write:
 
 ```rust
 pub fn simulation(config: &RunConfig) -> SimulationBuilder {
     let bug = config.bug;
     let builder = SimulationBuilder::new()
-        .processes(ProcessCount::Fixed(config.servers), || {
-            Box::new(RegisterServer)
-        })
-        .workloads(WorkloadCount::Fixed(1), move |_| {
-            Box::new(RegisterClient::new(bug))
-        })
-        // "A read returns the last committed write", checked across the
-        // processes from their trace events alone.
-        .invariant(RegisterInvariant::default())
+        .processes(ProcessCount::Fixed(1), move || Box::new(Bank { bug }))
+        .workloads(WorkloadCount::Fixed(1), |_| Box::new(Customer::default()))
+        // "Alice pays each transfer one time", checked from the trace
+        // events of the customer and of the bank alone.
+        .invariant(LedgerInvariant::default())
         .chaos_duration(Duration::from_secs(4));
     // ... network faults and reboots, from the config
 }
@@ -110,14 +106,13 @@ pub fn simulation(config: &RunConfig) -> SimulationBuilder {
 too: it reads the same trace timeline your correctness invariants read, with
 the injected faults under `SIM_FAULT_EVENT_NAME`, and returns the run as JSON.
 A `#[wasm_bindgen]` wrapper exports `run_json` to JavaScript as `run(config)`.
-The config holds the seed, the count of servers, the chaos surfaces (network,
-storage, reboots, disk wipes), the swarm mode, and a planted bug: the client
-reads from one server in place of a quorum, and about one seed in nine breaks
-the invariant. Two more fields narrow a run: `network_faults` and
+The config holds the seed, the chaos surfaces (network, storage, reboots), the
+swarm mode, and a planted bug: the bank does not look at the id of a transfer,
+so a transfer that the customer sends again is paid again. Two more fields narrow a run: `network_faults` and
 `storage_faults` keep only the named fault families, and `recipe` replays one
 timeline of an exploration (`"count@seed -> count@seed"`, a string so a 64-bit
 seed stays exact in JavaScript). A second export, `coverage(config)`, runs seeds
-one after another until each coverage assertion of the register has fired and
+one after another until each coverage assertion of the scenario has fired and
 the coverage stops growing, as `UntilCoverageStable` does. The run that comes
 back (`Run`, versioned by `MODEL`) holds the processes, the trace events, the
 faults, the messages, the assertion counts, the fault families of a swarm seed,
@@ -135,8 +130,8 @@ same history, and the print under the run proves it.
 
 <iframe
   class="demo-frame"
-  src="../embed/register.html?seed=256"
-  title="moonpool replicated register, live in wasm"
+  src="../embed/transfer.html"
+  title="moonpool: a transfer of money, live in wasm"
   loading="lazy">
 </iframe>
 

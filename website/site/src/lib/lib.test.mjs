@@ -177,7 +177,7 @@ test("rustFn takes one top-level function, and the pages' functions exist", asyn
   assert.match(repoFn("crates/moonpool/examples/retrying_worker.rs", "fetch_with_retry"), /sleep/);
 });
 
-test("the engine's fault tables and the register's hints read from the code", async () => {
+test("the engine's fault tables and the hints of the transfer read from the code", async () => {
   const { constList, constNames, constStr, hintLabels, lineWith, repoFile } = await import("./source.mjs");
   const engine = repoFile("crates/moonpool-wasm-demo/src/engine.rs");
   assert.ok(constNames(engine, "NETWORK_FAULTS").includes("partition"));
@@ -187,12 +187,12 @@ test("the engine's fault tables and the register's hints read from the code", as
   assert.deepEqual(constNames("pub const X: &[(&str, u8)] = &[\n    (\n        \"a_long\",\n        1,\n    ),\n    (\"b\", 2),\n];", "X"), ["a_long", "b"]);
   assert.match(constStr(engine, "HINT_STRUCK"), /^hint: /);
   assert.throws(() => constStr(engine, "NO_SUCH_CONST"));
-  const register = repoFile("crates/moonpool-wasm-demo/src/register.rs");
-  assert.deepEqual(hintLabels(register), ["register: record written, not synced", "register: write durable, ack not sent"]);
-  assert.match(lineWith(register, "file.sync_all()"), /sync_all/);
-  assert.throws(() => lineWith(register, "no such line"));
-  assert.ok(constList(register, "CHECKS").includes("a server drops a damaged frame"));
-  assert.throws(() => constList(register, "NO_SUCH_LIST"));
+  const transfer = repoFile("crates/moonpool-wasm-demo/src/transfer.rs");
+  assert.deepEqual(hintLabels(transfer), ["bank: transfer written, not synced", "bank: transfer durable, reply not sent"]);
+  assert.match(lineWith(transfer, "file.sync_all()"), /sync_all/);
+  assert.throws(() => lineWith(transfer, "no such line"));
+  assert.ok(constList(transfer, "CHECKS").includes("the bank drops a damaged frame"));
+  assert.throws(() => constList(transfer, "NO_SUCH_LIST"));
 });
 
 test("excerpt takes the lines between two markers, without their indent", async () => {

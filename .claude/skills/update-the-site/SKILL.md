@@ -14,7 +14,6 @@ facts that pages read from the code, and the style rules.
 ```bash
 nix develop --command website/site/scripts/build-wasm-demo.sh   # the wasm demo, once
 nix develop --command cargo test -p moonpool-wasm-demo --test site_runs
-nix develop --command cargo nextest run -p moonpool-wasm-demo --test site_numbers
 nix develop --command scripts/check-site-wasm.sh 1 7 42 256   # native = wasm32
 nix develop --command bash -c 'cd website/site && npm ci && npm test && npm run build'
 ```
@@ -24,8 +23,7 @@ the site, on an old book address that no longer answers, on a link to the
 site in a README or a `Cargo.toml` that has no page, on a fault of the code
 with no note in `src/lib/faults.mjs`, and on a marker that a page reads from
 the code and that is gone. `site_runs` fails once when the recorded runs of a page
-were stale, and writes them again: commit `src/runs/*.json`. `site_numbers` does the same for the numbers of
-the pages: commit `src/runs/numbers/*.json`.
+were stale, and writes them again: commit `src/runs/*.json`.
 
 ## A page of the tour
 
@@ -57,7 +55,9 @@ enums goes in `MORE`, with a symbol and its file.
    `crates/moonpool-wasm-demo/tests/site_runs.rs` and run the test twice.
 2. Inline the JSON in the page (`<script type="application/json">`, with `<`
    escaped) and mount the player: `mount(root, run, opts)` from
-   `public/player.js`, as `src/pages/embed/register.astro` does.
+   `public/player.js`, as `src/pages/embed/transfer.astro` does. The home page has its own stage
+   (`src/components/TransferRun.astro`, `public/transfer.js`): it tells a run
+   beat by beat (`transferBeats` of `public/run-model.js`).
 3. If the player needs a fact that the run does not hold, add a `tracing`
    event to the scenario or a field to `Run` (`src/engine.rs`, bump `MODEL`),
    then read it in `public/run-model.js` with a test in

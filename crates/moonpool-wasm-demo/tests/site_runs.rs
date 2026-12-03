@@ -1,139 +1,76 @@
-//! The recorded runs of the website's pages (#416 (engine and player)).
+//! The recorded runs of the website's pages.
 //!
-//! Each live page shows its recorded runs first, so the page is complete
-//! before the wasm engine loads and when it does not load. Then the browser
-//! runs the same configs and gets the same runs. These files are written by
-//! this test, never by hand: the test writes a file and fails when what it
-//! wrote differs from what was there, so CI fails on a stale file. Run the
-//! test again locally to accept the new runs, and commit them.
+//! A page with a live run shows its recorded runs first, so the page is
+//! complete before the wasm engine loads and when it does not load. Then the
+//! browser runs the same configs and gets the same runs. These files are
+//! written by this test, never by hand: the test writes a file and fails
+//! when what it wrote differs from what was there, so CI fails on a stale
+//! file. Run the test again locally to accept the new runs, and commit them.
+//!
+//! No seed is written here. A page tells a story ("a reply is lost, and
+//! Alice pays two times"), and the test takes the first seed, from 1, whose
+//! run tells it. A change to the scenario moves the seed, not the story.
 
 use std::fs;
 use std::path::PathBuf;
 
-use moonpool_wasm_demo::coverage::{CoverageConfig, coverage};
-use moonpool_wasm_demo::engine::NETWORK_FAULTS;
+use moonpool_wasm_demo::engine::Run;
 use moonpool_wasm_demo::{ChaosSet, RunConfig, run};
+
+/// No chaos surface: the `buggify!` of the bank is the only fault.
+fn calm(seed: u64, bug: bool) -> RunConfig {
+    RunConfig {
+        seed,
+        bug,
+        chaos: ChaosSet {
+            network: false,
+            storage: false,
+            reboots: false,
+        },
+        ..RunConfig::default()
+    }
+}
+
+fn play(config: &RunConfig) -> Run {
+    run(config).expect("the configs of the site are valid")
+}
+
+/// The index of the first event with this name.
+fn first(run: &Run, name: &str) -> Option<usize> {
+    run.events.iter().position(|e| e.name == name)
+}
+
+/// The story of the home page: the bank drops the reply of the first
+/// transfer, the customer sends the transfer again, and with the bug Alice
+/// pays two times. Nothing else goes wrong before that.
+fn lost_reply_first(run: &Run) -> bool {
+    match (first(run, "reply_dropped"), first(run, "transfer_done")) {
+        (Some(dropped), Some(done)) => {
+            dropped < done && !run.report.passed && first(run, "transfer_gave_up").is_none()
+        }
+        _ => false,
+    }
+}
 
 /// The runs of each page, by file name under `website/site/src/runs/`.
 fn pages() -> Vec<(&'static str, Vec<RunConfig>)> {
-    let seed = |seed| RunConfig {
-        seed,
-        ..RunConfig::default()
-    };
+    let seed = (1..1000)
+        .find(|&s| lost_reply_first(&play(&calm(s, true))))
+        .expect("in 1000 seeds, one loses the reply of the first transfer");
     vec![
-        // The hero of the home page and the demo of the chapter
-        // "Simulation in the Browser".
-        ("home", vec![seed(256)]),
-        // Determinism: the seed of the page, and the next seed to compare.
-        ("determinism", vec![seed(256), seed(257)]),
-        // Same code: a seed where a reboot strikes at the hint before the
-        // sync, and buggify drops replies.
-        ("same-code", vec![seed(56)]),
-        // Network faults: a partition, clogs and a black hole.
-        ("network", vec![seed(168)]),
-        // Storage faults: crash damage only, so each crash decides the fate
-        // of the unsynced sectors; this seed loses one.
-        (
-            "storage",
-            vec![RunConfig {
-                chaos: ChaosSet {
-                    network: false,
-                    storage: true,
-                    reboots: true,
-                },
-                storage_faults: Some(vec!["crash_damage".into()]),
-                ..seed(27)
-            }],
-        ),
-        // Reboots: crashes, a restart, and one wipe.
-        (
-            "reboots",
-            vec![RunConfig {
-                wipes: true,
-                ..seed(6)
-            }],
-        ),
-        // Swarm testing: eight seeds, each with its own subset of the
-        // network and storage fault families.
-        (
-            "swarm",
-            (1..=8)
-                .map(|s| RunConfig {
-                    swarm: true,
-                    chaos: ChaosSet {
-                        network: true,
-                        storage: true,
-                        reboots: true,
-                    },
-                    ..seed(s)
-                })
-                .collect(),
-        ),
-        // Simulated time: a seed where calls of the client wait to the end
-        // of their timeout.
-        ("time", vec![seed(168)]),
-        // Faults in your code: no chaos surface, so the `buggify!` of the
-        // register is the only fault. One seed where it drops replies, one
-        // seed where it drops none.
-        (
-            "in-your-code",
-            [2, 3]
-                .map(|s| RunConfig {
-                    chaos: ChaosSet {
-                        network: false,
-                        storage: false,
-                        reboots: false,
-                    },
-                    ..seed(s)
-                })
-                .into(),
-        ),
-        // From a red seed to the bug: the planted bug breaks the invariant.
-        (
-            "debugging",
-            vec![RunConfig {
-                bug: true,
-                ..seed(37)
-            }],
-        ),
+        // The home page and the demo of the chapter "Simulation in the
+        // Browser": the seed with the bug, then the same seed without it.
+        ("home", vec![calm(seed, true), calm(seed, false)]),
     ]
-}
-
-/// The coverage run of the Assertions page: every network family but
-/// `bit_flip`, so no seed reaches the check of a damaged frame.
-fn assertions_page() -> CoverageConfig {
-    CoverageConfig {
-        run: RunConfig {
-            seed: 1,
-            network_faults: Some(
-                NETWORK_FAULTS
-                    .iter()
-                    .map(|(n, _)| (*n).to_string())
-                    .filter(|n| n != "bit_flip")
-                    .collect(),
-            ),
-            ..RunConfig::default()
-        },
-        plateau: 10,
-        max_seeds: 120,
-    }
 }
 
 fn page_json(configs: &[RunConfig]) -> String {
     let runs: Vec<String> = configs
         .iter()
-        .map(|c| {
-            let run = run(c).expect("the configs of the site are valid");
-            serde_json::to_string(&run).expect("a run serializes to JSON")
-        })
+        .map(|c| serde_json::to_string(&play(c)).expect("a run serializes to JSON"))
         .collect();
     // One run per line keeps a diff readable.
     format!("[\n{}\n]\n", runs.join(",\n"))
-}
-
-fn coverage_json() -> String {
-    let c = coverage(&assertions_page()).expect("the config of the page is valid");
-    serde_json::to_string(&c).expect("a coverage run serializes") + "\n"
 }
 
 #[test]
@@ -148,16 +85,22 @@ fn page_runs_are_recorded() {
             stale.push(path.display().to_string());
         }
     }
-    let path = dir.join("assertions.json");
-    let fresh = coverage_json();
-    if fs::read_to_string(&path).unwrap_or_default() != fresh {
-        fs::write(&path, &fresh).expect("write the coverage run of the site");
-        stale.push(path.display().to_string());
-    }
     assert!(
         stale.is_empty(),
         "stale recorded runs, now written again (commit them): {stale:?}"
     );
+}
+
+#[test]
+fn the_home_runs_tell_the_story_of_the_page() {
+    let (_, configs) = pages().remove(0);
+    let (bug, fixed) = (play(&configs[0]), play(&configs[1]));
+    // With the bug the invariant breaks; the same seed without it passes,
+    // and the bank reports the second copy of the transfer.
+    assert!(!bug.report.passed && bug.report.first_violation.is_some());
+    assert!(fixed.report.passed, "{:?}", fixed.report.violations);
+    assert!(first(&fixed, "transfer_duplicate").is_some());
+    assert!(bug.faults.is_empty() && fixed.faults.is_empty());
 }
 
 #[test]

@@ -95,7 +95,7 @@ export class Player {
     legend.innerHTML =
       '<span><i class="m-msg">●</i> message</span><span><i class="m-lost">✕</i> lost</span>' +
       '<span><i class="m-fault">⌁▼▣</i> fault</span><span><i class="m-down">▬</i> down</span>' +
-      '<span><i class="m-ok">✓</i> read checked</span><span><i class="m-fail">✗</i> invariant broken</span>';
+      '<span><i class="m-ok">✓</i> transfer paid</span><span><i class="m-fail">✗</i> invariant broken</span>';
     r.append(this.head, stageBox, legend);
 
     if (this.opts.controls) {
@@ -202,7 +202,7 @@ export class Player {
         ["events", f.events],
         ["messages", f.messages],
         ["faults", f.faults],
-        ["writes committed", f.committed],
+        ["transfers done", f.done],
         ["print", f.print.split("/")[0]],
       ].map(([k, val]) => {
         const d = html("div");
@@ -436,9 +436,9 @@ export class Player {
       if (!arrived) g.append(svg("circle", { cx: xe, cy: ye, r: 3.5, fill: v("fg") }));
     });
 
-    // Reads that the invariant checked: a green tick; the broken one: a red mark.
+    // Transfers that the bank applied: a green tick; the one that breaks the invariant: a red mark.
     run.events.forEach((e, i) => {
-      if (!shown(i) || e.name !== "read_returned") return;
+      if (!shown(i) || e.name !== "transfer_applied") return;
       const y = Y.get(e.source);
       const x = X(e.time_ms);
       if (i === this.broken) return;

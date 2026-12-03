@@ -1,11 +1,11 @@
 ---
 // The home page (Pierre, 2026-12-03: the home page shows the features). One
-// sentence, one drawing, then one card per feature: each card goes to the
+// sentence, one run of the transfer, then one card per feature: each card goes to the
 // page that explains it. Then who moonpool is for, with the comparison, and
 // the first test.
 import { Code } from "astro:components";
 import Base from "../layouts/Base.astro";
-import Transfer from "../components/figures/Transfer.astro";
+import TransferRun from "../components/TransferRun.astro";
 import { url } from "../nav";
 import { TOUR } from "../lib/tour.mjs";
 import { catalogue } from "../lib/faults.mjs";
@@ -49,7 +49,7 @@ const compare = [
       </div>
     </section>
 
-    <Transfer />
+    <TransferRun />
 
     <section aria-labelledby="features">
       <h2 class="label" id="features">What moonpool gives you</h2>

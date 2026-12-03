@@ -7,7 +7,7 @@ it from zero on 2026-12-03 (proposal: https://claude.ai/artifact/SWCjfvxJoSEqxQF
 Build: `npm ci && npm run build` here (output in `dist/`). Preview: `npm run
 dev`. Unit tests: `npm test`. Run all of it inside `nix develop` (the flake
 has `nodejs`). `scripts/build-wasm-demo.sh` stages the wasm demo in
-`public/wasm-demo/` for the live run of `/embed/register.html`.
+`public/wasm-demo/` for the live runs (the home page, `/embed/transfer.html`).
 
 ## What the site is for
 
@@ -18,14 +18,14 @@ where other libraries hide it.
 
 | Path | Source | Job |
 |---|---|---|
-| `/` | `src/pages/index.astro` | one sentence, one drawing, one card per feature (each goes to the page that explains it), who moonpool is for with the comparison with madsim and turmoil, the first test |
+| `/` | `src/pages/index.astro`, `src/components/TransferRun.astro`, `public/transfer.js` | one sentence, one run (a transfer of money that is paid two times, with the bug and fixed, any seed live), one card per feature (each goes to the page that explains it), who moonpool is for with the comparison with madsim and turmoil, the first test |
 | `/simulation/`, `/how-it-works/`, `/providers/`, `/fakes/`, `/search/` | `src/lib/tour.mjs`, `src/layouts/Lesson.astro`, `src/pages/<name>/index.astro` | the tour: five pages in order, each answers one question, which is its title. What simulation is; everything is a wait and the clock jumps; the providers; your own fake; how the code guides the search |
 | `/search/dungeon/` | `src/pages/search/dungeon/index.astro`, `public/dungeon.js` | the explorer on the dungeon of the exploration example, in the browser (the engine's `explore` and `timeline` exports): every timeline on one chart, the path of the selected one, its floor maps, and the same count of runs with and without the explorer. Recorded first (`src/runs/dungeon*.json`, written by `tests/dungeon.rs`). Pierre asked to keep it (2026-12-03): it is the one page that an example names |
 | `/faults/` | `src/pages/faults/index.astro`, `src/components/FaultCatalogue.astro`, `src/lib/faults.mjs` | every fault, one card each, in four groups (network, disk, machines, time and CPU): the real failure it models and the bug it finds |
 | `/docs/` | `src/pages/docs/index.astro`, `src/lib/docs.mjs` | the door to the long text: the quick start, the chapters of the book part by part, the API, the crates of the README |
 | `/docs/quick-start/` | `src/pages/docs/quick-start/index.astro` | install, the first test, run it, read the report, replay a seed |
 | `/<part>/<chapter>.html`, `/llms.html` | `src/pages/[...slug].astro` | each chapter of `book/src/SUMMARY.md`, at its mdbook address |
-| `/embed/register.html` | `src/pages/embed/register.astro` | a live run alone, in the frame of the chapter "Simulation in the Browser" |
+| `/embed/transfer.html` | `src/pages/embed/transfer.astro` | a live run alone, in the frame of the chapter "Simulation in the Browser" |
 
 ## Rules of the pages (Pierre, 2026-12-03)
 
@@ -106,8 +106,13 @@ A page never holds a copy of code or of a figure that can go stale.
 
 ## Drawings and live runs
 
-Today each picture of the tour is a drawing: it shows the idea and does not
-claim to be a run. A live run is a real moonpool run compiled to wasm
+Each picture of the tour is a drawing: it shows the idea and does not
+claim to be a run. The stage of the home page is a run: the transfer of
+`crates/moonpool-wasm-demo/src/transfer.rs`, recorded (`src/runs/home.json`,
+one seed with the planted bug and the same seed without it) and told beat by
+beat (`transferBeats` of `public/run-model.js`: each beat is an event of the
+run, and each balance comes from the bank). The reader can run any seed. A
+live run is a real moonpool run compiled to wasm
 (`crates/moonpool-wasm-demo`, `run(config)` returns the run as JSON); the page
 draws what the run recorded, and no simulation logic is in JavaScript. The
 page side is `public/engine.js` and `public/engine-worker.js` (the wasm in a
@@ -115,8 +120,10 @@ Web Worker), `public/player.js` (the one player) and `public/run-model.js`
 (reads a run; `src/lib/player.test.mjs` tests it). A page shows a recorded
 run first (`src/runs/`, written by a Rust test, never by hand), so it is
 complete before the wasm loads. With "reduce motion" on, nothing plays alone.
-`/embed/register.html` uses the player, and `/search/dungeon/` has its own script (`public/dungeon.js`). The next step of the restart
-puts the transfer of the home page in the engine and makes its drawing a run.
+`/embed/transfer.html` uses the player, the home page `public/transfer.js`,
+and `/search/dungeon/` its own script (`public/dungeon.js`). The seed of a
+recorded run is never typed: the Rust test searches the first seed whose run
+tells the story of the page.
 
 ## One style
 

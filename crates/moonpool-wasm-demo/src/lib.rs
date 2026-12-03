@@ -1,12 +1,13 @@
 //! The run engine of the moonpool website: one moonpool simulation that runs
 //! natively and as wasm in a browser tab, and returns what the run recorded.
 //!
-//! The scenario is a small replicated register ([`register`]): three server
-//! `Process`es that keep one value on disk, and one client `Workload` that
-//! writes to a quorum and reads it back. It is ordinary moonpool code against
-//! the providers, with `tracing` events, an `Invariant`, `assert_sometimes!`,
-//! `hint!` and `buggify!`. A planted bug, off by default, reads from one
-//! server in place of a quorum.
+//! The scenario is a transfer of money ([`transfer`]): one bank `Process`
+//! that keeps a ledger on disk, and one customer `Workload` that pays from
+//! one account and sends a transfer again when no reply comes. It is ordinary
+//! moonpool code against the providers, with `tracing` events, an
+//! `Invariant`, `assert_sometimes!`, `hint!` and `buggify!`. A planted bug,
+//! off by default, makes the bank forget the id of a transfer, so a transfer
+//! that is sent again is paid again.
 //!
 //! [`run`] runs one seed of a [`RunConfig`] and returns a [`Run`](engine::Run),
 //! the stable model that the site's player draws. [`run_json`] is the same
@@ -51,7 +52,7 @@ pub mod coverage;
 pub mod dungeon;
 pub mod engine;
 pub mod explore;
-pub mod register;
+pub mod transfer;
 
 pub use engine::{ChaosSet, RunConfig, run, run_json};
 

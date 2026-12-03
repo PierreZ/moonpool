@@ -1,5 +1,4 @@
-// What the player draws, read from a run of the site's engine (#416 (engine
-// and player)). Each function here only reads the run: the messages, the
+// What the player draws, read from a run of the site's engine. Each function here only reads the run: the messages, the
 // faults, the dead spans and the checks come from its events. No simulation
 // logic is in this file. `src/lib/player.test.mjs` tests it.
 //
@@ -46,8 +45,8 @@ export function faultGlyph(kind) {
 }
 
 /**
- * The spans where a process is down: from its `server_stop` event or a
- * `process_force_kill` fault, to its next `server_boot`, or to the end.
+ * The spans where a process is down: from its `bank_stop` event or a
+ * `process_force_kill` fault, to its next `bank_boot`, or to the end.
  * `start` and `end` are event indexes; `end` is -1 when it never came back.
  */
 export function downSpans(run) {
@@ -55,11 +54,11 @@ export function downSpans(run) {
   const open = new Map();
   run.events.forEach((e, i) => {
     let ip = null;
-    if (e.name === "server_stop") ip = e.source;
+    if (e.name === "bank_stop") ip = e.source;
     else if (e.name === "sim_fault" && e.fields.kind === "process_force_kill") ip = e.fields.ip;
     if (ip && !open.has(ip)) {
       open.set(ip, { ip, start: i, startMs: e.time_ms, end: -1, endMs: null });
-    } else if (e.name === "server_boot" && open.has(e.source)) {
+    } else if (e.name === "bank_boot" && open.has(e.source)) {
       const span = open.get(e.source);
       span.end = i;
       span.endMs = e.time_ms;
@@ -75,20 +74,6 @@ export function violationAt(run) {
   const v = run.report.first_violation;
   if (!v) return -1;
   return run.events.findIndex((e) => e.seq === v.seq);
-}
-
-/**
- * The first index where two runs record a different event, or -1 when every
- * event matches one by one. A run that is shorter differs at its end.
- */
-export function firstDifference(a, b) {
-  const n = Math.max(a.events.length, b.events.length);
-  for (let i = 0; i < n; i++) {
-    const x = a.events[i];
-    const y = b.events[i];
-    if (!x || !y || JSON.stringify(x) !== JSON.stringify(y)) return i;
-  }
-  return -1;
 }
 
 /** One event as a line of text: time, source, name, fields. */
@@ -109,7 +94,7 @@ export function figures(run) {
     events: run.events.length,
     messages: delivered + "/" + run.messages.length,
     faults: run.faults.length,
-    committed: run.events.filter((e) => e.name === "write_committed").length,
+    done: run.events.filter((e) => e.name === "transfer_done").length,
     print: run.fingerprint.events.slice(0, 8) + "/" + run.fingerprint.draws,
   };
 }
@@ -120,271 +105,6 @@ export function seedFrom(search) {
   if (!p.has("seed")) return null;
   const s = p.get("seed").trim();
   return /^[0-9]{1,15}$/.test(s) ? Number(s) : null;
-}
-
-/** The fates of a crash, in the order of the storage page's legend. */
-export const FATES = ["kept_old", "kept_new", "lost", "latent", "shorn", "lost_synced"];
-
-/**
- * The sectors of each server's log after the event at `cursor`: `written`
- * after `log_written`, `durable` after `log_synced` (a `sync_all` makes every
- * written sector durable), then the fate a `storage_crash_sectors` fault
- * gave it, and nothing after a `storage_wipe`. A Map from ip to a Map from
- * sector to state.
- */
-export function sectorStates(run, cursor) {
-  const out = new Map();
-  const disk = (ip) => {
-    if (!out.has(ip)) out.set(ip, new Map());
-    return out.get(ip);
-  };
-  for (let i = 0; i <= cursor && i < run.events.length; i++) {
-    const e = run.events[i];
-    const f = e.fields;
-    if (e.name === "log_written") disk(e.source).set(f.sector, "written");
-    else if (e.name === "log_synced") {
-      const d = disk(e.source);
-      for (const [s, state] of d) if (state === "written") d.set(s, "durable");
-      d.set(f.sector, "durable");
-    } else if (e.name === "sim_fault" && f.kind === "storage_wipe") disk(f.ip).clear();
-    else if (e.name === "sim_fault" && f.kind === "storage_crash_sectors") {
-      const d = disk(f.ip);
-      for (const fate of FATES) {
-        for (const s of String(f[fate] || "").split(",").filter(Boolean)) d.set(Number(s), fate);
-      }
-    }
-  }
-  return out;
-}
-
-/** The sectors that a sync reported durable and a crash lost (the oracle). */
-export function lostSynced(run) {
-  return run.faults
-    .filter((f) => f.kind === "storage_crash_sectors" && f.fields.lost_synced)
-    .map((f) => ({ ip: f.fields.ip, sectors: f.fields.lost_synced, time_ms: f.time_ms }));
-}
-
-/** How many faults of each kind a run recorded. */
-export function faultCounts(run) {
-  const out = {};
-  for (const f of run.faults) out[f.kind] = (out[f.kind] || 0) + 1;
-  return out;
-}
-
-/**
- * Each reboot of a server: when it went down, its kind (`graceful`, `crash`,
- * `wipe`), when it booted again (`back`, at event `backIndex`) and the
- * version it read from its disk.
- */
-export function reboots(run) {
-  const out = [];
-  const open = new Map();
-  run.events.forEach((e, i) => {
-    const f = e.fields;
-    if (e.name === "sim_fault" && f.kind === "process_graceful_shutdown" && !open.has(f.ip)) {
-      open.set(f.ip, { ip: f.ip, kind: "graceful", at: e.time_ms, index: i, back: null, backIndex: -1, version: null });
-    } else if (e.name === "sim_fault" && f.kind === "process_force_kill") {
-      if (!open.has(f.ip)) open.set(f.ip, { ip: f.ip, kind: "crash", at: e.time_ms, index: i, back: null, backIndex: -1, version: null });
-    } else if (e.name === "sim_fault" && f.kind === "storage_wipe" && open.has(f.ip)) {
-      open.get(f.ip).kind = "wipe";
-    } else if (e.name === "server_boot" && open.has(e.source)) {
-      const r = open.get(e.source);
-      r.back = e.time_ms;
-      r.backIndex = i;
-      r.version = f.version;
-      out.push(r);
-      open.delete(e.source);
-    }
-  });
-  return out.concat([...open.values()]).sort((a, b) => a.index - b.index);
-}
-
-/** The most servers down at the same time, from the down spans. */
-export function mostDown(run) {
-  const edges = [];
-  for (const s of downSpans(run)) {
-    edges.push([s.start, 1]);
-    edges.push([s.end >= 0 ? s.end : run.events.length, -1]);
-  }
-  edges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  let now = 0;
-  let most = 0;
-  for (const [, d] of edges) {
-    now += d;
-    most = Math.max(most, now);
-  }
-  return most;
-}
-
-/** The `hint!` labels where the simulator rebooted a process, in order. */
-export function hintStrikes(run, name) {
-  return run.events.filter((e) => e.name === name).map((e) => ({ ip: e.source, label: e.fields.label, time_ms: e.time_ms }));
-}
-
-/** The newest version the workload saw committed at or before event `index`, or 0. */
-export function committedAt(run, index) {
-  let v = 0;
-  for (let i = 0; i <= index && i < run.events.length; i++) {
-    const e = run.events[i];
-    if (e.name === "write_committed") v = Math.max(v, e.fields.version);
-  }
-  return v;
-}
-
-/**
- * The walk back from a broken read of the register to the cause, one step
- * per event: the read, the reply it kept, what that server served, the
- * commit it missed, the write that never reached it, and the rule the read
- * broke. Each step is `{ index, text }`. Empty when the run passed.
- */
-export function walkBack(run) {
-  const v = violationAt(run);
-  if (v < 0) return [];
-  const ev = run.events;
-  const read = ev[v];
-  const client = read.source;
-  const seen = read.fields.version;
-  const replies = read.fields.replies;
-  const rounds = new Set(["write_committed", "write_failed", "read_returned", "read_failed"]);
-  const roundStart = (end) => {
-    let i = end;
-    while (i > 0 && !(rounds.has(ev[i - 1].name) && ev[i - 1].source === client)) i--;
-    return i;
-  };
-  let commit = -1;
-  for (let i = 0; i < v; i++) {
-    if (ev[i].name === "write_committed" && ev[i].fields.version > seen) commit = i;
-  }
-  const kept = [];
-  for (let i = roundStart(v); i < v && kept.length < replies; i++) {
-    const e = ev[i];
-    if (e.name === "msg_recv" && e.source === client && e.fields.kind === "read_reply") kept.push(i);
-  }
-  const steps = [{ index: v, text: "The read returned version " + seen + "." }];
-  const stale = kept.find((i) => {
-    const s = servedFor(ev, ev[i]);
-    return s >= 0 && ev[s].fields.version === seen;
-  });
-  if (stale === undefined || commit < 0) return steps;
-  const server = ev[stale].fields.from;
-  const served = servedFor(ev, ev[stale]);
-  const version = ev[commit].fields.version;
-  steps.push({
-    index: stale,
-    text: "The client kept " + (replies === 1 ? "one reply" : replies + " replies") + ", the first to come back: this one, from " + server + ".",
-  });
-  steps.push({ index: served, text: server + " served version " + seen + ": it did not have version " + version + "." });
-  steps.push({ index: commit, text: "Version " + version + " was committed before the read, with " + ev[commit].fields.acks + " acks." });
-  const sends = [];
-  for (let i = roundStart(commit); i < commit; i++) {
-    if (ev[i].name === "msg_send" && ev[i].source === client && ev[i].fields.kind === "write") sends.push(i);
-  }
-  const toServer = sends.find((i) => ev[i].fields.to === server);
-  if (toServer === undefined) {
-    const to = sends.map((i) => ev[i].fields.to).join(" and ");
-    steps.push({
-      index: sends.length ? sends[0] : commit,
-      text: "The write of version " + version + " went to " + (to || "no server") + ". The call to " + server + " got no connection before its timeout, so " + server + " never had it.",
-    });
-  } else {
-    const msg = run.messages.find((m) => m.id === ev[toServer].fields.msg);
-    steps.push({
-      index: toServer,
-      text: msg && msg.received_ms === null
-        ? "The write of version " + version + " to " + server + " was lost on the way."
-        : "The write of version " + version + " to " + server + " arrived after the commit.",
-    });
-  }
-  const quorum = Math.floor(lanesOf(run) / 2) + 1;
-  steps.push({
-    index: v,
-    text: "A quorum of replies (" + quorum + " of " + lanesOf(run) + ") always holds one server that has version " + version +
-      ". The read kept " + replies + ". That is the bug: a read must wait for a quorum.",
-  });
-  return steps;
-}
-
-/** The `read_served` event of the server that sent a reply, or -1. */
-function servedFor(ev, recv) {
-  const send = ev.findIndex((e) => e.name === "msg_send" && e.fields.msg === recv.fields.msg);
-  for (let i = send - 1; i >= 0; i--) {
-    if (ev[i].name === "read_served" && ev[i].source === ev[send].source) return i;
-  }
-  return -1;
-}
-
-function lanesOf(run) {
-  return run.processes.filter((p) => p.role !== "workload").length;
-}
-
-/**
- * The tree of an exploration (src/runs/exploration.json) in depth-first
- * order: each node with its index, its depth and its parent. The children
- * of a node come in the order they ran.
- */
-export function treeRows(nodes) {
-  const children = new Map();
-  nodes.forEach((n, i) => {
-    const p = n.parent === null ? -1 : n.parent;
-    if (!children.has(p)) children.set(p, []);
-    children.get(p).push(i);
-  });
-  const out = [];
-  const visit = (i, depth) => {
-    out.push({ ...nodes[i], index: i, depth });
-    for (const c of children.get(i) || []) visit(c, depth + 1);
-  };
-  for (const r of children.get(-1) || []) visit(r, 0);
-  return out;
-}
-
-/**
- * The playground's config from the address (#419 (playground)): `seed`,
- * `servers` (1 to 5), and the switches `net`, `disk`, `reboots`, `wipes`,
- * `swarm` and `bug` as 1 or 0. A missing or bad value keeps the default.
- */
-export function playConfig(search, defaults) {
-  const p = new URLSearchParams(search);
-  const flag = (name, value) => (p.get(name) === "1" ? true : p.get(name) === "0" ? false : value);
-  const seed = seedFrom(search);
-  const servers = Number(p.get("servers"));
-  return {
-    ...defaults,
-    seed: seed === null ? defaults.seed : seed,
-    servers: Number.isInteger(servers) && servers >= 1 && servers <= 5 ? servers : defaults.servers,
-    chaos: {
-      network: flag("net", defaults.chaos.network),
-      storage: flag("disk", defaults.chaos.storage),
-      reboots: flag("reboots", defaults.chaos.reboots),
-    },
-    wipes: flag("wipes", defaults.wipes),
-    swarm: flag("swarm", defaults.swarm),
-    bug: flag("bug", defaults.bug),
-  };
-}
-
-/** The address query of a playground config: the inverse of `playConfig`. */
-export function playQuery(config) {
-  const b = (v) => (v ? "1" : "0");
-  return new URLSearchParams({
-    seed: String(config.seed),
-    servers: String(config.servers),
-    net: b(config.chaos.network),
-    disk: b(config.chaos.storage),
-    reboots: b(config.chaos.reboots),
-    wipes: b(config.wipes),
-    swarm: b(config.swarm),
-    bug: b(config.bug),
-  }).toString();
-}
-
-/**
- * The assertions of a run for the report, in the run's order: each with its
- * kind, its counts and whether it failed.
- */
-export function assertionRows(run) {
-  const must = (k) => k.endsWith("always") || k === "unreachable";
-  return run.assertions.map((a) => ({ ...a, failed: a.fails > 0 && must(a.kind) }));
 }
 
 /**
@@ -547,48 +267,75 @@ export function hasPatch(config, patch) {
 
 // ---- the pages of step 7: simulated time, faults in your code, invariants ----
 
-/**
- * The `n` longest gaps of simulated time between one recorded event and the
- * next, longest first. `index` is the event after the gap. A gap can hold
- * scheduler events that leave no trace (the end of a sleep, a connect), so it
- * is not one wait.
- */
-export function clockJumps(run, n) {
-  const ev = run.events;
-  const jumps = [];
-  for (let i = 1; i < ev.length; i++) {
-    const ms = ev[i].time_ms - ev[i - 1].time_ms;
-    if (ms > 0) jumps.push({ index: i, from: ev[i - 1].time_ms, to: ev[i].time_ms, ms });
-  }
-  return jumps.sort((a, b) => b.ms - a.ms || a.index - b.index).slice(0, n);
-}
-
-/** The events of a run with one name, each with its index. */
-export function eventsNamed(run, name) {
-  const out = [];
-  run.events.forEach((e, index) => {
-    if (e.name === name) out.push({ index, time_ms: e.time_ms, source: e.source, fields: e.fields });
-  });
-  return out;
-}
 
 /**
- * What the invariant of the register reads: the `write_committed` and
- * `read_returned` facts of the client, in order, each with the newest version
- * committed before it (`committedAt`: the same fold as `Freshness` of the
- * register, so it changes when that rule changes). `state` comes from the run's report: "holds" up to
- * the first violation, "broken" at it, and "" after it (the report names
- * only the first).
+ * The beats of a run of the transfer (crates/moonpool-wasm-demo/src/transfer.rs),
+ * for the stage of the home page (public/transfer.js): one beat per event
+ * that a reader must see, with one sentence. `at` is the index of the event.
+ * `kind` tells the stage what to draw:
+ * "start", "send" (the request arrives), "lost" (it does not), "applied",
+ * "broken" (the payment that breaks the invariant), "duplicate", "drop" (the
+ * bank drops its reply), "reply" (the answer arrives), "reply_lost",
+ * "timeout", "done", "gave_up", "down", "up", "fault".
+ * `alice` is the balance that the last event of the bank gave.
  */
-export function invariantFacts(run) {
-  const broke = violationAt(run);
-  let committed = 0;
-  const out = [];
-  run.events.forEach((e, index) => {
-    if (e.name !== "write_committed" && e.name !== "read_returned") return;
-    const state = broke < 0 || index < broke ? "holds" : index === broke ? "broken" : "";
-    out.push({ index, time_ms: e.time_ms, name: e.name, version: e.fields.version, committed, state });
-    if (e.name === "write_committed") committed = Math.max(committed, e.fields.version);
+export function transferBeats(run) {
+  const broken = violationAt(run);
+  const arrived = new Map(run.messages.map((m) => [m.id, m.received_ms !== null]));
+  const tries = new Map();
+  const beats = [];
+  let alice = null;
+  let boots = 0;
+  run.events.forEach((e, at) => {
+    const f = e.fields;
+    const beat = (kind, text, more) => beats.push({ at, kind, text, alice, time_ms: e.time_ms, ...more });
+    if (e.name === "bank_boot") {
+      alice = f.alice;
+      if (boots++ > 0) beat("up", `The bank starts again. Its disk says: Alice has ${alice}.`);
+    } else if (e.name === "transfer_started") {
+      beat("start", `The customer pays ${f.amount}. It is transfer ${f.transfer}.`, { transfer: f.transfer });
+    } else if (e.name === "msg_send" && f.kind === "pay") {
+      const n = (tries.get(f.transfer) || 0) + 1;
+      tries.set(f.transfer, n);
+      const what = n === 1 ? "The request goes to the bank." : `The customer sends transfer ${f.transfer} again.`;
+      if (arrived.get(f.msg)) beat("send", what, { transfer: f.transfer, again: n > 1 });
+      else beat("lost", what + " It is lost.", { transfer: f.transfer, again: n > 1 });
+    } else if (e.name === "transfer_applied") {
+      alice = f.alice;
+      if (at === broken) beat("broken", `The bank pays transfer ${f.transfer} a second time. Alice has ${alice}.`, { transfer: f.transfer });
+      else beat("applied", `The bank writes the transfer to its disk. Alice has ${alice}.`, { transfer: f.transfer });
+    } else if (e.name === "transfer_duplicate") {
+      alice = f.alice;
+      beat("duplicate", `The bank knows transfer ${f.transfer}. It does not pay again. Alice has ${alice}.`, { transfer: f.transfer });
+    } else if (e.name === "reply_dropped") {
+      beat("drop", "The reply is lost.");
+    } else if (e.name === "msg_send" && f.kind === "pay_ok") {
+      if (arrived.get(f.msg)) beat("reply", "The bank answers: ok.");
+      else beat("reply_lost", "The bank answers. The reply is lost.");
+    } else if (e.name === "call_timed_out") {
+      beat("timeout", "No answer. The customer waits to the end of its timeout.");
+    } else if (e.name === "transfer_done") {
+      beat("done", f.tries > 1 ? `The customer has its answer, after ${f.tries} tries.` : "The customer has its answer.", { transfer: f.transfer });
+    } else if (e.name === "transfer_gave_up") {
+      beat("gave_up", `The customer stops: no answer after ${f.tries} tries.`, { transfer: f.transfer });
+    } else if (e.name === "bank_stop") {
+      beat("down", "The bank stops.");
+    } else if (e.name === "sim_fault") {
+      if (f.kind === "process_force_kill") beat("down", "The bank crashes.");
+      else if (!f.kind.startsWith("process_") && !f.kind.startsWith("storage_crash")) beat("fault", "A fault: " + f.kind.replace(/_/g, " ") + ".");
+    }
   });
-  return out;
+  return beats;
+}
+
+/**
+ * The index of the last beat of the story of a run: the end of the first
+ * transfer that the bank saw two times. A run where that does not happen is
+ * its own story, to its last beat.
+ */
+export function storyEnd(beats) {
+  const twice = beats.findIndex((b) => b.kind === "broken" || b.kind === "duplicate");
+  if (twice < 0) return beats.length - 1;
+  const end = beats.findIndex((b, i) => i > twice && (b.kind === "done" || b.kind === "gave_up"));
+  return end < 0 ? beats.length - 1 : end;
 }

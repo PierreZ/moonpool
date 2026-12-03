@@ -50,7 +50,7 @@ export function runConfig(config) {
 }
 
 /**
- * Run seeds until the register's checks are stable (`coverage` of the
+ * Run seeds until the scenario's checks are stable (`coverage` of the
  * engine, crates/moonpool-wasm-demo/src/coverage.rs): resolves to
  * `{ run, ms }`, where `run` is the coverage result.
  */

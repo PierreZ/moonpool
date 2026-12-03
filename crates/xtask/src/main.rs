@@ -60,7 +60,7 @@ const SIM_BINARIES: &[SimBinary] = &[
     // The site's small system. Its crate builds moonpool-sim without the
     // explorer (it compiles to wasm), so nothing provides the sancov hooks:
     // no instrumentation, the coverage signal is the assertions.
-    SimBinary::new("sim-register", "moonpool-wasm-demo", ""),
+    SimBinary::new("sim-transfer", "moonpool-wasm-demo", ""),
     SimBinary::rpc("sim-rpc-foundations"),
     SimBinary::rpc("sim-rpc-delivery"),
     SimBinary::rpc("sim-rpc-interfaces"),
