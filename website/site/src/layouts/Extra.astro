@@ -1,0 +1,36 @@
+---
+// A page of the extras (src/lib/extras.mjs): the crate, the question of the
+// page as its title, a few steps with one drawing and one code sample, then
+// the chapter of the book. The rules of a page of the tour hold: few words,
+// and what does not fit is in the book.
+import Base from "./Base.astro";
+import { url } from "../nav";
+import { extraStop, unknownExtras } from "../lib/extras.mjs";
+
+interface Props {
+  /** The address of the page in EXTRAS ("extras/rpc/"). */
+  path: string;
+  description: string;
+}
+const { path, description } = Astro.props;
+const { stop, prev, next } = extraStop(path);
+const unknown = unknownExtras();
+if (unknown.length) throw new Error(`not in the "Extras" table of README.md: ${unknown.join(", ")}`);
+---
+<Base title={stop.title.replace(/\.$/, "")} description={description} section="extras/">
+  <div class="page lesson">
+    <div class="titleblock">
+      <div class="kicker label"><a href={url("extras/")}>Extras</a> · {stop.crate}</div>
+      <h1>{stop.title}</h1>
+    </div>
+    <article class="prose">
+      <slot />
+      <p class="more">More: <a href={url(stop.chapter)}>the chapter of the book</a> and{" "}
+        <a href={`https://docs.rs/${stop.crate}`}>the API of <code>{stop.crate}</code></a>.</p>
+    </article>
+    <nav class="pager label" aria-label="Next and previous pages">
+      {prev ? <a href={url(prev.path)}>← {prev.name}</a> : <a href={url("extras/")}>← Extras</a>}
+      {next ? <a href={url(next.path)}>Next: {next.name} →</a> : <a href={url("docs/")}>Next: Docs →</a>}
+    </nav>
+  </div>
+</Base>

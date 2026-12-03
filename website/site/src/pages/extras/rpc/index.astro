@@ -1,0 +1,44 @@
+---
+// Extras, RPC: a call with no reply, and what the error proves. The code is
+// the doc test of the crate.
+import { Code } from "astro:components";
+import Extra from "../../../layouts/Extra.astro";
+import Proof from "../../../components/figures/Proof.astro";
+import { crateDocTest, excerpt, repoFile } from "../../../lib/source.mjs";
+
+const test = crateDocTest(repoFile("crates/moonpool-rpc/src/lib.rs"));
+const method = excerpt(test, "struct Echo;", "}");
+const call = excerpt(test, "let echo =", "try_get_reply");
+const proof = excerpt(repoFile("crates/moonpool-rpc/src/error.rs"), "pub enum Execution", "}").split("\n").filter((l) => !l.trim().startsWith("///")).join("\n");
+---
+<Extra path="extras/rpc/" description="Typed RPC over the providers. An error says if the request ran, did not run, or maybe ran.">
+  <p class="lede">You send "pay 10" to the bank. No reply comes. Do you send it again?</p>
+  <Proof />
+  <ol class="beats">
+    <li>
+      <h2>An error says what it proves.</h2>
+      <p>Each error of a call has a reason and one of three values:</p>
+      <Code theme="css-variables" lang="rust" code={proof} />
+    </li>
+    <li>
+      <h2>No hidden retry.</h2>
+      <p><code>try_get_reply</code> sends the request one time. <code>get_reply</code> sends it again on each new
+        connection: the request can run more than one time, and you choose that.</p>
+    </li>
+    <li>
+      <h2>A method is a type.</h2>
+      <Code theme="css-variables" lang="rust" code={method} />
+      <p>The address of a service is plain bytes. You send it in a message, and the other side calls it:</p>
+      <Code theme="css-variables" lang="rust" code={call} />
+    </li>
+    <li>
+      <h2>The same code on TCP and in simulation.</h2>
+      <p>The crate uses the providers only. Its promises are checked by campaigns of seeds with the network faults on.</p>
+    </li>
+  </ol>
+  <aside class="limits">
+    <h2>What it is not</h2>
+    <p>The design follows <code>fdbrpc</code> of FoundationDB. It does not speak its wire format, and it is not gRPC.
+      For gRPC in simulation, use the hyper adapter.</p>
+  </aside>
+</Extra>

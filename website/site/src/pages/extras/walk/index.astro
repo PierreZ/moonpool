@@ -1,0 +1,44 @@
+---
+// Extras, the walk: a seeded schedule over pure state machines, before any
+// I/O exists. The code is the doc test of the crate.
+import { Code } from "astro:components";
+import Extra from "../../../layouts/Extra.astro";
+import Schedule from "../../../components/figures/Schedule.astro";
+import { crateDocTest, excerpt, repoFile } from "../../../lib/source.mjs";
+
+const test = crateDocTest(repoFile("crates/moonpool-walk/src/lib.rs"));
+const check = excerpt(test, "fn check(&mut self)", "}");
+const run = excerpt(test, "let report = Walk::<Retries>::new()", "assert!(report.stats");
+---
+<Extra path="extras/walk/" description="A seeded random walk over sans-I/O state machines: deliver, drop, duplicate, reorder, crash and restart, with no executor.">
+  <p class="lede">The core of your protocol is a state machine: a message comes in, messages and writes come out. You
+    can test it before the network code exists.</p>
+  <Schedule />
+  <ol class="beats">
+    <li>
+      <h2>You write a model.</h2>
+      <p>The model holds your state machines and their disks. It says how to deliver a message, and how a node
+        crashes and starts again.</p>
+    </li>
+    <li>
+      <h2>The walk owns the schedule.</h2>
+      <p>A seed draws each move. There is no executor, no network and no clock, so a campaign of many seeds is a
+        unit test.</p>
+    </li>
+    <li>
+      <h2>Your checks run after each move.</h2>
+      <Code theme="css-variables" lang="rust" code={check} />
+    </li>
+    <li>
+      <h2>Then the faults stop, and the system must finish.</h2>
+      <p>A model that never converges fails with its reason. A seed that fails prints its number, and you run it
+        again alone.</p>
+      <Code theme="css-variables" lang="rust" code={run} />
+    </li>
+  </ol>
+  <aside class="limits">
+    <h2>What it does not do</h2>
+    <p>It does not run your I/O code. A bug in a timeout, a socket or a file is for the simulator. Use the walk
+      first, then the simulation on the real code.</p>
+  </aside>
+</Extra>

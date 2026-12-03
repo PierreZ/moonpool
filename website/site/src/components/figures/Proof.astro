@@ -1,0 +1,20 @@
+---
+// A drawing: a call with no reply has three possible stories, and the error
+// says which of them are possible.
+const rows = [["NotAdmitted", "the bank never saw it", "send it again", "ok"], ["MaybeExecuted", "no outcome came back", "ask before you pay again", "ft"], ["Executed", "it ran, the reply was not usable", "do not send it again", "bg"]] as const;
+---
+<figure class="fig">
+  <svg viewBox="0 0 340 132" role="img" aria-label="A call to pay gets no reply. The error holds one of three values: not admitted, maybe executed, executed. Each tells the caller what it can do.">
+    <rect class="bx" x="6" y="8" width="70" height="30" /><text x="41" y="27" text-anchor="middle">your code</text>
+    <line class="ln" x1="76" y1="23" x2="262" y2="23" /><text class="small" x="150" y="16" text-anchor="middle">pay 10</text><text class="bg" x="238" y="27" text-anchor="middle">✕</text>
+    <rect class="bx" x="264" y="8" width="70" height="30" /><text x="299" y="27" text-anchor="middle">bank</text>
+    {rows.map(([name, what, then, kind], i) => (
+      <>
+        <text class={`${kind} strong`} x="6" y={66 + i * 26}>{name}</text>
+        <text class="mu small" x="112" y={62 + i * 26}>{what}</text>
+        <text class="small" x="112" y={73 + i * 26}>→ {then}</text>
+      </>
+    ))}
+  </svg>
+  <figcaption>The error says what it proves.</figcaption>
+</figure>

@@ -35,6 +35,15 @@ Read each code sample from a file that CI compiles (`repoFn`, `excerpt`,
 `lineWith` of `src/lib/source.mjs`), never copy it. Do not move text of the
 book into a page: link to the chapter.
 
+## A page of the extras
+
+Add the crate to `EXTRAS` of `src/lib/extras.mjs` (it must be in the "Extras"
+table of the root `README.md`) and write
+`src/pages/extras/<name>/index.astro` on `src/layouts/Extra.astro`: the
+question of the page as its title, one drawing, the code of the doc test of
+the crate (`crateDocTest` and `excerpt` of `src/lib/source.mjs`), its limits.
+The layout adds the link to the chapter and the pager.
+
 ## A drawing
 
 A drawing is a component of `src/components/figures/`: one SVG, one idea, a
