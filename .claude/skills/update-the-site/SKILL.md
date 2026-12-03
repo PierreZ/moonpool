@@ -47,8 +47,11 @@ named for a technique or a fault family, never for an example.
 1. Add the page to its section in `SECTIONS` in `src/lib/sections.mjs` with
    its `path`; the home page, the section index and the pager read that list.
 2. Write `src/pages/<section>/<name>/index.astro` on
-   `src/layouts/Technique.astro`: the problem, the technique, the live run
-   (above), the code, the chapters. Read each code sample and each
+   `src/layouts/Technique.astro`, with the five parts in this order: "The
+   problem", "What moonpool does", "See it" (the live run, above, with a
+   switch for the same seed with and without the subject), "The numbers"
+   (recorded by `tests/site_numbers.rs`, read with `src/lib/numbers.mjs`),
+   "The code". The layout adds the chapters. Read each code sample and each
    name from the files (`excerpt`, `lineWith`, `constNames` of
    `src/lib/source.mjs`), never copy it.
 3. Put the page's script in `public/<name>.js` and add its row to the table

@@ -244,6 +244,8 @@ pre {
 .run-ctl .cap { color: var(--muted); margin-right: 2px; }
 .run-ctl input { width: 11ch; height: 28px; padding: 0 6px; border: 1px solid var(--rule-strong); border-radius: 0; background: var(--bg); color: var(--fg); font: inherit; font-size: 13px; }
 .btn.small { min-height: 28px; height: 28px; padding: 0 10px; box-shadow: none; }
+/* The same seed with and without the subject of the page (player.js). */
+.with-without { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 .btn.small[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: var(--accent-tint); }
 .run-stats { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); border-top: 1px solid var(--rule); overflow: hidden; }
 .run-stats div { padding: 8px 12px; border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule); margin: 0 -1px -1px 0; min-width: 0; }
@@ -400,6 +402,7 @@ pre {
 .walk li.current { color: var(--fg); font-weight: 600; }
 .report-box { margin: 0; padding: 10px 12px; border-bottom: 1px solid var(--rule); font-family: var(--font-mono); font-size: 12.5px; white-space: pre-wrap; }
 .report-box .bad { color: var(--fail); font-weight: 600; }
+.report-box .on { color: var(--accent); font-weight: 600; }
 
 /* ---- a place: a sidebar (its pages, its chapters) beside the page; the search of the site ---- */
 

@@ -1,7 +1,10 @@
 ---
-// A page of one of the three sections (src/lib/sections.mjs): the problem,
-// the technique, the live run, the code, then the chapters of the book that
-// hold the detail. The section comes from the address of the page. The chapters
+// A page of one of the three sections (src/lib/sections.mjs). Each page has
+// the same five parts, in this order (Pierre's plan, 2026-12-03): "The
+// problem", "What moonpool does", "See it" (a live run, with a switch that
+// plays the same seed with and without the subject of the page), "The
+// numbers" (recorded by a Rust test, src/lib/numbers.mjs), "The code". This
+// layout adds the chapters of the book that hold the detail. The section comes from the address of the page. The chapters
 // are named by their file in book/src/; a file that SUMMARY.md does not list
 // fails the build.
 import Doc from "./Doc.astro";

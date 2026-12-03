@@ -19,7 +19,7 @@ const root = document.getElementById("run");
 const view = document.getElementById("sectors");
 const oracle = document.getElementById("oracle");
 const [recorded] = JSON.parse(document.getElementById("runs").textContent);
-const player = mount(root, recorded, { label: "replicated register · crash damage on" });
+const player = mount(root, recorded, { label: "replicated register · crash damage on", without: { name: "storage faults", off: { chaos: { storage: false } } } });
 
 function draw(cursor) {
   const run = player.run;

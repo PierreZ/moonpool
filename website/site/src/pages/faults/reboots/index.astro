@@ -11,6 +11,12 @@ import runs from "../../../runs/reboots.json";
 
 const attrition = excerpt(repoFile("crates/moonpool-wasm-demo/src/engine.rs"), "out.push(Chaos::Attrition {", "mode: ChaosMode::Random,");
 const boot = excerpt(repoFile("crates/moonpool-wasm-demo/src/register.rs"), "let storage = ctx.storage();", "tracing::info!(version, \"server_boot\");");
+import Numbers from "../../../components/Numbers.astro";
+import { count, numbers } from "../../../lib/numbers.mjs";
+const none = numbers("none");
+const boots = numbers("reboots");
+const stored = boots.checks.find(([c]: [string, number]) => c === "a server boots with a stored value")[1];
+const storedNone = none.checks.find(([c]: [string, number]) => c === "a server boots with a stored value")[1];
 ---
 <Technique
   title="Reboots"
@@ -28,7 +34,7 @@ const boot = excerpt(repoFile("crates/moonpool-wasm-demo/src/register.rs"), "let
     gap: a server that forgets a write it acknowledged, or a cluster that loses a write when one server comes
     back with nothing.</p>
 
-  <h2>The technique</h2>
+  <h2>What moonpool does</h2>
   <p>A <b>process</b> is the system under test. Each boot makes a new instance from its factory, so nothing in
     memory survives a reboot. The disk survives, with the crash model of the <a href={url("faults/storage/")}>storage page</a>. A <b>workload</b> is the test driver. It survives
     each reboot, keeps its requests going and checks the answers.</p>
@@ -37,11 +43,11 @@ const boot = excerpt(repoFile("crates/moonpool-wasm-demo/src/register.rs"), "let
     empty disk). <code>max_dead</code> is the most processes that are down at the same time, so a quorum can
     stay up. A process can also be rebooted at a moment its code names with <code>hint!</code>.</p>
 
-  <h2>The live run</h2>
+  <h2>See it</h2>
   <p>Three servers and one client. At 122 ms a server is crashed and wiped at its own hint, after it wrote a
     record and before the sync. It boots again with version 0: its disk is empty. Later a crash hits another
     server, and it boots with the version it synced. The client did not stop, and each read returned the last
-    committed write.</p>
+    committed write. The switch <b>without reboots</b> runs the same seed with each server up from start to end.</p>
   <div class="breakout">
     <section class="run" id="run" aria-label="A live run"></section>
     <div class="run run-under">
@@ -53,6 +59,12 @@ const boot = excerpt(repoFile("crates/moonpool-wasm-demo/src/register.rs"), "let
   </div>
   <script is:inline type="application/json" id="runs" set:html={JSON.stringify(runs).replace(/</g, "\\u003c")} />
 
+  <h2>The numbers</h2>
+  <p>The same seeds, with no fault and with the reboots alone:</p>
+  <Numbers rows={[{ name: "none", label: "no fault" }, { name: "reboots", label: "reboots" }]} />
+  <p>In these seeds, reboots alone find the planted bug in {boots.bug_found} of {boots.seeds} seeds. What the
+    reboots add is the boot path: a server boots with a stored value in {stored} of the seeds, against
+    {storedNone} with no fault. A bug in recovery is found only by the seeds that reach that path.</p>
   <h2>The code</h2>
   <p>The attrition of the site's engine. A wipe needs a budget: a wiped server of the register has no repair,
     so one wipe at a time can stay unhealed, and each later wipe becomes a crash:</p>

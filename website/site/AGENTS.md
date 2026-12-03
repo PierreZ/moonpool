@@ -102,6 +102,22 @@ small system of the site (a replicated register) and returns the run as JSON
   for it and `src/lib/player.test.mjs` tests that part.
 - `tests/site_runs.rs` writes the recorded runs of each page in `src/runs/`
   (one file per page) and fails when a file was stale: commit it.
+- `tests/site_numbers.rs` writes the numbers of the pages in
+  `src/runs/numbers/`: seeds 1 to 100 of the register under each set of chaos
+  surfaces, with and without the planted bug (faults injected, seeds that
+  found the bug, coverage checks reached), the hints, and seeds run two
+  times. `src/lib/numbers.mjs` reads a file, `src/components/Numbers.astro`
+  draws the rows of a fault page. No figure of a page is typed by hand, and a
+  sentence that compares two figures must stay true when they change: give
+  the two figures, not "more" or "less".
+- Each page of a section has the same five parts, in this order: "The
+  problem", "What moonpool does", "See it", "The numbers", "The code"
+  (`src/layouts/Technique.astro` adds "The chapters"). "See it" has a switch
+  that plays the same seed with and without the subject of the page: the
+  `without` option of the player (`{ name, off }`, `withPatch` in
+  `public/run-model.js`), or the page's own switch (the families of the
+  network page, `bit_flip` of the assertions page, the seeds-only mode of
+  exploration, the second seed of determinism).
 - `scripts/check-site-wasm.sh` (repository root) proves that one config gives
   the same JSON natively and on wasm32. CI runs it.
 
@@ -171,4 +187,4 @@ back to the page.
 
 ASD-STE100 Simplified Technical English for the new pages. Name a symbol only
 if it exists in the code. A code sample comes from a file that CI compiles. No
-bench figures and no performance numbers.
+bench figures and no performance numbers: the numbers of a page count seeds, faults and checks, never time.

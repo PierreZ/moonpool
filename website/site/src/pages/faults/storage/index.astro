@@ -10,6 +10,11 @@ import { excerpt, repoFile } from "../../../lib/source.mjs";
 import runs from "../../../runs/storage.json";
 
 const write = excerpt(repoFile("crates/moonpool-wasm-demo/src/register.rs"), "if request.version > version {", "(version, value) = (request.version, request.value);");
+import Numbers from "../../../components/Numbers.astro";
+import { count, numbers } from "../../../lib/numbers.mjs";
+const plain = numbers("reboots");
+const disk = numbers("storage");
+const boots = (n: ReturnType<typeof numbers>) => n.checks.find(([c]: [string, number]) => c === "a server boots with a stored value")[1];
 ---
 <Technique
   title="Storage faults"
@@ -26,7 +31,7 @@ const write = excerpt(repoFile("crates/moonpool-wasm-demo/src/register.rs"), "if
     the two, a real disk can keep the new bytes, keep the old bytes, lose the sector, or keep a half-written
     sector. Code that trusts a write before its sync loses data, but only on the day of a crash.</p>
 
-  <h2>The technique</h2>
+  <h2>What moonpool does</h2>
   <p>The simulated disk keeps each sector that was written and not synced. At a crash, it decides the fate of
     each one: <b>kept old</b>, <b>kept new</b>, <b>lost</b>, <b>latent</b> (corrupt bytes on each read) or <b>shorn</b> (half old, half new). A sector that a sync reported durable must not change. The simulator
     checks this after each crash: this is the <b>lost-synced-write oracle</b>. If a synced sector changed, the
@@ -34,12 +39,13 @@ const write = excerpt(repoFile("crates/moonpool-wasm-demo/src/register.rs"), "if
   <p>The simulator reports each fate in a <code>storage_crash_sectors</code> event. It is read-only: it draws
     nothing and does not change the run.</p>
 
-  <h2>The live run</h2>
+  <h2>See it</h2>
   <p>Each server writes version <i>v</i> of the register to sector <i>v</i> − 1 of its log, then syncs it.
     Crash damage is on and the other storage faults are off. Step to 154 ms: server 10.0.1.1 crashes
     after it wrote sector 1 and before the sync. The crash loses the sector. The server did not
     answer that write, so no client counts on it. When a server boots, it reads its log and keeps the newest
-    record that passes its check word.</p>
+    record that passes its check word. The switch <b>without storage faults</b> runs the same seed with the
+    storage surface off: the crashes stay, and the disk adds no damage of its own.</p>
   <div class="breakout">
     <section class="run" id="run" aria-label="A live run"></section>
     <div class="sector-view run">
@@ -52,6 +58,12 @@ const write = excerpt(repoFile("crates/moonpool-wasm-demo/src/register.rs"), "if
   </div>
   <script is:inline type="application/json" id="runs" set:html={JSON.stringify(runs).replace(/</g, "\\u003c")} />
 
+  <h2>The numbers</h2>
+  <p>A crash damages a disk only when a process crashes, so the two rows have the reboots on. The second row
+    adds the storage faults:</p>
+  <Numbers rows={[{ name: "reboots", label: "reboots" }, { name: "storage", label: "reboots and storage faults" }]} />
+  <p>With the storage faults, {disk.bug_found} of {disk.seeds} seeds find the planted bug, against
+    {plain.bug_found} with the reboots alone. A server boots with a stored value in {boots(disk)} of these seeds, against {boots(plain)}.</p>
   <h2>The code</h2>
   <p>The write path of a server. The record is in the page cache after <code>write_at</code> and on the disk
     after <code>sync_all</code>. The <code>hint!</code> between them names the moment where a reboot hurts

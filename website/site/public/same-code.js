@@ -13,7 +13,7 @@ const root = document.getElementById("run");
 const rows = [...document.querySelectorAll("#code-table tr[data-event]")];
 const out = document.getElementById("strike-out");
 const form = document.getElementById("strike-form");
-const player = mount(root, recorded, { label: "replicated register" });
+const player = mount(root, recorded, { label: "replicated register", without: { name: "reboots", off: { chaos: { reboots: false } } } });
 
 function count(run, cursor, row) {
   const name = row.dataset.event;

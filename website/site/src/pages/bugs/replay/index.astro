@@ -12,6 +12,8 @@ import runs from "../../../runs/debugging.json";
 const engine = repoFile("crates/moonpool-wasm-demo/src/engine.rs");
 const pin = excerpt(engine, "let builder = match config.recipe", "};", 0);
 const [run] = runs;
+import { count, numbers } from "../../../lib/numbers.mjs";
+const red = numbers("replay");
 ---
 <Technique
   title="From a red seed to the bug"
@@ -27,15 +29,16 @@ const [run] = runs;
     message that was lost, a server that was down, a rule in the code that is wrong. A log of a run on a real
     cluster does not come back, so you guess.</p>
 
-  <h2>The technique</h2>
+  <h2>What moonpool does</h2>
   <p>The seed is the whole run. Run that seed alone and you get the same run, event for event, as many times
     as you need. Then read the events backwards: from the broken invariant to the event that fed it, and from
     there to the decision that was wrong. Each step is an event of the run, not a guess.</p>
 
-  <h2>The live run</h2>
+  <h2>See it</h2>
   <p>Seed {run.config.seed} of the register with the planted bug: a read takes the first reply in place of a
     quorum. The report names the seed and the first violation. Replay the seed in your browser: the print is
-    the same. Then step back from the failed read, one event per click.</p>
+    the same. Then step back from the failed read, one event per click. The switch <b>without the bug</b> runs the same seed
+    with the correct read: the same faults, and no violation.</p>
   <div class="breakout">
     <div class="run">
       <div class="run-head label"><span>the report</span></div>
@@ -52,6 +55,18 @@ const [run] = runs;
   </div>
   <script is:inline type="application/json" id="runs" set:html={JSON.stringify(runs).replace(/</g, "\\u003c")} />
 
+  <h2>The numbers</h2>
+  <p>A Rust test runs seeds {red.first} to {red.first + red.seeds - 1} of the register with the planted bug and
+    every fault surface on. Then it runs each red seed again:</p>
+  <div class="table-wrap">
+    <table class="reach numbers">
+      <tbody>
+        <tr><td>seeds that broke the invariant</td><td>{red.red} of {red.seeds}</td></tr>
+        <tr><td>red seeds that broke it again at the same event, with the same events before it</td><td>{red.red_again} of {red.red}</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>A red seed is a test case that you keep until the fix.</p>
   <h2>The code</h2>
   <p>To replay one seed, pin it and run one iteration. The site's engine does this for each run, and replays
     a timeline of an exploration from its recipe:</p>

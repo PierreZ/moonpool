@@ -6,7 +6,7 @@ import { mount } from "./player.js";
 import * as model from "./run-model.js";
 
 const [recorded] = JSON.parse(document.getElementById("runs").textContent);
-const player = mount(document.getElementById("run"), recorded, { label: "replicated register · bug on", autoplay: false });
+const player = mount(document.getElementById("run"), recorded, { label: "replicated register · bug on", autoplay: false, without: { name: "the bug", off: { bug: false } } });
 const report = document.getElementById("debug-report");
 const replay = document.getElementById("debug-replay");
 const back = document.getElementById("debug-back");
@@ -17,6 +17,13 @@ let taken = 0;
 function drawReport(run) {
   const v = run.report.first_violation;
   const line = (text, cls) => Object.assign(document.createElement("div"), { textContent: text, className: cls || "" });
+  if (run.report.passed) {
+    report.replaceChildren(
+      line("seed " + run.config.seed + "  ✓ passed", "on"),
+      line(run.config.bug ? "This seed does not reach the bug." : "Without the bug, each read returned the last committed write: the same seed, the same faults, no violation.")
+    );
+    return;
+  }
   report.replaceChildren(
     line("seed " + run.config.seed + "  ✗ failed", "bad"),
     line("first violation at " + (v ? v.time_ms : "?") + " ms, event " + (v ? model.violationAt(run) : "?") + ": " + (v ? v.message : "")),
@@ -35,7 +42,7 @@ function drawWalk() {
     })
   );
   back.disabled = taken >= steps.length;
-  back.textContent = taken === 0 ? "Start the walk back" : taken >= steps.length ? "The walk is done" : "Step back";
+  back.textContent = steps.length === 0 ? "No violation to walk back from" : taken === 0 ? "Start the walk back" : taken >= steps.length ? "The walk is done" : "Step back";
 }
 
 back.addEventListener("click", () => {
@@ -51,10 +58,11 @@ reset.addEventListener("click", () => {
   player.seek(player.run.events.length - 1);
   drawWalk();
 });
-replay.addEventListener("click", () => player.runLive(recorded.config));
+replay.addEventListener("click", () => player.runLive({ ...recorded.config, seed: player.run.config.seed }));
 document.getElementById("run").addEventListener("run", (e) => {
   drawReport(e.detail);
   const steps = model.walkBack(e.detail);
+  if (steps.length === 0) taken = 0;
   if (taken > 0 && steps[taken - 1]) player.seek(steps[taken - 1].index);
   drawWalk();
 });

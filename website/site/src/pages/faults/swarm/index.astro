@@ -11,6 +11,12 @@ import runs from "../../../runs/swarm.json";
 const engine = repoFile("crates/moonpool-wasm-demo/src/engine.rs");
 const families = { network: constNames(engine, "NETWORK_FAULTS"), storage: constNames(engine, "STORAGE_FAULTS") };
 const mode = excerpt(engine, "let mode = if swarm {", "out.push(Chaos::Storage(mode));", 1);
+import Numbers from "../../../components/Numbers.astro";
+import { count, numbers } from "../../../lib/numbers.mjs";
+const every = numbers("all");
+const swarm = numbers("swarm");
+const missed = every.checks.filter(([, n]: [string, number]) => n === 0).map(([c]: [string, number]) => c);
+const onlySwarm = swarm.checks.filter(([c, n]: [string, number]) => n > 0 && missed.includes(c));
 ---
 <Technique
   title="Swarm testing"
@@ -26,7 +32,7 @@ const mode = excerpt(engine, "let mode = if swarm {", "out.push(Chaos::Storage(m
     fault many times, with no other fault in the way: a long partition and no reboot, or a disk that fails
     again and again. When each run has a little of everything, these runs never come.</p>
 
-  <h2>The technique</h2>
+  <h2>What moonpool does</h2>
   <p>With <code>ChaosMode::Swarm</code>, each seed switches each fault family off with a probability of one
     half. The families that stay on get all of the run. Over many seeds, each family is on in about half of
     the runs, and alone or with few others in some of them. The seed decides the set, so the set replays
@@ -34,7 +40,7 @@ const mode = excerpt(engine, "let mode = if swarm {", "out.push(Chaos::Storage(m
   <p>The simulator records the families of each seed in a <code>chaos_families</code> event. It is read-only:
     it draws nothing and does not change the run.</p>
 
-  <h2>The live run</h2>
+  <h2>See it</h2>
   <p>Eight seeds of the same register, with network faults, storage faults and reboots in swarm mode. Each
     row is one seed: a dot for each family that is on. Columns 1 to {families.network.length} are the
     network families, columns a to {String.fromCharCode(96 + families.storage.length)} the storage families.
@@ -55,6 +61,14 @@ const mode = excerpt(engine, "let mode = if swarm {", "out.push(Chaos::Storage(m
   <script is:inline type="application/json" id="runs" set:html={JSON.stringify(runs).replace(/</g, "\\u003c")} />
   <script is:inline type="application/json" id="swarm-families" set:html={JSON.stringify(families)} />
 
+  <h2>The numbers</h2>
+  <p>The same seeds with every family on in each seed, and in swarm mode:</p>
+  <Numbers rows={[{ name: "all", label: "every family, each seed" }, { name: "swarm", label: "swarm: a set per seed" }]} />
+  <p>In these {swarm.seeds} seeds, swarm mode finds the planted bug in {swarm.bug_found} seeds and every
+    family at once in {every.bug_found}. Swarm mode reaches {swarm.checks_hit} of the {swarm.checks.length} coverage
+    checks, and every family at once {every.checks_hit}.{" "}
+    {onlySwarm.length > 0 && <>Only a swarm seed reached: {onlySwarm.map(([c, n]: [string, number], i: number) => <>{i > 0 && ", "}“{c}” ({n} {n === 1 ? "seed" : "seeds"})</>)}.{" "}</>}
+    The two modes do not find the same things, so a campaign needs seeds of the two kinds.</p>
   <h2>The code</h2>
   <p>One mode for each surface. The site's engine picks <code>Swarm</code> or <code>Random</code> for the
     network and the storage:</p>
