@@ -1,4 +1,4 @@
-//! The exploration of the site's dungeon page (`/dungeon/`).
+//! The exploration of the site's timeline exploration page (`/exploration/`).
 //!
 //! The explorer runs in process (`workers: 0`), the mode it has on wasm32,
 //! so the tree here is the tree the browser draws. These tests check that

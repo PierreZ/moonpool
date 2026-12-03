@@ -1,4 +1,4 @@
-// The dungeon page (/dungeon/): the timelines of an exploration of
+// The timeline exploration page (/exploration/): the timelines of an exploration of
 // the 10-floor dungeon, and the floors of one timeline. The engine
 // (crates/moonpool-wasm-demo/src/explore.rs) runs the explorer in the Web
 // Worker; this file only draws what it returns. The page starts on the

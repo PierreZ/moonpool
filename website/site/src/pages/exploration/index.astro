@@ -1,5 +1,6 @@
 ---
-// The dungeon, a section of its own (Pierre's ask, 2026-12-03): the frontier explorer of
+// Timeline exploration, a section of its own (Pierre, 2026-12-03: the page
+// shows the technique, and the dungeon is its example): the frontier explorer of
 // moonpool-explorer on the 10-floor dungeon of the exploration example, run in
 // the browser. On wasm32 there is no fork, so the explorer runs every
 // timeline in process (crates/moonpool-wasm-demo/src/explore.rs). The page
@@ -22,12 +23,31 @@ const call = excerpt(explore, "let report = dungeon()", ".run();");
 const runs = [600, 2000, 8000, 20000];
 ---
 <Doc
-  title="The dungeon"
-  description="Ten floors, a hidden key on the way to each next one, a treasure on the last. One seed never gets there. The explorer forks the timelines that find something new, and climbs. Watch it in your browser."
-  kicker="timeline exploration · live"
-  section="dungeon/"
+  title="Timeline exploration"
+  description="A run that finds something new does not end there: the explorer forks it at that moment, and each fork takes another future. A bug that needs ten rare things in a row comes into reach. The explorer runs in your browser."
+  kicker="moonpool-explorer · live"
+  section="exploration/"
 >
-  <p>The dungeon of the <code>sim-dungeon-explore</code> example is a small game with a hard goal:</p>
+  <h2>The problem</h2>
+  <p>A bug can need many rare things, one after the other. A new seed starts from zero each time, so it must find
+    the first rare thing again before it can try for the second. The chances multiply, and no number of seeds
+    is enough.</p>
+
+  <h2>The technique</h2>
+  <ul>
+    <li><b>A run is a stream of random draws.</b> The seed gives the stream, and the stream gives the run.</li>
+    <li><b>A discovery is a moment worth keeping.</b> A coverage assertion passes for the first time, a bucket
+      fills, a watermark rises: the run is somewhere that no run was before.</li>
+    <li><b>The explorer forks there.</b> A fork is a new <b>timeline</b>: the same run up to the draw of the
+      discovery, then another seed for the draws after it. The rare thing is found once and kept.</li>
+    <li><b>A timeline that finds more forks again.</b> A timeline with nothing new ends its branch.</li>
+    <li><b>A recipe replays a timeline.</b> It is the list of its forks, each a draw count and a seed. A failing
+      timeline gives its recipe, and the recipe gives the same failure again.</li>
+  </ul>
+
+  <h2>The live run</h2>
+  <p>This is <code>moonpool-explorer</code>, compiled to wasm, in your browser. Its example is the dungeon of
+    <code>sim-dungeon-explore</code>, a small game made to need ten rare things in a row:</p>
   <ul>
     <li>A player walks at random through the rooms of a floor.</li>
     <li>A key is hidden in one room. On the key tile, the player finds it with a chance of 2 in 100.</li>
@@ -35,12 +55,11 @@ const runs = [600, 2000, 8000, 20000];
     <li>Monsters hit the player. The player has five health points, and the run ends when none is left.</li>
     <li>The treasure is on floor 10. It is the planted bug: a run that reaches it fails.</li>
   </ul>
-  <p>One seed alone stays on floor 1 or 2: the chance to find nine keys in one run is near zero. The
-    explorer forks a run at each new discovery (a key, a floor, a new room) and gives the children new random
-    numbers from that moment. The children that find more fork again. Each line below is one timeline, and
-    the green line is the path of the selected timeline: at first, the one that goes the farthest.</p>
+  <p>One seed alone stays on floor 1 or 2. Each line below is one timeline: the random draws go to the right,
+    and the floors go up. A line leaves its parent at the draw of the discovery that made the explorer fork.
+    The green line is the path of the selected timeline: at first, the one that goes the farthest.</p>
   <div class="breakout">
-    <form class="run dg" id="dg-form" aria-label="The exploration">
+    <form class="run dg" id="dg-form" aria-label="The exploration of the dungeon">
       <div class="run-head label"><span>the exploration</span><span id="dg-share"></span></div>
       <div class="switches dg-config">
         <label>seed <input id="dg-seed" inputmode="numeric" pattern="[0-9]*" maxlength="15" autocomplete="off" /></label>
@@ -83,15 +102,15 @@ const runs = [600, 2000, 8000, 20000];
       </div>
       <p class="run-out" id="dg-map-out"></p>
     </section>
-    <noscript><p>The dungeon needs JavaScript.</p></noscript>
+    <noscript><p>The live exploration needs JavaScript.</p></noscript>
   </div>
   <script is:inline type="application/json" id="dg-tree" set:html={JSON.stringify(tree).replace(/</g, "\\u003c")} />
   <script is:inline type="application/json" id="dg-best" set:html={JSON.stringify(best).replace(/</g, "\\u003c")} />
 
   <h2>How to read it</h2>
-  <p>Right is the random stream: the number of random draws since the seed. Up is the floor. A line is one
-    timeline. A child line leaves its parent at the draw where the parent made a discovery: up to there, it is
-    the same run, then it takes other random numbers. The page selects the timeline that goes the farthest and
+  <p>Right is the random stream: the number of random draws since the seed. Up is the floor. A child line
+    leaves its parent at the draw where the parent made a discovery: up to there, it is the same run, then it
+    takes other random numbers. The page selects the timeline that goes the farthest and
     shows its path: the root, then each fork, numbered, with the discovery that made the explorer fork there.
     Select another line to see its path. "Only its path" puts the other timelines in the background. Under the
     path, the floors of the timeline and the walk of the player, replayed in your browser from its recipe.</p>
@@ -106,8 +125,9 @@ const runs = [600, 2000, 8000, 20000];
   <Code theme="css-variables" lang="rust" code={settings} />
   <Code theme="css-variables" lang="rust" code={call} />
   <p>The same dungeon runs natively as <code>cargo xtask sim run dungeon</code>, with forked workers and 24,000
-    timelines. See <a href={url("techniques/exploration/")}>multiverse exploration</a> for the technique, and
-    the chapter <a href={url("part5-building-on-top/05-exemplars-continuations.html")}>exemplars and
-    continuations</a> for how the explorer picks where to fork.</p>
+    timelines. <a href={url("techniques/exploration/")}>Multiverse exploration</a> shows the same technique on
+    a replicated register, with the timeline that breaks its invariant. The chapter <a href={url("part5-building-on-top/01-exploration.html")}>exploration</a>
+    of the Guide explains it in full, and the chapter <a href={url("part5-building-on-top/05-exemplars-continuations.html")}>exemplars and
+    continuations</a> explains how the explorer picks where to fork.</p>
   <script is:inline type="module" src={url("dungeon.js")}></script>
 </Doc>

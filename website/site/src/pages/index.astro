@@ -2,9 +2,9 @@
 // The home page (#415 (new site with the book)): the mockup that Pierre
 // approved (project file design/moonpool-makeover/home-mockup.html), in its
 // order of panels. It sells the tool: a hero, a live run of a seed, what you
-// get, the dungeon, a test, your code and the providers, the techniques, used
-// by paros. The dungeon panel (Pierre, 2026-12-03) is the recorded exploration
-// of /dungeon/ as a still chart (src/components/DungeonChart.astro).
+// get, timeline exploration, a test, your code and the providers, the techniques, used
+// by paros. The exploration panel (Pierre, 2026-12-03) is the recorded
+// exploration of /exploration/ as a still chart (src/components/DungeonChart.astro).
 //
 // The run is the small system of the site (crates/moonpool-wasm-demo): the
 // page shows the run that `cargo test -p moonpool-wasm-demo --test site_runs`
@@ -44,7 +44,7 @@ const count = (n: number) => n.toLocaleString("en-US");
         A failure gives you a seed, and the seed replays the failure.</p>
       <div class="actions">
         <a class="btn primary" href={url("playground/")}>▶ Run a seed</a>
-        <a class="btn" href={url("dungeon/")}>Explore the dungeon</a>
+        <a class="btn" href={url("exploration/")}>Explore timelines</a>
         <a class="btn" href={url("guide/quick-start/")}>Quick start</a>
         <a class="btn" href={url("guide/")}>The Sim Book</a>
       </div>
@@ -79,12 +79,12 @@ const count = (n: number) => n.toLocaleString("en-US");
       </ul>
     </Panel>
 
-    <Panel num="02" title="Explore a dungeon" meta="timeline exploration · in your browser">
+    <Panel num="02" title="Timeline exploration" meta="moonpool-explorer · in your browser">
       <div class="dg-feature">
-        <p>A game of {dungeon.floors} floors with a treasure on the last one. Each floor needs a rare key, so one
-          seed alone stays near the entrance. The explorer forks a timeline at each discovery, and each fork
-          goes on from there with another future.</p>
-        <a class="dgc-link" href={url("dungeon/")}><DungeonChart /></a>
+        <p>Some bugs need many rare things in a row, and a new seed starts from zero each time. The explorer
+          keeps what a run found: at each discovery it forks the run, and each fork goes on from that moment
+          with another future. Here it is on a game of {dungeon.floors} floors where each floor needs a rare key.</p>
+        <a class="dgc-link" href={url("exploration/")}><DungeonChart /></a>
         <div class="strip" aria-label="The recorded exploration in figures">
           <div><span class="k">Seed</span><span class="v">{dungeon.config.seed}</span></div>
           <div><span class="k">Timelines</span><span class="v">{count(dg.timelines)}</span></div>
@@ -93,8 +93,8 @@ const count = (n: number) => n.toLocaleString("en-US");
         </div>
         <p class="aside">Each line is one timeline: draws to the right, floors up. The green line is the path to the
           farthest timeline, with a mark at each fork. A Rust test recorded this exploration.{" "}
-          <a href={url("dungeon/")}>The dungeon page</a> runs the same explorer in your browser, compiled to wasm,
-          and shows the floor maps of each timeline.</p>
+          <a href={url("exploration/")}>Timeline exploration</a> explains the technique and runs the same explorer
+          in your browser, compiled to wasm.</p>
       </div>
     </Panel>
 

@@ -492,7 +492,7 @@ body.bare .main { padding: 0; max-width: none; }
   .frame-table th:last-child { display: none; }
 }
 
-/* The dungeon page (/dungeon/, public/dungeon.js). */
+/* The timeline exploration page (/exploration/, public/dungeon.js). */
 .dg-config input[inputmode] { width: 15ch; height: 28px; padding: 0 6px; border: 1px solid var(--rule-strong); border-radius: 0; background: var(--bg); color: var(--fg); font: inherit; }
 .dg-strip { margin: 0; border-width: 1px 0; }
 .dg-chart-wrap { padding: 8px 0 0; border-bottom: 1px solid var(--rule); }

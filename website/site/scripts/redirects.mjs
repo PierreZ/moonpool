@@ -20,9 +20,9 @@ const SITE = "https://pierrez.github.io/moonpool/";
 const BASE = "/moonpool/";
 const dist = fileURLToPath(new URL("../dist/", import.meta.url));
 
-// The dungeon page started under the playground (#578) and has its own
-// section now: its first address goes to the new one.
-export const REDIRECTS = { "welcome.html": "", "print.html": "guide/", "toc.html": "guide/", "playground/dungeon/index.html": "dungeon/" };
+// The page of the explorer on the dungeon started under the playground
+// (#578) and is the Exploration section now: its first address goes there.
+export const REDIRECTS = { "welcome.html": "", "print.html": "guide/", "toc.html": "guide/", "playground/dungeon/index.html": "exploration/" };
 
 // The script keeps the query and the fragment of the old address (a link to
 // one exploration is `?seed=..&runs=..`); the meta tag is for a browser
