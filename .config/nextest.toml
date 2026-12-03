@@ -27,14 +27,6 @@ slow-timeout = { period = "10s", terminate-after = 6 }
 filter = 'package(moonpool-wasm-demo) and binary(dungeon)'
 slow-timeout = { period = "10s", terminate-after = 6 }
 
-# The strikes of the site's fault catalogue run seeds of the transfer until
-# each fault of the list strikes (a bit flip needs some hundreds of seeds):
-# about 8 s in the debug profile locally. A wider budget for that binary,
-# still far short of a genuine hang.
-[[profile.default.overrides]]
-filter = 'package(moonpool-wasm-demo) and binary(strike)'
-slow-timeout = { period = "10s", terminate-after = 6 }
-
 # The tree of timelines of the site explores seeds of the transfer and runs
 # each timeline again from its recipe: about 4 s in the debug profile
 # locally. A wider budget for that binary, still far short of a genuine hang.

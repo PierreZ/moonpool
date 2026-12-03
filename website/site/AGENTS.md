@@ -21,7 +21,7 @@ where other libraries hide it.
 | `/` | `src/pages/index.astro`, `src/components/TransferRun.astro`, `public/transfer.js` | one sentence, one run (a transfer of money that is paid two times, with the bug and fixed, any seed live), one card per feature (each goes to the page that explains it), who moonpool is for with the comparison with madsim and turmoil, the first test |
 | `/simulation/`, `/how-it-works/`, `/providers/`, `/fakes/`, `/search/` | `src/lib/tour.mjs`, `src/layouts/Lesson.astro`, `src/pages/<name>/index.astro` | the tour: five pages in order, each answers one question, which is its title. What simulation is; everything is a wait and the clock jumps; the providers; your own fake; how the code guides the search. The last beat of `/search/` is a real tree of timelines of the transfer (`src/components/figures/Forks.astro`, `public/forks.js`, `public/forks-model.js`): recorded first (`src/runs/forks.json`, written by `tests/forks.rs`), then the engine's `forks` export explores another seed and `run` replays the timeline of the bug from its recipe |
 | `/search/dungeon/` | `src/pages/search/dungeon/index.astro`, `public/dungeon.js` | the explorer on the dungeon of the exploration example, in the browser (the engine's `explore` and `timeline` exports): every timeline on one chart, the path of the selected one, its floor maps, and the same count of runs with and without the explorer. Recorded first (`src/runs/dungeon*.json`, written by `tests/dungeon.rs`). Pierre asked to keep it (2026-12-03): it is the one page that an example names |
-| `/faults/` | `src/pages/faults/index.astro`, `src/components/FaultCatalogue.astro`, `src/lib/faults.mjs` | every fault, one card each, in four groups (network, disk, machines, time and CPU): the real failure it models and the bug it finds; on the cards of the faults that the transfer can show, a live run where the fault strikes (`public/strike.js`) |
+| `/faults/` | `src/pages/faults/index.astro`, `src/components/FaultCatalogue.astro`, `src/lib/faults.mjs` | every fault, one card each, in four groups (network, disk, machines, time and CPU): the real failure it models and the bug it finds |
 | `/extras/`, `/extras/rpc/`, `/extras/journal/`, `/extras/walk/`, `/extras/tla/` | `src/lib/extras.mjs`, `src/layouts/Extra.astro`, `src/pages/extras/` | the extras (Pierre, 2026-12-03): four crates beside the simulator (the RPC and the journal on the providers, the walk and the TLA+ check with no simulator; the page of the TLA+ check reads the counter spec and the test of `crates/moonpool-tla/tests/`). One card each on the index, then one page each. A page has the address of its crate and the title of its question; it has one drawing, the code of the doc test of the crate, its limits, and the link to its chapter. A crate that leaves the "Extras" table of the README fails the build |
 | `/docs/` | `src/pages/docs/index.astro`, `src/lib/docs.mjs` | the door to the long text: the quick start, the chapters of the book part by part, the API, the crates of the README |
 | `/docs/quick-start/` | `src/pages/docs/quick-start/index.astro` | install, the first test, run it, read the report, replay a seed |
@@ -62,14 +62,7 @@ a few `h2` steps or an `ol.beats`, each with one drawing or one code sample.
 The faults of three enums come from the code (`NetworkFault`, `StorageFault`,
 `RebootKind`, read with `variantDocs` of `src/lib/rustdoc.mjs`). `NOTES` of
 `src/lib/faults.mjs` holds, by hand, the real failure a fault models and the
-bug it finds: a variant with no note fails the build. A fault that the
-transfer of the engine can show (`STRIKES` of
-`crates/moonpool-wasm-demo/src/strike.rs`, read by `strikes()`) has a button
-"Watch it strike": the engine runs seeds with the family of this fault on until the
-simulator records the strike (`find`), and `public/strike.js` shows that run
-in the player, at the event of the fault. These runs are live only: the card
-is complete without them, and the seed is found in the browser, never typed.
-`MORE` holds the faults that are not a variant of these enums; each names a symbol and its file, and
+bug it finds: a variant with no note fails the build. `MORE` holds the faults that are not a variant of these enums; each names a symbol and its file, and
 the build fails when the symbol is gone. The count on the home page is the
 count of the catalogue.
 

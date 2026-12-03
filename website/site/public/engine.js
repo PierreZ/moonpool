@@ -68,15 +68,6 @@ export function runExplore(config, progress) {
 }
 
 /**
- * Run seeds with one fault on until it strikes (`find` of the engine,
- * crates/moonpool-wasm-demo/src/strike.rs): resolves to `{ run, ms }`, where
- * `run` is the result: the count of seeds, and the first run with the fault.
- */
-export function runFind(config) {
-  return ask("find", config);
-}
-
-/**
  * Explore one seed of the transfer (`forks` of the engine,
  * crates/moonpool-wasm-demo/src/forks.rs): resolves to `{ run, ms }`, where
  * `run` is the tree of its timelines.
