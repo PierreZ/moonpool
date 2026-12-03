@@ -3,6 +3,7 @@
 
 use moonpool_wasm_demo::engine::{NETWORK_FAULTS, STORAGE_FAULTS};
 use moonpool_wasm_demo::strike::{FindConfig, STRIKES, Surface, find, find_json};
+use moonpool_wasm_demo::{RunConfig, run};
 
 #[test]
 fn each_fault_of_the_list_strikes_and_the_run_holds_the_proof() {
@@ -60,4 +61,33 @@ fn a_search_stops_at_its_cap_and_refuses_an_unknown_fault() {
     );
     assert!(find_json(r#"{"fault": "Meteor"}"#).contains("cannot show the fault"));
     assert!(find_json(r#"{"fault": "Clog", "seeds": 3}"#).contains("bad config"));
+}
+
+/// A proof must be able to refuse: with the family of a fault off and the
+/// rest of its surface on, no seed shows the proof of that fault.
+#[test]
+fn with_its_family_off_no_run_holds_the_proof_of_a_fault() {
+    for strike in STRIKES {
+        let off = |seed| {
+            let on = strike.config(seed, false);
+            RunConfig {
+                network_faults: on.network_faults.map(|_| Vec::new()),
+                storage_faults: on.storage_faults.map(|_| Vec::new()),
+                ..on
+            }
+        };
+        // The two reboot kinds have no family of their own: reboots are on
+        // or off as a whole.
+        if strike.surface == Surface::Reboots {
+            continue;
+        }
+        for seed in 1..=100 {
+            let quiet = run(&off(seed)).expect("valid config");
+            assert!(
+                strike.struck(&quiet).is_none(),
+                "{}: seed {seed} shows its proof with the family off",
+                strike.fault
+            );
+        }
+    }
 }

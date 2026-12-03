@@ -5,7 +5,8 @@
 //! most seeds of one family show nothing. The fault catalogue of the site
 //! asks for the first seed where its fault strikes, and plays that run.
 //! [`STRIKES`] lists the faults that the transfer can show: the family that
-//! stays on, and the `SimFaultEvent` kinds that prove the strike.
+//! stays on, and the `SimFaultEvent` that proves the strike (its kind, and a
+//! field when other causes record the same kind).
 
 use serde::{Deserialize, Serialize};
 
@@ -18,8 +19,8 @@ pub enum Surface {
     Network(&'static str),
     /// One family of `STORAGE_FAULTS`, alone, on a bank that never reboots.
     Storage(&'static str),
-    /// One family of `STORAGE_FAULTS`, alone, with reboots: the family
-    /// needs a crash to strike.
+    /// One family of `STORAGE_FAULTS`, alone, with reboots: the transfer
+    /// shows the family only on a bank that also crashes.
     StorageAtCrash(&'static str),
     /// Reboots only.
     Reboots,
@@ -34,23 +35,45 @@ pub struct Strike {
     pub surface: Surface,
     /// The kinds of `SimFaultEvent` that prove the strike.
     pub kinds: &'static [&'static str],
-    /// The `cause` field that the event must have, when the kind is shared
-    /// by two faults (a crash and the end of a grace period both kill).
-    pub cause: Option<&'static str>,
+    /// What the event must hold, when its kind is shared with other causes.
+    pub proof: Proof,
 }
 
-const fn strike(fault: &'static str, surface: Surface, kinds: &'static [&'static str]) -> Strike {
+/// What an event of the right kind must hold to prove the strike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proof {
+    /// The kind is enough: only this fault records it.
+    Kind,
+    /// A field has this value: `cause` tells a crash from the end of a
+    /// grace period, `write_kind` tells the families of a write fault.
+    Field(&'static str, &'static str),
+    /// One of these fields names a sector. A crash records its event also
+    /// when each sector kept its old or its new bytes, which is no damage.
+    AnySector(&'static [&'static str]),
+}
+
+const fn strike(
+    fault: &'static str,
+    surface: Surface,
+    kinds: &'static [&'static str],
+    proof: Proof,
+) -> Strike {
     Strike {
         fault,
         surface,
         kinds,
-        cause: None,
+        proof,
     }
 }
 
 /// The faults that the transfer can show.
 pub const STRIKES: &[Strike] = &[
-    strike("Clog", Surface::Network("clog"), &["interface_clogged"]),
+    strike(
+        "Clog",
+        Surface::Network("clog"),
+        &["interface_clogged"],
+        Proof::Kind,
+    ),
     strike(
         "Partition",
         Surface::Network("partition"),
@@ -59,37 +82,62 @@ pub const STRIKES: &[Strike] = &[
             "send_partition_created",
             "recv_partition_created",
         ],
+        Proof::Kind,
     ),
-    strike("BitFlip", Surface::Network("bit_flip"), &["bit_flip"]),
-    strike("BlackHole", Surface::Network("black_hole"), &["black_hole"]),
-    strike("Eio", Surface::Storage("eio"), &["storage_write_fault"]),
+    strike(
+        "BitFlip",
+        Surface::Network("bit_flip"),
+        &["bit_flip"],
+        Proof::Kind,
+    ),
+    strike(
+        "BlackHole",
+        Surface::Network("black_hole"),
+        &["black_hole"],
+        Proof::Kind,
+    ),
+    strike(
+        "Eio",
+        Surface::Storage("eio"),
+        &["storage_write_fault"],
+        Proof::Field("write_kind", "eio"),
+    ),
     strike(
         "Corruption",
         Surface::Storage("corruption"),
-        &["storage_write_fault", "storage_read_fault"],
+        &["storage_write_fault"],
+        Proof::Field("write_kind", "corruption"),
     ),
     strike(
         "PhantomWrite",
         Surface::Storage("phantom_write"),
         &["storage_write_fault"],
+        Proof::Field("write_kind", "phantom"),
     ),
     strike(
         "SyncFailure",
         Surface::StorageAtCrash("sync_failure"),
         &["storage_sync_fault"],
+        Proof::Kind,
     ),
     strike(
         "CrashDamage",
         Surface::StorageAtCrash("crash_damage"),
         &["storage_crash_sectors"],
+        Proof::AnySector(&["lost", "latent", "shorn"]),
     ),
-    strike("Graceful", Surface::Reboots, &["process_graceful_shutdown"]),
-    Strike {
-        fault: "Crash",
-        surface: Surface::Reboots,
-        kinds: &["process_force_kill"],
-        cause: Some("crash"),
-    },
+    strike(
+        "Graceful",
+        Surface::Reboots,
+        &["process_graceful_shutdown"],
+        Proof::Kind,
+    ),
+    strike(
+        "Crash",
+        Surface::Reboots,
+        &["process_force_kill"],
+        Proof::Field("cause", "crash"),
+    ),
 ];
 
 impl Strike {
@@ -132,12 +180,31 @@ impl Strike {
     /// The fault of a run that proves the strike, if the run has one.
     #[must_use]
     pub fn struck<'a>(&self, run: &'a Run) -> Option<&'a Fault> {
+        let text = |f: &'a Fault, key: &str| f.fields.get(key).and_then(|v| v.as_str());
         run.faults.iter().find(|f| {
             self.kinds.contains(&f.kind.as_str())
-                && self.cause.is_none_or(|cause| {
-                    f.fields.get("cause").and_then(|c| c.as_str()) == Some(cause)
-                })
+                && match self.proof {
+                    Proof::Kind => true,
+                    Proof::Field(key, value) => text(f, key) == Some(value),
+                    Proof::AnySector(keys) => keys
+                        .iter()
+                        .any(|key| text(f, key).is_some_and(|sectors| !sectors.is_empty())),
+                }
         })
+    }
+
+    /// What is on while the seeds run, in words for the page: the family
+    /// of this fault, and the reboots when the surface has them.
+    #[must_use]
+    pub fn on(&self) -> Vec<String> {
+        match self.surface {
+            Surface::Network(name) => vec![format!("network faults: {name}")],
+            Surface::Storage(name) => vec![format!("storage faults: {name}")],
+            Surface::StorageAtCrash(name) => {
+                vec![format!("storage faults: {name}"), "reboots".into()]
+            }
+            Surface::Reboots => vec!["reboots".into()],
+        }
     }
 }
 
@@ -171,6 +238,8 @@ impl Default for FindConfig {
 pub struct Found {
     /// The fault.
     pub fault: String,
+    /// What was on while the seeds ran ([`Strike::on`]); the rest was off.
+    pub on: Vec<String>,
     /// The count of the seeds that ran.
     pub seeds: u64,
     /// The `seq` of the event that proves the strike.
@@ -196,6 +265,7 @@ pub fn find(config: &FindConfig) -> Result<Found, ConfigError> {
         if let Some(seq) = strike.struck(&one).map(|f| f.seq) {
             return Ok(Found {
                 fault: config.fault.clone(),
+                on: strike.on(),
                 seeds: k + 1,
                 struck: Some(seq),
                 run: Some(one),
@@ -204,6 +274,7 @@ pub fn find(config: &FindConfig) -> Result<Found, ConfigError> {
     }
     Ok(Found {
         fault: config.fault.clone(),
+        on: strike.on(),
         seeds: config.max_seeds,
         struck: None,
         run: None,

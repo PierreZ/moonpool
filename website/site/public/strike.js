@@ -3,9 +3,10 @@
 // on until the simulator records the strike (crates/moonpool-wasm-demo/
 // src/strike.rs), and the player shows that run at the event of the fault.
 // The page holds no simulation logic: the engine says which run and which
-// event.
+// event. A search that the reader closes still ends in the worker before
+// the next one starts.
 import { runFind, warm } from "./engine.js";
-import { Player } from "./player.js";
+import { Player, setActive } from "./player.js";
 import { eventText } from "./run-model.js";
 
 const dialog = document.querySelector("[data-strike-dialog]");
@@ -28,7 +29,7 @@ if (dialog && typeof dialog.showModal === "function") {
     const name = button.dataset.name;
     title.textContent = "⚡ " + name;
     say.className = "strike-say";
-    say.textContent = "The simulator runs seeds of a transfer of money, with only this fault on.";
+    say.textContent = "The simulator runs seeds of a transfer of money until this fault strikes.";
     box.replaceChildren();
     dialog.showModal();
     try {
@@ -38,16 +39,18 @@ if (dialog && typeof dialog.showModal === "function") {
         say.textContent = "No seed of the first " + found.seeds + " shows this fault. It is rare.";
         return;
       }
+      // The engine says what was on while the seeds ran.
       say.textContent =
-        found.seeds === 1
-          ? "The first seed shows it. The run stops at the fault: step from there."
-          : "Seed " + found.run.config.seed + " is the first of " + found.seeds + " seeds that shows it. The run stops at the fault: step from there.";
+        (found.seeds === 1 ? "The first seed shows it." : "Seed " + found.run.config.seed + " is the first of " + found.seeds + " seeds that shows it.") +
+        " On: " + found.on.join(", ") + ". All the other faults are off. The run stops at the fault: step from there.";
       const root = document.createElement("section");
       root.className = "run";
       root.setAttribute("aria-label", "The run where the fault strikes");
       box.append(root);
-      const player = new Player(root, { run: found.run, source: "live", label: "only " + name, address: false, seedField: false });
+      const player = new Player(root, { run: found.run, source: "live", label: found.on.join(", "), address: false, seedField: false });
       const at = found.run.events.findIndex((e) => e.seq === found.struck);
+      // The arrow keys step this run, not the run of an earlier card.
+      setActive(player);
       player.seek(at);
       // The line of the fault, as the simulator recorded it.
       if (at >= 0) say.append(Object.assign(document.createElement("code"), { className: "strike-ev", textContent: eventText(found.run.events[at]).trim() }));
@@ -61,6 +64,7 @@ if (dialog && typeof dialog.showModal === "function") {
   for (const button of buttons) {
     button.hidden = false;
     button.addEventListener("pointerenter", warm, { once: true });
+    button.addEventListener("focus", warm, { once: true });
     button.addEventListener("click", () => watch(button));
   }
 }

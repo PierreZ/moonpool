@@ -65,7 +65,7 @@ The faults of three enums come from the code (`NetworkFault`, `StorageFault`,
 bug it finds: a variant with no note fails the build. A fault that the
 transfer of the engine can show (`STRIKES` of
 `crates/moonpool-wasm-demo/src/strike.rs`, read by `strikes()`) has a button
-"Watch it strike": the engine runs seeds with only this fault on until the
+"Watch it strike": the engine runs seeds with the family of this fault on until the
 simulator records the strike (`find`), and `public/strike.js` shows that run
 in the player, at the event of the fault. These runs are live only: the card
 is complete without them, and the seed is found in the browser, never typed.

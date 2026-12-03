@@ -55,8 +55,11 @@ wasm32-unknown-unknown` then `wasm-bindgen` to generate the JS glue.
 - `find` (`src/strike.rs`, wasm export `find`) runs seeds with one fault
   family on until the simulator records that the fault struck, and returns
   that run. `STRIKES` lists the faults that the transfer can show (the
-  family, and the `SimFaultEvent` kinds that prove the strike); the fault
+  family, and the `SimFaultEvent` that proves the strike: its kind, and a
+  field when other causes record the same kind, as a crash that damages no
+  sector); the fault
   catalogue of the site puts a button on their cards. `tests/strike.rs`
+  has the control: with the family off, no seed shows the proof. It
   fails when a fault of the list does not strike in the first 1000 seeds:
   then the scenario changed, and the fault leaves the list or the scenario
   gets it back. A family is in the list only when the simulator records

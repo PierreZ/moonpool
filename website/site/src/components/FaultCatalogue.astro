@@ -2,8 +2,8 @@
 // The fault catalogue of /faults/: one card per fault (src/lib/faults.mjs),
 // by the place where it strikes. A card says which real failure the fault
 // models and which bug it finds. A fault that the transfer of the engine can
-// show has a button: the browser runs seeds with only this fault on until
-// it strikes, and the player shows that run (public/strike.js).
+// show has a button: the browser runs seeds with the family of this fault
+// on until it strikes, and the player shows that run (public/strike.js).
 import { url } from "../nav";
 import { catalogue } from "../lib/faults.mjs";
 
@@ -19,7 +19,7 @@ const groups = catalogue();
           <strong class="card-name">{f.name}</strong>
           <p>{f.models}</p>
           <p class="card-finds"><span class="label">Finds</span> {f.finds}</p>
-          {f.strike && <button class="btn small strike-go" type="button" data-strike={f.strike} data-name={f.name} hidden>▶ Watch it strike</button>}
+          {f.strike && <button class="btn small strike-go" type="button" data-strike={f.strike} data-name={f.name} aria-label={`Watch ${f.name} strike`} hidden>▶ Watch it strike</button>}
         </li>
       ))}
     </ul>

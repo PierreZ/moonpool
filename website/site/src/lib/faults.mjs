@@ -75,15 +75,16 @@ export const MORE = {
 export function strikes(text = repoFile("crates/moonpool-wasm-demo/src/strike.rs")) {
   const from = text.indexOf("pub const STRIKES");
   if (from < 0) throw new Error("no `pub const STRIKES` in strike.rs");
-  const list = text.slice(from, text.indexOf("\n];", from));
+  const to = text.indexOf("\n];", from);
+  if (to < 0) throw new Error("`STRIKES` of strike.rs does not end");
+  const list = text.slice(from, to);
   return [...list.matchAll(/(?:strike\(\s*|fault:\s*)"([A-Za-z]+)"/g)].map((m) => m[1]);
 }
 
-function family(variant) {
+function family(variant, live) {
   const note = NOTES[variant.name];
   if (!note) throw new Error(`${variant.name}: no entry in NOTES (src/lib/faults.mjs)`);
-  const live = strikes().includes(variant.name);
-  return { id: words(variant.name).replace(/ /g, "-"), name: words(variant.name), models: note[0], finds: note[1], strike: live ? variant.name : null };
+  return { id: words(variant.name).replace(/ /g, "-"), name: words(variant.name), models: note[0], finds: note[1], strike: live.includes(variant.name) ? variant.name : null };
 }
 
 function more(key) {
@@ -95,11 +96,13 @@ function more(key) {
 
 /** The groups of the catalogue, by the place where a fault strikes, each with its faults. */
 export function catalogue() {
-  const variants = (file, type) => variantDocs(repoFile(file), type).map(family);
+  const live = strikes();
+  const variants = (file, type) => variantDocs(repoFile(file), type).map((v) => family(v, live));
   const groups = groupsOf(variants);
   const shown = groups.flatMap((g) => g.faults.map((f) => f.strike)).filter(Boolean);
-  const lost = strikes().filter((s) => !shown.includes(s));
+  const lost = live.filter((s) => !shown.includes(s));
   if (lost.length) throw new Error(`STRIKES names faults with no card: ${lost.join(", ")}`);
+  if (shown.length !== live.length) throw new Error("a fault of STRIKES has two cards: two enums share a variant name");
   return groups;
 }
 
