@@ -392,6 +392,12 @@ body.bare .main { padding: 0; max-width: none; }
 /* The tree of timelines of "Guide the search" (public/forks.js). */
 .fig.forks { max-width: 560px; }
 .fig .fk { fill: var(--bg); font-size: 9.5px; font-weight: 700; }
+/* On a phone the drawing is about half its size: its labels grow to stay readable. */
+@media (max-width: 600px) {
+  .fig.forks svg text { font-size: 15px; }
+  .fig.forks svg .fk { font-size: 12.5px; transform: translateY(1px); }
+  .fig.forks svg circle.ac { r: 7.5px; }
+}
 .forks-say { margin: 0 0 8px; font-size: 14px; }
 .forks-say.bad { color: var(--fail); }
 .prose .fig ol.forks-path { margin: 8px 0 0; padding-left: 1.6em; font-size: 13.5px; }

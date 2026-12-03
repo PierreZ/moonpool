@@ -19,6 +19,12 @@ import { dungeonFirst, dungeonReach } from "../../../../public/run-model.js";
 
 const dungeon = repoFile("crates/moonpool-wasm-demo/src/dungeon.rs");
 const gate = excerpt(dungeon, "if self.game.on_key_tile() && !self.game.has_key() {", "moonpool_sim::assert_sometimes!(true, KEY_FOUND_MSGS[lvl]);", 3);
+// The chance of a key, from the constant of the game.
+const keyChance = dungeon.match(/const KEY_FIND_P: f64 = ([0-9.]+);/);
+if (!keyChance) throw new Error("no `KEY_FIND_P` in dungeon.rs");
+const percent = Number(keyChance[1]) * 100;
+if (Math.abs(percent - Math.round(percent)) > 1e-9) throw new Error("`KEY_FIND_P` is not a whole count in 100: change the words of the page");
+const chance = `${Math.round(percent)} in 100`;
 const runs = [600, 2000, 8000, 20000];
 // The numbers: the same count of runs with and without the explorer.
 const reach = { forks: dungeonReach(tree), seeds: dungeonReach(seeds) };
@@ -39,7 +45,7 @@ const run = (i: number | null) => (i === null ? "never" : i === 0 ? "the first r
   <h2>The game</h2>
   <ul>
     <li>A player walks at random through the rooms of a floor.</li>
-    <li>A key is hidden in one room. On the key tile, the player finds it with a chance of 2 in 100.</li>
+    <li>A key is hidden in one room. On the key tile, the player finds it with a chance of {chance}.</li>
     <li>The stairs go down only with the key.</li>
     <li>Monsters hit the player. The run ends when the player has no health left.</li>
     <li>The treasure is on floor {tree.floors}. It is the planted bug: a run that reaches it fails.</li>
@@ -126,7 +132,7 @@ const run = (i: number | null) => (i === null ? "never" : i === 0 ? "the first r
     keeps each step, so the costs add up.</p>
 
   <h2>The code</h2>
-  <p>The rare thing is a plain <code>assert_sometimes!</code> behind a chance of 2 in 100. The explorer sees
+  <p>The rare thing is a plain <code>assert_sometimes!</code> behind a chance of {chance}. The explorer sees
     the first time that each assertion passes, and starts new timelines there:</p>
   <Code theme="css-variables" lang="rust" code={gate} />
   <p class="more">More in the book: <a href={url("part5-building-on-top/01-exploration.html")}>exploration</a>.
