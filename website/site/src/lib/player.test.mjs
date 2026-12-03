@@ -293,3 +293,47 @@ test("the with-and-without switch patches a config and puts the first values bac
   assert.deepEqual(model.patchFrom(config, { bug: false }), { bug: true });
   assert.equal(config.chaos.reboots, true, "the first config is not changed");
 });
+
+test("the longest jumps of the clock: longest first, each to a later event", () => {
+  const run = load("time")[0];
+  const jumps = model.clockJumps(run, 6);
+  assert.equal(jumps.length, 6);
+  jumps.forEach((j, k) => {
+    assert.equal(j.ms, j.to - j.from);
+    assert.equal(run.events[j.index].time_ms, j.to);
+    assert.equal(run.events[j.index - 1].time_ms, j.from);
+    if (k > 0) assert.ok(jumps[k - 1].ms >= j.ms);
+  });
+  const ev = (time_ms) => ({ time_ms });
+  assert.deepEqual(model.clockJumps({ events: [ev(0), ev(0), ev(5), ev(7)] }, 9), [
+    { index: 2, from: 0, to: 5, ms: 5 },
+    { index: 3, from: 5, to: 7, ms: 2 },
+  ]);
+});
+
+test("the time page's run has calls that waited to the end of their timeout", () => {
+  const waits = model.eventsNamed(load("time")[0], "call_timed_out");
+  assert.ok(waits.length > 0);
+  for (const w of waits) assert.ok(w.fields.to && w.fields.kind);
+});
+
+test("the two runs of the page of faults in your code: one drops replies, one drops none, no chaos fault", () => {
+  const [fires, quiet] = load("in-your-code");
+  assert.ok(model.eventsNamed(fires, "reply_dropped").length > 0);
+  assert.equal(model.eventsNamed(quiet, "reply_dropped").length, 0);
+  assert.equal(fires.faults.length + quiet.faults.length, 0);
+});
+
+test("what the invariant reads: holds up to the first violation, broken at it, no verdict after", () => {
+  const facts = model.invariantFacts(debug);
+  const broke = model.violationAt(debug);
+  assert.equal(facts.filter((f) => f.state === "broken").length, 1);
+  for (const f of facts) {
+    assert.equal(f.state, f.index < broke ? "holds" : f.index === broke ? "broken" : "");
+    assert.equal(f.committed, model.committedAt(debug, f.index - 1));
+  }
+  const bad = facts.find((f) => f.state === "broken");
+  assert.equal(bad.name, "read_returned");
+  assert.ok(bad.version < bad.committed);
+  assert.ok(model.invariantFacts(home).every((f) => f.state === "holds"));
+});

@@ -18,10 +18,10 @@ const failed = rows.reduce((n, r) => n + r.failed, 0);
     <thead>
       <tr>
         <th>seeds {first} to {first + seeds - 1}</th>
-        <th>fault events of the simulator</th>
-        <th>replies that the code's buggify! dropped</th>
-        <th>seeds that found the planted bug</th>
-        <th>coverage checks reached</th>
+        <th>fault events</th>
+        <th>replies dropped by buggify!</th>
+        <th>found the planted bug</th>
+        <th>checks reached</th>
       </tr>
     </thead>
     <tbody>
@@ -39,6 +39,6 @@ const failed = rows.reduce((n, r) => n + r.failed, 0);
 </div>
 <p class="aside">A Rust test runs these {seeds} seeds of the replicated register under each set of faults, one time with the
   planted bug (a read takes the first reply in place of a quorum) and one time without it, and records the
-  counts. A fault event is each event of the simulator's chaos: a crash or a partition, and also the heal of
+  counts. The checks are the coverage checks of the register. A fault event is each event of the simulator's chaos: a crash or a partition, and also the heal of
   the partition and the restart of the process. The <code>buggify!</code> of the register is on in each row.{" "}
   {failed === 0 ? "Without the bug, no seed fails in any row." : `Without the bug, ${failed} runs fail.`}</p>

@@ -308,3 +308,205 @@ fn numbers_of_the_hints() {
     out.struck = by_label;
     record("hints", &out);
 }
+
+/// How many events of a run have this name.
+fn named(run: &moonpool_wasm_demo::engine::Run, name: &str) -> usize {
+    run.events.iter().filter(|e| e.name == name).count()
+}
+
+/// The simulated time of the seeds under one set of chaos surfaces.
+#[derive(Serialize)]
+struct Clock {
+    /// The words of the page for the row.
+    name: &'static str,
+    /// The simulated time of the runs, summed, in milliseconds.
+    sim_ms: u64,
+    /// The events of the runs.
+    events: usize,
+    /// The calls of the client that waited to the end of their timeout.
+    timeouts: usize,
+    /// The seeds with one such call or more.
+    seeds_with_timeout: usize,
+}
+
+/// The simulated time of the same seeds, with no chaos surface and with each.
+#[derive(Serialize)]
+struct Clocks {
+    first: u64,
+    seeds: u64,
+    rows: Vec<Clock>,
+}
+
+#[test]
+fn numbers_of_the_clock() {
+    let sets = [
+        ("no chaos surface", set(false, false, false)),
+        ("every surface", set(true, true, true)),
+    ];
+    let rows = sets.map(|(name, chaos)| {
+        let mut row = Clock {
+            name,
+            sim_ms: 0,
+            events: 0,
+            timeouts: 0,
+            seeds_with_timeout: 0,
+        };
+        for seed in FIRST..FIRST + SEEDS {
+            let run = run(&config(seed, chaos, false, false)).expect("the config is valid");
+            let timeouts = named(&run, "call_timed_out");
+            row.sim_ms += run.report.sim_time_ms;
+            row.events += run.events.len();
+            row.timeouts += timeouts;
+            row.seeds_with_timeout += usize::from(timeouts > 0);
+        }
+        row
+    });
+    record(
+        "time",
+        &Clocks {
+            first: FIRST,
+            seeds: SEEDS,
+            rows: rows.into(),
+        },
+    );
+}
+
+/// The seeds where the `buggify!` of the register dropped a reply, or none.
+#[derive(Serialize, Default)]
+struct Site {
+    /// Without the bug: the seeds of the group.
+    seeds: usize,
+    /// The replies that the site dropped in these seeds.
+    drops: usize,
+    /// The replies that the servers sent in these seeds.
+    replies: usize,
+    /// For each check of the register, the seeds of the group that hit it.
+    checks: Vec<(String, usize)>,
+    /// The checks that one seed or more of the group hit.
+    checks_hit: usize,
+    /// With the planted bug: the seeds of the group (by the drops of that run).
+    seeds_with_bug: usize,
+    /// With the planted bug: the seeds of the group that broke the invariant.
+    bug_found: usize,
+}
+
+/// The one `buggify!` of the register, with no chaos surface: the code's own
+/// fault is the only fault of these runs.
+#[derive(Serialize)]
+struct Buggify {
+    first: u64,
+    seeds: u64,
+    /// The seeds where the site dropped one reply or more.
+    dropped: Site,
+    /// The seeds where it dropped none.
+    quiet: Site,
+}
+
+#[test]
+fn numbers_of_the_buggify_site() {
+    let group = || Site {
+        checks: CHECKS.iter().map(|c| ((*c).to_string(), 0)).collect(),
+        ..Site::default()
+    };
+    let mut out = Buggify {
+        first: FIRST,
+        seeds: SEEDS,
+        dropped: group(),
+        quiet: group(),
+    };
+    let none = set(false, false, false);
+    for seed in FIRST..FIRST + SEEDS {
+        let clean = run(&config(seed, none, false, false)).expect("the config is valid");
+        let drops = named(&clean, "reply_dropped");
+        let site = if drops > 0 {
+            &mut out.dropped
+        } else {
+            &mut out.quiet
+        };
+        site.seeds += 1;
+        site.drops += drops;
+        site.replies += clean
+            .events
+            .iter()
+            .filter(|e| e.name == "msg_send" && e.fields.contains_key("to"))
+            .filter(|e| {
+                clean
+                    .processes
+                    .iter()
+                    .any(|p| p.ip == e.source && p.role != "workload")
+            })
+            .count();
+        for (check, count) in &mut site.checks {
+            let hit = clean
+                .assertions
+                .iter()
+                .any(|a| a.msg == *check && a.passes > 0);
+            *count += usize::from(hit);
+        }
+        let buggy = run(&config(seed, none, false, true)).expect("the config is valid");
+        let site = if named(&buggy, "reply_dropped") > 0 {
+            &mut out.dropped
+        } else {
+            &mut out.quiet
+        };
+        site.seeds_with_bug += 1;
+        site.bug_found += usize::from(buggy.report.first_violation.is_some());
+    }
+    for site in [&mut out.dropped, &mut out.quiet] {
+        site.checks_hit = site.checks.iter().filter(|(_, n)| *n > 0).count();
+    }
+    record("buggify", &out);
+}
+
+/// What the invariant of the register saw, with the correct read or the bug.
+#[derive(Serialize)]
+struct Seen {
+    /// The words of the page for the row.
+    name: &'static str,
+    /// The `write_committed` facts of the runs.
+    writes: usize,
+    /// The `read_returned` facts of the runs: each one is checked.
+    reads: usize,
+    /// The seeds where the invariant broke.
+    broken: usize,
+    /// The seeds that failed. A seed fails when its invariant breaks.
+    failed: usize,
+}
+
+/// The invariant over the same seeds, every chaos surface on.
+#[derive(Serialize)]
+struct Invariants {
+    first: u64,
+    seeds: u64,
+    rows: Vec<Seen>,
+}
+
+#[test]
+fn numbers_of_the_invariant() {
+    let rows = [("the correct read", false), ("the planted bug", true)].map(|(name, bug)| {
+        let mut row = Seen {
+            name,
+            writes: 0,
+            reads: 0,
+            broken: 0,
+            failed: 0,
+        };
+        for seed in FIRST..FIRST + SEEDS {
+            let run =
+                run(&config(seed, set(true, true, true), false, bug)).expect("the config is valid");
+            row.writes += named(&run, "write_committed");
+            row.reads += named(&run, "read_returned");
+            row.broken += usize::from(run.report.first_violation.is_some());
+            row.failed += usize::from(!run.report.passed);
+        }
+        row
+    });
+    record(
+        "invariant",
+        &Invariants {
+            first: FIRST,
+            seeds: SEEDS,
+            rows: rows.into(),
+        },
+    );
+}

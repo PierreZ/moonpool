@@ -10,6 +10,8 @@ FoundationDB solved this with BUGGIFY: scatter conditional fault points through 
 
 Moonpool implements this as the `buggify!` family of macros in the zero-dependency `moonpool-buggify` crate. `moonpool-sim` re-exports them, so `moonpool_sim::buggify!` and `moonpool_buggify::buggify!` share one state.
 
+[Faults inside your code](../faults/in-your-code/) shows one site on the website: a small replicated register with no other fault, a seed where its `buggify!` drops replies and a seed where it drops none, and what the two groups of seeds reach.
+
 ## Two-Phase Activation
 
 A naive design fires every point on every call. That is chaos, but not useful chaos. If every operation fails, the system never makes progress, and you never test the interactions between partial failures.

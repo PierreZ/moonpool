@@ -544,3 +544,49 @@ export function patchFrom(config, patch) {
 export function hasPatch(config, patch) {
   return JSON.stringify(patchFrom(config, patch)) === JSON.stringify(patch);
 }
+
+// ---- the pages of step 7: simulated time, faults in your code, invariants ----
+
+/**
+ * The longest jumps of the clock in a run: the `n` longest gaps of simulated
+ * time between one event and the next, longest first. `index` is the event
+ * that the clock jumped to.
+ */
+export function clockJumps(run, n) {
+  const ev = run.events;
+  const jumps = [];
+  for (let i = 1; i < ev.length; i++) {
+    const ms = ev[i].time_ms - ev[i - 1].time_ms;
+    if (ms > 0) jumps.push({ index: i, from: ev[i - 1].time_ms, to: ev[i].time_ms, ms });
+  }
+  return jumps.sort((a, b) => b.ms - a.ms || a.index - b.index).slice(0, n);
+}
+
+/** The events of a run with one name, each with its index. */
+export function eventsNamed(run, name) {
+  const out = [];
+  run.events.forEach((e, index) => {
+    if (e.name === name) out.push({ index, time_ms: e.time_ms, source: e.source, fields: e.fields });
+  });
+  return out;
+}
+
+/**
+ * What the invariant of the register reads: the `write_committed` and
+ * `read_returned` facts of the client, in order, each with the newest version
+ * committed before it. `state` comes from the run's report: "holds" up to
+ * the first violation, "broken" at it, and "" after it (the report names
+ * only the first).
+ */
+export function invariantFacts(run) {
+  const broke = violationAt(run);
+  let committed = 0;
+  const out = [];
+  run.events.forEach((e, index) => {
+    if (e.name !== "write_committed" && e.name !== "read_returned") return;
+    const state = broke < 0 || index < broke ? "holds" : index === broke ? "broken" : "";
+    out.push({ index, time_ms: e.time_ms, name: e.name, version: e.fields.version, committed, state });
+    if (e.name === "write_committed") committed = Math.max(committed, e.fields.version);
+  });
+  return out;
+}

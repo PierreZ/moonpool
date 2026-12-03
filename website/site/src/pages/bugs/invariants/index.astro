@@ -1,0 +1,104 @@
+---
+// Invariants (site rebuild, step 7): a property across the processes,
+// checked from the trace events after each step. The run is the recorded
+// run of the replay page (src/runs/debugging.json): the same seed with the
+// planted bug. public/invariants.js lists what the invariant reads
+// (public/run-model.js invariantFacts). The numbers are
+// src/runs/numbers/invariant.json.
+import { Code } from "astro:components";
+import Technique from "../../../layouts/Technique.astro";
+import { url } from "../../../nav";
+import { excerpt, lineWith, repoFile } from "../../../lib/source.mjs";
+import { count, numbers } from "../../../lib/numbers.mjs";
+import runs from "../../../runs/debugging.json";
+
+const register = repoFile("crates/moonpool-wasm-demo/src/register.rs");
+const emit = [lineWith(register, "\"write_committed\");"), lineWith(register, "\"read_returned\");")].join("\n");
+const rule = excerpt(register, "pub struct Freshness {", "_ => true,", 3);
+const invariant = excerpt(register, "impl Invariant for RegisterInvariant {", "self.rule.set(rule);", 1);
+const add = lineWith(repoFile("crates/moonpool-wasm-demo/src/engine.rs"), ".invariant(RegisterInvariant::default())");
+const seen = numbers("invariant");
+const [run] = runs;
+const sameSeeds = seen.rows.every((r: { broken: number; failed: number }) => r.broken === r.failed);
+---
+<Technique
+  title="Invariants"
+  description="A property of the whole system, checked after each step of the simulation."
+  guide={[
+    "part3-building/17-events-and-invariants.md",
+    "part3-building/22-event-trace.md",
+    "part3-building/24-discovering-properties.md",
+  ]}
+>
+  <h2>The problem</h2>
+  <p>An assertion in a process sees one process. The properties that matter in a distributed system are
+    across the processes: one leader per term, a read that returns the last committed write, no acknowledged
+    write that is lost. No process can check them alone. A check at the end of the run comes too late: it
+    sees the damage and not the step that made it, and it does not see a wrong state that healed before the
+    end.</p>
+
+  <h2>What moonpool does</h2>
+  <p>Your code emits ordinary <code>tracing</code> events, the same events that your observability reads in
+    production. The simulator keeps each event of level <code>INFO</code> or above in a timeline, with its
+    simulated time and the process that emitted it. An <b>invariant</b> is a function over this timeline. The
+    runner calls each invariant after each step of the simulation, so the report names the first event that
+    breaks the property.</p>
+  <p>An invariant reads only the new events, with one cursor per event name, because it runs after each
+    step. It is a read-only observer: it does not change the run. To check a run against a TLA+
+    specification, see <a href={url("extras/")}>trace checking in the extras</a>.</p>
+
+  <h2>See it</h2>
+  <p>Seed {run.config.seed} of the register with the planted bug. The invariant reads two facts of the
+    client: each committed write and each read. Its rule: a read returns the last committed write or a newer
+    one. The table lists each fact up to the cursor of the player, with the newest version that was committed
+    before it. The switch <b>without the bug</b> runs the same seed with the correct read.</p>
+  <div class="breakout">
+    <section class="run" id="run" aria-label="A live run"></section>
+    <div class="run run-under">
+      <div class="run-head label"><span>what the invariant reads</span></div>
+      <div class="table-wrap"><table class="run-table" id="fact-table"></table></div>
+      <p class="run-out" id="fact-out" aria-live="polite"></p>
+    </div>
+    <noscript><p>The live run needs JavaScript.</p></noscript>
+  </div>
+  <script is:inline type="application/json" id="runs" set:html={JSON.stringify(runs).replace(/</g, "\\u003c")} />
+
+  <h2>The numbers</h2>
+  <p>A Rust test runs seeds {seen.first} to {seen.first + seen.seeds - 1} of the register with every fault
+    surface on, and counts what the invariant read:</p>
+  <div class="table-wrap">
+    <table class="reach numbers">
+      <thead>
+        <tr>
+          <th>seeds {seen.first} to {seen.first + seen.seeds - 1}</th>
+          <th>writes read</th>
+          <th>reads checked</th>
+          <th>seeds where it broke</th>
+        </tr>
+      </thead>
+      <tbody>
+        {seen.rows.map((r: { name: string; writes: number; reads: number; broken: number; failed: number }) => (
+          <tr>
+            <td>{r.name}</td>
+            <td>{count(r.writes)}</td>
+            <td>{count(r.reads)}</td>
+            <td>{r.broken} of {seen.seeds}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  </div>
+  <p class="aside">{sameSeeds ? "In each row, the seeds that failed are as many as the seeds where the invariant broke." : `Seeds that failed, row by row: ${seen.rows.map((r: { failed: number }) => r.failed).join(", ")}.`}{" "}
+    For the walk from a broken
+    read back to its cause, see <a href={url("bugs/replay/")}>from a red seed to the bug</a>.</p>
+  <h2>The code</h2>
+  <p>The two facts are two lines of the client. They have no special field and no special macro:</p>
+  <Code theme="css-variables" lang="rust" code={emit} />
+  <p>The rule, as a small state machine with no I/O:</p>
+  <Code theme="css-variables" lang="rust" code={rule} />
+  <p>The invariant feeds the rule with the new events of each step:</p>
+  <Code theme="css-variables" lang="rust" code={invariant} />
+  <p>One line of the builder adds it to the simulation:</p>
+  <Code theme="css-variables" lang="rust" code={add} />
+  <script is:inline type="module" src={url("invariants.js")}></script>
+</Technique>

@@ -69,6 +69,25 @@ fn pages() -> Vec<(&'static str, Vec<RunConfig>)> {
                 })
                 .collect(),
         ),
+        // Simulated time: a seed where calls of the client wait to the end
+        // of their timeout.
+        ("time", vec![seed(168)]),
+        // Faults in your code: no chaos surface, so the `buggify!` of the
+        // register is the only fault. One seed where it drops replies, one
+        // seed where it drops none.
+        (
+            "in-your-code",
+            [2, 3]
+                .map(|s| RunConfig {
+                    chaos: ChaosSet {
+                        network: false,
+                        storage: false,
+                        reboots: false,
+                    },
+                    ..seed(s)
+                })
+                .into(),
+        ),
         // From a red seed to the bug: the planted bug breaks the invariant.
         (
             "debugging",
