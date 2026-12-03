@@ -30,6 +30,10 @@ const walkBtn = $("dg-walk");
 const mapTitle = $("dg-map-title");
 const mapSteps = $("dg-map-steps");
 const mapOut = $("dg-map-out");
+const focusBtn = $("dg-focus");
+const pathList = $("dg-path");
+const pathTitle = $("dg-path-title");
+const pathN = $("dg-path-n");
 
 let tree = recorded;
 let figures = model.dungeonFigures(tree);
@@ -41,6 +45,7 @@ let step = 0;
 let busy = false;
 let playing = 0;
 let walking = 0;
+let focus = true; // the selected path in front, the other timelines faint
 
 const fmt = (n) => Number(n).toLocaleString("en");
 
@@ -181,11 +186,12 @@ function drawChart() {
   const count = Math.min(shown, tree.nodes.length);
   ctx.strokeStyle = ink.strong;
   ctx.lineWidth = 1;
-  ctx.globalAlpha = Math.max(0.12, Math.min(0.7, 18 / Math.sqrt(count)));
+  const faint = Math.max(0.12, Math.min(0.7, 18 / Math.sqrt(count)));
+  ctx.globalAlpha = focus && selected < count ? Math.min(0.08, faint) : faint;
   for (let i = 0; i < count; i++) stroke(ctx, linePoints(i));
   ctx.globalAlpha = 1;
   // The keys, deaths and treasures that a timeline found after its fork.
-  for (let i = 0; i < count; i++) {
+  for (let i = 0; i < count && !(focus && selected < count); i++) {
     const n = tree.nodes[i];
     const from = n.fork_at ?? -1;
     for (const m of n.journey.marks) {
@@ -209,11 +215,27 @@ function drawChart() {
         pts.push([geo.x(to), geo.y(nf, next)]);
       }
       stroke(ctx, pts);
-      if (c > 0) {
-        ctx.fillStyle = ink.accent;
-        ctx.beginPath();
-        ctx.arc(geo.x(n.fork_at), geo.y(model.dungeonFloorAt(n.journey, n.fork_at), k), 3, 0, 7);
-        ctx.fill();
+    });
+    // The fork points, numbered as in the path below the chart. A number
+    // too near the one before it is left out; the dot stays.
+    let lastX = -Infinity;
+    chain.forEach((k, c) => {
+      if (c === 0) return;
+      const n = tree.nodes[k];
+      const px = geo.x(n.fork_at);
+      const py = geo.y(model.dungeonFloorAt(n.journey, n.fork_at), k);
+      const labelled = focus && px - lastX >= 16;
+      ctx.fillStyle = ink.accent;
+      ctx.beginPath();
+      ctx.arc(px, py, labelled ? 7 : 3, 0, 7);
+      ctx.fill();
+      if (labelled) {
+        lastX = px;
+        ctx.fillStyle = ink.bg;
+        ctx.font = "700 9px " + ink.mono;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(String(c), px, py + 0.5);
       }
     });
     const n = tree.nodes[selected];
@@ -269,6 +291,38 @@ function describe() {
   info.textContent = lines.join(" ");
 }
 
+const floorText = (marks) =>
+  marks
+    .map((m) => ({ floor: "F" + m.floor, key: "key F" + m.floor, dead: "dead on F" + m.floor, treasure: "✗ treasure", steps: "step limit on F" + m.floor })[m.what])
+    .join(", ");
+
+function drawPath() {
+  const path = model.dungeonPath(tree, selected);
+  pathTitle.textContent = "the path of timeline " + fmt(selected);
+  pathN.textContent = path.length - 1 + " fork" + (path.length === 2 ? "" : "s");
+  pathList.replaceChildren(
+    ...path.map((leg, c) => {
+      const li = document.createElement("li");
+      const n = Object.assign(document.createElement("span"), { className: "n", textContent: c === 0 ? "○" : String(c) });
+      const why = document.createElement("span");
+      why.className = "why";
+      why.textContent =
+        c === 0
+          ? "The root, seed " + tree.config.seed + ": it starts on F1."
+          : "Draw " + fmt(leg.from) + ", on F" + leg.floor + ": timeline " + fmt(leg.index) + " forks from timeline " + fmt(path[c - 1].index) +
+            (leg.cause.length ? ", because there it found " + leg.cause.join(", ") + "." : ".");
+      const then = document.createElement("span");
+      const last = c === path.length - 1;
+      then.className = "then";
+      const seen = floorText(leg.marks);
+      then.textContent = (seen ? "Then " + seen : "Nothing new") + (last ? "." : ", up to draw " + fmt(leg.to) + ".");
+      if (last && tree.nodes[leg.index].failed) then.classList.add("end", "bug");
+      li.append(n, why, then);
+      return li;
+    })
+  );
+}
+
 function drawStrip() {
   const cells = [
     ["seed", tree.config.seed],
@@ -294,6 +348,7 @@ function drawAll() {
   shownN.textContent = fmt(shown) + " of " + fmt(tree.nodes.length) + " timelines";
   drawChart();
   describe();
+  drawPath();
   $("dg-bug").disabled = figures.bug === null;
 }
 
@@ -408,6 +463,7 @@ function select(i) {
   stopWalk();
   drawChart();
   describe();
+  drawPath();
   loadTimeline();
 }
 
@@ -531,6 +587,11 @@ stepIn.addEventListener("input", () => {
   drawGrid();
 });
 walkBtn.addEventListener("click", walk);
+focusBtn.addEventListener("click", () => {
+  focus = !focus;
+  focusBtn.setAttribute("aria-pressed", String(focus));
+  drawChart();
+});
 
 function redraw() {
   readInk();

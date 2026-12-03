@@ -251,3 +251,19 @@ test("the dungeon config comes from the address, with defaults", () => {
   assert.deepEqual(model.dungeonConfig("?seed=42&runs=600", d), { seed: 42, runs: 600 });
   assert.deepEqual(model.dungeonConfig("?seed=x&runs=7", d), { seed: 1, runs: 2000 });
 });
+
+test("the path of a dungeon timeline covers its draws, leg after leg, each fork with its cause", () => {
+  const f = model.dungeonFigures(dungeon);
+  const path = model.dungeonPath(dungeon, f.deepest);
+  assert.equal(path[0].index, 0);
+  assert.equal(path[0].from, 0);
+  assert.equal(path.at(-1).index, f.deepest);
+  assert.equal(path.at(-1).to, dungeon.nodes[f.deepest].journey.end);
+  for (let k = 1; k < path.length; k++) {
+    assert.equal(path[k].from, path[k - 1].to, "a leg starts where the one before it stops");
+    assert.ok(path[k].cause.length > 0, "the explorer forks at a discovery of the parent");
+  }
+  const floors = path.flatMap((l) => l.marks).filter((m) => m.what === "floor").map((m) => m.floor);
+  assert.deepEqual(floors, [...floors].sort((a, b) => a - b), "the path only goes down");
+  assert.equal(Math.max(1, ...floors), f.floor);
+});
