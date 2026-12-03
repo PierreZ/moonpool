@@ -1,9 +1,10 @@
-//! The exploration of the site's dungeon page (`/playground/dungeon/`).
+//! The exploration of the site's dungeon page (`/dungeon/`).
 //!
 //! The explorer runs in process (`workers: 0`), the mode it has on wasm32,
 //! so the tree here is the tree the browser draws. These tests check that
 //! the tree and the journeys fit together for any seed, and write the
-//! recorded exploration of the page in `website/site/src/runs/dungeon.json`.
+//! recorded exploration of the page in `website/site/src/runs/dungeon.json`,
+//! with the replay of its farthest timeline in `dungeon-timeline.json`.
 
 use std::fs;
 use std::path::PathBuf;
@@ -132,19 +133,50 @@ fn page() -> ExploreConfig {
     }
 }
 
-#[test]
-fn the_page_exploration_is_recorded() {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../website/site/src/runs/dungeon.json");
-    let tree = explore(&page()).expect("valid config");
-    let fresh = serde_json::to_string(&tree).expect("a tree serializes") + "\n";
+/// The timeline the page selects first, as `dungeonFigures` of the site's
+/// `run-model.js` picks it: the first that found the treasure, else the
+/// first that reached the deepest floor.
+fn farthest(tree: &Exploration) -> usize {
+    tree.nodes.iter().position(|n| n.failed).unwrap_or_else(|| {
+        let deepest = tree.nodes.iter().map(|n| n.journey.floor).max();
+        tree.nodes
+            .iter()
+            .position(|n| Some(n.journey.floor) == deepest)
+            .expect("a tree has a root")
+    })
+}
+
+/// Write a recorded file of the site; true when it was stale.
+fn record(name: &str, fresh: &str) -> bool {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../website/site/src/runs")
+        .join(name);
     let stale = fs::read_to_string(&path).unwrap_or_default() != fresh;
     if stale {
-        fs::write(&path, &fresh).expect("write the dungeon exploration of the site");
+        fs::write(&path, fresh).expect("write a recorded run of the site");
     }
+    stale
+}
+
+#[test]
+fn the_page_exploration_is_recorded() {
+    let tree = explore(&page()).expect("valid config");
+    let index = farthest(&tree);
+    let replay = timeline(&ExploreConfig {
+        recipe: Some(recipe(&tree, index)),
+        ..page()
+    })
+    .expect("a recipe of the tree replays");
+    assert_eq!(replay.journey, tree.nodes[index].journey);
+    let fresh = serde_json::to_string(&tree).expect("a tree serializes") + "\n";
+    let best = serde_json::json!({ "index": index, "timeline": replay }).to_string() + "\n";
+    // Both files, so one run of the test writes all that was stale.
+    let stale = [
+        record("dungeon.json", &fresh),
+        record("dungeon-timeline.json", &best),
+    ];
     assert!(
-        !stale,
-        "stale dungeon exploration, now written again (commit it): {}",
-        path.display()
+        !stale.contains(&true),
+        "stale dungeon exploration, now written again (commit website/site/src/runs/dungeon*.json)"
     );
 }

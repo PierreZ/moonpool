@@ -20,9 +20,9 @@ test("a code block in a theme other than css-variables is reported", async () =>
 });
 
 test("each old book address must answer: chapters and redirects", () => {
-  const have = new Set(["a/b.html", "welcome.html", "print.html", "toc.html"]);
+  const have = new Set(["a/b.html", "welcome.html", "print.html", "toc.html", "playground/dungeon/index.html"]);
   assert.deepEqual(deadBookUrls(["a/b.md", "c.md"], (p) => have.has(p)), ["c.html"]);
-  assert.deepEqual(deadBookUrls(["a/b.md"], () => false), ["a/b.html", "welcome.html", "print.html", "toc.html"]);
+  assert.deepEqual(deadBookUrls(["a/b.md"], () => false), ["a/b.html", "welcome.html", "print.html", "toc.html", "playground/dungeon/index.html"]);
 });
 
 test("the links to the site in a README, as pages of dist/", () => {

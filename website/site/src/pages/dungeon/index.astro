@@ -1,16 +1,18 @@
 ---
-// The dungeon (Pierre's ask, 2026-12-03): the frontier explorer of
+// The dungeon, a section of its own (Pierre's ask, 2026-12-03): the frontier explorer of
 // moonpool-explorer on the 10-floor dungeon of the exploration example, run in
 // the browser. On wasm32 there is no fork, so the explorer runs every
 // timeline in process (crates/moonpool-wasm-demo/src/explore.rs). The page
-// shows a recorded exploration first (tests/dungeon.rs writes
-// src/runs/dungeon.json), then the visitor's own. public/dungeon.js draws the
+// shows a recorded exploration first, with the recorded replay of its
+// farthest timeline (tests/dungeon.rs writes src/runs/dungeon.json and
+// dungeon-timeline.json), then the visitor's own. public/dungeon.js draws the
 // timelines and the floor maps; it holds no simulation logic.
 import { Code } from "astro:components";
-import Doc from "../../../layouts/Doc.astro";
-import { url } from "../../../nav";
-import { excerpt, repoFile } from "../../../lib/source.mjs";
-import tree from "../../../runs/dungeon.json";
+import Doc from "../../layouts/Doc.astro";
+import { url } from "../../nav";
+import { excerpt, repoFile } from "../../lib/source.mjs";
+import tree from "../../runs/dungeon.json";
+import best from "../../runs/dungeon-timeline.json";
 
 const dungeon = repoFile("crates/moonpool-wasm-demo/src/dungeon.rs");
 const explore = repoFile("crates/moonpool-wasm-demo/src/explore.rs");
@@ -20,18 +22,23 @@ const call = excerpt(explore, "let report = dungeon()", ".run();");
 const runs = [600, 2000, 8000, 20000];
 ---
 <Doc
-  title="Dungeon"
-  description="A 10-floor dungeon with a hidden key on each floor. The explorer forks the timelines that find something new, and climbs. It runs in your browser."
-  kicker="playground · exploration"
-  section="playground/"
+  title="The dungeon"
+  description="Ten floors, a hidden key on each, a treasure at the bottom. One seed never gets there. The explorer forks the timelines that find something new, and climbs. Watch it in your browser."
+  kicker="timeline exploration · live"
+  section="dungeon/"
 >
-  <p>The dungeon of the <code>sim-dungeon-explore</code> example. A player walks at random. On each floor, a
-    key is hidden in one room: on the key tile, the player finds it with a chance of 2 in 100. The stairs go
-    down only with the key. Monsters hit the player, and five hits end the run. The treasure on floor 10 is the
-    planted bug: a run that reaches it fails.</p>
+  <p>The dungeon of the <code>sim-dungeon-explore</code> example is a small game with a hard goal:</p>
+  <ul>
+    <li>A player walks at random through the rooms of a floor.</li>
+    <li>A key is hidden in one room. On the key tile, the player finds it with a chance of 2 in 100.</li>
+    <li>The stairs go down only with the key.</li>
+    <li>Monsters hit the player. The player has five health points, and the run ends when none is left.</li>
+    <li>The treasure is on floor 10. It is the planted bug: a run that reaches it fails.</li>
+  </ul>
   <p>One seed alone stays on floor 1 or 2: the chance to find nine keys in one run is near zero. The
     explorer forks a run at each new discovery (a key, a floor, a new room) and gives the children new random
-    numbers from that moment. The children that find more fork again. Each line below is one timeline.</p>
+    numbers from that moment. The children that find more fork again. Each line below is one timeline, and
+    the green line is the timeline that goes the farthest.</p>
   <div class="breakout">
     <form class="run dg" id="dg-form" aria-label="The exploration">
       <div class="run-head label"><span>the exploration</span><span id="dg-share"></span></div>
@@ -66,6 +73,9 @@ const runs = [600, 2000, 8000, 20000];
     <section class="run run-under dg-map" aria-label="The floors of the selected timeline">
       <div class="run-head label"><span id="dg-map-title">the floors of a timeline</span><span id="dg-map-steps"></span></div>
       <div class="switches" id="dg-floors"></div>
+      <ul class="dg-legend" aria-label="The signs of the map">
+        <li><b>@</b>player</li><li><b>k</b>hidden key</li><li><b>&gt;</b>stairs down</li><li><b>!</b>potion</li><li><b>^</b>trap</li><li><b>$</b>treasure</li>
+      </ul>
       <div class="dg-grid-wrap"><canvas id="dg-grid" class="dg-grid" role="img" aria-label="The map of the floor with the path of the player"></canvas></div>
       <div class="switches dg-walk">
         <button class="btn small" type="button" id="dg-walk">▶ Walk</button>
@@ -76,6 +86,7 @@ const runs = [600, 2000, 8000, 20000];
     <noscript><p>The dungeon needs JavaScript.</p></noscript>
   </div>
   <script is:inline type="application/json" id="dg-tree" set:html={JSON.stringify(tree).replace(/</g, "\\u003c")} />
+  <script is:inline type="application/json" id="dg-best" set:html={JSON.stringify(best).replace(/</g, "\\u003c")} />
 
   <h2>How to read it</h2>
   <p>Right is the random stream: the number of random draws since the seed. Up is the floor. A line is one

@@ -246,6 +246,14 @@ test("the figures of an exploration name its deepest timeline", () => {
   assert.ok(f.floor >= f.rootFloor);
 });
 
+test("the step line of a dungeon journey is flat on a floor and goes down at each new floor", () => {
+  const journey = { marks: [{ at: 5, what: "floor", floor: 1 }, { at: 40, what: "key", floor: 1 }, { at: 60, what: "floor", floor: 2 }, { at: 90, what: "dead", floor: 2 }], end: 90 };
+  assert.deepEqual(model.dungeonSteps(journey, 0, 90), [[0, 1], [60, 1], [60, 2], [90, 2]]);
+  assert.deepEqual(model.dungeonSteps(journey, 70, 90), [[70, 2], [90, 2]]);
+  assert.equal(model.dungeonLane(0), 0.5);
+  for (const i of [1, 2, 999, 123456]) assert.ok(model.dungeonLane(i) >= 0.1 && model.dungeonLane(i) <= 0.9);
+});
+
 test("the dungeon config comes from the address, with defaults", () => {
   const d = { seed: 1, runs: 2000, choices: [600, 2000] };
   assert.deepEqual(model.dungeonConfig("?seed=42&runs=600", d), { seed: 42, runs: 600 });

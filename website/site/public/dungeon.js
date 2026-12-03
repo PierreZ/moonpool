@@ -1,8 +1,10 @@
-// The dungeon page (/playground/dungeon/): the timelines of an exploration of
+// The dungeon page (/dungeon/): the timelines of an exploration of
 // the 10-floor dungeon, and the floors of one timeline. The engine
 // (crates/moonpool-wasm-demo/src/explore.rs) runs the explorer in the Web
 // Worker; this file only draws what it returns. The page starts on the
-// recorded exploration (src/runs/dungeon.json, tests/dungeon.rs).
+// recorded exploration and the recorded replay of its farthest timeline
+// (src/runs/dungeon.json and dungeon-timeline.json, tests/dungeon.rs), so it
+// is complete before the wasm loads.
 import { runExplore, runTimeline, warm } from "./engine.js";
 import { reduceMotion } from "./player.js";
 import * as model from "./run-model.js";
@@ -10,6 +12,7 @@ import * as model from "./run-model.js";
 const $ = (id) => document.getElementById(id);
 const RUNS = [...$("dg-runs").options].map((o) => Number(o.value));
 const recorded = JSON.parse($("dg-tree").textContent);
+const recordedBest = JSON.parse($("dg-best").textContent);
 
 const form = $("dg-form");
 const seedIn = $("dg-seed");
@@ -78,36 +81,19 @@ function fit(canvas, cssW, cssH) {
 const PAD = { l: 30, r: 12, t: 10, b: 22 };
 let geo = null;
 
-/** A fixed place for a timeline inside the band of a floor, so lines spread. */
-function lane(i) {
-  if (i === 0) return 0.5;
-  const h = Math.imul(i ^ 0x9e3779b9, 0x85ebca6b) >>> 0;
-  return 0.1 + 0.8 * ((h % 997) / 997);
-}
-
 function geometry() {
   const w = chart.parentElement.clientWidth;
   const band = w < 600 ? 22 : 30;
   const floors = tree.floors;
   const maxDraw = Math.max(1, ...tree.nodes.map((n) => n.journey.end));
   const x = (d) => PAD.l + (d / maxDraw) * (w - PAD.l - PAD.r);
-  const y = (f, i) => PAD.t + (floors - f + lane(i)) * band;
+  const y = (f, i) => PAD.t + (floors - f + model.dungeonLane(i)) * band;
   return { w, h: PAD.t + floors * band + PAD.b, band, floors, maxDraw, x, y };
 }
 
 /** The points of timeline `i` from draw `from` to draw `to`: a step line. */
 function points(i, from, to) {
-  const n = tree.nodes[i];
-  let f = model.dungeonFloorAt(n.journey, from);
-  const pts = [[geo.x(from), geo.y(f, i)]];
-  for (const m of n.journey.marks) {
-    if (m.what !== "floor" || m.at <= from || m.at > to) continue;
-    pts.push([geo.x(m.at), geo.y(f, i)]);
-    f = m.floor;
-    pts.push([geo.x(m.at), geo.y(f, i)]);
-  }
-  pts.push([geo.x(to), geo.y(f, i)]);
-  return pts;
+  return model.dungeonSteps(tree.nodes[i].journey, from, to).map(([d, f]) => [geo.x(d), geo.y(f, i)]);
 }
 
 function stroke(ctx, pts) {
@@ -432,26 +418,31 @@ function drawStepText() {
   stepN.textContent = fmt(step) + " / " + fmt(timeline ? timeline.maps[floor].path.length - 1 : 0);
 }
 
+function showTimeline(run) {
+  timeline = run;
+  mapSteps.textContent = fmt(run.journey.steps) + " steps · " + run.maps.length + " floor" + (run.maps.length === 1 ? "" : "s");
+  floorsBox.replaceChildren(
+    Object.assign(document.createElement("span"), { className: "label", textContent: "floor" }),
+    ...run.maps.map((m, k) => {
+      const b = Object.assign(document.createElement("button"), { type: "button", className: "btn small", textContent: String(m.floor) });
+      b.dataset.k = String(k);
+      b.addEventListener("click", () => showFloor(k));
+      return b;
+    })
+  );
+  showFloor(run.maps.length - 1);
+}
+
 async function loadTimeline() {
   const want = selected;
-  const recipe = model.dungeonRecipe(tree.nodes, want);
   mapTitle.textContent = "the floors of timeline " + fmt(want);
+  // The recorded replay of the recorded tree's farthest timeline needs no engine.
+  if (tree === recorded && want === recordedBest.index) return showTimeline(recordedBest.timeline);
+  const recipe = model.dungeonRecipe(tree.nodes, want);
   mapOut.textContent = "Replaying the timeline in your browser…";
   try {
     const { run } = await runTimeline({ seed: tree.config.seed, recipe });
-    if (want !== selected) return;
-    timeline = run;
-    mapSteps.textContent = fmt(run.journey.steps) + " steps · " + run.maps.length + " floor" + (run.maps.length === 1 ? "" : "s");
-    floorsBox.replaceChildren(
-      Object.assign(document.createElement("span"), { className: "label", textContent: "floor" }),
-      ...run.maps.map((m, k) => {
-        const b = Object.assign(document.createElement("button"), { type: "button", className: "btn small", textContent: String(m.floor) });
-        b.dataset.k = String(k);
-        b.addEventListener("click", () => showFloor(k));
-        return b;
-      })
-    );
-    showFloor(run.maps.length - 1);
+    if (want === selected) showTimeline(run);
   } catch (e) {
     if (want === selected) mapOut.textContent = "The engine did not replay it: " + e.message;
   }
@@ -615,12 +606,14 @@ runsIn.value = String(start.runs);
 readInk();
 drawStrip();
 drawAll();
-// The map needs the engine: load it when the page is near it.
+// The recorded exploration and its farthest timeline need no engine. The
+// engine loads when the page is near the chart, or at once for an address
+// that asks for another exploration.
+const asked = start.seed !== recorded.config.seed || start.runs !== recorded.config.runs;
+if (asked) explore();
+else loadTimeline();
 new IntersectionObserver((entries, obs) => {
   if (!entries.some((e) => e.isIntersecting)) return;
   obs.disconnect();
   warm();
-  const asked = start.seed !== recorded.config.seed || start.runs !== recorded.config.runs;
-  if (asked) explore();
-  else loadTimeline();
 }, { rootMargin: "200px" }).observe(form);

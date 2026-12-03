@@ -492,7 +492,7 @@ body.bare .main { padding: 0; max-width: none; }
   .frame-table th:last-child { display: none; }
 }
 
-/* The dungeon page (/playground/dungeon/, public/dungeon.js). */
+/* The dungeon page (/dungeon/, public/dungeon.js). */
 .dg-config input[inputmode] { width: 15ch; height: 28px; padding: 0 6px; border: 1px solid var(--rule-strong); border-radius: 0; background: var(--bg); color: var(--fg); font: inherit; }
 .dg-strip { margin: 0; border-width: 1px 0; }
 .dg-chart-wrap { padding: 8px 0 0; border-bottom: 1px solid var(--rule); }
@@ -515,3 +515,22 @@ body.bare .main { padding: 0; max-width: none; }
 .dg-path .end.bug { color: var(--fail); }
 .dg-grid-wrap { padding: 8px 12px; border-bottom: 1px solid var(--rule); }
 .dg-grid { display: block; margin: 0 auto; }
+
+/* The still chart of the recorded dungeon exploration (src/components/DungeonChart.astro). */
+.dgc { display: grid; grid-template-columns: 3.2em 1fr; border: 1px solid var(--rule); background: var(--panel); }
+.dgc-floors { display: grid; color: var(--muted); text-align: right; padding-right: 6px; }
+.dgc-floors span { display: flex; align-items: center; justify-content: flex-end; font-size: 10px; }
+.dgc-floors .goal { color: var(--fail); }
+.dgc-svg { display: block; width: 100%; height: 220px; }
+.dgc-svg * { vector-effect: non-scaling-stroke; fill: none; }
+.dgc-rule { stroke: var(--rule); stroke-width: 1; }
+.dgc-all { stroke: var(--rule-strong); stroke-width: 1; opacity: 0.22; }
+.dgc-path { stroke: var(--accent); stroke-width: 2.5; }
+.dgc-fork { stroke: var(--accent); stroke-width: 2.5; }
+.dgc-link { display: block; color: inherit; text-decoration: none; }
+.dgc-link:hover .dgc, .dgc-link:focus-visible .dgc { border-color: var(--accent); }
+.dg-feature { display: grid; grid-template-columns: 1fr; gap: 12px; }
+.dg-feature .strip { margin: 0; }
+.dg-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0; padding: 8px 12px; border-bottom: 1px solid var(--rule); list-style: none; font-family: var(--font-mono); font-size: 12.5px; color: var(--muted); }
+.dg-legend b { color: var(--fg); margin-right: 4px; }
+.dg-legend li::before { content: none !important; }

@@ -2,15 +2,16 @@
 //
 // 1. Write the redirects of the old mdbook addresses that have no page now:
 //    `welcome.html` goes to the home page, `print.html` and `toc.html` to the
-//    Guide. An mdbook chapter keeps its own address, so it needs none.
+//    Guide. An mdbook chapter keeps its own address, so it needs none. A site
+//    page that moved (`playground/dungeon/`) keeps its first address too.
 // 2. Check each link inside the site: a link to a page or a file of the site
 //    that is not in dist/ fails the build.
 // 3. Check that each old book address still answers (#420 (finish)): the
 //    `.html` of each chapter of SUMMARY.md, and each redirect.
 // 4. Check each link to the site in the READMEs and the Cargo.toml files of
 //    the repository: the crates and docs.rs link to these pages.
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chapters, pathOf, ROOT } from "../src/lib/book.mjs";
 
@@ -19,7 +20,9 @@ const SITE = "https://pierrez.github.io/moonpool/";
 const BASE = "/moonpool/";
 const dist = fileURLToPath(new URL("../dist/", import.meta.url));
 
-export const REDIRECTS = { "welcome.html": "", "print.html": "guide/", "toc.html": "guide/" };
+// The dungeon page started under the playground (#578) and has its own
+// section now: its first address goes to the new one.
+export const REDIRECTS = { "welcome.html": "", "print.html": "guide/", "toc.html": "guide/", "playground/dungeon/index.html": "dungeon/" };
 
 export function redirectPage(to) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Moved</title>` +
@@ -74,6 +77,7 @@ function walk(dir) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   for (const [from, to] of Object.entries(REDIRECTS)) {
     if (existsSync(join(dist, from))) throw new Error(`${from} is a page: it needs no redirect`);
+    mkdirSync(dirname(join(dist, from)), { recursive: true });
     writeFileSync(join(dist, from), redirectPage(BASE + to));
   }
   const bad = [];

@@ -470,3 +470,27 @@ export function dungeonPath(tree, i) {
     return { index: k, from, to, cause, floor: dungeonFloorAt(n.journey, from), marks };
   });
 }
+
+/** A fixed place for a timeline inside the band of a floor (0 to 1), so the lines of a floor spread. */
+export function dungeonLane(i) {
+  if (i === 0) return 0.5;
+  const h = Math.imul(i ^ 0x9e3779b9, 0x85ebca6b) >>> 0;
+  return 0.1 + 0.8 * ((h % 997) / 997);
+}
+
+/**
+ * The step line of a journey from draw `from` to draw `to`, as `[draw,
+ * floor]` points: flat on a floor, then straight down at each new floor.
+ */
+export function dungeonSteps(journey, from, to) {
+  let f = dungeonFloorAt(journey, from);
+  const pts = [[from, f]];
+  for (const m of journey.marks) {
+    if (m.what !== "floor" || m.floor === f || m.at <= from || m.at > to) continue;
+    pts.push([m.at, f]);
+    f = m.floor;
+    pts.push([m.at, f]);
+  }
+  pts.push([to, f]);
+  return pts;
+}
