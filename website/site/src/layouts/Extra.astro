@@ -5,14 +5,20 @@
 import Doc from "./Doc.astro";
 import { url } from "../nav";
 import { chapters, pathOf } from "../lib/book.mjs";
+import { EXTRAS } from "../lib/extras.mjs";
 
 interface Props {
   title: string;
   description: string;
+  /** The crate of the page: the label says that it is an extra. */
+  crate: string;
   guide: string[];
 }
-const { title, description, guide } = Astro.props;
+const { title, description, crate, guide } = Astro.props;
 const all = chapters();
+const extra = EXTRAS.find((e) => e.crate === crate);
+if (!extra) throw new Error(`${title}: ${crate} is not in EXTRAS (src/lib/extras.mjs)`);
+if (!guide.includes(extra.chapter)) throw new Error(`${title}: its chapters do not have ${extra.chapter} of EXTRAS`);
 const links = guide.map((file) => {
   const c = all.find((x) => x.file === file);
   if (!c) throw new Error(`${title}: ${file} is not a chapter of SUMMARY.md`);
@@ -20,6 +26,7 @@ const links = guide.map((file) => {
 });
 ---
 <Doc title={title} description={description} kicker="extras" section="extras/">
+  <p class="aside"><span class="chip-status">extra</span> <code>{crate}</code> is an extra: it is not the simulator. <a href={url(`extras/crates/#${crate}`)}>When to depend on it</a>.</p>
   <slot />
   <h2>In the Guide</h2>
   <ul>

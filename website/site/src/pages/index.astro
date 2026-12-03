@@ -20,7 +20,6 @@ import dungeon from "../runs/dungeon.json";
 import { builderCall, homeFigures, moonpoolDocTest } from "../lib/source.mjs";
 import runs from "../runs/home.json";
 import { SECTIONS } from "../lib/sections.mjs";
-import { EXTRAS } from "../lib/extras.mjs";
 
 const call = builderCall(moonpoolDocTest());
 const test = `#[test]
@@ -53,7 +52,7 @@ const count = (n: number) => n.toLocaleString("en-US");
     <section class="run" aria-label="A live run" id="run">
       <noscript><p class="aside">The live run needs JavaScript. The <a href={url("guide/")}>Guide</a> explains each part of it.</p></noscript>
     </section>
-    <p class="aside">The small system of the site (<a href={url("crates/#moonpool-wasm-demo")}><code>moonpool-wasm-demo</code></a>):
+    <p class="aside">The small system of the site (<a href={url("extras/crates/#moonpool-wasm-demo")}><code>moonpool-wasm-demo</code></a>):
       three servers keep one value on disk, and a client writes it to a quorum and reads it back, with network
       faults and reboots on. The page first shows the run that a Rust test recorded. Then it loads moonpool,
       compiled to wasm, and runs the same seed in your browser. The network, the disk and the clock are simulated.
@@ -130,8 +129,7 @@ const count = (n: number) => n.toLocaleString("en-US");
           </ol>
         </>
       ))}
-      <p class="aside">The <a href={url("guide/")}>Guide</a> explains each part in full.</p>
-      <p class="aside">In depth: {EXTRAS.filter((e) => e.path).map((e, i) => <>{i > 0 && ", "}<a href={url(e.path)}>{e.name}</a></>)}. <a href={url("extras/")}>All the extras</a>.</p>
+      <p class="aside">The <a href={url("guide/")}>Guide</a> explains each part in full. The crates that are not the simulator are the <a href={url("extras/")}>extras</a>.</p>
     </Panel>
 
     <Panel num="06" title="Used by paros">

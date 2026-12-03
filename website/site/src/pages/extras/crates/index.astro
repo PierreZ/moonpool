@@ -1,17 +1,20 @@
 ---
-// The crates page (#415 (new site with the book)): one entry per crate of the
-// table of the root README.md, with when to depend on it (src/lib/crates.mjs),
+// The crate list (#415 (new site with the book)): one entry per crate of the
+// two tables of the root README.md, in the groups of the README (the
+// simulator, then the extras), with when to depend on it (src/lib/crates.mjs),
 // docs.rs for a published crate, and its Guide chapter.
-import Doc from "../../layouts/Doc.astro";
-import { url } from "../../nav";
-import { crateEntries } from "../../lib/crates.mjs";
-import { moonpoolReadmeCrates, workspaceVersion } from "../../lib/source.mjs";
-import { pathOf } from "../../lib/book.mjs";
+import Doc from "../../../layouts/Doc.astro";
+import { url } from "../../../nav";
+import { crateEntries } from "../../../lib/crates.mjs";
+import { moonpoolReadmeCrates, workspaceVersion } from "../../../lib/source.mjs";
+import { pathOf } from "../../../lib/book.mjs";
 
 const v = workspaceVersion();
 const crates = crateEntries(moonpoolReadmeCrates());
-const published = crates.filter((c) => c.published);
-const internal = crates.filter((c) => !c.published);
+const groups = [
+  { name: "The simulator", line: "The simulator, with its examples and its tools. Most code depends only on the facade.", list: crates.filter((c) => c.group === "simulator") },
+  { name: "Extras", line: "Libraries and adapters on the providers or beside them. They are not the simulator.", list: crates.filter((c) => c.group === "extras") },
+];
 // `code` spans of the README table become <code>.
 const md = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/`([^`]+)`/g, "<code>$1</code>");
@@ -19,7 +22,7 @@ const md = (s: string) =>
 <Doc
   title="Crates"
   kicker="cargo add moonpool"
-  section="crates/"
+  section="extras/"
   description="Most code depends only on moonpool, the facade. Each other crate is for one need."
 >
   <p>A production build keeps the simulator out of its dependency tree:</p>
@@ -28,11 +31,12 @@ moonpool = { version = "${v}", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 moonpool = "${v}"`}</code></pre>
-  {[["Published", published], ["In the repository only", internal]].map(([name, list]) => (
+  {groups.map((g) => (
     <>
-      <h2>{name as string}</h2>
+      <h2>{g.name}</h2>
+      <p>{g.line}</p>
       <ul class="crate-list">
-        {(list as typeof crates).map((c) => (
+        {g.list.map((c) => (
           <li id={c.name}>
             <div class="crate-head">
               <span class="crate-name">{c.name}</span>
@@ -51,6 +55,6 @@ moonpool = "${v}"`}</code></pre>
       </ul>
     </>
   ))}
-  <p>The <a href={url("appendix/02-crate-map.html")}>Crate Map</a> of the Guide shows the dependency graph and
+  <p><a href={url("extras/")}>All the extras</a>. The <a href={url("appendix/02-crate-map.html")}>Crate Map</a> of the Guide shows the dependency graph and
     the public items of each crate.</p>
 </Doc>

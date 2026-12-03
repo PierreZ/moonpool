@@ -1,5 +1,6 @@
-// The crates page (#415 (new site with the book)). The list of crates and
-// what each one is for come from the table of the root README.md; this file
+// The crate list, /extras/crates/ (#415 (new site with the book)). The list
+// of crates, the group of each one (the simulator or the extras) and what it
+// is for come from the two tables of the root README.md; this file
 // adds, for each crate, when to depend on it and its Guide chapter.
 // `crateEntries` fails when the README and this file do not name the same
 // crates, so a new crate cannot miss its entry.
@@ -86,7 +87,7 @@ export function crateEntries(rows, notes = CRATE_NOTES) {
   const missing = names.filter((n) => !notes[n]);
   const extra = Object.keys(notes).filter((n) => !names.includes(n));
   if (missing.length || extra.length) {
-    throw new Error(`crates page: no note for [${missing}], a note for no crate [${extra}] (src/lib/crates.mjs)`);
+    throw new Error(`crate list: no note for [${missing}], a note for no crate [${extra}] (src/lib/crates.mjs)`);
   }
   return rows.map((r) => ({ ...r, ...notes[r.name] }));
 }

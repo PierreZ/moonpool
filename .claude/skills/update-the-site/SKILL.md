@@ -1,6 +1,6 @@
 ---
 name: update-the-site
-description: Change the moonpool website (website/site/, an Astro app with The Sim Book in it as the Guide) - a page, the home run, a technique page, the playground, an extra page, the crates page, the mark and the icons, the Guide's sidebar or search, the design tokens, CI and deploy - and check it at 390 and 1280 px in light and dark. Use when touching website/, when a chapter link or SUMMARY.md change breaks the site build, or when a change moves a fact that a page reads from the code (the moonpool doc test, the README crate table, the Chaos variants, the engine's recorded runs).
+description: Change the moonpool website (website/site/, an Astro app with The Sim Book in it as the Guide) - a page, the home run, a technique page, the playground, an extra page, the crate list (/extras/crates/), the mark and the icons, the Guide's sidebar or search, the design tokens, CI and deploy - and check it at 390 and 1280 px in light and dark. Use when touching website/, when a chapter link or SUMMARY.md change breaks the site build, or when a change moves a fact that a page reads from the code (the moonpool doc test, the two README crate tables, the Chaos variants, the engine's recorded runs).
 ---
 
 # Update the site
@@ -21,8 +21,8 @@ nix develop --command bash -c 'cd website/site && npm ci && npm test && npm run 
 
 `npm run build` fails on a link to a missing chapter, on a broken link inside
 the site, on an old book address that no longer answers, on a link to the
-site in a README or a `Cargo.toml` that has no page, on a crate of the README
-table with no entry in `src/lib/crates.mjs`, and on a marker or a doc section
+site in a README or a `Cargo.toml` that has no page, on a crate of the two README
+tables ("The simulator", "Extras") with no entry in `src/lib/crates.mjs`, and on a marker or a doc section
 that a page reads from the code and that is gone. `site_runs` fails once when the recorded runs of a page
 were stale, and writes them again: commit `src/runs/*.json`.
 
@@ -58,8 +58,9 @@ named for a technique or a fault family, never for an example.
 ## An extra page
 
 An extra page describes one crate in depth from its own code
-(`src/pages/extras/<name>/index.astro` on `src/layouts/Extra.astro`, listed
-in `src/lib/extras.mjs`). Render its module docs with `moduleDoc`,
+(`src/pages/extras/<name>/index.astro` on `src/layouts/Extra.astro` with its
+`crate`, and `path` set on its entry of `src/lib/extras.mjs`; an extra with no
+page links to its Guide chapter). Render its module docs with `moduleDoc`,
 `docSection`, `unlink` and `readerCode` of `src/lib/rustdoc.mjs` and
 `renderMarkdown` of `src/lib/book.mjs`. Draw an on-disk structure from its
 `encode` function (`encodeLayout`, `src/components/ByteLayout.astro`) and a

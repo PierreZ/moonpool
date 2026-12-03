@@ -5,6 +5,7 @@ import { test } from "node:test";
 
 import { chapters, neighbours, parseSummary, pathOf, placeToc, rewriteLinks, splitCode, takeTitle, tocHtml } from "./book.mjs";
 import { CRATE_NOTES, crateEntries } from "./crates.mjs";
+import { EXTRAS, EXTRA_KINDS } from "./extras.mjs";
 import { builderCall, crateDocTest, moonpoolDocTest, moonpoolReadmeCrates, readmeCrates } from "./source.mjs";
 
 const BASE = "/moonpool/";
@@ -99,12 +100,42 @@ test("the crate table of the README and the notes name the same crates", () => {
   const rows = moonpoolReadmeCrates();
   assert.ok(rows.length >= 10);
   const entries = crateEntries(rows);
+  // The two tables of the README: the simulator, then the extras.
+  const group = (name) => rows.find((r) => r.name === name)?.group;
+  for (const name of ["moonpool", "moonpool-core", "moonpool-sim", "moonpool-explorer"]) assert.equal(group(name), "simulator", name);
+  for (const name of ["moonpool-journal", "moonpool-rpc", "moonpool-walk", "moonpool-tla", "moonpool-hyper", "moonpool-prometheus"]) assert.equal(group(name), "extras", name);
   const names = new Set(chapters().map((c) => c.file));
   for (const e of entries) assert.ok(names.has(e.chapter), `${e.name}: chapter ${e.chapter} is not in SUMMARY.md`);
 });
 
+test("readmeCrates takes the group of a row from the heading of its table", () => {
+  const table = (name) => `| Crate | Purpose | Published |\n|--|--|--|\n| \`${name}\` | x | yes |\n`;
+  const rows = readmeCrates(`## Crates\n\n### The simulator\n\n${table("a")}\n### Extras\n\ntext\n\n${table("b")}\n## After\n\n| \`c\` | not a crate table | no |\n`);
+  assert.deepEqual(rows.map((r) => [r.name, r.group]), [["a", "simulator"], ["b", "extras"]]);
+  assert.throws(() => readmeCrates("no table"), /no crate table/);
+  assert.throws(() => readmeCrates(`### Add-ons\n\n${table("a")}`), /a crate table under "Add-ons"/);
+  // A separator row with a space after it, and a heading inside a code block.
+  const odd = readmeCrates("### Extras\n\n```sh\n# The simulator\n```\n\n| Crate | Purpose | Published |\n|--|--|--| \r\n| `b` | x | no |\n");
+  assert.deepEqual(odd.map((r) => [r.name, r.group]), [["b", "extras"]]);
+});
+
+test("every extra names a chapter of the Guide, and a crate of the extras table", () => {
+  const files = new Set(chapters().map((c) => c.file));
+  const rows = moonpoolReadmeCrates();
+  for (const e of EXTRAS) {
+    assert.ok(files.has(e.chapter), `${e.name}: ${e.chapter} is not in SUMMARY.md`);
+    assert.equal(rows.find((r) => r.name === e.crate)?.group, "extras", `${e.crate} is not in the Extras table of the README`);
+    assert.ok(EXTRA_KINDS.some((k) => k.kind === e.kind), `${e.name}: kind ${e.kind}`);
+  }
+  // The other direction: a published crate of the Extras table is on the extras page.
+  // `moonpool-rpc-derive` is a part of the entry of `moonpool-rpc`.
+  for (const r of rows.filter((r) => r.group === "extras" && r.published && r.name !== "moonpool-rpc-derive")) {
+    assert.ok(EXTRAS.some((e) => e.crate === r.name), `${r.name} has no entry in EXTRAS`);
+  }
+});
+
 test("crateEntries fails on a crate with no note", () => {
-  const rows = readmeCrates("| Crate | Purpose | Published |\n|--|--|--|\n| `new-crate` | x | yes |\n");
+  const rows = readmeCrates("### Extras\n\n| Crate | Purpose | Published |\n|--|--|--|\n| `new-crate` | x | yes |\n");
   assert.throws(() => crateEntries(rows, CRATE_NOTES), /no note for \[new-crate\]/);
 });
 
