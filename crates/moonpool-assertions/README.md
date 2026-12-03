@@ -61,7 +61,7 @@ as always-violations, so a lost evaluation is never silent.
 ## Documentation
 
 - [Assertion reference](https://pierrez.github.io/moonpool/appendix/01-assertion-reference.html) in the Sim Book
-- [Assertions that must fire](https://pierrez.github.io/moonpool/bugs/assertions/) on the website
+- [Guide the search](https://pierrez.github.io/moonpool/search/) on the website
 - [API documentation](https://docs.rs/moonpool-assertions)
 - [Repository](https://github.com/PierreZ/moonpool)
 

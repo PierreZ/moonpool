@@ -1,0 +1,22 @@
+---
+// A drawing, not a run: a transfer of 10 from Alice, a reply that is lost,
+// a retry, and Alice pays two times. One loop, one idea. With "reduce
+// motion" on it shows the last frame (site.css).
+---
+<figure class="fig fig-transfer">
+  <svg viewBox="0 0 340 170" role="img" aria-label="The client sends pay 10. The bank writes it and answers. The reply is lost. The client sends pay 10 again. Alice pays two times.">
+    <rect class="bx" x="10" y="34" width="84" height="46" /><text x="52" y="62" text-anchor="middle">client</text>
+    <rect class="bx" x="246" y="34" width="84" height="46" /><text x="288" y="62" text-anchor="middle">bank</text>
+    <line class="ln" x1="94" y1="57" x2="246" y2="57" />
+    <g class="t-req1 t-move"><circle class="ac" cx="102" cy="57" r="6" /><text x="102" y="44" text-anchor="middle">pay 10</text></g>
+    <g class="t-rep t-move"><circle class="ok" cx="238" cy="57" r="6" /><text x="238" y="44" text-anchor="middle">ok</text></g>
+    <g class="t-lost"><text class="ft big" x="170" y="63" text-anchor="middle">✕</text><text class="ft" x="170" y="82" text-anchor="middle">reply lost</text></g>
+    <text class="mu t-retry t-move" x="52" y="98" text-anchor="middle">timeout, retry</text>
+    <g class="t-req2 t-move"><circle class="ac" cx="102" cy="57" r="6" /><text x="102" y="44" text-anchor="middle">pay 10</text></g>
+    <text class="mu" x="288" y="102" text-anchor="middle">disk</text>
+    <text class="t-s100 t-move" x="288" y="122" text-anchor="middle">Alice 100</text>
+    <text class="t-s90 t-move" x="288" y="122" text-anchor="middle">Alice 90</text>
+    <text class="bg strong t-s80" x="288" y="122" text-anchor="middle">Alice 80</text>
+  </svg>
+  <figcaption>A lost reply. A retry. Alice pays two times.</figcaption>
+</figure>

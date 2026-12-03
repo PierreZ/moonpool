@@ -1,37 +1,23 @@
 ---
-// The fault catalogue of /faults/: one entry per fault family of the code
-// (src/lib/faults.mjs), by surface. An entry says what happens, which real
-// failure it models and which bug it finds. A network family has a link
-// that runs it alone (public/network.js reads `?only=`).
-import { url } from "../nav";
+// The fault catalogue of /faults/: one card per fault (src/lib/faults.mjs),
+// by the place where it strikes. A card says which real failure the fault
+// models and which bug it finds.
 import { catalogue } from "../lib/faults.mjs";
 
-const surfaces = catalogue();
-const total = surfaces.reduce((n, s) => n + s.families.length, 0);
-// `code` spans of the reference become <code>.
-const md = (s: string) => s.replace(/ \(below\)/, "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/`([^`]+)`/g, "<code>$1</code>");
+const groups = catalogue();
 ---
-<h2 id="catalogue">The catalogue</h2>
-<p>{total} fault families, read from the code: {surfaces.map((s, i) => <>{i > 0 && ", "}{s.families.length} of <code>{s.type}</code></>)}.
-  A seed decides when each fault starts and where it strikes. With swarm testing, it also decides which families are on.</p>
-{surfaces.map((s) => (
-  <section class="faults" aria-labelledby={`faults-${s.key}`}>
-    <h3 class="label faults-head" id={`faults-${s.key}`}><span>{s.name}</span><span>{s.families.length} families · <a href={url(s.page)}>the page</a></span></h3>
-    <ul class="fault-grid">
-      {s.families.map((f) => (
-        <li id={f.name}>
-          <span class="fault-name"><span aria-hidden="true">⚡</span> {f.name}</span>
-          <p class="fault-what" set:html={md(f.what)} />
-          <dl>
-            <dt>models</dt><dd>{f.models}</dd>
-            <dt>finds</dt><dd>{f.finds}</dd>
-          </dl>
-          {f.alone && <a class="fault-alone label" href={url(f.alone)}>▶ run it alone</a>}
+{groups.map((g) => (
+  <section class="faults" aria-labelledby={`faults-${g.key}`}>
+    <h2 class="faults-head" id={`faults-${g.key}`}><span>{g.name}</span><span class="label">{g.faults.length} faults</span></h2>
+    <ul class="cards">
+      {g.faults.map((f) => (
+        <li class="card fault" id={f.id}>
+          <span class="card-kind label"><span aria-hidden="true">⚡</span> {g.name}</span>
+          <strong class="card-name">{f.name}</strong>
+          <p>{f.models}</p>
+          <p class="card-finds"><span class="label">Finds</span> {f.finds}</p>
         </li>
       ))}
     </ul>
   </section>
 ))}
-<p>More faults have no page yet: correlated outages, self-crashes, CPU time, process clocks, gray failures, and
-  the faults your own code names with <code>buggify!</code> and <code>hint!</code>. The{" "}
-  <a href={url("appendix/04-fault-reference.html")}>Fault Reference</a> lists each one.</p>

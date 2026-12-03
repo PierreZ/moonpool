@@ -124,15 +124,12 @@ faults, the messages, the assertion counts, the fault families of a swarm seed,
 the report and a fingerprint: a hash of the events and the count of random
 draws.
 
-The [dungeon](../bugs/exploration/) runs the explorer itself in the tab:
-two more exports, `explore(config)` and `timeline(config)`, explore one seed
-of the 10-floor dungeon of `sim-dungeon-explore` and replay one of its
-timelines with the map of each floor.
+The explorer runs in the tab too: two more exports, `explore(config)` and
+`timeline(config)`, explore one seed of the 10-floor dungeon of
+`sim-dungeon-explore` and replay one of its timelines with the map of each
+floor.
 
-The [playground](../playground/) is the full surface: pick the faults, the
-count of servers and the bug, run a seed, hunt for a red one, and replay it.
-The address holds the whole config, so a shared link gives the same run. A
-smaller copy is running right here, compiled to wasm in a Web Worker. Press **Play**,
+A run is right here, compiled to wasm in a Web Worker. Press **Play**,
 step with the arrow keys, or type a seed. The same seed always replays the
 same history, and the print under the run proves it.
 

@@ -2,24 +2,21 @@
 // One page per chapter of The Sim Book, at its mdbook address
 // (`part3-building/08-buggify.html`, `llms.html`). The text comes from
 // book/src/ unchanged; src/lib/book.mjs makes the links absolute and puts the
-// table of contents in place of the `<!-- toc -->` marker. The chapter sits
-// in its place of the site (src/lib/places.mjs): the sidebar and the pager
-// are those of the place.
+// table of contents in place of the `<!-- toc -->` marker. The chapters are
+// behind Docs: the sidebar is the book, and the pager follows SUMMARY.md.
 import Doc from "../layouts/Doc.astro";
-import { chapters, GUIDE_INDEX, pathOf, renderChapter, slugOf } from "../lib/book.mjs";
-import { placeOfChapter } from "../lib/places.mjs";
+import { pathOf, renderChapter, slugOf } from "../lib/book.mjs";
+import { bookChapters, neighbours } from "../lib/docs.mjs";
 
 export function getStaticPaths() {
-  return chapters()
-    .filter((c) => !GUIDE_INDEX.includes(c.file))
-    .map((c) => ({ params: { slug: slugOf(c.file) }, props: { file: c.file, title: c.title } }));
+  return bookChapters().map((c) => ({ params: { slug: slugOf(c.file) }, props: { file: c.file, title: c.title } }));
 }
 
 const { file, title } = Astro.props;
 const { title: h1, html } = await renderChapter(file, import.meta.env.BASE_URL.replace(/\/?$/, "/"));
-const { place, prev, next } = placeOfChapter(file);
+const { prev, next } = neighbours(file);
 const link = (c?: { title: string; file: string }) => (c ? { title: c.title, path: pathOf(c.file) } : undefined);
 ---
-<Doc title={h1 ?? title} kicker={`${place.name.toLowerCase()}: chapter`} place={place.key} here={pathOf(file)} prev={link(prev) ?? place.pages.at(-1)} next={link(next)}>
+<Doc title={h1 ?? title} kicker="the sim book" book here={pathOf(file)} prev={link(prev) ?? { title: "Docs", path: "docs/" }} next={link(next)}>
   <Fragment set:html={html} />
 </Doc>

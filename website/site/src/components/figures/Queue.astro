@@ -1,0 +1,17 @@
+---
+// A drawing: the one queue of events, in the order of their times, with a
+// fault among them.
+const events = [["12.400 s", "the reply arrives", ""], ["12.410 s", "stop the bank", "ft"], ["12.431 s", "the disk write is done", ""], ["42.400 s", "the timeout of the client", ""]] as const;
+---
+<figure class="fig">
+  <svg viewBox="0 0 340 126" role="img" aria-label="A queue of four events with their times. One of them is a fault: stop the bank at 12.410 seconds.">
+    {events.map(([at, what, kind], i) => (
+      <>
+        <rect class={kind ? "s-ft" : "bx"} x="10" y={8 + i * 28} width="320" height="22" />
+        <text class="mu" x="18" y={23 + i * 28}>{at}</text>
+        <text class={kind || undefined} x="100" y={23 + i * 28}>{kind ? "⚡ " : ""}{what}</text>
+      </>
+    ))}
+  </svg>
+  <figcaption>A fault is one more event in the queue.</figcaption>
+</figure>

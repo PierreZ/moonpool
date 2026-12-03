@@ -1,0 +1,62 @@
+---
+// Page 3 of the tour: how you write code for moonpool. The table is the six
+// providers; the code is one function of an example that CI compiles, and its
+// two callers.
+import { Code } from "astro:components";
+import Lesson from "../../layouts/Lesson.astro";
+import { url } from "../../nav";
+import { homeFigures, lineWith, repoFile, repoFn } from "../../lib/source.mjs";
+
+const file = "crates/moonpool/examples/retrying_worker.rs";
+const text = repoFile(file);
+const worker = repoFn(file, "fetch_with_retry");
+const inProduction = lineWith(text, "TokioProviders::new()");
+const inSimulation = lineWith(text, "fetch_with_retry(ctx.providers()");
+const worlds: Record<string, [string, string, string]> = {
+  TimeProvider: ["Time", "the system clock", "a clock that jumps to the next event"],
+  TaskProvider: ["Task", "Tokio tasks", "one thread, order from the seed"],
+  NetworkProvider: ["Network", "TCP sockets", "connections in memory, with faults"],
+  RandomProvider: ["Random", "the system source", "the seed"],
+  StorageProvider: ["Storage", "files", "a disk in memory, with a crash model"],
+  SystemProvider: ["System", "CPU and disk counters", "counters of the simulated machine"],
+};
+// The rows come from `pub trait Providers`: a provider with no row here fails the build.
+const rows = homeFigures().providers.map((p: string) => {
+  if (!worlds[p]) throw new Error(`${p}: no row in src/pages/providers/index.astro`);
+  return worlds[p];
+});
+---
+<Lesson path="providers/" description="Your code speaks to six traits. In production they are Tokio. In a test they are the simulation.">
+  <ol class="beats">
+    <li>
+      <h2>Your code does not speak to the system.</h2>
+      <p>It speaks to {rows.length} traits, the providers.</p>
+    </li>
+    <li>
+      <h2>Each provider has two worlds.</h2>
+      <p>In production, the providers are Tokio. In a test, they are the simulation.</p>
+      <div class="table-wrap">
+        <table class="worlds">
+          <thead><tr><th>Provider</th><th>Production</th><th>Simulation</th></tr></thead>
+          <tbody>{rows.map(([name, prod, sim]: string[]) => <tr><th scope="row">{name}</th><td>{prod}</td><td>{sim}</td></tr>)}</tbody>
+        </table>
+      </div>
+    </li>
+    <li>
+      <h2>The code between them is the same.</h2>
+      <p>This function retries with a delay. It takes the time and the random numbers from its providers.</p>
+      <Code theme="css-variables" lang="rust" code={worker} />
+      <p>In production:</p>
+      <Code theme="css-variables" lang="rust" code={inProduction} />
+      <p>In a simulation:</p>
+      <Code theme="css-variables" lang="rust" code={inSimulation} />
+    </li>
+    <li>
+      <h2>The price.</h2>
+      <p>Your code must not call <code>tokio::spawn</code> or <code>tokio::time::sleep</code> directly. It calls
+        the providers.</p>
+    </li>
+  </ol>
+  <p class="more">More in the book: <a href={url("part2-foundations/04-provider-pattern.html")}>the provider pattern</a>{" "}
+    and <a href={url("part4-integration/06-migrating-existing-code.html")}>how to port code that exists</a>.</p>
+</Lesson>

@@ -1,33 +1,28 @@
 ---
-// The sidebar of a place (src/lib/places.mjs): its pages, then its chapters
-// of the book, nested as in SUMMARY.md. A live page and a chapter of the same
-// place show the same sidebar. On a phone it is a closed menu (site.js).
+// The sidebar of Docs: its pages, then the book, part by part, nested as in
+// SUMMARY.md (src/lib/docs.mjs). On a phone it is a closed menu (site.js).
 import { url } from "../nav";
-import { placeByKey, shelf } from "../lib/places.mjs";
+import { DOCS_PAGES, shelf } from "../lib/docs.mjs";
 
 interface Props {
-  /** The key of the place ("faults"). */
-  place: string;
   /** The address of this page, relative to the base. */
   here: string;
 }
-const { place, here } = Astro.props;
-const { name } = placeByKey(place);
-const { pages, chapters } = shelf(place);
+const { here } = Astro.props;
 type Node = { title: string; path: string; children: Node[] };
 const current = (path: string) => (path === here ? "page" : undefined);
 ---
 <details class="sidebar" open data-sidebar data-pagefind-ignore>
-  <summary class="label">{name}: pages and chapters</summary>
+  <summary class="label">Docs: pages and chapters</summary>
   <div class="sidebar-body">
-    <nav aria-label={`${name}: pages`}>
+    <nav aria-label="Docs: pages">
       <ol>
-        {pages.map((p) => <li><a href={url(p.path)} aria-current={current(p.path)}>{p.title}</a></li>)}
+        {DOCS_PAGES.map((p) => <li><a href={url(p.path)} aria-current={current(p.path)}>{p.title}</a></li>)}
       </ol>
     </nav>
-    {chapters.length > 0 && (
-      <nav aria-label={`${name}: chapters`}>
-        <div class="part label">Chapters</div>
+    {shelf().map(({ part, chapters }) => (
+      <nav aria-label={part || "The book"}>
+        <div class="part label">{part || "The book"}</div>
         <ol>
           {chapters.map(function item(n: Node): any {
             return (
@@ -39,6 +34,6 @@ const current = (path: string) => (path === here ? "page" : undefined);
           })}
         </ol>
       </nav>
-    )}
+    ))}
   </div>
 </details>

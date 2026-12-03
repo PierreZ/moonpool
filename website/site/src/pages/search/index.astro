@@ -1,0 +1,53 @@
+---
+// Page 5 of the tour: how the code and the simulator search together for
+// the rare bug. Five tools, from the simplest; each line of code comes from a
+// file that CI compiles.
+import { Code } from "astro:components";
+import Lesson from "../../layouts/Lesson.astro";
+import Tree from "../../components/figures/Tree.astro";
+import { url } from "../../nav";
+import { excerpt, lineWith, moonpoolDocTest, repoFile } from "../../lib/source.mjs";
+
+const register = repoFile("crates/moonpool-wasm-demo/src/register.rs");
+const sometimes = lineWith(moonpoolDocTest(), "assert_sometimes!");
+const buggify = excerpt(register, "if buggify!()", "}");
+const hint = excerpt(register, "The record is in the page cache", "sync_all()");
+const swarm = lineWith(moonpoolDocTest(), "ChaosMode::Swarm");
+---
+<Lesson path="search/" description="A rare bug needs many accidents in one run. Your code tells the simulator where to look.">
+  <p class="lede">A rare bug needs three accidents in one run. Random seeds almost never get all three. Thus your
+    code and the simulator work together.</p>
+  <ol class="beats">
+    <li>
+      <h2>Say what must happen.</h2>
+      <p><code>assert_sometimes!</code> marks a moment that a good test reaches. If no run reaches it, the report
+        tells you.</p>
+      <Code theme="css-variables" lang="rust" code={sometimes} />
+    </li>
+    <li>
+      <h2>Open the rare branches.</h2>
+      <p><code>buggify!</code> makes your own code take its unusual path. It does nothing in production.</p>
+      <Code theme="css-variables" lang="rust" code={buggify} />
+    </li>
+    <li>
+      <h2>Name the dangerous moments.</h2>
+      <p><code>hint!</code> tells the simulator where a crash hurts most.</p>
+      <Code theme="css-variables" lang="rust" code={hint} />
+    </li>
+    <li>
+      <h2>Change the mix.</h2>
+      <p>With swarm testing, each seed gets a different set of faults.</p>
+      <Code theme="css-variables" lang="rust" code={swarm} />
+    </li>
+    <li>
+      <h2>Start again from each discovery.</h2>
+      <p>When a run reaches something new, moonpool keeps that moment and starts new timelines from it. The
+        timeline that finds the bug is one short line of text: paste it to get the bug again.</p>
+      <Tree />
+    </li>
+  </ol>
+  <p class="more">More in the book: <a href={url("part3-building/12-assertions.html")}>assertions</a>,{" "}
+    <a href={url("part3-building/08-buggify.html")}>buggify</a>, <a href={url("part3-building/29-hints.html")}>hints</a>,{" "}
+    <a href={url("part3-building/28-swarm-testing.html")}>swarm testing</a> and{" "}
+    <a href={url("part5-building-on-top/01-exploration.html")}>exploration</a>.</p>
+</Lesson>

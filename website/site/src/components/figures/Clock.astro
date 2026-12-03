@@ -1,0 +1,22 @@
+---
+// A drawing: three tasks work, then each one waits, and the clock jumps to
+// the next event.
+const lanes = [["client", 40, "waits for a reply"], ["bank", 76, "waits for the disk"], ["timer", 14, "waits 30 s"]] as const;
+---
+<figure class="fig">
+  <svg viewBox="0 0 340 150" role="img" aria-label="Three tasks. Each one works for a moment, then waits. When all three wait, the clock jumps to the next event.">
+    {lanes.map(([name, work, why], i) => (
+      <>
+        <text x="10" y={30 + i * 30}>{name}</text>
+        <rect class="ac" x="70" y={18 + i * 30} width={work} height="16" />
+        <rect class="bx" x={70 + work} y={18 + i * 30} width={250 - work} height="16" />
+        <text class="mu small" x={76 + Math.max(work, 76)} y={30 + i * 30}>{why}</text>
+      </>
+    ))}
+    <line class="now" x1="146" y1="10" x2="146" y2="104" />
+    <line class="now dash" x1="320" y1="10" x2="320" y2="104" />
+    <path class="s-ac" d="M152 120 H312" /><path class="ac" d="M312 115 L321 120 L312 125 Z" />
+    <text x="236" y="140" text-anchor="middle">the clock jumps</text>
+  </svg>
+  <figcaption>All tasks wait. The clock jumps.</figcaption>
+</figure>

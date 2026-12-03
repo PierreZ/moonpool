@@ -110,11 +110,11 @@ export function workspaceVersion() {
 }
 
 /**
- * The text of a top-level `fn name` of a Rust file, from its line to the `}`
+ * The text of a top-level `fn name` (or `async fn name`) of a Rust file, from its line to the `}`
  * at the start of a line that closes it. A page shows code that CI compiles.
  */
 export function rustFn(text, name) {
-  const start = text.search(new RegExp("^(pub )?fn " + name + "\\b", "m"));
+  const start = text.search(new RegExp("^(pub )?(async )?fn " + name + "\\b", "m"));
   if (start < 0) throw new Error(`no top-level fn ${name}`);
   const end = text.indexOf("\n}", start);
   if (end < 0) throw new Error(`fn ${name} does not close`);

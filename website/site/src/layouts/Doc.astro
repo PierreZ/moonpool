@@ -1,21 +1,19 @@
 ---
-// A reading page: the title block, the text, and the pager. A page of a
-// place (src/lib/places.mjs) has the sidebar of that place: its pages, then
-// its chapters.
+// A reading page: the title block, the text, and the pager. A page of Docs
+// (`book`) has the sidebar of the book (src/lib/docs.mjs).
 import Base from "./Base.astro";
 import Sidebar from "../components/Sidebar.astro";
 import { url } from "../nav";
-import { placeByKey } from "../lib/places.mjs";
 
 interface Sibling { title: string; path: string }
 interface Props {
-  frontmatter?: { title: string; description?: string; kicker?: string; section?: string };
-  title?: string;
+  title: string;
   description?: string;
   kicker?: string;
+  /** The entry of the top bar this page is under ("docs/"). */
   section?: string;
-  /** The key of the place of this page ("faults"): it gives the sidebar and the entry of the top bar. */
-  place?: string;
+  /** True for a page of Docs: it has the sidebar of the book. */
+  book?: boolean;
   /** The address of this page, relative to the base, when it is not a folder ("part3-building/08-buggify.html"). */
   here?: string;
   /** False keeps the page out of the search. */
@@ -23,21 +21,17 @@ interface Props {
   prev?: Sibling;
   next?: Sibling;
 }
-const fm = Astro.props.frontmatter ?? ({} as NonNullable<Props["frontmatter"]>);
-const title = Astro.props.title ?? fm.title;
-const description = Astro.props.description ?? fm.description;
-const kicker = Astro.props.kicker ?? fm.kicker ?? "";
-const { prev, next, place } = Astro.props;
-const section = place ? placeByKey(place).path : (Astro.props.section ?? fm.section ?? "");
+const { title, description, kicker = "", book = false, prev, next } = Astro.props;
+const section = book ? "docs/" : (Astro.props.section ?? "");
 const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
 const here = Astro.props.here ?? Astro.url.pathname.slice(base.length).replace(/index\.html$/, "").replace(/([^/])$/, (m) => (/\.html$/.test(Astro.url.pathname) ? m : m + "/"));
 ---
 <Base title={title} description={description} section={section} index={Astro.props.index}>
-  <div class={place ? "placed" : undefined}>
-  {place && <Sidebar place={place} here={here} />}
+  <div class={book ? "placed" : undefined}>
+  {book && <Sidebar here={here} />}
   <div class="page">
     <div class="titleblock">
-      {kicker && <div class="kicker label"><span class="prompt">$</span> {kicker}</div>}
+      {kicker && <div class="kicker label">{kicker}</div>}
       <h1>{title}</h1>
       {description && <p class="lede">{description}</p>}
     </div>
