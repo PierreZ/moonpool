@@ -1,0 +1,17 @@
+---
+// The pages of one section of the site (src/lib/sections.mjs), as the list
+// that ends a panel of the home page.
+import { url } from "../nav";
+import { SECTIONS } from "../lib/sections.mjs";
+
+interface Props {
+  /** The key of the section: "simulation", "faults", "bugs". */
+  section: string;
+}
+const s = SECTIONS.find((x) => x.key === Astro.props.section);
+if (!s) throw new Error(`${Astro.props.section} is not a section of SECTIONS`);
+---
+<h3 class="label section-head"><a href={url(s.path)}>{s.name}</a> <span>{s.line}</span></h3>
+<ol class="index-list">
+  {s.pages.map((t) => <li><a class="n" href={url(t.path)}>{t.name}</a><span class="desc">{t.line}</span></li>)}
+</ol>
