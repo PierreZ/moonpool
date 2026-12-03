@@ -248,8 +248,9 @@ test("each script of the pages parses", async () => {
   // edit must fail here, not in the browser of a reader.
   const { readdirSync } = await import("node:fs");
   const { execFileSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
   const dir = new URL("../../public/", import.meta.url);
   const scripts = readdirSync(dir).filter((f) => f.endsWith(".js"));
   assert.ok(scripts.includes("dungeon.js") && scripts.includes("strike.js"), scripts.join(" "));
-  for (const f of scripts) execFileSync(process.execPath, ["--check", new URL(f, dir).pathname], { stdio: "pipe" });
+  for (const f of scripts) execFileSync(process.execPath, ["--check", fileURLToPath(new URL(f, dir))], { stdio: "pipe" });
 });
