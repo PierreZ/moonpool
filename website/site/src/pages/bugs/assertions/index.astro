@@ -16,7 +16,7 @@ const always = lineWith(register, "assert_always!(");
 const sometimes = lineWith(register, "assert_sometimes!(oldest < seen");
 import { count, numbers } from "../../../lib/numbers.mjs";
 const failed = ["none", "all", "swarm"].reduce((n, name) => n + numbers(name).failed, 0);
-const sets = [["no chaos surface", numbers("none")], ["every family", numbers("all")], ["swarm", numbers("swarm")]] as const;
+const sets = [["no chaos surface", numbers("none")], ["network, storage, reboots", numbers("all")], ["swarm", numbers("swarm")]] as const;
 ---
 <Technique
   title="Assertions that must fire"

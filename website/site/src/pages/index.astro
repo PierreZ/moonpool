@@ -40,7 +40,11 @@ const count = (n: number) => n.toLocaleString("en-US");
 // The deepest floor that the same count of plain seeds reaches (0: none).
 const seedsDeepest = dungeonReach(seedsOnly).filter((n: number) => n > 0).length;
 const twice = numbers("determinism");
-const clock = numbers("time").rows.at(-1);
+const clock = numbers("time").rows.find((r: { name: string }) => r.name === "every surface");
+if (!clock) throw new Error("src/runs/numbers/time.json has no row \"every surface\"");
+if (seedsOnly.config.seed !== dungeon.config.seed || seedsOnly.nodes.length !== dungeon.nodes.length) {
+  throw new Error("dungeon-seeds.json is not the same seed and the same count of runs as dungeon.json");
+}
 const surfaces = catalogue();
 const faultCount = surfaces.reduce((n: number, f: { families: unknown[] }) => n + f.families.length, 0);
 ---
@@ -94,9 +98,10 @@ const faultCount = surfaces.reduce((n: number, f: { families: unknown[] }) => n 
         <div><span class="k">Seeds run two times</span><span class="v">{twice.seeds}</span></div>
         <div><span class="k">Events compared</span><span class="v">{count(twice.events)}</span></div>
         <div><span class="k">Seeds with two different runs</span><span class="v">0</span></div>
-        <div><span class="k">Simulated time of these seeds</span><span class="v">{count(Math.round(clock.sim_ms / 1000))} s</span></div>
+        <div><span class="k">Simulated time, in total</span><span class="v">{count(Math.round(clock.sim_ms / 1000))} s</span></div>
       </div>
-      <p class="aside">A Rust test runs these seeds of the small system above with each fault surface on, and
+      <p class="aside">A Rust test runs these seeds of the small system above with network faults, storage faults and
+        reboots on, and
         fails if the two runs of one seed differ in one event. A wait takes no real time: the clock jumps to
         the next event. The simulator has no syscall on its path, so it also compiles to wasm: the run above is
         one.</p>
@@ -104,8 +109,9 @@ const faultCount = surfaces.reduce((n: number, f: { families: unknown[] }) => n 
     </Panel>
 
     <Panel num="02" title="Faults: what moonpool does to your system" meta={`${faultCount} fault families, read from the code`}>
-      <p>While your system runs, moonpool breaks the network, the disk and the processes under it. Each seed
-        draws its own set of faults, and the same seed draws the same set again. Your code can also name its
+      <p>While your system runs, moonpool breaks the network, the disk and the processes under it. The seed decides
+        when each fault starts and where it strikes, and the same seed decides the same again. In swarm mode
+        each seed also draws its own set of fault families. Your code can also name its
         own weak places: <code>buggify!</code> forces a rare branch and <code>hint!</code> names a moment where a
         reboot hurts. Both do nothing in production.</p>
       {surfaces.map((f) => (
@@ -114,14 +120,14 @@ const faultCount = surfaces.reduce((n: number, f: { families: unknown[] }) => n 
           <ul>{f.families.map((x) => <li><a href={url("faults/#" + x.name)}>{x.name}</a></li>)}</ul>
         </div>
       ))}
-      <Numbers rows={[{ name: "none", label: "no chaos surface" }, { name: "all", label: "every family" }, { name: "swarm", label: "swarm" }]} />
+      <Numbers rows={[{ name: "none", label: "no chaos surface" }, { name: "all", label: "network, storage, reboots" }, { name: "swarm", label: "swarm" }]} />
       <PageList section="faults" />
     </Panel>
 
     <Panel num="03" title="Bug finding: seeds and forks" meta="moonpool-explorer · in your browser">
       <div class="dg-feature">
-        <p>A fault finds nothing alone. An invariant says what must never happen, an assertion says what must
-          happen at least one time, and a red seed replays until the fix. Some bugs need many rare things in a
+        <p>A fault finds nothing alone. An invariant says what must never happen. An assertion names a rare
+          path: if no seed reaches it, the run fails. A red seed replays until the fix. Some bugs need many rare things in a
           row, and a new seed starts from zero each time. The explorer keeps what a run found: at each discovery it forks the run, and each fork goes on from that moment
           with another future. Here it is on a game of {dungeon.floors} floors where each floor needs a rare key.</p>
         <a class="dgc-link" href={url("bugs/exploration/")}><DungeonChart /></a>
