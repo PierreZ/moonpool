@@ -548,9 +548,10 @@ export function hasPatch(config, patch) {
 // ---- the pages of step 7: simulated time, faults in your code, invariants ----
 
 /**
- * The longest jumps of the clock in a run: the `n` longest gaps of simulated
- * time between one event and the next, longest first. `index` is the event
- * that the clock jumped to.
+ * The `n` longest gaps of simulated time between one recorded event and the
+ * next, longest first. `index` is the event after the gap. A gap can hold
+ * scheduler events that leave no trace (the end of a sleep, a connect), so it
+ * is not one wait.
  */
 export function clockJumps(run, n) {
   const ev = run.events;
@@ -574,7 +575,8 @@ export function eventsNamed(run, name) {
 /**
  * What the invariant of the register reads: the `write_committed` and
  * `read_returned` facts of the client, in order, each with the newest version
- * committed before it. `state` comes from the run's report: "holds" up to
+ * committed before it (`committedAt`: the same fold as `Freshness` of the
+ * register, so it changes when that rule changes). `state` comes from the run's report: "holds" up to
  * the first violation, "broken" at it, and "" after it (the report names
  * only the first).
  */

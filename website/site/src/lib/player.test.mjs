@@ -294,7 +294,7 @@ test("the with-and-without switch patches a config and puts the first values bac
   assert.equal(config.chaos.reboots, true, "the first config is not changed");
 });
 
-test("the longest jumps of the clock: longest first, each to a later event", () => {
+test("the longest gaps of simulated time: longest first, each to the next event", () => {
   const run = load("time")[0];
   const jumps = model.clockJumps(run, 6);
   assert.equal(jumps.length, 6);
@@ -322,6 +322,11 @@ test("the two runs of the page of faults in your code: one drops replies, one dr
   assert.ok(model.eventsNamed(fires, "reply_dropped").length > 0);
   assert.equal(model.eventsNamed(quiet, "reply_dropped").length, 0);
   assert.equal(fires.faults.length + quiet.faults.length, 0);
+  // The page says of the quiet seed: each write gets an answer from each server.
+  const servers = model.lanes(quiet).filter((l) => l.role !== "workload").length;
+  const writes = model.eventsNamed(quiet, "write_committed");
+  assert.ok(writes.length > 0 && writes.every((w) => w.fields.acks === servers));
+  assert.equal(model.eventsNamed(quiet, "write_failed").length, 0);
 });
 
 test("what the invariant reads: holds up to the first violation, broken at it, no verdict after", () => {

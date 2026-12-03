@@ -354,7 +354,7 @@ async fn call(ctx: &SimContext, server: String, frame: Frame) -> Option<Frame> {
             tracing::info!(to = %server, kind = frame.op.label(), "call_timed_out");
             None
         }
-        // The end of the run cut the wait.
+        // The simulator ended the timer (shutdown).
         Err(_) => None,
     }
 }

@@ -29,7 +29,7 @@ By default every process reads one world clock, and that clock continues through
 
 **Simulation**: `SimTimeProvider::sleep` schedules a timer in the `Scheduler<Event>`. When no task is runnable, the simulator pops the next event and jumps the clock to it. Hours of cluster time pass in seconds. `timeout` is a `select! { biased; … }` over the future and a timer, so the event order decides the winner and the race draws nothing.
 
-[Simulated time](../simulation/time/) shows the jumps on the website: the longest jumps of the clock in one run of a small replicated register, and the calls that waited to the end of their timeout.
+[Simulated time](../simulation/time/) shows it on the website: the longest gaps of simulated time between two events in one run of a small replicated register, and the calls that waited to the end of their timeout.
 
 ## TaskProvider
 

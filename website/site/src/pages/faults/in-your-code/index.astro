@@ -50,7 +50,7 @@ const [fires, quiet] = runs;
 
   <h2>See it</h2>
   <p>The register has one <code>buggify!</code>: a server drops its reply. These two runs have no chaos
-    surface, so this is the only fault. In seed {fires.config.seed} the site is on, and the table lists each
+    surface: no partition, no crash, no disk fault. This site is the only fault that loses a message. In seed {fires.config.seed} the site is on, and the table lists each
     reply that a server dropped. In seed {quiet.config.seed} it drops none: each write gets an answer from
     each server. Give the player another seed to see which of the two it is.</p>
   <div class="breakout">
@@ -103,8 +103,9 @@ const [fires, quiet] = runs;
   <h2>The code</h2>
   <p>The site of the register, in the loop of a server:</p>
   <Code theme="css-variables" lang="rust" code={site} />
-  <p>The macro, and the line of the runner that turns the sites on for a seed. The first figure is the part
-    of the calls where a site that is on fires, the second is the part of the sites that are on in a seed:</p>
+  <p>The macro, and the line of the runner that starts a seed. The figure of the macro is the part of the
+    calls where a site that is on fires. The figure of the runner is the part of the sites that are on in a
+    seed:</p>
   <Code theme="css-variables" lang="rust" code={macro + "\n\n" + init} />
   <p>A hint between the write of a record and its sync:</p>
   <Code theme="css-variables" lang="rust" code={hint} />

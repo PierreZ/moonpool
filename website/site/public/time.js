@@ -1,6 +1,6 @@
 // The live run of the Simulated time page (site rebuild, step 7): the
-// player, and under it the longest jumps of the clock in the run: where the
-// simulated time went. All of it comes from the run's events
+// player, and under it the longest gaps of simulated time between two
+// recorded events of the run. All of it comes from the run's events
 // (public/run-model.js clockJumps).
 import { mount } from "./player.js";
 import * as model from "./run-model.js";
@@ -18,7 +18,7 @@ function cell(node, cls) {
   return td;
 }
 
-/** What the clock jumped to, in the words of the page. */
+/** The event after a gap, in the words of the page. */
 function reason(e) {
   if (e.name === "call_timed_out") return "the timeout of a " + e.fields.kind + " call to " + e.fields.to + " ended";
   if (e.name === "sim_fault") return "the simulator: " + e.fields.kind;
@@ -33,7 +33,7 @@ let marks = [];
 function build(run) {
   built = run;
   const head = document.createElement("tr");
-  head.append(...["jump", "from", "to", "the clock jumped to", ""].map((t) => {
+  head.append(...["gap", "from", "to", "the event after the gap", ""].map((t) => {
     const th = document.createElement("th");
     th.textContent = t;
     return th;

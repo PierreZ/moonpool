@@ -141,7 +141,7 @@ per page of a section:
 | `/faults/swarm/` | `public/swarm.js` | eight swarm seeds as rows, a dot per family each drew (`Run.families`, from the `chaos_families` event); a row opens its run |
 | `/bugs/assertions/` | `public/assertions.js` | the register's checks (`CHECKS`) turning green seed after seed, a coverage bar; the stop rule is the engine's `coverage` export |
 | `/bugs/exploration/` (second live run) | `public/exploration.js` | the recorded tree of an exploration (`tests/exploration_tree.rs`); the bug timeline replays from its `recipe` |
-| `/simulation/time/` | `public/time.js` | the longest jumps of the clock in the run and the calls that waited to the end of their timeout (`clockJumps`, the `call_timed_out` event of the register) |
+| `/simulation/time/` | `public/time.js` | the longest gaps of simulated time between two events of the run and the calls that waited to the end of their timeout (`clockJumps`, the `call_timed_out` event of the register) |
 | `/faults/in-your-code/` | `public/in-your-code.js` | two recorded seeds with no chaos surface, one where the `buggify!` of the register drops replies and one where it drops none; each dropped reply |
 | `/bugs/invariants/` | `public/invariants.js` | what the invariant of the register reads, fact by fact, on the recorded run of `/bugs/replay/` (`invariantFacts`; the verdict comes from the report of the run) |
 | `/bugs/replay/` | `public/debugging.js` | the report of a failing seed, its replay, and the walk back from the broken invariant (`walkBack` in `public/run-model.js`) |

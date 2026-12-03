@@ -15,7 +15,7 @@ import runs from "../../../runs/debugging.json";
 const register = repoFile("crates/moonpool-wasm-demo/src/register.rs");
 const emit = [lineWith(register, "\"write_committed\");"), lineWith(register, "\"read_returned\");")].join("\n");
 const rule = excerpt(register, "pub struct Freshness {", "_ => true,", 3);
-const invariant = excerpt(register, "impl Invariant for RegisterInvariant {", "self.rule.set(rule);", 1);
+const invariant = excerpt(register, "impl Invariant for RegisterInvariant {", "self.rule.set(rule);", 2);
 const add = lineWith(repoFile("crates/moonpool-wasm-demo/src/engine.rs"), ".invariant(RegisterInvariant::default())");
 const seen = numbers("invariant");
 const [run] = runs;
@@ -39,25 +39,26 @@ const sameSeeds = seen.rows.every((r: { broken: number; failed: number }) => r.b
 
   <h2>What moonpool does</h2>
   <p>Your code emits ordinary <code>tracing</code> events, the same events that your observability reads in
-    production. The simulator keeps each event of level <code>INFO</code> or above in a timeline, with its
-    simulated time and the process that emitted it. An <b>invariant</b> is a function over this timeline. The
-    runner calls each invariant after each step of the simulation, so the report names the first event that
-    breaks the property.</p>
-  <p>An invariant reads only the new events, with one cursor per event name, because it runs after each
-    step. It is a read-only observer: it does not change the run. To check a run against a TLA+
+    production. The simulator keeps each event of level <code>INFO</code> or above that a process or a
+    workload emits in a timeline, with its simulated time and its source. An <b>invariant</b> is a function over this timeline. The
+    runner calls each invariant after each step of the simulation, so the seed fails at the step of the first
+    event that breaks the property.</p>
+  <p>An invariant runs after each step, so it must be cheap. The invariant of this page reads only the new
+    events, with one cursor per event name. An invariant must not change the run: it only reads. To check a run against a TLA+
     specification, see <a href={url("extras/")}>trace checking in the extras</a>.</p>
 
   <h2>See it</h2>
   <p>Seed {run.config.seed} of the register with the planted bug. The invariant reads two facts of the
     client: each committed write and each read. Its rule: a read returns the last committed write or a newer
     one. The table lists each fact up to the cursor of the player, with the newest version that was committed
-    before it. The switch <b>without the bug</b> runs the same seed with the correct read.</p>
+    before it. The engine of the site runs the same rule again over the events to mark the first read that
+    breaks it. The switch <b>without the bug</b> runs the same seed with the correct read.</p>
   <div class="breakout">
     <section class="run" id="run" aria-label="A live run"></section>
     <div class="run run-under">
       <div class="run-head label"><span>what the invariant reads</span></div>
       <div class="table-wrap"><table class="run-table" id="fact-table"></table></div>
-      <p class="run-out" id="fact-out" aria-live="polite"></p>
+      <p class="run-out" id="fact-out"></p>
     </div>
     <noscript><p>The live run needs JavaScript.</p></noscript>
   </div>
@@ -71,7 +72,7 @@ const sameSeeds = seen.rows.every((r: { broken: number; failed: number }) => r.b
       <thead>
         <tr>
           <th>seeds {seen.first} to {seen.first + seen.seeds - 1}</th>
-          <th>writes read</th>
+          <th>committed writes</th>
           <th>reads checked</th>
           <th>seeds where it broke</th>
         </tr>

@@ -319,7 +319,7 @@ fn named(run: &moonpool_wasm_demo::engine::Run, name: &str) -> usize {
 struct Clock {
     /// The words of the page for the row.
     name: &'static str,
-    /// The simulated time of the runs, summed, in milliseconds.
+    /// The simulated time of the runs, each up to its last event, summed, in milliseconds.
     sim_ms: u64,
     /// The events of the runs.
     events: usize,
@@ -390,8 +390,8 @@ struct Site {
     bug_found: usize,
 }
 
-/// The one `buggify!` of the register, with no chaos surface: the code's own
-/// fault is the only fault of these runs.
+/// The one `buggify!` of the register, with no chaos surface: it is the only
+/// fault of these runs that loses a message.
 #[derive(Serialize)]
 struct Buggify {
     first: u64,
