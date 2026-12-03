@@ -20,6 +20,7 @@ where other libraries hide it.
 |---|---|---|
 | `/` | `src/pages/index.astro` | one sentence, one drawing, one card per feature (each goes to the page that explains it), who moonpool is for with the comparison with madsim and turmoil, the first test |
 | `/simulation/`, `/how-it-works/`, `/providers/`, `/fakes/`, `/search/` | `src/lib/tour.mjs`, `src/layouts/Lesson.astro`, `src/pages/<name>/index.astro` | the tour: five pages in order, each answers one question, which is its title. What simulation is; everything is a wait and the clock jumps; the providers; your own fake; how the code guides the search |
+| `/search/dungeon/` | `src/pages/search/dungeon/index.astro`, `public/dungeon.js` | the explorer on the dungeon of the exploration example, in the browser (the engine's `explore` and `timeline` exports): every timeline on one chart, the path of the selected one, its floor maps, and the same count of runs with and without the explorer. Recorded first (`src/runs/dungeon*.json`, written by `tests/dungeon.rs`). Pierre asked to keep it (2026-12-03): it is the one page that an example names |
 | `/faults/` | `src/pages/faults/index.astro`, `src/components/FaultCatalogue.astro`, `src/lib/faults.mjs` | every fault, one card each, in four groups (network, disk, machines, time and CPU): the real failure it models and the bug it finds |
 | `/docs/` | `src/pages/docs/index.astro`, `src/lib/docs.mjs` | the door to the long text: the quick start, the chapters of the book part by part, the API, the crates of the README |
 | `/docs/quick-start/` | `src/pages/docs/quick-start/index.astro` | install, the first test, run it, read the report, replay a seed |
@@ -114,7 +115,7 @@ Web Worker), `public/player.js` (the one player) and `public/run-model.js`
 (reads a run; `src/lib/player.test.mjs` tests it). A page shows a recorded
 run first (`src/runs/`, written by a Rust test, never by hand), so it is
 complete before the wasm loads. With "reduce motion" on, nothing plays alone.
-Only `/embed/register.html` uses the player now. The next step of the restart
+`/embed/register.html` uses the player, and `/search/dungeon/` has its own script (`public/dungeon.js`). The next step of the restart
 puts the transfer of the home page in the engine and makes its drawing a run.
 
 ## One style

@@ -30,7 +30,7 @@ export const REDIRECTS = {
   "reference/index.html": "docs/", "crates/index.html": "docs/",
   "extras/index.html": "docs/", "extras/crates/index.html": "docs/",
   "extras/journal/index.html": "part5-building-on-top/08-journal.html", "extras/rpc/index.html": "part4-networking/02-rpc.html",
-  "playground/index.html": "search/", "playground/dungeon/index.html": "search/",
+  "playground/index.html": "search/dungeon/", "playground/dungeon/index.html": "search/dungeon/",
   "techniques/index.html": "",
   "simulation/determinism/index.html": "simulation/", "techniques/determinism/index.html": "simulation/",
   "simulation/time/index.html": "how-it-works/",
@@ -43,7 +43,7 @@ export const REDIRECTS = {
   "bugs/index.html": "search/",
   "bugs/assertions/index.html": "search/", "techniques/assertions/index.html": "search/",
   "bugs/invariants/index.html": "part3-building/17-events-and-invariants.html",
-  "bugs/exploration/index.html": "search/", "techniques/exploration/index.html": "search/",
+  "bugs/exploration/index.html": "search/dungeon/", "techniques/exploration/index.html": "search/dungeon/",
   "bugs/replay/index.html": "part3-building/20-debugging.html", "techniques/debugging/index.html": "part3-building/20-debugging.html",
 };
 

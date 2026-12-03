@@ -353,3 +353,51 @@ body.bare .main { padding: 0; max-width: none; }
 .fig-pause input { accent-color: var(--accent); }
 .fig-transfer:has(.fig-pause input:checked) [class*="t-"] { animation-play-state: paused; }
 @media (prefers-reduced-motion: reduce) { .fig-pause { display: none; } }
+
+/* ---- the dungeon page (/search/dungeon/, public/dungeon.js) ---- */
+
+.breakout { --wide: min(1180px, calc(100vw - 48px)); width: var(--wide); margin: 1.4em 0 1.4em calc((100% - var(--wide)) / 2); }
+.switches { display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 10px 12px; font-family: var(--font-mono); font-size: 12.5px; }
+.switches label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+.switches input { accent-color: var(--accent); }
+.switches select { max-width: 100%; height: 28px; border: 1px solid var(--rule-strong); border-radius: 0; background: var(--bg); color: var(--fg); font: inherit; font-size: 12.5px; }
+.run-out:empty { display: none; }
+.run-out { margin: 0; padding: 8px 12px; border-top: 1px solid var(--rule); color: var(--muted); font-size: 13.5px; }
+.run-out.diff { color: var(--fg); }
+.run-out.same { color: var(--pass); }
+.run-out.bad { color: var(--fail); }
+.run-under { margin-top: 12px; }
+.dg-config input[inputmode] { width: 15ch; height: 28px; padding: 0 6px; border: 1px solid var(--rule-strong); border-radius: 0; background: var(--bg); color: var(--fg); font: inherit; }
+.dg-strip { margin: 0; border-width: 1px 0; }
+.dg-chart-wrap { padding: 8px 0 0; border-bottom: 1px solid var(--rule); }
+.dg-chart { display: block; cursor: crosshair; }
+.dg-scrub, .dg-walk { align-items: center; border-bottom: 1px solid var(--rule); }
+.dg-range { flex: 1 1 220px; }
+.dg-range input { flex: 1 1 auto; min-width: 0; }
+.dg-key { display: inline-flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; color: var(--muted); }
+.dg-key i { display: inline-block; width: 10px; height: 10px; margin-right: -4px; }
+.dg-key .k-floor { border-top: 2px solid var(--accent); height: 0; width: 14px; }
+.dg-key .k-key { background: var(--info); transform: rotate(45deg) scale(0.7); }
+.dg-key .k-dead::before { content: "×"; color: var(--muted); font-style: normal; font-weight: 700; line-height: 10px; }
+.dg-key .k-bug::before { content: "✗"; color: var(--fail); font-style: normal; font-weight: 700; line-height: 10px; }
+.dg-path { margin: 0; padding: 0; list-style: none; font-size: 13.5px; max-height: 28em; overflow-y: auto; }
+.dg-path li { display: grid; grid-template-columns: 2.2em 1fr; gap: 2px 8px; padding: 6px 12px; border-bottom: 1px solid var(--rule); }
+.dg-path li:last-child { border-bottom: 0; }
+.dg-path .n { grid-row: span 2; font-family: var(--font-mono); font-weight: 700; color: var(--accent); }
+.dg-path .why { color: var(--fg); }
+.dg-path .then { color: var(--muted); }
+.dg-path .end.bug { color: var(--fail); }
+.dg-grid-wrap { padding: 8px 12px; border-bottom: 1px solid var(--rule); }
+.dg-grid { display: block; margin: 0 auto; }
+.dg-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0; padding: 8px 12px; border-bottom: 1px solid var(--rule); list-style: none; font-family: var(--font-mono); font-size: 12.5px; color: var(--muted); }
+.dg-legend b { color: var(--fg); margin-right: 4px; }
+.dg-legend li::before { content: none !important; }
+.reach { width: 100%; }
+.reach td { position: relative; font-family: var(--font-mono); white-space: nowrap; }
+.reach td.bars { width: 30%; min-width: 90px; }
+.reach th[scope="row"] { font-family: var(--font-mono); font-weight: 400; color: var(--muted); }
+.reach .goal th { color: var(--fail); }
+.reach-bar { position: absolute; left: 0; top: 4px; bottom: 4px; background: var(--accent-tint); border-right: 2px solid var(--accent); }
+.reach-bar.plain { background: var(--fault-tint); border-right-color: var(--rule-strong); }
+.reach-bar[style="width: 0%"] { display: none; }
+.reach .n { position: relative; padding-left: 8px; }
