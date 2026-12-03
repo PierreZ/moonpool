@@ -274,7 +274,7 @@ function describe() {
       ? "Run " + fmt(selected) + " is seed " + n.seed + " alone: no explorer, so nothing of it is kept for the next run."
       : selected === 0
       ? "Timeline 0 is the root: seed " + tree.config.seed + ", with no fork."
-      : "Timeline " + fmt(selected) + " forks from timeline " + fmt(n.parent) + " at draw " + fmt(n.fork_at) + " (" + forks + " fork" + (forks === 1 ? "" : "s") + " from the root)."
+      : "Timeline " + fmt(selected) + " forks from timeline " + fmt(n.parent) + " at draw " + fmt(n.fork_at) + ", with a new seed from there (" + forks + " fork" + (forks === 1 ? "" : "s") + " from the root)."
   );
   lines.push(journeyText(n));
   const named = [...new Set(n.found.map((f) => (f[2] === null ? tree.kinds[f[1]].replace(/_/g, " ") : tree.assertions[f[2]])))];
@@ -302,7 +302,8 @@ function drawPath() {
         c === 0
           ? (forked() ? "The root, seed " : "Seed ") + tree.nodes[leg.index].seed + ": it starts on F1."
           : "Draw " + fmt(leg.from) + ", on F" + leg.floor + ": timeline " + fmt(leg.index) + " forks from timeline " + fmt(path[c - 1].index) +
-            (leg.cause.length ? ", because there it found " + leg.cause.join(", ") + "." : ".");
+            (leg.cause.length ? ", because there it found " + leg.cause.join(", ") + "." : ".") +
+            " The same past up to this draw, then a new seed: " + leg.seed + ".";
       const then = document.createElement("span");
       const last = c === path.length - 1;
       then.className = "then";

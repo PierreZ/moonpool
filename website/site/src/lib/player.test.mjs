@@ -125,11 +125,14 @@ test("the path of a dungeon timeline covers its draws, leg after leg, each fork 
   const path = model.dungeonPath(dungeon, f.deepest);
   assert.equal(path[0].index, 0);
   assert.equal(path[0].from, 0);
+  assert.equal(path[0].seed, String(dungeon.config.seed));
   assert.equal(path.at(-1).index, f.deepest);
   assert.equal(path.at(-1).to, dungeon.nodes[f.deepest].journey.end);
   for (let k = 1; k < path.length; k++) {
     assert.equal(path[k].from, path[k - 1].to, "a leg starts where the one before it stops");
     assert.ok(path[k].cause.length > 0, "the explorer forks at a discovery of the parent");
+    assert.ok(dungeon.nodes[path[k].index].fork.endsWith("@" + path[k].seed), "a fork names its new seed");
+    assert.match(path[k].seed, /^[0-9]+$/);
   }
   const floors = path.flatMap((l) => l.marks).filter((m) => m.what === "floor").map((m) => m.floor);
   assert.deepEqual(floors, [...floors].sort((a, b) => a - b), "the path only goes down");

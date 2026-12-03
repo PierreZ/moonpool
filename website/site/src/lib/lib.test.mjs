@@ -242,3 +242,14 @@ test("the faults that the transfer can show are cards of the catalogue", async (
   assert.deepEqual(strikes('pub const STRIKES: &[Strike] = &[\n    strike("A", x),\n    Strike {\n        fault: "B",\n    },\n];\nstrike("C")'), ["A", "B"]);
   assert.throws(() => strikes("nothing"), /no `pub const STRIKES`/);
 });
+
+test("each script of the pages parses", async () => {
+  // A page script has no unit test of its own: a quote that is lost in an
+  // edit must fail here, not in the browser of a reader.
+  const { readdirSync } = await import("node:fs");
+  const { execFileSync } = await import("node:child_process");
+  const dir = new URL("../../public/", import.meta.url);
+  const scripts = readdirSync(dir).filter((f) => f.endsWith(".js"));
+  assert.ok(scripts.includes("dungeon.js") && scripts.includes("strike.js"), scripts.join(" "));
+  for (const f of scripts) execFileSync(process.execPath, ["--check", new URL(f, dir).pathname], { stdio: "pipe" });
+});

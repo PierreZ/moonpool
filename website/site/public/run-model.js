@@ -210,7 +210,10 @@ export function dungeonPath(tree, i) {
       ? [...new Set(parent.found.filter((f) => f[0] === from).map((f) => (f[2] === null ? tree.kinds[f[1]].replace(/_/g, " ") : tree.assertions[f[2]])))]
       : [];
     const marks = n.journey.marks.filter((m) => m.at > from && m.at <= to && (next !== undefined ? m.what === "floor" || m.what === "key" : true));
-    return { index: k, from, to, cause, floor: dungeonFloorAt(n.journey, from), marks };
+    // A fork is written "count@seed": after that count of draws of its
+    // parent's segment, the timeline takes a new seed. The seed stays a string: it can be above 2^53.
+    const seed = parent ? n.fork.split("@")[1] : String(n.seed);
+    return { index: k, from, to, cause, seed, floor: dungeonFloorAt(n.journey, from), marks };
   });
 }
 
