@@ -3,7 +3,7 @@
 // that reaches the bug.
 ---
 <figure class="fig">
-  <svg viewBox="0 0 340 170" role="img" aria-label="A tree of timelines. New timelines start from three discoveries: reply lost, crash before sync, retry on a new server. One timeline ends at a bug.">
+  <svg viewBox="0 0 340 170" role="img" aria-label="A tree of timelines. New timelines start from three discoveries, each with the same past and a new seed: reply lost, crash before sync, retry on a new server. One timeline ends at a bug.">
     <path class="ln" d="M10 40 H330 M80 40 C100 40 100 78 120 78 H330 M80 40 C100 40 100 18 120 18 H240 M180 78 C200 78 200 116 220 116 H310 M180 78 C200 78 200 97 220 97 H280" />
     <path class="s-bg" d="M252 116 C270 116 270 144 288 144 H312" />
     <circle class="ac" cx="80" cy="40" r="5" /><circle class="ac" cx="180" cy="78" r="5" /><circle class="ac" cx="252" cy="116" r="5" />
@@ -14,5 +14,5 @@
     <text class="bg small" x="300" y="160" text-anchor="end">bug</text>
     <text class="mu small" x="10" y="164">time →</text>
   </svg>
-  <figcaption>Each line is a timeline. Each dot is a discovery. The line that ends at "bug" is the one to replay.</figcaption>
+  <figcaption>Each line is a timeline. Each dot is a discovery. A new timeline keeps the past and takes a new seed there. The line that ends at "bug" is the one to replay.</figcaption>
 </figure>

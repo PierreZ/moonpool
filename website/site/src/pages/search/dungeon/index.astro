@@ -45,7 +45,8 @@ const run = (i: number | null) => (i === null ? "never" : i === 0 ? "the first r
     <li>The treasure is on floor 10. It is the planted bug: a run that reaches it fails.</li>
   </ul>
   <p>One seed alone stays on floor 1 or 2. The explorer keeps each run that finds something new, and starts
-    new timelines from that moment.</p>
+    new timelines from that moment. A new timeline has the same past, draw for draw. At the fork it takes a new
+    seed, so its future is different.</p>
 
   <h2>See it</h2>
   <p>Each line is one timeline. The random draws go to the right, and the floors go up. The blue line is the
