@@ -10,7 +10,7 @@ The problem is called **passive suppression**, and it comes from "Swarm Testing"
 
 The fix is counterintuitive. For each run, turn **off** a random subset of features entirely. One seed is clog-only. Another is partition plus bit flip. Another is the all-off baseline. Across many seeds you reach the single-family extremes the all-on config never reaches. Will Wilson's Antithesis talks made the same point for distributed systems.
 
-[Swarm testing](../techniques/swarm/) shows it on the website: eight seeds of a small replicated register in swarm mode, the families each seed drew, and the run of each seed in your browser. No seed has every family on, and the eight together cover each one.
+[Swarm testing](../faults/swarm/) shows it on the website: eight seeds of a small replicated register in swarm mode, the families each seed drew, and the run of each seed in your browser. No seed has every family on, and the eight together cover each one.
 
 ## ChaosMode::Swarm, Surface by Surface
 

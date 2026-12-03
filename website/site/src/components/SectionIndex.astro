@@ -1,0 +1,26 @@
+---
+// The index of one of the three sections: its pages, one line each
+// (src/lib/sections.mjs), then the other two sections.
+import Doc from "../layouts/Doc.astro";
+import { url } from "../nav";
+import { SECTIONS } from "../lib/sections.mjs";
+
+interface Props { section: string }
+const section = SECTIONS.find((s) => s.key === Astro.props.section);
+if (!section) throw new Error(`${Astro.props.section} is not a section of SECTIONS`);
+const others = SECTIONS.filter((s) => s !== section);
+---
+<Doc title={section.name} kicker="moonpool" section={section.path} description={section.lede}>
+  <ol class="index-list">
+    {section.pages.map((p) => (
+      <li>
+        {p.path ? <a class="n" href={url(p.path)}>{p.name}</a> : <span class="n">{p.name} <span class="chip-status">to come</span></span>}
+        <span class="desc">{p.line}</span>
+      </li>
+    ))}
+  </ol>
+  <slot />
+  <p>Each live run is a real moonpool run, compiled to wasm, in your browser. The network, the disk and the
+    clock are simulated.</p>
+  <p>{others.map((s, i) => <>{i > 0 && " "}<a href={url(s.path)}>{s.name}</a>: {s.line}</>)}</p>
+</Doc>

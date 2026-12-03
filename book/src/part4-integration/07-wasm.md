@@ -124,7 +124,7 @@ faults, the messages, the assertion counts, the fault families of a swarm seed,
 the report and a fingerprint: a hash of the events and the count of random
 draws.
 
-The [dungeon](../exploration/) runs the explorer itself in the tab:
+The [dungeon](../bugs/exploration/) runs the explorer itself in the tab:
 two more exports, `explore(config)` and `timeline(config)`, explore one seed
 of the 10-floor dungeon of `sim-dungeon-explore` and replay one of its
 timelines with the map of each floor.

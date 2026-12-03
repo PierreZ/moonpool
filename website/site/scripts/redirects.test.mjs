@@ -21,12 +21,12 @@ test("a code block in a theme other than css-variables is reported", async () =>
 });
 
 test("each old book address must answer: chapters and redirects", () => {
-  const have = new Set(["a/b.html", "welcome.html", "print.html", "toc.html", "playground/dungeon/index.html"]);
+  const have = new Set(["a/b.html", ...Object.keys(REDIRECTS)]);
   assert.deepEqual(deadBookUrls(["a/b.md", "c.md"], (p) => have.has(p)), ["c.html"]);
-  assert.deepEqual(deadBookUrls(["a/b.md"], () => false), ["a/b.html", "welcome.html", "print.html", "toc.html", "playground/dungeon/index.html"]);
+  assert.deepEqual(deadBookUrls(["a/b.md"], () => false), ["a/b.html", ...Object.keys(REDIRECTS)]);
 });
 
 test("the links to the site in a README, as pages of dist/", () => {
-  const md = "[a](https://pierrez.github.io/moonpool/) [b](https://pierrez.github.io/moonpool/part3/x.html#h) <https://pierrez.github.io/moonpool/techniques/swarm/?seed=4> homepage = \"https://pierrez.github.io/moonpool/\" [c](https://pierrez.github.io/paros/)";
-  assert.deepEqual(siteLinks(md), ["index.html", "part3/x.html", "techniques/swarm/index.html", "index.html"]);
+  const md = "[a](https://pierrez.github.io/moonpool/) [b](https://pierrez.github.io/moonpool/part3/x.html#h) <https://pierrez.github.io/moonpool/faults/swarm/?seed=4> homepage = \"https://pierrez.github.io/moonpool/\" [c](https://pierrez.github.io/paros/)";
+  assert.deepEqual(siteLinks(md), ["index.html", "part3/x.html", "faults/swarm/index.html", "index.html"]);
 });

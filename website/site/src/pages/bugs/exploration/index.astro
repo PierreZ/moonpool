@@ -1,6 +1,6 @@
 ---
-// Timeline exploration, a section of its own (Pierre, 2026-12-03: the page
-// shows the technique, and the dungeon is its example): the frontier explorer of
+// Timeline exploration (Pierre, 2026-12-03: the page shows the technique,
+// and the dungeon is its example): the frontier explorer of
 // moonpool-explorer on the 10-floor dungeon of the exploration example, run in
 // the browser. On wasm32 there is no fork, so the explorer runs every
 // timeline in process (crates/moonpool-wasm-demo/src/explore.rs). The page
@@ -8,12 +8,18 @@
 // farthest timeline (tests/dungeon.rs writes src/runs/dungeon.json and
 // dungeon-timeline.json), then the visitor's own. public/dungeon.js draws the
 // timelines and the floor maps; it holds no simulation logic.
+//
+// The second live run is the tree of an exploration of the register with the
+// planted bug (#418 (technique pages, part 2)), recorded natively
+// (crates/moonpool-wasm-demo/tests/exploration_tree.rs,
+// src/runs/exploration.json); public/exploration.js draws it.
 import { Code } from "astro:components";
-import Doc from "../../layouts/Doc.astro";
-import { url } from "../../nav";
-import { excerpt, repoFile } from "../../lib/source.mjs";
-import tree from "../../runs/dungeon.json";
-import best from "../../runs/dungeon-timeline.json";
+import Technique from "../../../layouts/Technique.astro";
+import { url } from "../../../nav";
+import { excerpt, repoFile } from "../../../lib/source.mjs";
+import tree from "../../../runs/dungeon.json";
+import best from "../../../runs/dungeon-timeline.json";
+import register from "../../../runs/exploration.json";
 
 const dungeon = repoFile("crates/moonpool-wasm-demo/src/dungeon.rs");
 const explore = repoFile("crates/moonpool-wasm-demo/src/explore.rs");
@@ -21,12 +27,24 @@ const gate = excerpt(dungeon, "if self.game.on_key_tile() && !self.game.has_key(
 const settings = excerpt(explore, "pub fn exploration(config: &ExploreConfig) -> ExplorationConfig {", "max_recipe_len: config.depth,", 2);
 const call = excerpt(explore, "let report = dungeon()", ".run();");
 const runs = [600, 2000, 8000, 20000];
+
+const test = repoFile("crates/moonpool-wasm-demo/tests/exploration_tree.rs");
+const config = excerpt(test, "fn exploration() -> ExplorationConfig {", "max_recipe_len: 6,", 2);
+const exploreTest = excerpt(test, "fn explore(seed: u64) -> SimulationReport {", ".expect(\"the site's config is valid\")", 1);
+const bugIndex = register.nodes.findIndex((n) => n.failed);
+const bug = register.nodes[bugIndex];
 ---
-<Doc
+<Technique
   title="Timeline exploration"
   description="A run that finds something new does not end there: the explorer forks it at that moment, and each fork takes another future. A bug that needs ten rare things in a row comes into reach. The explorer runs in your browser."
-  kicker="moonpool-explorer · live"
-  section="exploration/"
+  kicker="bug finding · moonpool-explorer"
+  guide={[
+    "part5-building-on-top/01-exploration.md",
+    "part5-building-on-top/02-exploration-problem.md",
+    "part5-building-on-top/03-frontier-controller.md",
+    "part5-building-on-top/05-exemplars-continuations.md",
+    "part5-building-on-top/06-multi-seed.md",
+  ]}
 >
   <h2>The problem</h2>
   <p>A bug can need many rare things, one after the other. A new seed starts from zero each time, so it must find
@@ -125,9 +143,36 @@ const runs = [600, 2000, 8000, 20000];
   <Code theme="css-variables" lang="rust" code={settings} />
   <Code theme="css-variables" lang="rust" code={call} />
   <p>The same dungeon runs natively as <code>cargo xtask sim run dungeon</code>, with forked workers and 24,000
-    timelines. <a href={url("techniques/exploration/")}>Multiverse exploration</a> shows the same technique on
-    a replicated register, with the timeline that breaks its invariant. The chapter <a href={url("part5-building-on-top/01-exploration.html")}>exploration</a>
-    of the Guide explains it in full, and the chapter <a href={url("part5-building-on-top/05-exemplars-continuations.html")}>exemplars and
-    continuations</a> explains how the explorer picks where to fork.</p>
+    timelines.</p>
+
+  <h2>A real invariant: the register</h2>
+  <p>The treasure is a planted goal. The same explorer finds a broken invariant in the small system of the
+    site: three servers that keep one value, with a planted bug.</p>
+  <p>Seed {register.seed} of the register with the planted bug. Its root timeline passes. The explorer ran {register.nodes.length} timelines:
+    each column is one, in the order it ran, and each row is a depth. Step through them, or select one.
+    Timeline {bugIndex} forks from timeline {bug.parent} at draw {bug.fork_at} and breaks the invariant. The engine replays it from its recipe in your browser.</p>
+  <div class="breakout">
+    <div class="run">
+      <div class="run-head label"><span>the timelines of seed {register.seed}</span><span>+ discovery · ✗ bug · ○ nothing new</span></div>
+      <div class="tree-wrap"><svg id="tree-svg" class="tree" role="img" aria-label="The tree of the exploration"></svg></div>
+      <div class="switches">
+        <button class="btn small" type="button" id="tree-step">Next timeline</button>
+        <button class="btn small" type="button" id="tree-all">All</button>
+        <button class="btn small" type="button" id="tree-bug">The bug</button>
+        <button class="btn small" type="button" id="tree-root">The root</button>
+      </div>
+      <div class="tree-info" id="tree-info" aria-live="polite"></div>
+    </div>
+    <section class="run run-under" id="run" aria-label="A timeline in the player"></section>
+    <noscript><p>The live run needs JavaScript.</p></noscript>
+  </div>
+  <script is:inline type="application/json" id="tree" set:html={JSON.stringify(register).replace(/</g, "\\u003c")} />
+
+  <p>The settings of this exploration, and the test that records its tree:</p>
+  <Code theme="css-variables" lang="rust" code={config} />
+  <Code theme="css-variables" lang="rust" code={exploreTest} />
+  <p>The report gives each bug as a <code>BugRecipe</code>. <code>replay_timeline(seed, recipe)</code> runs
+    that one timeline again.</p>
+  <script is:inline type="module" src={url("exploration.js")}></script>
   <script is:inline type="module" src={url("dungeon.js")}></script>
-</Doc>
+</Technique>

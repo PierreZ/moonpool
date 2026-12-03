@@ -230,6 +230,8 @@ pre {
 .home .term { margin: 0; }
 .home .panel-body > .term + .term { margin-top: 12px; }
 .index-list .n { font-weight: 400; }
+.section-head { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 18px 0 0; font-weight: 400; }
+.section-head span { color: var(--muted); text-transform: none; letter-spacing: 0; }
 
 /* The live run: a terminal frame, its seed in the title bar. */
 .run { border: 1px solid var(--rule-strong); background: var(--panel); }
@@ -492,7 +494,7 @@ body.bare .main { padding: 0; max-width: none; }
   .frame-table th:last-child { display: none; }
 }
 
-/* The timeline exploration page (/exploration/, public/dungeon.js). */
+/* The timeline exploration page (/bugs/exploration/, public/dungeon.js). */
 .dg-config input[inputmode] { width: 15ch; height: 28px; padding: 0 6px; border: 1px solid var(--rule-strong); border-radius: 0; background: var(--bg); color: var(--fg); font: inherit; }
 .dg-strip { margin: 0; border-width: 1px 0; }
 .dg-chart-wrap { padding: 8px 0 0; border-bottom: 1px solid var(--rule); }

@@ -4,7 +4,7 @@
 
 A simulation catches a process in a bad state. We have two choices: stop the run, or record the fact and keep going. Traditional tests stop. Moonpool records and continues.
 
-[Assertions that must fire](../techniques/assertions/) shows the accounting on the website: the checks of a small replicated register turn green seed after seed, and the run stops when the coverage is stable. With one fault family off, one check can never fire, and the run fails.
+[Assertions that must fire](../bugs/assertions/) shows the accounting on the website: the checks of a small replicated register turn green seed after seed, and the run stops when the coverage is stable. With one fault family off, one check can never fire, and the run fails.
 
 ## Why Assertions Never Crash
 

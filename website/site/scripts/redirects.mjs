@@ -20,9 +20,15 @@ const SITE = "https://pierrez.github.io/moonpool/";
 const BASE = "/moonpool/";
 const dist = fileURLToPath(new URL("../dist/", import.meta.url));
 
-// The page of the explorer on the dungeon started under the playground
-// (#578) and is the Exploration section now: its first address goes there.
-export const REDIRECTS = { "welcome.html": "", "print.html": "guide/", "toc.html": "guide/", "playground/dungeon/index.html": "exploration/" };
+// The pages of the three sections (src/lib/sections.mjs) were one list
+// under /techniques/, and the explorer on the dungeon started under the
+// playground (#578): each first address goes to the page it is now.
+export const REDIRECTS = {
+  "welcome.html": "", "print.html": "guide/", "toc.html": "guide/",
+  "playground/dungeon/index.html": "bugs/exploration/",
+  "techniques/index.html": "faults/",
+  "techniques/determinism/index.html": "simulation/determinism/", "techniques/same-code/index.html": "simulation/same-code/", "techniques/network/index.html": "faults/network/", "techniques/storage/index.html": "faults/storage/", "techniques/reboots/index.html": "faults/reboots/", "techniques/swarm/index.html": "faults/swarm/", "techniques/assertions/index.html": "bugs/assertions/", "techniques/debugging/index.html": "bugs/replay/", "techniques/exploration/index.html": "bugs/exploration/",
+};
 
 // The script keeps the query and the fragment of the old address (a link to
 // one exploration is `?seed=..&runs=..`); the meta tag is for a browser
