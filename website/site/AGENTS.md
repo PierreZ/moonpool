@@ -137,7 +137,7 @@ tells the story of the page.
   `scripts/sync-shared.mjs` copies `website/shared/` to `public/shared/` and
   `book/src/images/` to `public/images/` at build. `src/styles/site.css` holds
   the layout and prose only.
-- Flat: 1px rules, no shadow, no gradient, no radius. Mono labels in capitals,
+- Flat: 1px rules, no soft shadow (a main button has the hard 2px offset of the shared `base.css`), no gradient, no radius. Mono labels in capitals,
   cards, drawings in a 1px frame.
 - The page takes the colours of the logo: navy, cream, and the blue of its
   Earth as the accent (Pierre, 2026-12-03). One colour, one meaning: blue is

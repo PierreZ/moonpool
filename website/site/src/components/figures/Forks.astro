@@ -19,7 +19,7 @@ const bug = tree.bug === null ? null : tree.lines[tree.bug];
       <li>Random draw {p.forkAt}{p.cause && <>: <q>{p.cause}</q></>}. A new timeline starts here with seed <code>{p.seed}</code>.{p.failed && <strong> It has the bug.</strong>}</li>
     ))}
   </ol>
-  <p class="forks-recipe" data-forks-recipe hidden={!bug}>The timeline of the bug, as text: <code data-forks-text>{bug?.recipe}</code></p>
+  <p class="forks-recipe" data-forks-recipe hidden={!bug}>The timeline of the bug, as text: <code data-forks-text>{bug?.recipe}</code>. In this text, the count of draws starts again at each fork.</p>
   <p class="forks-acts">
     <button class="btn small" type="button" data-forks-play hidden>▶ Replay the bug</button>
     <button class="btn small" type="button" data-forks-next hidden>Explore another seed</button>

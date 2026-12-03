@@ -243,3 +243,16 @@ test("each script of the pages parses", async () => {
   assert.ok(scripts.includes("dungeon.js") && scripts.includes("forks.js"), scripts.join(" "));
   for (const f of scripts) execFileSync(process.execPath, ["--check", fileURLToPath(new URL(f, dir))], { stdio: "pipe" });
 });
+
+test("each assertion of the report of the quick start is in the code", async () => {
+  // The report is one run of the doc test, saved by hand: a message that
+  // leaves the code must fail here, so the sample is run again.
+  const { readdirSync } = await import("node:fs");
+  const root = new URL("../../../../", import.meta.url);
+  const report = readFileSync(new URL("website/site/src/samples/quick-start-report.txt", root), "utf8");
+  const names = [...report.matchAll(/^\s+✓\s+\w+\s+"([^"]+)"/gm)].map((m) => m[1].replace(/\.\.\.$/, ""));
+  assert.ok(names.length >= 4, names.join(" | "));
+  const walk = (dir) => readdirSync(new URL(dir, root), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(`${dir}${e.name}/`) : e.name.endsWith(".rs") ? [readFileSync(new URL(dir + e.name, root), "utf8")] : []));
+  const code = [...walk("crates/moonpool/src/"), ...walk("crates/moonpool-sim/src/")].join("\n");
+  for (const name of names) assert.ok(code.includes(name), `"${name}" of the report is not in the code`);
+});

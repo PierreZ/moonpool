@@ -29,7 +29,8 @@ ${call
 const version = workspaceVersion();
 const report = readFileSync(ROOT + "website/site/src/samples/quick-start-report.txt", "utf8").trimEnd();
 const base = url();
-const first = bookChapters()[0];
+// The first chapter for a person: the guide for AI agents is not it.
+const first = bookChapters().find((c) => !c.file.endsWith("llms.md"));
 ---
 <Doc
   title="Quick start"
@@ -53,8 +54,8 @@ const first = bookChapters()[0];
 
   <h2 id="run-it">3. Run it</h2>
   <Code theme="css-variables" lang="sh" code="cargo test --test chaos -- --nocapture" />
-  <p>Ten seeds run in milliseconds of wall time. Each seed simulates a few seconds: the clock jumps to the
-    next event, so no test waits.</p>
+  <p>The ten seeds end at once. Each seed simulates seconds: the clock jumps to the next event, so no test
+    waits.</p>
 
   <h2 id="read-the-report">4. Read the report</h2>
   <p><code>report.eprint()</code> writes the report to stderr. This is one real run. The seeds and the wall
