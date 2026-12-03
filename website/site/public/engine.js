@@ -76,6 +76,15 @@ export function runFind(config) {
   return ask("find", config);
 }
 
+/**
+ * Explore one seed of the transfer (`forks` of the engine,
+ * crates/moonpool-wasm-demo/src/forks.rs): resolves to `{ run, ms }`, where
+ * `run` is the tree of its timelines.
+ */
+export function runForks(config) {
+  return ask("forks", config);
+}
+
 /** Replay one timeline of the dungeon with its floor maps: `{ run, ms }`. */
 export function runTimeline(config) {
   return ask("timeline", config);

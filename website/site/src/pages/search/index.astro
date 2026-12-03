@@ -4,7 +4,7 @@
 // file that CI compiles.
 import { Code } from "astro:components";
 import Lesson from "../../layouts/Lesson.astro";
-import Tree from "../../components/figures/Tree.astro";
+import Forks from "../../components/figures/Forks.astro";
 import { url } from "../../nav";
 import { excerpt, lineWith, moonpoolDocTest, repoFile } from "../../lib/source.mjs";
 
@@ -44,7 +44,7 @@ const swarm = lineWith(moonpoolDocTest(), "ChaosMode::Swarm");
       <h2>Start again from each discovery.</h2>
       <p>When a run reaches something new, moonpool keeps that moment and starts new timelines from it: the same
         past, then a new seed. The timeline that finds the bug is one short line of text: paste it to get the bug again.</p>
-      <Tree />
+      <Forks />
       <p><a class="btn" href={url("search/dungeon/")}>Watch it on a dungeon →</a></p>
     </li>
   </ol>

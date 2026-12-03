@@ -6,9 +6,9 @@
 // "find" or "timeline").
 // Out: { id, json, ms } or { id, error }; during an "explore", also
 // { id, progress: { runs, floor } }.
-import init, { coverage, explore, find, run, timeline } from "./wasm-demo/pkg/moonpool_wasm_demo.js";
+import init, { coverage, explore, find, forks, run, timeline } from "./wasm-demo/pkg/moonpool_wasm_demo.js";
 
-const OPS = { run, coverage, explore, find, timeline };
+const OPS = { run, coverage, explore, find, forks, timeline };
 let current = 0;
 // The engine calls it during an exploration (crates/moonpool-wasm-demo/src/lib.rs).
 globalThis.dungeonProgress = (runs, floor) => self.postMessage({ id: current, progress: { runs, floor } });

@@ -64,6 +64,16 @@ wasm32-unknown-unknown` then `wasm-bindgen` to generate the JS glue.
   then the scenario changed, and the fault leaves the list or the scenario
   gets it back. A family is in the list only when the simulator records
   its strike as an event.
+- `forks` (`src/forks.rs`, wasm export `forks`) runs the explorer on the
+  transfer with the planted bug, in process, and returns the tree of its
+  timelines for one seed: each line with its recipe, its parent, the draw of
+  its fork, the discovery of its parent there (`cause`, only when one discovery is at that draw), and `bug`, the first line that fails when its parent did not
+  (never when the root fails). With `search` in the config it explores the
+  next seeds and stops at the first one that tells the story of the page:
+  the first run passes and the bug is two forks deep or more.
+  `tests/forks.rs` checks, for any seed, that the engine runs each line
+  again from its recipe with the same end (fails or passes), and writes
+  `website/site/src/runs/forks.json`.
 - `--bin sim-transfer` is the same system as an example simulation
   (`cargo xtask sim run transfer`, with `check_determinism`).
 - A config can narrow the chaos: `network_faults` and `storage_faults` keep

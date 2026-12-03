@@ -132,6 +132,13 @@ pub fn install_secure_random(random: &'static dyn SecureRandom) -> bool {
     SECURE_RANDOM.set(random).is_ok()
 }
 
+// rustls 0.23.48 deprecates the ring provider because ring has no
+// post-quantum key exchange. The one other provider of rustls is aws-lc-rs,
+// which needs a C toolchain: a change of dependency, not a fix of a lint.
+#[expect(
+    deprecated,
+    reason = "the ring provider is the TLS backend of this crate until it moves to another one"
+)]
 fn provider() -> Arc<CryptoProvider> {
     let mut provider = ring::default_provider();
     if let Some(random) = SECURE_RANDOM.get() {
