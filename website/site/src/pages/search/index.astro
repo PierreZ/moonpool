@@ -24,7 +24,7 @@ const swarm = lineWith(moonpoolDocTest(), "ChaosMode::Swarm");
   <ol class="beats">
     <li>
       <h2>Say what must always be true.</h2>
-      <p>A search needs a target. The bank writes one line each time it pays, the same line that you read in
+      <p>A search needs a target. The bank writes one line each time it pays: an ordinary <code>tracing</code> line, as your logs show in
         production.</p>
       <Code theme="css-variables" lang="rust" code={fact} />
       <p>An invariant reads these lines after each step of the simulation. The run that breaks the rule fails,
@@ -60,7 +60,8 @@ const swarm = lineWith(moonpoolDocTest(), "ChaosMode::Swarm");
       <p><a class="btn" href={url("search/dungeon/")}>Watch it on a dungeon →</a></p>
     </li>
   </ol>
-  <p class="more">More in the book: <a href={url("part3-building/12-assertions.html")}>assertions</a>,{" "}
+  <p class="more">More in the book: <a href={url("part3-building/17-events-and-invariants.html")}>invariants</a>,{" "}
+    <a href={url("part3-building/12-assertions.html")}>assertions</a>,{" "}
     <a href={url("part3-building/08-buggify.html")}>buggify</a>, <a href={url("part3-building/29-hints.html")}>hints</a>,{" "}
     <a href={url("part3-building/28-swarm-testing.html")}>swarm testing</a> and{" "}
     <a href={url("part5-building-on-top/01-exploration.html")}>exploration</a>.</p>

@@ -27,19 +27,20 @@ const channel = excerpt(test, "pub fn channel<P: Providers>", "ReconnectingChann
     </li>
     <li>
       <h2>The client: one channel that connects again.</h2>
-      <p>It dials at the first request, and connects again with a backoff after a loss. A tonic client takes it
-        as its transport.</p>
+      <p>It dials at the first request. After a loss, the next request dials again, and an attempt that fails
+        waits longer than the one before. A tonic client takes it as its transport.</p>
       <Code theme="css-variables" lang="rust" code={channel} />
     </li>
     <li>
       <h2>Then the faults are real.</h2>
-      <p>The keepalive pings read the simulated clock. A partition, a reboot or a slow link hits your HTTP/2
-        connections as it hits them in production, and the seed replays it.</p>
+      <p>A partition, a reboot or a slow link hits your HTTP/2 connections as it hits them in production, and
+        the seed replays it. When you turn on the keepalive, its pings read the simulated clock.</p>
     </li>
   </ol>
   <aside class="limits">
     <h2>What it does not do</h2>
-    <p>The server and the channel are HTTP/2 only. The channel does not send a request again after a loss: only
+    <p>The server and the channel of this crate are HTTP/2 only; HTTP/1 runs with the builder of hyper on the
+      same stream. A server that resets streams still reads the wall clock: hyper has no setting for it. The channel does not send a request again after a loss: only
       your code knows if that is safe. <code>tonic::transport::Channel</code> does not run in a simulation,
       because it starts its tasks on Tokio; use this channel in its place.</p>
   </aside>
