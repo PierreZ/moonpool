@@ -63,11 +63,11 @@ const onlySwarm = swarm.checks.filter(([c, n]: [string, number]) => n > 0 && mis
   <script is:inline type="application/json" id="swarm-families" set:html={JSON.stringify(families)} />
 
   <h2>The numbers</h2>
-  <p>The same seeds with every family on in each seed, and in swarm mode:</p>
-  <Numbers rows={[{ name: "all", label: "every family, each seed" }, { name: "swarm", label: "swarm: a set per seed" }]} />
-  <p>In these {swarm.seeds} seeds, swarm mode finds the planted bug in {swarm.bug_found} seeds and every
-    family at once in {every.bug_found}. Swarm mode reaches {swarm.checks_hit} of the {swarm.checks.length} coverage
-    checks, and every family at once {every.checks_hit}.{" "}
+  <p>The same seeds with the three surfaces whole in each seed, and in swarm mode:</p>
+  <Numbers rows={[{ name: "all", label: "the three surfaces, whole" }, { name: "swarm", label: "swarm: a set per seed" }]} />
+  <p>In these {swarm.seeds} seeds, swarm mode finds the planted bug in {swarm.bug_found} seeds and the whole
+    surfaces in {every.bug_found}. Swarm mode reaches {swarm.checks_hit} of the {swarm.checks.length} coverage
+    checks, and the whole surfaces {every.checks_hit}.{" "}
     {onlySwarm.length > 0 && <>Only a swarm seed reached: {onlySwarm.map(([c, n]: [string, number], i: number) => <>{i > 0 && ", "}“{c}” ({n} {n === 1 ? "seed" : "seeds"})</>)}.{" "}</>}
     {differ && "In these seeds the two modes do not reach the same checks."}</p>
   <h2>The code</h2>

@@ -21,7 +21,7 @@ export const SECTIONS = [
     name: "Faults",
     path: "faults/",
     line: "What moonpool does to your system while it runs.",
-    lede: "While your system runs, moonpool breaks the network, the disk and the processes under it. Each seed draws its own set of faults, and the same seed draws the same set again.",
+    lede: "While your system runs, moonpool breaks the network, the disk and the processes under it. The seed decides when each fault starts and where it strikes, and the same seed decides the same again.",
     pages: [
       { name: "Network faults", path: "faults/network/", line: "Cut a link, clog it, close a connection." },
       { name: "Storage faults", path: "faults/storage/", line: "What a crash does to each sector after the last sync." },

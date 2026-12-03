@@ -230,6 +230,12 @@ pre {
 .home .term { margin: 0; }
 .home .panel-body > .term + .term { margin-top: 12px; }
 .index-list .n { font-weight: 400; }
+.fault-chips { margin: 12px 0 0; }
+.fault-chips h3 { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0 0 6px; font-weight: 400; }
+.fault-chips h3 span { color: var(--muted); }
+.fault-chips ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.fault-chips li a { display: block; padding: 2px 8px; border: 1px solid var(--rule); font-family: var(--font-mono); font-size: 12px; text-decoration: none; color: var(--fg); }
+.fault-chips li a:hover, .fault-chips li a:focus-visible { border-color: var(--accent); color: var(--accent); }
 .section-head { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 18px 0 0; font-weight: 400; }
 .section-head span { color: var(--muted); text-transform: none; letter-spacing: 0; }
 
