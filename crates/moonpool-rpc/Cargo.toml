@@ -79,7 +79,8 @@ compio = { version = "0.19", default-features = false, features = ["runtime", "i
 prost = "0.14"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }
 # Test PKI for the TLS tests: certificates with explicit validity dates.
-rcgen = "0.14"
+# The same backend as the `tls-pki` feature, so a test build has no ring.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 time = "0.3"
 # Captures traces in the redaction tests.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }

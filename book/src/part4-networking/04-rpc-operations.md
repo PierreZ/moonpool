@@ -185,7 +185,11 @@ by default the IP it dialed). `RotatingCertificate::replace` and
 `TlsClient::replace_roots` rotate for new sessions. The key exchange is the
 hybrid post-quantum `X25519MLKEM768` first, then `X25519`. A session says
 what it agreed on in `PeerContext::protection`, for example
-`TLSv1_3/TLS13_AES_256_GCM_SHA384/X25519MLKEM768`.
+`TLSv1_3/TLS13_AES_256_GCM_SHA384/X25519MLKEM768`. A simulation that
+installs its random source (`install_secure_random`) offers `X25519` alone:
+aws-lc-rs makes the key shares with its own generator, and a bit flip in an
+ML-KEM key is refused or not by the value of the key, so a seed would not
+replay.
 
 **Mutual TLS.** A server asks for client certificates with
 `TlsServer::with_client_auth`: `ClientAuth::Required(roots)` refuses a client

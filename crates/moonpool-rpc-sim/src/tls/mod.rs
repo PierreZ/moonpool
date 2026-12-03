@@ -425,7 +425,10 @@ pub fn tls_campaign() -> SimulationBuilder {
 }
 
 /// TLS randomness from the simulation's random stream, so that a seed sends
-/// the same handshake bytes on every run (see
+/// a handshake of the same shape on every run: the same hello random, the
+/// same order of extensions, and the classical key exchange, whose key
+/// shares (made by aws-lc-rs, not by this source) are valid whatever a bit
+/// flip does to them (see
 /// [`install_secure_random`](moonpool_rpc::security::tls::install_secure_random)).
 #[derive(Debug)]
 struct SimSecureRandom;

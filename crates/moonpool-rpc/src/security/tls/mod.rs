@@ -6,7 +6,8 @@
 //!
 //! - **The key exchange is post-quantum first**: both sides offer the hybrid
 //!   `X25519MLKEM768`, then `X25519`. Two ends of this crate always agree on
-//!   the hybrid.
+//!   the hybrid. A deterministic simulation offers `X25519` alone (see
+//!   [`install_secure_random`]).
 //!
 //! - **The server is authenticated**: the client verifies the server's
 //!   certificate chain against its own roots and the name it expects
@@ -37,7 +38,8 @@
 //!   rotation would read the host clock); cryptographic randomness comes
 //!   from `aws-lc-rs`, never from the runtime's `RandomProvider`, so a
 //!   simulation cannot make TLS ciphertext reproducible and does not try
-//!   to.
+//!   to. It makes the sizes and the order of the handshake reproducible
+//!   ([`install_secure_random`]).
 //! - **Rotation**: [`RotatingCertificate::replace`] swaps a certificate and
 //!   key (the server's, or the client's presented one) for every later
 //!   handshake; [`TlsClient::replace_roots`] and
@@ -131,6 +133,15 @@ static SECURE_RANDOM: OnceLock<&'static dyn SecureRandom> = OnceLock::new();
 /// offset (a bit flip) has another effect on each run, and the seed does
 /// not replay. Production never calls it.
 ///
+/// With a source installed, the sessions also offer `X25519` alone, not the
+/// hybrid `X25519MLKEM768`. The key shares never come from this source:
+/// `aws-lc-rs` makes them with its own generator. Any 32 bytes are a valid
+/// `X25519` share, so a flipped bit in one always fails the handshake at
+/// the same place. A receiver checks an ML-KEM key before it uses it, and a
+/// flipped bit passes or fails that check by the value of the key: the same
+/// seed would end in an alert on one run and in a full handshake on the
+/// next.
+///
 /// Returns `false` when a source was already installed; the first stays.
 pub fn install_secure_random(random: &'static dyn SecureRandom) -> bool {
     SECURE_RANDOM.set(random).is_ok()
@@ -139,15 +150,18 @@ pub fn install_secure_random(random: &'static dyn SecureRandom) -> bool {
 /// The provider of every TLS configuration: aws-lc-rs, with the hybrid
 /// post-quantum key exchange first. The order is set here, so it does not
 /// depend on a feature of rustls that another crate of the build may turn
-/// on or leave off.
+/// on or leave off. A simulation that installed its random source gets
+/// `X25519` alone (see [`install_secure_random`]).
 fn provider() -> Arc<CryptoProvider> {
     let mut provider = aws_lc_rs::default_provider();
-    provider.kx_groups = vec![
-        aws_lc_rs::kx_group::X25519MLKEM768,
-        aws_lc_rs::kx_group::X25519,
-    ];
     if let Some(random) = SECURE_RANDOM.get() {
         provider.secure_random = *random;
+        provider.kx_groups = vec![aws_lc_rs::kx_group::X25519];
+    } else {
+        provider.kx_groups = vec![
+            aws_lc_rs::kx_group::X25519MLKEM768,
+            aws_lc_rs::kx_group::X25519,
+        ];
     }
     Arc::new(provider)
 }
