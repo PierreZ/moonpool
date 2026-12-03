@@ -2,13 +2,13 @@
 // moonpool simulation compiled to wasm (crates/moonpool-wasm-demo, staged by
 // scripts/build-wasm-demo.sh). A run blocks this thread, not the page.
 //
-// In: { id, config, op } (op "run", the default, "coverage", "explore" or
-// "timeline").
+// In: { id, config, op } (op "run", the default, "coverage", "explore",
+// "find" or "timeline").
 // Out: { id, json, ms } or { id, error }; during an "explore", also
 // { id, progress: { runs, floor } }.
-import init, { coverage, explore, run, timeline } from "./wasm-demo/pkg/moonpool_wasm_demo.js";
+import init, { coverage, explore, find, run, timeline } from "./wasm-demo/pkg/moonpool_wasm_demo.js";
 
-const OPS = { run, coverage, explore, timeline };
+const OPS = { run, coverage, explore, find, timeline };
 let current = 0;
 // The engine calls it during an exploration (crates/moonpool-wasm-demo/src/lib.rs).
 globalThis.dungeonProgress = (runs, floor) => self.postMessage({ id: current, progress: { runs, floor } });

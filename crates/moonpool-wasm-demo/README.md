@@ -65,6 +65,14 @@ fired and `plateau` seeds in a row hit nothing new, as `UntilCoverageStable`
 does, or at `max_seeds`, with the checks still missing. With the `bit_flip`
 family off, "the bank drops a damaged frame" can never fire.
 
+## A fault that strikes
+
+`find(&FindConfig)` (and `find_json`, exported to wasm as `find`) runs the
+seeds of the transfer with one fault family on, until the simulator records
+that the fault struck, or until `max_seeds`. It returns the count of the
+seeds and the first run with the fault. `strike::STRIKES` lists the faults
+that the transfer can show. The fault catalogue of the site uses it.
+
 ## Run it
 
 ```sh

@@ -41,6 +41,9 @@
 //! [`explore`] runs the frontier explorer on it, in process: on `wasm32`
 //! there is no fork, so every timeline runs in the tab, one after the other.
 //!
+//! [`strike::find`] runs seeds with one fault family on until the fault
+//! strikes: the fault catalogue of the site shows that run.
+//!
 //! # Feature flags
 //!
 //! None. The crate depends on `moonpool-sim` with `default-features =
@@ -52,6 +55,7 @@ pub mod coverage;
 pub mod dungeon;
 pub mod engine;
 pub mod explore;
+pub mod strike;
 pub mod transfer;
 
 pub use engine::{ChaosSet, RunConfig, run, run_json};
@@ -78,6 +82,16 @@ pub fn run_wasm(config: &str) -> String {
 pub fn coverage_wasm(config: &str) -> String {
     console_error_panic_hook::set_once();
     coverage::coverage_json(config)
+}
+
+/// JavaScript entry point exported as `find(config)` on wasm: a
+/// [`strike::FindConfig`] as JSON in, the [`strike::Found`] as JSON out.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(js_name = find)]
+#[must_use]
+pub fn find_wasm(config: &str) -> String {
+    console_error_panic_hook::set_once();
+    strike::find_json(config)
 }
 
 /// JavaScript entry point exported as `explore(config)` on wasm: an
