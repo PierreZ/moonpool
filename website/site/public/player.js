@@ -442,7 +442,7 @@ export class Player {
       const y = Y.get(e.source);
       const x = X(e.time_ms);
       if (i === this.broken) return;
-      g.append(svg("text", { ...font, "font-size": 12, x, y: y + 16, fill: v("accent"), "text-anchor": "middle" }, "✓"));
+      g.append(svg("text", { ...font, "font-size": 12, x, y: y + 16, fill: v("pass"), "text-anchor": "middle" }, "✓"));
     });
     if (shown(this.broken)) {
       const e = run.events[this.broken];

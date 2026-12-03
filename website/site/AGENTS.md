@@ -166,8 +166,10 @@ back to the page.
 - Flat: 1px rules, no shadow, no gradient, no radius. Mono labels in capitals,
   numbered panels (`src/components/Panel.astro`), a strip of key figures,
   status chips, box-drawing diagrams.
-- One colour, one meaning: green is the accent and "passed", amber an injected
-  fault, red a failed assertion or a dead process, cyan simulated time. A mark
+- The page takes the colours of the logo: navy, cream, and the blue of its
+  Earth as the accent (Pierre, 2026-12-03). One colour, one meaning: blue is
+  the accent, green "passed" (`--pass`), amber an injected fault, red a failed
+  assertion or a dead process, violet simulated time. A mark
   never uses colour alone: it also has a glyph or a label. Each text colour
   has 4.5:1 or more on the page and on a panel (`npm test` checks it).
 - A few terminal details: a `$` prompt before the kicker, a block cursor after
