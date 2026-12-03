@@ -1,0 +1,95 @@
+---
+// The dungeon (Pierre's ask, 2026-12-03): the frontier explorer of
+// moonpool-explorer on the 10-floor dungeon of the exploration example, run in
+// the browser. On wasm32 there is no fork, so the explorer runs every
+// timeline in process (crates/moonpool-wasm-demo/src/explore.rs). The page
+// shows a recorded exploration first (tests/dungeon.rs writes
+// src/runs/dungeon.json), then the visitor's own. public/dungeon.js draws the
+// timelines and the floor maps; it holds no simulation logic.
+import { Code } from "astro:components";
+import Doc from "../../../layouts/Doc.astro";
+import { url } from "../../../nav";
+import { excerpt, repoFile } from "../../../lib/source.mjs";
+import tree from "../../../runs/dungeon.json";
+
+const dungeon = repoFile("crates/moonpool-wasm-demo/src/dungeon.rs");
+const explore = repoFile("crates/moonpool-wasm-demo/src/explore.rs");
+const gate = excerpt(dungeon, "if self.game.on_key_tile() && !self.game.has_key() {", "moonpool_sim::assert_sometimes!(true, KEY_FOUND_MSGS[lvl]);", 3);
+const settings = excerpt(explore, "pub fn exploration(config: &ExploreConfig) -> ExplorationConfig {", "max_recipe_len: config.depth,", 2);
+const call = excerpt(explore, "let report = dungeon()", ".run();");
+const runs = [600, 2000, 8000, 20000];
+---
+<Doc
+  title="Dungeon"
+  description="A 10-floor dungeon with a hidden key on each floor. The explorer forks the timelines that find something new, and climbs. It runs in your browser."
+  kicker="playground · exploration"
+  section="playground/"
+>
+  <p>The dungeon of the <code>sim-dungeon-explore</code> example. A player walks at random. On each floor, a
+    key is hidden in one room: on the key tile, the player finds it with a chance of 2 in 100. The stairs go
+    down only with the key. Monsters hit the player, and five hits end the run. The treasure on floor 10 is the
+    planted bug: a run that reaches it fails.</p>
+  <p>One seed alone stays on floor 1 or 2: the chance to find nine keys in one run is near zero. The
+    explorer forks a run at each new discovery (a key, a floor, a new room) and gives the children new random
+    numbers from that moment. The children that find more fork again. Each line below is one timeline.</p>
+  <div class="breakout">
+    <form class="run dg" id="dg-form" aria-label="The exploration">
+      <div class="run-head label"><span>the exploration</span><span id="dg-share"></span></div>
+      <div class="switches dg-config">
+        <label>seed <input id="dg-seed" inputmode="numeric" pattern="[0-9]*" maxlength="15" autocomplete="off" /></label>
+        <button class="btn small" type="button" id="dg-random">Random seed</button>
+        <label>timelines <select id="dg-runs">{runs.map((n) => <option value={n}>{n.toLocaleString("en")}</option>)}</select></label>
+        <button class="btn primary small" type="submit" id="dg-go">▶ Explore</button>
+      </div>
+      <div class="strip dg-strip" id="dg-strip" aria-live="polite"></div>
+      <div class="dg-chart-wrap">
+        <canvas id="dg-chart" class="dg-chart" role="img" aria-label="The timelines of the exploration: draws to the right, floors up"></canvas>
+      </div>
+      <div class="switches dg-scrub">
+        <button class="btn small" type="button" id="dg-play">▶ Replay the search</button>
+        <label class="dg-range">after <input type="range" id="dg-shown" min="1" value="1" /> <span id="dg-shown-n"></span></label>
+      </div>
+      <div class="switches">
+        <span class="label">select</span>
+        <button class="btn small" type="button" id="dg-root">The root</button>
+        <button class="btn small" type="button" id="dg-deep">The deepest</button>
+        <button class="btn small" type="button" id="dg-bug">The treasure</button>
+        <span class="dg-key label"><i class="k-floor"></i> floor <i class="k-key"></i> key <i class="k-dead"></i> dead <i class="k-bug"></i> treasure</span>
+      </div>
+      <p class="run-out" id="dg-info" aria-live="polite"></p>
+    </form>
+    <section class="run run-under dg-map" aria-label="The floors of the selected timeline">
+      <div class="run-head label"><span id="dg-map-title">the floors of a timeline</span><span id="dg-map-steps"></span></div>
+      <div class="switches" id="dg-floors"></div>
+      <div class="dg-grid-wrap"><canvas id="dg-grid" class="dg-grid" role="img" aria-label="The map of the floor with the path of the player"></canvas></div>
+      <div class="switches dg-walk">
+        <button class="btn small" type="button" id="dg-walk">▶ Walk</button>
+        <label class="dg-range">step <input type="range" id="dg-step" min="0" value="0" /> <span id="dg-step-n"></span></label>
+      </div>
+      <p class="run-out" id="dg-map-out"></p>
+    </section>
+    <noscript><p>The dungeon needs JavaScript.</p></noscript>
+  </div>
+  <script is:inline type="application/json" id="dg-tree" set:html={JSON.stringify(tree).replace(/</g, "\\u003c")} />
+
+  <h2>How to read it</h2>
+  <p>Right is the random stream: the number of random draws since the seed. Up is the floor. A line is one
+    timeline. A child line leaves its parent at the draw where the parent made a discovery: up to there, it is
+    the same run, then it takes other random numbers. Select a line to see its floors and the path of the
+    player, replayed in your browser from the recipe of the timeline.</p>
+
+  <h2>The code</h2>
+  <p>The rare thing is a plain <code>assert_sometimes!</code> behind a 2% chance. The explorer sees the first
+    time each assertion passes, on each floor, and forks there:</p>
+  <Code theme="css-variables" lang="rust" code={gate} />
+  <p>The explorer of this page. <code>workers: 0</code> runs each timeline in the process, one after the
+    other. It is the mode the explorer has where there is no <code>fork</code>, as in a browser tab, and the
+    tree is the same each time:</p>
+  <Code theme="css-variables" lang="rust" code={settings} />
+  <Code theme="css-variables" lang="rust" code={call} />
+  <p>The same dungeon runs natively as <code>cargo xtask sim run dungeon</code>, with forked workers and 24,000
+    timelines. See <a href={url("techniques/exploration/")}>multiverse exploration</a> for the technique, and
+    the chapter <a href={url("part5-building-on-top/05-exemplars-continuations.html")}>exemplars and
+    continuations</a> for how the explorer picks where to fork.</p>
+  <script is:inline type="module" src={url("dungeon.js")}></script>
+</Doc>

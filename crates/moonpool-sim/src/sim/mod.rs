@@ -43,7 +43,7 @@ pub use events::{
 pub use rng::{
     DeterminismViolation, begin_determinism_check, begin_determinism_record, clear_rng_breakpoints,
     clear_swarm_op_mask, current_sim_seed, draw_swarm_op_mask, finish_determinism_check,
-    install_select_offset, reset_rng_call_count, reset_sim_rng, rng_call_count,
+    install_select_offset, reset_rng_call_count, reset_sim_rng, rng_call_count, rng_draws,
     set_rng_breakpoints, set_sim_seed, sim_random, sim_random_bool, sim_random_f64,
     sim_random_range, sim_random_range_or_default, stop_determinism_canary, swarm_op_enabled,
     uninstall_select_offset,

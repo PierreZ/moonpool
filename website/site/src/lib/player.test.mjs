@@ -213,3 +213,41 @@ test("the report marks a broken always assertion, never a sometimes one", () => 
   assert.deepEqual(broken, ["a read returns the last committed write"]);
   assert.ok(model.assertionRows(home).every((r) => !r.failed));
 });
+
+// The dungeon page (public/dungeon.js), on its recorded exploration.
+const dungeon = load("dungeon");
+
+test("the recipe of a dungeon timeline is the forks of its ancestors, then its own", () => {
+  assert.equal(model.dungeonRecipe(dungeon.nodes, 0), "");
+  dungeon.nodes.forEach((n, i) => {
+    if (i === 0) return;
+    const parent = model.dungeonRecipe(dungeon.nodes, n.parent);
+    assert.equal(model.dungeonRecipe(dungeon.nodes, i), parent ? parent + " -> " + n.fork : n.fork);
+    const chain = model.dungeonChain(dungeon.nodes, i);
+    assert.equal(chain[0], 0);
+    assert.equal(chain.at(-1), i);
+    assert.equal(chain.length - 1, model.dungeonRecipe(dungeon.nodes, i).split(" -> ").length);
+  });
+});
+
+test("a dungeon timeline starts on the floor of its parent at the fork", () => {
+  for (const n of dungeon.nodes.slice(1)) {
+    const parent = dungeon.nodes[n.parent];
+    assert.equal(model.dungeonFloorAt(n.journey, n.fork_at), model.dungeonFloorAt(parent.journey, n.fork_at));
+  }
+  assert.equal(model.dungeonFloorAt(dungeon.nodes[0].journey, 0), 1);
+});
+
+test("the figures of an exploration name its deepest timeline", () => {
+  const f = model.dungeonFigures(dungeon);
+  assert.equal(f.timelines, dungeon.config.runs);
+  assert.equal(f.floor, Math.max(...dungeon.nodes.map((n) => n.journey.floor)));
+  assert.equal(dungeon.nodes[f.deepest].journey.floor, f.floor);
+  assert.ok(f.floor >= f.rootFloor);
+});
+
+test("the dungeon config comes from the address, with defaults", () => {
+  const d = { seed: 1, runs: 2000, choices: [600, 2000] };
+  assert.deepEqual(model.dungeonConfig("?seed=42&runs=600", d), { seed: 42, runs: 600 });
+  assert.deepEqual(model.dungeonConfig("?seed=x&runs=7", d), { seed: 1, runs: 2000 });
+});

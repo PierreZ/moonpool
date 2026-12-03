@@ -39,8 +39,10 @@ const bug = tree.nodes[bugIndex];
     explorer forks it there: the children replay the run up to the discovery, then each takes another
     future. A productive child forks again; a child with nothing new ends its branch. A failing child is a
     bug, with the recipe that replays it.</p>
-  <p><code>moonpool-explorer</code> forks processes and shares memory between them, so it does not run in a
-    browser. A Rust test ran this exploration and recorded its tree.</p>
+  <p><code>moonpool-explorer</code> forks processes and shares memory between them. Where there is no fork, it
+    runs each timeline in the process, one after the other. A Rust test ran this exploration and recorded its
+    tree. <a href={url("playground/dungeon/")}>The dungeon</a> runs the explorer in your browser, on a game of
+    10 floors.</p>
 
   <h2>The live run</h2>
   <p>Seed {tree.seed} of the register with the planted bug. Its root timeline passes. The explorer ran {tree.nodes.length} timelines:

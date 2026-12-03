@@ -51,13 +51,18 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 #[cfg(unix)]
 use std::panic::AssertUnwindSafe;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use crate::journal::{self, DiscoveryEvent};
 use crate::replay::Recipe;
 #[cfg(unix)]
+use crate::worker;
+#[cfg(unix)]
+use crate::worker::SlotPool;
+#[cfg(unix)]
 use crate::worker::WorkerExit;
-use crate::worker::{self, SlotPool};
 
 /// Maximum distinct semantic states tracked for continuation scheduling.
 const MAX_TRACKED_STATES: usize = 512;
@@ -85,13 +90,16 @@ pub const DEFAULT_WORKER_TIMEOUT: Duration = Duration::from_mins(5);
 /// Polls of a busy worker pool that only yield before the controller starts
 /// sleeping between polls: short timelines finish within the yield phase, so
 /// the common case pays no sleep latency.
+#[cfg(unix)]
 const SPIN_POLLS: u32 = 2048;
 
 /// First sleep between polls once [`SPIN_POLLS`] ran out; each further
 /// empty poll doubles it, up to [`MAX_POLL_SLEEP`].
+#[cfg(unix)]
 const MIN_POLL_SLEEP: Duration = Duration::from_micros(10);
 
 /// Longest sleep between polls: a long timeline is noticed within this.
+#[cfg(unix)]
 const MAX_POLL_SLEEP: Duration = Duration::from_millis(1);
 
 /// Configuration for frontier-based exploration.
@@ -240,11 +248,13 @@ pub struct Explorer {
     timelines: Vec<TimelineRecord>,
     record: bool,
 
-    // --- worker pool (None = in-process mode) ---
+    // --- worker pool (None = in-process mode; never on a target without fork) ---
+    #[cfg(unix)]
     slots: Option<SlotPool>,
     /// Live workers: result slot, job, and when the worker was forked.
     #[cfg(unix)]
     active: BTreeMap<libc::pid_t, (usize, ExploreJob, Instant)>,
+    #[cfg(unix)]
     free_slots: Vec<usize>,
     /// Wall-clock ceiling for one worker (see [`DEFAULT_WORKER_TIMEOUT`]).
     worker_timeout: Duration,
@@ -260,12 +270,11 @@ impl Drop for Explorer {
     /// A forked worker has a copy of the controller, with the pids of its
     /// siblings. It did not fork them, so it must not kill or reap them.
     fn drop(&mut self) {
-        if worker::explorer_is_child() {
-            return;
-        }
         #[cfg(unix)]
-        for (pid, _) in std::mem::take(&mut self.active) {
-            let _ = worker::kill_worker(pid);
+        if !worker::explorer_is_child() {
+            for (pid, _) in std::mem::take(&mut self.active) {
+                let _ = worker::kill_worker(pid);
+            }
         }
     }
 }
@@ -284,15 +293,16 @@ impl Explorer {
         journal::install_hooks();
         crate::sancov::init_sancov_shared()?;
 
-        let workers = if cfg!(unix) { config.workers } else { 0 };
-        let slots = if workers > 0 {
-            crate::sancov::init_sancov_pool(workers);
-            Some(SlotPool::new(workers)?)
+        #[cfg(unix)]
+        let slots = if config.workers > 0 {
+            crate::sancov::init_sancov_pool(config.workers);
+            Some(SlotPool::new(config.workers)?)
         } else {
             None
         };
         // Reversed so `pop()` hands out slot 0 first (deterministic order).
-        let free_slots = (0..workers).rev().collect();
+        #[cfg(unix)]
+        let free_slots = (0..config.workers).rev().collect();
 
         Ok(Self {
             config,
@@ -306,9 +316,11 @@ impl Explorer {
             bug_recipes: Vec::new(),
             timelines: Vec::new(),
             record: false,
+            #[cfg(unix)]
             slots,
             #[cfg(unix)]
             active: BTreeMap::new(),
+            #[cfg(unix)]
             free_slots,
             worker_timeout: DEFAULT_WORKER_TIMEOUT,
         })
@@ -390,7 +402,7 @@ impl Explorer {
                 }
                 continue;
             }
-            if self.slots.is_some() && self.free_slots.is_empty() {
+            if self.pool_is_full() {
                 self.reap_one_and_process();
                 continue;
             }
@@ -427,6 +439,13 @@ impl Explorer {
     // Job execution
     // -----------------------------------------------------------------
 
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unused_self,
+            reason = "the worker pool exists only on unix (fork); without it the method is trivial"
+        )
+    )]
     fn has_active_workers(&self) -> bool {
         #[cfg(unix)]
         {
@@ -438,13 +457,39 @@ impl Explorer {
         }
     }
 
+    /// Whether every worker of the pool is busy (never in in-process mode).
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unused_self,
+            reason = "the worker pool exists only on unix (fork); without it the method is trivial"
+        )
+    )]
+    fn pool_is_full(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.slots.is_some() && self.free_slots.is_empty()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::needless_pass_by_value,
+            reason = "the worker pool exists only on unix (fork); without it the method is trivial"
+        )
+    )]
     fn run_job(&mut self, job: ExploreJob, run_one: &mut impl FnMut(&ExploreJob) -> bool) {
-        if self.slots.is_none() {
-            self.run_job_in_process(&job, run_one);
+        #[cfg(unix)]
+        if self.slots.is_some() {
+            self.spawn_worker(job, run_one);
             return;
         }
-        #[cfg(unix)]
-        self.spawn_worker(job, run_one);
+        self.run_job_in_process(&job, run_one);
     }
 
     /// In-process execution (workers == 0): sequential and fully deterministic.
@@ -530,6 +575,13 @@ impl Explorer {
     /// Polls the workers this controller forked, by pid and without blocking
     /// (never `waitpid(-1)`, which would reap an embedding harness's own
     /// children), and kills any worker past the wall-clock ceiling.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unused_self,
+            reason = "the worker pool exists only on unix (fork); without it the method is trivial"
+        )
+    )]
     fn reap_one_and_process(&mut self) {
         #[cfg(unix)]
         {

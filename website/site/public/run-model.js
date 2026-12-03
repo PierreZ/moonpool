@@ -386,3 +386,63 @@ export function assertionRows(run) {
   const must = (k) => k.endsWith("always") || k === "unreachable";
   return run.assertions.map((a) => ({ ...a, failed: a.fails > 0 && must(a.kind) }));
 }
+
+/**
+ * The recipe of a timeline of the dungeon page (src/runs/dungeon.json): the
+ * forks of its ancestors, then its own, as moonpool writes a recipe
+ * (`"count@seed -> count@seed"`). The root has the empty recipe.
+ */
+export function dungeonRecipe(nodes, i) {
+  const forks = [];
+  for (let n = nodes[i]; n && n.fork !== null; n = nodes[n.parent]) forks.push(n.fork);
+  return forks.reverse().join(" -> ");
+}
+
+/** The ancestors of a timeline and itself, from the root. */
+export function dungeonChain(nodes, i) {
+  const chain = [];
+  for (let k = i; k !== null && k !== undefined; k = nodes[k].parent) chain.push(k);
+  return chain.reverse();
+}
+
+/** The floor of a journey at a draw: the last `floor` mark at or before it. */
+export function dungeonFloorAt(journey, draw) {
+  let floor = 1;
+  for (const m of journey.marks) {
+    if (m.at > draw) break;
+    if (m.what === "floor") floor = m.floor;
+  }
+  return floor;
+}
+
+/**
+ * The figures of an exploration of the dungeon: timelines, the deepest floor
+ * and the first timeline that reached it, the root's floor, and the first
+ * timeline that found the treasure (or null).
+ */
+export function dungeonFigures(tree) {
+  let deepest = 0;
+  tree.nodes.forEach((n, i) => {
+    if (n.journey.floor > tree.nodes[deepest].journey.floor) deepest = i;
+  });
+  const bug = tree.nodes.findIndex((n) => n.failed);
+  return {
+    timelines: tree.nodes.length,
+    deepest,
+    floor: tree.nodes[deepest].journey.floor,
+    rootFloor: tree.nodes[0].journey.floor,
+    bug: bug < 0 ? null : bug,
+    discoveries: tree.totals.discoveries,
+  };
+}
+
+/** The dungeon page's config from the address: `seed` and `runs`. */
+export function dungeonConfig(search, defaults) {
+  const p = new URLSearchParams(search);
+  const seed = seedFrom(search);
+  const runs = Number(p.get("runs"));
+  return {
+    seed: seed === null ? defaults.seed : seed,
+    runs: defaults.choices.includes(runs) ? runs : defaults.runs,
+  };
+}

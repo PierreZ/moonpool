@@ -14,6 +14,8 @@ moonpool-sim = { path = "../moonpool-sim", version = "0.8.0" }
 moonpool-hyper = { path = "../moonpool-hyper", version = "0.8.0" }
 moonpool-prometheus = { path = "../moonpool-prometheus", version = "0.8.0" }
 moonpool-journal = { path = "../moonpool-journal", version = "0.8.0" }
+# The dungeon (src/dungeon.rs there): the site explores it in a browser.
+moonpool-wasm-demo = { path = "../moonpool-wasm-demo" }
 
 async-trait = "0.1"
 futures = "0.3"

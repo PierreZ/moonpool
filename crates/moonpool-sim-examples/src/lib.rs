@@ -89,7 +89,9 @@
 #![deny(clippy::unwrap_used)]
 
 pub mod axum_web;
-pub mod dungeon;
+/// The dungeon lives in `moonpool-wasm-demo`, so the site explores the same
+/// code in a browser.
+pub use moonpool_wasm_demo::dungeon;
 pub mod journal;
 pub mod maze;
 pub mod metrics_service;

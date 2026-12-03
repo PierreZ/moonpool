@@ -36,14 +36,21 @@
 //! - **wasm entry point.** On `wasm32`, `run(config)` is exported through
 //!   `wasm-bindgen` and installs `console_error_panic_hook`.
 //!
+//! The second scenario is the [`dungeon`] of the exploration example, and
+//! [`explore`] runs the frontier explorer on it, in process: on `wasm32`
+//! there is no fork, so every timeline runs in the tab, one after the other.
+//!
 //! # Feature flags
 //!
 //! None. The crate depends on `moonpool-sim` with `default-features =
-//! false`: no tokio providers and no fork-based exploration, which is the
-//! configuration that builds for `wasm32-unknown-unknown`.
+//! false` and the `exploration` feature: no tokio providers, and an explorer
+//! that runs in process where there is no fork. That configuration builds
+//! for `wasm32-unknown-unknown`.
 
 pub mod coverage;
+pub mod dungeon;
 pub mod engine;
+pub mod explore;
 pub mod register;
 
 pub use engine::{ChaosSet, RunConfig, run, run_json};
@@ -70,4 +77,56 @@ pub fn run_wasm(config: &str) -> String {
 pub fn coverage_wasm(config: &str) -> String {
     console_error_panic_hook::set_once();
     coverage::coverage_json(config)
+}
+
+/// JavaScript entry point exported as `explore(config)` on wasm: an
+/// [`explore::ExploreConfig`] as JSON in, the [`explore::Exploration`] tree
+/// as JSON out.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(js_name = explore)]
+#[must_use]
+pub fn explore_wasm(config: &str) -> String {
+    console_error_panic_hook::set_once();
+    explore::explore_json(config, Some(progress))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+extern "C" {
+    /// `globalThis.dungeonProgress(runs, floor)`, set by the engine worker:
+    /// it posts the progress of an exploration to the page.
+    #[wasm_bindgen(js_namespace = globalThis, js_name = dungeonProgress)]
+    fn dungeon_progress(runs: u32, floor: u32);
+}
+
+/// Tell the page every 25 timelines, and at each new floor.
+#[cfg(target_arch = "wasm32")]
+fn progress(runs: usize, journey: &dungeon::record::Journey) {
+    use std::cell::Cell;
+    thread_local! {
+        static DEEPEST: Cell<u32> = const { Cell::new(0) };
+    }
+    let deepest = DEEPEST.with(|d| {
+        if runs == 1 {
+            d.set(0);
+        }
+        let new = journey.floor > d.get();
+        d.set(d.get().max(journey.floor));
+        new.then_some(d.get())
+    });
+    if runs.is_multiple_of(25) || deepest.is_some() {
+        let floor = DEEPEST.with(Cell::get);
+        dungeon_progress(u32::try_from(runs).unwrap_or(u32::MAX), floor);
+    }
+}
+
+/// JavaScript entry point exported as `timeline(config)` on wasm: an
+/// [`explore::ExploreConfig`] with a `recipe` as JSON in, the
+/// [`explore::Timeline`] with its floor maps as JSON out.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(js_name = timeline)]
+#[must_use]
+pub fn timeline_wasm(config: &str) -> String {
+    console_error_panic_hook::set_once();
+    explore::timeline_json(config)
 }

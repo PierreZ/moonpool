@@ -270,6 +270,7 @@ thread_local! {
 
     /// MAP_SHARED pool for parallel mode (one slot per concurrent child) and
     /// its slot count. Initialized once for the bounded worker pool.
+    #[cfg(unix)]
     static SANCOV_POOL: RefCell<Option<(SharedMemory, usize)>> = const { RefCell::new(None) };
 
     /// Cumulative "ever non-zero" mask over the BSS counter array (one byte per
@@ -593,6 +594,7 @@ pub(crate) fn reset_bss_counters() {
 ///
 /// Reuses the existing pool if it has enough slots; otherwise frees and
 /// reallocates. No-op when sancov is unavailable or allocation fails.
+#[cfg(unix)]
 pub(crate) fn init_sancov_pool(slot_count: usize) {
     let Some((_, len)) = counters() else {
         return;
@@ -614,6 +616,7 @@ pub(crate) fn init_sancov_pool(slot_count: usize) {
 
 /// Pointer to pool slot `idx`, or `None` when sancov is unavailable, the
 /// pool was not allocated, or `idx` is out of range.
+#[cfg(unix)]
 fn pool_slot_ptr(idx: usize) -> Option<*mut u8> {
     SANCOV_POOL.with_borrow(|pool| {
         let (memory, slots) = pool.as_ref()?;
@@ -629,6 +632,7 @@ fn pool_slot_ptr(idx: usize) -> Option<*mut u8> {
 /// Zero one pool slot before handing it to a worker.
 ///
 /// No-op when sancov is unavailable or the pool was not allocated.
+#[cfg(unix)]
 pub(crate) fn clear_pool_slot(idx: usize) {
     let Some(slot_ptr) = pool_slot_ptr(idx) else {
         return;
@@ -644,6 +648,7 @@ pub(crate) fn clear_pool_slot(idx: usize) {
 /// `copy_counters_to_shared` lands in memory the controller can read back.
 ///
 /// No-op when sancov is unavailable or the pool was not allocated.
+#[cfg(unix)]
 pub(crate) fn redirect_transfer_to_pool_slot(idx: usize) {
     if let Some(slot_ptr) = pool_slot_ptr(idx) {
         SANCOV_TRANSFER.with(|c| c.set(slot_ptr));
@@ -654,6 +659,7 @@ pub(crate) fn redirect_transfer_to_pool_slot(idx: usize) {
 ///
 /// Returns `true` when the slot contributed new coverage. `false` when
 /// sancov is unavailable or the pool was not allocated.
+#[cfg(unix)]
 pub(crate) fn has_new_pool_coverage(idx: usize) -> bool {
     pool_slot_ptr(idx).is_some_and(merge_into_history)
 }

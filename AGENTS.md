@@ -133,12 +133,13 @@ crates/
 │                            from the timeline. Needs `tlc` (nixpkgs tlaplus, in the dev shell).
 ├── moonpool-sim/          - Simulation runtime, chaos testing, buggify, assertions wiring.
 │                            feature `exploration` (default ON) gates moonpool-explorer; without it
-│                            the sim compiles to wasm32-unknown-unknown.
+│                            the sim compiles to wasm32-unknown-unknown (with it too: the explorer runs in process there).
 ├── moonpool-hyper/        - hyper 1.x integration: runtime adapters (HyperExecutor/HyperTimer),
 │                            HyperIo, TowerToHyperService, ReconnectingChannel, H2Server. Generic
 │                            over `P: Providers`; features `client`/`server` (both default on).
 │                            Facade exposes it as `moonpool::hyper` behind feature `hyper`.
-├── moonpool-explorer/     - Frontier exploration controller (libc/fork/mmap; never wasm).
+├── moonpool-explorer/     - Frontier exploration controller (libc/fork/mmap on unix; on wasm
+│                            it runs every timeline in process, no worker pool).
 │                            Recipes + bounded worker pool; depends on moonpool-assertions;
 │                            optional dep of moonpool-sim.
 ├── moonpool-journal/      - A CLSTORE journal over the storage providers: positions in any
@@ -155,7 +156,8 @@ crates/
 ├── moonpool-calibrate/    - Measures real storage and network latency and emits
 │                            LatencyDistribution constants (not published).
 ├── moonpool-sim-examples/ - Runnable simulation workloads discovered by xtask.
-├── moonpool-wasm-demo/    - Browser demo: the live run of the site's home page.
+├── moonpool-wasm-demo/    - Browser demo: the live runs of the site, and the dungeon that the
+│                            site's dungeon page explores in the browser.
 └── xtask/                 - Cargo xtask automation (simulation runner)
 ```
 

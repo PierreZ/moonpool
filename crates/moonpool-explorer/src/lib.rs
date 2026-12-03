@@ -91,10 +91,12 @@
 //!
 //! # Feature flags
 //!
-//! None. The crate uses `libc` (`fork`, `waitpid`, `mmap`), so it never
-//! builds for `wasm32-unknown-unknown`. `moonpool-sim` makes it an optional
-//! dependency behind its `exploration` feature, which keeps it out of wasm
-//! builds and lean production trees.
+//! None. On unix the crate uses `libc` (`fork`, `waitpid`, `mmap`). On a
+//! target without `fork` (`wasm32-unknown-unknown`), the worker pool is left
+//! out: every timeline runs in process, `workers` is ignored, and the shared
+//! tables are heap allocations. `moonpool-sim` makes it an optional
+//! dependency behind its `exploration` feature, which keeps it out of lean
+//! production trees.
 //!
 //! # Glossary
 //!

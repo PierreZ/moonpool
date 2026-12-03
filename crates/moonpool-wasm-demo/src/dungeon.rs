@@ -1,5 +1,10 @@
 //! Dungeon workload for fork-based exploration testing.
 //!
+//! The example `sim-dungeon-explore` of `moonpool-sim-examples` explores it
+//! with forked workers; the site's dungeon page explores the same code in a
+//! browser, in process ([`crate::explore`]). [`record`] keeps what each run
+//! did for that page.
+//!
 //! 10-floor roguelike with keys, monsters, rooms, health.
 //! Each floor has a hidden key behind a P=0.02 probability gate, and enemy
 //! count grows with depth.
@@ -466,6 +471,31 @@ mod dungeon_game {
         pub fn status(&self) -> Status {
             Status { level: self.level }
         }
+
+        /// The tiles of the floor, one string per row: `#` wall, `.` floor,
+        /// `>` stairs down, `$` treasure, `!` potion, `^` trap.
+        pub fn rows(&self) -> Vec<String> {
+            self.grid
+                .chunks(WIDTH)
+                .map(|row| {
+                    row.iter()
+                        .map(|tile| match tile {
+                            Tile::Wall => '#',
+                            Tile::Floor => '.',
+                            Tile::StairsDown => '>',
+                            Tile::Treasure => '$',
+                            Tile::Potion => '!',
+                            Tile::Trap => '^',
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+
+        /// Where the hidden key of this floor is, if it has one.
+        pub fn key_pos(&self) -> Option<Pos> {
+            self.key_pos
+        }
     }
 }
 
@@ -566,13 +596,15 @@ impl Dungeon {
     #[must_use]
     pub fn new(max_steps: u64, target_level: u32) -> Self {
         let mut rng = SimRngAdapter;
-        Dungeon {
+        let dungeon = Dungeon {
             step_count: 0,
             max_steps,
             game: dungeon_game::Game::new(&mut rng, target_level),
             last_action_index: None,
             enabled_actions: Self::swarm_enabled_actions(),
-        }
+        };
+        record::start(&dungeon.game);
+        dungeon
     }
 
     /// Compute this seed's enabled action subset for operation-alphabet swarm
@@ -638,6 +670,7 @@ impl Dungeon {
             );
             if Self::random_bool(KEY_FIND_P) {
                 self.game.grant_key();
+                record::mark("key", u32::from(level));
                 let lvl = usize::from(level);
                 if lvl < KEY_FOUND_MSGS.len() {
                     moonpool_sim::assert_sometimes!(true, KEY_FOUND_MSGS[lvl]);
@@ -736,6 +769,7 @@ impl Dungeon {
 
         self.assert_position_events(level, hp_bucket);
         self.assert_outcome_events(outcome, level, has_key, hp_bucket_after);
+        record::step(&self.game, outcome);
 
         // Track level and HP watermarks for guidance.
         moonpool_sim::assert_sometimes_greater_than!(
@@ -774,8 +808,210 @@ impl Dungeon {
         loop {
             match self.step() {
                 StepResult::Continue => {}
-                result => return result,
+                result => {
+                    record::finish(self.game.status().level, self.step_count);
+                    return result;
+                }
             }
+        }
+    }
+}
+
+/// What the site's dungeon page keeps of each run: the floors it reached, the
+/// keys it found and how it ended ([`Journey`]), and for one replayed timeline
+/// the map of each floor with the player's path ([`FloorMap`]).
+///
+/// Off by default: [`record::journeys`] keeps one [`Journey`] per run (an
+/// exploration runs many), [`record::detail`] keeps the maps too. The marks
+/// carry the RNG draws, the clock of an exploration: a child timeline is its
+/// parent up to a draw, then other draws. Recording draws no random number,
+/// so a recorded run is the same run.
+pub mod record {
+    use std::cell::RefCell;
+
+    use serde::Serialize;
+
+    use super::StepOutcome;
+    use super::dungeon_game::Game;
+
+    /// One thing that happened in a run.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct Mark {
+        /// The RNG draws when it happened (`moonpool_sim::rng_draws`: one
+        /// axis across the segments of a replayed recipe).
+        pub at: u64,
+        /// `floor` (the player arrived on a floor), `key` (found the hidden
+        /// key), `dead` (the monsters won), `treasure` (the planted bug) or
+        /// `steps` (the step limit ended the run).
+        pub what: &'static str,
+        /// The floor it happened on.
+        pub floor: u32,
+    }
+
+    /// One run of the dungeon.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+    pub struct Journey {
+        /// What happened, in order. The first mark is floor 1.
+        pub marks: Vec<Mark>,
+        /// The RNG draws at the end of the run (`rng_draws`).
+        pub end: u64,
+        /// The deepest floor reached.
+        pub floor: u32,
+        /// The steps the player took.
+        pub steps: u64,
+    }
+
+    /// One floor of a replayed timeline.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct FloorMap {
+        /// The floor number, from 1.
+        pub floor: u32,
+        /// The tiles, one string per row (`Game::rows`).
+        pub rows: Vec<String>,
+        /// The hidden key, as `[x, y]`.
+        pub key: Option<[usize; 2]>,
+        /// The player's position after each step on this floor, from where
+        /// the player arrived, as `[x, y]`.
+        pub path: Vec<[usize; 2]>,
+    }
+
+    /// Called after each run while [`journeys`] records: the runs so far and
+    /// the journey of the last one.
+    pub type Progress = fn(usize, &Journey);
+
+    enum Recording {
+        Journeys(Vec<Journey>, Option<Progress>),
+        Detail(Option<Journey>, Vec<FloorMap>),
+    }
+
+    thread_local! {
+        static RECORDING: RefCell<Option<Recording>> = const { RefCell::new(None) };
+    }
+
+    /// Keep one [`Journey`] per run from now on, until [`take_journeys`],
+    /// and call `progress` after each run.
+    pub fn journeys(progress: Option<Progress>) {
+        RECORDING.with_borrow_mut(|r| *r = Some(Recording::Journeys(Vec::new(), progress)));
+    }
+
+    /// The journeys of the runs since [`journeys`], in the order they ran;
+    /// recording stops.
+    pub fn take_journeys() -> Vec<Journey> {
+        match RECORDING.with_borrow_mut(Option::take) {
+            Some(Recording::Journeys(all, _)) => all,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Keep the journey and the maps of the next run, until [`take_detail`].
+    pub fn detail() {
+        RECORDING.with_borrow_mut(|r| *r = Some(Recording::Detail(None, Vec::new())));
+    }
+
+    /// The journey and the floor maps of the run since [`detail`]; recording
+    /// stops.
+    pub fn take_detail() -> Option<(Journey, Vec<FloorMap>)> {
+        match RECORDING.with_borrow_mut(Option::take) {
+            Some(Recording::Detail(Some(journey), maps)) => Some((journey, maps)),
+            _ => None,
+        }
+    }
+
+    fn with_journey(f: impl FnOnce(&mut Journey)) {
+        RECORDING.with_borrow_mut(|r| match r {
+            Some(Recording::Journeys(all, _)) => {
+                if let Some(j) = all.last_mut() {
+                    f(j);
+                }
+            }
+            Some(Recording::Detail(Some(j), _)) => f(j),
+            _ => {}
+        });
+    }
+
+    fn floor_map(game: &Game) -> FloorMap {
+        FloorMap {
+            floor: game.status().level,
+            rows: game.rows(),
+            key: game.key_pos().map(|(x, y)| [x, y]),
+            path: vec![[game.player.0, game.player.1]],
+        }
+    }
+
+    pub(super) fn start(game: &Game) {
+        let first = Journey {
+            marks: vec![Mark {
+                at: moonpool_sim::rng_draws(),
+                what: "floor",
+                floor: 1,
+            }],
+            floor: 1,
+            ..Journey::default()
+        };
+        RECORDING.with_borrow_mut(|r| match r {
+            Some(Recording::Journeys(all, _)) => all.push(first),
+            Some(Recording::Detail(journey, maps)) => {
+                *journey = Some(first);
+                *maps = vec![floor_map(game)];
+            }
+            None => {}
+        });
+    }
+
+    pub(super) fn mark(what: &'static str, floor: u32) {
+        let at = moonpool_sim::rng_draws();
+        with_journey(|j| j.marks.push(Mark { at, what, floor }));
+    }
+
+    pub(super) fn step(game: &Game, outcome: StepOutcome) {
+        let floor = game.status().level;
+        match outcome {
+            StepOutcome::Descended => mark("floor", floor),
+            StepOutcome::Dead => mark("dead", floor),
+            StepOutcome::Won => mark("treasure", floor),
+            StepOutcome::Alive
+            | StepOutcome::Damaged
+            | StepOutcome::MissingKey
+            | StepOutcome::EnteredRoom => {}
+        }
+        RECORDING.with_borrow_mut(|r| {
+            if let Some(Recording::Detail(_, maps)) = r {
+                if outcome == StepOutcome::Descended {
+                    maps.push(floor_map(game));
+                } else if let Some(map) = maps.last_mut() {
+                    map.path.push([game.player.0, game.player.1]);
+                }
+            }
+        });
+    }
+
+    pub(super) fn finish(floor: u32, steps: u64) {
+        let end = moonpool_sim::rng_draws();
+        with_journey(|j| {
+            if !j
+                .marks
+                .iter()
+                .any(|m| matches!(m.what, "dead" | "treasure"))
+            {
+                j.marks.push(Mark {
+                    at: end,
+                    what: "steps",
+                    floor,
+                });
+            }
+            j.end = end;
+            j.floor = floor;
+            j.steps = steps;
+        });
+        // Out of the borrow: the callback may call into the page.
+        let progress = RECORDING.with_borrow(|r| match r {
+            Some(Recording::Journeys(all, Some(progress))) => {
+                all.last().map(|j| (*progress, all.len(), j.clone()))
+            }
+            _ => None,
+        });
+        if let Some((progress, runs, journey)) = progress {
+            progress(runs, &journey);
         }
     }
 }

@@ -26,10 +26,13 @@ production backend does not.
 
 Four narrow decisions, not a rewrite.
 
-- **The explorer is a feature.** `moonpool-sim` gates `moonpool-explorer`
-  (`libc`, `fork`, `mmap`) behind the default-on `exploration` feature.
-  Switch it off for wasm. Assertion accounting falls back to the in-process
-  table from `moonpool-assertions`, so every coverage mode still works.
+- **The explorer runs in process where there is no fork.** `moonpool-sim`
+  gates `moonpool-explorer` behind the default-on `exploration` feature. On
+  unix it forks workers (`libc`, `fork`, `mmap`). On wasm the worker pool is
+  left out: every timeline runs in the tab, one after the other, and the
+  shared tables are heap allocations. Switch the feature off and assertion
+  accounting falls back to the in-process table from `moonpool-assertions`,
+  so every coverage mode still works.
 - **No tokio runtime in the sim.** `SimTaskProvider` spawns onto the
   deterministic executor. The only tokio code left in the graph is the
   `macros` feature behind `select!` and `tokio-util`'s `CancellationToken` for
@@ -120,6 +123,11 @@ back (`Run`, versioned by `MODEL`) holds the processes, the trace events, the
 faults, the messages, the assertion counts, the fault families of a swarm seed,
 the report and a fingerprint: a hash of the events and the count of random
 draws.
+
+The [dungeon](../playground/dungeon/) runs the explorer itself in the tab:
+two more exports, `explore(config)` and `timeline(config)`, explore one seed
+of the 10-floor dungeon of `sim-dungeon-explore` and replay one of its
+timelines with the map of each floor.
 
 The [playground](../playground/) is the full surface: pick the faults, the
 count of servers and the bug, run a seed, hunt for a red one, and replay it.

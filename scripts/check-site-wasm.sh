@@ -6,7 +6,8 @@
 #
 # Builds the engine (crates/moonpool-wasm-demo) natively and for wasm32, runs
 # each seed through both (the wasm bundle under node), with the planted bug
-# off and on, and fails when any line differs. Run it inside `nix develop`
+# off and on, plus a short exploration of the dungeon from each seed (the
+# explorer runs in process on wasm32), and fails when any line differs. Run it inside `nix develop`
 # (wasm-bindgen-cli and node come from the flake).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -22,7 +23,7 @@ mkdir -p "$OUT"
 
 configs=()
 for seed in "$@"; do
-  configs+=("{\"seed\":$seed}" "{\"seed\":$seed,\"bug\":true}")
+  configs+=("{\"seed\":$seed}" "{\"seed\":$seed,\"bug\":true}" "explore:{\"seed\":$seed,\"runs\":60}")
 done
 
 echo "building the engine natively and for wasm32-unknown-unknown…"
@@ -36,7 +37,11 @@ target/release/site-run "${configs[@]}" >"$OUT/native.txt"
 echo "running ${#configs[@]} configs in wasm under node…"
 node -e '
   const engine = require(process.argv[1]);
-  for (const c of process.argv.slice(2)) process.stdout.write(engine.run(c) + "\n");
+  globalThis.dungeonProgress = () => {};
+  for (const c of process.argv.slice(2)) {
+    const out = c.startsWith("explore:") ? engine.explore(c.slice(8)) : engine.run(c);
+    process.stdout.write(out + "\n");
+  }
 ' "$PWD/$OUT/pkg/moonpool_wasm_demo.js" "${configs[@]}" >"$OUT/wasm.txt"
 
 if ! cmp -s "$OUT/native.txt" "$OUT/wasm.txt"; then
@@ -47,6 +52,11 @@ fi
 node -e '
   for (const l of require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n")) {
     const r = JSON.parse(l);
+    if (r.nodes) {
+      const deepest = Math.max(...r.nodes.map((n) => n.journey.floor));
+      console.log(`dungeon seed ${r.config.seed}: ${r.nodes.length} timelines, deepest floor ${deepest}`);
+      continue;
+    }
     console.log(`seed ${r.config.seed} bug ${r.config.bug}: ${r.events.length} events, print ${r.fingerprint.events}/${r.fingerprint.draws}, passed ${r.report.passed}`);
   }
 ' "$OUT/native.txt"

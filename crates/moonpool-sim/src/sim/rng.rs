@@ -54,6 +54,10 @@ thread_local! {
     /// Draws since the last reset, the fork explorer's replay coordinate.
     static RNG_CALL_COUNT: Cell<u64> = const { Cell::new(0) };
 
+    /// Draws since the last reset, across replay segments: a breakpoint does
+    /// not restart it ([`rng_draws`]).
+    static RNG_DRAWS: Cell<u64> = const { Cell::new(0) };
+
     /// Pending `(target_count, new_seed)` breakpoints, sorted by target. When
     /// the call count exceeds `target_count`, the stream reseeds with
     /// `new_seed` and the count restarts at 1.
@@ -232,6 +236,7 @@ fn draw<T>(op: impl FnOnce(&mut ChaCha8Rng) -> T) -> T {
 /// Called before every draw.
 fn pre_sample() {
     RNG_CALL_COUNT.with(|c| c.set(c.get() + 1));
+    RNG_DRAWS.with(|c| c.set(c.get() + 1));
     check_rng_breakpoint();
 }
 
@@ -362,6 +367,7 @@ pub fn reset_sim_rng() {
         *current.borrow_mut() = 0;
     });
     RNG_CALL_COUNT.with(|c| c.set(0));
+    RNG_DRAWS.with(|c| c.set(0));
     RNG_BREAKPOINTS.with(|bp| bp.borrow_mut().clear());
     SWARM_OP_MASK.with(|mask| mask.set(None));
     SIM_CLOCK_NANOS.with(|clock| clock.set(0));
@@ -372,6 +378,17 @@ pub fn reset_sim_rng() {
 #[must_use]
 pub fn rng_call_count() -> u64 {
     RNG_CALL_COUNT.with(std::cell::Cell::get)
+}
+
+/// Draws since the last reset, counted across replay segments.
+///
+/// [`rng_call_count`] restarts at each breakpoint of a recipe, so it is a
+/// position inside one segment. This count does not restart: in a replayed
+/// timeline it is the parent's draws up to the fork plus the draws since,
+/// one axis for every timeline of an exploration tree.
+#[must_use]
+pub fn rng_draws() -> u64 {
+    RNG_DRAWS.with(std::cell::Cell::get)
 }
 
 /// Restart the call count at zero (a new counting segment after a reseed).
@@ -766,6 +783,7 @@ mod tests {
         let after_breakpoint: f64 = sim_random();
         assert_f64_eq(after_breakpoint, new_seed_first);
         assert_eq!(rng_call_count(), 1);
+        assert_eq!(rng_draws(), 6, "a breakpoint does not restart the draws");
         assert_eq!(current_sim_seed(), 200);
     }
 

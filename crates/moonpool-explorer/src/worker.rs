@@ -37,11 +37,18 @@
 
 use std::cell::Cell;
 
+#[cfg(unix)]
 use crate::journal::{DiscoveryEvent, MAX_JOURNAL_ENTRIES};
+#[cfg(unix)]
 use crate::shared_mem::SharedMemory;
+#[cfg(unix)]
 use moonpool_assertions::DiscoveryKind;
 
+// The result slots carry a forked worker's journal back to the controller.
+// A target without fork (wasm32) runs every timeline in process and has none.
+
 /// One serialized discovery event in a result slot.
+#[cfg(unix)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RawEvent {
@@ -52,9 +59,11 @@ struct RawEvent {
 
 /// Byte size of a slot header: the entry count (`u32`, padded to 8) and the
 /// run's final RNG call count (`u64`).
+#[cfg(unix)]
 const SLOT_HEADER: usize = 16;
 
 /// Byte size of one journal result slot.
+#[cfg(unix)]
 const SLOT_SIZE: usize = SLOT_HEADER + MAX_JOURNAL_ENTRIES * std::mem::size_of::<RawEvent>();
 
 thread_local! {
@@ -69,6 +78,7 @@ pub fn explorer_is_child() -> bool {
 }
 
 /// Mark the current process as a worker (called in the child after fork).
+#[cfg(unix)]
 pub(crate) fn enter_worker() {
     IS_WORKER.with(|w| w.set(true));
 }
@@ -88,6 +98,7 @@ pub(crate) const EXIT_FAILED: libc::c_int = 42;
 pub(crate) const EXIT_PANICKED: libc::c_int = 43;
 
 /// How a finished worker run ended.
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkerExit {
     /// Run completed and reported success.
@@ -100,11 +111,13 @@ pub(crate) enum WorkerExit {
 }
 
 /// Fixed-size pool of `MAP_SHARED` journal result slots.
+#[cfg(unix)]
 pub(crate) struct SlotPool {
     memory: SharedMemory,
     slots: usize,
 }
 
+#[cfg(unix)]
 impl SlotPool {
     /// Allocate `slots` journal result slots in shared memory.
     pub fn new(slots: usize) -> Result<Self, std::io::Error> {
