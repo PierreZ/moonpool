@@ -3,9 +3,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { chapters, neighbours, parseSummary, pathOf, placeToc, rewriteLinks, splitCode, takeTitle, tocHtml } from "./book.mjs";
+import { chapters, parseSummary, pathOf, placeToc, rewriteLinks, splitCode, takeTitle, tocHtml } from "./book.mjs";
 import { CRATE_NOTES, crateEntries } from "./crates.mjs";
 import { EXTRAS, EXTRA_KINDS } from "./extras.mjs";
+import { PLACES, placed, placedChapters, placeOfChapter, shelf } from "./places.mjs";
 import { builderCall, crateDocTest, moonpoolDocTest, moonpoolReadmeCrates, readmeCrates } from "./source.mjs";
 
 const BASE = "/moonpool/";
@@ -38,7 +39,7 @@ test("rewriteLinks makes links absolute and keeps anchors", () => {
   const md = "See [b](../part2/b.md#x), [w](../welcome.md), [img](images/l.png) and [web](https://x.y/a.md).";
   assert.equal(
     rewriteLinks(md, "part1/a.md", BASE, KNOWN),
-    "See [b](/moonpool/part2/b.html#x), [w](/moonpool/guide/), [img](/moonpool/part1/images/l.png) and [web](https://x.y/a.md).",
+    "See [b](/moonpool/part2/b.html#x), [w](/moonpool/start/), [img](/moonpool/part1/images/l.png) and [web](https://x.y/a.md).",
   );
 });
 
@@ -78,10 +79,37 @@ test("the table of contents nests levels 2 to 4 and replaces the marker", () => 
   assert.equal(placeToc("<p>x</p><!-- toc --><p>y</p>", []), "<p>x</p><p>y</p>");
 });
 
-test("the pager skips the two index files", () => {
-  const list = parseSummary("[W](./welcome.md)\n[I](./index.md)\n[L](./llms.md)\n- [A](./part1/a.md)\n");
-  assert.equal(neighbours(list, "llms.md").prev, undefined);
-  assert.equal(neighbours(list, "llms.md").next.file, "part1/a.md");
+test("each chapter of the book has one place, and the pager stays in the place", () => {
+  const list = placedChapters();
+  assert.equal(list.length, chapters().length - 2, "every chapter but the two index files");
+  for (const p of PLACES) assert.ok(list.some((c) => c.place === p.key), `${p.name} has no chapter`);
+  const of = (file) => list.find((c) => c.file === file).place;
+  assert.equal(of("part3-building/10-network-faults.md"), "faults");
+  assert.equal(of("part5-building-on-top/03-frontier-controller.md"), "bugs");
+  assert.equal(of("part4-networking/01-simulating-network.md"), "simulation");
+  for (const e of EXTRAS) assert.equal(of(e.chapter), e.chapter === "part3-building/25-metrics.md" ? "simulation" : "extras", e.chapter);
+  // The pager of a chapter goes through the chapters of its place only.
+  const { place, prev, next } = placeOfChapter("part3-building/10-network-faults.md");
+  assert.equal(place.key, "faults");
+  assert.equal(of(prev.file), "faults");
+  assert.equal(of(next.file), "faults");
+  assert.equal(placeOfChapter(list.find((c) => c.place === "reference").file).prev, undefined);
+});
+
+test("placed gives a child the place of its parent, and a moved chapter its own", () => {
+  const list = parseSummary("[W](./welcome.md)\n- [A](./a.md)\n  - [B](./b.md)\n  - [C](./c.md)\n  - [D](./d.md)\n");
+  const out = placed(list, { "a.md": "faults" }, { "c.md": "extras" });
+  assert.deepEqual(out.map((c) => [c.file, c.place, c.depth]), [["a.md", "faults", 0], ["b.md", "faults", 1], ["c.md", "extras", 0], ["d.md", "faults", 1]]);
+  assert.throws(() => placed(list, {}, {}), /a\.md has no place/);
+  assert.throws(() => placed(list, { "a.md": "faults", "gone.md": "bugs" }, {}), /names \[gone\.md\]/);
+});
+
+test("the sidebar of a place has its pages, then its chapters as a tree", () => {
+  const { pages, chapters: tree } = shelf("faults");
+  assert.deepEqual(pages.map((p) => p.path).slice(0, 2), ["faults/", "faults/network/"]);
+  const chaos = tree.find((n) => n.path === "part3-building/07-chaos.html");
+  assert.ok(chaos.children.some((n) => n.path === "part3-building/10-network-faults.html"));
+  assert.ok(shelf("extras").pages.some((p) => p.path === "extras/crates/"));
 });
 
 test("crateDocTest takes the first rust block and drops hidden lines", () => {
@@ -119,7 +147,7 @@ test("readmeCrates takes the group of a row from the heading of its table", () =
   assert.deepEqual(odd.map((r) => [r.name, r.group]), [["b", "extras"]]);
 });
 
-test("every extra names a chapter of the Guide, and a crate of the extras table", () => {
+test("every extra names a chapter of the book, and a crate of the extras table", () => {
   const files = new Set(chapters().map((c) => c.file));
   const rows = moonpoolReadmeCrates();
   for (const e of EXTRAS) {

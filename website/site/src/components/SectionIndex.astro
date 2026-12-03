@@ -10,7 +10,7 @@ const section = SECTIONS.find((s) => s.key === Astro.props.section);
 if (!section) throw new Error(`${Astro.props.section} is not a section of SECTIONS`);
 const others = SECTIONS.filter((s) => s !== section);
 ---
-<Doc title={section.name} kicker="moonpool" section={section.path} description={section.lede}>
+<Doc title={section.name} kicker="moonpool" place={section.key} description={section.lede}>
   <ol class="index-list">
     {section.pages.map((p) => (
       <li>

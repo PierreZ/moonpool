@@ -48,7 +48,7 @@ export function pathOf(file) {
   return slugOf(file) + ".html";
 }
 
-/** The two book files that are not chapter pages: `/guide/` shows them. */
+/** The two book files that are not chapter pages: `/start/` shows welcome.md, `/reference/` shows index.md. */
 export const GUIDE_INDEX = ["welcome.md", "index.md"];
 
 const EXTERNAL = /^(?:[a-z][a-z0-9+.-]*:|#|\/)/i;
@@ -56,7 +56,7 @@ const EXTERNAL = /^(?:[a-z][a-z0-9+.-]*:|#|\/)/i;
 /**
  * Make each relative link of a chapter absolute: `../part2/x.md#a` in
  * `part3/y.md` becomes `<base>part2/x.html#a`, so the same text works on a
- * chapter page and on `/guide/`. A link to a `.md` file that is not in the
+ * chapter page and on `/start/`. A link to a `.md` file that is not in the
  * book is an error. Code (fenced blocks and inline code) is not changed.
  * @param {string} md the chapter text
  * @param {string} file the chapter, relative to book/src/
@@ -72,7 +72,7 @@ export function rewriteLinks(md, file, base, known) {
     if (resolved.startsWith("..")) throw new Error(`${file}: link ${target} leaves the book`);
     if (path.endsWith(".md")) {
       if (!known.has(resolved)) throw new Error(`${file}: link to ${target}, which is not a chapter`);
-      if (GUIDE_INDEX.includes(resolved)) return `${base}guide/${hash}`;
+      if (GUIDE_INDEX.includes(resolved)) return `${base}${resolved === "index.md" ? "reference/" : "start/"}${hash}`;
       return base + pathOf(resolved) + hash;
     }
     return base + resolved + hash;
@@ -179,11 +179,4 @@ export async function renderChapter(file, base) {
   const md = rewriteLinks(body, file, base, known);
   const { code, metadata } = await (await markdown()).render(md);
   return { title, html: placeToc(code, metadata.headings), headings: metadata.headings };
-}
-
-/** The neighbours of a chapter in SUMMARY order, for the pager. */
-export function neighbours(list, file) {
-  const pages = list.filter((c) => !GUIDE_INDEX.includes(c.file));
-  const i = pages.findIndex((c) => c.file === file);
-  return { prev: i > 0 ? pages[i - 1] : undefined, next: i >= 0 ? pages[i + 1] : undefined };
 }

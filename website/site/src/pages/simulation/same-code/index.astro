@@ -89,6 +89,6 @@ const boot = excerpt(register, "async fn run(&mut self, ctx: &SimContext)", "let
   <Code theme="css-variables" lang="rust" code={boot} />
   <p>The register runs only in the simulator, so it gets its providers from <code>SimContext</code>. A library
     that ships takes <code>P: Providers</code> and gets <code>TokioProviders</code> in production. The
-    Guide chapter shows how a crate keeps the simulator out of its release build.</p>
+    chapter shows how a crate keeps the simulator out of its release build.</p>
   <script is:inline type="module" src={url("same-code.js")}></script>
 </Technique>

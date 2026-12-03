@@ -1,7 +1,7 @@
 // The fault catalogue of /faults/ (Pierre, 2026-12-03: the site shows the
 // faults of moonpool). The families come from the code: the variants of
 // `NetworkFault`, `StorageFault` and `RebootKind`. What a family does comes
-// from the table of the Guide's fault reference (network, storage) or from
+// from the table of the book's fault reference (network, storage) or from
 // the doc comment of the variant (reboots). `NOTES` adds, by hand, the real
 // failure a family models and the class of bug it finds. A variant with no
 // row or no note fails the build, so a new fault is on the site when it

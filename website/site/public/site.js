@@ -1,5 +1,5 @@
 // Small helpers for every page (#415 (new site with the book), after the paros
-// site.js): a copy button on code blocks, and the search of the Guide. The
+// site.js): a copy button on code blocks, and the search of the site. The
 // theme switch and the phone menu are in shared/theme.js.
 (function () {
   document.querySelectorAll("pre.astro-code").forEach(function (pre) {
@@ -20,15 +20,26 @@
     wrap.appendChild(b);
   });
 
-  // On a phone the sidebar of the Guide is a closed menu.
+  // On a phone the sidebar of a place is a closed menu.
   var side = document.querySelector("[data-sidebar]");
   if (side && matchMedia("(max-width: 1000px)").matches) side.open = false;
 
-  // The search of the Guide: Pagefind, a static index that `npm run build`
-  // writes into dist/pagefind/. It loads on the first key press.
+  // The search of the site (the pages and the chapters): Pagefind, a static
+  // index that `npm run build` writes into dist/pagefind/. The button of the
+  // top bar opens the form; the index loads on the first key press.
   var form = document.querySelector("form[data-search]");
-  if (!form) return;
+  var toggle = document.querySelector("[data-search-toggle]");
+  if (!form || !toggle) return;
   var input = form.querySelector("input");
+  function open(yes) {
+    form.hidden = !yes;
+    toggle.setAttribute("aria-expanded", String(yes));
+    if (yes) input.focus();
+  }
+  toggle.addEventListener("click", function () { open(form.hidden); });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && !form.hidden) { open(false); toggle.focus(); }
+  });
   var list = form.querySelector(".search-results");
   var pagefind = null, seq = 0;
   function show(items, q) {

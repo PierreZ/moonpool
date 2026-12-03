@@ -1,8 +1,8 @@
 // After `astro build` (#415 (new site with the book)):
 //
 // 1. Write the redirects of the old mdbook addresses that have no page now:
-//    `welcome.html` goes to the home page, `print.html` and `toc.html` to the
-//    Guide. An mdbook chapter keeps its own address, so it needs none. A site
+//    `welcome.html` goes to the home page, `print.html` to Start and
+//    `toc.html` to Reference. An mdbook chapter keeps its own address, so it needs none. A site
 //    page that moved (`REDIRECTS`) keeps its first address too.
 // 2. Check each link inside the site: a link to a page or a file of the site
 //    that is not in dist/ fails the build.
@@ -23,12 +23,14 @@ const dist = fileURLToPath(new URL("../dist/", import.meta.url));
 // The pages of the three sections (src/lib/sections.mjs) were one list
 // under /techniques/, and the explorer on the dungeon started under the
 // playground (#578): each first address goes to the page it is now. The crate
-// list was a section of its own; it is a page of the extras.
+// list was a section of its own; it is a page of the extras. The Guide was a
+// place of its own; its index and its quick start are pages of Start.
 export const REDIRECTS = {
-  "welcome.html": "", "print.html": "guide/", "toc.html": "guide/",
+  "welcome.html": "", "print.html": "start/", "toc.html": "reference/",
   "playground/dungeon/index.html": "bugs/exploration/",
   "techniques/index.html": "",
   "crates/index.html": "extras/crates/",
+  "guide/index.html": "start/", "guide/quick-start/index.html": "start/quick-start/",
   "techniques/determinism/index.html": "simulation/determinism/", "techniques/same-code/index.html": "simulation/same-code/", "techniques/network/index.html": "faults/network/", "techniques/storage/index.html": "faults/storage/", "techniques/reboots/index.html": "faults/reboots/", "techniques/swarm/index.html": "faults/swarm/", "techniques/assertions/index.html": "bugs/assertions/", "techniques/debugging/index.html": "bugs/replay/", "techniques/exploration/index.html": "bugs/exploration/",
 };
 

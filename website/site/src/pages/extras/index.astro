@@ -1,13 +1,13 @@
 ---
 // The extras (Pierre, 2026-12-03): what is built on moonpool and is not the
 // simulator. An extra with a page in depth links to it; the others link to
-// their Guide chapter. The list of all the crates is a page of this section.
+// their chapter of the book. The list of all the crates is a page of this section.
 import Doc from "../../layouts/Doc.astro";
 import { url } from "../../nav";
 import { EXTRAS, EXTRA_KINDS } from "../../lib/extras.mjs";
 import { pathOf } from "../../lib/book.mjs";
 ---
-<Doc title="Extras" description="The libraries and adapters that are built on the providers or beside them. They are not the simulator." kicker="extras" section="extras/">
+<Doc title="Extras" description="The libraries and adapters that are built on the providers or beside them. They are not the simulator." kicker="extras" place="extras">
   {EXTRA_KINDS.map((k) => (
     <>
       <h2>{k.name}</h2>
@@ -18,7 +18,7 @@ import { pathOf } from "../../lib/book.mjs";
             <a class="n" href={url(e.path ?? pathOf(e.chapter))}>{e.name}</a>
             <span class="desc">{e.line} {e.path
               ? <>A page in depth, read from the code of the crate.</>
-              : <>Its chapter of the Guide.</>}</span>
+              : <>Its chapter of the book.</>}</span>
           </li>
         ))}
       </ol>

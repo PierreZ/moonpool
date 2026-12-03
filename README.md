@@ -380,8 +380,8 @@ nix develop --command cargo xtask sim run-all
 ## Documentation
 
 - [**The site**](https://pierrez.github.io/moonpool/): a live run of a seed,
-  the [quick start](https://pierrez.github.io/moonpool/guide/quick-start/) and
-  [The Sim Book](https://pierrez.github.io/moonpool/guide/), the user guide
+  the [quick start](https://pierrez.github.io/moonpool/start/quick-start/) and
+  [The Sim Book](https://pierrez.github.io/moonpool/start/), the user guide
   from philosophy to fault reference.
 - [**Simulation**](https://pierrez.github.io/moonpool/simulation/), [**faults**](https://pierrez.github.io/moonpool/faults/) and
   [**bug finding**](https://pierrez.github.io/moonpool/bugs/): one page per technique, each with a

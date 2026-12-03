@@ -1,7 +1,7 @@
 // The extras (Pierre, 2026-12-03): the crates that are built on moonpool or
 // work beside it, and are not the simulator. One entry per subject, in the
 // order of the page. `path` is set when the extra has its own page in depth;
-// `chapter` is its first Guide chapter (a file of book/src/): the link of an
+// `chapter` is its first chapter of the book (a file of book/src/): the link of an
 // extra with no page, and a chapter that its page must list.
 export const EXTRAS = [
   { name: "moonpool-journal, byte by byte", crate: "moonpool-journal", kind: "built", path: "extras/journal/", chapter: "part5-building-on-top/08-journal.md", line: "The CLSTORE journal: its files, its records, its two commit protocols and how recovery tells a crash from corruption." },

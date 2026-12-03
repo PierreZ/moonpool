@@ -1,0 +1,44 @@
+---
+// The sidebar of a place (src/lib/places.mjs): its pages, then its chapters
+// of the book, nested as in SUMMARY.md. A live page and a chapter of the same
+// place show the same sidebar. On a phone it is a closed menu (site.js).
+import { url } from "../nav";
+import { placeByKey, shelf } from "../lib/places.mjs";
+
+interface Props {
+  /** The key of the place ("faults"). */
+  place: string;
+  /** The address of this page, relative to the base. */
+  here: string;
+}
+const { place, here } = Astro.props;
+const { name } = placeByKey(place);
+const { pages, chapters } = shelf(place);
+type Node = { title: string; path: string; children: Node[] };
+const current = (path: string) => (path === here ? "page" : undefined);
+---
+<details class="sidebar" open data-sidebar>
+  <summary class="label">{name}: pages and chapters</summary>
+  <div class="sidebar-body">
+    <nav aria-label={`${name}: pages`}>
+      <ol>
+        {pages.map((p) => <li><a href={url(p.path)} aria-current={current(p.path)}>{p.title}</a></li>)}
+      </ol>
+    </nav>
+    {chapters.length > 0 && (
+      <nav aria-label={`${name}: chapters`}>
+        <div class="part label">Chapters</div>
+        <ol>
+          {chapters.map(function item(n: Node): any {
+            return (
+              <li>
+                <a href={url(n.path)} aria-current={current(n.path)}>{n.title}</a>
+                {n.children.length > 0 && <ol>{n.children.map(item)}</ol>}
+              </li>
+            );
+          })}
+        </ol>
+      </nav>
+    )}
+  </div>
+</details>

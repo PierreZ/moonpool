@@ -1,14 +1,16 @@
 // The sections of the site, in the order of the top bar (Pierre, 2026-12-03:
 // the technology and the faults first): Simulation, Faults, Bug finding
-// (src/lib/sections.mjs), then Playground, Guide, Extras. The crate list is a
-// page of Extras. A section
+// (src/lib/sections.mjs), with Start in front, then Playground, Reference,
+// Extras. The book has no entry: each chapter is in one of these places
+// (src/lib/places.mjs). The crate list is a page of Extras. A section
 // that has no page yet has no link; the change that adds the page adds its link.
 export const NAV = [
+  { name: "Start", path: "start/" },
   { name: "Simulation", path: "simulation/" },
   { name: "Faults", path: "faults/" },
   { name: "Bug finding", path: "bugs/" },
   { name: "Playground", path: "playground/" },
-  { name: "Guide", path: "guide/" },
+  { name: "Reference", path: "reference/" },
   { name: "Extras", path: "extras/" },
 ] as const;
 

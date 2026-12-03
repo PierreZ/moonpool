@@ -1,11 +1,11 @@
 ---
-// The quick start at the top of the Guide (#415 (new site with the book)):
+// The quick start, a page of Start (#415 (new site with the book)):
 // install, the first test, run it, read the report, replay a failing seed.
 // The test is the crate-level doc test of `moonpool`, read at build time, so
 // it compiles against the current API. The report is one real run of it.
 import { Code } from "astro:components";
 import { readFileSync } from "node:fs";
-import Guide from "../../../layouts/Guide.astro";
+import Doc from "../../../layouts/Doc.astro";
 import { url } from "../../../nav";
 import { builderCall, moonpoolDocTest, workspaceVersion } from "../../../lib/source.mjs";
 import { ROOT } from "../../../lib/book.mjs";
@@ -28,11 +28,12 @@ const version = workspaceVersion();
 const report = readFileSync(ROOT + "website/site/src/samples/quick-start-report.txt", "utf8").trimEnd();
 const base = url();
 ---
-<Guide
+<Doc
   title="Quick start"
-  here="guide/quick-start/"
+  kicker="start"
+  place="start"
   description="Add moonpool, write one test, run it, read the report, replay a seed."
-  prev={{ title: "The Sim Book", path: "guide/" }}
+  prev={{ title: "Start", path: "start/" }}
   next={{ title: "Guide for AI Agents", path: "llms.html" }}
 >
   <h2 id="install">1. Add moonpool</h2>
@@ -78,4 +79,4 @@ const base = url();
     <li><a href={base + "part3-building/20-debugging.html"}>Debugging a Failing Seed</a> goes from a red seed to the bug.</li>
     <li><a href={base + "part4-integration/05-production.html"}>Using Providers in Production</a> runs the same code on Tokio.</li>
   </ul>
-</Guide>
+</Doc>
