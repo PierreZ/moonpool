@@ -173,3 +173,18 @@ test("excerpt takes the lines between two markers, without their indent", async 
   assert.throws(() => excerpt(text, "nope", "}"));
   assert.equal(excerpt(text, "y();", "y();", 1), "    y();\n}", "after takes more lines");
 });
+
+test("a page of a section knows its section and its neighbours", async () => {
+  const { SECTIONS, placeOf } = await import("./sections.mjs");
+  assert.deepEqual(SECTIONS.map((s) => s.path), ["simulation/", "faults/", "bugs/"]);
+  for (const section of SECTIONS) {
+    section.pages.forEach((page, i) => {
+      assert.ok(page.path.startsWith(section.path), `${page.path} is under ${section.path}`);
+      const place = placeOf(page.path);
+      assert.equal(place.section, section);
+      assert.equal(place.prev, section.pages[i - 1]);
+      assert.equal(place.next, section.pages[i + 1]);
+    });
+  }
+  assert.throws(() => placeOf("faults/nothing/"), /not a page of SECTIONS/);
+});

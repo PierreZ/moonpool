@@ -1,4 +1,5 @@
-// The Multiverse page (#418 (technique pages, part 2)): the tree of an
+// The second live run of the timeline exploration page (/bugs/exploration/,
+// #418 (technique pages, part 2)): the tree of an
 // exploration, recorded natively by crates/moonpool-wasm-demo/tests/
 // exploration_tree.rs (the explorer forks, so it does not run in a browser).
 // Each column is a timeline in the order it ran, each row a depth. A step

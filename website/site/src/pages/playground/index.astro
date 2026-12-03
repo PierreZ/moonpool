@@ -58,8 +58,8 @@ import runs from "../../runs/home.json";
     </div>
     <noscript><p>The playground needs JavaScript.</p></noscript>
   </div>
-  <p>The playground has a second system: <a href={url("bugs/exploration/")}>the dungeon</a>, a 10-floor
-    game that the explorer climbs one discovery at a time, with each timeline on one chart.</p>
+  <p>The explorer runs in your browser too: <a href={url("bugs/exploration/")}>Timeline exploration</a> forks a
+    run at each discovery and draws each timeline on one chart.</p>
   <script is:inline type="application/json" id="runs" set:html={JSON.stringify(runs).replace(/</g, "\\u003c")} />
   <p>A red seed is where the work starts: <a href={url("bugs/replay/")}>From a red seed to the bug</a> walks
     back from the broken invariant to the first wrong event.

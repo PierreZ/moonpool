@@ -3,7 +3,7 @@
 // 1. Write the redirects of the old mdbook addresses that have no page now:
 //    `welcome.html` goes to the home page, `print.html` and `toc.html` to the
 //    Guide. An mdbook chapter keeps its own address, so it needs none. A site
-//    page that moved (`playground/dungeon/`) keeps its first address too.
+//    page that moved (`REDIRECTS`) keeps its first address too.
 // 2. Check each link inside the site: a link to a page or a file of the site
 //    that is not in dist/ fails the build.
 // 3. Check that each old book address still answers (#420 (finish)): the
@@ -26,7 +26,7 @@ const dist = fileURLToPath(new URL("../dist/", import.meta.url));
 export const REDIRECTS = {
   "welcome.html": "", "print.html": "guide/", "toc.html": "guide/",
   "playground/dungeon/index.html": "bugs/exploration/",
-  "techniques/index.html": "faults/",
+  "techniques/index.html": "",
   "techniques/determinism/index.html": "simulation/determinism/", "techniques/same-code/index.html": "simulation/same-code/", "techniques/network/index.html": "faults/network/", "techniques/storage/index.html": "faults/storage/", "techniques/reboots/index.html": "faults/reboots/", "techniques/swarm/index.html": "faults/swarm/", "techniques/assertions/index.html": "bugs/assertions/", "techniques/debugging/index.html": "bugs/replay/", "techniques/exploration/index.html": "bugs/exploration/",
 };
 

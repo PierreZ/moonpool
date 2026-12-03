@@ -42,9 +42,6 @@ export const SECTIONS = [
   },
 ];
 
-/** Every page of the three sections, in the order of the site. */
-export const TECHNIQUES = SECTIONS.flatMap((s) => s.pages);
-
 /** The section of a page, and the pages before and after it there. */
 export function placeOf(path) {
   for (const section of SECTIONS) {

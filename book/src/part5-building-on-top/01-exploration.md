@@ -4,7 +4,7 @@
 
 A simulation campaign runs many seeds. Each seed is one timeline. For most bugs, many seeds are enough. Some bugs are different. They need a **sequence** of rare events, and no single seed produces that exact sequence. Multiverse exploration is the answer. It is the capstone of moonpool, and the `moonpool-explorer` crate implements it.
 
-[Multiverse exploration](../bugs/exploration/) draws a recorded tree on the website: the timelines of one seed of a small replicated register with a planted bug, where each forks, and the one that finds the bug. Your browser replays that timeline from its recipe. The [dungeon](../bugs/exploration/) runs the explorer itself in your browser, on the 10-floor game of `sim-dungeon-explore`, and draws every timeline it tries.
+[Timeline exploration](../bugs/exploration/) on the website runs the explorer itself in your browser, on the 10-floor game of `sim-dungeon-explore`, and draws every timeline it tries. The same page draws a recorded tree: the timelines of one seed of a small replicated register with a planted bug, where each forks, and the one that finds the bug. Your browser replays that timeline from its recipe.
 
 ## The Core Idea
 
