@@ -553,7 +553,8 @@ body.bare .main { padding: 0; max-width: none; }
 
 /* The runs per floor of the exploration page (/bugs/exploration/). */
 .reach { width: 100%; }
-.reach td { position: relative; width: 44%; font-family: var(--font-mono); }
+.reach td { position: relative; font-family: var(--font-mono); white-space: nowrap; }
+.reach td.bars { width: 30%; min-width: 90px; }
 .reach th[scope="row"] { font-family: var(--font-mono); font-weight: 400; color: var(--muted); }
 .reach .goal th { color: var(--fail); }
 .reach-bar { position: absolute; left: 0; top: 4px; bottom: 4px; background: var(--accent-tint); border-right: 2px solid var(--accent); }

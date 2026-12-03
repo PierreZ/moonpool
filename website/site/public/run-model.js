@@ -445,6 +445,17 @@ export function dungeonReach(tree) {
 }
 
 /**
+ * The first run of a tree on each floor: entry `k` is its index for floor
+ * `k + 1`, or `null` when no run reaches that floor.
+ */
+export function dungeonFirst(tree) {
+  return Array.from({ length: tree.floors }, (_, k) => {
+    const i = tree.nodes.findIndex((n) => n.journey.floor > k);
+    return i < 0 ? null : i;
+  });
+}
+
+/**
  * The dungeon page's config from the address: `seed`, `runs`, and `forks=0`
  * for the same runs as plain seeds, with no explorer.
  */

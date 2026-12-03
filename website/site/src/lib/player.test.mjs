@@ -260,6 +260,7 @@ test("the dungeon config comes from the address, with defaults", () => {
   assert.deepEqual(model.dungeonConfig("?seed=x&runs=7&forks=0", d), { seed: 1, runs: 2000, forks: false });
   const reach = model.dungeonReach({ floors: 3, nodes: [{ journey: { floor: 1 } }, { journey: { floor: 3 } }, { journey: { floor: 2 } }] });
   assert.deepEqual(reach, [3, 2, 1]);
+  assert.deepEqual(model.dungeonFirst({ floors: 4, nodes: [{ journey: { floor: 1 } }, { journey: { floor: 3 } }, { journey: { floor: 2 } }] }), [0, 1, 1, null]);
 });
 
 test("the path of a dungeon timeline covers its draws, leg after leg, each fork with its cause", () => {

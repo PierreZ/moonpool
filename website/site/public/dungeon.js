@@ -261,7 +261,7 @@ function journeyText(n) {
   const how = { dead: "the monsters won", treasure: "it found the treasure: the bug", steps: "the step limit" }[end.what] || "";
   return (
     "It reaches floor " + n.journey.floor + " in " + fmt(n.journey.steps) + " steps, and ends on floor " + end.floor +
-    (how ? ": " + how : "") + "." + (keys.length ? " New keys after its fork: " + keys.join(", ") + "." : "")
+    (how ? ": " + how : "") + "." + (keys.length ? (forked() ? " New keys after its fork: " : " Keys: ") + keys.join(", ") + "." : "")
   );
 }
 
@@ -342,6 +342,8 @@ function drawAll() {
   describe();
   drawPath();
   $("dg-bug").disabled = figures.bug === null;
+  $("dg-root").textContent = forked() ? "The root" : "The first seed";
+  if (!playing) playBtn.textContent = forked() ? "▶ Replay the search" : "▶ Replay the runs";
 }
 
 // ---- the floors of the selected timeline ----
@@ -446,7 +448,7 @@ async function loadTimeline() {
   // The recorded replay of the recorded tree's farthest timeline needs no engine.
   if (tree === recorded && want === recordedBest.index) return showTimeline(recordedBest.timeline);
   const recipe = model.dungeonRecipe(tree.nodes, want);
-  mapOut.textContent = "Replaying the timeline in your browser…";
+  mapOut.textContent = "Replaying the " + (forked() ? "timeline" : "run") + " in your browser…";
   try {
     const { run } = await runTimeline({ seed: tree.nodes[want].seed, recipe });
     if (want === selected && of === tree) showTimeline(run);
@@ -470,7 +472,7 @@ function select(i) {
 function stopPlay() {
   cancelAnimationFrame(playing);
   playing = 0;
-  playBtn.textContent = "▶ Replay the search";
+  playBtn.textContent = forked() ? "▶ Replay the search" : "▶ Replay the runs";
 }
 
 function play() {
@@ -514,7 +516,7 @@ function setAddress(c) {
   const q = "?seed=" + c.seed + "&runs=" + c.runs + (c.forks ? "" : "&forks=0");
   history.replaceState(null, "", q);
   share.textContent = "";
-  const a = Object.assign(document.createElement("a"), { href: q, textContent: "link to this exploration" });
+  const a = Object.assign(document.createElement("a"), { href: q, textContent: c.forks ? "link to this exploration" : "link to these runs" });
   share.append(a);
 }
 
@@ -529,6 +531,7 @@ async function explore() {
   const what = config.forks ? "timelines" : "seeds";
   busy = true;
   goBtn.disabled = true;
+  modeIn.disabled = true;
   stopPlay();
   setAddress(config);
   info.textContent = (config.forks ? "Exploring seed " : "Running seeds from ") + seed + " in your browser…";
@@ -553,6 +556,7 @@ async function explore() {
   } finally {
     busy = false;
     goBtn.disabled = false;
+    modeIn.disabled = false;
   }
 }
 

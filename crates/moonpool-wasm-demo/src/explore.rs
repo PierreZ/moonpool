@@ -320,12 +320,13 @@ fn seeds_only(
     record::journeys(progress);
     let seeds = (0..config.runs).map(|i| config.seed.wrapping_add(i));
     for seed in seeds.clone() {
-        // The report of a seed that finds the treasure is a failed run, not
-        // an error of the simulation: the journey has it.
-        let _ = dungeon()
+        // A seed that finds the treasure is a failed seed of the report, not
+        // an `Err`: an `Err` is a builder that cannot run.
+        dungeon()
             .set_iterations(1)
             .set_debug_seeds(vec![seed])
-            .run();
+            .run()
+            .map_err(|e| ConfigError(format!("the simulation refused it: {e}")))?;
     }
     let journeys = record::take_journeys();
     if journeys.len() as u64 != config.runs {

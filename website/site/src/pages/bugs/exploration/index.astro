@@ -21,7 +21,7 @@ import tree from "../../../runs/dungeon.json";
 import best from "../../../runs/dungeon-timeline.json";
 import register from "../../../runs/exploration.json";
 import seeds from "../../../runs/dungeon-seeds.json";
-import { dungeonReach } from "../../../../public/run-model.js";
+import { dungeonFirst, dungeonReach } from "../../../../public/run-model.js";
 
 const dungeon = repoFile("crates/moonpool-wasm-demo/src/dungeon.rs");
 const explore = repoFile("crates/moonpool-wasm-demo/src/explore.rs");
@@ -34,6 +34,9 @@ const reach = { forks: dungeonReach(tree), seeds: dungeonReach(seeds) };
 const count = (n: number) => n.toLocaleString("en-US");
 const bar = (n: number) => `width: ${Math.round((n / tree.nodes.length) * 1000) / 10}%`;
 const deepest = (r: number[]) => r.filter((n) => n > 0).length;
+const first = { forks: dungeonFirst(tree), seeds: dungeonFirst(seeds) };
+const run = (i: number | null) => (i === null ? "never" : i === 0 ? "the first run" : "run " + count(i + 1));
+const steps = (t: typeof tree) => t.nodes.reduce((n, x) => n + x.journey.steps, 0);
 
 const test = repoFile("crates/moonpool-wasm-demo/tests/exploration_tree.rs");
 const config = excerpt(test, "fn exploration() -> ExplorationConfig {", "max_recipe_len: 6,", 2);
@@ -139,24 +142,31 @@ const bug = register.nodes[bugIndex];
     runs are the timelines of seed {tree.config.seed}. The table counts the runs that reach each floor.</p>
   <div class="table-wrap">
     <table class="reach">
-      <thead><tr><th>floor</th><th>seeds only</th><th>with forks</th></tr></thead>
+      <thead><tr><th>floor</th><th>seeds only: runs there</th><th>first</th><th>with forks: runs there</th><th>first</th></tr></thead>
       <tbody>
         {reach.forks.map((n, k) => (
           <tr class={k + 1 === tree.floors ? "goal" : undefined}>
             <th scope="row">{k + 1 === tree.floors ? "$" + (k + 1) : "F" + (k + 1)}</th>
-            <td><span class="reach-bar plain" style={bar(reach.seeds[k])}></span><span class="n">{count(reach.seeds[k])}</span></td>
-            <td><span class="reach-bar" style={bar(n)}></span><span class="n">{count(n)}</span></td>
+            <td class="bars"><span class="reach-bar plain" style={bar(reach.seeds[k])}></span><span class="n">{count(reach.seeds[k])}</span></td>
+            <td>{run(first.seeds[k])}</td>
+            <td class="bars"><span class="reach-bar" style={bar(n)}></span><span class="n">{count(n)}</span></td>
+            <td>{run(first.forks[k])}</td>
           </tr>
         ))}
       </tbody>
     </table>
   </div>
   <p>With seeds only, the deepest run is on floor {deepest(reach.seeds)}. With forks, it is on floor {deepest(reach.forks)}.
-    The reason is in how the chances combine. Say that a run finds the key of a floor with a chance of
-    1 in <i>n</i>. A new seed must find <i>k</i> keys in the same run, so about <i>n</i><sup><i>k</i></sup> seeds
-    reach floor <i>k</i> + 1: the cost multiplies at each floor. The explorer keeps the run that has a key and
-    forks it, so the next key costs about <i>n</i> runs more: the cost adds up, about <i>k</i> × <i>n</i>.
-    A fork starts on the floor of its parent, so a floor that one timeline reaches is the start of many.</p>
+    "First" is the first run on that floor. A fork starts on the floor where its parent was, so the count of a
+    floor also has the forks that start there.</p>
+  <p>The reason is in how the chances combine. A new seed starts from zero. To reach a deep floor it must have
+    all its luck in one run: stay alive, find the key, and do that again on each floor. The chances multiply, so
+    each floor makes the seeds that get there many times more rare. The explorer keeps each run that makes
+    progress (the tile of the key, a key, a new floor, the same place with more health left) and forks it at that moment. A rare
+    thing becomes a chain of small steps, and each step costs a few runs. The costs add up; they do not
+    multiply.</p>
+  <p>A run counts as one in the two modes, but the runs are not the same size. The timelines of the explorer
+    live longer: {count(steps(tree))} steps of the player in all, against {count(steps(seeds))} for the plain seeds.</p>
   <p>Select "seeds only" above to run the same count of runs with no explorer, in your browser.</p>
 
   <h2>How to read it</h2>

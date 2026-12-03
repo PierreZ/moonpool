@@ -13,7 +13,7 @@ const md = (s: string) => s.replace(/ \(below\)/, "").replace(/&/g, "&amp;").rep
 ---
 <h2 id="catalogue">The catalogue</h2>
 <p>{total} fault families, read from the code: {surfaces.map((s, i) => <>{i > 0 && ", "}{s.families.length} of <code>{s.type}</code></>)}.
-  A seed decides which families are on, when each fault starts and where it strikes.</p>
+  A seed decides when each fault starts and where it strikes. With swarm testing, it also decides which families are on.</p>
 {surfaces.map((s) => (
   <section class="faults" aria-labelledby={`faults-${s.key}`}>
     <h3 class="label faults-head" id={`faults-${s.key}`}><span>{s.name}</span><span>{s.families.length} families · <a href={url(s.page)}>the page</a></span></h3>
