@@ -1,12 +1,12 @@
 ---
-// The five things a program asks the world for, and the same program on a
+// The things a program asks the world for, and the same program on a
 // simulated world. `sim` draws the second one.
 interface Props { sim?: boolean }
 const { sim = false } = Astro.props;
 const things = ["time", "network", "disk", "random", "task order"];
 ---
 <figure class="fig">
-  <svg viewBox="0 0 340 150" role="img" aria-label={sim ? "The same program. Its five wires now go to one box: the simulation, with one seed." : "A program with five wires to the world: time, network, disk, random numbers and task order."}>
+  <svg viewBox="0 0 340 150" role="img" aria-label={sim ? "The same program. Its wires now go to one box: the simulation, with one seed." : "A program with wires to the world: time, network, disk, random numbers and task order."}>
     <rect class="bx" x="10" y="52" width="96" height="46" /><text x="58" y="80" text-anchor="middle">your code</text>
     {things.map((t, i) => (
       <>
@@ -14,7 +14,7 @@ const things = ["time", "network", "disk", "random", "task order"];
         <text x="212" y={26 + i * 26} class={sim ? undefined : "mu"}>{t}</text>
       </>
     ))}
-    {sim && <><rect class="s-ac" x="200" y="6" width="130" height="136" /><text class="ac" x="324" y="20" text-anchor="end">seed 4217</text></>}
+    {sim && <><rect class="s-ac" x="200" y="6" width="130" height="136" /><text class="ac" x="324" y="20" text-anchor="end">one seed</text></>}
   </svg>
-  <figcaption>{sim ? "The same code. A world that one seed decides." : "A program asks the world for five things."}</figcaption>
+  <figcaption>{sim ? "The same code. A world that one seed decides." : "A program asks the world for the time, the network, the disk, random numbers and the order of its tasks."}</figcaption>
 </figure>

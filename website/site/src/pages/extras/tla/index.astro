@@ -47,7 +47,7 @@ const verdict = excerpt(test, "let verdict = check().check(&incs(&[1, 2, 4, 5]))
   <aside class="limits">
     <h2>What it does not do</h2>
     <p>It checks the runs that you give it, not all the behaviours of your code. It needs TLC, so Java, on the
-      machine, and a check costs about a second: check a sample of the seeds. For a long run, use
+      machine, and each check starts it: check a sample of the seeds. For a long run, use
       <code>TraceCheck::live</code>, which checks in chunks while the run goes on.</p>
   </aside>
 </Extra>

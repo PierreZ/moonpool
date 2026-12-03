@@ -13,7 +13,7 @@ facts that pages read from the code, and the style rules.
 
 ```bash
 nix develop --command website/site/scripts/build-wasm-demo.sh   # the wasm demo, once
-nix develop --command cargo test -p moonpool-wasm-demo --test site_runs
+nix develop --command cargo test -p moonpool-wasm-demo --test site_runs --test forks --test dungeon
 nix develop --command scripts/check-site-wasm.sh 1 7 42 256   # native = wasm32
 nix develop --command bash -c 'cd website/site && npm ci && npm test && npm run build'
 ```
@@ -23,7 +23,9 @@ the site, on an old book address that no longer answers, on a link to the
 site in a README or a `Cargo.toml` that has no page, on a fault of the code
 with no note in `src/lib/faults.mjs`, and on a marker that a page reads from
 the code and that is gone. `site_runs` fails once when the recorded runs of a page
-were stale, and writes them again: commit `src/runs/*.json`.
+were stale, and writes them again: commit `src/runs/*.json`. `forks` does the same
+for the tree of timelines of `/search/` (`src/runs/forks.json`), and `dungeon`
+for `/search/dungeon/` (`src/runs/dungeon*.json`).
 
 ## A page of the tour
 
@@ -71,6 +73,16 @@ enums goes in `MORE`, with a symbol and its file.
    event to the scenario or a field to `Run` (`src/engine.rs`, bump `MODEL`),
    then read it in `public/run-model.js` with a test in
    `src/lib/player.test.mjs`. Never compute it in JavaScript.
+
+## The trees of timelines
+
+`/search/` ends with a real tree of timelines of the transfer
+(`src/components/figures/Forks.astro`, `public/forks.js`,
+`public/forks-model.js`, the engine's `forks` export). `/search/dungeon/`
+(`public/dungeon.js`, the engine's `explore` and `timeline` exports) is the
+one page that an example names. Both show a recorded tree first, written by
+`tests/forks.rs` and `tests/dungeon.rs`. `/embed/transfer.html` is a live run
+alone, for the frame of a chapter of the book.
 
 ## The mark, the icons and the social card
 

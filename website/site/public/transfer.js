@@ -139,7 +139,12 @@ function mount(root) {
   );
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!/^[0-9]{1,15}$/.test(seed.value.trim())) return;
+    if (!/^[0-9]{1,15}$/.test(seed.value.trim())) {
+      stop();
+      say.className = "tr-say bad";
+      say.textContent = "A seed is a number of 1 to 15 digits.";
+      return;
+    }
     stop();
     say.className = "tr-say";
     say.textContent = "The simulator runs this seed in your browser.";

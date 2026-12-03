@@ -32,7 +32,7 @@ const run = (i: number | null) => (i === null ? "never" : i === 0 ? "the first r
   title="The dungeon"
   kicker="guide the search · live"
   section="search/"
-  description="A game that needs ten rare things in a row. Watch the explorer find the treasure in your browser."
+  description="A game that needs many rare things in a row. Watch the explorer go deeper than one seed alone, in your browser."
   prev={{ title: "Guide the search", path: "search/" }}
   next={{ title: "Every fault", path: "faults/" }}
 >
@@ -42,9 +42,9 @@ const run = (i: number | null) => (i === null ? "never" : i === 0 ? "the first r
     <li>A key is hidden in one room. On the key tile, the player finds it with a chance of 2 in 100.</li>
     <li>The stairs go down only with the key.</li>
     <li>Monsters hit the player. The run ends when the player has no health left.</li>
-    <li>The treasure is on floor 10. It is the planted bug: a run that reaches it fails.</li>
+    <li>The treasure is on floor {tree.floors}. It is the planted bug: a run that reaches it fails.</li>
   </ul>
-  <p>One seed alone stays on floor 1 or 2. The explorer keeps each run that finds something new, and starts
+  <p>One seed alone stays on floor {deepest(reach.seeds)}. The explorer keeps each run that finds something new, and starts
     new timelines from that moment. A new timeline has the same past, draw for draw. At the fork it takes a new
     seed, so its future is different.</p>
 

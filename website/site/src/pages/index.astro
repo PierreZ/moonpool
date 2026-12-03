@@ -17,7 +17,7 @@ const disk = groups.find((g: { key: string }) => g.key === "disk").faults.length
 const call = builderCall(moonpoolDocTest());
 const features = [
   ["Exact replay", "One seed gives one run. The seed that fails, fails again each time.", "simulation/"],
-  ["Time that jumps", "When each task waits, the clock jumps. One hour of timeouts runs in milliseconds.", "how-it-works/"],
+  ["Time that jumps", "When each task waits, the clock jumps. One hour of timeouts does not take one hour.", "how-it-works/"],
   [`${faults} faults`, "Lost messages, dead machines, disks that lie, clocks that drift.", "faults/"],
   ["The same code", "The code that you test is the code that you ship. Only the world changes.", "providers/"],
   ["Your own fakes", "A fake S3 is a HashMap that can lie. The seed decides when.", "fakes/"],

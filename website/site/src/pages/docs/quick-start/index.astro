@@ -27,9 +27,15 @@ ${call
     Ok(())
 }`;
 const version = workspaceVersion();
-const report = readFileSync(ROOT + "website/site/src/samples/quick-start-report.txt", "utf8").trimEnd();
+// The sample is one real run. Its wall times go: the site gives no speed figure.
+const report = readFileSync(ROOT + "website/site/src/samples/quick-start-report.txt", "utf8")
+  .trimEnd()
+  .replace(/^ *Wall Time.*\n/m, "")
+  .replace(/^( *#\d+ +seed=\d+) +\d+ms/gm, "$1");
+if (/\dms\b/.test(report)) throw new Error("the report of the quick start still has a wall time");
 const base = url();
-const first = bookChapters()[0];
+// The first chapter for a person: the guide for AI agents is not it.
+const first = bookChapters().find((c) => !c.file.endsWith("llms.md"));
 ---
 <Doc
   title="Quick start"
@@ -53,12 +59,11 @@ const first = bookChapters()[0];
 
   <h2 id="run-it">3. Run it</h2>
   <Code theme="css-variables" lang="sh" code="cargo test --test chaos -- --nocapture" />
-  <p>Ten seeds run in milliseconds of wall time. Each seed simulates a few seconds: the clock jumps to the
-    next event, so no test waits.</p>
+  <p>No seed waits for the real clock: the clock jumps to the next event.</p>
 
   <h2 id="read-the-report">4. Read the report</h2>
-  <p><code>report.eprint()</code> writes the report to stderr. This is one real run. The seeds and the wall
-    times change from run to run.</p>
+  <p><code>report.eprint()</code> writes the report to stderr. This is one real run, without its wall
+    times. The seeds change from run to run.</p>
   <pre><code>{report}</code></pre>
   <ul>
     <li><strong>✓ 100.0%</strong>: no seed failed, panicked or stopped.</li>

@@ -19,7 +19,7 @@ const hint = excerpt(transfer, "The record is in the page cache", "sync_all()");
 const swarm = lineWith(moonpoolDocTest(), "ChaosMode::Swarm");
 ---
 <Lesson path="search/" description="A rare bug needs many accidents in one run. Your code tells the simulator where to look.">
-  <p class="lede">A rare bug needs three accidents in one run. Random seeds almost never get all three. Thus your
+  <p class="lede">A rare bug needs many accidents in one run. Random seeds almost never get them all. Thus your
     code and the simulator work together.</p>
   <ol class="beats">
     <li>
@@ -55,7 +55,7 @@ const swarm = lineWith(moonpoolDocTest(), "ChaosMode::Swarm");
     <li>
       <h2>Start again from each discovery.</h2>
       <p>When a run reaches something new, moonpool keeps that moment and starts new timelines from it: the same
-        past, then a new seed. The timeline that finds the bug is one short line of text: paste it to get the bug again.</p>
+        past, then a new seed. The timeline that finds the bug is one short line of text: the engine replays it to get the bug again.</p>
       <Forks />
       <p><a class="btn" href={url("search/dungeon/")}>Watch it on a dungeon →</a></p>
     </li>
