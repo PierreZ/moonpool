@@ -58,7 +58,7 @@ Multi-process parallel exploration across CPU cores is not implemented. The expl
 
 ## The site
 
-This book is part of the [moonpool site](https://pierrez.github.io/moonpool/): each chapter sits in a section of the site (Start, Simulation, Faults, Bug finding, Reference, Extras). Each section also has one page per technique, each with a live run: a real moonpool run, compiled to wasm, in your browser. The [playground](https://pierrez.github.io/moonpool/playground/) gives you every setting of that run: type a seed, turn fault families on and off, hunt for a failing seed and replay it. The [extras](https://pierrez.github.io/moonpool/extras/) describe `moonpool-journal` and `moonpool-rpc` in depth, byte by byte, from their code.
+This book is part of the [moonpool site](https://pierrez.github.io/moonpool/): each chapter sits in a section of the site (Start, Simulation, Faults, Bug finding, Reference, Extras). The sections Simulation, Faults and Bug finding also have one page per technique, each with a live run: a real moonpool run, compiled to wasm, in your browser. The [playground](https://pierrez.github.io/moonpool/playground/) gives you every setting of that run: type a seed, turn fault families on and off, hunt for a failing seed and replay it. The [extras](https://pierrez.github.io/moonpool/extras/) describe `moonpool-journal` and `moonpool-rpc` in depth, byte by byte, from their code.
 
 ## How to read this book
 

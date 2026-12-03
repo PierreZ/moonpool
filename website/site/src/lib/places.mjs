@@ -45,7 +45,7 @@ const HEADS = {
   "part2-foundations/04-provider-pattern.md": "simulation",
   "part2-foundations/12-same-code.md": "simulation",
   "part2-foundations/08-process-workload.md": "simulation",
-  "part3-building/25-metrics.md": "simulation",
+  "part3-building/25-metrics.md": "extras",
   "part4-integration/07-wasm.md": "simulation",
   "part4-networking/01-simulating-network.md": "simulation",
   "part3-building/06-chaos-vs-simulation.md": "faults",
@@ -77,7 +77,7 @@ const MOVED = {
 
 /**
  * Give each chapter its place. A chapter that leaves its parent is at depth 0
- * in its new place; a chapter under it keeps its depth.
+ * in its new place, and its own children go with it.
  * @param {{ title: string, file: string, depth: number }[]} list SUMMARY order
  * @returns {{ title: string, file: string, depth: number, place: string }[]}
  */
@@ -85,10 +85,13 @@ export function placed(list, heads = HEADS, moved = MOVED) {
   const keys = new Set(PLACES.map((p) => p.key));
   const out = [];
   let head;
+  let lift; // the last moved chapter: its place, and its depth in SUMMARY.md
   for (const c of list) {
     if (GUIDE_INDEX.includes(c.file)) continue;
+    if (lift && c.depth <= lift.depth) lift = undefined;
     let place, depth = c.depth;
-    if (moved[c.file]) { place = moved[c.file]; depth = 0; }
+    if (moved[c.file]) { place = moved[c.file]; depth = 0; lift = { place, depth: c.depth }; }
+    else if (lift) { place = lift.place; depth = c.depth - lift.depth; }
     else if (c.depth === 0) { place = heads[c.file]; head = place; }
     else place = head;
     if (!keys.has(place)) throw new Error(`${c.file} has no place (src/lib/places.mjs)`);

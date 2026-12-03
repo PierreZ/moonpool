@@ -20,6 +20,6 @@ const { title: h1, html } = await renderChapter(file, import.meta.env.BASE_URL.r
 const { place, prev, next } = placeOfChapter(file);
 const link = (c?: { title: string; file: string }) => (c ? { title: c.title, path: pathOf(c.file) } : undefined);
 ---
-<Doc title={h1 ?? title} kicker={`${place.name.toLowerCase()}: chapter`} place={place.key} here={pathOf(file)} prev={link(prev) ?? { title: place.name, path: place.path }} next={link(next)}>
+<Doc title={h1 ?? title} kicker={`${place.name.toLowerCase()}: chapter`} place={place.key} here={pathOf(file)} prev={link(prev) ?? place.pages.at(-1)} next={link(next)}>
   <Fragment set:html={html} />
 </Doc>

@@ -87,7 +87,7 @@ test("each chapter of the book has one place, and the pager stays in the place",
   assert.equal(of("part3-building/10-network-faults.md"), "faults");
   assert.equal(of("part5-building-on-top/03-frontier-controller.md"), "bugs");
   assert.equal(of("part4-networking/01-simulating-network.md"), "simulation");
-  for (const e of EXTRAS) assert.equal(of(e.chapter), e.chapter === "part3-building/25-metrics.md" ? "simulation" : "extras", e.chapter);
+  for (const e of EXTRAS) assert.equal(of(e.chapter), "extras", e.chapter);
   // The pager of a chapter goes through the chapters of its place only.
   const { place, prev, next } = placeOfChapter("part3-building/10-network-faults.md");
   assert.equal(place.key, "faults");
@@ -100,6 +100,10 @@ test("placed gives a child the place of its parent, and a moved chapter its own"
   const list = parseSummary("[W](./welcome.md)\n- [A](./a.md)\n  - [B](./b.md)\n  - [C](./c.md)\n  - [D](./d.md)\n");
   const out = placed(list, { "a.md": "faults" }, { "c.md": "extras" });
   assert.deepEqual(out.map((c) => [c.file, c.place, c.depth]), [["a.md", "faults", 0], ["b.md", "faults", 1], ["c.md", "extras", 0], ["d.md", "faults", 1]]);
+  // The children of a moved chapter go with it, one level under it.
+  const deep = parseSummary("- [A](./a.md)\n  - [B](./b.md)\n    - [C](./c.md)\n  - [D](./d.md)\n- [E](./e.md)\n");
+  const lifted = placed(deep, { "a.md": "faults", "e.md": "bugs" }, { "b.md": "extras" });
+  assert.deepEqual(lifted.map((c) => [c.file, c.place, c.depth]), [["a.md", "faults", 0], ["b.md", "extras", 0], ["c.md", "extras", 1], ["d.md", "faults", 1], ["e.md", "bugs", 0]]);
   assert.throws(() => placed(list, {}, {}), /a\.md has no place/);
   assert.throws(() => placed(list, { "a.md": "faults", "gone.md": "bugs" }, {}), /names \[gone\.md\]/);
 });

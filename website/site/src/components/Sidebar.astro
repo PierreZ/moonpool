@@ -17,7 +17,7 @@ const { pages, chapters } = shelf(place);
 type Node = { title: string; path: string; children: Node[] };
 const current = (path: string) => (path === here ? "page" : undefined);
 ---
-<details class="sidebar" open data-sidebar>
+<details class="sidebar" open data-sidebar data-pagefind-ignore>
   <summary class="label">{name}: pages and chapters</summary>
   <div class="sidebar-body">
     <nav aria-label={`${name}: pages`}>

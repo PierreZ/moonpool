@@ -31,6 +31,8 @@
   var toggle = document.querySelector("[data-search-toggle]");
   if (!form || !toggle) return;
   var input = form.querySelector("input");
+  var status = form.querySelector(".search-status");
+  toggle.hidden = false; // the button is of no use with no script
   function open(yes) {
     form.hidden = !yes;
     toggle.setAttribute("aria-expanded", String(yes));
@@ -38,17 +40,16 @@
   }
   toggle.addEventListener("click", function () { open(form.hidden); });
   document.addEventListener("keydown", function (e) {
-    if (e.key === "Escape" && !form.hidden) { open(false); toggle.focus(); }
+    if (e.key !== "Escape" || form.hidden) return;
+    var inside = form.contains(document.activeElement);
+    open(false);
+    if (inside) toggle.focus();
   });
   var list = form.querySelector(".search-results");
   var pagefind = null, seq = 0;
   function show(items, q) {
     list.replaceChildren();
-    if (q && items.length === 0) {
-      var none = document.createElement("li");
-      none.textContent = "No page has “" + q + "”.";
-      list.append(none);
-    }
+    status.textContent = !q ? "" : items.length === 0 ? "No page has “" + q + "”." : items.length + (items.length === 1 ? " page" : " pages, the best first");
     items.forEach(function (r) {
       var li = document.createElement("li");
       var a = document.createElement("a");
@@ -60,6 +61,11 @@
       list.append(li);
     });
   }
+  // Enter opens the first result.
+  form.addEventListener("submit", function () {
+    var first = list.querySelector("a");
+    if (first) location.href = first.href;
+  });
   input.addEventListener("input", function () {
     var q = input.value.trim(), mine = ++seq;
     if (!q) { show([], ""); return; }

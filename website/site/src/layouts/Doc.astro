@@ -18,6 +18,8 @@ interface Props {
   place?: string;
   /** The address of this page, relative to the base, when it is not a folder ("part3-building/08-buggify.html"). */
   here?: string;
+  /** False keeps the page out of the search. */
+  index?: boolean;
   prev?: Sibling;
   next?: Sibling;
 }
@@ -28,10 +30,10 @@ const kicker = Astro.props.kicker ?? fm.kicker ?? "";
 const { prev, next, place } = Astro.props;
 const section = place ? placeByKey(place).path : (Astro.props.section ?? fm.section ?? "");
 const base = import.meta.env.BASE_URL.replace(/\/?$/, "/");
-const here = Astro.props.here ?? Astro.url.pathname.slice(base.length).replace(/index\.html$/, "").replace(/([^/])$/, "$1/");
+const here = Astro.props.here ?? Astro.url.pathname.slice(base.length).replace(/index\.html$/, "").replace(/([^/])$/, (m) => (/\.html$/.test(Astro.url.pathname) ? m : m + "/"));
 ---
-<Base title={title} description={description} section={section}>
-  <div class={place ? "guide" : undefined}>
+<Base title={title} description={description} section={section} index={Astro.props.index}>
+  <div class={place ? "placed" : undefined}>
   {place && <Sidebar place={place} here={here} />}
   <div class="page">
     <div class="titleblock">

@@ -9,6 +9,7 @@ import Doc from "../../../layouts/Doc.astro";
 import { url } from "../../../nav";
 import { builderCall, moonpoolDocTest, workspaceVersion } from "../../../lib/source.mjs";
 import { ROOT } from "../../../lib/book.mjs";
+import { shelf } from "../../../lib/places.mjs";
 
 const test = moonpoolDocTest();
 const call = builderCall(test);
@@ -34,7 +35,7 @@ const base = url();
   place="start"
   description="Add moonpool, write one test, run it, read the report, replay a seed."
   prev={{ title: "Start", path: "start/" }}
-  next={{ title: "Guide for AI Agents", path: "llms.html" }}
+  next={shelf("start").chapters[0]}
 >
   <h2 id="install">1. Add moonpool</h2>
   <p>Add the two crates to the <code>[dev-dependencies]</code> of your crate. The default features of

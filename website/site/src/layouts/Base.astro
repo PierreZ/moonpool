@@ -12,12 +12,15 @@ interface Props {
   section?: string;
   /** No top bar and no footer: a page that another page embeds in a frame. */
   bare?: boolean;
+  /** False keeps the page out of the search (the 404 page). */
+  index?: boolean;
 }
 const {
   title,
   description = "moonpool: deterministic simulation testing for Rust. One seed gives one exact run.",
   section = "",
   bare = false,
+  index = true,
 } = Astro.props;
 const full = title ? `${title} · moonpool` : "moonpool";
 ---
@@ -59,7 +62,7 @@ const full = title ? `${title} · moonpool` : "moonpool";
       {NAV.map((n) => <a href={url(n.path)} aria-current={section === n.path ? "true" : undefined}>{n.name}</a>)}
     </nav>
     <div class="tools">
-      <button class="tool" type="button" data-search-toggle aria-controls="site-search" aria-expanded="false" aria-label="Search the site">
+      <button class="tool" type="button" hidden data-search-toggle aria-controls="site-search" aria-expanded="false" aria-label="Search the site">
         <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><circle cx="6" cy="6" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M9.5 9.5 13 13" stroke="currentColor" stroke-width="1.5"/></svg>
       </button>
       <button class="tool" type="button" data-theme-toggle aria-label="Switch light or dark">
@@ -68,13 +71,14 @@ const full = title ? `${title} · moonpool` : "moonpool";
       <a class="tool" href={REPO}><span class="wide">GitHub&nbsp;</span>→</a>
     </div>
   </header>
-  <form class="search" id="site-search" role="search" hidden data-search={url("pagefind/pagefind.js")} onsubmit="return false">
+  <form class="search" id="site-search" role="search" hidden data-search={url("pagefind/pagefind.js")} onsubmit="return false" data-pagefind-ignore>
     <label class="label" for="site-search-input">Search the site: the pages and the chapters</label>
     <input id="site-search-input" type="search" placeholder="Search" autocomplete="off" />
-    <ul class="search-results" aria-live="polite"></ul>
+    <p class="search-status label" role="status"></p>
+    <ul class="search-results"></ul>
   </form>
   </>}
-  <main id="content" class="main" data-pagefind-body={bare ? undefined : ""}>
+  <main id="content" class="main" data-pagefind-body={bare || !index ? undefined : ""}>
     <slot />
   </main>
   {!bare && <footer class="footer label">
