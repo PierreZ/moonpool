@@ -1,0 +1,48 @@
+---
+// Extras, the journal: a bad checksum is a crash or rot, and the journal
+// tells which. The code is the doc test of the crate.
+import { Code } from "astro:components";
+import Extra from "../../../layouts/Extra.astro";
+import Rot from "../../../components/figures/Rot.astro";
+import { crateDocTest, excerpt, repoFile } from "../../../lib/source.mjs";
+
+const test = crateDocTest(repoFile("crates/moonpool-journal/src/lib.rs"));
+const commit = excerpt(test, "let ballot =", "journal.commit(batch)");
+const open = excerpt(test, "let (journal, recovery) =", "recovery.corrupt.is_empty()");
+---
+<Extra path="extras/journal/" description="A write-ahead journal that tells a crash apart from corruption and names the damaged entry.">
+  <p class="lede">Your log reads an entry with a bad checksum. Is it the end of a write that a crash cut? Or an old
+    entry that the disk damaged?</p>
+  <Rot />
+  <ol class="beats">
+    <li>
+      <h2>The two cases need opposite actions.</h2>
+      <p>A write that a crash cut was never acknowledged: drop it. An entry that rotted was acknowledged: a log
+        that cuts there can erase data that the whole system agreed on.</p>
+    </li>
+    <li>
+      <h2>A record far from the entry.</h2>
+      <p>The journal keeps the identity of each entry in a second place. When the entry is damaged, the record
+        proves that it was written and says which entry it was.</p>
+    </li>
+    <li>
+      <h2>Commit a batch.</h2>
+      <Code theme="css-variables" lang="rust" code={commit} />
+      <p>A position is a number that you choose. Positions go in any order, with gaps.</p>
+    </li>
+    <li>
+      <h2>Open, and read what recovery found.</h2>
+      <Code theme="css-variables" lang="rust" code={open} />
+      <p>A damaged position is <code>Corrupt</code> or <code>Ambiguous</code>. Your replication layer gets a
+        corrupt entry again from a peer.</p>
+    </li>
+  </ol>
+  <aside class="limits">
+    <h2>What it does not do</h2>
+    <p>It cannot always tell. With one sync per commit (<code>Durability::Batched</code>), a damaged entry of the
+      last batch is <code>Ambiguous</code>: a crash or rot, and nothing on the machine says which.</p>
+    <p>It does not replicate and it knows no protocol. It names the damage on one machine; the repair from a peer is
+      your code. The design is CLSTORE, from the paper "Protocol-Aware Recovery for Consensus-Based Storage"
+      (FAST '18).</p>
+  </aside>
+</Extra>

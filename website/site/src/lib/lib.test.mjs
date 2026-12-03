@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { chapters, parseSummary, pathOf, placeToc, rewriteLinks, splitCode, takeTitle, tocHtml } from "./book.mjs";
 import { bookChapters, DOCS_PAGES, neighbours, shelf } from "./docs.mjs";
 import { TOUR, tourStop } from "./tour.mjs";
+import { EXTRAS, extraStop, unknownExtras } from "./extras.mjs";
 import { builderCall, crateDocTest, moonpoolDocTest, moonpoolReadmeCrates, readmeCrates } from "./source.mjs";
 
 const BASE = "/moonpool/";
@@ -215,4 +216,18 @@ test("the fault catalogue has each fault of the code, with its notes", async () 
   for (const f of faults) assert.ok(f.models.length > 10 && f.finds.length > 10, f.name);
   assert.equal(new Set(faults.map((f) => f.id)).size, faults.length, "each fault has its own anchor");
   assert.equal(words("DroppedMutationDiscard"), "dropped mutation discard");
+});
+
+test("each extra is a crate of the Extras table of the README, with a chapter of the book", () => {
+  assert.deepEqual(unknownExtras(), []);
+  assert.deepEqual(unknownExtras([{ name: "moonpool-rpc", group: "extras" }]), ["moonpool-journal", "moonpool-walk"]);
+  const files = chapters().map((c) => pathOf(c.file));
+  EXTRAS.forEach((e, i) => {
+    assert.ok(files.includes(e.chapter), e.chapter);
+    const { stop, prev, next } = extraStop(e.path);
+    assert.equal(stop, e);
+    assert.equal(prev, EXTRAS[i - 1]);
+    assert.equal(next, EXTRAS[i + 1]);
+  });
+  assert.throws(() => extraStop("extras/nothing/"), /not a page of EXTRAS/);
 });

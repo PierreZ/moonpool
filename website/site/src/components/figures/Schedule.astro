@@ -1,0 +1,17 @@
+---
+// A drawing: the walk owns the schedule. One seed draws the next move among
+// the messages in flight and the nodes.
+const moves = [["deliver", ""], ["drop", "ft"], ["duplicate", "ft"], ["reorder", "ft"], ["crash", "bg"], ["restart", ""]] as const;
+---
+<figure class="fig">
+  <svg viewBox="0 0 340 118" role="img" aria-label="Messages in flight between two state machines. The seed draws the next move: deliver, drop, duplicate, reorder, crash or restart. The checks of the model run after each move.">
+    <rect class="bx" x="6" y="10" width="72" height="34" /><text x="42" y="31" text-anchor="middle">machine A</text>
+    <rect class="bx" x="262" y="10" width="72" height="34" /><text x="298" y="31" text-anchor="middle">machine B</text>
+    <rect class="bx dash" x="96" y="6" width="148" height="42" /><text class="mu small" x="170" y="19" text-anchor="middle">in flight</text>
+    <text x="170" y="37" text-anchor="middle">Put 1 · Put 1 · Ack 0</text>
+    <line class="ln" x1="78" y1="27" x2="96" y2="27" /><line class="ln" x1="244" y1="27" x2="262" y2="27" />
+    <text class="mu small" x="6" y="72">the seed draws the next move</text>
+    {moves.map(([name, kind], i) => <text class={kind || undefined} x={6 + (i % 3) * 112} y={90 + Math.floor(i / 3) * 18}>{kind ? "⚡ " : "→ "}{name}</text>)}
+  </svg>
+  <figcaption>After each move, the checks of your model run.</figcaption>
+</figure>
