@@ -9,7 +9,7 @@ import TransferRun from "../components/TransferRun.astro";
 import { url } from "../nav";
 import { TOUR } from "../lib/tour.mjs";
 import { catalogue } from "../lib/faults.mjs";
-import { builderCall, moonpoolDocTest, workspaceVersion } from "../lib/source.mjs";
+import { builderCall, moonpoolDocTest } from "../lib/source.mjs";
 
 const groups = catalogue();
 const faults = groups.reduce((n: number, g: { faults: unknown[] }) => n + g.faults.length, 0);
@@ -82,7 +82,7 @@ const compare = [
 
     <section aria-labelledby="first-test">
       <h2 class="label" id="first-test">The first test</h2>
-      <Code theme="css-variables" lang="toml" code={`[dev-dependencies]\nmoonpool = "${workspaceVersion()}"`} />
+      <Code theme="css-variables" lang="sh" code="cargo add --dev moonpool" />
       <Code theme="css-variables" lang="rust" code={call} />
       <p><a href={url("docs/quick-start/")}>The quick start</a> has the whole file and its report.</p>
     </section>

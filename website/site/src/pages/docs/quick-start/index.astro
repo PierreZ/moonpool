@@ -7,7 +7,7 @@ import { Code } from "astro:components";
 import { readFileSync } from "node:fs";
 import Doc from "../../../layouts/Doc.astro";
 import { url } from "../../../nav";
-import { builderCall, moonpoolDocTest, workspaceVersion } from "../../../lib/source.mjs";
+import { builderCall, moonpoolDocTest } from "../../../lib/source.mjs";
 import { ROOT } from "../../../lib/book.mjs";
 import { bookChapters } from "../../../lib/docs.mjs";
 import { pathOf } from "../../../lib/book.mjs";
@@ -30,7 +30,6 @@ ${call
   .join("\n")}
     Ok(())
 }`;
-const version = workspaceVersion();
 // The sample is one real run. Its wall times go: the site gives no speed figure.
 const report = readFileSync(ROOT + "website/site/src/samples/quick-start-report.txt", "utf8")
   .trimEnd()
@@ -51,9 +50,10 @@ const first = bookChapters().find((c) => !c.file.endsWith("llms.md"));
   next={{ title: first.title, path: pathOf(first.file) }}
 >
   <h2 id="install">1. Add moonpool</h2>
-  <p>Add the two crates to the <code>[dev-dependencies]</code> of your crate. The default features of
-    <code>moonpool</code> give the simulator and the Tokio providers.</p>
-  <Code theme="css-variables" lang="toml" code={`[dev-dependencies]\nmoonpool = "${version}"\nasync-trait = "0.1"`} />
+  <p>Add the two crates to the <code>[dev-dependencies]</code> of your crate. Cargo writes the
+    newest version. The default features of <code>moonpool</code> give the simulator and the Tokio
+    providers.</p>
+  <Code theme="css-variables" lang="sh" code="cargo add --dev moonpool async-trait" />
 
   <h2 id="the-first-test">2. Write the first test</h2>
   <p>Put this file in <code>tests/chaos.rs</code>. <code>Server</code> is the system under test: a

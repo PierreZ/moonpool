@@ -99,8 +99,10 @@ A page never holds a copy of code or of a figure that can go stale.
 - the provider traits (`homeFigures().providers`): the table of the providers page;
 - the code samples of the tour: a function (`repoFn`), the lines between two
   markers (`excerpt`) or one line (`lineWith`) of a file that CI compiles. A
-  marker that is gone fails the build;
-- the workspace version: the dependency lines.
+  marker that is gone fails the build.
+
+The dependency lines are `cargo add --dev moonpool`: Cargo writes the newest
+version, so the site shows no version number.
 
 `src/lib/lib.test.mjs` checks each reader against the real files.
 

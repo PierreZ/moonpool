@@ -102,13 +102,6 @@ export function homeFigures() {
   };
 }
 
-/** The `major.minor` of the workspace version (Cargo.toml), as a dependency line uses it. */
-export function workspaceVersion() {
-  const m = /^version = "(\d+\.\d+)\.\d+"/m.exec(readFileSync(ROOT + "Cargo.toml", "utf8"));
-  if (!m) throw new Error("Cargo.toml has no workspace version");
-  return m[1];
-}
-
 /**
  * The text of a top-level `fn name` (or `async fn name`) of a Rust file, from its line to the `}`
  * at the start of a line that closes it. A page shows code that CI compiles.
