@@ -21,10 +21,6 @@ sim = ["dep:moonpool-sim"]
 # tokio passthrough), so the documented lean
 # config `default-features = false, features = ["tokio"]` has the macro too.
 tokio = ["moonpool-core/tokio-providers", "moonpool-core/select"]
-# hyper 1.x integration (moonpool::hyper). Off by default, including in the
-# batteries-included default above: a stack that speaks no HTTP should not
-# compile h2 and tower, and the lean production tree stays free of hyper.
-hyper = ["dep:moonpool-hyper"]
 # Prometheus registry adapter (moonpool::prometheus): scrape the metrics your
 # code already keeps into the simulation report. Off by default, including in
 # the batteries-included default above — a stack that keeps no metrics should
@@ -33,7 +29,7 @@ prometheus = ["dep:moonpool-prometheus"]
 # Typed dynamic-endpoint RPC (moonpool::rpc), from moonpool-rpc with its
 # default prost codec. Off by default, including in the batteries-included
 # default above: a stack that uses no RPC compiles none of it. The RPC crate
-# never depends on the simulation, and hyper stays independent of it.
+# never depends on the simulation.
 rpc = ["dep:moonpool-rpc"]
 # The `#[moonpool_rpc::service]` attribute (proc-macro dependencies), also
 # reachable as `moonpool::rpc::service`; its generated code names the
@@ -46,7 +42,6 @@ rpc-tls-pki = ["rpc-tls", "moonpool-rpc/tls-pki"]
 
 [dependencies]
 moonpool-core = { path = "../moonpool-core", version = "0.8.0", default-features = false }
-moonpool-hyper = { path = "../moonpool-hyper", version = "0.8.0", optional = true }
 moonpool-prometheus = { path = "../moonpool-prometheus", version = "0.8.0", optional = true }
 moonpool-rpc = { path = "../moonpool-rpc", version = "0.8.0", optional = true }
 moonpool-sim = { path = "../moonpool-sim", version = "0.8.0", optional = true }
@@ -54,24 +49,12 @@ moonpool-sim = { path = "../moonpool-sim", version = "0.8.0", optional = true }
 [dev-dependencies]
 async-trait = "0.1"
 tokio = { version = "1", features = ["rt", "macros", "time"] }
-# The metastable retry-storm example speaks real gRPC. Runtime-free tonic core
-# (no `tonic::transport`, which hard-codes tokio) plus the prost codec, with the
-# two messages hand-derived so no `protoc` is needed to build this crate.
-prost = "0.14"
-tonic = { version = "0.14", default-features = false, features = ["codegen"] }
-tonic-prost = "0.14"
 
 # Production-usage example, also driven through the simulator by its #[test].
 [[example]]
 name = "retrying_worker"
 test = true
 required-features = ["tokio"]
-
-# A metastable failure (gRPC retry storm) rendered as an ASCII time series.
-[[example]]
-name = "metastable_grpc_retry_storm"
-test = true
-required-features = ["sim", "hyper", "prometheus"]
 
 [lints]
 workspace = true

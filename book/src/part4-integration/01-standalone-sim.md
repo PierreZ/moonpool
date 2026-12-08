@@ -4,9 +4,8 @@
 **moonpool-sim is a standalone simulation engine.** It does not ask you to
 adopt an actor system or an RPC framework. Provider traits, chaos injection,
 assertions and fork-based exploration work with the protocol your application
-already speaks: raw TCP, HTTP/1 through hyper, axum behind hyper, tonic gRPC
-over h2, or a service whose database boundary is a trait with an in-memory
-fake behind it.
+already speaks: raw TCP, HTTP/1 through hyper, axum behind hyper, or a service
+whose database boundary is a trait with an in-memory fake behind it.
 
 Most teams do not design a new networking stack. They run services behind a
 load balancer, call databases, and ship features. Moonpool takes control of the
@@ -29,18 +28,22 @@ traits. `SimTcpStream` implements them, and so does the `Compat`-wrapped
 `tokio::net::TcpStream` that `TokioNetworkProvider` hands out in production.
 Any library that reads and writes through trait-based I/O can therefore sit on
 top of a simulated stream. hyper 1.x defines its own `rt::Read` and
-`rt::Write` traits, and `moonpool_hyper::HyperIo` implements them over the
-futures-io shape. One thin adapter, and hyper, axum, tonic and tower run
-unchanged.
+`rt::Write` traits. The axum example of `moonpool-sim-examples` has a small
+adapter, `HyperIo`, that implements them over the futures-io shape.
+
+> **Warning: hyper is not deterministic.** hyper and axum were not written for
+> a deterministic simulation, and moonpool does not control everything they
+> do. A seed of a hyper run may not replay exactly. For this reason moonpool
+> publishes no hyper integration: the adapter is example code that you copy.
+> For calls between your own processes, use
+> [moonpool-rpc](../part4-networking/01-simulating-network.md).
 
 This is a design choice, not luck. The provider traits match the shape the
 tokio ecosystem already uses so that existing libraries need no fork.
 
-## Proof: Real HTTP Over Simulated TCP
+## Example: HTTP Over Simulated TCP
 
-The integration test in
-[`crates/moonpool-sim/tests/hyper_http.rs`](https://github.com/PierreZ/moonpool/blob/main/crates/moonpool-sim/tests/hyper_http.rs)
-runs an unmodified hyper HTTP/1.1 server over simulated TCP with network
+A hyper HTTP/1.1 server runs with no change over simulated TCP with network
 chaos. The server process is short:
 
 ```rust
@@ -76,10 +79,6 @@ that delays, drops and corrupts bytes.
 The client side mirrors it: `ctx.network().connect(addr)`, wrap the stream in
 `HyperIo`, hand it to `hyper::client::conn::http1::handshake`. The result is
 real request and response cycles over a network that tries to break them.
-
-HTTP/2 asks more of the runtime. It spawns tasks and reads a clock.
-[The hyper Stack](./08-hyper-stack.md) shows what `moonpool-hyper` supplies
-for that, and what it gives you for gRPC.
 
 ## Spawning Inside a Simulation
 
@@ -132,14 +131,13 @@ moonpool_sim::select! {
 }
 ```
 
-That is a hyper HTTP/1 decision, not a moonpool constraint. h2 connection
-futures, axum handlers, tonic services and tower middleware are all `Send`.
-Spawn them freely.
+That is a hyper HTTP/1 decision, not a moonpool constraint.
 
 ## What This Means For You
 
-If your application talks through trait-based I/O (hyper, axum, tonic and most
-of the ecosystem do), you can simulate it. The procedure is:
+If your application talks through trait-based I/O, you can simulate it. With
+a library that was not written for a deterministic simulation, such as hyper,
+expect less: the run finds bugs, but a seed may not replay exactly. The procedure is:
 
 1. Define a `Process` that binds a listener and serves connections.
 2. Define a `Workload` that connects, sends requests and checks the answers.

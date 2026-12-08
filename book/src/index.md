@@ -21,7 +21,7 @@ This page is a map of the book. Each entry links to one chapter and says what it
 | How do I take down a whole rack? | [Correlated Outages and Self-Crashes](./part3-building/30-outages.md) |
 | How do I use assertions? | [Assertions: Finding Bugs](./part3-building/12-assertions.md) |
 | A seed failed. What now? | [Debugging a Failing Seed](./part3-building/20-debugging.md) |
-| How do I test an existing app (axum, tonic, hyper)? | [Using moonpool-sim Standalone](./part4-integration/01-standalone-sim.md) |
+| How do I test an existing app (for example axum)? | [Using moonpool-sim Standalone](./part4-integration/01-standalone-sim.md) |
 | How do I ship this to production? | [Using Providers in Production](./part4-integration/05-production.md) |
 | How do processes call each other? | [Typed RPC with moonpool-rpc](./part4-networking/02-rpc.md) |
 | I need a durable log | [A Crash-Aware Journal](./part5-building-on-top/08-journal.md) |
@@ -81,7 +81,7 @@ This page is a map of the book. Each entry links to one chapter and says what it
 - [Numeric Assertions](./part3-building/15-numeric-assertions.md): the two numeric macros and watermarks.
 - [Compound Assertions](./part3-building/16-compound-assertions.md): `assert_sometimes_all!` and `assert_sometimes_each!`.
 - [Events and Invariants](./part3-building/17-events-and-invariants.md): plain `tracing` events, the `Invariant` trait, the fault timeline.
-- [Application Metrics](./part3-building/25-metrics.md): per-node Prometheus metrics in the report, a metastable failure.
+- [Application Metrics](./part3-building/25-metrics.md): per-node Prometheus metrics in the report.
 - [Designing Workloads That Find Bugs](./part3-building/19-designing-workloads.md): operation alphabets, swarm, invariant patterns.
 - [Debugging a Failing Seed](./part3-building/20-debugging.md): the workflow.
 - [Reproducing with FixedCount](./part3-building/21-reproducing.md): pin the seed, turn up the logs.
@@ -94,7 +94,6 @@ This page is a map of the book. Each entry links to one chapter and says what it
 - [Using moonpool-sim Standalone](./part4-integration/01-standalone-sim.md): real HTTP over simulated TCP.
 - [Where to Draw the Line](./part4-integration/02-mock-boundaries.md): fakes vs containers, per dependency.
 - [Wiring a Web Service](./part4-integration/03-wiring-a-web-service.md): an axum service step by step.
-- [The hyper Stack: gRPC and HTTP](./part4-integration/08-hyper-stack.md): `H2Server`, `ReconnectingChannel`, tonic.
 - [What You're Testing (and What You're Not)](./part4-integration/04-scope-and-tradeoffs.md): the limits of the model.
 - [Using Providers in Production](./part4-integration/05-production.md): `TokioProviders`, the lean dependency tree, inert fault sites.
 - [Migrating Existing Code to Providers](./part4-integration/06-migrating-existing-code.md): the call mapping and the gotchas.
@@ -126,5 +125,4 @@ This page is a map of the book. Each entry links to one chapter and says what it
 - [Fault Reference](./appendix/04-fault-reference.md): every fault family with defaults.
 - [Glossary](./appendix/05-glossary.md): the terms.
 - [Sim Compatibility Checklist](./appendix/06-sim-compatibility.md): ten checks before code runs in a simulation.
-- [Calibrating Against a Real Machine](./appendix/07-calibration.md): `moonpool-calibrate` measures a disk and a network.
 - [Running Simulation Binaries with xtask](./appendix/08-xtask.md): `cargo xtask sim`.

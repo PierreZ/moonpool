@@ -19,14 +19,14 @@ This page is a dense map of moonpool for a coding agent that adds deterministic 
 
 | Crate | Depend on it for | Features |
 |-------|------------------|----------|
-| `moonpool` | The facade. `moonpool_core::*`, `moonpool_sim::*` under `sim`, modules `hyper`, `prometheus`, `rpc`. | `default = ["sim", "tokio"]`, `hyper`, `prometheus`, `rpc`, `rpc-derive`, `rpc-tls`, `rpc-tls-pki` |
+| `moonpool` | The facade. `moonpool_core::*`, `moonpool_sim::*` under `sim`, modules `prometheus`, `rpc`. | `default = ["sim", "tokio"]`, `prometheus`, `rpc`, `rpc-derive`, `rpc-tls`, `rpc-tls-pki` |
 | `moonpool-core` | Provider traits and core types. | `default = ["tokio-providers", "select"]`, `compio-providers`, `deterministic-select` |
 | `moonpool-sim` | The runtime, builder, chaos, assertions, observability. | `default = ["tokio-providers", "exploration"]` |
 | `moonpool-assertions`, `moonpool-buggify` | Probes and fault sites for libraries. Zero dependencies. | none |
 | `moonpool-tla` | Check a run's trace against a TLA+ spec with TLC (`Trace`, `TraceCheck`, `Verdict`); `TraceCheck::live` checks a long run in chunks while it runs (`Live`). Zero dependencies. `moonpool_sim::observability::tla::trace_from_timeline` builds the trace from the timeline. | none |
 | `moonpool-walk` | A seeded random walk over sans-I/O state machines (`Model`, `Walk`, `Harness`), with coverage-driven exploration (`Walk::explore`, `Timeline`). No simulator. See [the chapter](./part5-building-on-top/09-walk.md). | none |
 | `moonpool-explorer` | Multiverse exploration (`fork`, `mmap`). | none |
-| `moonpool-hyper`, `moonpool-rpc`, `moonpool-prometheus`, `moonpool-journal` | HTTP/2, typed RPC, metrics, a CLSTORE journal. | see the [Crate Map](./appendix/02-crate-map.md) |
+| `moonpool-rpc`, `moonpool-prometheus`, `moonpool-journal` | Typed RPC, metrics, a CLSTORE journal. | see the [Crate Map](./appendix/02-crate-map.md) |
 
 Production: `moonpool = { default-features = false, features = ["tokio"] }`. Simulation harness: `moonpool-sim` in dev-dependencies or a separate binary crate. wasm: `moonpool-sim` with `default-features = false`.
 
@@ -264,6 +264,6 @@ For provider tests without the runner: `SimWorld::new_with_seed(seed)`, `new_wit
 | CPU and gray failure | `crates/moonpool-sim/tests/cpu.rs` |
 | Exploration | `crates/moonpool-sim-examples/src/maze.rs`, `dungeon.rs`, `crates/moonpool-sim/tests/exploration.rs` |
 | Metrics | `crates/moonpool-prometheus/tests/simulation.rs`, `crates/moonpool-sim-examples/src/metrics_service.rs` |
-| HTTP and gRPC | `crates/moonpool-sim-examples/src/axum_web.rs`, `tonic_grpc.rs` |
+| HTTP (hyper is not deterministic: example only) | `crates/moonpool-sim-examples/src/axum_web/` |
 | Determinism | `crates/moonpool-sim/tests/determinism.rs`, `determinism_canary.rs` |
 | RPC campaigns | `crates/moonpool-rpc-sim/src/` |

@@ -1,11 +1,18 @@
 //! Axum web service simulation example.
 //!
-//! Demonstrates how to test an existing axum/hyper web service inside
-//! moonpool-sim's deterministic simulation with chaos injection.
+//! Shows how to run an existing axum/hyper web service inside a moonpool
+//! simulation with chaos injection.
 //!
-//! The key insight: `SimTcpStream` implements `futures::io::AsyncRead + AsyncWrite`,
-//! and `moonpool_hyper::HyperIo` presents that shape as hyper's own IO traits,
-//! so hyper (and therefore axum) works **unchanged** over simulated TCP.
+//! **Warning: hyper is not deterministic.** hyper and axum were not written
+//! for a deterministic simulation, and moonpool does not control everything
+//! they do. Do not expect a seed of this example to replay exactly. This is
+//! an example only: moonpool publishes no hyper integration. For RPC between
+//! processes, use `moonpool-rpc`.
+//!
+//! `SimTcpStream` implements `futures::io::AsyncRead + AsyncWrite`, and the
+//! small [`HyperIo`] adapter in this example presents that shape as hyper's
+//! own IO traits, so hyper (and therefore axum) works with no change over
+//! simulated TCP. [`TowerToHyperService`] lets hyper serve the axum router.
 //!
 //! Vectored writes are switched on here: `SimTcpStream` applies its chaos per
 //! `IoSlice`, a path that stays unreachable while the IO layer reports no
@@ -17,6 +24,9 @@
 //! - **`InMemoryStore`**: BTreeMap-based fake with buggify fault injection
 //! - **`WebProcess`**: accepts TCP, serves axum via `hyper::serve_connection`
 //! - **`WebWorkload`**: sends HTTP requests, validates responses under chaos
+
+pub mod hyper_io;
+pub mod tower_adapter;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,7 +41,6 @@ use axum::routing::{get, post};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
-use moonpool_hyper::{HyperIo, TowerToHyperService};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
@@ -41,6 +50,8 @@ use moonpool_sim::{
 };
 
 use crate::support::{invalid_state, peer_ip, unless_shutdown};
+use hyper_io::HyperIo;
+use tower_adapter::TowerToHyperService;
 
 type HttpSender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
 

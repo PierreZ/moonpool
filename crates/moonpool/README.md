@@ -5,7 +5,7 @@ Deterministic simulation testing for distributed systems in Rust.
 `moonpool` is the facade crate. It re-exports `moonpool-core` (provider
 traits, `TokioProviders`) and, with the `sim` feature, `moonpool-sim` (the
 simulator, chaos, assertions and exploration). Optional integrations live in
-the `moonpool::hyper`, `moonpool::prometheus` and `moonpool::rpc` modules.
+the `moonpool::prometheus` and `moonpool::rpc` modules.
 
 Moonpool follows [FoundationDB's simulation testing](https://apple.github.io/foundationdb/testing.html).
 
@@ -46,7 +46,6 @@ and a `Workload`.
 |---------|---------|------|
 | `sim` | yes | `moonpool-sim`: simulator, chaos, assertions, exploration |
 | `tokio` | yes | `TokioProviders` and the `select!` passthrough |
-| `hyper` | no | `moonpool::hyper`: HTTP/2, tonic and axum over the providers |
 | `prometheus` | no | `moonpool::prometheus`: a `prometheus` registry in the report |
 | `rpc` | no | `moonpool::rpc`: typed dynamic-endpoint RPC |
 | `rpc-derive` | no | the `#[moonpool_rpc::service]` attribute |
@@ -66,9 +65,6 @@ moonpool = { version = "0.9", default-features = false, features = ["tokio"] }
 
 - `examples/retrying_worker.rs`: one function, run on `TokioProviders` in
   `main` and under the simulator in its `#[test]`.
-- `examples/metastable_grpc_retry_storm.rs`: a gRPC retry storm (a
-  metastable failure) rendered as an ASCII time series. Needs the `sim`,
-  `hyper` and `prometheus` features.
 
 ## Documentation
 

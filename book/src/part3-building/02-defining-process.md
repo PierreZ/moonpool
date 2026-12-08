@@ -77,7 +77,7 @@ impl Process for KvServer {
 
 ## Handling Requests
 
-The connection handler parses a tiny wire protocol: `G<key>` for get and `S<key_len><key><value>` for set. A production system keeps its own framing or hands the stream to hyper, as [The hyper Stack](../part4-integration/08-hyper-stack.md) shows. A raw protocol shows the provider boundary directly.
+The connection handler parses a tiny wire protocol: `G<key>` for get and `S<key_len><key><value>` for set. A production system keeps its own framing or uses [moonpool-rpc](../part4-networking/02-rpc.md). A raw protocol shows the provider boundary directly.
 
 ```rust
 use futures::io::{AsyncReadExt, AsyncWriteExt};

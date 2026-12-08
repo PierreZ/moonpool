@@ -8,10 +8,11 @@
 //! ready (tonic's generated servers, tower middleware stacks) work unchanged.
 //!
 //! This is a re-implementation of `hyper_util::service::TowerToHyperService`
-//! (Apache-2.0/MIT, same licensing family as this crate), kept here so a
-//! moonpool stack needs no `hyper-util` dependency: `hyper-util` exists mostly
-//! to supply the tokio runtime glue that this crate replaces with the provider
-//! traits.
+//! (Apache-2.0/MIT), kept here so the example needs no `hyper-util`
+//! dependency: `hyper-util` exists mostly to supply tokio runtime glue.
+//!
+//! Part of the axum example only. hyper is not deterministic, and moonpool
+//! publishes no hyper integration.
 
 use std::future::Future;
 use std::pin::Pin;

@@ -25,7 +25,7 @@ change to the chapter that must move.
 | tracing capture, `Invariant`, `TraceQuery` | `part3-building/17-events-and-invariants.md` |
 | metrics | `part3-building/25-metrics.md` |
 | debugging, seeds, canary | `part3-building/20..23-*.md`, `part2-foundations/03-seeds.md` |
-| hyper, tonic, axum integration | `part4-integration/03-wiring-a-web-service.md`, `08-hyper-stack.md` |
+| the axum example (hyper, not deterministic) | `part4-integration/01-standalone-sim.md`, `03-wiring-a-web-service.md` |
 | exploration, frontier, recipes | `part5-building-on-top/*.md` |
 | crate layout, features | `appendix/02-crate-map.md`, `part4-integration/05-production.md` |
 | anything an agent would wire end to end | `llms.md` (the agent guide keeps the API anchors current) |

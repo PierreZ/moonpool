@@ -44,8 +44,7 @@ moonpool-sim = { path = "../moonpool-sim" }
 # The crash loops check an entry's CRC before they rot its record.
 crc32c = "0.6"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
-# The `bench` example: CLI flags and bounded percentile accounting, as in
-# moonpool-calibrate.
+# The `bench` example: CLI flags and bounded percentile accounting.
 clap = { version = "4.6", default-features = false, features = [
     "std",
     "help",

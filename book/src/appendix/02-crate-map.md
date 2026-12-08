@@ -16,7 +16,6 @@ moonpool (facade)
  |   |- moonpool-tla                 TLA+ trace checking (zero dependencies)
  |   `- moonpool-explorer (feature exploration)
  |        `- moonpool-assertions
- |- moonpool-hyper (feature hyper)        -> moonpool-core
  |- moonpool-prometheus (feature prometheus) -> moonpool-core
  `- moonpool-rpc (feature rpc)            -> moonpool-core, moonpool-buggify
       `- moonpool-rpc-derive (feature rpc-derive)
@@ -24,26 +23,24 @@ moonpool (facade)
 moonpool-journal   -> moonpool-core, moonpool-buggify   (not in the facade)
 moonpool-walk      -> moonpool-assertions, moonpool-buggify   (not in the facade)
 moonpool-rpc-sim   -> moonpool-rpc, moonpool-sim, moonpool-core (unpublished campaigns)
-moonpool-sim-examples -> moonpool-sim, moonpool-hyper, moonpool-prometheus, moonpool-journal
+moonpool-sim-examples -> moonpool-sim, moonpool-prometheus, moonpool-journal
 moonpool-wasm-demo -> moonpool-sim (no default features)
-moonpool-calibrate -> no moonpool crate (standalone CLI)
 xtask              -> no moonpool crate
 ```
 
-Production builds keep the simulation out: `moonpool = { default-features = false, features = ["tokio"] }`. `moonpool-sim` is never a dependency of `moonpool-rpc`, `moonpool-hyper`, `moonpool-journal` or `moonpool-prometheus` (only a dev-dependency).
+Production builds keep the simulation out: `moonpool = { default-features = false, features = ["tokio"] }`. `moonpool-sim` is never a dependency of `moonpool-rpc`, `moonpool-journal` or `moonpool-prometheus` (only a dev-dependency).
 
 ## Library Crates
 
 | Crate | Role | Key public items | Features |
 |-------|------|------------------|----------|
-| `moonpool` | Facade. Re-exports `moonpool_core::*` and, with `sim`, `moonpool_sim::*`. Modules `hyper`, `prometheus`, `rpc` behind features. `prelude` with `Process`, `SimContext`, `SimulationBuilder`, `Workload`. | everything below | `default = ["sim", "tokio"]`, `sim`, `tokio`, `hyper`, `prometheus`, `rpc`, `rpc-derive`, `rpc-tls`, `rpc-tls-pki` |
+| `moonpool` | Facade. Re-exports `moonpool_core::*` and, with `sim`, `moonpool_sim::*`. Modules `prometheus`, `rpc` behind features. `prelude` with `Process`, `SimContext`, `SimulationBuilder`, `Workload`. | everything below | `default = ["sim", "tokio"]`, `sim`, `tokio`, `prometheus`, `rpc`, `rpc-derive`, `rpc-tls`, `rpc-tls-pki` |
 | `moonpool-core` | Provider traits and core types. wasm-clean with all features off. | `TimeProvider`, `TaskProvider`, `NetworkProvider`, `TcpListenerTrait`, `RandomProvider`, `StorageProvider`, `StorageFile`, `SystemProvider`, `Providers`, `Resolver`, `Detach`, `JoinError`, `OpenOptions`, `DirectIo`, `IoConstraints`, `AlignedBuf`, `BlockFile`, `FileCursor`, `LayoutRegion`, `SystemSample`, `DiskCounters`, `SimulationError`, `SimulationResult`, `MetricsSource`, `MetricSample`, `MetricValue`, `select!`, `Tokio*` providers | `default = ["tokio-providers", "select"]`; `tokio-providers` (the Tokio backend); `compio-providers` (the compio backend); `select`; `deterministic-select` |
 | `moonpool-sim` | Simulation runtime: executor, `SimWorld`, network and storage simulation, chaos, runner, assertions wiring, observability. | `SimulationBuilder`, `SimContext`, `Process`, `Workload`, `FaultInjector`, `FaultContext`, `Chaos`, `ChaosMode`, `IterationControl`, `SimulationReport`, `SimWorld`, `SimProviders`, `Invariant`, `TraceQuery`, assertion macros, `buggify_knob!`, `ExplorationConfig` | `default = ["tokio-providers", "exploration"]` |
 | `moonpool-tla` | Model-based trace checking. Pure std, zero dependencies. Writes a run's events as a TLA+ module and runs TLC on a trace spec. | `Trace`, `Value`, `TraceCheck`, `Verdict`, `Rejection`, `CheckError`, `LiveCheck`, `Live` | none |
 | `moonpool-assertions` | Assertion accounting. Pure std, zero dependencies, wasm-able. Heap table by default, `MAP_SHARED` overlay under exploration. | `AssertKind`, `AssertCmp`, `DiscoveryKind`, `DiscoveryHooks`, `reachable!`, `sometimes!`, `MAX_ASSERTION_SLOTS`, `MAX_EACH_BUCKETS`, `MAX_EACH_KEYS` | none |
 | `moonpool-buggify` | Fault-injection macros and state. Pure std, zero dependencies, wasm-able. Inert until a random source is installed. | `buggify!`, `buggify_with_prob!`, `buggify_fault_with_prob!`, `buggify_named!`, `buggify_pick!`, `buggify_range!`, `hint!`, `cpu_charge`, `set_activation`, `buggify_init`, `buggify_reset`, `is_simulated` | none |
 | `moonpool-explorer` | Frontier exploration controller: recipes, bounded worker pool, shared memory, sancov. `libc` only. Never wasm. | `Explorer`, `ExplorationConfig`, `ExploreJob`, `Recipe`, `DiscoveryEvent`, `format_timeline`, `parse_timeline`, `set_rng_count_hook`, `sancov_is_available`, `sancov_edges_covered`, `explorer_is_child` | none |
-| `moonpool-hyper` | hyper 1.x over the providers. Generic over `P: Providers`. | `HyperIo`, `HyperExecutor`, `HyperTimer`, `TowerToHyperService`, `ReconnectingChannel`, `H2Channel`, `ChannelConfig`, `KeepAlive`, `H2Server`, `H2ServerConfig`, `DEFAULT_DRAIN_TIMEOUT` | `default = ["client", "server"]` |
 | `moonpool-rpc` | Typed dynamic-endpoint RPC over the providers. | `RpcDriver`, `RpcHandle`, `ServiceClient`, `RequestStream`, `IncomingRequest`, `ReplyHandle`, `ServiceRef`, `InterfaceRef`, `ServiceGroup`, `RpcConfig`, `EndpointQueue`, `ResourceLimits`, `FailureMonitor`, `RpcError`, `ErrorReason`, `Wire`, `CodecId`, `Connector`, `Acceptor`, `Plaintext`, `#[moonpool_rpc::service]` | `default = ["prost"]`, `prost`, `derive`, `tls`, `tls-pki` |
 | `moonpool-rpc-derive` | Proc macro behind `moonpool-rpc/derive`. | `service` attribute | none |
 | `moonpool-prometheus` | Prometheus registry adapter: one `PrometheusSource` per node, scraped into the report. | `PrometheusSource`, `SimCounter`, `SimCounterVec`, `SimGauge`, `SimGaugeVec`, `SimHistogram`, `SimHistogramVec`, `SimTimer` | none |
@@ -54,14 +51,13 @@ Production builds keep the simulation out: `moonpool = { default-features = fals
 
 | Crate | Role | Binaries |
 |-------|------|----------|
-| `moonpool-sim-examples` | Runnable simulation workloads that xtask discovers. | `sim-maze-explore`, `sim-dungeon-explore`, `sim-axum-web`, `sim-metrics-service`, `sim-topology`, `sim-tonic-grpc`, `sim-journal` |
+| `moonpool-sim-examples` | Runnable simulation workloads that xtask discovers. | `sim-maze-explore`, `sim-dungeon-explore`, `sim-axum-web`, `sim-metrics-service`, `sim-topology`, `sim-operator`, `sim-journal` |
 | `moonpool-explorer` | Also ships the explorer's own ladder scenario. | `sim-frontier-explore` |
 | `moonpool-rpc-sim` | Simulation harness, oracles and campaigns for `moonpool-rpc`. Unpublished. | `sim-rpc-foundations`, `sim-rpc-delivery`, `sim-rpc-interfaces`, `sim-rpc-streams`, `sim-rpc-security`, `sim-rpc-qualification` |
-| `moonpool-calibrate` | Measures real storage and network latency on the host and prints `LatencyDistribution` constants as Rust. Depends on no moonpool crate. | `moonpool-calibrate` |
 | `moonpool-wasm-demo` | The run engine of the website: a transfer of money, run natively or in the browser. `run(config)`, `run_json(config)`, `RunConfig`, `Run`. | wasm library, bins `sim-transfer` and `site-run` |
 | `xtask` | Cargo automation: the simulation binary runner. See [Running Simulation Binaries with xtask](./08-xtask.md). | `cargo xtask` |
 
-The `moonpool` facade also carries examples: `retrying_worker` and `metastable_grpc_retry_storm`. `moonpool-rpc` carries `recruitment` and `stream_saturation`.
+The `moonpool` facade also carries the example `retrying_worker`. `moonpool-rpc` carries `recruitment` and `stream_saturation`.
 
 ## Choosing a Dependency
 
@@ -71,7 +67,6 @@ The `moonpool` facade also carries examples: `retrying_worker` and `metastable_g
 | Test a sans-I/O protocol core with no simulator | `moonpool-walk` (dev-dependency) |
 | Write a library with no simulation dependency, but with probes | `moonpool-core` (no default features), `moonpool-assertions`, `moonpool-buggify` |
 | Run simulations from a test or binary | `moonpool-sim` or `moonpool` with `sim` |
-| HTTP/2, gRPC through tonic | `moonpool-hyper` or `moonpool` with `hyper` |
 | Typed RPC between processes | `moonpool-rpc` or `moonpool` with `rpc` (`rpc-derive` for the attribute) |
 | Report your Prometheus metrics in the simulation report | `moonpool-prometheus` or `moonpool` with `prometheus` |
 | A crash-aware log for a consensus node | `moonpool-journal` |

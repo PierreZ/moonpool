@@ -87,11 +87,6 @@ jobs:
       # nextest's slow-timeout kills it without a word.
       - name: Run cargo nextest
         run: nix shell nixpkgs#gdb --command scripts/ci/with-hang-traces.sh nix develop --command cargo nextest run
-      # The workspace run uses the facade's default features (sim, tokio), so
-      # cargo skips this example and its regression test: it needs the hyper
-      # and prometheus facade features too.
-      - name: Run the metastable retry-storm example test
-        run: nix develop --command cargo nextest run -p moonpool --features sim,hyper,prometheus --example metastable_grpc_retry_storm
       # nextest skips doctests: every crate's doc examples run here, so a
       # documented example that stops compiling fails the PR, not the release.
       - name: Doctests (workspace)
@@ -177,8 +172,6 @@ jobs:
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-wasm-demo
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-rpc
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-rpc --no-default-features
-          # The wasm-only clockless Instant anchor of HyperTimer.
-          nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-hyper
       - name: moonpool-rpc without its codec feature
         run: nix develop --command cargo clippy -p moonpool-rpc --no-default-features --all-targets -- --deny warnings
       - name: moonpool-rpc with its optional derive
@@ -221,7 +214,6 @@ jobs:
             -p moonpool-buggify \
             -p moonpool-core \
             -p moonpool-explorer \
-            -p moonpool-hyper \
             -p moonpool-journal \
             -p moonpool-prometheus \
             -p moonpool-rpc \
@@ -238,7 +230,7 @@ jobs:
             echo "::error::lean production build pulled in a sim/explorer crate"
             exit 1
           fi
-          if echo "$tree" | grep -qE "moonpool-hyper|hyper v|h2 v"; then
+          if echo "$tree" | grep -qE "hyper v|h2 v"; then
             echo "::error::lean production build pulled in hyper"
             exit 1
           fi
@@ -269,7 +261,7 @@ jobs:
             echo "::error::moonpool-rpc pulled in TLS crates without their features"
             exit 1
           fi
-      - name: Facade rpc feature is optional and hyper stays RPC-independent
+      - name: Facade rpc feature is optional
         run: |
           lean=$(nix develop --command cargo tree -p moonpool --no-default-features --features tokio -e no-dev)
           if echo "$lean" | grep -qE "moonpool-rpc"; then
@@ -282,13 +274,8 @@ jobs:
             echo "::error::the rpc facade feature did not pull in moonpool-rpc"
             exit 1
           fi
-          if echo "$rpc" | grep -qE "moonpool-sim|moonpool-explorer|moonpool-hyper|moonpool-rpc-derive|rustls|ring v|aws-lc|jsonwebtoken"; then
+          if echo "$rpc" | grep -qE "moonpool-sim|moonpool-explorer|moonpool-rpc-derive|rustls|ring v|aws-lc|jsonwebtoken"; then
             echo "::error::the rpc facade feature pulled in more than moonpool-rpc"
-            exit 1
-          fi
-          hyper=$(nix develop --command cargo tree -p moonpool-hyper -e no-dev)
-          if echo "$hyper" | grep -qE "moonpool-rpc"; then
-            echo "::error::moonpool-hyper depends on moonpool-rpc"
             exit 1
           fi
           nix develop --command cargo check -p moonpool --no-default-features --features tokio,rpc
@@ -353,7 +340,6 @@ jobs:
           - metrics-service
           - topology
           - operator
-          - tonic-grpc
           - journal
           - transfer
           - rpc-foundations

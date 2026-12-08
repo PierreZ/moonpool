@@ -64,8 +64,6 @@ Every feature below has a chapter. This is the map.
 
 **Debugging.** A failing seed is a number. `set_debug_seeds` with `set_iterations(1)` replays it, and the event trace reads backwards from the first violation. See [Debugging a Failing Seed](../part3-building/20-debugging.md).
 
-**HTTP and gRPC.** `moonpool-hyper` supplies `HyperExecutor`, `HyperTimer` and `HyperIo`, so axum, tonic and plain hyper run unchanged on the providers. See [The hyper Stack](../part4-integration/08-hyper-stack.md) and [Wiring a Web Service](../part4-integration/03-wiring-a-web-service.md).
-
 **Typed RPC.** `moonpool-rpc` is FoundationDB's `fdbrpc` without its wire format: interfaces as data, delivery modes, streams, per-endpoint `EndpointQueue` admission, buggify sites inside the runtime, and `derive` and `tls` features. `moonpool-rpc-sim` runs seven campaigns in CI. See [Typed RPC with moonpool-rpc](../part4-networking/02-rpc.md) and [Admission, Security and Derive](../part4-networking/04-rpc-operations.md).
 
 **Production and the browser.** The lean build `default-features = false, features = ["tokio"]` keeps the simulator out of your release binary. The simulator itself compiles to `wasm32-unknown-unknown`, and the book embeds a browser demo. See [Using Providers in Production](../part4-integration/05-production.md) and [Simulation in the Browser](../part4-integration/07-wasm.md).
@@ -74,7 +72,7 @@ Every feature below has a chapter. This is the map.
 
 **A crash-aware journal.** `moonpool-journal` implements CLSTORE over the providers: positions in any order, a crash told apart from corruption, damage named for repair from peers, and `hint!` inside every commit. See [A Crash-Aware Journal](../part5-building-on-top/08-journal.md).
 
-**Tooling.** `cargo xtask sim list | run | run-all` runs the simulation binaries, and `moonpool-calibrate` measures a real host to produce latency constants. See [Running Simulation Binaries with xtask](../appendix/08-xtask.md) and [Calibrating Against a Real Machine](../appendix/07-calibration.md).
+**Tooling.** `cargo xtask sim list | run | run-all` runs the simulation binaries. See [Running Simulation Binaries with xtask](../appendix/08-xtask.md).
 
 ## What makes it different
 

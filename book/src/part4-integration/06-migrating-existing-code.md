@@ -95,9 +95,10 @@ and `write_at` with an offset, or wrap the file in `moonpool_core::FileCursor`
 for the same `write_all`, `read_exact`, `read_to_end` and `seek` names. The
 tokio-only
 `read_buf` and `AsyncBufRead` have no direct equivalent, so a read loop built
-on them needs a small restructure into plain `read` calls. For hyper, axum and
-tonic, `moonpool_hyper::HyperIo` does the adaptation
-([The hyper Stack](./08-hyper-stack.md)).
+on them needs a small restructure into plain `read` calls. For hyper and axum,
+the axum example has a small `HyperIo` adapter that you can copy
+([Wiring a Web Service](./03-wiring-a-web-service.md)). hyper is not
+deterministic, so a seed may not replay exactly.
 
 ## Gotcha 2: `now()` is a stopwatch, not a calendar
 

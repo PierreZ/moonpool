@@ -14,8 +14,9 @@ browser demo and the no-default-features simulation use.
   `std::future::ready(..)` from a plain `fn` (clippy's
   `unused_async_trait_impl`). Do not add an object-safe wrapper here; erase at an
   application boundary with a narrow trait when a consumer needs `dyn`.
-- **Streams are `futures::io`**, never `tokio::io`. hyper integration lives in
-  `moonpool-hyper` (`HyperIo`), not here.
+- **Streams are `futures::io`**, never `tokio::io`. moonpool publishes no hyper
+  integration (hyper is not deterministic); the axum example has its own
+  small `HyperIo`.
 - **One feature per backend, documented in `Cargo.toml`.** `tokio-providers`
   is the whole Tokio backend and `compio-providers` the whole compio backend;
   `select` re-exports tokio's macro verbatim; `deterministic-select` (enabled

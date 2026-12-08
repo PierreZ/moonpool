@@ -43,9 +43,6 @@
             # Rust toolchain from oxalica
             rust-toolchain
 
-            # gRPC example: tonic-prost-build shells out to protoc
-            protobuf
-
             # Development tools
             pkg-config
             openssl

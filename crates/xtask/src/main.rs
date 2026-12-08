@@ -51,7 +51,6 @@ const SIM_BINARIES: &[SimBinary] = &[
     SimBinary::example("sim-metrics-service"),
     SimBinary::example("sim-topology"),
     SimBinary::example("sim-operator"),
-    SimBinary::example("sim-tonic-grpc"),
     SimBinary::new(
         "sim-journal",
         SIM_EXAMPLES_PACKAGE,
@@ -308,9 +307,9 @@ mod tests {
 
     #[test]
     fn filters_match_names_and_accept_multiple_terms() {
-        let matches = filter_binaries(&strings(&["maze", "tonic"]));
+        let matches = filter_binaries(&strings(&["maze", "topology"]));
         let names: Vec<_> = matches.iter().map(super::SimBinary::display_name).collect();
-        assert_eq!(names, ["maze-explore", "tonic-grpc"]);
+        assert_eq!(names, ["maze-explore", "topology"]);
         assert!(filter_binaries(&strings(&["missing"])).is_empty());
     }
 

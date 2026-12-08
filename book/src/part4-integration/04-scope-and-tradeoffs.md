@@ -1,28 +1,26 @@
 # What You're Testing (and What You're Not)
 <!-- toc -->
 
-Running an axum or tonic service inside moonpool-sim exercises a specific
+Running an axum service inside moonpool-sim exercises a specific
 slice of your application. Knowing what sits inside that slice and what sits
 outside prevents both false confidence and needless doubt.
 
 ## What You Are Testing
 
-**Real handler logic.** Your axum handlers and tonic service methods run
-unchanged. serde serializes and deserializes for real. Routing matches real
-paths. Middleware runs in order. Extractors parse real requests. protobuf
-encodes and decodes real frames. A bug in your JSON response shape or in a
+**Real handler logic.** Your axum handlers run unchanged. serde serializes
+and deserializes for real. Routing matches real paths. Middleware runs in
+order. Extractors parse real requests. A bug in your JSON response shape or in a
 status mapping shows up in simulation.
 
 **HTTP behavior under chaos.** Requests cross a simulated TCP connection with
 injected latency, connection drops, clogs and corrupted bytes. hyper's HTTP/1
-parser and the h2 frame machinery process real wire bytes through a network
+parser processes real wire bytes through a network
 that tries to break them. Half-closed connections, truncated messages, resets
 mid-response: all of it runs.
 
 **Concurrent request handling.** The HTTP/1 example drives every open
-connection from one `FuturesUnordered`. The h2 example spawns one task per
-connection and multiplexes streams inside it. Either way, the seeded executor
-interleaves handlers differently on every seed, so races on shared state (your
+connection from one `FuturesUnordered`. The seeded executor interleaves
+handlers differently on every seed, so races on shared state (your
 `Store` fake, your counters) surface.
 
 **Error paths.** Connection failures, timeouts, store failures from
@@ -34,20 +32,20 @@ and restarts processes. `Process::run` starts fresh after each reboot. A
 service that leaks state across restarts, or fails to rebind its listener, is
 found. With `Chaos::Outage`, a whole process group goes down together.
 
-**Reconnection.** The `ReconnectingChannel` rebuilds its connection after the
-server dies, with deterministic backoff. The tonic example asserts
-`grpc_channel_recovered` to prove a later round succeeded after an earlier
-one lost its connection.
-
-**Time-dependent logic.** Deadlines, keepalive pings, retry backoff and the
-retry storm in `metastable_grpc_retry_storm` all run on simulated time. A
-40-second experiment takes milliseconds, and the timing is the same on every
-replay.
+**Time-dependent logic.** Deadlines and retry backoff that your code reads
+from the `TimeProvider` run on simulated time. A 40-second experiment takes
+milliseconds.
 
 ## What You Are Not Testing
 
-**Production startup code.** In production, `axum::serve()` or
-`tonic::transport::Server` binds a real listener and owns the accept loop. In
+**Exact replay.** hyper and axum were not written for a deterministic
+simulation, and moonpool does not control everything they do. A seed of a
+hyper run may not replay exactly. This is why moonpool publishes no hyper
+integration. Code that must replay exactly talks through the providers, or
+through moonpool-rpc between processes.
+
+**Production startup code.** In production, `axum::serve()` binds a real
+listener and owns the accept loop. In
 simulation, you write the accept loop and call `serve_connection`. A bug in
 the production startup path (wrong bind address, a middleware you forgot to
 register) is not caught here. Keep that path small and test it once with a
@@ -59,7 +57,8 @@ A query that works against the fake but generates wrong SQL is not caught.
 
 **TLS.** Simulated streams are plaintext. Handshake failures, certificate
 validation and protocol negotiation are not exercised. moonpool-rpc has a
-`tls` feature for its own transport, but hyper over `HyperIo` carries no TLS.
+`tls` feature for its own transport, but hyper over the example's `HyperIo`
+carries no TLS.
 
 **Real TCP congestion.** moonpool-sim models connection-level faults and
 end-to-end [flow control](../part3-building/10-network-faults.md#flow-control),
@@ -77,11 +76,6 @@ sleeps or waits on I/O. A handler that burns 50 ms of CPU costs nothing unless
 you say so. `cpu_charge(duration)` from `moonpool-buggify` names that cost,
 and [CPU Time and Gray Failures](../part3-building/26-cpu-and-gray-failure.md)
 shows how the simulator turns it into latency and slow machines.
-
-**One residual wall-clock read.** hyper's server builder exposes no knob for
-the reset-stream expiry, so a server that resets h2 streams keeps a small
-dependence on real time. The client side is fully bounded by count. See
-[The hyper Stack](./08-hyper-stack.md#why-any-of-this-is-deterministic).
 
 ## The Same Tradeoff Everyone Makes
 

@@ -31,12 +31,6 @@ name = "moonpool-core"
 changelog_path = "crates/moonpool-core/CHANGELOG.md"
 version_group = "moonpool"
 
-# hyper 1.x integration over the provider traits; depends only on moonpool-core.
-[[package]]
-name = "moonpool-hyper"
-changelog_path = "crates/moonpool-hyper/CHANGELOG.md"
-version_group = "moonpool"
-
 # CLSTORE-style write-ahead journal over BlockFile; depends only on moonpool-core.
 [[package]]
 name = "moonpool-journal"
@@ -51,13 +45,13 @@ version_group = "moonpool"
 
 # Typed dynamic-endpoint RPC over the provider traits; depends only on
 # moonpool-core (and the optional moonpool-rpc-derive), so it publishes in
-# the same tier as moonpool-hyper.
+# the same tier as moonpool-journal.
 [[package]]
 name = "moonpool-rpc"
 version_group = "moonpool"
 
 # Prometheus registry adapter for simulation metrics; depends only on
-# moonpool-core, so it publishes in the same tier as moonpool-hyper.
+# moonpool-core, so it publishes in the same tier as moonpool-journal.
 [[package]]
 name = "moonpool-prometheus"
 changelog_path = "crates/moonpool-prometheus/CHANGELOG.md"
@@ -103,11 +97,6 @@ version_group = "moonpool"
 name = "moonpool"
 changelog_path = "crates/moonpool/CHANGELOG.md"
 version_group = "moonpool"
-
-[[package]]
-name = "moonpool-calibrate"
-release = false
-publish = false
 
 [[package]]
 name = "moonpool-sim-examples"

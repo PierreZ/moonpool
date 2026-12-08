@@ -62,8 +62,7 @@ parking_lot = "0.13"
 # No tokio in library code: tasks run on the moonpool deterministic executor
 # (async-task) and select! comes from moonpool-core. Tests pull tokio "full"
 # via dev-dependencies for #[tokio::test]-style SimWorld unit tests.
-# tokio-util: CancellationToken (shutdown signalling). No compat feature: the
-# only io bridging left in this crate's tests goes through moonpool-hyper.
+# tokio-util: CancellationToken (shutdown signalling). No compat feature.
 tokio-util = { version = "0.7", default-features = false }
 tracing = "0.1"
 
@@ -77,20 +76,7 @@ linkme = "0.3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "tracing"] }
-bytes = "1"
-http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server", "client"] }
-# Dev-only, for the hyper integration test's IO bridge. No build cycle:
-# moonpool-hyper depends on moonpool-core, never on moonpool-sim. Path only,
-# no version: moonpool-hyper's tests depend on this crate in return, and a
-# versioned dev-dependency in both directions cannot be published (neither
-# new version is on crates.io when the other one is packaged). cargo leaves
-# a path-only dev-dependency out of the published manifest.
-moonpool-hyper = { path = "../moonpool-hyper" }
 tempfile = "3"
-# The h2 tests speak to moonpool-hyper's server/channel, which take and return
-# tower services.
-tower-service = "0.3"
 
 [lints]
 workspace = true

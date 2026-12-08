@@ -16,8 +16,8 @@ Conventional Commits with the crate as the scope:
 
 Types: `fix`, `feat`, `build`, `chore`, `ci`, `docs`, `style`, `refactor`,
 `perf`, `test`. The scope is the crate short name (`moonpool-sim`,
-`moonpool-core`, `moonpool-hyper`, `moonpool-explorer`, `moonpool-assertions`,
-`moonpool-buggify`, `moonpool-prometheus`, `moonpool-calibrate`, `xtask`,
+`moonpool-core`, `moonpool-explorer`, `moonpool-assertions`,
+`moonpool-buggify`, `moonpool-prometheus`, `xtask`,
 `book`); a workspace-wide change may omit it. release-plz parses the type to
 group the changelog and to pick the bump (`features_always_increment_minor`:
 a `feat` bumps the minor even at 0.x), so the type is not decoration.

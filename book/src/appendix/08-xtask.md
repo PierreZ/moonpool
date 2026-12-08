@@ -26,7 +26,6 @@ Inside the Nix shell the command is `nix develop --command cargo xtask sim run m
 | `axum-web` | `moonpool-sim-examples` | `moonpool_sim_examples` |
 | `metrics-service` | `moonpool-sim-examples` | `moonpool_sim_examples` |
 | `topology` | `moonpool-sim-examples` | `moonpool_sim_examples` |
-| `tonic-grpc` | `moonpool-sim-examples` | `moonpool_sim_examples` |
 | `journal` | `moonpool-sim-examples` | `moonpool_sim_examples,moonpool_journal` |
 | `rpc-foundations`, `rpc-delivery`, `rpc-interfaces`, `rpc-streams`, `rpc-security`, `rpc-qualification` | `moonpool-rpc-sim` | `moonpool_rpc,moonpool_rpc_sim` |
 

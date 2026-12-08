@@ -65,8 +65,7 @@
 //! | [`maze`] | `sim-maze-explore` | Four locks behind nested probability gates: found only with frontier exploration |
 //! | [`dungeon`] | `sim-dungeon-explore` | A 10-floor roguelike: exploration climbs floor by floor from each discovery |
 //! | [`journal`] | `sim-journal` | A `moonpool-journal` node under crash attrition and storage chaos, with a ledger of acknowledged writes |
-//! | [`axum_web`] | `sim-axum-web` | An axum router served over simulated TCP through `moonpool-hyper` |
-//! | [`tonic_grpc`] | `sim-tonic-grpc` | A tonic gRPC service without `tonic::transport`, on `moonpool-hyper` |
+//! | [`axum_web`] | `sim-axum-web` | An axum router served over simulated TCP through hyper. hyper is not deterministic: this is an example only |
 //! | [`metrics_service`] | `sim-metrics-service` | A key/value service instrumented with `prometheus`, reported through `moonpool-prometheus` |
 //! | [`topology`] | `sim-topology` | A 3 datacenter, 3 zone, 3 machine cluster under machine-scoped attrition |
 //! | [`support`] | | Shared plumbing: error helpers, an attrition preset, exit-code handling |
@@ -77,9 +76,6 @@
 //! cargo xtask sim run journal
 //! cargo xtask sim run-all
 //! ```
-//!
-//! The `tonic_grpc` example compiles `proto/echo.proto` at build time with
-//! `tonic-prost-build`, so `protoc` must be on the `PATH`.
 //!
 //! # Feature flags
 //!
@@ -97,5 +93,4 @@ pub mod maze;
 pub mod metrics_service;
 pub mod operator;
 pub mod support;
-pub mod tonic_grpc;
 pub mod topology;
