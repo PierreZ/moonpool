@@ -47,12 +47,16 @@ removed or renamed public item still needs its book mentions updated
 - `release_always = false`: a release happens only by merging the release PR
   release-plz opens (draft, labelled `release`) on pushes to `main`.
 - Published crates share `version_group = "moonpool"` and bump together;
-  each has its own `changelog_path` (`crates/<crate>/CHANGELOG.md`, present
-  today for `moonpool`, `moonpool-core`, `moonpool-sim`, `moonpool-assertions`,
-  `moonpool-explorer`). `xtask`, `moonpool-sim-examples` and the wasm demo are
+  most have their own `changelog_path` (`crates/<crate>/CHANGELOG.md`). `xtask`, `moonpool-sim-examples` and the wasm demo are
   not published.
 - `semver_check = false` (pre-1.0), `dependencies_update = true`, git releases
-  are created as drafts.
+  are published directly (`git_release_draft = false`), not left as drafts.
+- The release PR is opened by `github-actions[bot]`, so its CI waits for
+  approval (`action_required`): approve the run, mark the PR ready, merge on
+  green. Merging a release PR needs Pierre's go-ahead.
+- crates.io limits how many NEW crate names one account publishes in a short
+  time (HTTP 429). When the release job stops on it, wait for the time in the
+  error and re-run the failed job: release-plz skips crates already published.
 - Never hand-edit a `CHANGELOG.md` for a normal change; release-plz writes it
   from the commit types. Hand edits are for correcting a released entry.
 
