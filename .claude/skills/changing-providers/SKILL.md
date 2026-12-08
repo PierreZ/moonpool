@@ -55,6 +55,6 @@ keeping both shapes and the `moonpool-core --features select` test job green.
    `book/src/llms.md` if the API anchor changed.
 6. Gates (`/validate`): the portability job in full.
 
-`moonpool-hyper` (`HyperIo`, `HyperExecutor`, `HyperTimer`) adapts these
-traits for hyper; a stream or task trait change usually needs a matching
-change there and in `tests/hyper_http.rs`.
+The axum example (`moonpool-sim-examples/src/axum_web/hyper_io.rs`) adapts
+the stream traits for hyper; a stream trait change usually needs a matching
+change there.

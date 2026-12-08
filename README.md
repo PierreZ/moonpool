@@ -263,7 +263,7 @@ and under the simulator in its own `#[test]`.
 - Optional code-coverage guidance through sancov instrumentation, enabled
   by `cargo xtask`.
 
-### Networking, RPC and hyper
+### Networking and RPC
 
 - Raw TCP over `NetworkProvider`: test your own protocol byte for byte.
 - `moonpool-rpc`: typed dynamic endpoints, delivery modes, reply streams,
@@ -271,8 +271,8 @@ and under the simulator in its own `#[test]`.
   `#[service]` derive and TLS (mutual TLS included, simulated by
   `sim-rpc-tls`).
   `moonpool-rpc-sim` holds its simulation campaigns.
-- `moonpool-hyper`: hyper 1.x, tonic gRPC and axum on the providers, with a
-  reconnecting h2 channel and a per-connection server.
+- An axum service over hyper, as an example in `moonpool-sim-examples`. hyper
+  is not deterministic, so moonpool publishes no hyper integration.
 
 ### Storage and the journal
 
@@ -314,8 +314,6 @@ and under the simulator in its own `#[test]`.
 
 - `cargo xtask sim list | run <filter> | run-all` runs the simulation
   binaries (`moonpool-sim-examples`, explorer scenarios, RPC campaigns).
-- `moonpool-calibrate` measures a real disk and network and emits
-  `LatencyDistribution` constants for the simulator.
 
 ## Crates
 
@@ -325,15 +323,14 @@ Most code depends only on `moonpool`, the facade.
 
 | Crate | Purpose | Published |
 |-------|---------|-----------|
-| `moonpool` | Facade: features `sim`, `tokio`, `hyper`, `prometheus`, `rpc`, `rpc-derive`, `rpc-tls`, `rpc-tls-pki` | yes |
+| `moonpool` | Facade: features `sim`, `tokio`, `prometheus`, `rpc`, `rpc-derive`, `rpc-tls`, `rpc-tls-pki` | yes |
 | `moonpool-core` | Provider traits, `TokioProviders`, storage and metrics types | yes |
 | `moonpool-sim` | Simulator, runner, chaos, assertion macros | yes |
 | `moonpool-buggify` | `buggify!`, `hint!`, `cpu_charge`; zero dependencies | yes |
 | `moonpool-assertions` | Assertion accounting; zero dependencies, wasm-clean | yes |
 | `moonpool-explorer` | Frontier exploration with forked workers (Linux, macOS) | yes |
-| `moonpool-sim-examples` | Example simulations (maze, dungeon, axum, tonic, journal) | no |
+| `moonpool-sim-examples` | Example simulations (maze, dungeon, axum, journal) | no |
 | `moonpool-wasm-demo` | Website run engine (wasm) | no |
-| `moonpool-calibrate` | Latency calibration tool | no |
 | `xtask` | Simulation binary runner | no |
 
 ### Extras
@@ -346,7 +343,6 @@ specification.
 | Crate | Purpose | Published |
 |-------|---------|-----------|
 | `moonpool-tla` | Check a run's trace against a TLA+ spec with TLC, after the run or live in chunks; zero dependencies | yes |
-| `moonpool-hyper` | hyper 1.x, tonic and axum over the providers | yes |
 | `moonpool-prometheus` | Prometheus registry in the simulation report | yes |
 | `moonpool-rpc` | Typed dynamic-endpoint RPC | yes |
 | `moonpool-rpc-derive` | `#[service]` interface generation | yes |
@@ -365,7 +361,7 @@ moonpool = { version = "0.9", default-features = false, features = ["tokio"] }
 
 This pulls the provider traits and `TokioProviders` with real TCP and
 filesystem implementations, without `moonpool-sim`, `moonpool-explorer` or
-the fork machinery. Add `hyper`, `prometheus` or `rpc` when the application
+the fork machinery. Add `prometheus` or `rpc` when the application
 uses them. A crate that only marks fault sites can depend on
 `moonpool-buggify` alone.
 

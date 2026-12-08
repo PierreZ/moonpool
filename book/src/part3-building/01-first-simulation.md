@@ -77,7 +77,7 @@ Simulation binaries live in `crates/moonpool-sim-examples/src/bin/sim/` and are 
 
 ```bash
 cargo xtask sim list          # what exists
-cargo xtask sim run tonic     # run binaries whose name matches "tonic"
+cargo xtask sim run maze      # run binaries whose name matches "maze"
 cargo xtask sim run-all       # run every binary
 ```
 

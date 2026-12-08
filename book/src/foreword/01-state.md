@@ -10,22 +10,20 @@ The workspace holds eighteen crates. Thirteen are published to crates.io. Five a
 
 | Crate | What it is | Status |
 |---|---|---|
-| `moonpool` | The facade. Features `sim` and `tokio` are on by default. `hyper`, `prometheus`, `rpc`, `rpc-derive`, `rpc-tls` and `rpc-tls-pki` are opt-in. A lean production build uses `default-features = false, features = ["tokio"]`. | Stable |
+| `moonpool` | The facade. Features `sim` and `tokio` are on by default. `prometheus`, `rpc`, `rpc-derive`, `rpc-tls` and `rpc-tls-pki` are opt-in. A lean production build uses `default-features = false, features = ["tokio"]`. | Stable |
 | `moonpool-core` | The six provider traits (`TimeProvider`, `TaskProvider`, `NetworkProvider`, `RandomProvider`, `StorageProvider`, `SystemProvider`), `TokioProviders`, `select!`, `LayoutRegion`, storage types. Granular `tokio-*` features keep it wasm-clean. | Stable. `SystemProvider` and `LayoutRegion` are new. |
 | `moonpool-sim` | The simulation engine: `SimWorld`, the deterministic executor, `SimulationBuilder`, chaos, the 9 assertion macros, events and invariants. Compiles to `wasm32-unknown-unknown` with `--no-default-features`. | Stable core. See the new features below. |
 | `moonpool-buggify` | `buggify!`, `buggify_with_prob!`, `buggify_named!`, `hint!` and `cpu_charge`. Pure std, zero dependencies, inert outside a simulation. | Stable. `hint!`, `buggify_named!`, `set_activation` and `cpu_charge` are new. |
 | `moonpool-assertions` | Antithesis-style assertion accounting: 8192 slots, 256 buckets, the heap table the explorer overlays with shared memory. Pure std, wasm-able. | Stable |
 | `moonpool-explorer` | Fork-based frontier exploration: recipes, the frontier controller, bounded workers, sancov edge coverage. Linux and macOS only. | Stable. Multi-process parallel exploration is still on the list. |
-| `moonpool-hyper` | hyper 1.x on the providers: `HyperExecutor`, `HyperTimer`, `HyperIo`, `TowerToHyperService`. Runs tonic, axum and plain hyper unchanged. | Stable |
 | `moonpool-rpc` | Typed dynamic-endpoint RPC in the style of FoundationDB's `fdbrpc`: interfaces as data, delivery modes, streams, per-endpoint admission queues, buggify points inside the runtime. Features `prost`, `derive`, `tls`, `tls-pki`. | New |
 | `moonpool-rpc-derive` | The `#[moonpool_rpc::service]` attribute. | New |
 | `moonpool-prometheus` | `PrometheusSource`: the metrics your code already keeps, reported per node and across seeds. | Stable |
 | `moonpool-journal` | A CLSTORE journal: positions in any order, crash told apart from corruption, damage identified for repair from peers. | New. Rewritten this cycle. |
 | `moonpool-walk` | A seeded random walk over sans-I/O state machines: deliver, drop, duplicate, reorder, crash and restart with no executor, no network and no clock. Depends on `moonpool-assertions` and `moonpool-buggify` only. | New |
 | `moonpool-rpc-sim` | The simulation harness, oracles and six CI campaigns for `moonpool-rpc`. Not published. | New |
-| `moonpool-sim-examples` | Runnable simulations found by `xtask`: maze, dungeon, axum, tonic, journal, topology, metrics. Not published. | Stable |
+| `moonpool-sim-examples` | Runnable simulations found by `xtask`: maze, dungeon, axum (hyper is not deterministic: example only), journal, topology, metrics. Not published. | Stable |
 | `moonpool-wasm-demo` | The browser demo embedded in [Simulation in the Browser](../part4-integration/07-wasm.md). Not published. | Stable |
-| `moonpool-calibrate` | Measures a real host's disk and network and prints `LatencyDistribution` constants. Not published. | Stable |
 | `xtask` | `cargo xtask sim list | run | run-all`, with sancov instrumentation for the explorer. Not published. | Stable |
 
 ## What is stable
@@ -38,7 +36,7 @@ The **assertion suite** has 9 macros from the Antithesis taxonomy: always, somet
 
 **Events and invariants** are plain `tracing` events. `SimulationLayer` captures them, and invariants read them through `TraceQuery` after every step.
 
-**Integration** runs real HTTP/2, axum and tonic traffic through `moonpool-hyper`, and the simulator runs in the browser through wasm.
+**Integration** runs an axum service in an example (hyper is not deterministic, so moonpool publishes no hyper integration), and the simulator runs in the browser through wasm.
 
 ## What is new
 

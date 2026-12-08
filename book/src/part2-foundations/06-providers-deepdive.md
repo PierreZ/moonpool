@@ -84,7 +84,7 @@ If `heartbeat_loop` compiles with `T: TimeProvider`, it works with both `TokioTi
 
 ## Why Static Dispatch
 
-The provider traits are not object-safe, on purpose: the `Clone` supertrait, the generic `random<T>()`, the `impl Future` return types and the associated stream types all rule out `dyn Providers`. Simulation is test-only, so no production code ever needs to pick an implementation at runtime. Where generics hurt, erase at an application boundary with a narrow trait of your own. moonpool-rpc and moonpool-hyper do exactly this: they are generic over `P: Providers` all the way down and ship no providers of their own.
+The provider traits are not object-safe, on purpose: the `Clone` supertrait, the generic `random<T>()`, the `impl Future` return types and the associated stream types all rule out `dyn Providers`. Simulation is test-only, so no production code ever needs to pick an implementation at runtime. Where generics hurt, erase at an application boundary with a narrow trait of your own. moonpool-rpc does exactly this: it is generic over `P: Providers` all the way down and ships no providers of its own.
 
 ## What You Get
 

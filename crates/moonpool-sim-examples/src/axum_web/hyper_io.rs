@@ -8,6 +8,9 @@
 //! [`AsyncRead`](futures::io::AsyncRead) / [`AsyncWrite`](futures::io::AsyncWrite)
 //! pair, so [`HyperIo`] adapts that shape directly, replacing the
 //! `tokio_util::compat::Compat` plus `TokioIo` two-hop bridge.
+//!
+//! Part of the axum example only. hyper is not deterministic, and moonpool
+//! publishes no hyper integration.
 
 use std::io::{self, IoSlice};
 use std::pin::Pin;

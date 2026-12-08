@@ -142,9 +142,12 @@ Two points. First, the process calls
 `hyper::server::conn::http1::Builder::serve_connection`, **not**
 `axum::serve()`. `axum::serve` takes a `tokio::net::TcpListener`, so it cannot
 accept the simulated listener. `serve_connection` takes anything that
-implements hyper's IO traits. `HyperIo` from `moonpool-hyper` is that adapter,
-and `TowerToHyperService` turns the axum router (a tower service) into the
-hyper service the builder wants. The example needs neither `tokio-util` nor
+implements hyper's IO traits. `HyperIo` is that adapter, and
+`TowerToHyperService` turns the axum router (a tower service) into the hyper
+service the builder wants. Both are small files in the example
+(`crates/moonpool-sim-examples/src/axum_web/`), not a moonpool crate:
+hyper is not deterministic, so moonpool publishes no hyper integration. Copy
+them if you need them. The example needs neither `tokio-util` nor
 `hyper-util`.
 
 Second, **`FuturesUnordered` instead of spawning.** The blocker is hyper's
@@ -247,6 +250,6 @@ shows the full loop.
 
 ## Going Further
 
-This example runs HTTP/1 by hand. For HTTP/2 and gRPC, `moonpool-hyper`
-supplies the executor and timer hyper needs, plus a reconnecting client channel
-and a serve helper. [The hyper Stack](./08-hyper-stack.md) picks up there.
+This example runs HTTP/1 by hand. It finds bugs in your handlers, but hyper is
+not deterministic, so a seed may not replay exactly. For calls between your own
+processes, moonpool-rpc is deterministic and is the supported path.

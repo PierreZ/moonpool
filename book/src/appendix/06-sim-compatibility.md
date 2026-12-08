@@ -31,10 +31,9 @@ There is no tokio runtime inside a simulation. Everything runs on the [determini
 | `tokio::net::{TcpStream, TcpListener, UdpSocket}` | `network.connect(addr)`, `network.bind(addr)` |
 | `std::net::*` for live I/O | `NetworkProvider` |
 | `tokio::net::lookup_host`, `ToSocketAddrs` | a `Resolver`: `TokioResolver` in production, `moonpool_sim::ScriptedResolver` in simulation |
-| `hyper_util::rt::TokioIo`, `tokio_util::compat` | `moonpool_hyper::HyperIo` |
-| `tonic::transport` | tonic with `default-features = false`, `ReconnectingChannel`, `H2Server` |
+| `tokio_util::compat` | nothing: provider streams are already `futures::io` |
 
-`NetworkProvider::TcpStream` implements `futures::io::AsyncRead + AsyncWrite`. `HyperIo` presents it as hyper's `rt::Read` and `rt::Write`. Opt into vectored writes with `HyperIo::new(stream).with_vectored_writes(true)` or the `vectored_writes` flag on `ChannelConfig` and `H2ServerConfig`; the simulated stream then delivers each `IoSlice` as its own event. `HyperExecutor` routes hyper's h2 tasks to the `TaskProvider`, `HyperTimer` answers its clock reads from the `TimeProvider`. See [The hyper Stack](../part4-integration/08-hyper-stack.md).
+`NetworkProvider::TcpStream` implements `futures::io::AsyncRead + AsyncWrite`. hyper needs its own IO traits: the axum example has a small `HyperIo` adapter that you can copy ([Wiring a Web Service](../part4-integration/03-wiring-a-web-service.md)). hyper is not deterministic, so moonpool publishes no hyper integration, and a seed of a hyper run may not replay exactly.
 
 ## 4. Filesystem and Storage
 

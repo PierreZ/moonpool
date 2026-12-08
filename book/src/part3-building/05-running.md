@@ -20,7 +20,7 @@ Fast, coverage-blind, and the way every integration test under `crates/moonpool-
 
 ```bash
 cargo xtask sim list            # every simulation binary
-cargo xtask sim run tonic       # binaries whose name matches
+cargo xtask sim run maze        # binaries whose name matches
 cargo xtask sim run-all         # all of them
 ```
 

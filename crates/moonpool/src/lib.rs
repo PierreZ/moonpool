@@ -14,7 +14,7 @@
 //!
 //! This crate is the facade. It re-exports [`moonpool_core`] at the root and,
 //! with the `sim` feature, [`moonpool_sim`] too. Optional integrations live in
-//! namespaced modules: `hyper`, `prometheus` and `rpc`.
+//! namespaced modules: `prometheus` and `rpc`.
 //!
 //! ## Same code in production and simulation
 //!
@@ -112,7 +112,6 @@
 //! |---------|---------|------|
 //! | `sim` | yes | `moonpool-sim`: the simulator, chaos, assertions, exploration |
 //! | `tokio` | yes | [`TokioProviders`] and the `select!` passthrough |
-//! | `hyper` | no | `moonpool::hyper`: HTTP/2, tonic and axum over the providers |
 //! | `prometheus` | no | `moonpool::prometheus`: a `prometheus` registry in the report |
 //! | `rpc` | no | `moonpool::rpc`: typed dynamic-endpoint RPC |
 //! | `rpc-derive` | no | the `#[moonpool_rpc::service]` attribute |
@@ -134,7 +133,6 @@
 //! | Simulation runtime | `moonpool-sim` |
 //! | `buggify!`, `hint!` and `cpu_charge` in shipped code, zero dependencies | `moonpool-buggify` |
 //! | Assertion accounting only, zero dependencies | `moonpool-assertions` |
-//! | An HTTP/2 stack (tonic, axum, hyper) on the providers | `moonpool` with feature `hyper`, or `moonpool-hyper` |
 //! | Prometheus metrics in the simulation report | `moonpool` with feature `prometheus`, or `moonpool-prometheus` |
 //! | Typed RPC between processes (FDB-style endpoints) | `moonpool` with feature `rpc`, or `moonpool-rpc` |
 //! | A journal that tells a crash from corruption | `moonpool-journal` |
@@ -154,29 +152,6 @@
 pub use moonpool_core::*;
 #[cfg(feature = "sim")]
 pub use moonpool_sim::*;
-
-/// hyper 1.x integration, from [`moonpool_hyper`]. Requires the `hyper`
-/// feature.
-///
-/// The module holds the runtime hooks hyper needs over the providers:
-/// `HyperExecutor` (task provider), `HyperTimer` (time provider) and
-/// `HyperIo` (a provider stream as hyper IO). On top of them it adds a
-/// reconnecting h2 client channel in the shape tower and tonic expect
-/// (`ReconnectingChannel`) and a per-connection server (`H2Server`). A tonic
-/// or axum service runs unchanged on [`TokioProviders`] and in the
-/// simulator.
-///
-/// ```rust
-/// use moonpool::hyper::{ChannelConfig, H2Server, KeepAlive, ReconnectingChannel};
-/// ```
-///
-/// It is a namespaced module, not a third glob re-export at the root: the
-/// core and simulation root exports already overlap in places, and names such
-/// as `H2Channel` or `KeepAlive` read better qualified.
-#[cfg(feature = "hyper")]
-pub mod hyper {
-    pub use moonpool_hyper::*;
-}
 
 /// Prometheus metrics in the simulation report, from
 /// [`moonpool_prometheus`]. Requires the `prometheus` feature.

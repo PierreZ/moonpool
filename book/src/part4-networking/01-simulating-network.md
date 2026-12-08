@@ -133,9 +133,7 @@ simulated implementation.
 
 Your protocol still owns framing, checksums, retries and deadlines. That is
 the point: the simulator exercises the code you ship, including its behaviour
-when a frame is truncated or a retry is ambiguous. For hyper, axum and tonic,
-[`moonpool-hyper`](../part4-integration/08-hyper-stack.md) adapts the same
-provider streams. For a typed request/reply layer written against these
+when a frame is truncated or a retry is ambiguous. For a typed request/reply layer written against these
 traits, see [Typed RPC with moonpool-rpc](./02-rpc.md).
 
 ## What We Do Not Simulate

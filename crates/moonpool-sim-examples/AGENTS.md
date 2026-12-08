@@ -12,10 +12,9 @@ racing, the attrition preset, the binaries' report-and-exit) lives in
 |---|---|
 | `maze.rs` | frontier exploration through nested low-probability gates |
 | `dungeon` (re-exported from `moonpool-wasm-demo/src/dungeon.rs`, where the site explores it in a browser) | forked-worker exploration and the reference operation-alphabet swarm (`swarm_enabled_actions`, `pick_action_index`) |
-| `axum_web.rs` | an unmodified axum/hyper HTTP/1 service over simulated TCP via `moonpool_hyper::HyperIo` |
+| `axum_web/` | an unmodified axum/hyper HTTP/1 service over simulated TCP; the two small adapters it needs (`hyper_io.rs`, `tower_adapter.rs`) live in the example. hyper is not deterministic: example only, not a supported integration |
 | `metrics_service.rs` | application metrics through `.metrics_factory()` / `.metric()` |
 | `topology.rs` | failure domains with `.cluster(LocalityConfig, ..)` and machine-scoped attrition |
-| `tonic_grpc.rs` | a tonic service over hyper HTTP/2 under network chaos plus `Chaos::Attrition` |
 | `journal.rs` | a storage engine (`moonpool-journal`) on the simulated disk under crash attrition and `Chaos::Storage(Random)` with a `storage_fault_mask`, with a ledger in the `StateHandle` that outlives reboots; two runs, a faulty disk (damage must be reported) and an honest disk (no damage may be reported) |
 
 ## Adding an example

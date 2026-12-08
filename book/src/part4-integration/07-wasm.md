@@ -44,8 +44,7 @@ Four narrow decisions, not a rewrite.
   compile on wasm and then **panic the moment you call them**. The runner uses
   them only for report timings and the default base seed, through
   `runner/wall_clock.rs`, which returns a zero duration on wasm. Set a seed
-  explicitly in a wasm run. `moonpool-hyper` applies the same care: its
-  `HyperTimer` mints its anchor without a clock on that target.
+  explicitly in a wasm run.
 
 ## Does `block_on` park?
 

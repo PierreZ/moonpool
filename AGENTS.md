@@ -63,8 +63,7 @@ lint allowed (Pierre, 2026-11-19): no `#[allow(clippy::...)]` and no
 (refactor the function, split the type, rename the variable, give an
 `assert!` a message, etc.). When a lint is wrong for one item, write
 `#[expect(clippy::<lint>, reason = "...")]` on that item, never wider, and
-name it in the PR description. Today the one exception is the generated
-gRPC module in `moonpool-sim-examples/src/tonic_grpc.rs`.
+name it in the PR description.
 
 **Simulation binaries**: Managed via xtask:
 - `cargo xtask sim list` — list all simulation binaries
@@ -112,7 +111,7 @@ Types: `fix` (bugfix), `feat` (new feature), `build`, `chore`, `ci`, `docs`, `st
 ## Crate Architecture
 ```
 crates/
-├── moonpool/              - Facade crate; features: sim/tokio/hyper/prometheus/rpc
+├── moonpool/              - Facade crate; features: sim/tokio/prometheus/rpc
 │                            (rpc-derive/rpc-tls).
 ├── moonpool-core/         - Provider traits (Time, Task, Network, Random, Storage) + core types.
 │                            One feature per backend: `tokio-providers` (default) and, for the
@@ -134,10 +133,6 @@ crates/
 ├── moonpool-sim/          - Simulation runtime, chaos testing, buggify, assertions wiring.
 │                            feature `exploration` (default ON) gates moonpool-explorer; without it
 │                            the sim compiles to wasm32-unknown-unknown (with it too: the explorer runs in process there).
-├── moonpool-hyper/        - hyper 1.x integration: runtime adapters (HyperExecutor/HyperTimer),
-│                            HyperIo, TowerToHyperService, ReconnectingChannel, H2Server. Generic
-│                            over `P: Providers`; features `client`/`server` (both default on).
-│                            Facade exposes it as `moonpool::hyper` behind feature `hyper`.
 ├── moonpool-explorer/     - Frontier exploration controller (libc/fork/mmap on unix; on wasm
 │                            it runs every timeline in process, no worker pool).
 │                            Recipes + bounded worker pool; depends on moonpool-assertions;
@@ -153,8 +148,6 @@ crates/
 ├── moonpool-rpc-sim/      - Simulation harness, oracles and campaigns for moonpool-rpc
 │                            (not published).
 ├── moonpool-prometheus/   - Prometheus registry adapter for simulation metrics.
-├── moonpool-calibrate/    - Measures real storage and network latency and emits
-│                            LatencyDistribution constants (not published).
 ├── moonpool-sim-examples/ - Runnable simulation workloads discovered by xtask.
 ├── moonpool-wasm-demo/    - Browser demo: the engine of the live runs of the site, and the
 │                            dungeon that its explorer walks in process on wasm.

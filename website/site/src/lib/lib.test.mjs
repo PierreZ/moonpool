@@ -123,7 +123,7 @@ test("the two crate tables of the README give each crate its group", () => {
   assert.ok(rows.length >= 10);
   const group = (name) => rows.find((r) => r.name === name)?.group;
   for (const name of ["moonpool", "moonpool-core", "moonpool-sim", "moonpool-explorer"]) assert.equal(group(name), "simulator", name);
-  for (const name of ["moonpool-journal", "moonpool-rpc", "moonpool-walk", "moonpool-tla", "moonpool-hyper", "moonpool-prometheus"]) assert.equal(group(name), "extras", name);
+  for (const name of ["moonpool-journal", "moonpool-rpc", "moonpool-walk", "moonpool-tla", "moonpool-prometheus"]) assert.equal(group(name), "extras", name);
 });
 
 test("readmeCrates takes the group of a row from the heading of its table", () => {

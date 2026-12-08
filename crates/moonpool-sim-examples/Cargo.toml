@@ -11,7 +11,6 @@ description = "Example simulation workloads for moonpool"
 
 [dependencies]
 moonpool-sim = { path = "../moonpool-sim", version = "0.8.0" }
-moonpool-hyper = { path = "../moonpool-hyper", version = "0.8.0" }
 moonpool-prometheus = { path = "../moonpool-prometheus", version = "0.8.0" }
 moonpool-journal = { path = "../moonpool-journal", version = "0.8.0" }
 # The dungeon (src/dungeon.rs there): the site explores it in a browser.
@@ -26,25 +25,16 @@ axum = "0.8"
 bytes = "1"
 http = "1"
 http-body-util = "0.1"
-# Only what the axum example drives by hand: hyper's HTTP/1 connection API on
-# both sides. The h2 features come through moonpool-hyper, and the IO bridge
-# (formerly tokio-util's Compat plus hyper-util's TokioIo) is HyperIo now.
+# The axum example only: hyper's HTTP/1 connection API on both sides, and the
+# small adapters in src/axum_web/. hyper is not deterministic; it is not a
+# supported integration of moonpool.
 hyper = { version = "1", features = ["http1", "server", "client"] }
+pin-project-lite = "0.2"
+tower-service = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2.0"
-# Runtime-free tonic core: gRPC framing + codegen support without
-# tonic::transport (which hard-codes tokio::spawn / TokioExecutor / TokioTimer).
 prometheus = { version = "0.14", default-features = false }
-prost = "0.14"
-tonic = { version = "0.14", default-features = false, features = ["codegen"] }
-tonic-prost = "0.14"
-
-[build-dependencies]
-tonic-prost-build = "0.14"
-
-[dev-dependencies]
-tower-service = "0.3"
 
 [[bin]]
 name = "sim-maze-explore"
@@ -69,10 +59,6 @@ path = "src/bin/sim/topology.rs"
 [[bin]]
 name = "sim-operator"
 path = "src/bin/sim/operator.rs"
-
-[[bin]]
-name = "sim-tonic-grpc"
-path = "src/bin/sim/tonic_grpc.rs"
 
 [[bin]]
 name = "sim-journal"

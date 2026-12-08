@@ -117,19 +117,6 @@ async fn check(&mut self, ctx: &SimContext) -> SimulationResult<()> {
 
 After five hundred seeds the question is "what throughput did this hold, and which seed was worst?" The report already answers the first part: `report.app_metrics` folds every series across the successful seeds. For anything finer, the series are plain data. `individual_metrics` keeps each seed's `app_series`, keyed by the series identity (`SeriesKey` parses it back into a name and labels), so a test or a tool computes the rate, bucket or percentile it needs in ordinary Rust, and names the seed it came from.
 
-## Worked Example: a Metastable Failure
-
-Totals say what a run did. The series says **when** it went wrong, which is the only way to see a failure that outlives its cause. [`crates/moonpool/examples/metastable_grpc_retry_storm.rs`](https://github.com/PierreZ/moonpool/blob/main/crates/moonpool/examples/metastable_grpc_retry_storm.rs) is the demonstration: a real gRPC service with a bounded worker pool, an open-loop client with an aggressive timeout and retries, and one temporary slowdown in the middle of the run.
-
-```bash
-cargo run --release --example metastable_grpc_retry_storm \
-    --features hyper,prometheus -- --seed 0
-```
-
-It buckets the recorded series (a rate for each counter, a mean for each gauge) and prints them as an ASCII graph, one column per simulated second. The slowdown lasts 650 ms. The service never recovers: retries from that window keep the server saturated for the remaining 29 seconds at the same offered load it carried before. The trigger is gone, the bad state is not.
-
-`--search 0..64` runs a range of seeds and prints one line each. Some seeds absorb the trigger and others fall into the storm. Same code, same configuration, different seed. That is the evidence that the bad state is a second stable operating point.
-
 ## What Metrics Are Not
 
 Metric values are **reported, never used to steer the simulation**. Not everything in a registry is deterministic. A metric fed from the wall clock is not. The runner treats a scrape as an observation. To enforce a property, [assert](./12-assertions.md) on it: metrics tell you the shape of a run, assertions tell you whether it was correct.

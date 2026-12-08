@@ -60,9 +60,8 @@ One function, two worlds: `cargo run --example retrying_worker` and
 `cargo test --example retrying_worker`.
 
 Networking follows the same swap. Code written against `NetworkProvider` sees
-`SimTcpStream` in a simulation and a real tokio stream in production. An HTTP
-or gRPC stack gets the same treatment through `moonpool-hyper`: `H2Server` and
-`ReconnectingChannel` take `&TokioProviders` in production exactly as they take
+`SimTcpStream` in a simulation and a real tokio stream in production.
+moonpool-rpc takes `&TokioProviders` in production exactly as it takes
 `ctx.providers()` in a test.
 
 ## A lean dependency tree
@@ -90,7 +89,6 @@ them creeps back in.
 | Feature | Pulls in | Use it when |
 |---------|----------|-------------|
 | `tokio` | `TokioProviders`, `moonpool::select!` | The application runs on real time, tasks, TCP, randomness and files |
-| `hyper` | `moonpool::hyper`: runtime adapters, `HyperIo`, `H2Server`, `ReconnectingChannel` | The application uses hyper, axum or tonic |
 | `prometheus` | `moonpool::prometheus`: `PrometheusSource` and instrumented handles | A `prometheus::Registry` you want in the simulation report |
 | `rpc` | `moonpool::rpc`, typed dynamic-endpoint RPC | Processes call each other through moonpool-rpc |
 | `rpc-derive` | the `#[moonpool_rpc::service]` attribute | Generated service interfaces |
