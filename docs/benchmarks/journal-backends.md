@@ -108,9 +108,8 @@ then the slowest run.
   times as many appends/s. The comparison is fair to the defaults, not to a
   thread-per-core design: Tokio spreads the work over 4 workers and its
   blocking pool, while compio runs all 16 journals on one thread.
-- **Open is cheap on both** (30 to 40 ms for 65,536 entries): it reads
-  64-byte hint records, not the entries. The old segment journal (format 6)
-  read every record and took 0.4 to 1.5 s on the same size.
+- **Open is cheap on both** (27 to 39 ms for 65,536 entries): it reads
+  64-byte hint records, not the entries.
 - **Replay is where the backends part.** A replay reads each entry on its
   own, header then payload, through whole blocks. compio buffered keeps
   those reads in flight on the ring (500 MiB/s); Tokio pays a blocking-pool
@@ -128,7 +127,8 @@ These were not applied, so the tables stay untuned.
 - **compio durable write in one submission.**
   `CompioStorageFile::write_at_durable_aligned` is a write and then an
   `fdatasync`: two ring round trips. A write with `RWF_DSYNC` in the SQE, or
-  a linked write and fsync, would remove one round trip from every commit.
+  a linked write and fsync, would remove two round trips from every commit
+(one per durable write).
 - **compio on more than one core.** Run one runtime per core and pin each
   journal to one of them. This is the deployment compio is built for, and
   the concurrent workload does not use it.

@@ -365,7 +365,7 @@ simulator: the provider is the only thing that changes.
 --release -p moonpool-journal --example numbers`). A wrapper around the
 provider counts every file call, so the syncs and bytes are exact: a commit
 is two durable writes whatever its size, a small commit writes a block in
-each file, a merge writes 1.1 to 1.2 bytes per live byte, an open reads
+each file, a merge writes about 1.1 bytes per byte it copies, an open reads
 every 64-byte hint record, and the keydir holds about 181 bytes per key. One
 run, and the comparison with bitcask's sync strategies, record sizes and
 keydir, is in

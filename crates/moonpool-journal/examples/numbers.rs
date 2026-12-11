@@ -562,8 +562,8 @@ async fn merges(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> 
          positions are cleared (one tombstone per run of dead positions) and \
          `merge` is called, with a budget of one file, until every pair that \
          was sealed before the merge is gone. Write amplification is every \
-         byte the merge wrote (entries, hint records, metainfo) over the live \
-         payload bytes.\n",
+         byte the merge wrote (entries, hint records, metainfo) over the \
+         payload bytes it copied.\n",
         plan.merge_records,
         MERGE_RECORD,
         MERGE_BATCH,
@@ -571,7 +571,7 @@ async fn merges(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> 
     )?;
     writeln!(
         out,
-        "| live | pairs merged | calls | live payload | bytes written | write amplification | syncs | disk before | disk after | time ms |"
+        "| live | pairs merged | calls | payload copied | bytes written | write amplification | syncs | disk before | disk after | time ms |"
     )?;
     writeln!(out, "|---|---|---|---|---|---|---|---|---|---|")?;
     let config = JournalConfig {
@@ -580,24 +580,26 @@ async fn merges(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> 
     };
     for dead_tenths in [9_u64, 5, 1] {
         let (mut journal, dir) = fragmented(bench, config, plan.merge_records, dead_tenths).await?;
-        let live = journal.positions().count() as u64;
-
         let pairs = journal.pairs();
         let sealed: Vec<u64> = pairs[..pairs.len() - 1].to_vec();
         let disk_before = dir_bytes(Path::new(&dir))?;
         let before = bench.counter.get();
         let started = Instant::now();
         let mut calls = 0_u64;
+        let mut copied = 0_u64;
         while journal.pairs().iter().any(|n| sealed.contains(n)) {
             let merge = journal.merge(plan.merge_file).await?;
             calls += 1;
+            copied += u64::from(merge.copied);
             if !merge.damaged.is_empty() || calls > 100_000 {
                 return Err(format!("merge stopped: {merge:?}").into());
             }
         }
         let elapsed = started.elapsed();
         let counts = bench.counter.get().since(before);
-        let live_bytes = live * MERGE_RECORD;
+        // Only what the merge copied: live keys already in the active pair
+        // are not rewritten.
+        let live_bytes = copied * MERGE_RECORD;
         writeln!(
             out,
             "| {}% | {} | {calls} | {} | {} | {} | {} | {} | {} | {} |",
@@ -703,7 +705,8 @@ fn ratio(a: u64, b: u64) -> String {
     if b == 0 {
         return "-".into();
     }
-    let tenths = u128::from(a) * 10 / u128::from(b);
+    // Rounded to the nearest tenth.
+    let tenths = (u128::from(a) * 20 + u128::from(b)) / (u128::from(b) * 2);
     format!("{}.{}", tenths / 10, tenths % 10)
 }
 

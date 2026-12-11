@@ -10,20 +10,22 @@ section compares each number with what `basho/bitcask` does at `d84c8d9`.
 - **A commit is two durable writes**, whatever its size: the entries, then
   their hint records. A commit that sets the metainfo or raises the floor
   adds two (the two metainfo copies). A roll adds a directory sync. No
-  commit calls `fsync`: each durable write is one `pwritev2(RWF_DSYNC)`.
+  commit calls `fsync`: each durable write is one `pwritev2(RWF_DSYNC)` on
+  Linux. (Where `RWF_DSYNC` is not supported, the Tokio provider falls back
+  to a write and an `fdatasync` inside the call; the counter cannot see
+  that.)
 - **Small commits pay for whole blocks.** Every batch starts on a fresh
   4 KiB block in both files, so one 128-byte record writes 8 KiB (write
   amplification 64). Batching removes it: 64 records of 128 B write 16 KiB
   (2.0), 64 records of 4 KiB write 1.0 times their payload.
-- **Commit latency** on this disk is about 0.35 to 0.7 ms at p50 and 1 to
-  3 ms at p99. A roll to a new pair costs up to 58 ms (new files and a
-  directory sync), and the worst large-batch commit took 345 ms: the
-  device stalled.
-- **A merge writes 1.1 to 1.2 bytes per byte of live payload**, from 10% to
-  90% live: the entry headers, the hint records and the padding of each
+- **Commit latency** on this disk is about 0.33 to 0.8 ms at p50 and 0.7
+  to 2.4 ms at p99. A roll to a new pair costs up to 67 ms (new files and a
+  directory sync).
+- **A merge writes about 1.1 bytes per payload byte it copies**, from 10%
+  to 90% live: the entry headers, the hint records and the padding of each
   batch to a block. It frees what is dead (36.6 MiB down to 5.1 MiB at 10%
   live).
-- **An open costs about 0.4 µs per key at 1 million keys** (377 ms). It
+- **An open costs about 0.4 µs per key at 1 million keys** (401 ms). It
   reads every 64-byte hint record and every entry of the last batch.
 - **The keydir holds 181 bytes per key**, flat from 10,000 to 1,000,000
   keys.
@@ -39,7 +41,8 @@ call goes through a counting wrapper around `TokioStorageProvider`, so the
 counts of syncs and bytes are exact. A global allocator that counts live
 heap bytes measures the keydir. `--quick` runs small sizes; CI runs it that
 way so the example keeps working. `--path` must be on the disk under test;
-the default is under `target/`.
+the default is under `target/`. The tables below are the example's output
+as printed; ratios are rounded to one decimal.
 
 Commit throughput with many writers is `examples/bench.rs`; the comparison
 of Tokio and compio, buffered and direct, is `examples/backends.rs`
@@ -68,18 +71,19 @@ Write amplification is bytes written over payload bytes.
 
 | batch | durable writes | fsyncs | dir syncs | bytes written | write amplification | p50 µs | p99 µs | max µs |
 |---|---|---|---|---|---|---|---|---|
-| 1 × 128 B | 2.0 | 0.0 | 0.0 | 8,192 | 64.0 | 381 | 1,173 | 3,155 |
-| 1 × 4 KiB | 2.0 | 0.0 | 0.0 | 12,288 | 3.0 | 359 | 989 | 10,287 |
-| 64 × 128 B | 2.0 | 0.0 | 0.0 | 16,384 | 2.0 | 503 | 1,344 | 2,885 |
-| 64 × 4 KiB | 2.0 | 0.0 | 0.0 | 270,365 | 1.0 | 716 | 2,009 | 344,831 |
-| 1 × 4 KiB + metainfo | 4.0 | 0.0 | 0.0 | 20,480 | 5.0 | 596 | 3,031 | 37,055 |
-| 1 × 4 KiB, roll every 64 KiB | 2.2 | 0.0 | 0.1 | 13,308 | 3.2 | 332 | 1,464 | 58,367 |
+| 1 × 128 B | 2.0 | 0.0 | 0.0 | 8192.0 | 64.0 | 374 | 1109 | 4275 |
+| 1 × 4 KiB | 2.0 | 0.0 | 0.0 | 12288.0 | 3.0 | 333 | 701 | 2289 |
+| 64 × 128 B | 2.0 | 0.0 | 0.0 | 16384.0 | 2.0 | 442 | 1179 | 3527 |
+| 64 × 4 KiB | 2.0 | 0.0 | 0.0 | 270364.7 | 1.0 | 808 | 2365 | 7523 |
+| 1 × 4 KiB + metainfo | 4.0 | 0.0 | 0.0 | 20480.0 | 5.0 | 468 | 1019 | 2943 |
+| 1 × 4 KiB, roll every 64 KiB | 2.2 | 0.0 | 0.1 | 13307.9 | 3.2 | 335 | 1300 | 67199 |
 
 Where the bytes go, for one 4 KiB record: the entry is a 64-byte header and
 the payload, padded to two blocks (8 KiB); its hint record is 64 bytes,
 padded to one block (4 KiB). A metainfo update writes one block per copy.
 A roll writes the new pair's headers (one block per file) and syncs the
-directory; at a 64 KiB file size, one commit in ten rolls.
+directory; at a 64 KiB file size, about one commit in eight rolls (the
+1,020 extra bytes per commit over the 1 × 4 KiB row, at 8 KiB per roll).
 
 ## Merge
 
@@ -87,13 +91,14 @@ directory; at a 64 KiB file size, one commit in ten rolls.
 pairs). Then the dead positions are cleared (one tombstone per run of dead
 positions), and `merge` is called with a budget of one file until every pair
 that was sealed before the merge is gone. Write amplification is every byte
-the merge wrote (entries, hint records, metainfo) over the live payload.
+the merge wrote (entries, hint records, metainfo) over the payload bytes
+it copied. Live keys that are already in the active pair are not copied.
 
-| live | pairs merged | calls | live payload | bytes written | write amplification | syncs | disk before | disk after | time ms |
+| live | pairs merged | calls | payload copied | bytes written | write amplification | syncs | disk before | disk after | time ms |
 |---|---|---|---|---|---|---|---|---|---|
-| 10% | 16 | 2 | 3.1 MiB | 3.5 MiB | 1.1 | 11 | 36.6 MiB | 5.1 MiB | 147 |
-| 50% | 16 | 9 | 15.9 MiB | 19.2 MiB | 1.2 | 60 | 36.6 MiB | 20.7 MiB | 633 |
-| 90% | 16 | 15 | 28.7 MiB | 32.1 MiB | 1.1 | 102 | 36.6 MiB | 33.5 MiB | 1,165 |
+| 10% | 16 | 2 | 3.1 MiB | 3.5 MiB | 1.1 | 11 | 36.6 MiB | 5.1 MiB | 153 |
+| 50% | 16 | 9 | 16.9 MiB | 19.3 MiB | 1.1 | 60 | 36.6 MiB | 20.8 MiB | 728 |
+| 90% | 16 | 15 | 28.2 MiB | 32.1 MiB | 1.1 | 102 | 36.6 MiB | 33.6 MiB | 1164 |
 
 Each call commits one batch of copies (two durable writes) and the metainfo
 that lets the merged pairs go (two more); deleting files and rolling onto
@@ -107,18 +112,19 @@ closed and opened again.
 
 | keys | data + hint files | pairs | open ms | µs per 1,000 keys | bytes read |
 |---|---|---|---|---|---|
-| 10,000 | 1.9 MiB | 2 | 51 | 5,151 | 6.7 MiB |
-| 100,000 | 18.3 MiB | 2 | 76 | 769 | 11.3 MiB |
-| 1,000,000 | 183.1 MiB | 3 | 377 | 377 | 65.5 MiB |
+| 10000 | 1.9 MiB | 2 | 52 | 5271.8 | 6.8 MiB |
+| 100000 | 18.4 MiB | 2 | 86 | 860.1 | 11.4 MiB |
+| 1000000 | 183.2 MiB | 3 | 401 | 401.4 | 65.6 MiB |
 
 The open syncs each file and drops its cached pages first, so it reads the
 device, not the page cache. Then it reads every hint record (64 bytes per
 key: 61 MiB at a million keys) and every entry of the last batch. **The last
 batch costs more than its size:** each of its entries is read on its own,
-header then payload, each through whole 4 KiB blocks. A last batch of 1,024
-records of 64 B reads about 6.6 MiB for 128 KiB of entries. That is the
-fixed 6.7 MiB at 10,000 keys. Reading the last batch's data range in one
-read would remove it; it is listed for the next review below.
+header then payload, each through a whole 4 KiB block, so about 8 KiB per
+entry. A full last batch of 1,024 records of 64 B reads 8 MiB for 128 KiB of
+entries. The runs above end on partial batches (784, 672 and 576 records:
+6.1, 5.3 and 4.5 MiB). Reading the last batch's data range in one read
+would remove it; it is listed for the next review below.
 
 ## Keydir memory
 
@@ -127,9 +133,9 @@ the journal held: the keydir and the table of pairs.
 
 | keys | heap held by the open journal | bytes per key |
 |---|---|---|
-| 10,000 | 1.7 MiB | 181.1 |
-| 100,000 | 17.2 MiB | 180.9 |
-| 1,000,000 | 172.5 MiB | 180.9 |
+| 10000 | 1.7 MiB | 181.2 |
+| 100000 | 17.3 MiB | 181.0 |
+| 1000000 | 172.6 MiB | 181.0 |
 
 The keydir is a `BTreeMap<u64, Located>`. A `Located` holds the pair number,
 the whole identity of the write (kind, index and count in its batch, length,
@@ -173,8 +179,9 @@ What the numbers say against bitcask:
 Measured here, not changed in this PR:
 
 1. **Open reads the last batch entry by entry**, two block-aligned reads per
-   entry. One read of the batch's data range would cut 6.6 MiB to 128 KiB
-   for a batch of 1,024 small records.
+   entry. One read of the batch's data range would cut 8 MiB to 128 KiB for
+   a full batch of 1,024 records of 64 B. Replay reads every entry the same
+   way.
 2. **The keydir holds 181 bytes per key.** The `Id` (24 bytes) and the
    batch identity live in the hint record and the entry header too; a
    keydir that keeps only the pair, the offset, the length and the CRC
