@@ -84,11 +84,11 @@ pair missing from the middle is found. Every batch starts on a fresh 4 KiB
 block in both files, so a commit never writes a sector that holds
 acknowledged data. Every CRC is seeded with the journal's id.
 
-Floor raises give the space back: once no live position points into the
-oldest pairs, a commit that writes the metainfo deletes them. A pair goes
-only after every older pair, which is bitcask's rule for tombstones: a
-tombstone may go only once no older file can hold what it cleared. There is
-no merge yet.
+Floor raises and merges give the space back: once no live position points
+into the oldest pairs, a commit that writes the metainfo deletes them. A
+pair goes only after every older pair, which is bitcask's rule for
+tombstones: a tombstone may go only once no older file can hold what it
+cleared.
 
 ## Committing: Two Durable Writes
 
@@ -159,6 +159,72 @@ of it is damaged and nothing else witnesses it. Its bytes then look exactly
 like a commit that a crash cut. A caller that must not lose it sets the
 metainfo in its commit, which records the batch as the high-water mark.
 
+## Merging: The Oldest Pairs Forward
+
+An overwrite or a tombstone leaves a dead entry behind, and a pair with one
+live entry left cannot be deleted. `Journal::merge(budget)` is bitcask's
+`merge`: it copies the live entries of the oldest pairs into the active pair,
+about `budget` bytes per call, then deletes each pair that holds nothing live
+any more.
+
+```rust,ignore
+let merge = journal.merge(1 << 20).await?;
+for (position, id) in merge.damaged {
+    // As for a damaged read: fetch it from a peer and write it again.
+}
+```
+
+The copies are an ordinary batch, so a crash leaves all of them or none,
+and the old entries stay live until the batch is durable. The pair is
+deleted only after the metainfo that lets it go is durable, and that
+metainfo's high-water mark covers the batch of copies: the copies are
+witnessed before their originals are gone. Tombstones are never copied,
+because the input is always the oldest pairs and nothing older is left for
+them to hide. A damaged entry is read, reported in `Merge::damaged`, marked
+`State::Corrupt`, and keeps its pair; the merge goes no further until the
+caller writes the position again or clears it. The caller decides when to
+merge: bitcask's fragmentation and dead-bytes triggers (`needs_merge`) are
+not here.
+
+Where it follows bitcask (`bitcask:merge/3`, `merge_single_entry/6`,
+`inner_merge_write/6` at `d84c8d9`) and where it differs:
+
+| bitcask | here |
+|---|---|
+| folds each input file, copies an entry the keydir still points at | walks the keydir for the input pair, reads only what it copies |
+| writes into separate merge files beside the writer | one owner: the copies are a batch in the active pair, whole or absent |
+| `prefix` or `full` merge drops tombstones; `partial` forwards them | always the oldest pairs: tombstones are dropped |
+| a file whose fold fails is skipped, CRC errors skipped | a damaged entry is reported and keeps its pair |
+| files deleted later, once no iterator reads them | files deleted once the metainfo that lets them go is durable |
+
+## Scrubbing: One Fault Before the Second
+
+An open reads the hint records and the last batch's entries, and a read
+checks one entry. A fault elsewhere waits for the next open, when a second
+fault on its twin may have come too: two damaged metainfo copies are
+`MetaLost`, a damaged hint and its damaged entry are `DoubleFault`.
+`Journal::scrub(budget)` finds the first fault while its twin still holds.
+Bitcask has no scrub; each structure here has a twin, and the scrub uses it:
+
+- each **metainfo copy** that is not the value the open holds is rewritten
+  from it, one copy at a time, so even two damaged copies come back;
+- each **file header copy** that is not the header the pair holds is
+  rewritten;
+- the walk then goes batch by batch, oldest pair first, as an open does,
+  and reads every hint record and every entry, live or dead. A damaged live
+  entry is marked `State::Corrupt` and reported in `Scrub::damaged`. A
+  damaged hint record is rebuilt from its entry's header, and its 4 KiB hint
+  block is rewritten when every entry the block names is intact, so a torn
+  rewrite loses nothing an open cannot rebuild (`Scrub::hints_repaired`;
+  otherwise `Scrub::hints_unrepaired`).
+
+Each call goes on where the last one stopped, checks at least one batch, and
+sets `Scrub::pass_done` at the end of a pass. Each file is synced and its
+cached pages dropped before it is read, so the scrub sees the device. A hint
+record and its entry both damaged is `ScrubError::DoubleFault`: the next open
+would refuse too, and the caller rebuilds from its peers. A failed rewrite
+poisons the journal, as a failed commit does.
+
 ## Testing It Under Chaos::Storage
 
 The integration tests in `tests/journal.rs` run on `SimWorld` storage with
@@ -181,8 +247,9 @@ simulator's shard book after every commit, and the batch in flight before
 its writes. `Journal::publish_layout_whole` drops the stripes, for a store
 whose replicas write different records at the same position.
 
-The crash loops in `tests/support/mod.rs` commit random batches, cut the
-writer off mid-commit with `simulate_crash_for_process`, sometimes crash
+The crash loops in `tests/support/mod.rs` commit random batches, merge and
+scrub with random budgets, cut the writer off mid-commit, mid-merge or
+mid-scrub with `simulate_crash_for_process`, sometimes crash
 inside recovery itself, rot one hint record (whose entry is intact) while the
 node is down, and judge every reopen against a ledger of what was
 acknowledged and what was in flight. They run under two fault models:
@@ -248,6 +315,21 @@ state where a kill kept sectors that a failed writeback left off the device:
 the binary fails unless the simulator reports "disk: a kill kept sectors
 that a failed writeback stranded" on the honest disk. With the cache drop of
 the open removed, three of the four runs fail.
+
+Now and then the node merges or scrubs instead of committing, with a random
+budget. Neither changes what a position holds, so nothing is in flight, and
+no new exception is added to either oracle: a crash anywhere in them must
+keep every acknowledged entry. After each one, in the same life, a stricter
+check runs: the journal holds exactly the acknowledged positions, each reads
+its acknowledged value, and on the faulty disk a damaged one is reported
+under its acknowledged id; on the honest disk a merge or a scrub never finds
+damage, and a scrub never finds a double fault. The node writes the damaged
+entries again from the ledger. Bugs planted on purpose show that the checks
+refuse them: deleting the merged pairs before their metainfo is durable (an
+honest-disk open refuses), forgetting one live entry of a merged pair,
+putting each copied payload at the next position (the chain's "a block sits
+at its own position" fails too), and a scrub that reports a sound entry
+damaged (honest disk).
 
 Then both disks run again with a second writer, `ChainNode`
 (`journal_chain.rs`), which writes a **hash chain**. The block at position

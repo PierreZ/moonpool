@@ -1,0 +1,441 @@
+//! Scrub: read the journal back from the device in steps and repair each
+//! damaged copy from its twin before a second fault makes the next open
+//! refuse.
+//!
+//! Bitcask has no scrub: it reads a data file only to serve a `get`, a
+//! fold or a merge, and a hint file only at open, and it skips what fails
+//! its CRC. Each structure here has a twin, and a scrub uses it:
+//!
+//! - a metainfo copy and the other copy (both rewritten from the value the
+//!   open holds, so even two damaged copies are repaired);
+//! - a file header copy, in the data file and in the hint file;
+//! - a hint record and its entry's header, which repeats its identity.
+//!
+//! An entry has no twin on this node: a damaged live entry is reported, for
+//! the caller to fetch from a peer.
+//!
+//! The walk is the open's, batch by batch through both files
+//! ([`recover`](crate::recover)), with a cursor that survives between calls.
+
+use moonpool_core::{BlockFile, LocalStorageFile, LocalStorageProvider};
+
+use super::Journal;
+use crate::format::{
+    BLOCK, BLOCK_U64, FileHeader, Id, Kind, RECORDS_PER_BLOCK, align_up, entry_footprint, usize_of,
+};
+use crate::io::{block_buf, read_bytes, read_from_device, write_blocks_durable};
+use crate::pair::{DATA_COPY, HINT_COPY};
+use crate::recover::{
+    Context, EntryRead, Hints, Resolved, Slots, batch_size, encode_hints, hint_at, read_entry,
+    resolve,
+};
+
+/// Where the scrub goes on: the next batch to check, and where it starts.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Cursor {
+    pair: u64,
+    batch: u64,
+    hint_off: u64,
+    data_off: u64,
+}
+
+/// What one [`Journal::scrub`] call did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scrub {
+    /// Batches checked: every hint record and every entry of each, live or
+    /// not.
+    pub batches: u64,
+    /// Bytes read from the data and hint files.
+    pub bytes_read: u64,
+    /// Live positions whose entry this call found damaged, with the
+    /// identity that survived. They now read as
+    /// [`State::Corrupt`](crate::State::Corrupt). As for a
+    /// [`read`](Journal::read) that returned
+    /// [`ReadError::Damaged`](crate::ReadError::Damaged), fetch each from a
+    /// peer and write it again. A position already known damaged is not
+    /// reported again.
+    pub damaged: Vec<(u64, Id)>,
+    /// Hint records rewritten from their intact entries.
+    pub hints_repaired: u32,
+    /// Damaged hint records left as they are: another entry of their block
+    /// is damaged too, so a torn rewrite of the block could lose the only
+    /// identity of that entry; or they belong to the last batch while
+    /// nothing else witnesses it, where a torn rewrite would leave the
+    /// batch no valid hint. The next open rebuilds them from their entries.
+    pub hints_unrepaired: u32,
+    /// Metainfo copies rewritten from the value this open holds.
+    pub meta_repaired: u32,
+    /// File header copies rewritten from the header the pair holds.
+    pub headers_repaired: u32,
+    /// This call ended a pass over every batch of every pair. The next call
+    /// starts a new pass, with the metainfo and the file headers.
+    pub pass_done: bool,
+}
+
+/// Why a scrub stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum ScrubError {
+    /// The storage provider failed. The journal is poisoned: reopen it.
+    #[error("journal scrub I/O failed: {0}")]
+    Io(#[from] std::io::Error),
+    /// An earlier commit or rewrite failed: memory no longer matches the
+    /// disk. Reopen.
+    #[error("the journal is poisoned by an earlier failure; reopen it")]
+    Poisoned,
+    /// A hint record and its entry are both damaged: nothing on this node
+    /// says what was there. The next open refuses with
+    /// [`OpenError::DoubleFault`](crate::OpenError::DoubleFault), or, for a
+    /// last batch that nothing witnesses, drops it as torn. Rebuild the
+    /// journal from peers.
+    #[error("double fault in batch {batch}: hint {index} and its entry are both damaged")]
+    DoubleFault {
+        /// The batch.
+        batch: u64,
+        /// The write's index within its batch.
+        index: u16,
+    },
+}
+
+impl<P: LocalStorageProvider> Journal<P> {
+    /// Check the journal against the device, about `budget` bytes per call,
+    /// and repair what one fault damaged while its twin still holds.
+    ///
+    /// Opening reads the hint records and the last batch's entries, and
+    /// [`read`](Self::read) checks an entry only when the caller reads it.
+    /// A fault elsewhere waits for the next open, when a second fault on its
+    /// twin may have come too: a rotted metainfo copy whose twin then rots
+    /// is [`OpenError::MetaLost`](crate::OpenError::MetaLost), a rotted
+    /// hint record whose entry then rots is
+    /// [`OpenError::DoubleFault`](crate::OpenError::DoubleFault). A scrub
+    /// finds the first fault before the second. Call it on a schedule, with
+    /// a budget that fits beside the commits; each call goes on where the
+    /// last one stopped and checks at least one batch.
+    ///
+    /// A pass starts with the metainfo and the file headers: each copy that
+    /// is not the value this open holds is rewritten from it, durably, one
+    /// at a time. Then each call walks batches, oldest pair first, as an
+    /// open does, and reads every hint record and every entry:
+    ///
+    /// - a damaged live entry is marked corrupt and reported
+    ///   ([`Scrub::damaged`]);
+    /// - a damaged hint record is rebuilt from its entry, and its block of
+    ///   the hint file is rewritten when every entry the block names is
+    ///   intact ([`Scrub::hints_repaired`]), so a torn rewrite loses
+    ///   nothing an open cannot rebuild.
+    ///
+    /// Every file is synced and its cached pages dropped before it is read,
+    /// so the checks see the device, not the page cache.
+    ///
+    /// # Errors
+    /// [`ScrubError::DoubleFault`] when a hint record and its entry are both
+    /// damaged; [`ScrubError::Io`] when the provider fails (the journal is
+    /// then poisoned: a rewrite may have been in flight);
+    /// [`ScrubError::Poisoned`] after an earlier failure. A scrub future
+    /// dropped while it rewrites a copy leaves the journal poisoned too.
+    pub async fn scrub(&mut self, budget: u64) -> Result<Scrub, ScrubError> {
+        if self.poisoned {
+            return Err(ScrubError::Poisoned);
+        }
+        let result = self.scrub_inner(budget).await;
+        if matches!(result, Err(ScrubError::Io(_))) {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    async fn scrub_inner(&mut self, budget: u64) -> Result<Scrub, ScrubError> {
+        let mut out = Scrub::default();
+        let mut cursor = if let Some(cursor) = self.scrub_at {
+            cursor
+        } else {
+            self.scrub_copies(&mut out).await?;
+            self.pair_start(self.first_pair())
+        };
+        let mut synced = None;
+        loop {
+            if !self.pairs.contains_key(&cursor.pair) {
+                // A merge deleted the pair: go on with the oldest one left.
+                cursor = self.pair_start(self.first_pair());
+            }
+            if cursor.batch > self.pair_last_batch(cursor.pair) {
+                if let Some((&next, _)) = self.pairs.range(cursor.pair + 1..).next() {
+                    cursor = self.pair_start(next);
+                    continue;
+                }
+                out.pass_done = true;
+                self.scrub_at = None;
+                return Ok(out);
+            }
+            if out.batches > 0 && out.bytes_read >= budget {
+                self.scrub_at = Some(cursor);
+                return Ok(out);
+            }
+            if synced != Some(cursor.pair) {
+                let pair = &self.pairs[&cursor.pair];
+                read_from_device(&pair.data).await?;
+                read_from_device(&pair.hint).await?;
+                synced = Some(cursor.pair);
+            }
+            cursor = self.scrub_batch(cursor, &mut out).await?;
+            out.batches += 1;
+        }
+    }
+
+    /// Rewrite each metainfo copy and file header copy that is not the
+    /// value this open holds.
+    async fn scrub_copies(&mut self, out: &mut Scrub) -> Result<(), ScrubError> {
+        // A copy rewrite may be in flight from here on (the meta file's
+        // scrub reads and writes in one call).
+        self.poisoned = true;
+        out.meta_repaired = self.meta_file.scrub(&self.meta).await?;
+        self.poisoned = false;
+        let numbers: Vec<u64> = self.pairs.keys().copied().collect();
+        for number in numbers {
+            let pair = &self.pairs[&number];
+            for (file, copy) in [(&pair.data, DATA_COPY), (&pair.hint, HINT_COPY)] {
+                read_from_device(file).await?;
+                if header_copy(file, copy).await? != Some(pair.header) {
+                    let mut block = block_buf(BLOCK);
+                    pair.header.encode(copy, block.as_mut_slice());
+                    self.poisoned = true;
+                    write_blocks_durable(file, 0, block).await?;
+                    self.poisoned = false;
+                    out.headers_repaired += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The first batch of pair `number`, where it starts.
+    fn pair_start(&self, number: u64) -> Cursor {
+        Cursor {
+            pair: number,
+            batch: self.pairs[&number].header.prev_last_batch + 1,
+            hint_off: BLOCK_U64,
+            data_off: BLOCK_U64,
+        }
+    }
+
+    /// The last batch of pair `number`: where the next pair's header fences
+    /// it, or the journal's last batch for the active pair.
+    fn pair_last_batch(&self, number: u64) -> u64 {
+        self.pairs
+            .range(number + 1..)
+            .next()
+            .map_or(self.last_batch, |(_, next)| next.header.prev_last_batch)
+    }
+
+    /// Check the batch at `cursor` and repair its hint records; return where
+    /// the next batch starts.
+    async fn scrub_batch(&mut self, cursor: Cursor, out: &mut Scrub) -> Result<Cursor, ScrubError> {
+        let Cursor {
+            pair: number,
+            batch,
+            hint_off,
+            data_off,
+        } = cursor;
+        let context = Context {
+            tag: self.tag,
+            high_water: self.meta.high_water,
+            stamp: self.meta.stamp(),
+        };
+        let pair = &self.pairs[&number];
+        let data_len = pair.data.size_in_blocks().await? * BLOCK_U64;
+        let first = read_bytes(&pair.hint, hint_off, BLOCK).await?.to_vec();
+        let hints = Hints::window(hint_off, first, self.tag);
+        let (count, first_entry) = batch_size(
+            &pair.data,
+            data_len,
+            &hints,
+            (batch, hint_off, data_off),
+            &context,
+        )
+        .await
+        .map_err(evidence)?;
+        let Some(count) = count else {
+            return Err(ScrubError::DoubleFault { batch, index: 0 });
+        };
+        let hint_blocks = u64::from(count).div_ceil(RECORDS_PER_BLOCK);
+        let hints = if hint_blocks > 1 {
+            let bytes = read_bytes(&pair.hint, hint_off, usize_of(hint_blocks * BLOCK_U64))
+                .await?
+                .to_vec();
+            Hints::window(hint_off, bytes, self.tag)
+        } else {
+            hints
+        };
+        out.bytes_read += hint_blocks * BLOCK_U64;
+        let Slots {
+            writes,
+            offset,
+            both_damaged,
+            ..
+        } = resolve(
+            &pair.data,
+            data_len,
+            &hints,
+            (batch, count, hint_off, data_off),
+            first_entry,
+            &context,
+        )
+        .await
+        .map_err(evidence)?;
+        if let Some(index) = both_damaged {
+            return Err(ScrubError::DoubleFault { batch, index });
+        }
+
+        // Every hint record, and every entry read whole: the open reads only
+        // those it must.
+        let hint_damaged: Vec<bool> = writes
+            .iter()
+            .enumerate()
+            .map(|(index, write)| {
+                let index = u16::try_from(index).expect("bounded by count");
+                hint_at(
+                    hints.slot(write.hint_at),
+                    batch,
+                    index,
+                    Some(count),
+                    Some(write.offset),
+                )
+                .is_none()
+            })
+            .collect();
+        let entry_intact = entries_intact(&pair.data, data_len, &writes, self.tag).await?;
+        out.bytes_read += writes
+            .iter()
+            .map(|write| entry_footprint(write.ident.len))
+            .sum::<u64>();
+        // The last batch, when nothing but its own hints witnesses it: a
+        // torn rewrite would leave it no valid hint, and one more fault on
+        // an entry would then drop it as torn where it is now reported. The
+        // next open writes its hints back.
+        let unwitnessed = batch == self.last_batch && batch > self.meta.high_water;
+        let hint_damaged: Vec<bool> = if unwitnessed {
+            out.hints_unrepaired +=
+                u32::try_from(hint_damaged.iter().filter(|d| **d).count()).unwrap_or(u32::MAX);
+            vec![false; hint_damaged.len()]
+        } else {
+            hint_damaged
+        };
+        self.repair_hints(
+            (number, hint_off, hint_blocks),
+            &writes,
+            (&hint_damaged, &entry_intact),
+            out,
+        )
+        .await?;
+
+        self.mark_corrupt(number, &writes, &entry_intact, out);
+        Ok(Cursor {
+            pair: number,
+            batch: batch + 1,
+            hint_off: hint_off + hint_blocks * BLOCK_U64,
+            data_off: align_up(offset, BLOCK_U64),
+        })
+    }
+
+    /// Mark each damaged entry the keydir still points at, in pair
+    /// `number`: it is live, so it is corrupt.
+    fn mark_corrupt(
+        &mut self,
+        number: u64,
+        writes: &[Resolved],
+        entry_intact: &[bool],
+        out: &mut Scrub,
+    ) {
+        for (write, intact) in writes.iter().zip(entry_intact) {
+            if *intact || write.ident.kind != Kind::Put {
+                continue;
+            }
+            if let Some(at) = self.keydir.slots.get_mut(&write.ident.position)
+                && at.file == number
+                && at.offset == write.offset
+                && !at.damaged
+            {
+                at.damaged = true;
+                out.damaged.push((write.ident.position, write.ident.id));
+            }
+        }
+    }
+
+    /// Rewrite each hint block of a batch that holds a damaged record, when
+    /// every entry the block names is intact, so a torn rewrite loses
+    /// nothing an open cannot rebuild.
+    async fn repair_hints(
+        &mut self,
+        (number, hint_off, hint_blocks): (u64, u64, u64),
+        writes: &[Resolved],
+        (hint_damaged, entry_intact): (&[bool], &[bool]),
+        out: &mut Scrub,
+    ) -> std::io::Result<()> {
+        for block in 0..usize_of(hint_blocks) {
+            let per_block = usize_of(RECORDS_PER_BLOCK);
+            let range = block * per_block..writes.len().min((block + 1) * per_block);
+            let damaged = hint_damaged[range.clone()].iter().filter(|d| **d).count();
+            if damaged == 0 {
+                continue;
+            }
+            let damaged = u32::try_from(damaged).expect("64 records to a block");
+            if entry_intact[range.clone()].iter().all(|intact| *intact) {
+                let bytes = encode_hints(&writes[range], 1, self.tag);
+                let mut buf = block_buf(BLOCK);
+                buf.as_mut_slice().copy_from_slice(&bytes);
+                self.poisoned = true;
+                write_blocks_durable(
+                    &self.pairs[&number].hint,
+                    hint_off / BLOCK_U64 + crate::format::u64_of(block),
+                    buf,
+                )
+                .await?;
+                self.poisoned = false;
+                out.hints_repaired += damaged;
+            } else {
+                out.hints_unrepaired += damaged;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether each write's entry reads back whole and matches its identity.
+async fn entries_intact<F: LocalStorageFile>(
+    data: &BlockFile<F>,
+    data_len: u64,
+    writes: &[Resolved],
+    tag: u32,
+) -> std::io::Result<Vec<bool>> {
+    let mut intact = Vec::with_capacity(writes.len());
+    for write in writes {
+        intact.push(matches!(
+            read_entry(data, data_len, write.offset, tag).await?,
+            EntryRead::Intact(header)
+                if header.ident == write.ident && header.crc == write.entry_crc
+        ));
+    }
+    Ok(intact)
+}
+
+/// The header copy `copy` holds, if it checks out.
+async fn header_copy<F: LocalStorageFile>(
+    file: &BlockFile<F>,
+    copy: u8,
+) -> std::io::Result<Option<FileHeader>> {
+    if file.size_in_blocks().await? == 0 {
+        return Ok(None);
+    }
+    let block = read_bytes(file, 0, BLOCK).await?;
+    Ok(FileHeader::decode(&block, copy))
+}
+
+/// An open error met while walking: the I/O kind stays I/O; anything else
+/// the walk reports (an entry stamped later than the metainfo) cannot come
+/// from a live journal, whose metainfo is the newest.
+fn evidence(error: crate::OpenError) -> ScrubError {
+    match error {
+        crate::OpenError::Io(error) => ScrubError::Io(error),
+        crate::OpenError::DoubleFault { batch, index } => ScrubError::DoubleFault { batch, index },
+        other => ScrubError::Io(std::io::Error::other(other.to_string())),
+    }
+}

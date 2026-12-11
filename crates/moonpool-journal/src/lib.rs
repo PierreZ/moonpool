@@ -107,9 +107,16 @@
 //!   written before its directory is synced. In production these are no-ops.
 //!   In a simulation the simulator may reboot the process there.
 //!
-//! No merge yet: space comes back only through the floor. Bitcask's merge
-//! (copy the live entries of old files forward) and a scrub of the hint
-//! records come in a later version.
+//! - **Merge.** [`Journal::merge`] copies the live entries of the oldest
+//!   pairs into the active pair, as one batch, then deletes each pair that
+//!   holds nothing live, once the metainfo that lets it go is durable:
+//!   bitcask's merge. A damaged entry is reported ([`Merge::damaged`]) and
+//!   keeps its pair.
+//! - **Scrub.** [`Journal::scrub`] reads the journal back from the device,
+//!   a byte budget per call: it rewrites a damaged metainfo or file header
+//!   copy from the value the open holds, rebuilds a damaged hint record
+//!   from its entry, and reports a damaged live entry ([`Scrub::damaged`]),
+//!   before a second fault on the same twin makes the next open refuse.
 //!
 //! # Feature flags
 //!
@@ -223,7 +230,10 @@
 //! | `fold_keys` falls back to the data file | the same, per hint record |
 //! | CRC errors skipped (up to 20) | never skipped: a damaged entry is reported or refuses the open |
 //! | tombstone dropped once no older file is left | a pair is deleted only after every older one |
-//! | merge | not yet |
+//! | `merge/3`: fold the input files, copy what the keydir points at | [`Journal::merge`]: walk the keydir, copy into the active pair as one batch |
+//! | merge files written beside the writer | one owner: the copies are a batch, whole or absent |
+//! | `prefix` merge drops tombstones | always the oldest pairs: tombstones are dropped |
+//! | no scrub | [`Journal::scrub`]: each copy repaired from its twin |
 //!
 //! # Examples and tests
 //!
@@ -233,7 +243,8 @@
 //!   fairness on the real filesystem.
 //! - `examples/backends.rs`: the same journal on Tokio and on compio.
 //! - `tests/journal.rs`: one test per row of the recovery table, aimed with
-//!   [`Journal::layout`], plus crash loops under two fault models.
+//!   [`Journal::layout`], merge and scrub tests, plus crash loops under two
+//!   fault models that also merge and scrub.
 //! - `moonpool-sim-examples/src/journal.rs`: the journal in a full
 //!   simulation, crashed over and over, with a hash chain that a lost,
 //!   repeated or reordered entry breaks.
@@ -250,4 +261,6 @@ mod recover;
 pub use batch::Batch;
 pub use error::{CommitError, Durable, OpenError, ReadError};
 pub use format::{BLOCK, ID_SIZE, Id, MAX_BATCH_RECORDS, META_MAX, RECORD_SIZE};
-pub use journal::{Entry, Journal, JournalConfig, JournalId, Layout, Recovery, State};
+pub use journal::{
+    Entry, Journal, JournalConfig, JournalId, Layout, Merge, Recovery, Scrub, ScrubError, State,
+};

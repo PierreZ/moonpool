@@ -7,8 +7,8 @@ use std::net::IpAddr;
 
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_journal::{
-    Batch, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, OpenError,
-    ReadError, Recovery, State,
+    Batch, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, Merge, OpenError,
+    ReadError, Recovery, Scrub, ScrubError, State,
 };
 use moonpool_sim::{SimStorageProvider, SimWorld, StorageConfiguration, WritebackErrorReporting};
 
@@ -885,6 +885,9 @@ fn under_the_papers_fault_model_batches_are_whole_or_absent_and_nothing_acknowle
     assert!(tally.rebuilt > 0, "no hint record was ever rebuilt");
     assert!(tally.hints_rewritten > 0, "no open ever wrote hints back");
     assert!(tally.prefix_dropped > 0, "no pair was ever freed");
+    assert!(tally.pairs_merged > 0, "no merge ever deleted a pair");
+    assert!(tally.scrub_passes > 0, "no scrub ever finished a pass");
+    assert!(tally.hints_scrubbed > 0, "no scrub ever repaired a hint");
     assert!(
         tally.restarts_after_failure > 0,
         "no process ever restarted right after a failed commit"
@@ -901,6 +904,8 @@ fn under_moonpools_full_physics_batches_are_whole_or_absent_and_nothing_acknowle
     assert!(tally.torn > 0, "no crash ever tore a batch");
     assert!(tally.landed > 0, "no batch in flight ever landed whole");
     assert!(tally.prefix_dropped > 0, "no pair was ever freed");
+    assert!(tally.pairs_merged > 0, "no merge ever deleted a pair");
+    assert!(tally.scrub_passes > 0, "no scrub ever finished a pass");
 }
 
 #[test]
@@ -923,5 +928,308 @@ fn one_damaged_header_copy_of_an_empty_only_pair_is_served_by_its_twin() {
         assert_eq!(recovery.headers_damaged, 1);
         assert_eq!(journal.floor(), 5);
         assert_eq!(journal.positions().count(), 0);
+    });
+}
+
+async fn merge(sim: &mut SimWorld, mut journal: J, budget: u64) -> (J, Merge) {
+    run(sim, move |_| async move {
+        let merge = journal.merge(budget).await.expect("merge");
+        (journal, merge)
+    })
+    .await
+}
+
+async fn scrub(sim: &mut SimWorld, mut journal: J, budget: u64) -> (J, Result<Scrub, ScrubError>) {
+    run(sim, move |_| async move {
+        let scrub = journal.scrub(budget).await;
+        (journal, scrub)
+    })
+    .await
+}
+
+/// Scrub until a pass ends; return the sum of what the calls did.
+async fn scrub_pass(sim: &mut SimWorld, mut journal: J, budget: u64) -> (J, Scrub) {
+    let mut total = Scrub::default();
+    loop {
+        let (back, found) = scrub(sim, journal, budget).await;
+        journal = back;
+        let found = found.expect("scrub");
+        total.batches += found.batches;
+        total.damaged.extend(found.damaged);
+        total.hints_repaired += found.hints_repaired;
+        total.hints_unrepaired += found.hints_unrepaired;
+        total.meta_repaired += found.meta_repaired;
+        total.headers_repaired += found.headers_repaired;
+        if found.pass_done {
+            total.pass_done = true;
+            return (journal, total);
+        }
+    }
+}
+
+#[test]
+fn a_merge_copies_the_live_entries_forward_and_deletes_the_old_pairs() {
+    runtime().block_on(async {
+        let mut sim = sim(40);
+        let mut journal = create(&mut sim).await;
+        // Thirty positions over several pairs, then the even ones written
+        // again and two cleared: the old pairs hold dead entries and a
+        // tombstone that hides a put of the first pair.
+        for position in 1..=30 {
+            journal = put(&mut sim, journal, &[(position, 1, 3000)]).await;
+        }
+        for position in (2..=30).step_by(2) {
+            journal = put(&mut sim, journal, &[(position, 2, 500)]).await;
+        }
+        let mut batch = Batch::new();
+        batch.clear(3..4).clear(5..6);
+        journal = commit(&mut sim, journal, batch).await.expect("clear");
+        let pairs = journal.pairs().len();
+        assert!(pairs >= 3, "{:?}", journal.pairs());
+        let expected: Vec<(u64, Vec<u8>)> = (1..=30)
+            .filter(|p| *p != 3 && *p != 5)
+            .map(|p| {
+                (
+                    p,
+                    payload(
+                        p,
+                        if p % 2 == 0 { 2 } else { 1 },
+                        if p % 2 == 0 { 500 } else { 3000 },
+                    ),
+                )
+            })
+            .collect();
+
+        // A small budget: each call copies a little and makes progress.
+        let (back, first) = merge(&mut sim, journal, 0).await;
+        journal = back;
+        assert_eq!(first.copied, 1, "{first:?}");
+        let mut calls = 1;
+        loop {
+            let (back, step) = merge(&mut sim, journal, 8_000).await;
+            journal = back;
+            calls += 1;
+            assert!(step.damaged.is_empty(), "{step:?}");
+            if step.done {
+                break;
+            }
+            assert!(calls < 100, "the merge never finished: {step:?}");
+        }
+        assert_eq!(journal.pairs().len(), 1, "only the active pair is left");
+        assert!(
+            !names(&mut sim)
+                .await
+                .contains(&"00000000000000000001.data".to_string())
+        );
+        // Nothing more to do.
+        let (back, idle) = merge(&mut sim, journal, 1 << 20).await;
+        journal = back;
+        assert_eq!(
+            idle,
+            Merge {
+                done: true,
+                ..Merge::default()
+            }
+        );
+        for (position, bytes) in &expected {
+            let (back, read) = read(&mut sim, journal, *position).await;
+            journal = back;
+            assert_eq!(read.expect("live"), *bytes, "position {position}");
+        }
+        drop(journal);
+        // Reopened: the same positions and payloads, nothing came back.
+        let (mut journal, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(recovery.corrupt, Vec::new());
+        let positions: Vec<u64> = journal.positions().map(|(p, _)| p).collect();
+        assert_eq!(
+            positions,
+            expected.iter().map(|(p, _)| *p).collect::<Vec<_>>()
+        );
+        for (position, bytes) in &expected {
+            let (back, read) = read(&mut sim, journal, *position).await;
+            journal = back;
+            assert_eq!(read.expect("live"), *bytes, "position {position}");
+            assert_eq!(
+                journal.state(*position),
+                State::Live {
+                    id: id(*position, if position % 2 == 0 { 2 } else { 1 }),
+                    len: u32::try_from(bytes.len()).expect("small")
+                }
+            );
+        }
+    });
+}
+
+#[test]
+fn a_merge_stops_at_a_damaged_entry_and_goes_on_once_it_is_written_again() {
+    runtime().block_on(async {
+        let mut sim = sim(41);
+        let journal = five(&mut sim).await;
+        let (_, (entry, at)) = spots(&journal, 2);
+        drop(journal);
+        flip(&mut sim, entry, at).await;
+        let (journal, _) = reopen(&mut sim).await.expect("reopen");
+        let (journal, found) = merge(&mut sim, journal, 1 << 20).await;
+        assert_eq!(found.damaged, vec![(2, id_of(2))], "{found:?}");
+        assert_eq!(found.pairs_removed, 0, "the damaged entry keeps its pair");
+        assert_eq!(journal.state(2), State::Corrupt { id: id_of(2) });
+        assert!(journal.pairs().contains(&1));
+        // The caller fetches it from a peer and writes it again.
+        let journal = put(&mut sim, journal, &[(2, 1, 100)]).await;
+        let (journal, found) = merge(&mut sim, journal, 1 << 20).await;
+        assert!(found.damaged.is_empty(), "{found:?}");
+        assert!(found.pairs_removed >= 1, "{found:?}");
+        assert!(!journal.pairs().contains(&1));
+        let (_, bytes) = read(&mut sim, journal, 2).await;
+        assert_eq!(bytes.expect("intact"), payload(2, 1, 100));
+    });
+}
+
+#[test]
+fn a_crash_after_the_merge_batch_and_before_the_metainfo_keeps_every_entry() {
+    runtime().block_on(async {
+        let mut sim = sim(42);
+        let journal = five(&mut sim).await;
+        drop(journal);
+        // Cut the merge at every step it takes; each reopen holds the five
+        // entries, whichever copy is live.
+        for budget in 0..40 {
+            let mut journal = journal_at(&mut sim).await;
+            let handle = tokio::spawn(async move {
+                let _ = journal.merge(1 << 20).await;
+            });
+            cut_after(&mut sim, handle, budget).await;
+            sim.simulate_crash_for_process(ip(), true);
+            let (mut journal, _) = reopen(&mut sim).await.expect("reopen");
+            for position in 1..=5 {
+                let (back, bytes) = read(&mut sim, journal, position).await;
+                journal = back;
+                assert_eq!(
+                    bytes.expect("live"),
+                    payload(position, 1, 100),
+                    "budget {budget}"
+                );
+            }
+        }
+    });
+}
+
+async fn journal_at(sim: &mut SimWorld) -> J {
+    reopen(sim).await.expect("reopen").0
+}
+
+#[test]
+fn a_scrub_rewrites_a_rotted_hint_record_from_its_entry() {
+    runtime().block_on(async {
+        let mut sim = sim(43);
+        let journal = five(&mut sim).await;
+        let ((hint, at), _) = spots(&journal, 3);
+        flip(&mut sim, hint, at).await;
+        let (journal, found) = scrub_pass(&mut sim, journal, 0).await;
+        assert_eq!(found.hints_repaired, 1, "{found:?}");
+        assert_eq!(found.damaged, Vec::new());
+        assert_eq!(found.batches, 5);
+        // The next pass finds nothing.
+        let (journal, again) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert_eq!(again.hints_repaired, 0, "{again:?}");
+        drop(journal);
+        let (_, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(recovery.rebuilt, 0, "the scrub repaired it before the open");
+    });
+}
+
+#[test]
+fn a_scrub_reports_a_damaged_entry_and_leaves_a_hint_block_whose_other_entry_is_damaged() {
+    runtime().block_on(async {
+        let mut sim = sim(44);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100), (3, 1, 100)]).await;
+        let journal = put(&mut sim, journal, &[(4, 1, 100)]).await;
+        // Entry 2's payload rots, and the hint of entry 1 in the same block.
+        let (_, (entry, entry_at)) = spots(&journal, 2);
+        let ((hint, hint_at), _) = spots(&journal, 1);
+        flip(&mut sim, entry, entry_at).await;
+        flip(&mut sim, hint, hint_at).await;
+        let (journal, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert_eq!(found.damaged, vec![(2, id_of(2))], "{found:?}");
+        assert_eq!(found.hints_unrepaired, 1, "{found:?}");
+        assert_eq!(found.hints_repaired, 0, "{found:?}");
+        assert_eq!(journal.state(2), State::Corrupt { id: id_of(2) });
+        // Written again, the block holds a dead entry: still not rewritten,
+        // and never reported again.
+        let journal = put(&mut sim, journal, &[(2, 2, 10)]).await;
+        let (_, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert!(found.damaged.is_empty(), "{found:?}");
+    });
+}
+
+#[test]
+fn a_scrub_refuses_a_hint_and_its_entry_both_damaged() {
+    runtime().block_on(async {
+        let mut sim = sim(45);
+        let journal = five(&mut sim).await;
+        let ((hint, hint_at), _) = spots(&journal, 3);
+        let (entry, entry_at) = header_spot(&journal, 3);
+        flip(&mut sim, hint, hint_at).await;
+        flip(&mut sim, entry, entry_at).await;
+        let (_, found) = scrub(&mut sim, journal, 1 << 20).await;
+        assert!(
+            matches!(found, Err(ScrubError::DoubleFault { batch: 3, index: 0 })),
+            "{found:?}"
+        );
+    });
+}
+
+#[test]
+fn a_scrub_rewrites_metainfo_and_header_copies_even_both_metainfo_copies() {
+    runtime().block_on(async {
+        let mut sim = sim(46);
+        let journal = five(&mut sim).await;
+        flip(&mut sim, format!("{DIR}/meta"), 100).await;
+        flip(&mut sim, format!("{DIR}/meta"), 16 * 4096 + 100).await;
+        flip(&mut sim, format!("{DIR}/00000000000000000001.hint"), 40).await;
+        let (journal, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert_eq!(found.meta_repaired, 2, "{found:?}");
+        assert_eq!(found.headers_repaired, 1, "{found:?}");
+        drop(journal);
+        let (journal, recovery) = reopen(&mut sim).await.expect("both copies came back");
+        assert!(!recovery.meta_repaired);
+        assert_eq!(recovery.headers_damaged, 0);
+        assert_eq!(journal.meta(), b"born");
+    });
+}
+
+#[test]
+fn a_merge_that_rolls_onto_a_new_pair_and_deletes_nothing_counts_no_pair() {
+    runtime().block_on(async {
+        let mut sim = sim(47);
+        let mut journal = create(&mut sim).await;
+        // The active pair passes max_file_size: the merge's commit rolls.
+        for position in 1..=32 {
+            journal = put(&mut sim, journal, &[(position, 1, 3000)]).await;
+        }
+        let pairs = journal.pairs();
+        let (journal, found) = merge(&mut sim, journal, 0).await;
+        assert_eq!(found.copied, 1, "{found:?}");
+        assert_eq!(found.pairs_removed, 0, "{found:?}");
+        assert!(journal.pairs().len() > pairs.len(), "{:?}", journal.pairs());
+    });
+}
+
+#[test]
+fn a_scrub_leaves_the_hints_of_an_unwitnessed_last_batch_to_the_next_open() {
+    runtime().block_on(async {
+        let mut sim = sim(48);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100)]).await;
+        let ((hint, at), _) = spots(&journal, 1);
+        flip(&mut sim, hint, at).await;
+        let (journal, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert_eq!(found.hints_repaired, 0, "{found:?}");
+        assert_eq!(found.hints_unrepaired, 1, "{found:?}");
+        drop(journal);
+        let (_, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(recovery.rebuilt, 1);
+        assert!(recovery.hints_rewritten);
     });
 }

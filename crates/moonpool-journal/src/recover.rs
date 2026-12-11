@@ -79,7 +79,7 @@ pub(crate) struct Context {
 }
 
 /// An entry read whole.
-enum EntryRead {
+pub(crate) enum EntryRead {
     /// Header and payload intact.
     Intact(EntryHeader),
     /// The header is intact and the payload is not.
@@ -89,7 +89,7 @@ enum EntryRead {
 }
 
 impl EntryRead {
-    fn header(&self) -> Option<&EntryHeader> {
+    pub(crate) fn header(&self) -> Option<&EntryHeader> {
         match self {
             Self::Intact(header) | Self::HeaderOnly(header) => Some(header),
             Self::Damaged => None,
@@ -97,8 +97,11 @@ impl EntryRead {
     }
 }
 
-/// The hint file's slots, and the highest valid batch at or after each.
-struct Hints {
+/// The hint file's slots from `base` on, and the highest valid batch at or
+/// after each.
+pub(crate) struct Hints {
+    /// The offset in the hint file of `bytes[0]`.
+    base: u64,
     bytes: Vec<u8>,
     /// `later[slot]`: the highest batch of a valid record at `slot` or
     /// after.
@@ -108,6 +111,12 @@ struct Hints {
 
 impl Hints {
     fn new(bytes: Vec<u8>, tag: u32) -> Self {
+        Self::window(0, bytes, tag)
+    }
+
+    /// The hint records in `bytes`, read from offset `base` of the hint
+    /// file.
+    pub(crate) fn window(base: u64, bytes: Vec<u8>, tag: u32) -> Self {
         let slots = bytes.len() / RECORD_SIZE;
         let mut later = vec![0; slots + 1];
         for slot in (0..slots).rev() {
@@ -117,10 +126,18 @@ impl Hints {
             };
             later[slot] = later[slot + 1].max(batch);
         }
-        Self { bytes, later, tag }
+        Self {
+            base,
+            bytes,
+            later,
+            tag,
+        }
     }
 
-    fn slot(&self, at: u64) -> Slot {
+    pub(crate) fn slot(&self, at: u64) -> Slot {
+        let Some(at) = at.checked_sub(self.base) else {
+            return Slot::Zero;
+        };
         let at = usize_of(at);
         if at + RECORD_SIZE > self.bytes.len() {
             return Slot::Zero;
@@ -131,13 +148,13 @@ impl Hints {
     /// Whether a valid record of a batch after `batch` is at `from` or
     /// later: a later batch exists, so `batch` is not the tail.
     fn later_than(&self, from: u64, batch: u64) -> bool {
-        let slot = usize_of(from / RECORD_U64).min(self.later.len() - 1);
+        let slot = usize_of(from.saturating_sub(self.base) / RECORD_U64).min(self.later.len() - 1);
         self.later[slot] > batch
     }
 }
 
 /// Read the entry at `offset`, whole, if the file holds it.
-async fn read_entry<F: LocalStorageFile>(
+pub(crate) async fn read_entry<F: LocalStorageFile>(
     data: &BlockFile<F>,
     data_len: u64,
     offset: u64,
@@ -175,7 +192,7 @@ fn is_slot(header: &EntryHeader, batch: u64, index: u16, count: u16) -> bool {
 /// A valid hint record that is the `index`th of `batch` of `count`, with
 /// its entry at `offset`. Any other valid record here was written to the
 /// wrong place (a misdirected write) and counts as damaged.
-fn hint_at(
+pub(crate) fn hint_at(
     slot: Slot,
     batch: u64,
     index: u16,
@@ -198,7 +215,7 @@ fn hint_at(
 /// The size of the batch that starts at `hint_off` and `data_off`: from any
 /// valid record of it in its first hint block, or from its first entry
 /// (which comes back, read).
-async fn batch_size<F: LocalStorageFile>(
+pub(crate) async fn batch_size<F: LocalStorageFile>(
     data: &BlockFile<F>,
     data_len: u64,
     hints: &Hints,
@@ -224,21 +241,21 @@ async fn batch_size<F: LocalStorageFile>(
 }
 
 /// What [`resolve`] found of one batch's slots.
-struct Slots {
-    writes: Vec<Resolved>,
+pub(crate) struct Slots {
+    pub writes: Vec<Resolved>,
     /// The data offset past the last slot resolved.
-    offset: u64,
+    pub offset: u64,
     /// The first slot whose hint and entry are both damaged.
-    both_damaged: Option<u16>,
+    pub both_damaged: Option<u16>,
     /// Some slot's entry has an intact header over a damaged payload.
-    header_only: bool,
+    pub header_only: bool,
     /// Hint records rebuilt from intact entries.
-    rebuilt: u32,
+    pub rebuilt: u32,
 }
 
 /// Resolve each slot of a batch of `count` from its hint record, or from its
 /// entry where the record is damaged; stop at the first slot where both are.
-async fn resolve<F: LocalStorageFile>(
+pub(crate) async fn resolve<F: LocalStorageFile>(
     data: &BlockFile<F>,
     data_len: u64,
     hints: &Hints,
