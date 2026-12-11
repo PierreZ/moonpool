@@ -21,9 +21,10 @@
 //!   one writer, so N journals is N appends in flight), records of
 //!   `--concurrent-size` bytes.
 //! - `recovery`: a journal of `--recovery-mib` MiB of 4 KiB records, built
-//!   afresh for every run, written back with `sync`, then opened (recovery
-//!   scans every record) and replayed whole, with the page cache dropped
-//!   first when the process may do so.
+//!   afresh for every run, written back with `sync`, then opened (the open
+//!   reads every hint record and the last batch's entries) and replayed
+//!   whole (the replay reads and checks every entry), with the page cache
+//!   dropped first when the process may do so.
 //!
 //! Each runs buffered and with `DirectIo::Required`; a filesystem without
 //! direct I/O reports it unavailable. Every commit syncs twice (entries, then hint records).
@@ -454,7 +455,7 @@ fn recovery(args: &Args, report: &mut String) -> Result<()> {
     let cold = drop_page_cache();
     writeln!(
         report,
-        "A journal of {} MiB in {} records, opened (recovery reads and checks every record) and then replayed whole. Every run builds a fresh journal with Tokio, writes back every dirty page (`sync`), then {} before it times the open. Each cell is the median of {} runs, and the slowest run.\n",
+        "A journal of {} MiB in {} records, opened (the open reads every hint record and the last batch's entries) and then replayed whole (the replay reads and checks every entry). Every run builds a fresh journal with Tokio, writes back every dirty page (`sync`), then {} before it times the open. Each cell is the median of {} runs, and the slowest run.\n",
         args.recovery_mib,
         bytes(RECOVERY_RECORD),
         if cold {

@@ -143,7 +143,9 @@ seed.
 
 `examples/accept_log.rs` runs the journal on the real filesystem. A Paxos
 acceptor stores accepts at their slots in arrival order, restarts, finds one
-rotted accept reported with its ballot, and repairs it as if from a peer:
+rotted accept reported with its ballot, and repairs it as if from a peer.
+Then it raises the floor and merges its old file pairs away, and a scrub
+rebuilds a hint record that rotted while the journal ran:
 
 ```sh
 cargo run -p moonpool-journal --example accept_log
@@ -161,6 +163,18 @@ directory is under `target/`; tmpfs is refused):
 ```sh
 cargo run --release -p moonpool-journal --example bench -- \
     --writers 4 --record-size 4096 --batch 1 --duration 10
+```
+
+`examples/numbers.rs` gives the numbers of the store: durable writes,
+syncs and bytes per commit for several batch shapes, commit latency, the
+write amplification of a merge at 10%, 50% and 90% live, the time and bytes
+read of an open from 10,000 to 1,000,000 keys, and the keydir's memory per
+key. Every file call goes through a counting provider, so the counts are
+exact. The numbers of one run, and how they compare with bitcask, are in
+[`docs/benchmarks/journal-numbers.md`](../../docs/benchmarks/journal-numbers.md):
+
+```sh
+cargo run --release -p moonpool-journal --example numbers
 ```
 
 `examples/backends.rs` runs the same journal on Tokio and on compio, on the

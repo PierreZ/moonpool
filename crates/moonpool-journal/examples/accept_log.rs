@@ -15,13 +15,23 @@
 //!    record kept far from the entry, so the acceptor knows exactly what to
 //!    fetch from a peer.
 //! 4. **Repair.** The acceptor writes the peer's copy at the same slot, and
-//!    a final reopen comes back clean.
+//!    a reopen comes back clean.
+//! 5. **Compact.** Slots below 7 are chosen and applied, so the acceptor
+//!    raises the floor past them. Every open started a new file pair, as in
+//!    bitcask; `merge` copies the live slots of the old pairs into the
+//!    active one and deletes the old pairs, until one pair is left.
+//! 6. **Scrub.** A hint record rots behind the journal's back while it runs.
+//!    Nothing reads it until the next open, when its entry may have rotted
+//!    too. `scrub` reads the whole journal back from the device and rebuilds
+//!    the hint from its intact entry, so the next open finds nothing to
+//!    repair.
 //!
 //! Run with `cargo run -p moonpool-journal --example accept_log`.
 
 use std::error::Error;
+use std::os::unix::fs::FileExt;
 
-use moonpool_core::TokioStorageProvider;
+use moonpool_core::{LayoutRegion, TokioStorageProvider};
 use moonpool_journal::{Batch, ID_SIZE, Id, Journal, JournalConfig, JournalId, ReadError};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -51,6 +61,20 @@ async fn open(dir: &str) -> Result<Journal<TokioStorageProvider>> {
         }
         None => Ok(Journal::create(provider, dir, ACCEPTOR, config(), b"promise=0").await?),
     }
+}
+
+/// Flip the last byte of `region` on disk, behind the journal's back.
+fn rot(region: &LayoutRegion) -> Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&region.path)?;
+    let at = region.bytes.end - 1;
+    let mut byte = [0_u8];
+    file.read_exact_at(&mut byte, at)?;
+    file.write_all_at(&[byte[0] ^ 0xFF], at)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// Every slot and what it holds, as the acceptor rebuilds its state.
@@ -119,10 +143,7 @@ async fn main() -> Result<()> {
     println!("3. rot: slot 7's bytes are damaged on disk");
     let layout = journal.layout(7).ok_or("slot 7 is live")?;
     drop(journal);
-    let mut bytes = std::fs::read(&layout.entry.path)?;
-    let at = usize::try_from(layout.entry.bytes.end - 1)?;
-    bytes[at] ^= 0xFF;
-    std::fs::write(&layout.entry.path, bytes)?;
+    rot(&layout.entry)?;
     let mut journal = open(&dir).await?;
     let damaged = replay(&journal).await?;
     assert_eq!(damaged, [(7, 3)], "slot 7 is damaged, its ballot known");
@@ -132,8 +153,59 @@ async fn main() -> Result<()> {
     batch.put(7, ballot_id(3), "set x=7");
     journal.commit(batch).await?;
     drop(journal);
-    let journal = open(&dir).await?;
+    let mut journal = open(&dir).await?;
     assert!(replay(&journal).await?.is_empty(), "repaired");
+
+    println!("5. compact: raise the floor past the applied slots, then merge");
+    let mut batch = Batch::new();
+    batch.truncate_prefix(7);
+    journal.commit(batch).await?;
+    println!("  pairs before: {:?}", journal.pairs());
+    loop {
+        let merge = journal.merge(1 << 20).await?;
+        println!(
+            "  merge: copied {} slots ({} bytes), removed {} pairs",
+            merge.copied, merge.bytes, merge.pairs_removed
+        );
+        assert!(merge.damaged.is_empty(), "nothing is damaged");
+        if merge.done {
+            break;
+        }
+    }
+    println!("  pairs after: {:?}", journal.pairs());
+    assert_eq!(journal.pairs().len(), 1, "only the active pair is left");
+    let slots: Vec<u64> = journal.positions().map(|(slot, _)| slot).collect();
+    assert_eq!(slots, [7, 9], "slot 4 is below the floor");
+    // One more accept, so the merged slots are not the newest batch.
+    let mut batch = Batch::new();
+    batch.put(11, ballot_id(5), "set z=11");
+    journal.commit(batch).await?;
+
+    println!("6. scrub: a hint record rots while the journal runs");
+    let layout = journal.layout(9).ok_or("slot 9 is live")?;
+    rot(&layout.record)?;
+    let mut repaired = 0;
+    loop {
+        let scrub = journal.scrub(1 << 20).await?;
+        println!(
+            "  scrub: {} batches, {} bytes read, {} hints rebuilt",
+            scrub.batches, scrub.bytes_read, scrub.hints_repaired
+        );
+        assert!(scrub.damaged.is_empty(), "every entry is intact");
+        repaired += scrub.hints_repaired;
+        if scrub.pass_done {
+            break;
+        }
+    }
+    assert_eq!(repaired, 1, "the rotted hint record is rebuilt");
+    drop(journal);
+    let provider = TokioStorageProvider::new();
+    let (journal, recovery) = Journal::open(provider, &dir, ACCEPTOR, config())
+        .await?
+        .ok_or("the journal is gone")?;
+    println!("  reopened: {recovery:?}");
+    assert_eq!(recovery.rebuilt, 0, "the scrub left nothing to rebuild");
+    assert!(replay(&journal).await?.is_empty(), "every slot reads back");
 
     std::fs::remove_dir_all(&root)?;
     Ok(())

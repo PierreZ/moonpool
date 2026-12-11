@@ -238,9 +238,14 @@
 //! # Examples and tests
 //!
 //! - `examples/accept_log.rs`: a Paxos acceptor on the real filesystem finds
-//!   one rotted accept, with its ballot, and repairs it.
+//!   one rotted accept, with its ballot, and repairs it; then raises the
+//!   floor and merges its old pairs away, and scrubs a rotted hint record
+//!   back before the next open.
 //! - `examples/bench.rs`: commit throughput, latency percentiles and
 //!   fairness on the real filesystem.
+//! - `examples/numbers.rs`: syncs and bytes per commit, the write
+//!   amplification of a merge, open time against size and keydir memory per
+//!   key, counted exactly through a wrapping provider.
 //! - `examples/backends.rs`: the same journal on Tokio and on compio.
 //! - `tests/journal.rs`: one test per row of the recovery table, aimed with
 //!   [`Journal::layout`], merge and scrub tests, plus crash loops under two
