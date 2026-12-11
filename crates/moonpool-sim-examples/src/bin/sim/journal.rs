@@ -11,8 +11,14 @@
 //!   reported durable. Every boot checks that the journal returned each
 //!   acknowledged write, with no damage reported and no open refused.
 //!
+//! Then the same two disks again with the hash-chain writer
+//! (`journal_chain::ChainNode`): blocks at sequential positions, each naming
+//! the hash of the chain before it, judged on disk after every open.
+//!
 //! `JOURNAL_SIM_SEEDS` sets another seed count for each disk (the nightly
-//! workflow raises it). `JOURNAL_SIM_SEED` replays one seed on both disks.
+//! workflow raises it). `JOURNAL_SIM_SEED` replays one seed on every run.
+//! `JOURNAL_SIM_RUN` (`faulty`, `honest`, `chain-faulty`, `chain-honest`)
+//! runs one of the four alone.
 
 use std::time::Duration;
 
@@ -21,6 +27,7 @@ use moonpool_sim::{
     SimulationReport,
 };
 use moonpool_sim_examples::journal::{Disk, JournalNode, JournalStrike, JournalWorkload};
+use moonpool_sim_examples::journal_chain::ChainNode;
 use moonpool_sim_examples::support::{finish_or_exit_on_failure, finish_or_exit_unless_reached};
 
 /// A kill kept, in the page cache, sectors that a failed writeback left off
@@ -51,10 +58,24 @@ fn seeds(default: usize) -> usize {
     seeds
 }
 
+/// What the node writes.
+#[derive(Clone, Copy)]
+enum Writer {
+    /// Random positions, overwrites and tombstones.
+    Random,
+    /// A hash chain.
+    Chain,
+}
+
 /// The run of the node on `disk`, for `iterations` seeds.
-fn run(disk: Disk, iterations: usize) -> SimulationReport {
-    let builder = SimulationBuilder::new()
-        .processes(1, move || Box::new(JournalNode(disk)))
+fn run(disk: Disk, writer: Writer, iterations: usize) -> SimulationReport {
+    let builder = match writer {
+        Writer::Random => {
+            SimulationBuilder::new().processes(1, move || Box::new(JournalNode(disk)))
+        }
+        Writer::Chain => SimulationBuilder::new().processes(1, move || Box::new(ChainNode(disk))),
+    };
+    let builder = builder
         .workload(JournalWorkload)
         // Crash-heavy, and never a wipe: a wiped disk is data loss by
         // definition, not something a local journal can recover from.
@@ -100,16 +121,30 @@ fn run(disk: Disk, iterations: usize) -> SimulationReport {
 fn main() {
     moonpool_sim::init_sim_tracing(tracing::Level::WARN);
 
-    eprintln!("=== journal on a faulty disk ===");
-    finish_or_exit_on_failure(&run(Disk::Faulty, seeds(50)));
+    let only = std::env::var("JOURNAL_SIM_RUN").ok();
+    let wanted = |name: &str| only.as_deref().is_none_or(|only| only == name);
 
+    if wanted("faulty") {
+        eprintln!("=== journal on a faulty disk ===");
+        finish_or_exit_on_failure(&run(Disk::Faulty, Writer::Random, seeds(50)));
+    }
     // More seeds: a seed is cheap, and the path this disk is for (a failed
     // writeback, then a restart that keeps the page cache, then a power
     // loss) needs three rare things in one seed.
-    eprintln!("=== journal on an honest disk ===");
-    let honest = run(Disk::Honest, seeds(500));
-    finish_or_exit_on_failure(&honest);
-    if env::<u64>("JOURNAL_SIM_SEED").is_none() {
-        finish_or_exit_unless_reached(&honest, STRANDED_KEPT);
+    if wanted("honest") {
+        eprintln!("=== journal on an honest disk ===");
+        let honest = run(Disk::Honest, Writer::Random, seeds(500));
+        finish_or_exit_on_failure(&honest);
+        if env::<u64>("JOURNAL_SIM_SEED").is_none() {
+            finish_or_exit_unless_reached(&honest, STRANDED_KEPT);
+        }
+    }
+    if wanted("chain-faulty") {
+        eprintln!("=== hash chain on a faulty disk ===");
+        finish_or_exit_on_failure(&run(Disk::Faulty, Writer::Chain, seeds(50)));
+    }
+    if wanted("chain-honest") {
+        eprintln!("=== hash chain on an honest disk ===");
+        finish_or_exit_on_failure(&run(Disk::Honest, Writer::Chain, seeds(200)));
     }
 }
