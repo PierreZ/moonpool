@@ -22,9 +22,7 @@
 use std::error::Error;
 
 use moonpool_core::TokioStorageProvider;
-use moonpool_journal::{
-    Batch, Durability, ID_SIZE, Id, Journal, JournalConfig, JournalId, ReadError,
-};
+use moonpool_journal::{Batch, ID_SIZE, Id, Journal, JournalConfig, JournalId, ReadError};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -41,10 +39,7 @@ fn ballot_of(id: &Id) -> u64 {
 }
 
 fn config() -> JournalConfig {
-    JournalConfig {
-        durability: Durability::Ordered,
-        ..JournalConfig::default()
-    }
+    JournalConfig::default()
 }
 
 async fn open(dir: &str) -> Result<Journal<TokioStorageProvider>> {

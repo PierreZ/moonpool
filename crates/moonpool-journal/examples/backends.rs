@@ -26,7 +26,7 @@
 //!   first when the process may do so.
 //!
 //! Each runs buffered and with `DirectIo::Required`; a filesystem without
-//! direct I/O reports it unavailable. Every commit syncs.
+//! direct I/O reports it unavailable. Every commit syncs twice (entries, then hint records).
 //! The report is Markdown, printed to stdout. Run it in release mode, on
 //! the disk under test:
 //!
@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 use clap::{Parser, ValueEnum};
 use hdrhistogram::Histogram;
 use moonpool_core::{CompioStorageProvider, DirectIo, LocalStorageProvider, TokioStorageProvider};
-use moonpool_journal::{Batch, Durability, ID_SIZE, Journal, JournalConfig, JournalId, OpenError};
+use moonpool_journal::{Batch, ID_SIZE, Journal, JournalConfig, JournalId, OpenError};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Result<T> = std::result::Result<T, Error>;
@@ -80,10 +80,6 @@ struct Args {
     /// Record size of the concurrent workload, in bytes.
     #[arg(long, default_value_t = 4096)]
     concurrent_size: usize,
-    /// The commit protocols to run: `batched` syncs once per commit,
-    /// `ordered` twice.
-    #[arg(long, value_enum, value_delimiter = ',', default_values_t = [Fsync::Batched, Fsync::Ordered])]
-    fsync: Vec<Fsync>,
     /// Payload MiB of the recovery journal.
     #[arg(long, default_value_t = 256)]
     recovery_mib: usize,
@@ -97,12 +93,6 @@ enum Workload {
     Sequential,
     Concurrent,
     Recovery,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum Fsync {
-    Batched,
-    Ordered,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -143,7 +133,6 @@ impl Io {
 struct Case {
     backend: Backend,
     io: Io,
-    fsync: Fsync,
     writers: usize,
     record: usize,
     duration: Duration,
@@ -151,16 +140,12 @@ struct Case {
 
 impl Case {
     fn config(self) -> JournalConfig {
-        config(self.io, self.fsync)
+        config(self.io)
     }
 }
 
-fn config(io: Io, fsync: Fsync) -> JournalConfig {
+fn config(io: Io) -> JournalConfig {
     JournalConfig {
-        durability: match fsync {
-            Fsync::Batched => Durability::Batched,
-            Fsync::Ordered => Durability::Ordered,
-        },
         direct_io: match io {
             Io::Buffered => DirectIo::Disabled,
             Io::Direct => DirectIo::Required,
@@ -207,23 +192,20 @@ fn main() -> Result<()> {
     if args.workloads.contains(&Workload::Sequential) {
         writeln!(report, "\n## Sequential durable appends\n")?;
         table_header(&mut report)?;
-        for &fsync in &args.fsync {
-            for &record in &args.sizes {
-                for io in Io::ALL {
-                    index += 1;
-                    for backend in order(index, &args.backends) {
-                        let case = Case {
-                            backend,
-                            io,
-                            fsync,
-                            writers: 1,
-                            record,
-                            duration,
-                        };
-                        let outcome = appends(&args.path, case)?;
-                        row(&mut report, case, &outcome)?;
-                        report_flush(&mut report);
-                    }
+        for &record in &args.sizes {
+            for io in Io::ALL {
+                index += 1;
+                for backend in order(index, &args.backends) {
+                    let case = Case {
+                        backend,
+                        io,
+                        writers: 1,
+                        record,
+                        duration,
+                    };
+                    let outcome = appends(&args.path, case)?;
+                    row(&mut report, case, &outcome)?;
+                    report_flush(&mut report);
                 }
             }
         }
@@ -231,23 +213,20 @@ fn main() -> Result<()> {
     if args.workloads.contains(&Workload::Concurrent) {
         writeln!(report, "\n## Concurrent writers\n")?;
         table_header(&mut report)?;
-        for &fsync in &args.fsync {
-            for &writers in &args.writers {
-                for io in Io::ALL {
-                    index += 1;
-                    for backend in order(index, &args.backends) {
-                        let case = Case {
-                            backend,
-                            io,
-                            fsync,
-                            writers,
-                            record: args.concurrent_size,
-                            duration,
-                        };
-                        let outcome = appends(&args.path, case)?;
-                        row(&mut report, case, &outcome)?;
-                        report_flush(&mut report);
-                    }
+        for &writers in &args.writers {
+            for io in Io::ALL {
+                index += 1;
+                for backend in order(index, &args.backends) {
+                    let case = Case {
+                        backend,
+                        io,
+                        writers,
+                        record: args.concurrent_size,
+                        duration,
+                    };
+                    let outcome = appends(&args.path, case)?;
+                    row(&mut report, case, &outcome)?;
+                    report_flush(&mut report);
                 }
             }
         }
@@ -270,10 +249,9 @@ fn report_flush(report: &mut String) {
 
 fn appends(root: &Path, case: Case) -> Result<Outcome> {
     let dir = root.join(format!(
-        "{}-{}-{:?}-{}x{}",
+        "{}-{}-{}x{}",
         case.backend.name(),
         case.io.name(),
-        case.fsync,
         case.writers,
         case.record
     ));
@@ -430,18 +408,17 @@ fn finish(writers: Vec<Writer>, began: Instant) -> Result<Outcome> {
 fn table_header(report: &mut String) -> Result<()> {
     writeln!(
         report,
-        "| backend | I/O | fsync | writers | record | appends/s | MiB/s | p50 µs | p99 µs | p99.9 µs |"
+        "| backend | I/O | writers | record | appends/s | MiB/s | p50 µs | p99 µs | p99.9 µs |"
     )?;
-    writeln!(report, "|---|---|---|---:|---:|---:|---:|---:|---:|---:|")?;
+    writeln!(report, "|---|---|---:|---:|---:|---:|---:|---:|---:|")?;
     Ok(())
 }
 
 fn row(report: &mut String, case: Case, outcome: &Outcome) -> Result<()> {
     let lead = format!(
-        "| {} | {} | {:?} | {} | {} |",
+        "| {} | {} | {} | {} |",
         case.backend.name(),
         case.io.name(),
-        case.fsync,
         case.writers,
         bytes(case.record)
     );
@@ -495,7 +472,7 @@ fn recovery(args: &Args, report: &mut String) -> Result<()> {
     for (index, io) in Io::ALL.into_iter().enumerate() {
         let dir = args.path.join(format!("recovery-{}", io.name()));
         let dir = dir.to_str().ok_or("path is not UTF-8")?.to_string();
-        let config = config(io, Fsync::Batched);
+        let config = config(io);
         for backend in order(index, &args.backends) {
             let mut opens = Vec::new();
             let mut replays = Vec::new();

@@ -1,0 +1,139 @@
+//! A file pair: `N.data`, the entries, and `N.hint`, their hint records.
+//! Bitcask's `N.bitcask.data` and `N.bitcask.hint`
+//! (`bitcask_fileops:create_file/3`, `mk_filename/2`, `hintfile_name/1`).
+//!
+//! Both files start with the same [`FileHeader`], one copy each, so a fault
+//! on one header leaves the other. A pair is created whole before any batch
+//! goes into it: both headers durable, then the directory synced.
+
+use std::io;
+
+use moonpool_core::{BlockFile, DirectIo, LocalStorageProvider, OpenOptions};
+
+use crate::format::{BLOCK, FileHeader};
+use crate::io::{block_buf, write_blocks_durable};
+
+/// The chance a simulation reboots at a moment the journal names.
+pub(crate) const HINT_PROB: f64 = 0.05;
+
+/// The copy of the header each file holds.
+pub(crate) const DATA_COPY: u8 = 0;
+pub(crate) const HINT_COPY: u8 = 1;
+
+/// The name of pair `number`'s data file.
+pub(crate) fn data_name(number: u64) -> String {
+    format!("{number:020}.data")
+}
+
+/// The name of pair `number`'s hint file.
+pub(crate) fn hint_name(number: u64) -> String {
+    format!("{number:020}.hint")
+}
+
+/// The pair a file name belongs to, and whether it is the hint file.
+pub(crate) fn parse_name(name: &str) -> Option<(u64, bool)> {
+    let (stem, hint) = if let Some(stem) = name.strip_suffix(".data") {
+        (stem, false)
+    } else {
+        (name.strip_suffix(".hint")?, true)
+    };
+    if stem.len() != 20 || !stem.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((stem.parse().ok()?, hint))
+}
+
+/// An open pair.
+pub(crate) struct Pair<F> {
+    pub data: BlockFile<F>,
+    pub hint: BlockFile<F>,
+}
+
+pub(crate) async fn open_file<P: LocalStorageProvider>(
+    provider: &P,
+    path: &str,
+    direct_io: DirectIo,
+) -> io::Result<BlockFile<P::File>> {
+    let file = provider
+        .open(path, OpenOptions::read_write().direct_io(direct_io))
+        .await?;
+    BlockFile::new(file, BLOCK)
+}
+
+/// Create pair `header.number`: both files with their header copy, durable,
+/// then the directory synced. A file left by a crashed creation is replaced.
+///
+/// The files are created buffered (direct I/O cannot be required of a file
+/// an open creates) and reopened with `direct_io` once they are durable.
+pub(crate) async fn create<P: LocalStorageProvider>(
+    provider: &P,
+    dir: &str,
+    header: &FileHeader,
+    direct_io: DirectIo,
+) -> io::Result<Pair<P::File>> {
+    let mut files = Vec::with_capacity(2);
+    for (name, copy) in [
+        (data_name(header.number), DATA_COPY),
+        (hint_name(header.number), HINT_COPY),
+    ] {
+        let path = format!("{dir}/{name}");
+        if provider.exists(&path).await? {
+            provider.delete(&path).await?;
+        }
+        let file = provider
+            .open(
+                &path,
+                OpenOptions::create_new_write()
+                    .read(true)
+                    .direct_io(DirectIo::Disabled),
+            )
+            .await?;
+        let file = BlockFile::new(file, BLOCK)?;
+        let mut block = block_buf(BLOCK);
+        header.encode(copy, block.as_mut_slice());
+        write_blocks_durable(&file, 0, block).await?;
+        files.push(file);
+    }
+    // A power loss here may lose either name: the pair holds nothing yet,
+    // and the next open deletes what is left of it.
+    moonpool_buggify::hint!(
+        "journal: new file pair written, directory not synced",
+        HINT_PROB
+    )
+    .await;
+    provider.sync_dir(dir).await?;
+    if direct_io != DirectIo::Disabled {
+        drop(files);
+        return Ok(Pair {
+            data: open_file(
+                provider,
+                &format!("{dir}/{}", data_name(header.number)),
+                direct_io,
+            )
+            .await?,
+            hint: open_file(
+                provider,
+                &format!("{dir}/{}", hint_name(header.number)),
+                direct_io,
+            )
+            .await?,
+        });
+    }
+    let hint = files.pop().expect("two files");
+    let data = files.pop().expect("two files");
+    Ok(Pair { data, hint })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_round_trip() {
+        assert_eq!(parse_name(&data_name(42)), Some((42, false)));
+        assert_eq!(parse_name(&hint_name(7)), Some((7, true)));
+        assert_eq!(parse_name("meta"), None);
+        assert_eq!(parse_name("42.data"), None);
+        assert_eq!(parse_name("seg-00000000000000000001.wal"), None);
+    }
+}

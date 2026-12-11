@@ -10,8 +10,7 @@ pub enum OpenError {
     #[error("journal I/O failed: {0}")]
     Io(#[from] io::Error),
 
-    /// The configuration cannot describe a journal, or disagrees with the
-    /// geometry the journal was created with.
+    /// The configuration cannot describe a journal.
     #[error("invalid journal configuration: {0}")]
     InvalidConfig(&'static str),
 
@@ -19,14 +18,14 @@ pub enum OpenError {
     #[error("a journal already exists in this directory")]
     AlreadyExists,
 
-    /// A persist record and its entry are both damaged before the last
-    /// batch: nothing identifies what was there, and a later batch proves
-    /// it was synced. CLSTORE crashes rather than guess.
-    #[error("double fault in batch {batch}: record {index} and its entry are both damaged")]
+    /// A hint record and its entry are both damaged in a batch that
+    /// something proves durable: nothing identifies what was there.
+    /// CLSTORE refuses rather than guess.
+    #[error("double fault in batch {batch}: hint {index} and its entry are both damaged")]
     DoubleFault {
-        /// The batch holding the record.
+        /// The batch.
         batch: u64,
-        /// The record's index within its batch.
+        /// The write's index within its batch.
         index: u16,
     },
 
@@ -39,46 +38,31 @@ pub enum OpenError {
     },
 
     /// Both metainfo copies are damaged, or the meta file is missing while
-    /// segments exist. The metainfo is node-unique: no peer can restore it.
+    /// file pairs exist. The metainfo is node-unique: no peer can restore it.
     #[error("both metainfo copies are lost")]
     MetaLost,
 
-    /// The metainfo is older than the log: a valid batch carries a later
-    /// open generation than the metainfo's. Every open raises the
-    /// generation in both copies before it writes anything, so two faults
-    /// lost the newer copies (both copy writes of one update lost, or one
-    /// lost and the other rotted). The caller's node-unique state went back
-    /// with them, so the journal refuses rather than hand it out.
-    #[error("the metainfo (open generation {generation}) is older than batch {batch:#x}")]
-    MetaRolledBack {
-        /// The open generation the metainfo holds.
-        generation: u32,
-        /// A batch of a later generation found in the log.
-        batch: u64,
-    },
-
-    /// The metainfo lost an update inside one open generation: an intact
-    /// entry of `batch` was written after the metainfo update numbered
-    /// `stamp` (its low 48 bits), but the metainfo reads back as `seq`, an
-    /// older one. Each entry is stamped with the metainfo it was written
-    /// under, so the caller's node-unique state went back, and the journal
-    /// refuses rather than hand it out.
-    #[error("the metainfo (seq {seq}) is older than batch {batch:#x}, stamped {stamp}")]
+    /// The metainfo lost an update: an intact entry of `batch` was written
+    /// under a metainfo update (`stamp`, the low 32 bits of its `seq`) that
+    /// is later than the one that reads back (`seq`). The caller's
+    /// node-unique state went back, so the journal refuses rather than hand
+    /// it out.
+    #[error("the metainfo (seq {seq}) is older than batch {batch}, stamped {stamp}")]
     MetaUpdateLost {
-        /// The metainfo's `seq`.
-        seq: u64,
-        /// The stamp the entry holds: the low 48 bits of a later `seq`.
-        stamp: u64,
+        /// The metainfo's `seq`, low 32 bits.
+        seq: u32,
+        /// The stamp the entry holds.
+        stamp: u32,
         /// The batch of the entry.
         batch: u64,
     },
 
-    /// A segment file is unusable at file granularity: wrong size, no valid
-    /// header copy, or a header naming another journal or another batch.
-    /// CLSTORE crashes on file-system metadata faults.
-    #[error("segment {name} is unusable: {reason}")]
-    BadSegment {
-        /// The segment's file name.
+    /// A file of a pair is unusable at file granularity: missing, no valid
+    /// header copy, or a header that names another file or breaks the chain
+    /// of pairs. CLSTORE refuses on file-system metadata faults.
+    #[error("file {name} is unusable: {reason}")]
+    BadFile {
+        /// The file's name.
         name: String,
         /// What is wrong with it.
         reason: &'static str,
@@ -86,8 +70,7 @@ pub enum OpenError {
 
     /// The bytes are intact but another version of this crate wrote them:
     /// the magic and the checksum hold, and the format version is not the
-    /// one this build reads. This is not damage: open it with a build of
-    /// that version. Each structure's checksum covers its version field, so
+    /// one this build reads. Each checksum covers the version field, so
     /// damage never reads as another version.
     #[error(
         "the journal was written in format version {found}; this build reads version {supported}"
@@ -105,6 +88,22 @@ pub enum OpenError {
         /// The identity found on disk.
         found: u128,
     },
+}
+
+impl OpenError {
+    /// Whether the open refused on evidence of damage: what the journal
+    /// will not guess about. A caller rebuilds from its peers.
+    #[must_use]
+    pub fn is_evidence(&self) -> bool {
+        matches!(
+            self,
+            Self::DoubleFault { .. }
+                | Self::LostBatch { .. }
+                | Self::MetaLost
+                | Self::MetaUpdateLost { .. }
+                | Self::BadFile { .. }
+        )
+    }
 }
 
 /// Whether a failed write's effect may have reached the disk.
@@ -138,15 +137,10 @@ pub enum CommitError {
         /// Its length.
         len: usize,
     },
-    /// The batch cannot fit an empty segment, or holds more than
-    /// [`MAX_BATCH_RECORDS`](crate::MAX_BATCH_RECORDS) records.
-    #[error("the batch does not fit one segment")]
+    /// The batch holds more than [`MAX_BATCH_RECORDS`](crate::MAX_BATCH_RECORDS)
+    /// writes, or more bytes than a file can address.
+    #[error("the batch is too large")]
     BatchTooLarge,
-    /// This open used all the batch numbers of its open generation
-    /// (2^40 - 1 batches). Nothing was written: reopen the journal, which
-    /// starts a new generation, and commit again.
-    #[error("this open used all its batch numbers; reopen the journal")]
-    BatchNumbersExhausted,
     /// The storage provider failed.
     #[error("journal write failed ({durable:?}): {error}")]
     Io {
@@ -155,7 +149,8 @@ pub enum CommitError {
         /// Whether the batch may be on disk.
         durable: Durable,
     },
-    /// An earlier commit failed: memory no longer matches the disk. Reopen.
+    /// An earlier commit failed or was dropped: memory no longer matches the
+    /// disk. Reopen.
     #[error("the journal is poisoned by an earlier failure; reopen it")]
     Poisoned,
 }
@@ -173,12 +168,13 @@ pub enum ReadError {
         /// The position asked for.
         position: u64,
     },
-    /// The entry's bytes are damaged; its identity survived in its record.
+    /// The entry's bytes are damaged; its identity survived in its hint
+    /// record or its entry header.
     #[error("the entry at position {position} is damaged")]
     Damaged {
         /// The position.
         position: u64,
-        /// The identity its record carries.
+        /// The identity that survived.
         id: crate::Id,
     },
 }

@@ -13,8 +13,9 @@
 //! per-writer commit rates over their median). `--csv` writes a time series
 //! every 500 ms with the page-cache dirty bytes from `/proc/meminfo`.
 //!
-//! Every commit syncs: `--fsync ordered` is two syncs per commit,
-//! `--fsync batched` one. Never compare numbers across fsync policies.
+//! Every commit syncs twice: once for the entries, once for the hint
+//! records. A commit that raises the floor writes the metainfo too (two more
+//! syncs), and a commit that rolls creates a new file pair.
 //! `TokioStorageProvider` runs file I/O on Tokio's blocking pool, so the
 //! numbers include that hand-off.
 //!
@@ -23,7 +24,7 @@
 //!
 //! ```text
 //! cargo run --release -p moonpool-journal --example bench -- \
-//!     --writers 4 --record-size 4096 --batch 1 --fsync ordered --duration 10
+//!     --writers 4 --record-size 4096 --batch 1 --duration 10
 //! ```
 
 use std::fmt::Write as _;
@@ -35,7 +36,7 @@ use std::time::{Duration, Instant};
 use clap::{Parser, ValueEnum};
 use hdrhistogram::Histogram;
 use moonpool_core::{DirectIo, TokioStorageProvider};
-use moonpool_journal::{Batch, Durability, Geometry, ID_SIZE, Journal, JournalConfig, JournalId};
+use moonpool_journal::{Batch, ID_SIZE, Journal, JournalConfig, JournalId, MAX_BATCH_RECORDS};
 use tokio::sync::Barrier;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -66,35 +67,24 @@ struct Args {
     /// Records per commit.
     #[arg(long, default_value_t = 1)]
     batch: usize,
-    /// The commit protocol: `ordered` syncs twice per commit, `batched` once.
-    #[arg(long, value_enum, default_value_t = Fsync::Ordered)]
-    fsync: Fsync,
-    /// Direct-I/O policy for the segment files.
+    /// Direct-I/O policy for the data and hint files.
     #[arg(long, value_enum, default_value_t = Direct::Disabled)]
     direct_io: Direct,
-    /// Raise the floor every N commits, so whole segments are recycled while
+    /// Raise the floor every N commits, so whole file pairs are deleted while
     /// the run goes on. The floor lands with the metainfo: two more syncs on
     /// that commit. 0 never raises it.
     #[arg(long, default_value_t = 0)]
     truncate_every: u64,
-    /// Blocks in each segment's persist log and in its entry log (no gap),
-    /// to roll often; 0 keeps the default 64 MiB segment.
+    /// KiB at which a data file rolls to a new pair; 0 keeps the default
+    /// 64 MiB.
     #[arg(long, default_value_t = 0)]
-    segment_blocks: u32,
+    max_file_kib: u64,
     /// Write a time series (every 500 ms) to this CSV file.
     #[arg(long)]
     csv: Option<PathBuf>,
     /// Keep the journals on disk after the run.
     #[arg(long)]
     keep: bool,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum Fsync {
-    /// `Durability::Ordered`: two syncs per commit.
-    Ordered,
-    /// `Durability::Batched`: one sync per commit.
-    Batched,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -110,25 +100,16 @@ enum Direct {
 impl Args {
     fn config(&self) -> JournalConfig {
         JournalConfig {
-            durability: match self.fsync {
-                Fsync::Ordered => Durability::Ordered,
-                Fsync::Batched => Durability::Batched,
-            },
-            geometry: if self.segment_blocks == 0 {
-                Geometry::default()
+            max_file_size: if self.max_file_kib == 0 {
+                JournalConfig::default().max_file_size
             } else {
-                Geometry {
-                    persist_blocks: self.segment_blocks,
-                    gap_blocks: 0,
-                    entry_blocks: self.segment_blocks,
-                }
+                self.max_file_kib.saturating_mul(1024)
             },
             direct_io: match self.direct_io {
                 Direct::Disabled => DirectIo::Disabled,
                 Direct::Optional => DirectIo::Optional,
                 Direct::Required => DirectIo::Required,
             },
-            ..JournalConfig::default()
         }
     }
 
@@ -147,10 +128,8 @@ struct Counters {
 /// What one writer measured.
 struct WriterReport {
     histogram: Histogram<u64>,
-    /// The commits that rolled onto a recycled segment.
-    spare_rolls: Histogram<u64>,
-    /// The commits that rolled onto a newly allocated segment.
-    created_rolls: Histogram<u64>,
+    /// The commits that rolled onto a new file pair.
+    rolls: Histogram<u64>,
     commits: u64,
     elapsed: Duration,
 }
@@ -160,21 +139,12 @@ fn main() -> Result<()> {
     if args.writers == 0 || args.batch == 0 || args.duration == 0 {
         return Err("--writers, --batch and --duration must be at least 1".into());
     }
-    if !args.config().geometry.is_valid() {
-        return Err("--segment-blocks describes no usable segment".into());
+    if args.batch > MAX_BATCH_RECORDS {
+        return Err(format!("--batch is above {MAX_BATCH_RECORDS} records").into());
     }
-    let mut probe = Batch::new();
-    for position in 0..args.batch {
-        probe.put(
-            u64::try_from(position)?,
-            [0; ID_SIZE],
-            vec![0; args.record_size],
-        );
-    }
-    if !probe.fits(args.config().geometry) {
-        return Err(
-            "one commit of --batch records of --record-size bytes does not fit a segment".into(),
-        );
+    let max_file_size = args.config().max_file_size;
+    if !(4096..=JournalConfig::MAX_FILE_SIZE).contains(&max_file_size) {
+        return Err("--max-file-kib is out of 4..=16 GiB".into());
     }
     std::fs::create_dir_all(&args.path)?;
     let fs_type = filesystem_type(&args.path)?;
@@ -275,8 +245,7 @@ async fn measure(
     let batch_len = u64::try_from(args.batch)?;
     let batch_bytes = batch_len * u64::try_from(args.record_size)?;
     let mut histogram = Histogram::<u64>::new_with_bounds(1, MAX_LATENCY_US, 3)?;
-    let mut spare_rolls = Histogram::<u64>::new_with_bounds(1, MAX_LATENCY_US, 3)?;
-    let mut created_rolls = Histogram::<u64>::new_with_bounds(1, MAX_LATENCY_US, 3)?;
+    let mut rolls = Histogram::<u64>::new_with_bounds(1, MAX_LATENCY_US, 3)?;
     let mut position = 0_u64;
     let mut commits = 0_u64;
 
@@ -292,17 +261,13 @@ async fn measure(
         }
         position += batch_len;
 
-        let rolled = journal.rolls();
+        let newest = journal.pairs().last().copied();
         let committing = Instant::now();
         journal.commit(batch).await?;
         let latency = u64::try_from(committing.elapsed().as_micros())?;
         histogram.saturating_record(latency.max(1));
-        let now = journal.rolls();
-        if now.onto_spare != rolled.onto_spare {
-            spare_rolls.saturating_record(latency.max(1));
-        }
-        if now.created != rolled.created {
-            created_rolls.saturating_record(latency.max(1));
+        if journal.pairs().last().copied() != newest {
+            rolls.saturating_record(latency.max(1));
         }
 
         commits += 1;
@@ -311,8 +276,7 @@ async fn measure(
     }
     Ok(WriterReport {
         histogram,
-        spare_rolls,
-        created_rolls,
+        rolls,
         commits,
         elapsed: began.elapsed(),
     })
@@ -353,15 +317,13 @@ async fn sample(
 
 fn print_report(args: &Args, fs_type: Option<&str>, reports: &[WriterReport]) -> Result<()> {
     let mut merged = Histogram::<u64>::new_with_bounds(1, MAX_LATENCY_US, 3)?;
-    let mut spare_rolls = Histogram::<u64>::new_with_bounds(1, MAX_LATENCY_US, 3)?;
-    let mut created_rolls = Histogram::<u64>::new_with_bounds(1, MAX_LATENCY_US, 3)?;
+    let mut rolls = Histogram::<u64>::new_with_bounds(1, MAX_LATENCY_US, 3)?;
     let mut rates = Vec::with_capacity(reports.len());
     let mut commits = 0_u64;
     let mut longest = Duration::ZERO;
     for report in reports {
         merged.add(&report.histogram)?;
-        spare_rolls.add(&report.spare_rolls)?;
-        created_rolls.add(&report.created_rolls)?;
+        rolls.add(&report.rolls)?;
         rates.push(per_second(report.commits, report.elapsed.as_micros()));
         commits += report.commits;
         longest = longest.max(report.elapsed);
@@ -372,14 +334,13 @@ fn print_report(args: &Args, fs_type: Option<&str>, reports: &[WriterReport]) ->
     let bytes = commits.saturating_mul(batch).saturating_mul(record);
 
     println!(
-        "moonpool-journal bench: writers={} record-size={}B batch={} fsync={:?} direct-io={:?} truncate-every={} segment-blocks={} duration={}s",
+        "moonpool-journal bench: writers={} record-size={}B batch={} direct-io={:?} truncate-every={} max-file-kib={} duration={}s",
         args.writers,
         args.record_size,
         args.batch,
-        args.fsync,
         args.direct_io,
         args.truncate_every,
-        args.segment_blocks,
+        args.max_file_kib,
         args.duration,
     );
     println!(
@@ -404,20 +365,15 @@ fn print_report(args: &Args, fs_type: Option<&str>, reports: &[WriterReport]) ->
         merged.value_at_quantile(0.999),
         merged.max(),
     );
-    for (kind, rolls) in [
-        ("onto a new segment", &created_rolls),
-        ("onto a recycled segment", &spare_rolls),
-    ] {
-        if !rolls.is_empty() {
-            println!(
-                "commits rolling {kind} (µs): {} of them, min {} p50 {} p99 {} max {}",
-                rolls.len(),
-                rolls.min(),
-                rolls.value_at_quantile(0.50),
-                rolls.value_at_quantile(0.99),
-                rolls.max(),
-            );
-        }
+    if !rolls.is_empty() {
+        println!(
+            "commits rolling onto a new file pair (µs): {} of them, min {} p50 {} p99 {} max {}",
+            rolls.len(),
+            rolls.min(),
+            rolls.value_at_quantile(0.50),
+            rolls.value_at_quantile(0.99),
+            rolls.max(),
+        );
     }
     println!(
         "fairness: {}% (per-writer commits/s: {rates:?})",

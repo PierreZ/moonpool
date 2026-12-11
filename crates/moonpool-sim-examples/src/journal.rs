@@ -6,16 +6,16 @@
 //! it reports against the ledger of acknowledged writes, and then commits
 //! batches until attrition crashes it again: entries at positions in any
 //! order (a lagging replica's fill-in), overwrites, tombstones, floor raises
-//! and metainfo. Each boot draws its [`Durability`], so one run proves both
-//! protocols and a journal that changes protocol between opens.
+//! and metainfo. The [`chain`](crate::journal_chain) node writes a hash chain
+//! on the same disks.
 //!
 //! The disk runs `Chaos::Storage(Random)` with every family but a failed
 //! disk: crash physics, lost directory entries, failed syncs, short
 //! transfers, and also rot, EIO, misdirected and phantom writes, which
 //! damage data a lone node has no second copy of. A [`JournalStrike`]
-//! injector adds aimed double faults: it rots a persist record and its entry
-//! in the last acknowledged batch (or every record and the first entry of
-//! it), then crashes the node.
+//! injector adds aimed double faults: it rots a hint record and its entry
+//! in the last acknowledged batch (or every hint and the first entry of it),
+//! then crashes the node.
 //!
 //! A lone node cannot repair such damage, so the check is not "nothing is
 //! lost". It is the **reporting oracle**: the journal never hides damage.
@@ -28,11 +28,13 @@
 //!
 //! The journal must never return other bytes, an older id as the current
 //! one, or nothing. For a write that was not acknowledged, absent, old and
-//! new are all correct; a mixed payload is not. One case is allowed to
-//! forget: the last batch, when the metainfo does not record it (no metainfo
-//! change in its commit and no open since). A crash in the middle of its
-//! commit leaves the same bytes as two faults on it, so the journal voids
-//! it, and its positions may read as they were before it.
+//! new are all correct; a mixed payload is not, and neither is part of a
+//! batch: a batch is whole or absent. One case is allowed to forget, on the
+//! faulty disk only: the last batch, when nothing else proves it durable
+//! (no metainfo change in its commit and no open since) and a strike rotted
+//! its hint records. A crash in the middle of its commit leaves the same
+//! bytes, so the journal drops it, and its positions may read as they were
+//! before it.
 //!
 //! What the node does with a report is a replication layer's job, played
 //! from the ledger as a peer would: a damaged acknowledged entry is written
@@ -62,9 +64,9 @@
 //!   reported durable ([`Disk::faults`]): crashes with their torn, lost and
 //!   shorn sectors, failed syncs and writebacks, short transfers, lost
 //!   directory entries, slow disks. No strike. On this disk nothing explains
-//!   damage, so the oracle is strict: an acknowledged entry is returned,
-//!   never reported damaged, an open never refuses, and the last batch is
-//!   never voided.
+//!   damage, so the oracle is strict: every read returns its entry, nothing
+//!   is reported damaged, an open never refuses, and the last batch is never
+//!   dropped.
 //!
 //! The ledger lives in the iteration's [`StateHandle`](moonpool_sim::StateHandle),
 //! so it survives the reboots that the node's memory does not.
@@ -76,8 +78,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use moonpool_journal::{
-    Batch, CommitError, Durability, Durable, Geometry, ID_SIZE, Id, Journal, JournalConfig,
-    JournalId, OpenError, Recovery,
+    Batch, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, OpenError,
+    Recovery,
 };
 use moonpool_journal::{Layout, ReadError, State};
 use moonpool_sim::{
@@ -104,35 +106,40 @@ pub const RUN_FOR: Duration = Duration::from_secs(40);
 /// Positions are drawn in this window above the floor, in any order.
 const WINDOW: u64 = 96;
 
-/// The small geometry: 512 records and 64 KiB of entries per segment, so a
-/// run rolls over many segments and the floor frees them.
-fn config(durability: Durability) -> JournalConfig {
-    JournalConfig {
-        durability,
-        geometry: Geometry::small(),
-        ..JournalConfig::default()
-    }
+/// Pairs that roll every 64 KiB, so a run rolls over many pairs and the
+/// floor deletes them.
+pub(crate) fn config() -> JournalConfig {
+    JournalConfig::small()
 }
 
 /// A value at a position.
-type Value = (Id, Vec<u8>);
+pub(crate) type Value = (Id, Vec<u8>);
+
+/// Values at positions.
+type Positions = Vec<(u64, Value)>;
 
 /// The batch in flight: any part of it may survive a crash.
 #[derive(Clone, Default)]
-struct Pending {
-    puts: Vec<(u64, Value)>,
-    clears: Vec<Range<u64>>,
-    floor: Option<u64>,
-    meta: Option<Vec<u8>>,
+pub(crate) struct Pending {
+    pub(crate) puts: Vec<(u64, Value)>,
+    pub(crate) clears: Vec<Range<u64>>,
+    pub(crate) floor: Option<u64>,
+    pub(crate) meta: Option<Vec<u8>>,
+    /// What a repair batch clears that nothing acknowledged: an entry
+    /// reported damaged (its payload empty here) or the rest of a chain
+    /// after it. Until the batch lands, each may read as before.
+    pub(crate) cleared: Vec<(u64, Value)>,
     /// The commit failed with `Durable::No`: the journal promised that
     /// nothing of it reached the disk.
     known_absent: bool,
 }
 
 impl Pending {
-    fn touches(&self, position: u64) -> bool {
-        self.puts.iter().any(|(p, _)| *p == position)
-            || self.clears.iter().any(|r| r.contains(&position))
+    /// Whether this batch, landed, leaves `position` empty: a dropped
+    /// batch leaves it as it was, so only its clears and floor excuse an
+    /// acknowledged position that reads as nothing.
+    fn may_empty(&self, position: u64) -> bool {
+        self.clears.iter().any(|r| r.contains(&position))
             || self.floor.is_some_and(|f| position < f)
     }
 
@@ -165,8 +172,9 @@ impl Pending {
 /// The last acknowledged batch, as far as the oracle needs it.
 #[derive(Clone, Default)]
 struct LastBatch {
-    /// The metainfo records it (its commit changed the metainfo, or an
-    /// open found it last): two faults on it are evidence, never a crash.
+    /// Something besides its own hints proves it durable (its commit
+    /// changed the metainfo, or an open fenced it): two faults on it are
+    /// evidence, never a crash.
     witnessed: bool,
     /// What each position it touched held before it: where it may read
     /// when the batch is voided.
@@ -185,14 +193,26 @@ impl LastBatch {
     }
 
     /// Whether `position` may read as `value` (`None`: nothing) because the
-    /// last batch was voided: as before it, or as nothing (the commit freed
-    /// the segment that held the value before it).
+    /// last batch was voided: exactly as before it. (A commit that deletes
+    /// pairs writes the metainfo, so it is witnessed and never voided.)
     fn may_read_as(&self, position: u64, value: Option<&Value>) -> bool {
         !self.witnessed
             && self
                 .before
                 .get(&position)
-                .is_some_and(|before| value.is_none() || before.as_ref() == value)
+                .is_some_and(|before| before.as_ref() == value)
+    }
+
+    /// The value under `id` that `position` held before a dropped last
+    /// batch.
+    fn before_as(&self, position: u64, id: &Id) -> Option<&Value> {
+        if self.witnessed {
+            return None;
+        }
+        self.before
+            .get(&position)
+            .and_then(Option::as_ref)
+            .filter(|(i, _)| i == id)
     }
 
     /// Whether `id` at `position` may be reported damaged because the last
@@ -206,14 +226,48 @@ impl LastBatch {
     }
 }
 
-/// Where [`JournalStrike`] aims: the persist records and entries of the
+/// Where [`JournalStrike`] aims: the hint records and entries of the
 /// last acknowledged batch.
 #[derive(Clone)]
-struct Target {
-    /// Each put's record and entry, in the batch's order.
-    puts: Vec<Layout>,
-    /// The batch holds only puts, so `puts` names every record of it.
-    puts_only: bool,
+pub(crate) struct Target {
+    /// Each put's hint and entry, in the batch's order.
+    pub(crate) puts: Vec<Layout>,
+    /// The batch holds only puts, so `puts` names every hint of it.
+    pub(crate) puts_only: bool,
+}
+
+/// The [`StateHandle`](moonpool_sim::StateHandle) key of the strike's target.
+const TARGET: &str = "journal_target";
+
+/// The last acknowledged batch of whichever node runs, for the strike.
+#[derive(Clone, Default)]
+pub(crate) struct Targets(Arc<Mutex<Option<Target>>>);
+
+impl Targets {
+    /// The iteration's target slot, published on first use.
+    pub(crate) fn shared(state: &moonpool_sim::StateHandle) -> Self {
+        if let Some(targets) = state.get::<Self>(TARGET) {
+            return targets;
+        }
+        let targets = Self::default();
+        state.publish(TARGET, targets.clone());
+        targets
+    }
+
+    /// Aim the next strike at `target`, or at nothing.
+    pub(crate) fn set(&self, target: Option<Target>) {
+        *self
+            .0
+            .lock()
+            .expect("target lock poisoned: prior task panicked") = target;
+    }
+
+    fn take(&self) -> Option<Target> {
+        self.0
+            .lock()
+            .expect("target lock poisoned: prior task panicked")
+            .take()
+    }
 }
 
 /// What the node has acknowledged, shared across its reboots.
@@ -227,24 +281,18 @@ struct LedgerState {
     meta: Vec<u8>,
     pending: Option<Pending>,
     last: LastBatch,
-    target: Option<Target>,
     /// A rebuild from the ledger is under way: the disk holds part of it.
     rebuilding: bool,
     /// The node is writing damaged entries again: a crash, or an I/O
     /// error and the crash it brings, may cut it.
     rewriting: bool,
-    /// The acknowledged entries that a Batched rewrite in flight puts
-    /// again, under their acknowledged ids: a crash can tear these copies
-    /// and keep their records. An Ordered rewrite never leaves a record
-    /// beside a torn entry, so it is not recorded here.
-    rewrites: Vec<(u64, Value)>,
     /// Commits so far: each one's version makes its values unique.
     version: u64,
 }
 
 impl LedgerState {
     /// An acknowledged batch: it is durable.
-    fn ack(&mut self, pending: Pending, target: Target) {
+    fn ack(&mut self, pending: Pending) {
         let mut before = BTreeMap::new();
         for (position, _) in &pending.puts {
             before.insert(*position, self.acked.get(position).cloned());
@@ -258,7 +306,6 @@ impl LedgerState {
             witnessed: pending.meta.is_some() || pending.floor.is_some(),
             before,
         };
-        self.target = Some(target);
         for (position, value) in pending.puts {
             self.acked.insert(position, value);
         }
@@ -280,7 +327,7 @@ impl LedgerState {
 
 impl Ledger {
     /// The iteration's ledger, published on first use.
-    fn shared(state: &moonpool_sim::StateHandle) -> Self {
+    pub(crate) fn shared(state: &moonpool_sim::StateHandle) -> Self {
         if let Some(ledger) = state.get::<Self>(LEDGER) {
             return ledger;
         }
@@ -305,7 +352,7 @@ impl Ledger {
 
 /// Why one opening of the journal ended.
 #[derive(Debug)]
-enum Ended {
+pub(crate) enum Ended {
     Open(OpenError),
     Commit(CommitError),
 }
@@ -340,6 +387,15 @@ impl Disk {
     }
 }
 
+/// What a node writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Writer {
+    /// Random positions, overwrites, tombstones: [`draw`].
+    Random,
+    /// A hash chain at sequential positions: [`crate::journal_chain`].
+    Chain,
+}
+
 /// The node that owns the journal, on its [`Disk`].
 pub struct JournalNode(pub Disk);
 
@@ -353,91 +409,108 @@ impl Process for JournalNode {
         let ledger = Ledger::shared(ctx.state());
         let disk = self.0;
         loop {
-            let Some(life) = unless_shutdown(ctx, live(ctx, &ledger, disk)).await else {
+            let Some(life) = unless_shutdown(ctx, live(ctx, &ledger, (disk, Writer::Random))).await
+            else {
                 return Ok(());
             };
-            match life {
-                // A failed sync (or another I/O error) poisons the journal.
-                // The page cache may hold bytes a failed writeback never
-                // wrote. The next open must not trust them, whatever the
-                // node does now, so the node draws what it does.
-                Ended::Open(OpenError::Io(_)) | Ended::Commit(CommitError::Io { .. }) => {
-                    let reaction = ctx.random().random_range(0..3);
-                    assert_sometimes!(
-                        reaction < 2,
-                        "after an I/O error the next open found the page cache kept"
-                    );
-                    let kind = match reaction {
-                        0 => {
-                            assert_reachable!("an I/O error made the node reopen in place");
-                            continue;
-                        }
-                        1 => {
-                            assert_reachable!("an I/O error made the node die, cache kept");
-                            RebootKind::KillKeepCache
-                        }
-                        _ => {
-                            assert_reachable!("an I/O error made the node lose power");
-                            RebootKind::Crash
-                        }
-                    };
-                    let delay = Duration::from_millis(ctx.random().random_range(10..200));
-                    ctx.crash_self(kind, Some(delay))?;
-                    // The kill lands before the next storage completion.
-                    std::future::pending::<()>().await;
-                }
-                Ended::Open(error) => {
-                    return Err(invalid_state(format!("journal open failed: {error}")));
-                }
-                Ended::Commit(error) => {
-                    return Err(invalid_state(format!("journal commit failed: {error}")));
-                }
-            }
+            react(ctx, life).await?;
         }
     }
 }
 
-/// Whether an open refused with evidence of damage: the journal reported
-/// what it would not guess about.
-fn is_evidence(error: &OpenError) -> bool {
-    matches!(
-        error,
-        OpenError::DoubleFault { .. }
-            | OpenError::LostBatch { .. }
-            | OpenError::MetaLost
-            | OpenError::BadSegment { .. }
-            | OpenError::MetaRolledBack { .. }
-            | OpenError::MetaUpdateLost { .. }
-    )
+/// After one opening ended: an I/O error poisons the journal, and the page
+/// cache may hold bytes a failed writeback never wrote. The next open must
+/// not trust them, whatever the node does now, so the node draws what it
+/// does: open again in place (`Ok`), or die and never return here. Any
+/// other error fails the run.
+pub(crate) async fn react(ctx: &SimContext, ended: Ended) -> SimulationResult<()> {
+    match ended {
+        Ended::Open(OpenError::Io(_)) | Ended::Commit(CommitError::Io { .. }) => {
+            let reaction = ctx.random().random_range(0..3);
+            assert_sometimes!(
+                reaction < 2,
+                "after an I/O error the next open found the page cache kept"
+            );
+            let kind = match reaction {
+                0 => {
+                    assert_reachable!("an I/O error made the node reopen in place");
+                    return Ok(());
+                }
+                1 => {
+                    assert_reachable!("an I/O error made the node die, cache kept");
+                    RebootKind::KillKeepCache
+                }
+                _ => {
+                    assert_reachable!("an I/O error made the node lose power");
+                    RebootKind::Crash
+                }
+            };
+            let delay = Duration::from_millis(ctx.random().random_range(10..200));
+            ctx.crash_self(kind, Some(delay))?;
+            // The kill lands before the next storage completion.
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+        Ended::Open(error) => Err(invalid_state(format!("journal open failed: {error}"))),
+        Ended::Commit(error) => Err(invalid_state(format!("journal commit failed: {error}"))),
+    }
 }
 
 /// One opening of the journal: recover and check it, then write until an
 /// error ends it.
-async fn live(ctx: &SimContext, ledger: &Ledger, disk: Disk) -> Ended {
-    let durability = if ctx.random().random_bool(0.5) {
-        Durability::Ordered
-    } else {
-        Durability::Batched
-    };
+pub(crate) async fn live(
+    ctx: &SimContext,
+    ledger: &Ledger,
+    (disk, writer): (Disk, Writer),
+) -> Ended {
     if ledger.with(|state| state.rebuilding) {
-        return match rebuild(ctx, ledger, durability).await {
-            Ok(journal) => run(ctx, journal, ledger).await,
+        return match rebuild(ctx, ledger).await {
+            Ok(journal) => run(ctx, journal, ledger, writer).await,
             Err(ended) => ended,
         };
     }
-    note_spares(ctx).await;
+    let (mut journal, recovery) = match open(ctx, disk).await {
+        Opened::Journal(journal, recovery) => (*journal, recovery),
+        Opened::Refused => {
+            return match rebuild(ctx, ledger).await {
+                Ok(journal) => run(ctx, journal, ledger, writer).await,
+                Err(ended) => ended,
+            };
+        }
+        Opened::Ended(ended) => return ended,
+    };
+    note_recovery(ctx, &recovery).await;
+    if let Err(error) = reconcile(ctx, &mut journal, ledger, (disk, writer)).await {
+        return Ended::Commit(error);
+    }
+    run(ctx, journal, ledger, writer).await
+}
+
+/// What [`open`] found.
+pub(crate) enum Opened {
+    /// The journal, recovered (or created).
+    Journal(Box<Journal<SimStorageProvider>>, Recovery),
+    /// The open refused on evidence of damage: rebuild from the ledger.
+    Refused,
+    /// An I/O error, or an error that is not evidence.
+    Ended(Ended),
+}
+
+/// Open the journal, or create it in an empty directory, and judge a
+/// refusal: evidence only on the faulty disk.
+pub(crate) async fn open(ctx: &SimContext, disk: Disk) -> Opened {
     let provider = ctx.storage().clone();
-    let opened = match Journal::open(provider.clone(), DIR, ID, config(durability)).await {
+    let opened = match Journal::open(provider.clone(), DIR, ID, config()).await {
         Ok(Some(found)) => Ok(found),
-        Ok(None) => Journal::create(provider, DIR, ID, config(durability), b"")
+        Ok(None) => Journal::create(provider, DIR, ID, config(), b"")
             .await
             .map(|journal| (journal, Recovery::default())),
         Err(error) => Err(error),
     };
-    let (mut journal, recovery) = match opened {
-        Ok(found) => found,
-        Err(error @ OpenError::Io(_)) => return Ended::Open(error),
-        Err(error) if is_evidence(&error) => {
+    match opened {
+        Ok((journal, recovery)) => Opened::Journal(Box::new(journal), recovery),
+        Err(error @ OpenError::Io(_)) => Opened::Ended(Ended::Open(error)),
+        Err(error) if error.is_evidence() => {
             assert_always!(
                 disk == Disk::Faulty,
                 "on an honest disk an open never refuses",
@@ -447,29 +520,26 @@ async fn live(ctx: &SimContext, ledger: &Ledger, disk: Disk) -> Ended {
             if matches!(error, OpenError::DoubleFault { .. }) {
                 assert_reachable!("an open refused a double fault");
             }
-            return match rebuild(ctx, ledger, durability).await {
-                Ok(journal) => run(ctx, journal, ledger).await,
-                Err(ended) => ended,
-            };
+            Opened::Refused
         }
         Err(error) => {
             assert_always!(false, "an open either recovers or refuses on evidence", {
                 "error" => error
             });
-            return Ended::Open(error);
+            Opened::Ended(Ended::Open(error))
         }
-    };
-    note_recovery(ctx, &recovery).await;
-    if let Err(error) = reconcile(ctx, &mut journal, ledger, (disk, durability)).await {
-        return Ended::Commit(error);
     }
-    run(ctx, journal, ledger).await
 }
 
 /// Commit until an error ends it.
-async fn run(ctx: &SimContext, mut journal: Journal<SimStorageProvider>, ledger: &Ledger) -> Ended {
+async fn run(
+    ctx: &SimContext,
+    mut journal: Journal<SimStorageProvider>,
+    ledger: &Ledger,
+    writer: Writer,
+) -> Ended {
     loop {
-        if let Err(error) = step(ctx, &mut journal, ledger).await {
+        if let Err(error) = step(ctx, &mut journal, ledger, writer).await {
             return Ended::Commit(error);
         }
         let pause = Duration::from_millis(ctx.random().random_range(1..20));
@@ -481,42 +551,15 @@ async fn run(ctx: &SimContext, mut journal: Journal<SimStorageProvider>, ledger:
 /// The open refused: rebuild the journal from the ledger, as a node
 /// rebuilds from its peers. A crash in the middle leaves `rebuilding` set,
 /// and the next boot starts over.
-async fn rebuild(
-    ctx: &SimContext,
-    ledger: &Ledger,
-    durability: Durability,
-) -> Result<Journal<SimStorageProvider>, Ended> {
+async fn rebuild(ctx: &SimContext, ledger: &Ledger) -> Result<Journal<SimStorageProvider>, Ended> {
     let (acked, floor, meta) = ledger.with(|state| {
         state.rebuilding = true;
         state.rewriting = false;
-        state.rewrites.clear();
         state.pending = None;
-        state.target = None;
         (state.acked.clone(), state.floor, state.meta.clone())
     });
-    let provider = ctx.storage().clone();
-    let io = |error: std::io::Error| Ended::Open(OpenError::Io(error));
-    if provider.exists(DIR).await.map_err(io)? {
-        for name in provider.list_dir(DIR).await.map_err(io)? {
-            provider
-                .delete(&format!("{DIR}/{name}"))
-                .await
-                .map_err(io)?;
-        }
-    }
-    let mut journal = Journal::create(provider, DIR, ID, config(durability), &meta)
-        .await
-        .map_err(Ended::Open)?;
-    for (position, (id, payload)) in &acked {
-        let mut batch = Batch::new();
-        batch.put(*position, *id, payload.clone());
-        journal.commit(batch).await.map_err(Ended::Commit)?;
-    }
-    // The floor and the metainfo last: the metainfo records the last batch.
-    let mut batch = Batch::new();
-    batch.truncate_prefix(floor).set_meta(meta);
-    journal.commit(batch).await.map_err(Ended::Commit)?;
-    assert_reachable!("the node rebuilt its journal from the ledger");
+    Targets::shared(ctx.state()).set(None);
+    let journal = rebuild_from(ctx, &acked, floor, &meta).await?;
     ledger.with(|state| {
         state.rebuilding = false;
         state.last = LastBatch {
@@ -527,36 +570,69 @@ async fn rebuild(
     Ok(journal)
 }
 
-/// Before an open: a recycled spare the last boot left behind, which the
-/// open keeps for its next roll.
-async fn note_spares(ctx: &SimContext) {
-    let Ok(names) = ctx.storage().list_dir(DIR).await else {
-        return;
-    };
-    if names.iter().any(|n| n.starts_with("spare-")) {
-        assert_reachable!("an open found a recycled spare segment");
+/// Delete the journal and write `acked`, the floor and the metainfo again,
+/// as a node rebuilds from its peers.
+pub(crate) async fn rebuild_from(
+    ctx: &SimContext,
+    acked: &BTreeMap<u64, Value>,
+    floor: u64,
+    meta: &[u8],
+) -> Result<Journal<SimStorageProvider>, Ended> {
+    let provider = ctx.storage().clone();
+    let io = |error: std::io::Error| Ended::Open(OpenError::Io(error));
+    if provider.exists(DIR).await.map_err(io)? {
+        for name in provider.list_dir(DIR).await.map_err(io)? {
+            provider
+                .delete(&format!("{DIR}/{name}"))
+                .await
+                .map_err(io)?;
+        }
     }
+    let mut journal = Journal::create(provider, DIR, ID, config(), meta)
+        .await
+        .map_err(Ended::Open)?;
+    for (position, (id, payload)) in acked {
+        let mut batch = Batch::new();
+        batch.put(*position, *id, payload.clone());
+        journal.commit(batch).await.map_err(Ended::Commit)?;
+    }
+    // The floor and the metainfo last: the metainfo records the last batch.
+    let mut batch = Batch::new();
+    batch.truncate_prefix(floor).set_meta(meta.to_vec());
+    journal.commit(batch).await.map_err(Ended::Commit)?;
+    assert_reachable!("a node rebuilt its journal from the ledger");
+    Ok(journal)
 }
 
 /// Record what this recovery exercised.
-async fn note_recovery(ctx: &SimContext, recovery: &Recovery) {
-    assert_sometimes!(recovery.torn > 0, "recovery discarded a torn record");
+pub(crate) async fn note_recovery(ctx: &SimContext, recovery: &Recovery) {
+    assert_sometimes!(recovery.torn, "recovery dropped a torn last batch");
     if recovery.rebuilt > 0 {
-        assert_reachable!("recovery rebuilt a persist record from its entry");
+        assert_reachable!("recovery rebuilt a hint record from its entry");
     }
-    if !recovery.ambiguous.is_empty() {
-        assert_reachable!("recovery found an ambiguous last batch");
+    if recovery.hints_rewritten {
+        assert_reachable!("recovery wrote back the hints of the last batch");
     }
     if !recovery.corrupt.is_empty() {
-        assert_reachable!("recovery found a corrupt entry in the last batch");
+        assert_reachable!("recovery found a corrupt entry");
     }
     if recovery.meta_repaired {
         assert_reachable!("recovery repaired a metainfo copy");
     }
-    let segments = ctx.storage().list_dir(DIR).await.map_or(0, |names| {
-        names.iter().filter(|n| n.starts_with("seg-")).count()
+    if recovery.headers_damaged > 0 {
+        assert_reachable!("recovery read a file header from its twin");
+    }
+    let pairs = ctx.storage().list_dir(DIR).await.map_or(0, |names| {
+        names
+            .iter()
+            .filter(|n| {
+                std::path::Path::new(n)
+                    .extension()
+                    .is_some_and(|e| e == "data")
+            })
+            .count()
     });
-    assert_sometimes!(segments > 1, "the journal spans several segments");
+    assert_sometimes!(pairs > 2, "the journal spans several file pairs");
 }
 
 /// What the oracle allows the replay to return.
@@ -566,8 +642,6 @@ struct Expected<'a> {
     /// What a commit that reported `Durable::No` tried to write.
     absent_puts: &'a [(u64, Value)],
     last: &'a LastBatch,
-    /// The acknowledged entries a cut Batched rewrite was putting again.
-    rewrites: &'a [(u64, Value)],
     disk: Disk,
 }
 
@@ -576,8 +650,8 @@ struct Judged {
     found: BTreeMap<u64, Value>,
     /// Damaged acknowledged entries, to write again.
     rewrite: Vec<(u64, Value)>,
-    /// Damaged entries nothing acknowledged, to clear.
-    clear: Vec<u64>,
+    /// Damaged entries nothing acknowledged, to clear, with their ids.
+    clear: Vec<(u64, Id)>,
 }
 
 impl Expected<'_> {
@@ -599,6 +673,11 @@ impl Expected<'_> {
                     );
                     let written = self.acked.get(&position) == Some(&value)
                         || self.pending.put_at(position).any(|v| *v == value)
+                        || self
+                            .pending
+                            .cleared
+                            .iter()
+                            .any(|(p, v)| *p == position && *v == value)
                         || self.last.may_read_as(position, Some(&value));
                     assert_always!(
                         written,
@@ -610,34 +689,40 @@ impl Expected<'_> {
                 Err(ReadError::Damaged { position: at, id }) => {
                     let named = self.acked.get(&position).is_some_and(|(i, _)| *i == id)
                         || self.pending.put_at(position).any(|(i, _)| *i == id)
+                        || self
+                            .pending
+                            .cleared
+                            .iter()
+                            .any(|(p, (i, _))| *p == position && *i == id)
                         || self.last.may_be_damaged_as(position, &id);
                     assert_always!(
                         at == position && named,
                         "damage names the position and an id written there",
                         { "position" => position }
                     );
-                    // A torn entry in flight is damage a crash explains. An
-                    // acknowledged one is whole on the device, unless the
-                    // node was writing it again when the crash came: the
-                    // copy in flight carries the acknowledged id, and a
-                    // Batched commit keeps a record beside a torn entry.
-                    let in_rewrite = self
-                        .rewrites
-                        .iter()
-                        .any(|(p, (i, _))| *p == position && *i == id);
-                    let acknowledged =
-                        !in_rewrite && self.acked.get(&position).is_some_and(|(i, _)| *i == id);
+                    // A crash drops a torn batch whole: on a disk that
+                    // changes no durable byte, nothing reads as damaged.
                     assert_always!(
-                        self.disk == Disk::Faulty || !acknowledged,
-                        "on an honest disk an acknowledged entry is never reported damaged",
+                        self.disk == Disk::Faulty,
+                        "on an honest disk no entry is ever reported damaged",
                         { "position" => position }
                     );
-                    match self.acked.get(&position) {
+                    // Write again the value the damaged entry holds, found by
+                    // its id: a put of the batch in flight (that batch
+                    // landed), the acknowledged value, or the value before a
+                    // dropped last batch.
+                    let named_value = self
+                        .pending
+                        .put_at(position)
+                        .find(|(i, _)| *i == id)
+                        .or_else(|| self.acked.get(&position).filter(|(i, _)| *i == id))
+                        .or_else(|| self.last.before_as(position, &id));
+                    match named_value.or_else(|| self.acked.get(&position)) {
                         Some(value) => {
-                            assert_reachable!("the node wrote a damaged acknowledged entry again");
+                            assert_reachable!("the node wrote a damaged entry again");
                             rewrite.push((position, value.clone()));
                         }
-                        None => clear.push(position),
+                        None => clear.push((position, id)),
                     }
                 }
                 Err(error) => {
@@ -663,11 +748,14 @@ async fn reconcile(
     ctx: &SimContext,
     journal: &mut Journal<SimStorageProvider>,
     ledger: &Ledger,
-    (disk, durability): (Disk, Durability),
+    (disk, writer): (Disk, Writer),
 ) -> Result<(), CommitError> {
     if ledger.with(|state| state.rewriting) {
         assert_reachable!("a reboot cut the rewrite of a damaged entry");
     }
+    // The open fenced the last batch: a strike now is not the case it aims
+    // at.
+    Targets::shared(ctx.state()).set(None);
     let (acked, floor, meta, mut pending, last) = ledger.with(|state| {
         (
             state.acked.clone(),
@@ -692,15 +780,7 @@ async fn reconcile(
     } else {
         Vec::new()
     };
-    assert_always!(
-        journal.floor() == floor || pending.floor.is_some_and(|f| journal.floor() == f.max(floor)),
-        "the floor is the acknowledged one or the one in flight",
-        { "floor" => journal.floor(), "acked" => floor }
-    );
-    assert_always!(
-        journal.meta() == meta.as_slice() || pending.meta.as_deref() == Some(journal.meta()),
-        "the metainfo is the acknowledged one or the one in flight"
-    );
+    check_floor_and_meta(journal, &pending, (&meta, floor));
 
     let replay = match journal.replay(..).await {
         Ok(replay) => replay,
@@ -711,16 +791,22 @@ async fn reconcile(
             });
         }
     };
-    if disk == Disk::Honest {
-        check_honest_classes(journal, &replay);
+    for (position, state) in journal.positions() {
+        assert_always!(
+            disk == Disk::Faulty || !matches!(state, State::Corrupt { .. }),
+            "on an honest disk no entry is ever reported corrupt",
+            { "position" => position, "last_batch" => journal.last_batch() }
+        );
     }
-    let rewrites = ledger.with(|state| state.rewrites.clone());
+    check_whole_or_absent(journal, &pending, &replay, (&acked, &meta, floor));
+    if writer == Writer::Chain {
+        crate::journal_chain::check(&replay, journal.floor());
+    }
     let expected = Expected {
         acked: &acked,
         pending: &pending,
         absent_puts: &absent_puts,
         last: &last,
-        rewrites: &rewrites,
         disk,
     };
     let Judged {
@@ -728,10 +814,11 @@ async fn reconcile(
         rewrite,
         clear,
     } = expected.judge(replay);
+    let cleared = to_clear(writer, &clear, &mut found);
     for (position, value) in &acked {
         let kept = found.contains_key(position)
             || rewrite.iter().any(|(p, _)| p == position)
-            || pending.touches(*position)
+            || pending.may_empty(*position)
             || *position < journal.floor()
             || last.may_read_as(*position, found.get(position));
         assert_always!(
@@ -740,108 +827,158 @@ async fn reconcile(
             { "position" => *position, "id" => format!("{:02x?}", &value.0[..16]) }
         );
     }
-    if !rewrite.is_empty() || !clear.is_empty() {
-        let batched = durability == Durability::Batched;
-        repair(
-            ctx,
-            journal,
-            ledger,
-            (&rewrite, &clear, batched),
-            &mut found,
-        )
-        .await?;
+    // Adopt what the disk holds, the damaged acknowledged entries
+    // included: the repair below writes them again.
+    for (position, value) in &rewrite {
+        found.insert(*position, value.clone());
     }
     ledger.with(|state| {
         state.acked = found;
         state.floor = journal.floor();
         state.meta = journal.meta().to_vec();
         state.pending = None;
-        state.target = None;
         state.rewriting = false;
-        state.rewrites.clear();
-        // The open recorded the last batch it found, and a repair batch
-        // carries the metainfo.
+        // The open fenced the last batch it found.
         state.last = LastBatch {
             witnessed: true,
             before: BTreeMap::new(),
         };
     });
+    if !rewrite.is_empty() || !cleared.is_empty() {
+        repair(ctx, journal, ledger, (rewrite, cleared)).await?;
+    }
     Ok(())
 }
 
-/// On an honest disk only a crash damages an entry, and a crash tears only
-/// what no sync made durable: never a synced entry, so never `Corrupt`. A
-/// torn entry beside a kept record is `Ambiguous` until the node commits a
-/// batch of its own, whatever batches the journal's opens wrote in between.
-fn check_honest_classes(
-    journal: &Journal<SimStorageProvider>,
-    replay: &[(u64, Result<moonpool_journal::Entry, ReadError>)],
-) {
-    for (position, read) in replay {
-        if read.is_err() {
-            let state = journal.state(*position);
-            assert_always!(
-                matches!(state, State::Ambiguous { .. }),
-                "on an honest disk damage is always ambiguous",
-                { "position" => *position, "state" => format!("{state:?}"), "last_batch" => journal.last_batch() }
-            );
-        }
+/// What a repair clears, as it reads now: each damaged entry nothing
+/// acknowledged, by its id, and for a chain everything after the first of
+/// them, so no hole is left behind (damage nothing acknowledged is in the
+/// batch in flight). Taken out of `found`.
+fn to_clear(writer: Writer, damaged: &[(u64, Id)], found: &mut BTreeMap<u64, Value>) -> Positions {
+    let mut cleared: Positions = damaged
+        .iter()
+        .map(|(p, id)| (*p, (*id, Vec::new())))
+        .collect();
+    if writer == Writer::Chain
+        && let Some(first) = damaged.iter().map(|(p, _)| *p).min()
+    {
+        cleared.extend(found.range(first..).map(|(p, v)| (*p, v.clone())));
+        found.retain(|p, _| *p < first);
     }
-    for (position, state) in journal.positions() {
+    cleared
+}
+
+/// The floor and the metainfo are the acknowledged ones or the ones in
+/// flight.
+fn check_floor_and_meta(
+    journal: &Journal<SimStorageProvider>,
+    pending: &Pending,
+    (meta, floor): (&[u8], u64),
+) {
+    assert_always!(
+        journal.floor() == floor || pending.floor.is_some_and(|f| journal.floor() == f.max(floor)),
+        "the floor is the acknowledged one or the one in flight",
+        { "floor" => journal.floor(), "acked" => floor }
+    );
+    assert_always!(
+        journal.meta() == meta || pending.meta.as_deref() == Some(journal.meta()),
+        "the metainfo is the acknowledged one or the one in flight"
+    );
+}
+
+/// The batch in flight is whole or absent: every put that survives its
+/// clears reads as its value (or, on the faulty disk, is reported damaged
+/// under its id), or none does. Its metainfo or floor on disk proves it
+/// landed, since they are written after it.
+fn check_whole_or_absent(
+    journal: &Journal<SimStorageProvider>,
+    pending: &Pending,
+    replay: &[(u64, Result<moonpool_journal::Entry, ReadError>)],
+    (acked, acked_meta, acked_floor): (&BTreeMap<u64, Value>, &[u8], u64),
+) {
+    let floor = journal.floor();
+    // A put of the value already acknowledged there (a repair writing an
+    // entry again) reads the same landed or not: it proves nothing.
+    let survivors: Vec<&(u64, Value)> = pending
+        .puts
+        .iter()
+        .filter(|(p, v)| {
+            *p >= floor && !pending.clears.iter().any(|r| r.contains(p)) && acked.get(p) != Some(v)
+        })
+        .collect();
+    let landed = |(position, (id, payload)): &(u64, Value)| {
+        replay.iter().any(|(p, read)| {
+            *p == *position
+                && match read {
+                    Ok(entry) => entry.id == *id && entry.payload == *payload,
+                    Err(ReadError::Damaged { id: damaged, .. }) => damaged == id,
+                    Err(_) => false,
+                }
+        })
+    };
+    let count = survivors.iter().filter(|put| landed(put)).count();
+    assert_always!(
+        count == 0 || count == survivors.len(),
+        "a batch is whole or absent after a crash",
+        { "landed" => count, "puts" => survivors.len() }
+    );
+    let meta_landed = pending
+        .meta
+        .as_deref()
+        .is_some_and(|meta| meta != acked_meta && journal.meta() == meta);
+    let floor_landed = pending.floor.is_some_and(|f| f > acked_floor && floor == f);
+    if meta_landed || floor_landed {
         assert_always!(
-            !matches!(state, State::Corrupt { .. }),
-            "on an honest disk no entry is ever reported corrupt",
-            { "position" => position, "last_batch" => journal.last_batch() }
+            count == survivors.len(),
+            "a metainfo on disk proves its batch whole",
+            { "landed" => count, "puts" => survivors.len() }
         );
+    }
+    if count > 0 && count == survivors.len() && !survivors.is_empty() {
+        assert_reachable!("a crash kept a batch in flight whole");
     }
 }
 
 /// Play the replication layer: write each damaged acknowledged entry again
 /// and clear each damaged entry nothing acknowledged, in one batch that the
-/// ledger records as in flight.
+/// ledger records as in flight, like any other.
 async fn repair(
     ctx: &SimContext,
     journal: &mut Journal<SimStorageProvider>,
     ledger: &Ledger,
-    (rewrite, clear, batched): (&[(u64, Value)], &[u64], bool),
-    found: &mut BTreeMap<u64, Value>,
+    (rewrite, cleared): (Positions, Positions),
 ) -> Result<(), CommitError> {
     // The metainfo records the repair batch: it is witnessed.
-    let mut batch = Batch::new();
-    for (position, (id, payload)) in rewrite {
-        batch.put(*position, *id, payload.clone());
-        found.insert(*position, (*id, payload.clone()));
-    }
-    for position in clear {
-        batch.clear(*position..*position + 1);
-    }
-    batch.set_meta(journal.meta().to_vec());
+    let pending = Pending {
+        puts: rewrite,
+        clears: cleared.iter().map(|(p, _)| *p..*p + 1).collect(),
+        floor: None,
+        meta: Some(journal.meta().to_vec()),
+        cleared,
+        known_absent: false,
+    };
+    let batch = pending.batch();
     ledger.with(|state| {
         state.rewriting = true;
-        // Copies an earlier cut rewrite tore stay torn until a rewrite
-        // completes, so the list only grows here.
-        if batched {
-            for entry in rewrite {
-                if !state.rewrites.contains(entry) {
-                    state.rewrites.push(entry.clone());
-                }
-            }
-        }
+        state.pending = Some(pending.clone());
     });
     // A crash in the middle of the rewrite: the open after it must
     // still report the damaged entry, or return the new copy, never
-    // forget the position (a torn rewrite once took the old slot's
-    // retire record with it).
+    // forget the position.
     if moonpool_sim::buggify!() {
         let delay = Duration::from_millis(ctx.random().random_range(0..3));
         let _ = ctx.crash_self(RebootKind::Crash, Some(delay));
     }
     journal.commit(batch).await?;
+    ledger.with(|state| {
+        state.ack(pending);
+        state.rewriting = false;
+    });
     Ok(())
 }
 
 /// An id unique to `(position, version)`.
-fn id_of(position: u64, version: u64) -> Id {
+pub(crate) fn id_of(position: u64, version: u64) -> Id {
     let mut id = [0; ID_SIZE];
     id[..8].copy_from_slice(&position.to_le_bytes());
     id[8..16].copy_from_slice(&version.to_le_bytes());
@@ -886,16 +1023,23 @@ async fn step(
     ctx: &SimContext,
     journal: &mut Journal<SimStorageProvider>,
     ledger: &Ledger,
+    writer: Writer,
 ) -> Result<(), CommitError> {
     let floor = journal.floor();
     let version = ledger.with(|state| {
         state.version += 1;
         state.version
     });
-    let pending = draw(ctx, floor, version);
+    let pending = match writer {
+        Writer::Random => draw(ctx, floor, version),
+        Writer::Chain => match crate::journal_chain::draw(ctx, journal, version).await {
+            Some(pending) => pending,
+            None => return Ok(()),
+        },
+    };
     let batch = pending.batch();
     ledger.with(|state| state.pending = Some(pending.clone()));
-    let rolls = journal.rolls();
+    let active = journal.pairs().last().copied();
     if let Err(error) = journal.commit(batch).await {
         if matches!(
             error,
@@ -912,8 +1056,8 @@ async fn step(
         }
         return Err(error);
     }
-    if journal.rolls().onto_spare > rolls.onto_spare {
-        assert_reachable!("a commit rolled onto a recycled segment");
+    if journal.pairs().last().copied() != active {
+        assert_reachable!("a commit rolled onto a new file pair");
     }
     let target = Target {
         puts: pending
@@ -924,7 +1068,8 @@ async fn step(
         puts_only: pending.clears.is_empty(),
     };
     // Acknowledged: the batch is durable.
-    ledger.with(|state| state.ack(pending, target));
+    ledger.with(|state| state.ack(pending));
+    Targets::shared(ctx.state()).set(Some(target));
     Ok(())
 }
 
@@ -958,8 +1103,8 @@ impl Workload for JournalWorkload {
 /// Aimed double faults on the last acknowledged batch, then a crash: the
 /// two-fault cases the random families almost never reach.
 ///
-/// Each strike rots one byte of a persist record and one byte of its entry,
-/// or one byte of every record of a batch of puts and of its first entry.
+/// Each strike rots one byte of a hint record and one byte of its entry,
+/// or one byte of every hint of a batch of puts and of its first entry.
 /// The bytes change on the durable image, so the crash keeps them.
 pub struct JournalStrike;
 
@@ -975,7 +1120,7 @@ impl FaultInjector for JournalStrike {
     }
 
     async fn inject(&mut self, ctx: &FaultContext) -> SimulationResult<()> {
-        let ledger = Ledger::shared(ctx.state());
+        let targets = Targets::shared(ctx.state());
         while !ctx.chaos_shutdown().is_cancelled() {
             let wait = Duration::from_millis(ctx.random().random_range(500..4000));
             let _ = ctx.time().sleep(wait).await;
@@ -985,35 +1130,38 @@ impl FaultInjector for JournalStrike {
             if ctx.is_dead(&ip) {
                 continue;
             }
-            let Some(target) = ledger.with(|state| state.target.take()) else {
+            let Some(target) = targets.take() else {
                 continue;
             };
             let Some(first) = target.puts.first() else {
                 continue;
             };
             let whole = target.puts_only && ctx.random().random_bool(0.3);
+            let mut spots: Vec<(&str, u64)> = Vec::new();
             if whole {
                 for layout in &target.puts {
-                    rot(
-                        ctx,
-                        &ip,
-                        &layout.record.path,
-                        layout.record.bytes.start + 20,
-                    )?;
+                    spots.push((&layout.record.path, layout.record.bytes.start + 20));
                 }
-                rot(ctx, &ip, &first.entry.path, first.entry.bytes.end - 1)?;
-                assert_reachable!("a strike rotted every record and the first entry of a batch");
+                spots.push((&first.entry.path, first.entry.bytes.end - 1));
             } else {
                 let at = ctx.random().random_range(0..target.puts.len());
                 let layout = &target.puts[at];
-                rot(
-                    ctx,
-                    &ip,
-                    &layout.record.path,
-                    layout.record.bytes.start + 20,
-                )?;
-                rot(ctx, &ip, &layout.entry.path, layout.entry.bytes.end - 1)?;
-                assert_reachable!("a strike rotted a record and its entry");
+                spots.push((&layout.record.path, layout.record.bytes.start + 20));
+                spots.push((&layout.entry.path, layout.entry.bytes.end - 1));
+            }
+            // A phantom write on this disk may have kept an acknowledged
+            // batch off the durable image: then there is nothing to rot.
+            if spots
+                .iter()
+                .any(|(path, at)| rot(ctx, &ip, path, *at).is_err())
+            {
+                assert_reachable!("a strike found its batch past the durable bytes");
+                continue;
+            }
+            if whole {
+                assert_reachable!("a strike rotted every hint and the first entry of a batch");
+            } else {
+                assert_reachable!("a strike rotted a hint and its entry");
             }
             ctx.crash_for(&ip, Duration::from_millis(50))?;
         }

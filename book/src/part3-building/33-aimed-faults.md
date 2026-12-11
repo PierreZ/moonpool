@@ -23,7 +23,7 @@ pub struct LayoutRegion {
 
 `kind` lets a harness weigh kinds differently. `stripe` is the key every replica's copy of a record shares (a Paxos slot, a page number), or `None` for bytes only this node has, such as a header. Nothing in it depends on a simulator, so a format lists its regions without a `cfg(test)`.
 
-`moonpool-journal` is one such format. `Journal::regions()` returns every region a fault could hit: each live position's persist record and entry, striped by position, plus the two metainfo copies and every segment's two header copies with no stripe. `Journal::layout(position)` returns the `Layout` of one position. The kinds are `Layout::RECORD`, `Layout::ENTRY`, `Layout::META` and `Layout::HEADER`. See [A Crash-Aware Journal](../part5-building-on-top/08-journal.md).
+`moonpool-journal` is one such format. `Journal::regions()` returns every region a fault could hit: each live position's hint record and entry, striped by position, plus the two metainfo copies and the two header copies of every file pair with no stripe. `Journal::layout(position)` returns the `Layout` of one position. The kinds are `Layout::RECORD`, `Layout::ENTRY`, `Layout::META` and `Layout::HEADER`. See [A Crash-Aware Journal](../part5-building-on-top/08-journal.md).
 
 ## The Eligibility Mask
 

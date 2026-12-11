@@ -2,8 +2,10 @@ name: Nightly simulation
 
 # The journal simulation on many more seeds than a pull request runs. A path
 # that needs several rare faults in one seed shows up once in hundreds or
-# thousands of seeds: the 50 and 500 seeds of the `sim` job of rust.yml see
-# it only by luck. A red run here is a real failing seed, named in the log:
+# thousands of seeds: the 50 to 500 seeds of each run in the `sim` job of
+# rust.yml see it only by luck. The binary has four runs (the random writer
+# and the hash chain, each on a faulty and an honest disk), so the seed count
+# is per run. A red run here is a real failing seed, named in the log:
 # replay it with JOURNAL_SIM_SEED.
 
 on:
@@ -12,8 +14,8 @@ on:
   workflow_dispatch:
     inputs:
       seeds:
-        description: Seeds for each disk of the journal simulation
-        default: "15000"
+        description: Seeds for each of the four runs of the journal simulation
+        default: "7500"
 
 permissions:
   contents: read
@@ -34,7 +36,7 @@ jobs:
       - uses: DeterminateSystems/magic-nix-cache-action@main
       - name: Journal simulation, many seeds
         env:
-          JOURNAL_SIM_SEEDS: ${{ inputs.seeds || '15000' }}
+          JOURNAL_SIM_SEEDS: ${{ inputs.seeds || '7500' }}
         run: |
           set -o pipefail
           mkdir -p target/ci-traces

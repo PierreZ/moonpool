@@ -9,9 +9,7 @@
 //! batches read as stale.
 
 use moonpool_core::{CompioStorageProvider, DirectIo};
-use moonpool_journal::{
-    Batch, Durability, Geometry, ID_SIZE, Journal, JournalConfig, JournalId, State,
-};
+use moonpool_journal::{Batch, ID_SIZE, Journal, JournalConfig, JournalId, State};
 
 /// Commits per phase: enough that the small geometry rolls several times.
 const ROUNDS: u8 = 12;
@@ -83,29 +81,27 @@ async fn run(dir: &str, config: JournalConfig) -> Result<(), Box<dyn std::error:
     let id = JournalId(11);
     let mut journal = Journal::create(provider, dir, id, config, b"m0").await?;
     let first = write(&mut journal, 0, 0).await?;
-    assert!(journal.rolls().created > 1, "{dir}: {:?}", journal.rolls());
+    assert!(journal.pairs().len() > 1, "{dir}: no roll: {journal:?}");
     let (journal, recovery) = Journal::open(provider, dir, id, config)
         .await?
         .ok_or("the journal is gone")?;
     assert!(recovery.corrupt.is_empty(), "{dir}: {recovery:?}");
     check(&journal, &first, dir).await?;
 
-    // Raise the floor past everything: the dead segments are recycled, and
-    // the rolls of the next phase land on them.
+    // Raise the floor past everything: the oldest pairs are deleted.
     let mut journal = journal;
     let next = first.last().map_or(0, |&(position, _)| position + 1);
     let second = write(&mut journal, next, next).await?;
     assert!(
-        journal.rolls().onto_spare > 0,
-        "{dir}: no roll landed on a recycled segment: {:?}",
-        journal.rolls()
+        journal.pairs().first().is_some_and(|first| *first > 1),
+        "{dir}: no pair was freed: {journal:?}"
     );
     drop(journal);
     let (journal, recovery) = Journal::open(provider, dir, id, config)
         .await?
         .ok_or("the journal is gone")?;
     assert!(recovery.corrupt.is_empty(), "{dir}: {recovery:?}");
-    assert_eq!(recovery.torn, 0, "{dir}: {recovery:?}");
+    assert!(!recovery.torn, "{dir}: {recovery:?}");
     check(&journal, &second, dir).await
 }
 
@@ -117,18 +113,15 @@ fn committed_bytes_read_back_after_a_reopen_on_compio() -> Result<(), Box<dyn st
         .join(format!("journal-compio-fs-{}", std::process::id()));
     let runtime = compio::runtime::Runtime::new()?;
     eprintln!("compio driver: {:?}", runtime.driver_type());
-    for (name, durability, direct_io) in [
-        ("ordered-direct", Durability::Ordered, DirectIo::Optional),
-        ("batched-direct", Durability::Batched, DirectIo::Optional),
-        ("ordered-buffered", Durability::Ordered, DirectIo::Disabled),
+    for (name, direct_io) in [
+        ("direct", DirectIo::Optional),
+        ("buffered", DirectIo::Disabled),
     ] {
         let dir = root.join(name);
         let dir = dir.to_str().ok_or("path is not UTF-8")?;
         let config = JournalConfig {
-            durability,
-            geometry: Geometry::small(),
             direct_io,
-            ..JournalConfig::default()
+            ..JournalConfig::small()
         };
         runtime.block_on(run(dir, config))?;
     }
