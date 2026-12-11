@@ -23,21 +23,44 @@ So most of their mechanisms are rejected. What is worth taking is three
 habits, not three mechanisms:
 
 1. **The index holds an address, the log holds the rest** (idea 1). Our
-   keydir holds 181 bytes per key because it keeps the whole identity of each
-   write. A keydir that keeps an address holds 24 bytes per key, measured
-   below, with no hash, no tag and no chain, because a position is already a
-   perfect key.
-2. **Scan the log by pages, not by records** (`core/log_scan.h`). Our open,
-   replay, merge and scrub read one entry per call, through whole blocks.
+   keydir holds 181 bytes per key: it keeps the whole identity of each
+   write, in a B-tree whose nodes are half empty. A keydir that keeps an
+   address holds 56 bytes per key in the same B-tree, and 24 in pages
+   indexed by position where positions are dense (measured below). It needs
+   no hash, no tag and no chain, because a position is already a perfect
+   key.
+2. **Scan the log by pages, not by records** (`core/log_scan.h`). Our
+   replay, merge and scrub, and the open for the last batch, read one entry
+   per call, through whole blocks.
 3. **Compact by scanning the oldest region and asking the index "is this
    record still the live one?"** (idea 4). Our merge asks the opposite
-   question: it walks the whole keydir once per input pair.
+   question: each call walks the whole keydir at least once.
 
 The ranked list is in [Proposed changes](#proposed-changes). None of the
-anomalies of FASTER and F2 can happen in our store today; each one is closed
-by the single owner (`&mut self`), not by a protocol. That is recorded in
-[Anomaly check](#anomaly-check), because the day the journal gets a second
-reader, three of them open again.
+anomalies of FASTER and F2 can happen in our store today. Three are closed
+by the single owner (`&mut self`), and the tombstone one by the rule that
+pairs are deleted oldest first. That is recorded in
+[Anomaly check](#anomaly-check), because the day the journal gets a reader
+beside the writer, false absence opens again.
+
+The review also found one fault in our recovery, by reading, not by a test:
+[a witnessed batch can be dropped in silence](#found-on-the-way-a-witnessed-batch-dropped-in-silence)
+under two faults.
+
+Words used below, as the crate docs define them (`lib.rs`):
+
+- **CTRL**: the paper *Protocol-Aware Recovery for Consensus-Based Storage*
+  (FAST '18); **CLSTORE** is its local store.
+- **Pair**: one data file and its hint file. **Fence**: the header of a pair
+  records where the pair before it ends.
+- **Witnessed**: a batch is witnessed when something other than its own
+  damaged parts proves it was durable (an intact hint of it, a later batch,
+  the next fence, the high-water mark).
+- **High-water mark**: the last batch the metainfo proves durable.
+- **Stamp**: the low 32 bits of the metainfo sequence number, written in
+  each entry header.
+- **The brief**: Pierre's task text for this review, which lists the eight
+  ideas, the anomalies and his first opinion ("prior") on each.
 
 ## Current state of our store
 
@@ -61,8 +84,10 @@ Layout: `format.rs:6-22`.
 - **Metainfo**: two copies in the `meta` file, 16 blocks apart. Caller bytes,
   floor, high-water mark (the last batch it proves durable), first pair kept
   (`format.rs:390-405`).
-- Every CRC is CRC32C. Entry and hint CRCs are seeded with a tag of the
-  journal id (`format.rs:121-123`). Each checksum covers the version field.
+- Every CRC is CRC32C. The entry header CRC and the hint CRC are seeded
+  with a tag of the journal id (`format.rs:121-123`); the payload CRC is
+  not. The file header and the metainfo carry the format version under
+  their CRC; entries and hint records carry no version.
 - Every batch starts on a fresh 4 KiB block in both files, so a commit never
   rewrites a sector that holds acknowledged data.
 
@@ -83,13 +108,12 @@ leaf with 6. So a key costs about 11/6 of its slot.
 
 `Journal::open` (`journal.rs:543-639`), `scan` (`recover.rs:320-423`).
 
-1. Sync each file and drop its cached pages, so the open reads the device
-   (`io.rs:185-188`).
-2. Choose the metainfo copy with the higher `seq`; rewrite the other.
-3. Delete pairs below the metainfo's first pair.
-4. For each pair, in order: read the **whole hint file** into memory
-   (`recover.rs:332`, one buffer, then one copy of it), and walk it batch by
-   batch. An entry is read only where its hint is damaged, and for every
+1. Choose the metainfo copy with the higher `seq`; rewrite the other.
+2. Delete pairs below the metainfo's first pair.
+3. Sync each file that is left and drop its cached pages, so the open reads
+   the device (`read_from_device`, `io.rs:41-44`).
+4. For each pair, in order: read the **whole hint file** into memory in one
+   read, then copy it (`recover.rs:332`), and walk it batch by batch. An entry is read only where its hint is damaged, and for every
    entry of the last batch of the last pair (`check_tail`,
    `recover.rs:427-445`).
 5. Start a new pair whose header fences the last one.
@@ -104,10 +128,11 @@ of the last batch is read with two reads of a whole block (`read_entry`,
 `Journal::merge(budget)` (`journal/merge.rs:63-138`).
 
 - **Trigger**: none. The caller calls it.
-- **Input**: always the oldest pairs. For each input pair, it filters the
-  whole keydir for the positions that point into that pair
+- **Input**: always the oldest pairs. For each input pair it visits, it
+  filters the whole keydir for the positions that point into that pair
   (`merge.rs:73-79`), sorts them by offset, and reads each with
-  `Journal::read` (one read call per entry, `merge.rs:91`).
+  `Journal::read` (one read call per entry, `merge.rs:91`). It stops
+  visiting pairs when the budget is reached (`merge.rs:87-90`).
 - **Output**: one ordinary batch in the active pair, whole or absent.
 - **Retire**: the commit writes a metainfo whose first pair is the oldest
   pair that still holds a live position, and whose high-water mark covers
@@ -134,9 +159,11 @@ A commit is two durable writes: the entries, then the hint records
 (`write_batch`, `journal.rs:1196-1290`). A batch that sets the metainfo or
 raises the floor adds two more. `commit` returns only after them. A crash
 loses nothing that was acknowledged, with one exception that the crate docs
-state: the last batch, when every hint of it is damaged and nothing else
-witnesses it, reads exactly like a torn commit and is dropped. A failed or
-dropped commit poisons the journal.
+state: the last batch, when every hint of it is damaged, one of its entries
+is damaged too, and nothing else witnesses it, reads exactly like a torn
+commit and is dropped whole (`recover.rs:390-403`). Its clears and its
+overwrites are undone with it. A failed or dropped commit poisons the
+journal.
 
 ### Concurrency
 
@@ -183,7 +210,7 @@ The brief against the code:
   previous address, 13 bits of checkpoint version, and the invalid, tombstone
   and final bits.
 - "8 bytes of RAM per live key" is an approximation. A hot bucket is 64 bytes
-  with 7 entries and an overflow pointer (`hash_bucket.h:321-323`), the table
+  with 7 entries and an overflow pointer (`hash_bucket.h:318-325`), the table
   is sized in buckets, and keys that share a bucket and a tag share one
   entry. The real number depends on the load.
 - The cold index `Grow` does throw "Not Implemented" (`cold_index.h:168-175`).
@@ -245,8 +272,9 @@ with no new structure.
 - The read check `header.ident == at.ident` (`journal.rs:979-983`) becomes
   "the position matches and the header CRC matches". A misdirected read that
   returns another valid entry of the same journal at the same position passes
-  with chance 2^-32. Keeping the batch number (8 more bytes) makes it exact
-  again.
+  with chance 2^-32. Keeping the batch number and the index in the batch
+  (10 more bytes) makes it exact again; the batch number alone does not,
+  because one batch may put the same position twice.
 
 **Verdict: adapt.** Slim the keydir entry. Do not hash, do not tag, do not
 chain. Whether the `Id` stays in memory is Pierre's call (question 1).
@@ -325,14 +353,14 @@ has measured.
 measure the copy rate of its own workload, and a merge trigger like
 bitcask's `needs_merge` or F2's budget can be written outside the journal.
 
-**Verdict: defer the split; adopt the statistics.** Pierre's prior was that
+**Verdict: defer the split; adopt the statistics.** The brief expected that
 this is one of the cheapest wins. For the consensus log it is not needed,
 and for a key-value use it is not cheap (question 4).
 
 ### 4. Lookup-based compaction and conditional insert
 
 **What it is.** `InternalCompactWithLookup` (`faster.h:3592`) scans only the
-oldest region with a page iterator (`faster.h:3613`, `log_scan.h:456`). For
+oldest region with a page iterator (`faster.h:3613`, `log_scan.h:455`). For
 each record, `InternalConditionalInsert` (`faster.h:4018`) appends it at the
 tail only if the index chain holds no newer record for the key between the
 record's address and the tail; if the chain changed under it, the copy is
@@ -347,21 +375,31 @@ else writes while `merge` holds `&mut self`.
 
 But our merge runs the scan the wrong way round. It does not scan the oldest
 pair; it scans the **keydir** for positions that point into the pair
-(`merge.rs:73-79`). That is a full walk of the keydir for each input pair of
-each call, whatever the budget. At 1 million keys a call with a small budget
-still visits 1 million entries, and a caller that merges in small steps pays
-it at every step. It also reads each entry with its own call (`merge.rs:91`).
+(`merge.rs:73-79`). Each call walks the whole keydir at least once, and once
+more for each pair it passes through, whatever the budget. At 1 million keys
+a call with a small budget still visits 1 million entries, and a caller that
+merges in small steps pays it at every step. It also reads each entry with
+its own call (`merge.rs:91`). (A first aid that costs one line: the keydir
+already counts the live positions of each pair, so a pair with none need not
+be walked.)
 
 **The fit.** Walk the hint file of the oldest pair, in order, with a cursor
 that survives between calls (the scrub already has one). For each put
 record, ask the keydir: does this position still point at this pair and this
 offset? If yes, copy it. That is bitcask's own merge (`out_of_date`) and the
-shape of F2's. The cost of a call becomes proportional to its budget. The
+shape of F2's. The cost of a call becomes proportional to the records it
+passes, live and dead, and is bounded by one pair. The
 hint record carries the `Id`, so the merge does not need the keydir to hold
 it, which makes idea 1 easier. The data is read in runs (see change 1).
 
-**What it weakens.** Nothing. A damaged hint record in the input falls back
-to the entry header, as the open does.
+**What it weakens.** No property, but one case needs care. The walk finds
+each entry by adding up the lengths before it, as the open does
+(`recover.rs:273-313`). A damaged hint record falls back to the entry
+header. When a hint and its entry are both damaged in a sealed pair, the
+walk cannot place the rest of that batch; today's merge can, because it
+takes offsets from the keydir. Nothing is lost (the pair stays while a
+position points into it), but the new merge must fall back to the keydir
+for that batch, or it stalls.
 
 **Verdict: adopt the structure, reject the conditional insert.**
 
@@ -369,7 +407,7 @@ to the entry header, as the open does.
 
 **What it is.** The log has a stable region on disk, a read-only region in
 memory and a mutable region in memory where a record is updated in place
-(`persistent_memory_malloc.h:256-261`: `read_only_address`,
+(`persistent_memory_malloc.h:664-673`: `read_only_address`,
 `safe_read_only_address`, `head_address`, `flushed_until_address`).
 Durability is what the last checkpoint holds.
 
@@ -416,8 +454,11 @@ left to take is small:
 
 - read the last batch's entries in one read, not two per entry;
 - read a hint file in bounded pieces, not whole and then copied
-  (`recover.rs:332`): a data file of small entries up to 16 GiB can have a
-  hint file of several GiB, and the open holds it twice.
+  (`recover.rs:332`). The open holds the largest hint file once, twice
+  during the copy, plus one `u64` per record (`recover.rs:119-128`). At the
+  default file size (64 MiB) that is small. At the largest allowed
+  (`MAX_FILE_SIZE`, 16 GiB) a hint file of small entries can be about as
+  large as its data file.
 
 **Verdict: defer the snapshot; adopt the two fixes.** Reopen if a real
 journal opens in more than a second (question 5).
@@ -456,8 +497,15 @@ contention.
 |---|---|
 | Lost update in the fuzzy region | Cannot happen |
 | An old version overwrites a newer one during compaction | Cannot happen |
-| False absence: a reader holds a location while merge retires the file | Cannot happen today; opens with a second reader |
+| False absence: a reader holds a location while merge retires the file | Cannot happen today; opens with a reader beside the writer |
 | A tombstone dropped too early | Cannot happen |
+
+One carve-out holds for the whole table. It is not a merge anomaly, but it
+has the same effect: when the open drops the last batch as torn (the
+exception under [Durability](#durability), and the fault
+[found on the way](#found-on-the-way-a-witnessed-batch-dropped-in-silence)),
+the clears of that batch are undone and the older version of each position
+it overwrote is live again.
 
 **Lost update in the fuzzy region.** Cannot happen because no record is ever
 updated in place and there is one writer. An overwrite is a new entry; the
@@ -499,7 +547,9 @@ merge by "the pair with the most dead bytes" is not possible without
 carrying tombstones (idea 3). The second is detected, not prevented: a
 header that names a deleted pair the metainfo still keeps refuses the open
 (`journal.rs:727-734`), and an entry stamped later than the metainfo is
-`MetaUpdateLost`.
+`MetaUpdateLost`. The stamp check is narrow: it runs only on the entries the
+open reads, which are the last batch and the entries whose hint is damaged
+(`recover.rs:295`, `439`).
 
 One window is open by design and worth knowing: a merge reads an entry,
 checks its CRCs, and the commit computes new CRCs from the bytes in memory
@@ -507,16 +557,45 @@ checks its CRCs, and the commit computes new CRCs from the bytes in memory
 checksum. A first write has the same window in the caller's buffer. Carrying
 the original payload CRC through the copy would close it for merges.
 
+## Found on the way: a witnessed batch dropped in silence
+
+Found by reading `recover.rs`, by the fresh-context reviewer of this file,
+and checked again by reading. **It is not reproduced by a test.**
+
+The crate docs say that one intact hint record of a batch witnesses the
+batch, and that a witnessed batch with a hint and its entry both damaged is
+`OpenError::DoubleFault`. The scan does less:
+
+- `batch_size` looks for a valid hint of the batch only in its **first** hint
+  block, 64 records (`recover.rs:225-232`), then in its first entry header.
+- `Hints::later_than` sees only records of a **later** batch
+  (`recover.rs:150-153`).
+
+So take the last batch of the log, with more than 64 writes and no metainfo
+update after it. Damage its first hint block (one 4 KiB sector) and its
+first entry header. Hint records 64 and up are intact, so the batch is
+witnessed. But the scan finds no size for it, no later batch and no
+high-water mark at or above it, and it stops there (`recover.rs:350-363`):
+the batch is taken for the end of the log and dropped, and
+`Recovery::torn` stays false. That is two faults on one batch, so the
+honest answer is to refuse the open, not to lose an acknowledged batch in
+silence. The cure is small: look for a valid hint of the batch in every
+hint block up to the end of the file before the scan decides that nothing
+names it.
+
 ## Proposed changes
 
-Ranked by benefit over cost. None is started.
+Ranked by benefit over cost. None is started. Before the list, one fix that
+is not an improvement: the fault of the section above (small, and it needs a
+test that aims at the first hint block and the first entry header of a large
+last batch).
 
 | # | Change | From | Gain | Effort | Risk |
 |---|---|---|---|---|---|
 | 1 | Read entries in runs: the last batch at open, `replay`, the merge input, the scrub | `log_scan.h` (pages, not records) | Open reads 128 KiB, not 8 MiB, for a full last batch; replay and merge of small entries read each block once, not once per entry | small | low: same checks on the same bytes |
-| 2 | Merge walks the oldest pair's hint file with a cursor, and asks the keydir if each record is live | idea 4; bitcask `out_of_date` | A call costs its budget, not the size of the keydir | medium | low: same output batch, same retire rule |
+| 2 | Merge walks the oldest pair's hint file with a cursor, and asks the keydir if each record is live | idea 4; bitcask `out_of_date` | A call costs the records it passes, not the size of the keydir | medium | low to medium: same output batch, same retire rule; needs the keydir as a fallback for a batch with a double fault |
 | 3 | Slim keydir entry, in the same `BTreeMap` | idea 1 | 181 to 56 B per key (100 if the `Id` stays) | medium | medium: `state()` and the damaged read path change; oracle to update |
-| 4 | Read hint files in bounded pieces at open | idea 6 | Open memory no longer twice the largest hint file | small | low |
+| 4 | Read hint files in bounded pieces at open | idea 6 | Open memory no longer grows with the largest hint file | small | low |
 | 5 | Per-pair live and total bytes in a public report | idea 3; bitcask `needs_merge`; `f2.h:797` | The caller can decide when to merge and can measure the copy rate | small | low |
 | 6 | Keydir in pages of positions for dense runs | idea 1 | 56 to 24 B per key (100 to 48 with the `Id`) | medium | medium: two representations, or a rule for sparse journals |
 | 7 | Carry the payload CRC through a merge copy | anomaly check | Closes the RAM window of a merge | small | low |
@@ -542,8 +621,8 @@ to 67 ms (two new files, a directory sync). It is one commit in
    yes, the keydir keeps it (100 or 48 bytes per key). If a read of the hint
    record is acceptable, it goes (56 or 24).
 2. **Is a check by position and header CRC enough for a read**, or must the
-   keydir keep the batch number so that the check stays exact (8 more bytes
-   per key)?
+   keydir keep the batch number and the index so that the check stays exact
+   (10 more bytes per key)?
 3. **How many live positions does one role's journal hold between its floor
    and its tail, and how many journals does one process open?** That decides
    whether changes 3 and 6 are worth their risk now.
@@ -640,6 +719,9 @@ fn main() {
     println!("pages of 256 by position, bytes/key: WithId {:.1}  Slim {:.1}", pages(n, with_id), pages(n, slim));
 }
 ```
+
+The pages hold `Option<slot>`, which costs 4 bytes per slot; a reserved
+value for "empty" would bring the pages to 20 and 44 bytes per key.
 
 The pair number is 32 bits here and 64 on disk: a journal that opens once a
 second reaches 2^32 pairs after 136 years, and the keydir can hold the number
