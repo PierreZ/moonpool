@@ -1,0 +1,895 @@
+//! The journal on the simulator's storage: positions in any order, reopen,
+//! rolls, the floor and tombstones, every row of the recovery table, the
+//! metainfo copies, and crash loops under two fault models.
+
+use std::future::Future;
+use std::net::IpAddr;
+
+use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
+use moonpool_journal::{
+    Batch, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, OpenError,
+    ReadError, Recovery, State,
+};
+use moonpool_sim::{SimStorageProvider, SimWorld, StorageConfiguration, WritebackErrorReporting};
+
+mod support;
+use support::{CrashModel, crash_loop, cut_after};
+
+pub(crate) const DIR: &str = "wal";
+pub(crate) const JOURNAL: JournalId = JournalId(0x00C0_FFEE);
+
+pub(crate) fn ip() -> IpAddr {
+    "10.0.0.1".parse().expect("valid IP")
+}
+
+pub(crate) fn config() -> JournalConfig {
+    JournalConfig::small()
+}
+
+pub(crate) fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime")
+}
+
+fn sim(seed: u64) -> SimWorld {
+    let mut sim = SimWorld::new_with_seed(seed);
+    sim.set_storage_config(StorageConfiguration::fast_local());
+    sim
+}
+
+/// Run `f` against `sim`'s storage, stepping the world until it finishes.
+pub(crate) async fn run<F, Fut, T>(sim: &mut SimWorld, f: F) -> T
+where
+    F: FnOnce(SimStorageProvider) -> Fut,
+    Fut: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let handle = tokio::spawn(f(sim.storage_provider(ip())));
+    while !handle.is_finished() {
+        while sim.pending_event_count() > 0 {
+            sim.step();
+        }
+        tokio::task::yield_now().await;
+    }
+    handle.await.expect("task panicked")
+}
+
+/// An id every byte of which depends on `position` and `version`.
+pub(crate) fn id(position: u64, version: u64) -> Id {
+    let mut id = [0; ID_SIZE];
+    id[..8].copy_from_slice(&position.to_le_bytes());
+    id[8..16].copy_from_slice(&version.to_le_bytes());
+    id[16..].copy_from_slice(&(position ^ version.rotate_left(17)).to_le_bytes());
+    id
+}
+
+pub(crate) fn payload(position: u64, version: u64, len: usize) -> Vec<u8> {
+    let seed = position.wrapping_mul(31) ^ version.wrapping_mul(131);
+    (0..len)
+        .map(|at| (seed.wrapping_add(at as u64) % 251) as u8)
+        .collect()
+}
+
+type J = Journal<SimStorageProvider>;
+
+async fn create(sim: &mut SimWorld) -> J {
+    run(sim, move |provider| async move {
+        Journal::create(provider, DIR, JOURNAL, config(), b"born").await
+    })
+    .await
+    .expect("create")
+}
+
+async fn reopen(sim: &mut SimWorld) -> Result<(J, Recovery), OpenError> {
+    run(sim, move |provider| async move {
+        Journal::open(provider, DIR, JOURNAL, config()).await
+    })
+    .await
+    .map(|found| found.expect("a journal is there"))
+}
+
+/// Commit one batch of puts `(position, version, len)`.
+async fn put(sim: &mut SimWorld, journal: J, puts: &[(u64, u64, usize)]) -> J {
+    let mut batch = Batch::new();
+    for &(position, version, len) in puts {
+        batch.put(
+            position,
+            id(position, version),
+            payload(position, version, len),
+        );
+    }
+    commit(sim, journal, batch).await.expect("commit")
+}
+
+async fn commit(sim: &mut SimWorld, mut journal: J, batch: Batch) -> Result<J, CommitError> {
+    run(sim, move |_| async move {
+        journal.commit(batch).await.map(|()| journal)
+    })
+    .await
+}
+
+async fn read(sim: &mut SimWorld, journal: J, position: u64) -> (J, Result<Vec<u8>, ReadError>) {
+    run(sim, move |_| async move {
+        let read = journal.read(position).await.map(|entry| entry.payload);
+        (journal, read)
+    })
+    .await
+}
+
+/// Flip one bit of `path` at `offset`: bit rot at an exact spot.
+async fn flip(sim: &mut SimWorld, path: String, offset: u64) {
+    run(sim, |provider| async move {
+        let file = provider.open(&path, OpenOptions::read_write()).await?;
+        let mut byte = [0u8; 1];
+        file.read_at(offset, &mut byte).await?;
+        byte[0] ^= 0x10;
+        file.write_at(offset, &byte).await?;
+        file.sync_all().await
+    })
+    .await
+    .expect("flip a bit");
+}
+
+/// Zero `len` bytes of `path` at `offset`: a write that never landed.
+async fn zero(sim: &mut SimWorld, path: String, offset: u64, len: u64) {
+    run(sim, move |provider| async move {
+        let file = provider.open(&path, OpenOptions::read_write()).await?;
+        file.write_at(offset, &vec![0; usize::try_from(len).expect("small")])
+            .await?;
+        file.sync_all().await
+    })
+    .await
+    .expect("zero a range");
+}
+
+async fn names(sim: &mut SimWorld) -> Vec<String> {
+    let mut names = run(sim, |provider| async move { provider.list_dir(DIR).await })
+        .await
+        .expect("list");
+    names.sort();
+    names
+}
+
+/// A byte of `position`'s hint record, and a byte of its payload.
+fn spots(journal: &J, position: u64) -> ((String, u64), (String, u64)) {
+    let layout = journal.layout(position).expect("a live position");
+    assert_eq!(layout.record.stripe, Some(position));
+    (
+        (layout.record.path, layout.record.bytes.start + 30),
+        (layout.entry.path, layout.entry.bytes.end - 1),
+    )
+}
+
+/// A byte of `position`'s entry header: damage there leaves nothing of the
+/// entry, where a payload byte leaves its header.
+fn header_spot(journal: &J, position: u64) -> (String, u64) {
+    let layout = journal.layout(position).expect("a live position");
+    (layout.entry.path, layout.entry.bytes.start + 30)
+}
+
+/// A journal with five batches of one put each, at positions 1 to 5, each
+/// payload 100 bytes, closed and reopened: the five batches are in a sealed
+/// pair, and the reopen started a new one.
+async fn five(sim: &mut SimWorld) -> J {
+    let mut journal = create(sim).await;
+    for position in 1..=5 {
+        journal = put(sim, journal, &[(position, 1, 100)]).await;
+    }
+    journal
+}
+
+#[test]
+fn positions_in_any_order_survive_reopen() {
+    runtime().block_on(async {
+        let mut sim = sim(1);
+        let journal = create(&mut sim).await;
+        // A lagging writer: high positions first, gaps, then old ones, then
+        // an overwrite.
+        let journal = put(&mut sim, journal, &[(40, 1, 100), (3, 1, 10)]).await;
+        let journal = put(&mut sim, journal, &[(7, 1, 0), (1, 1, 3000)]).await;
+        let journal = put(&mut sim, journal, &[(3, 2, 55)]).await;
+        drop(journal);
+        let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(recovery.last_batch, 3);
+        assert!(recovery.corrupt.is_empty() && !recovery.torn && recovery.rebuilt == 0);
+        let positions: Vec<u64> = journal.positions().map(|(p, _)| p).collect();
+        assert_eq!(positions, vec![1, 3, 7, 40]);
+        assert_eq!(journal.meta(), b"born");
+        let mut journal = journal;
+        for (position, version, len) in [(1, 1, 3000), (3, 2, 55), (7, 1, 0), (40, 1, 100)] {
+            let (back, bytes) = read(&mut sim, journal, position).await;
+            journal = back;
+            assert_eq!(bytes.expect("intact"), payload(position, version, len));
+            assert_eq!(
+                journal.state(position),
+                State::Live {
+                    id: id(position, version),
+                    len: u32::try_from(len).expect("small"),
+                }
+            );
+        }
+    });
+}
+
+#[test]
+fn an_empty_directory_holds_no_journal_and_create_refuses_an_existing_one() {
+    runtime().block_on(async {
+        let mut sim = sim(2);
+        let none = run(&mut sim, |provider| async move {
+            Journal::open(provider, DIR, JOURNAL, config())
+                .await
+                .map(|found| found.is_none())
+        })
+        .await;
+        assert!(none.expect("open"), "no journal yet");
+        drop(create(&mut sim).await);
+        let again = run(&mut sim, |provider| async move {
+            Journal::create(provider, DIR, JOURNAL, config(), b"")
+                .await
+                .map(drop)
+        })
+        .await;
+        assert!(matches!(again, Err(OpenError::AlreadyExists)), "{again:?}");
+        let wrong = run(&mut sim, |provider| async move {
+            Journal::open(provider, DIR, JournalId(7), config())
+                .await
+                .map(drop)
+        })
+        .await;
+        assert!(
+            matches!(wrong, Err(OpenError::WrongJournal { .. })),
+            "{wrong:?}"
+        );
+    });
+}
+
+#[test]
+fn each_open_starts_a_new_pair_and_a_big_log_rolls() {
+    runtime().block_on(async {
+        let mut sim = sim(3);
+        let mut journal = create(&mut sim).await;
+        assert_eq!(journal.pairs(), vec![1]);
+        // 40 batches of 3000 bytes pass the 64 KiB limit about once a
+        // twentieth of the way.
+        for version in 1..=40 {
+            journal = put(&mut sim, journal, &[(version, version, 3000)]).await;
+        }
+        let rolled = journal.pairs().len();
+        assert!(rolled > 1, "the log rolled: {:?}", journal.pairs());
+        drop(journal);
+        let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(journal.pairs().len(), rolled + 1, "the open started a pair");
+        assert_eq!(recovery.last_batch, 40);
+        let mut journal = journal;
+        for version in 1..=40 {
+            let (back, bytes) = read(&mut sim, journal, version).await;
+            journal = back;
+            assert_eq!(bytes.expect("intact"), payload(version, version, 3000));
+        }
+        // An open with no commit after it leaves an empty pair; the next
+        // open fences it as well.
+        drop(journal);
+        let (journal, _) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(journal.pairs().len(), rolled + 2);
+        assert_eq!(journal.last_batch(), 40);
+    });
+}
+
+#[test]
+fn the_floor_and_tombstones_free_the_oldest_pairs_without_resurrection() {
+    runtime().block_on(async {
+        let mut sim = sim(4);
+        let mut journal = create(&mut sim).await;
+        for version in 1..=30 {
+            journal = put(&mut sim, journal, &[(version, version, 3000)]).await;
+        }
+        // A tombstone in a later pair clears a put of the first pair.
+        let mut batch = Batch::new();
+        batch.clear(25..27);
+        journal = commit(&mut sim, journal, batch).await.expect("clear");
+        assert_eq!(journal.state(25), State::Empty);
+        let before = names(&mut sim).await.len();
+        // A floor raise frees every pair before the oldest live position.
+        let mut batch = Batch::new();
+        batch.truncate_prefix(24);
+        journal = commit(&mut sim, journal, batch).await.expect("floor");
+        let after = names(&mut sim).await;
+        assert!(after.len() < before, "pairs were deleted: {after:?}");
+        assert!(!after.contains(&"00000000000000000001.data".to_string()));
+        drop(journal);
+        let (journal, _) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(journal.floor(), 24);
+        let positions: Vec<u64> = journal.positions().map(|(p, _)| p).collect();
+        assert_eq!(positions, vec![24, 27, 28, 29, 30], "nothing came back");
+        let below = commit(&mut sim, journal, {
+            let mut batch = Batch::new();
+            batch.put(3, id(3, 9), b"x".to_vec());
+            batch
+        })
+        .await;
+        assert!(
+            matches!(
+                below,
+                Err(CommitError::BelowFloor {
+                    position: 3,
+                    floor: 24
+                })
+            ),
+            "{below:?}"
+        );
+    });
+}
+
+#[test]
+fn a_damaged_hint_record_is_rebuilt_from_its_intact_entry() {
+    runtime().block_on(async {
+        let mut sim = sim(5);
+        let journal = five(&mut sim).await;
+        let ((hint, at), _) = spots(&journal, 3);
+        drop(journal);
+        flip(&mut sim, hint, at).await;
+        let (journal, recovery) = reopen(&mut sim).await.expect("one fault never refuses");
+        assert_eq!(recovery.rebuilt, 1);
+        assert_eq!(recovery.corrupt, Vec::new());
+        let (_, bytes) = read(&mut sim, journal, 3).await;
+        assert_eq!(bytes.expect("intact"), payload(3, 1, 100));
+    });
+}
+
+#[test]
+fn a_damaged_entry_under_an_intact_hint_is_reported_by_identity_never_dropped() {
+    runtime().block_on(async {
+        let mut sim = sim(6);
+        let journal = five(&mut sim).await;
+        let (_, (entry, at)) = spots(&journal, 2);
+        drop(journal);
+        flip(&mut sim, entry, at).await;
+        // Before the last batch, the open trusts the hint; the read finds
+        // the damage and names the entry.
+        let (journal, _) = reopen(&mut sim).await.expect("reopen");
+        assert!(matches!(journal.state(2), State::Live { .. }));
+        let (journal, bytes) = read(&mut sim, journal, 2).await;
+        assert!(
+            matches!(bytes, Err(ReadError::Damaged { position: 2, id }) if id == id_of(2)),
+            "{bytes:?}"
+        );
+        let replay = run(&mut sim, move |_| async move { journal.replay(..).await })
+            .await
+            .expect("replay");
+        let damaged: Vec<u64> = replay
+            .iter()
+            .filter(|(_, read)| read.is_err())
+            .map(|(p, _)| *p)
+            .collect();
+        assert_eq!(
+            damaged,
+            vec![2],
+            "the replay answers what each read answers"
+        );
+    });
+}
+
+fn id_of(position: u64) -> Id {
+    id(position, 1)
+}
+
+#[test]
+fn a_damaged_entry_in_the_last_batch_with_an_intact_hint_is_corrupt() {
+    runtime().block_on(async {
+        let mut sim = sim(7);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100)]).await;
+        let (_, (entry, at)) = spots(&journal, 2);
+        drop(journal);
+        flip(&mut sim, entry, at).await;
+        let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(recovery.corrupt, vec![(2, id_of(2))]);
+        assert_eq!(journal.state(2), State::Corrupt { id: id_of(2) });
+        assert!(matches!(journal.state(1), State::Live { .. }));
+        // It stays corrupt across opens until the caller writes it again.
+        drop(journal);
+        // Sealed now: the open trusts its hint and the read finds the
+        // damage again.
+        let (journal, _) = reopen(&mut sim).await.expect("reopen");
+        let (journal, bytes) = read(&mut sim, journal, 2).await;
+        assert!(
+            matches!(bytes, Err(ReadError::Damaged { position: 2, .. })),
+            "{bytes:?}"
+        );
+        let journal = put(&mut sim, journal, &[(2, 2, 10)]).await;
+        assert!(matches!(journal.state(2), State::Live { .. }));
+    });
+}
+
+#[test]
+fn a_damaged_hint_and_entry_before_the_last_batch_refuse_to_open() {
+    runtime().block_on(async {
+        let mut sim = sim(8);
+        let journal = five(&mut sim).await;
+        let ((hint, hint_at), _) = spots(&journal, 3);
+        let (entry, entry_at) = header_spot(&journal, 3);
+        drop(journal);
+        flip(&mut sim, hint, hint_at).await;
+        flip(&mut sim, entry, entry_at).await;
+        let opened = reopen(&mut sim).await;
+        assert!(
+            matches!(opened, Err(OpenError::DoubleFault { batch: 3, index: 0 })),
+            "{opened:?}"
+        );
+    });
+}
+
+#[test]
+fn a_damaged_hint_and_payload_under_an_intact_header_are_corruption() {
+    runtime().block_on(async {
+        let mut sim = sim(9);
+        let journal = five(&mut sim).await;
+        let ((hint, hint_at), (entry, entry_at)) = spots(&journal, 3);
+        drop(journal);
+        flip(&mut sim, hint, hint_at).await;
+        flip(&mut sim, entry, entry_at).await;
+        let (journal, recovery) = reopen(&mut sim).await.expect("the header names the entry");
+        assert_eq!(recovery.corrupt, vec![(3, id_of(3))]);
+        assert_eq!(journal.state(3), State::Corrupt { id: id_of(3) });
+    });
+}
+
+/// The last batch, its hint block lost (zeros, as a crash before the hint
+/// write leaves it): the entries alone decide.
+async fn last_batch_without_hints(sim: &mut SimWorld, tear_entry: bool, witnessed: bool) -> J {
+    let journal = create(sim).await;
+    let journal = put(sim, journal, &[(1, 1, 100)]).await;
+    let mut batch = Batch::new();
+    batch
+        .put(2, id(2, 1), payload(2, 1, 100))
+        .put(3, id(3, 1), payload(3, 1, 100));
+    if witnessed {
+        batch.set_meta("witness");
+    }
+    let journal = commit(sim, journal, batch).await.expect("commit");
+    let layout = journal.layout(2).expect("live");
+    let (entry, entry_at) = header_spot(&journal, 3);
+    drop(journal);
+    zero(sim, layout.record.path, layout.record.bytes.start, 4096).await;
+    if tear_entry {
+        flip(sim, entry, entry_at).await;
+    }
+    let (journal, _) = reopen(sim).await.expect("reopen");
+    journal
+}
+
+#[test]
+fn a_last_batch_with_whole_entries_and_no_hints_is_kept_and_its_hints_written_back() {
+    runtime().block_on(async {
+        let mut sim = sim(10);
+        let journal = last_batch_without_hints(&mut sim, false, false).await;
+        assert!(matches!(journal.state(2), State::Live { .. }));
+        assert!(matches!(journal.state(3), State::Live { .. }));
+        // The hints are back on disk: a fault on an entry now is one fault.
+        let (_, (entry, at)) = spots(&journal, 2);
+        drop(journal);
+        flip(&mut sim, entry, at).await;
+        let (journal, recovery) = reopen(&mut sim).await.expect("one fault");
+        assert!(!recovery.torn);
+        let (_, bytes) = read(&mut sim, journal, 2).await;
+        assert!(
+            matches!(bytes, Err(ReadError::Damaged { position: 2, .. })),
+            "{bytes:?}"
+        );
+    });
+}
+
+#[test]
+fn a_torn_last_batch_is_dropped_whole() {
+    runtime().block_on(async {
+        let mut sim = sim(11);
+        let journal = last_batch_without_hints(&mut sim, true, false).await;
+        assert_eq!(journal.state(2), State::Empty, "no part of a torn batch");
+        assert_eq!(journal.state(3), State::Empty);
+        assert!(matches!(journal.state(1), State::Live { .. }));
+        assert_eq!(journal.last_batch(), 1);
+        // The next batch takes the dropped number; the fence keeps the
+        // torn bytes out of every later open.
+        let journal = put(&mut sim, journal, &[(4, 1, 10)]).await;
+        assert_eq!(journal.last_batch(), 2);
+        drop(journal);
+        let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert!(
+            !recovery.torn,
+            "the tail was judged once, by the open that fenced it"
+        );
+        let positions: Vec<u64> = journal.positions().map(|(p, _)| p).collect();
+        assert_eq!(positions, vec![1, 4]);
+    });
+}
+
+#[test]
+fn a_witnessed_last_batch_with_two_faults_refuses_to_open() {
+    runtime().block_on(async {
+        let mut sim = sim(12);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+        let mut batch = Batch::new();
+        batch
+            .put(2, id(2, 1), payload(2, 1, 100))
+            .set_meta("witness");
+        let journal = commit(&mut sim, journal, batch).await.expect("commit");
+        let ((hint, hint_at), _) = spots(&journal, 2);
+        let (entry, entry_at) = header_spot(&journal, 2);
+        drop(journal);
+        flip(&mut sim, hint, hint_at).await;
+        flip(&mut sim, entry, entry_at).await;
+        let opened = reopen(&mut sim).await;
+        assert!(
+            matches!(
+                opened,
+                Err(OpenError::DoubleFault { batch: 2, .. } | OpenError::LostBatch { batch: 2 })
+            ),
+            "the metainfo proves the batch durable: {opened:?}"
+        );
+    });
+}
+
+#[test]
+fn a_lost_batch_in_the_middle_is_refused_not_read_as_the_end() {
+    runtime().block_on(async {
+        let mut sim = sim(13);
+        let journal = create(&mut sim).await;
+        let mut journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+        for position in 2..=4 {
+            journal = put(&mut sim, journal, &[(position, 1, 100)]).await;
+        }
+        // Batch 2 is in the middle of the active pair: no fence names it.
+        let layout = journal.layout(2).expect("live");
+        drop(journal);
+        zero(&mut sim, layout.record.path, layout.record.bytes.start, 64).await;
+        zero(&mut sim, layout.entry.path, layout.entry.bytes.start, 64).await;
+        let opened = reopen(&mut sim).await;
+        assert!(
+            matches!(
+                opened,
+                Err(OpenError::DoubleFault { batch: 2, .. } | OpenError::LostBatch { batch: 2 })
+            ),
+            "{opened:?}"
+        );
+    });
+}
+
+#[test]
+fn a_missing_pair_is_refused() {
+    runtime().block_on(async {
+        let mut sim = sim(14);
+        let mut journal = create(&mut sim).await;
+        for version in 1..=60 {
+            journal = put(&mut sim, journal, &[(version, version, 3000)]).await;
+        }
+        assert!(journal.pairs().len() > 2);
+        let middle = journal.pairs()[1];
+        drop(journal);
+        run(&mut sim, move |provider| async move {
+            provider.delete(&format!("{DIR}/{middle:020}.hint")).await?;
+            provider.delete(&format!("{DIR}/{middle:020}.data")).await
+        })
+        .await
+        .expect("delete");
+        let opened = reopen(&mut sim).await;
+        assert!(
+            matches!(opened, Err(OpenError::BadFile { .. })),
+            "{opened:?}"
+        );
+    });
+}
+
+#[test]
+fn one_damaged_header_copy_is_served_by_its_twin() {
+    runtime().block_on(async {
+        let mut sim = sim(15);
+        let journal = five(&mut sim).await;
+        drop(journal);
+        flip(&mut sim, format!("{DIR}/00000000000000000001.data"), 40).await;
+        let (journal, recovery) = reopen(&mut sim).await.expect("the hint file's copy");
+        assert_eq!(recovery.headers_damaged, 1);
+        assert_eq!(journal.positions().count(), 5);
+        drop(journal);
+        flip(&mut sim, format!("{DIR}/00000000000000000001.hint"), 40).await;
+        let opened = reopen(&mut sim).await;
+        assert!(
+            matches!(opened, Err(OpenError::BadFile { .. })),
+            "{opened:?}"
+        );
+    });
+}
+
+#[test]
+fn metainfo_survives_either_copy_and_refuses_losing_both() {
+    runtime().block_on(async {
+        let mut sim = sim(16);
+        let journal = create(&mut sim).await;
+        let mut batch = Batch::new();
+        batch.set_meta("vote=3");
+        drop(commit(&mut sim, journal, batch).await.expect("commit"));
+        flip(&mut sim, format!("{DIR}/meta"), 100).await;
+        let (journal, recovery) = reopen(&mut sim).await.expect("copy B");
+        assert!(recovery.meta_repaired);
+        assert_eq!(journal.meta(), b"vote=3");
+        drop(journal);
+        flip(&mut sim, format!("{DIR}/meta"), 100).await;
+        flip(&mut sim, format!("{DIR}/meta"), 16 * 4096 + 100).await;
+        let opened = reopen(&mut sim).await;
+        assert!(matches!(opened, Err(OpenError::MetaLost)), "{opened:?}");
+    });
+}
+
+#[test]
+fn a_metainfo_that_lost_an_update_is_refused() {
+    runtime().block_on(async {
+        let mut sim = sim(17);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &[(1, 1, 10)]).await;
+        let image = run(&mut sim, |provider| async move {
+            let file = provider
+                .open(&format!("{DIR}/meta"), OpenOptions::read_only())
+                .await?;
+            let mut image = vec![0; 17 * 4096];
+            file.read_at(0, &mut image).await?;
+            Ok::<_, std::io::Error>(image)
+        })
+        .await
+        .expect("read meta");
+        let mut batch = Batch::new();
+        batch.put(2, id(2, 1), b"x".to_vec()).set_meta("vote=4");
+        let journal = commit(&mut sim, journal, batch).await.expect("commit");
+        // A batch written under the new metainfo.
+        let journal = put(&mut sim, journal, &[(3, 1, 10)]).await;
+        drop(journal);
+        // Both copies go back: two lost updates.
+        run(&mut sim, move |provider| async move {
+            let file = provider
+                .open(&format!("{DIR}/meta"), OpenOptions::read_write())
+                .await?;
+            file.write_at(0, &image).await?;
+            file.sync_all().await
+        })
+        .await
+        .expect("roll back");
+        let opened = reopen(&mut sim).await;
+        assert!(
+            matches!(
+                opened,
+                Err(OpenError::MetaUpdateLost { .. } | OpenError::LostBatch { .. })
+            ),
+            "{opened:?}"
+        );
+    });
+}
+
+#[test]
+fn a_pair_without_metainfo_is_a_lost_journal_not_an_empty_one() {
+    runtime().block_on(async {
+        let mut sim = sim(18);
+        drop(five(&mut sim).await);
+        run(&mut sim, |provider| async move {
+            provider.delete(&format!("{DIR}/meta")).await
+        })
+        .await
+        .expect("delete");
+        let opened = reopen_raw(&mut sim).await;
+        assert!(matches!(opened, Err(OpenError::MetaLost)), "{opened:?}");
+    });
+}
+
+async fn reopen_raw(sim: &mut SimWorld) -> Result<Option<(J, Recovery)>, OpenError> {
+    run(sim, move |provider| async move {
+        Journal::open(provider, DIR, JOURNAL, config()).await
+    })
+    .await
+}
+
+#[test]
+fn a_pair_a_crash_left_half_created_is_deleted() {
+    runtime().block_on(async {
+        let mut sim = sim(19);
+        drop(five(&mut sim).await);
+        // The newest pair as a crash between its two files leaves it.
+        let (journal, _) = reopen(&mut sim).await.expect("reopen");
+        let newest = *journal.pairs().last().expect("a pair");
+        drop(journal);
+        run(&mut sim, move |provider| async move {
+            provider.delete(&format!("{DIR}/{newest:020}.hint")).await
+        })
+        .await
+        .expect("delete");
+        let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(recovery.files_removed, 1);
+        assert_eq!(journal.positions().count(), 5);
+    });
+}
+
+#[test]
+fn a_journal_of_another_format_version_is_unsupported() {
+    runtime().block_on(async {
+        let mut sim = sim(20);
+        drop(create(&mut sim).await);
+        // Rewrite copy A of the metainfo as version 6, intact.
+        run(&mut sim, |provider| async move {
+            let file = provider
+                .open(&format!("{DIR}/meta"), OpenOptions::read_write())
+                .await?;
+            let mut block = vec![0; 4096];
+            file.read_at(0, &mut block).await?;
+            block[4] = 6;
+            let sum = crc32c::crc32c(&block[..4092]);
+            block[4092..].copy_from_slice(&sum.to_le_bytes());
+            file.write_at(0, &block).await?;
+            file.write_at(16 * 4096, &{
+                let mut b = block.clone();
+                b[6] = 1;
+                let sum = crc32c::crc32c(&b[..4092]);
+                b[4092..].copy_from_slice(&sum.to_le_bytes());
+                b
+            })
+            .await?;
+            file.sync_all().await
+        })
+        .await
+        .expect("rewrite");
+        let opened = reopen_raw(&mut sim).await;
+        assert!(
+            matches!(opened, Err(OpenError::UnsupportedVersion { found: 6, .. })),
+            "{opened:?}"
+        );
+    });
+}
+
+#[test]
+fn a_dropped_commit_poisons_the_journal() {
+    runtime().block_on(async {
+        let mut sim = sim(21);
+        let journal = create(&mut sim).await;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = tokio::spawn(async move {
+            let mut journal = journal;
+            let mut batch = Batch::new();
+            batch.put(1, id(1, 1), vec![7; 3000]);
+            let commit = journal.commit(batch);
+            // Dropped at its first await.
+            let mut commit = Box::pin(commit);
+            let _ = futures::poll!(commit.as_mut());
+            drop(commit);
+            sender.send(journal).expect("send");
+        });
+        cut_after(&mut sim, handle, 1000).await;
+        let mut journal = receiver.recv().expect("the journal");
+        let again = run(&mut sim, move |_| async move {
+            journal.commit(Batch::new()).await
+        })
+        .await;
+        assert!(matches!(again, Err(CommitError::Poisoned)), "{again:?}");
+    });
+}
+
+/// What a failed commit tries to write: a batch at position 2 (a `len`-byte
+/// payload), or only a new metainfo.
+#[derive(Clone, Copy, Debug)]
+enum Failing {
+    Batch(usize),
+    Meta,
+}
+
+/// A commit fails because the kernel could not write its pages back
+/// (fsyncgate): it marks them clean, a later sync is a no-op, and reads go on
+/// returning them, in the next process too. What the restart reads must be
+/// what the device holds: a later power loss never changes it.
+async fn fail_then_restart_then_crash(seed: u64, failing: Failing) {
+    let at = format!("seed {seed} {failing:?}");
+    let mut sim = sim(seed);
+    let journal = create(&mut sim).await;
+    let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+
+    let mut storage = StorageConfiguration::fast_local();
+    storage.writeback_error_probability = 1.0;
+    storage.writeback_error_revert_probability = if seed.is_multiple_of(2) { 0.0 } else { 1.0 };
+    storage.writeback_error_reporting = [
+        WritebackErrorReporting::Errseq,
+        WritebackErrorReporting::OpenedBefore,
+        WritebackErrorReporting::FirstCaller,
+    ][usize::try_from(seed / 2 % 3).expect("small")];
+    sim.set_storage_config(storage);
+    let mut batch = Batch::new();
+    match failing {
+        Failing::Batch(len) => {
+            batch.put(2, id(2, 1), payload(2, 1, len));
+        }
+        Failing::Meta => {
+            batch.set_meta("never durable");
+        }
+    }
+    match commit(&mut sim, journal, batch).await {
+        Err(CommitError::Io { durable, .. }) => assert_eq!(durable, Durable::Unknown, "{at}"),
+        Err(other) => panic!("{at}: {other}"),
+        Ok(_) => panic!("{at}: every writeback fails, the commit must too"),
+    }
+
+    // The disk is healthy again and the process restarts: no power loss,
+    // the page cache survives.
+    sim.set_storage_config(StorageConfiguration::fast_local());
+    let peeked = run(&mut sim, |provider| async move {
+        Journal::peek_meta(&provider, DIR, JOURNAL).await
+    })
+    .await
+    .unwrap_or_else(|error| panic!("{at}: peek: {error}"))
+    .expect("a journal is there");
+    let (journal, _) = reopen(&mut sim)
+        .await
+        .unwrap_or_else(|error| panic!("{at}: a failed commit must never refuse an open: {error}"));
+    let live = matches!(journal.state(2), State::Live { .. });
+    let meta = journal.meta().to_vec();
+    assert_eq!(
+        peeked, meta,
+        "{at}: the peek and the open read the same device"
+    );
+    drop(journal);
+
+    // Then the power is lost: what the restart read must survive it.
+    sim.simulate_crash_for_process(ip(), true);
+    let (journal, _) = reopen(&mut sim)
+        .await
+        .unwrap_or_else(|error| panic!("{at}: after the crash: {error}"));
+    assert_eq!(
+        matches!(journal.state(2), State::Live { .. }),
+        live,
+        "{at}: the restart read the page cache, not the device"
+    );
+    assert_eq!(journal.meta(), meta.as_slice(), "{at}");
+}
+
+#[test]
+fn a_failed_commit_is_never_read_back_from_the_page_cache() {
+    runtime().block_on(async {
+        for seed in 0..12 {
+            for failing in [Failing::Batch(100), Failing::Batch(9000), Failing::Meta] {
+                fail_then_restart_then_crash(seed, failing).await;
+            }
+        }
+    });
+}
+
+fn seeds(default: u64) -> std::ops::RangeInclusive<u64> {
+    let env = |name: &str| std::env::var(name).ok().and_then(|s| s.parse().ok());
+    if let Some(seed) = env("JOURNAL_CRASH_SEED") {
+        return seed..=seed;
+    }
+    1..=env("JOURNAL_CRASH_SEEDS").unwrap_or(default)
+}
+
+#[test]
+fn under_the_papers_fault_model_batches_are_whole_or_absent_and_nothing_acknowledged_is_lost() {
+    let mut tally = support::Tally::default();
+    for seed in seeds(160) {
+        crash_loop(seed, CrashModel::Paper, &mut tally);
+    }
+    eprintln!("paper: {tally:?}");
+    assert!(tally.recoveries > 0 && tally.commits > 0);
+    assert!(tally.torn > 0, "no crash ever tore a batch");
+    assert!(tally.landed > 0, "no batch in flight ever landed whole");
+    assert!(tally.rebuilt > 0, "no hint record was ever rebuilt");
+    assert!(tally.hints_rewritten > 0, "no open ever wrote hints back");
+    assert!(tally.prefix_dropped > 0, "no pair was ever freed");
+    assert!(
+        tally.restarts_after_failure > 0,
+        "no process ever restarted right after a failed commit"
+    );
+}
+
+#[test]
+fn under_moonpools_full_physics_batches_are_whole_or_absent_and_nothing_acknowledged_is_lost() {
+    let mut tally = support::Tally::default();
+    for seed in seeds(160) {
+        crash_loop(seed, CrashModel::Harsh, &mut tally);
+    }
+    eprintln!("harsh: {tally:?}");
+    assert!(tally.torn > 0, "no crash ever tore a batch");
+    assert!(tally.landed > 0, "no batch in flight ever landed whole");
+    assert!(tally.prefix_dropped > 0, "no pair was ever freed");
+}

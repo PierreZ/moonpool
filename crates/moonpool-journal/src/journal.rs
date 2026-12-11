@@ -1,0 +1,1207 @@
+//! [`Journal`]: create, open, commit, read.
+//!
+//! Bitcask's `bitcask.erl` in one owner: `open/2` and `init_keydir/4` (each
+//! open starts a fresh write file), `do_put/5` and `wrap_write_file/1` (a
+//! roll at the size limit), `get/3`. Here a put is a batch, and the keydir
+//! is sorted by position.
+
+use std::collections::BTreeMap;
+use std::ops::RangeBounds;
+
+use moonpool_core::{DirectIo, LayoutRegion, LocalStorageFile, LocalStorageProvider};
+
+use crate::batch::{Batch, Write};
+use crate::format::{
+    BLOCK, BLOCK_U64, ENTRY_HEADER, ENTRY_HEADER_U64, EntryHeader, FileHeader, Hint, Id, Ident,
+    Kind, MAX_BATCH_RECORDS, MAX_OFFSET, META_COPY_B_AT, META_MAX, Meta, RECORD_SIZE, RECORD_U64,
+    RECORDS_PER_BLOCK, align_up, crc, entry_footprint, journal_tag, u64_of, usize_of,
+};
+use crate::io::{block_buf, read_bytes, read_from_device, write_blocks_durable};
+use crate::meta::{META_NAME, MetaFile, remove_leftover};
+use crate::pair::{
+    self, DATA_COPY, HINT_COPY, HINT_PROB, Pair, data_name, hint_name, open_file, parse_name,
+};
+use crate::recover::{Context, Fence, FileScan, Resolved, scan};
+use crate::{CommitError, Durable, OpenError, ReadError};
+
+/// A journal's identity, stamped in its meta file, its file headers and
+/// (as a 32-bit tag) every entry and hint record, so files of another
+/// journal are refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JournalId(pub u128);
+
+/// How a journal writes its files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JournalConfig {
+    /// The size at which the active data file rolls to a new pair:
+    /// bitcask's `max_file_size`. A batch never splits across pairs, so a
+    /// data file may pass it by one batch. Default: 64 MiB.
+    pub max_file_size: u64,
+    /// Direct-I/O policy for the data and hint files.
+    pub direct_io: DirectIo,
+}
+
+impl JournalConfig {
+    /// The largest [`max_file_size`](Self::max_file_size): an entry's offset
+    /// is stored in units of 8 bytes in 32 bits.
+    pub const MAX_FILE_SIZE: u64 = 16 << 30;
+
+    /// A configuration that rolls every 64 KiB: tests and simulations see
+    /// many pairs.
+    #[must_use]
+    pub fn small() -> Self {
+        Self {
+            max_file_size: 64 << 10,
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for JournalConfig {
+    fn default() -> Self {
+        Self {
+            max_file_size: 64 << 20,
+            direct_io: DirectIo::Disabled,
+        }
+    }
+}
+
+fn check_config(config: &JournalConfig) -> Result<(), OpenError> {
+    if config.max_file_size < BLOCK_U64 || config.max_file_size > JournalConfig::MAX_FILE_SIZE {
+        return Err(OpenError::InvalidConfig(
+            "max_file_size is out of BLOCK..=MAX_FILE_SIZE",
+        ));
+    }
+    Ok(())
+}
+
+/// What a position holds, as the journal knows it without reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// Nothing: never written, cleared, or below the floor.
+    Empty,
+    /// An entry, believed intact (read it to check).
+    Live {
+        /// Its identity.
+        id: Id,
+        /// Its payload length.
+        len: u32,
+    },
+    /// The entry's bytes are damaged and its hint record or its entry
+    /// header proves it was written: corruption. Fetch it again from a peer.
+    Corrupt {
+        /// Its identity.
+        id: Id,
+    },
+}
+
+/// An entry read back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// Its position.
+    pub position: u64,
+    /// Its identity.
+    pub id: Id,
+    /// The caller's bytes.
+    pub payload: Vec<u8>,
+}
+
+/// What opening found and did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Recovery {
+    /// Live positions whose entry is damaged while its identity survived:
+    /// in the last batch (whose entries opening reads), or found when a
+    /// damaged hint record sent opening to the entry. The rest of the log
+    /// is checked when read.
+    pub corrupt: Vec<(u64, Id)>,
+    /// The last batch was torn by a crash in the middle of its commit, and
+    /// dropped whole.
+    pub torn: bool,
+    /// Hint records rebuilt from their intact entries.
+    pub rebuilt: u32,
+    /// The last batch's hint records were rebuilt and written back.
+    pub hints_rewritten: bool,
+    /// A metainfo copy was rewritten from its twin.
+    pub meta_repaired: bool,
+    /// File pairs deleted: below the metainfo's first pair, or left
+    /// empty by a crashed creation.
+    pub files_removed: u32,
+    /// File header copies found damaged (the twin served).
+    pub headers_damaged: u32,
+    /// The last batch in the log.
+    pub last_batch: u64,
+}
+
+/// Where a position's hint record and entry live: for aiming storage faults
+/// at one structure in a simulation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Layout {
+    /// The hint record ([`Layout::RECORD`]).
+    pub record: LayoutRegion,
+    /// The entry, header and payload ([`Layout::ENTRY`]).
+    pub entry: LayoutRegion,
+}
+
+impl Layout {
+    /// The kind of a hint record's region.
+    pub const RECORD: &'static str = "hint record";
+    /// The kind of an entry's region.
+    pub const ENTRY: &'static str = "entry";
+    /// The kind of a metainfo copy's region (node-unique: no stripe).
+    pub const META: &'static str = "metainfo";
+    /// The kind of a file header copy's region (no stripe).
+    pub const HEADER: &'static str = "file header";
+}
+
+/// Where one write lives.
+#[derive(Clone, Copy, Debug)]
+struct Located {
+    file: u64,
+    ident: Ident,
+    offset: u64,
+    entry_crc: u32,
+    hint_at: u64,
+    damaged: bool,
+}
+
+impl From<(u64, Resolved)> for Located {
+    fn from((file, write): (u64, Resolved)) -> Self {
+        Self {
+            file,
+            ident: write.ident,
+            offset: write.offset,
+            entry_crc: write.entry_crc,
+            hint_at: write.hint_at,
+            damaged: write.damaged,
+        }
+    }
+}
+
+/// The keydir: what each position holds, and how many positions point into
+/// each pair. Bitcask's in-memory hash map (`bitcask_nifs` keydir), sorted.
+#[derive(Default)]
+struct Keydir {
+    slots: BTreeMap<u64, Located>,
+    refs: BTreeMap<u64, usize>,
+}
+
+impl Keydir {
+    /// The positions whose entry is known damaged.
+    fn damaged(&self) -> Vec<(u64, Id)> {
+        self.slots
+            .iter()
+            .filter(|(_, at)| at.damaged)
+            .map(|(p, at)| (*p, at.ident.id))
+            .collect()
+    }
+
+    fn insert(&mut self, position: u64, at: Located) {
+        *self.refs.entry(at.file).or_default() += 1;
+        if let Some(old) = self.slots.insert(position, at) {
+            self.unref(old.file);
+        }
+    }
+
+    fn unref(&mut self, file: u64) {
+        if let Some(count) = self.refs.get_mut(&file) {
+            *count -= 1;
+            if *count == 0 {
+                self.refs.remove(&file);
+            }
+        }
+    }
+
+    fn remove_range(&mut self, range: impl RangeBounds<u64>) {
+        let gone: Vec<u64> = self.slots.range(range).map(|(p, _)| *p).collect();
+        for position in gone {
+            if let Some(old) = self.slots.remove(&position) {
+                self.unref(old.file);
+            }
+        }
+    }
+
+    /// Apply one write.
+    fn apply(&mut self, at: Located) {
+        match at.ident.kind {
+            Kind::Put => self.insert(at.ident.position, at),
+            Kind::Clear => self.remove_range(at.ident.position..at.ident.clear_end()),
+        }
+    }
+}
+
+/// A CLSTORE journal over any [`LocalStorageProvider`]: see the crate docs.
+///
+/// One codebase for every backend. Over a `Send` provider (Tokio, the
+/// simulator) the journal and the futures of its methods are `Send`, so it
+/// runs inside `tokio::spawn`; over a thread-per-core provider (compio) they
+/// are not, and it runs on that runtime's thread.
+pub struct Journal<P: LocalStorageProvider> {
+    provider: P,
+    dir: String,
+    id: JournalId,
+    tag: u32,
+    config: JournalConfig,
+    meta_file: MetaFile<P::File>,
+    meta: Meta,
+    /// Every pair, by number; the last is the active one.
+    pairs: BTreeMap<u64, Pair<P::File>>,
+    /// Where the next batch goes in the active pair.
+    data_end: u64,
+    hint_end: u64,
+    last_batch: u64,
+    keydir: Keydir,
+    /// A commit failed, or was dropped while it wrote: memory may not match
+    /// the disk.
+    poisoned: bool,
+}
+
+impl<P: LocalStorageProvider> std::fmt::Debug for Journal<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Journal")
+            .field("dir", &self.dir)
+            .field("pairs", &self.pairs.keys().collect::<Vec<_>>())
+            .field("last_batch", &self.last_batch)
+            .field("floor", &self.meta.floor)
+            .field("positions", &self.keydir.slots.len())
+            .field("poisoned", &self.poisoned)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Every directory whose entries name a component of `dir`, from the root
+/// down: `.`, `a`, `a/b` for `a/b/c`; `/`, `/a` for `/a/b`. A name created
+/// by `create_dir_all` is lost in a crash unless its parent is synced.
+/// Scan every pair in order, each fenced by the header of the next, into a
+/// keydir; the scan of the last pair comes back with its number.
+async fn scan_pairs<F: LocalStorageFile>(
+    pairs: &BTreeMap<u64, Pair<F>>,
+    headers: &[FileHeader],
+    context: &Context,
+    recovery: &mut Recovery,
+) -> Result<(Keydir, Option<(u64, FileScan)>), OpenError> {
+    let mut keydir = Keydir::default();
+    let mut last = None;
+    for (at, (number, pair)) in pairs.iter().enumerate() {
+        let fence = headers.get(at + 1).map(|next| Fence {
+            last_batch: next.prev_last_batch,
+            data_end: next.prev_data_end,
+            hint_end: next.prev_hint_end,
+        });
+        let found = scan(
+            &pair.data,
+            &pair.hint,
+            headers[at].prev_last_batch + 1,
+            fence,
+            context,
+        )
+        .await?;
+        recovery.rebuilt += found.rebuilt;
+        recovery.torn |= found.torn;
+        for batch in &found.batches {
+            for write in batch {
+                keydir.apply(Located::from((*number, *write)));
+            }
+        }
+        last = Some((*number, found));
+    }
+    Ok((keydir, last))
+}
+
+/// Hint blocks to write back: the pair, the offset in its hint file, the
+/// bytes.
+type Rewrite = (u64, (u64, Vec<u8>));
+
+/// After the scan: the last batch, the header of the new pair that fences
+/// the last one, and the tail batch's rebuilt hints to write back.
+fn next_pair(
+    id: JournalId,
+    first_file: u64,
+    last: Option<(u64, FileScan)>,
+) -> (u64, FileHeader, Option<Rewrite>) {
+    match last {
+        Some((number, found)) => (
+            found.last_batch,
+            FileHeader {
+                journal: id,
+                number: number + 1,
+                prev: number,
+                prev_last_batch: found.last_batch,
+                prev_data_end: found.data_end,
+                prev_hint_end: found.hint_end,
+            },
+            found.rewrite.map(|rewrite| (number, rewrite)),
+        ),
+        None => (
+            0,
+            FileHeader {
+                journal: id,
+                number: first_file.max(1),
+                prev: 0,
+                prev_last_batch: 0,
+                prev_data_end: 0,
+                prev_hint_end: 0,
+            },
+            None,
+        ),
+    }
+}
+
+fn ancestors_of(dir: &str) -> Vec<String> {
+    let mut current = if dir.starts_with('/') { "/" } else { "." }.to_string();
+    let mut parents = Vec::new();
+    for component in dir.split('/').filter(|c| !c.is_empty() && *c != ".") {
+        parents.push(current.clone());
+        current = match current.as_str() {
+            "." => component.to_string(),
+            "/" => format!("/{component}"),
+            _ => format!("{current}/{component}"),
+        };
+    }
+    parents
+}
+
+/// Make every name on the way to `dir`, and the names inside it, durable.
+async fn sync_names<P: LocalStorageProvider>(provider: &P, dir: &str) -> std::io::Result<()> {
+    for parent in ancestors_of(dir) {
+        provider.sync_dir(&parent).await?;
+    }
+    provider.sync_dir(dir).await
+}
+
+/// The pair numbers in `dir`, each with which of its files exist.
+async fn list_pairs<P: LocalStorageProvider>(
+    provider: &P,
+    dir: &str,
+) -> std::io::Result<BTreeMap<u64, (bool, bool)>> {
+    let names = match provider.list_dir(dir).await {
+        Ok(names) => names,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    let mut pairs: BTreeMap<u64, (bool, bool)> = BTreeMap::new();
+    for name in names {
+        if let Some((number, is_hint)) = parse_name(&name) {
+            let entry = pairs.entry(number).or_default();
+            if is_hint {
+                entry.1 = true;
+            } else {
+                entry.0 = true;
+            }
+        }
+    }
+    Ok(pairs)
+}
+
+/// Delete pair `number`'s files, whichever exist.
+async fn delete_pair<P: LocalStorageProvider>(
+    provider: &P,
+    dir: &str,
+    number: u64,
+) -> std::io::Result<()> {
+    for name in [data_name(number), hint_name(number)] {
+        let path = format!("{dir}/{name}");
+        if provider.exists(&path).await? {
+            provider.delete(&path).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The header of an open pair: the copy of either file that checks out.
+/// Returns it and how many copies were damaged.
+async fn read_header<F: LocalStorageFile>(
+    pair: &Pair<F>,
+) -> Result<(Option<FileHeader>, u32), OpenError> {
+    let mut found = None;
+    let mut damaged = 0;
+    let mut other = None;
+    for (file, copy) in [(&pair.data, DATA_COPY), (&pair.hint, HINT_COPY)] {
+        if file.size_in_blocks().await? == 0 {
+            damaged += 1;
+            continue;
+        }
+        let block = read_bytes(file, 0, BLOCK).await?;
+        if let Some(header) = FileHeader::decode(&block, copy) {
+            found = found.or(Some(header));
+        } else {
+            damaged += 1;
+            other = other.or(FileHeader::other_version(&block));
+        }
+    }
+    if found.is_none()
+        && let Some(version) = other
+    {
+        return Err(OpenError::UnsupportedVersion {
+            found: version,
+            supported: crate::format::VERSION,
+        });
+    }
+    Ok((found, damaged))
+}
+
+impl<P: LocalStorageProvider> Journal<P> {
+    /// Create a journal in `dir`, holding the metainfo `meta` and nothing
+    /// else, durable on return.
+    ///
+    /// # Errors
+    /// [`OpenError::AlreadyExists`] if `dir` holds a meta file or a file
+    /// pair; any I/O error.
+    pub async fn create(
+        provider: P,
+        dir: &str,
+        id: JournalId,
+        config: JournalConfig,
+        meta: &[u8],
+    ) -> Result<Self, OpenError> {
+        check_config(&config)?;
+        if meta.len() > META_MAX {
+            return Err(OpenError::InvalidConfig(
+                "the first metainfo exceeds META_MAX",
+            ));
+        }
+        provider.create_dir_all(dir).await?;
+        sync_names(&provider, dir).await?;
+        if provider.exists(&format!("{dir}/{META_NAME}")).await?
+            || !list_pairs(&provider, dir).await?.is_empty()
+        {
+            return Err(OpenError::AlreadyExists);
+        }
+        remove_leftover(&provider, dir).await?;
+        let first = Meta {
+            seq: 1,
+            journal: id,
+            floor: 0,
+            high_water: 0,
+            first_file: 1,
+            bytes: meta.to_vec(),
+        };
+        let meta_file = MetaFile::create(&provider, dir, &first).await?;
+        let header = FileHeader {
+            journal: id,
+            number: 1,
+            prev: 0,
+            prev_last_batch: 0,
+            prev_data_end: 0,
+            prev_hint_end: 0,
+        };
+        let pair = pair::create(&provider, dir, &header, config.direct_io).await?;
+        Ok(Self {
+            tag: journal_tag(id),
+            provider,
+            dir: dir.to_string(),
+            id,
+            config,
+            meta_file,
+            meta: first,
+            pairs: BTreeMap::from([(1, pair)]),
+            data_end: BLOCK_U64,
+            hint_end: BLOCK_U64,
+            last_batch: 0,
+            keydir: Keydir::default(),
+            poisoned: false,
+        })
+    }
+
+    /// Open the journal in `dir` and recover it. `Ok(None)`: there is no
+    /// journal here (no meta file, no file pair).
+    ///
+    /// Opening reads the hint files of every pair, and the entries of the
+    /// last batch, judges what it reads ([`Recovery`]), then starts a new
+    /// pair, as bitcask starts a fresh write file at each open: the new
+    /// pair's header fences the tail of the one before, so no later open
+    /// judges that tail again.
+    ///
+    /// Everything opening reports is what the device holds. A process that
+    /// restarted without a power loss finds its predecessor's writes in the
+    /// page cache: the unsynced ones, and those of a commit whose writeback
+    /// failed (fsyncgate), which the kernel marked clean although the device
+    /// never got them. So opening syncs each file, then drops its cached
+    /// pages, before it reads it.
+    ///
+    /// # Errors
+    /// The evidence variants of [`OpenError`] ([`OpenError::is_evidence`])
+    /// when the journal cannot be trusted; [`OpenError::Io`] when the
+    /// provider fails (open again).
+    pub async fn open(
+        provider: P,
+        dir: &str,
+        id: JournalId,
+        config: JournalConfig,
+    ) -> Result<Option<(Self, Recovery)>, OpenError> {
+        check_config(&config)?;
+        if provider.exists(dir).await? {
+            sync_names(&provider, dir).await?;
+        }
+        let listed = list_pairs(&provider, dir).await?;
+        let Some((meta_file, meta, meta_repaired)) = MetaFile::open(&provider, dir, id).await?
+        else {
+            if listed.is_empty() {
+                return Ok(None);
+            }
+            return Err(OpenError::MetaLost);
+        };
+        remove_leftover(&provider, dir).await?;
+        let tag = journal_tag(id);
+        let mut recovery = Recovery {
+            meta_repaired,
+            ..Recovery::default()
+        };
+
+        // Pairs below the metainfo's first held nothing live when it was
+        // written: what a deletion left.
+        let mut listed = listed;
+        let alive = listed.split_off(&meta.first_file);
+        for &number in listed.keys() {
+            delete_pair(&provider, dir, number).await?;
+            recovery.files_removed += 1;
+        }
+        let listed = alive;
+
+        let (pairs, headers) = Self::open_pairs(
+            &provider,
+            dir,
+            id,
+            &listed,
+            (&config, meta.first_file),
+            &mut recovery,
+        )
+        .await?;
+        let mut pairs = pairs;
+
+        let context = Context {
+            tag,
+            high_water: meta.high_water,
+            stamp: meta.stamp(),
+        };
+        let (mut keydir, last) = scan_pairs(&pairs, &headers, &context, &mut recovery).await?;
+
+        let (last_batch, fence_header, rewrite) = next_pair(id, meta.first_file, last);
+        if last_batch < meta.high_water {
+            return Err(OpenError::LostBatch {
+                batch: last_batch + 1,
+            });
+        }
+        keydir.remove_range(..meta.floor);
+
+        // The last batch kept with rebuilt hints: write them back before
+        // the fence makes the batch part of a sealed pair.
+        if let Some((number, (at, bytes))) = rewrite {
+            let mut buf = block_buf(bytes.len());
+            buf.as_mut_slice().copy_from_slice(&bytes);
+            write_blocks_durable(&pairs[&number].hint, at / BLOCK_U64, buf).await?;
+            recovery.hints_rewritten = true;
+        }
+
+        let pair = pair::create(&provider, dir, &fence_header, config.direct_io).await?;
+        pairs.insert(fence_header.number, pair);
+
+        recovery.corrupt = keydir.damaged();
+        recovery.last_batch = last_batch;
+        Ok(Some((
+            Self {
+                provider,
+                dir: dir.to_string(),
+                id,
+                tag,
+                config,
+                meta_file,
+                meta,
+                pairs,
+                data_end: BLOCK_U64,
+                hint_end: BLOCK_U64,
+                last_batch,
+                keydir,
+                poisoned: false,
+            },
+            recovery,
+        )))
+    }
+
+    /// Open every listed pair, read through to the device, and its header.
+    /// The newest pair may be what a crashed creation left: a file missing
+    /// or a header torn, and nothing past the header. It is deleted.
+    async fn open_pairs(
+        provider: &P,
+        dir: &str,
+        id: JournalId,
+        listed: &BTreeMap<u64, (bool, bool)>,
+        (config, first_file): (&JournalConfig, u64),
+        recovery: &mut Recovery,
+    ) -> Result<(BTreeMap<u64, Pair<P::File>>, Vec<FileHeader>), OpenError> {
+        let newest = listed.keys().next_back().copied();
+        let mut pairs = BTreeMap::new();
+        let mut headers = Vec::new();
+        for (&number, &(has_data, has_hint)) in listed {
+            let is_newest = Some(number) == newest;
+            if !(has_data && has_hint) {
+                if is_newest && Self::only_headers(provider, dir, number).await? {
+                    delete_pair(provider, dir, number).await?;
+                    recovery.files_removed += 1;
+                    continue;
+                }
+                let name = if has_data {
+                    hint_name(number)
+                } else {
+                    data_name(number)
+                };
+                return Err(OpenError::BadFile {
+                    name,
+                    reason: "one file of the pair is missing",
+                });
+            }
+            let data = open_file(
+                provider,
+                &format!("{dir}/{}", data_name(number)),
+                config.direct_io,
+            )
+            .await?;
+            let hint = open_file(
+                provider,
+                &format!("{dir}/{}", hint_name(number)),
+                config.direct_io,
+            )
+            .await?;
+            read_from_device(&data).await?;
+            read_from_device(&hint).await?;
+            let pair = Pair { data, hint };
+            let (header, damaged) = read_header(&pair).await?;
+            let torn_creation = is_newest
+                && damaged > 0
+                && pair.data.size_in_blocks().await? <= 1
+                && pair.hint.size_in_blocks().await? <= 1;
+            if torn_creation {
+                drop(pair);
+                delete_pair(provider, dir, number).await?;
+                provider.sync_dir(dir).await?;
+                recovery.files_removed += 1;
+                continue;
+            }
+            recovery.headers_damaged += damaged;
+            let Some(header) = header else {
+                return Err(OpenError::BadFile {
+                    name: data_name(number),
+                    reason: "both header copies are damaged",
+                });
+            };
+            if header.journal != id {
+                return Err(OpenError::WrongJournal {
+                    found: header.journal.0,
+                });
+            }
+            if header.number != number {
+                return Err(OpenError::BadFile {
+                    name: data_name(number),
+                    reason: "the header names another pair",
+                });
+            }
+            if let Some(prev) = headers.last().map(|h: &FileHeader| h.number) {
+                if header.prev != prev {
+                    return Err(OpenError::BadFile {
+                        name: data_name(number),
+                        reason: "the pair before it is missing",
+                    });
+                }
+            } else if header.prev != 0 && header.prev >= first_file {
+                // The oldest pair kept names a pair the metainfo did not
+                // let go: it is lost.
+                return Err(OpenError::BadFile {
+                    name: data_name(header.prev),
+                    reason: "a pair the metainfo keeps is missing",
+                });
+            }
+            headers.push(header);
+            pairs.insert(number, pair);
+        }
+        Ok((pairs, headers))
+    }
+
+    /// Whether the pair's files that exist hold nothing past a header.
+    async fn only_headers(provider: &P, dir: &str, number: u64) -> std::io::Result<bool> {
+        for name in [data_name(number), hint_name(number)] {
+            let path = format!("{dir}/{name}");
+            if provider.exists(&path).await? {
+                let file = provider
+                    .open(&path, moonpool_core::OpenOptions::read_only())
+                    .await?;
+                if file.size().await? > BLOCK_U64 {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// The metainfo of a closed journal, read only: no sync, no repair,
+    /// nothing created. `Ok(None)` where there is no meta file.
+    ///
+    /// # Errors
+    /// [`OpenError::MetaLost`] when both copies are damaged; any I/O error.
+    pub async fn peek_meta(
+        provider: &P,
+        dir: &str,
+        id: JournalId,
+    ) -> Result<Option<Vec<u8>>, OpenError> {
+        match MetaFile::<P::File>::peek(provider, dir, id).await? {
+            Some(meta) => Ok(Some(meta.bytes)),
+            None => Ok(None),
+        }
+    }
+
+    /// The caller's metainfo.
+    #[must_use]
+    pub fn meta(&self) -> &[u8] {
+        &self.meta.bytes
+    }
+
+    /// Positions below this are gone.
+    #[must_use]
+    pub fn floor(&self) -> u64 {
+        self.meta.floor
+    }
+
+    /// The number of the last batch in the log (0 before the first).
+    #[must_use]
+    pub fn last_batch(&self) -> u64 {
+        self.last_batch
+    }
+
+    /// The journal's identity.
+    #[must_use]
+    pub fn id(&self) -> JournalId {
+        self.id
+    }
+
+    /// The numbers of the file pairs, oldest first; the last is the active
+    /// one.
+    #[must_use]
+    pub fn pairs(&self) -> Vec<u64> {
+        self.pairs.keys().copied().collect()
+    }
+
+    /// What `position` holds, without reading it.
+    #[must_use]
+    pub fn state(&self, position: u64) -> State {
+        self.keydir
+            .slots
+            .get(&position)
+            .map_or(State::Empty, state_of)
+    }
+
+    /// Every position that holds something, in order.
+    pub fn positions(&self) -> impl Iterator<Item = (u64, State)> + '_ {
+        self.keydir
+            .slots
+            .iter()
+            .map(|(&position, at)| (position, state_of(at)))
+    }
+
+    /// Where `position`'s hint record and entry live, for aiming faults.
+    #[must_use]
+    pub fn layout(&self, position: u64) -> Option<Layout> {
+        let at = self.keydir.slots.get(&position)?;
+        Some(self.layout_of(position, at))
+    }
+
+    fn layout_of(&self, position: u64, at: &Located) -> Layout {
+        Layout {
+            record: LayoutRegion {
+                path: format!("{}/{}", self.dir, hint_name(at.file)),
+                bytes: at.hint_at..at.hint_at + RECORD_U64,
+                kind: Layout::RECORD,
+                stripe: Some(position),
+                shard: None,
+            },
+            entry: LayoutRegion {
+                path: format!("{}/{}", self.dir, data_name(at.file)),
+                bytes: at.offset..at.offset + ENTRY_HEADER_U64 + u64::from(at.ident.len),
+                kind: Layout::ENTRY,
+                stripe: Some(position),
+                shard: None,
+            },
+        }
+    }
+
+    /// Every structure on disk as a [`LayoutRegion`]: the metainfo copies,
+    /// the header copies of each pair, and the hint record and entry of each
+    /// position.
+    #[must_use]
+    pub fn regions(&self) -> Vec<LayoutRegion> {
+        let meta = format!("{}/{}", self.dir, META_NAME);
+        let plain = |path: String, bytes, kind| LayoutRegion {
+            path,
+            bytes,
+            kind,
+            stripe: None,
+            shard: None,
+        };
+        let mut regions = vec![
+            plain(meta.clone(), 0..BLOCK_U64, Layout::META),
+            plain(
+                meta,
+                META_COPY_B_AT..META_COPY_B_AT + BLOCK_U64,
+                Layout::META,
+            ),
+        ];
+        for number in self.pairs.keys() {
+            for name in [data_name(*number), hint_name(*number)] {
+                regions.push(plain(
+                    format!("{}/{name}", self.dir),
+                    0..BLOCK_U64,
+                    Layout::HEADER,
+                ));
+            }
+        }
+        for (position, at) in &self.keydir.slots {
+            let layout = self.layout_of(*position, at);
+            regions.push(layout.record);
+            regions.push(layout.entry);
+        }
+        regions
+    }
+
+    /// Read the entry at `position` and check it against its identity.
+    ///
+    /// # Errors
+    /// [`ReadError::Empty`] when nothing is live there;
+    /// [`ReadError::Damaged`] when the bytes are damaged (a medium error
+    /// counts); [`ReadError::Io`] when the provider fails otherwise.
+    pub async fn read(&self, position: u64) -> Result<Entry, ReadError> {
+        let at = self
+            .keydir
+            .slots
+            .get(&position)
+            .ok_or(ReadError::Empty { position })?;
+        let damaged = ReadError::Damaged {
+            position,
+            id: at.ident.id,
+        };
+        if at.damaged {
+            return Err(damaged);
+        }
+        let pair = self
+            .pairs
+            .get(&at.file)
+            .ok_or(ReadError::Empty { position })?;
+        let len = usize_of(u64::from(at.ident.len));
+        let bytes = match read_bytes(&pair.data, at.offset, ENTRY_HEADER + len).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Err(damaged),
+            Err(error) => return Err(error.into()),
+        };
+        let intact = EntryHeader::decode(&bytes[..ENTRY_HEADER], self.tag).is_some_and(|header| {
+            header.ident == at.ident
+                && header.crc == at.entry_crc
+                && crc(&bytes[ENTRY_HEADER..]) == header.payload_crc
+        });
+        if !intact {
+            return Err(damaged);
+        }
+        Ok(Entry {
+            position,
+            id: at.ident.id,
+            payload: bytes[ENTRY_HEADER..].to_vec(),
+        })
+    }
+
+    /// Read every position in `range`, in order: what each
+    /// [`read`](Self::read) answers.
+    ///
+    /// # Errors
+    /// An I/O error that is not the medium's.
+    pub async fn replay(
+        &self,
+        range: impl RangeBounds<u64>,
+    ) -> Result<Vec<(u64, Result<Entry, ReadError>)>, std::io::Error> {
+        let positions: Vec<u64> = self.keydir.slots.range(range).map(|(p, _)| *p).collect();
+        let mut out = Vec::with_capacity(positions.len());
+        for position in positions {
+            match self.read(position).await {
+                Err(ReadError::Io(error)) => return Err(error),
+                read => out.push((position, read)),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Make `batch` durable: whole, or absent after a crash.
+    ///
+    /// The entries go to the active data file on a fresh block, durable;
+    /// then their hint records to the hint file on a fresh block, durable;
+    /// then, when the batch changes the metainfo or the floor, the two
+    /// metainfo copies one after the other. A hint record is written only
+    /// once every entry of its batch is durable, so an intact hint proves
+    /// its entry was written.
+    ///
+    /// # Errors
+    /// [`CommitError::BelowFloor`], [`CommitError::MetaTooLarge`] and
+    /// [`CommitError::BatchTooLarge`] before anything is written;
+    /// [`CommitError::Io`] (the journal is then poisoned: reopen);
+    /// [`CommitError::Poisoned`] after an earlier failure.
+    pub async fn commit(&mut self, batch: Batch) -> Result<(), CommitError> {
+        if self.poisoned {
+            return Err(CommitError::Poisoned);
+        }
+        let floor = batch
+            .floor
+            .map_or(self.meta.floor, |f| f.max(self.meta.floor));
+        if let Some(meta) = &batch.meta
+            && meta.len() > META_MAX
+        {
+            return Err(CommitError::MetaTooLarge { len: meta.len() });
+        }
+        for write in &batch.writes {
+            if let Write::Put { position, .. } = write
+                && *position < floor
+            {
+                return Err(CommitError::BelowFloor {
+                    position: *position,
+                    floor,
+                });
+            }
+        }
+        if batch.writes.len() > MAX_BATCH_RECORDS {
+            return Err(CommitError::BatchTooLarge);
+        }
+        let entry_bytes: u64 = batch
+            .writes
+            .iter()
+            .map(|write| match write {
+                Write::Put { payload, .. } => {
+                    u32::try_from(payload.len()).map_or(u64::MAX / 4, entry_footprint)
+                }
+                Write::Clear { .. } => entry_footprint(0),
+            })
+            .sum();
+        if entry_bytes > MAX_OFFSET / 2 {
+            return Err(CommitError::BatchTooLarge);
+        }
+        // Poisoned from the first await until memory follows the disk: a
+        // commit dropped in the middle leaves it poisoned.
+        self.poisoned = true;
+        let mut issued = false;
+        let result = self
+            .commit_inner(batch, floor, entry_bytes, &mut issued)
+            .await;
+        match result {
+            Ok(()) => {
+                self.poisoned = false;
+                Ok(())
+            }
+            Err(error) => Err(CommitError::Io {
+                error,
+                durable: if issued {
+                    Durable::Unknown
+                } else {
+                    Durable::No
+                },
+            }),
+        }
+    }
+
+    async fn commit_inner(
+        &mut self,
+        batch: Batch,
+        floor: u64,
+        entry_bytes: u64,
+        issued: &mut bool,
+    ) -> std::io::Result<()> {
+        let raises_floor = floor > self.meta.floor;
+        if !batch.writes.is_empty() {
+            if self.data_end > self.config.max_file_size || self.data_end + entry_bytes > MAX_OFFSET
+            {
+                self.roll().await?;
+            }
+            *issued = true;
+            self.write_batch(&batch.writes).await?;
+        }
+        if raises_floor || batch.meta.is_some() {
+            if !batch.writes.is_empty() {
+                // The batch is durable and the metainfo still names the old
+                // one.
+                moonpool_buggify::hint!("journal: batch durable, metainfo stale", HINT_PROB).await;
+            }
+            self.keydir.remove_range(..floor);
+            let first_file = self.first_live_pair();
+            let next = Meta {
+                seq: self.meta.seq + 1,
+                journal: self.id,
+                floor,
+                high_water: self.last_batch,
+                first_file,
+                bytes: batch.meta.unwrap_or_else(|| self.meta.bytes.clone()),
+            };
+            *issued = true;
+            self.meta_file.update(&next).await?;
+            self.meta = next;
+            self.delete_below(first_file).await?;
+        }
+        Ok(())
+    }
+
+    /// The oldest pair that must stay: the oldest any position points into,
+    /// or the active one. Every pair before it holds nothing live, and its
+    /// tombstones can only clear what is older still, which is gone too:
+    /// bitcask drops a tombstone only when no older file is left.
+    fn first_live_pair(&self) -> u64 {
+        let active = *self.pairs.keys().next_back().expect("an active pair");
+        self.keydir
+            .refs
+            .keys()
+            .next()
+            .map_or(active, |oldest| (*oldest).min(active))
+    }
+
+    /// Delete every pair below `first`: the durable metainfo says they hold
+    /// nothing live, so an open deletes what a crash leaves of them.
+    async fn delete_below(&mut self, first: u64) -> std::io::Result<()> {
+        let dead: Vec<u64> = self.pairs.range(..first).map(|(n, _)| *n).collect();
+        for number in &dead {
+            self.pairs.remove(number);
+            delete_pair(&self.provider, &self.dir, *number).await?;
+        }
+        Ok(())
+    }
+
+    /// Start a new pair: bitcask's `wrap_write_file/1`. Its header fences
+    /// the active pair where the next batch would have gone.
+    async fn roll(&mut self) -> std::io::Result<()> {
+        let active = *self.pairs.keys().next_back().expect("an active pair");
+        let header = FileHeader {
+            journal: self.id,
+            number: active + 1,
+            prev: active,
+            prev_last_batch: self.last_batch,
+            prev_data_end: self.data_end,
+            prev_hint_end: self.hint_end,
+        };
+        let pair = pair::create(&self.provider, &self.dir, &header, self.config.direct_io).await?;
+        self.pairs.insert(header.number, pair);
+        self.data_end = BLOCK_U64;
+        self.hint_end = BLOCK_U64;
+        Ok(())
+    }
+
+    /// Write the entries of a batch, durable, then its hint records,
+    /// durable: bitcask's `bitcask_fileops:write/4`, which appends the entry
+    /// to the data file and its hint to the hint file, with the hints
+    /// written only once the entries are synced.
+    async fn write_batch(&mut self, writes: &[Write]) -> std::io::Result<()> {
+        let number = self.last_batch + 1;
+        let count = u16::try_from(writes.len()).expect("bounded by MAX_BATCH_RECORDS");
+        let stamp = self.meta.stamp();
+        let active = *self.pairs.keys().next_back().expect("an active pair");
+        let entries_len: u64 = writes
+            .iter()
+            .map(|write| match write {
+                Write::Put { payload, .. } => {
+                    entry_footprint(u32::try_from(payload.len()).expect("checked"))
+                }
+                Write::Clear { .. } => entry_footprint(0),
+            })
+            .sum();
+        let mut entries = block_buf(usize_of(align_up(entries_len, BLOCK_U64)));
+        let hint_blocks = u64_of(writes.len()).div_ceil(RECORDS_PER_BLOCK);
+        let mut hints = block_buf(usize_of(hint_blocks * BLOCK_U64));
+        let mut located = Vec::with_capacity(writes.len());
+        let mut at = 0_usize;
+        for (index, write) in writes.iter().enumerate() {
+            let (ident, payload) = match write {
+                Write::Put {
+                    position,
+                    id,
+                    payload,
+                } => (
+                    Ident {
+                        kind: Kind::Put,
+                        index: u16::try_from(index).expect("bounded"),
+                        count,
+                        len: u32::try_from(payload.len()).expect("checked"),
+                        batch: number,
+                        position: *position,
+                        id: *id,
+                    },
+                    payload.as_slice(),
+                ),
+                Write::Clear { start, end } => (
+                    Ident {
+                        kind: Kind::Clear,
+                        index: u16::try_from(index).expect("bounded"),
+                        count,
+                        len: 0,
+                        batch: number,
+                        position: *start,
+                        id: Ident::clear_id(*end),
+                    },
+                    &[][..],
+                ),
+            };
+            let buf = entries.as_mut_slice();
+            let entry_crc = EntryHeader::encode(
+                &ident,
+                payload,
+                stamp,
+                self.tag,
+                &mut buf[at..at + ENTRY_HEADER],
+            );
+            buf[at + ENTRY_HEADER..at + ENTRY_HEADER + payload.len()].copy_from_slice(payload);
+            let offset = self.data_end + u64_of(at);
+            let hint_at = self.hint_end + u64_of(index) * RECORD_U64;
+            Hint {
+                ident,
+                offset,
+                entry_crc,
+            }
+            .encode(
+                self.tag,
+                &mut hints.as_mut_slice()[index * RECORD_SIZE..][..RECORD_SIZE],
+            );
+            located.push(Located {
+                file: active,
+                ident,
+                offset,
+                entry_crc,
+                hint_at,
+                damaged: false,
+            });
+            at += usize_of(entry_footprint(ident.len));
+        }
+        let pair = &self.pairs[&active];
+        write_blocks_durable(&pair.data, self.data_end / BLOCK_U64, entries).await?;
+        // The entries are durable and no hint names them yet: a power loss
+        // here keeps the batch only if every entry reads back whole.
+        moonpool_buggify::hint!("journal: entries durable, hints not written", HINT_PROB).await;
+        write_blocks_durable(&pair.hint, self.hint_end / BLOCK_U64, hints).await?;
+        self.data_end += align_up(entries_len, BLOCK_U64);
+        self.hint_end += hint_blocks * BLOCK_U64;
+        self.last_batch = number;
+        for at in located {
+            self.keydir.apply(at);
+        }
+        Ok(())
+    }
+}
+
+fn state_of(at: &Located) -> State {
+    if at.damaged {
+        State::Corrupt { id: at.ident.id }
+    } else {
+        State::Live {
+            id: at.ident.id,
+            len: at.ident.len,
+        }
+    }
+}
+
+const _: () = assert!(BLOCK.is_multiple_of(RECORD_SIZE));
+
+#[cfg(test)]
+mod tests {
+    use super::ancestors_of;
+
+    #[test]
+    fn ancestors_name_every_parent() {
+        assert_eq!(ancestors_of("wal"), vec!["."]);
+        assert_eq!(ancestors_of("a/b/c"), vec![".", "a", "a/b"]);
+        assert_eq!(ancestors_of("/a/b"), vec!["/", "/a"]);
+    }
+}
