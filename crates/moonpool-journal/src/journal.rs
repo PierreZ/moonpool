@@ -253,6 +253,12 @@ pub struct Journal<P: LocalStorageProvider> {
     /// A commit failed, or was dropped while it wrote: memory may not match
     /// the disk.
     poisoned: bool,
+    /// The shard this journal's regions are published in
+    /// ([`Journal::publish_layout`]); `None` publishes nothing.
+    layout_shard: Option<String>,
+    /// The regions are published with no stripe
+    /// ([`Journal::publish_layout_whole`]).
+    layout_whole: bool,
 }
 
 impl<P: LocalStorageProvider> std::fmt::Debug for Journal<P> {
@@ -499,6 +505,8 @@ impl<P: LocalStorageProvider> Journal<P> {
             last_batch: 0,
             keydir: Keydir::default(),
             poisoned: false,
+            layout_shard: None,
+            layout_whole: false,
         })
     }
 
@@ -612,6 +620,8 @@ impl<P: LocalStorageProvider> Journal<P> {
                 last_batch,
                 keydir,
                 poisoned: false,
+                layout_shard: None,
+                layout_whole: false,
             },
             recovery,
         )))
@@ -859,6 +869,71 @@ impl<P: LocalStorageProvider> Journal<P> {
         regions
     }
 
+    /// Publish [`Journal::regions`] to the provider in `shard`
+    /// ([`LocalStorageProvider::publish_store_layout`]), now and after every
+    /// commit, and the regions of each batch before its writes start: a
+    /// simulator then keeps a crash from tearing the copy of a position
+    /// the shard cannot afford to lose, the batch in flight included.
+    /// `None` stops publishing. Every provider but a simulator ignores it.
+    pub fn publish_layout(&mut self, shard: Option<String>) {
+        self.layout_shard = shard;
+        self.layout_whole = false;
+        self.publish_regions(Vec::new());
+    }
+
+    /// [`Journal::publish_layout`] with no stripe on any region: the copy
+    /// stands or falls whole. For a store whose replicas write different
+    /// records at the same position (a registry each replica fills in its
+    /// own order), so a position names no record shared between replicas.
+    /// A simulator then counts damage anywhere in the journal against the
+    /// whole copy.
+    pub fn publish_layout_whole(&mut self, shard: Option<String>) {
+        self.layout_shard = shard;
+        self.layout_whole = true;
+        self.publish_regions(Vec::new());
+    }
+
+    /// Publish the regions with those of a batch about to be written.
+    fn publish_in_flight(&self, located: &[Located]) {
+        if self.layout_shard.is_none() {
+            return;
+        }
+        let in_flight = located
+            .iter()
+            .filter(|at| at.ident.kind == Kind::Put)
+            .flat_map(|at| {
+                let layout = self.layout_of(at.ident.position, at);
+                [layout.record, layout.entry]
+            })
+            .collect();
+        self.publish_regions(in_flight);
+    }
+
+    /// Publish [`Journal::regions`] and `in_flight`, in the layout shard.
+    fn publish_regions(&self, in_flight: Vec<LayoutRegion>) {
+        let Some(shard) = &self.layout_shard else {
+            return;
+        };
+        let whole = self.layout_whole;
+        self.provider.publish_store_layout(&self.dir, || {
+            self.regions()
+                .into_iter()
+                .chain(in_flight)
+                .map(|region| {
+                    let region = region.sharded(Some(shard.clone()));
+                    if whole {
+                        LayoutRegion {
+                            stripe: None,
+                            ..region
+                        }
+                    } else {
+                        region
+                    }
+                })
+                .collect()
+        });
+    }
+
     /// Read the entry at `position` and check it against its identity.
     ///
     /// # Errors
@@ -982,6 +1057,7 @@ impl<P: LocalStorageProvider> Journal<P> {
         let result = self
             .commit_inner(batch, floor, entry_bytes, &mut issued)
             .await;
+        self.publish_regions(Vec::new());
         match result {
             Ok(()) => {
                 self.poisoned = false;
@@ -1165,6 +1241,7 @@ impl<P: LocalStorageProvider> Journal<P> {
             });
             at += usize_of(entry_footprint(ident.len));
         }
+        self.publish_in_flight(&located);
         let pair = &self.pairs[&active];
         write_blocks_durable(&pair.data, self.data_end / BLOCK_U64, entries).await?;
         // The entries are durable and no hint names them yet: a power loss
