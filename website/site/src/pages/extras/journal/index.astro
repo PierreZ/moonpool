@@ -21,9 +21,10 @@ const open = excerpt(test, "let (journal, recovery) =", "recovery.corrupt.is_emp
         that cuts there can erase data that the whole system agreed on.</p>
     </li>
     <li>
-      <h2>A record far from the entry.</h2>
-      <p>The journal keeps the identity of each entry in a second place. When the entry is damaged, the record
-        proves that it was written and says which entry it was.</p>
+      <h2>A record in another file.</h2>
+      <p>The journal keeps the identity of each entry twice: in the entry, and in a hint record in a second file, as
+        bitcask does. When the entry is damaged, the hint proves that it was written and says which entry it
+        was.</p>
     </li>
     <li>
       <h2>Commit a batch.</h2>
@@ -33,14 +34,14 @@ const open = excerpt(test, "let (journal, recovery) =", "recovery.corrupt.is_emp
     <li>
       <h2>Open, and read what recovery found.</h2>
       <Code theme="css-variables" lang="rust" code={open} />
-      <p>A damaged position is <code>Corrupt</code> or <code>Ambiguous</code>. Your replication layer gets a
-        corrupt entry again from a peer.</p>
+      <p>A damaged position is <code>Corrupt</code>. Your replication layer gets it again from a peer.</p>
     </li>
   </ol>
   <aside class="limits">
     <h2>What it does not do</h2>
-    <p>It cannot always tell. With one sync per commit (<code>Durability::Batched</code>), a damaged entry of the
-      last batch is <code>Ambiguous</code>: a crash or rot, and nothing on the machine says which.</p>
+    <p>It cannot always tell. When every hint record of the last batch is damaged and nothing else proves the
+      batch written, it looks exactly like a commit that a crash cut, and the open drops it. Set the metainfo in a
+      commit that must never be dropped: the metainfo then proves the batch.</p>
     <p>It does not replicate and it knows no protocol. It names the damage on one machine; the repair from a peer is
       your code. The design is CLSTORE, from the paper "Protocol-Aware Recovery for Consensus-Based Storage"
       (FAST '18).</p>

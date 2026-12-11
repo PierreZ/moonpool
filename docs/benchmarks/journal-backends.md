@@ -1,5 +1,9 @@
 # moonpool-journal on Tokio and compio
 
+> These numbers were measured on the segment journal (format 6), before the
+> rewrite as a bitcask store (format 7). They are kept for the comparison of
+> the two backends; new numbers come with the next run of `backends.rs`.
+
 The same `moonpool-journal` code on two storage backends, on a real
 filesystem:
 

@@ -283,18 +283,17 @@ and under the simulator in its own `#[test]`.
   owned `AlignedBuf` to the kernel and back, where the borrowed form copies
   through a bounce buffer. `BlockFile` adds block addressing, and `FileCursor`
   adds sequential reads and writes: a file has no stream I/O of its own.
-- `moonpool-journal`: a position-keyed CLSTORE journal that tells a crash
-  from corruption and names the damaged entry. Positions in any order,
-  `Batch::fits` / `fits_another`, `Journal::peek_meta`, metadata repair,
-  ambiguous tails, two faults on a witnessed batch or a rolled-back
-  metainfo refused as evidence, `Journal::verify_records` for a caller's
-  scrub of the persist records, layout regions for aimed faults, `hint!` points inside
-  each commit, and recycled segments: a dead segment's file becomes the
-  next one with a header write and a rename, and a new segment is
-  allocated (`StorageFile::allocate`), never zero-filled. It is written against the local provider
-  traits, so it runs on compio as well as Tokio and the simulator, and stays
-  `Send` over a `Send` provider. Batches, headers and
-  metainfo are encoded in place in aligned buffers and written with no copy.
+- `moonpool-journal`: a position-keyed CLSTORE journal laid out like
+  bitcask (data and hint file pairs, a keydir in memory) that tells a crash
+  from corruption and names the damaged entry. Positions in any order, a
+  batch whole or absent after a crash, two durable writes per commit
+  (entries, then hint records), `Journal::peek_meta`, two faults on a
+  witnessed batch or a metainfo that lost an update refused as evidence,
+  layout regions for aimed faults, and `hint!` points inside each commit.
+  It is written against the local provider traits, so it runs on compio as
+  well as Tokio and the simulator, and stays `Send` over a `Send` provider.
+  Batches, headers and metainfo are encoded in place in aligned buffers and
+  written with no copy.
 
 ### Metrics (`moonpool-prometheus`)
 
