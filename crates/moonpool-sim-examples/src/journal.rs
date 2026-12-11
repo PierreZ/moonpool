@@ -135,9 +135,11 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
-    fn touches(&self, position: u64) -> bool {
-        self.puts.iter().any(|(p, _)| *p == position)
-            || self.clears.iter().any(|r| r.contains(&position))
+    /// Whether this batch, landed, leaves `position` empty: a dropped
+    /// batch leaves it as it was, so only its clears and floor excuse an
+    /// acknowledged position that reads as nothing.
+    fn may_empty(&self, position: u64) -> bool {
+        self.clears.iter().any(|r| r.contains(&position))
             || self.floor.is_some_and(|f| position < f)
     }
 
@@ -191,14 +193,26 @@ impl LastBatch {
     }
 
     /// Whether `position` may read as `value` (`None`: nothing) because the
-    /// last batch was voided: as before it, or as nothing (the commit freed
-    /// the pair that held the value before it).
+    /// last batch was voided: exactly as before it. (A commit that deletes
+    /// pairs writes the metainfo, so it is witnessed and never voided.)
     fn may_read_as(&self, position: u64, value: Option<&Value>) -> bool {
         !self.witnessed
             && self
                 .before
                 .get(&position)
-                .is_some_and(|before| value.is_none() || before.as_ref() == value)
+                .is_some_and(|before| before.as_ref() == value)
+    }
+
+    /// The value under `id` that `position` held before a dropped last
+    /// batch.
+    fn before_as(&self, position: u64, id: &Id) -> Option<&Value> {
+        if self.witnessed {
+            return None;
+        }
+        self.before
+            .get(&position)
+            .and_then(Option::as_ref)
+            .filter(|(i, _)| i == id)
     }
 
     /// Whether `id` at `position` may be reported damaged because the last
@@ -693,9 +707,19 @@ impl Expected<'_> {
                         "on an honest disk no entry is ever reported damaged",
                         { "position" => position }
                     );
-                    match self.acked.get(&position) {
+                    // Write again the value the damaged entry holds, found by
+                    // its id: a put of the batch in flight (that batch
+                    // landed), the acknowledged value, or the value before a
+                    // dropped last batch.
+                    let named_value = self
+                        .pending
+                        .put_at(position)
+                        .find(|(i, _)| *i == id)
+                        .or_else(|| self.acked.get(&position).filter(|(i, _)| *i == id))
+                        .or_else(|| self.last.before_as(position, &id));
+                    match named_value.or_else(|| self.acked.get(&position)) {
                         Some(value) => {
-                            assert_reachable!("the node wrote a damaged acknowledged entry again");
+                            assert_reachable!("the node wrote a damaged entry again");
                             rewrite.push((position, value.clone()));
                         }
                         None => clear.push((position, id)),
@@ -774,7 +798,7 @@ async fn reconcile(
             { "position" => position, "last_batch" => journal.last_batch() }
         );
     }
-    check_whole_or_absent(journal, &pending, &replay, (&meta, floor));
+    check_whole_or_absent(journal, &pending, &replay, (&acked, &meta, floor));
     if writer == Writer::Chain {
         crate::journal_chain::check(&replay, journal.floor());
     }
@@ -794,7 +818,7 @@ async fn reconcile(
     for (position, value) in &acked {
         let kept = found.contains_key(position)
             || rewrite.iter().any(|(p, _)| p == position)
-            || pending.touches(*position)
+            || pending.may_empty(*position)
             || *position < journal.floor()
             || last.may_read_as(*position, found.get(position));
         assert_always!(
@@ -870,13 +894,17 @@ fn check_whole_or_absent(
     journal: &Journal<SimStorageProvider>,
     pending: &Pending,
     replay: &[(u64, Result<moonpool_journal::Entry, ReadError>)],
-    (acked_meta, acked_floor): (&[u8], u64),
+    (acked, acked_meta, acked_floor): (&BTreeMap<u64, Value>, &[u8], u64),
 ) {
     let floor = journal.floor();
+    // A put of the value already acknowledged there (a repair writing an
+    // entry again) reads the same landed or not: it proves nothing.
     let survivors: Vec<&(u64, Value)> = pending
         .puts
         .iter()
-        .filter(|(p, _)| *p >= floor && !pending.clears.iter().any(|r| r.contains(p)))
+        .filter(|(p, v)| {
+            *p >= floor && !pending.clears.iter().any(|r| r.contains(p)) && acked.get(p) != Some(v)
+        })
         .collect();
     let landed = |(position, (id, payload)): &(u64, Value)| {
         replay.iter().any(|(p, read)| {
@@ -1109,27 +1137,30 @@ impl FaultInjector for JournalStrike {
                 continue;
             };
             let whole = target.puts_only && ctx.random().random_bool(0.3);
+            let mut spots: Vec<(&str, u64)> = Vec::new();
             if whole {
                 for layout in &target.puts {
-                    rot(
-                        ctx,
-                        &ip,
-                        &layout.record.path,
-                        layout.record.bytes.start + 20,
-                    )?;
+                    spots.push((&layout.record.path, layout.record.bytes.start + 20));
                 }
-                rot(ctx, &ip, &first.entry.path, first.entry.bytes.end - 1)?;
-                assert_reachable!("a strike rotted every hint and the first entry of a batch");
+                spots.push((&first.entry.path, first.entry.bytes.end - 1));
             } else {
                 let at = ctx.random().random_range(0..target.puts.len());
                 let layout = &target.puts[at];
-                rot(
-                    ctx,
-                    &ip,
-                    &layout.record.path,
-                    layout.record.bytes.start + 20,
-                )?;
-                rot(ctx, &ip, &layout.entry.path, layout.entry.bytes.end - 1)?;
+                spots.push((&layout.record.path, layout.record.bytes.start + 20));
+                spots.push((&layout.entry.path, layout.entry.bytes.end - 1));
+            }
+            // A phantom write on this disk may have kept an acknowledged
+            // batch off the durable image: then there is nothing to rot.
+            if spots
+                .iter()
+                .any(|(path, at)| rot(ctx, &ip, path, *at).is_err())
+            {
+                assert_reachable!("a strike found its batch past the durable bytes");
+                continue;
+            }
+            if whole {
+                assert_reachable!("a strike rotted every hint and the first entry of a batch");
+            } else {
                 assert_reachable!("a strike rotted a hint and its entry");
             }
             ctx.crash_for(&ip, Duration::from_millis(50))?;

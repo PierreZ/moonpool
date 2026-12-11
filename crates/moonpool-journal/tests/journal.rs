@@ -902,3 +902,26 @@ fn under_moonpools_full_physics_batches_are_whole_or_absent_and_nothing_acknowle
     assert!(tally.landed > 0, "no batch in flight ever landed whole");
     assert!(tally.prefix_dropped > 0, "no pair was ever freed");
 }
+
+#[test]
+fn one_damaged_header_copy_of_an_empty_only_pair_is_served_by_its_twin() {
+    runtime().block_on(async {
+        let mut sim = sim(31);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+        drop(journal);
+        let (journal, _) = reopen(&mut sim).await.expect("reopen");
+        // The floor passes every position: pair 1 holds nothing live and
+        // goes, so the empty pair 2 is the only one left.
+        let mut batch = Batch::new();
+        batch.truncate_prefix(5);
+        let journal = commit(&mut sim, journal, batch).await.expect("commit");
+        assert_eq!(journal.pairs(), vec![2]);
+        drop(journal);
+        flip(&mut sim, format!("{DIR}/00000000000000000002.hint"), 40).await;
+        let (journal, recovery) = reopen(&mut sim).await.expect("the data file's copy serves");
+        assert_eq!(recovery.headers_damaged, 1);
+        assert_eq!(journal.floor(), 5);
+        assert_eq!(journal.positions().count(), 0);
+    });
+}

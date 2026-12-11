@@ -179,7 +179,8 @@
 //! cache, where a restart without a power loss would otherwise read them as
 //! written. Then it reads the hint files, pair by pair, and rebuilds the
 //! keydir. It reads an entry only where its hint is damaged, and every entry
-//! of the last batch.
+//! of the last pair's last batch (a batch an earlier open already fenced was
+//! checked then).
 //!
 //! A batch is **witnessed** when something other than its own damaged parts
 //! proves it durable: an intact hint record of it, a later batch, the fence
@@ -189,13 +190,15 @@
 //! | Entry | Hint record | Verdict |
 //! |---|---|---|
 //! | intact | valid | live |
-//! | intact | damaged | live; the hint is rebuilt from the entry (and written back in the last batch) |
+//! | intact | damaged | live; the hint is rebuilt from the entry (and written back when it is the last batch and all its entries are intact) |
 //! | payload damaged, header intact | valid, or the batch witnessed | [`State::Corrupt`]: reported, never dropped |
 //! | damaged | damaged, batch witnessed | [`OpenError::DoubleFault`]: refuse to open |
 //! | any part damaged | damaged, last batch not witnessed | torn by a crash: the batch is dropped whole |
 //!
-//! A sealed pair that ends short of its fence, or a log that ends before the
-//! high-water mark, is [`OpenError::LostBatch`]. An intact entry stamped
+//! A sealed pair whose batches end before its fence, or a log that ends
+//! before the high-water mark, is [`OpenError::LostBatch`]; a batch the
+//! fence or a later batch proves, with its first hint and first entry both
+//! damaged, is [`OpenError::DoubleFault`]. An intact entry stamped
 //! later than the metainfo proves that the metainfo lost an update
 //! ([`OpenError::MetaUpdateLost`]). A medium error reads as damaged bytes
 //! (CLSTORE's treatment of EIO). A file or a metainfo damaged beyond its

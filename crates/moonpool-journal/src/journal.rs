@@ -675,8 +675,11 @@ impl<P: LocalStorageProvider> Journal<P> {
             read_from_device(&hint).await?;
             let pair = Pair { data, hint };
             let (header, damaged) = read_header(&pair).await?;
+            // A crashed creation: no header copy decodes and nothing is past
+            // them. One damaged copy is a fault its twin serves, even on an
+            // empty pair.
             let torn_creation = is_newest
-                && damaged > 0
+                && header.is_none()
                 && pair.data.size_in_blocks().await? <= 1
                 && pair.hint.size_in_blocks().await? <= 1;
             if torn_creation {
@@ -1046,7 +1049,7 @@ impl<P: LocalStorageProvider> Journal<P> {
                 }
                 Write::Clear { .. } => entry_footprint(0),
             })
-            .sum();
+            .fold(0_u64, u64::saturating_add);
         if entry_bytes > MAX_OFFSET / 2 {
             return Err(CommitError::BatchTooLarge);
         }
