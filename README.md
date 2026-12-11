@@ -293,7 +293,12 @@ and under the simulator in its own `#[test]`.
   It is written against the local provider traits, so it runs on compio as
   well as Tokio and the simulator, and stays `Send` over a `Send` provider.
   Batches, headers and metainfo are encoded in place in aligned buffers and
-  written with no copy.
+  written with no copy. `merge` copies the live entries of the oldest pairs
+  forward and deletes them (bitcask's merge); `scrub` reads the journal
+  back from the device and repairs a damaged copy from its twin before a
+  second fault. Measured numbers (syncs and bytes per commit, merge write
+  amplification, open time, keydir bytes per key) are in
+  `docs/benchmarks/journal-numbers.md`.
 
 ### Metrics (`moonpool-prometheus`)
 

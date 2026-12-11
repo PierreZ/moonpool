@@ -353,13 +353,27 @@ arrival order with the ballot as identity and its promise as metainfo, then
 restarts and replays. Then it flips one byte of an acknowledged accept
 behind the journal's back. Reading it reports the slot damaged with the
 ballot its hint kept, the acceptor writes a peer's copy at the same slot,
-and a final reopen comes back clean. Nothing in the crate names the
+and a reopen comes back clean. Then the acceptor raises the floor past the
+slots it applied and merges until one pair is left: every open started a
+new pair, and the merge copies the live slots forward and deletes the old
+pairs. Last, a hint record rots while the journal runs; a scrub reads the
+journal back from the device and rebuilds the hint from its entry, so the
+next open finds nothing to repair. Nothing in the crate names the
 simulator: the provider is the only thing that changes.
 
-`bench.rs` measures commits on the real filesystem, and `backends.rs` runs
-the same journal on Tokio and on compio, buffered and with direct I/O
+`numbers.rs` gives the store's numbers on the real filesystem (`cargo run
+--release -p moonpool-journal --example numbers`). A wrapper around the
+provider counts every file call, so the syncs and bytes are exact: a commit
+is two durable writes whatever its size, a small commit writes a block in
+each file, a merge writes 1.1 to 1.2 bytes per live byte, an open reads
+every 64-byte hint record, and the keydir holds about 181 bytes per key. One
+run, and the comparison with bitcask's sync strategies, record sizes and
+keydir, is in
+[`docs/benchmarks/journal-numbers.md`](https://github.com/PierreZ/moonpool/blob/main/docs/benchmarks/journal-numbers.md).
+
+`bench.rs` measures commit throughput with many writers, and `backends.rs`
+runs the same journal on Tokio and on compio, buffered and with direct I/O
 (`cargo run --release -p moonpool-journal --features compio-providers
---example backends`). The numbers in
-[`docs/benchmarks/journal-backends.md`](https://github.com/PierreZ/moonpool/blob/main/docs/benchmarks/journal-backends.md)
-were measured on the segment journal this one replaced; measure on your own
-disk.
+--example backends`), with the numbers in
+[`docs/benchmarks/journal-backends.md`](https://github.com/PierreZ/moonpool/blob/main/docs/benchmarks/journal-backends.md).
+Measure on your own disk.

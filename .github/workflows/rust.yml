@@ -187,13 +187,18 @@ jobs:
           # the tests/tls.rs and tests/mtls.rs binaries and the TLS unit tests.
           nix develop --command cargo nextest run -p moonpool-rpc --features tls-pki -E 'binary(tls) | binary(mtls) | test(/tls::/)'
       # The journal on the real filesystem (TokioStorageProvider): write,
-      # restart, rot an entry on disk, repair. Self-checking.
+      # restart, rot an entry on disk, repair, merge, scrub. Self-checking.
       - name: moonpool-journal real-filesystem example
         run: nix develop --command cargo run -p moonpool-journal --example accept_log
-      # Smoke run of the journal benchmark: it builds and runs. Shared
-      # runners give noisy I/O, so the numbers are printed, never checked.
-      - name: moonpool-journal benchmark (smoke)
-        run: nix develop --command cargo run -p moonpool-journal --example bench -- --duration 1 --writers 2
+      # Smoke runs of the journal benchmarks: they build and run. Shared
+      # runners give noisy I/O, so the numbers are printed, never checked
+      # (numbers still checks that a merge empties the old pairs and that
+      # an open finds every key).
+      - name: moonpool-journal benchmarks (smoke)
+        run: |
+          nix develop --command cargo run -p moonpool-journal --example bench -- --duration 1 --writers 2
+          nix develop --command cargo run -p moonpool-journal --example numbers -- --quick
+          nix develop --command cargo run -p moonpool-journal --features compio-providers --example backends -- --duration 1 --sizes 128 --writers 2 --recovery-mib 4 --recovery-runs 1
       # The workspace doctest run gets moonpool-rpc's `derive` only through
       # feature unification; naming it keeps the derive examples and the
       # compile-fail doctests if that ever changes.
