@@ -842,6 +842,15 @@ async fn fail_then_restart_then_crash(seed: u64, failing: Failing) {
         "{at}: the restart read the page cache, not the device"
     );
     assert_eq!(journal.meta(), meta.as_slice(), "{at}");
+    // A position the restart kept must read back whole from the device: its
+    // hint alone, rewritten by the restart, would keep it live.
+    if live {
+        let (_, read) = read(&mut sim, journal, 2).await;
+        assert!(
+            read.is_ok(),
+            "{at}: the restart kept an entry the device never held: {read:?}"
+        );
+    }
 }
 
 #[test]
