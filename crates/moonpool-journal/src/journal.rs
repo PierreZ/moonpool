@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::ops::RangeBounds;
 
-use moonpool_core::{DirectIo, LayoutRegion, LocalStorageFile, LocalStorageProvider};
+use moonpool_core::{BlockFile, DirectIo, LayoutRegion, LocalStorageFile, LocalStorageProvider};
 
 use crate::batch::{Batch, Write};
 use crate::format::{
@@ -23,6 +23,12 @@ use crate::pair::{
 };
 use crate::recover::{Context, Fence, FileScan, Resolved, scan};
 use crate::{CommitError, Durable, OpenError, ReadError};
+
+mod merge;
+mod scrub;
+
+pub use merge::Merge;
+pub use scrub::{Scrub, ScrubError};
 
 /// A journal's identity, stamped in its meta file, its file headers and
 /// (as a 32-bit tag) every entry and hint record, so files of another
@@ -259,6 +265,8 @@ pub struct Journal<P: LocalStorageProvider> {
     /// The regions are published with no stripe
     /// ([`Journal::publish_layout_whole`]).
     layout_whole: bool,
+    /// Where the next [`Journal::scrub`] goes on; `None` starts a pass.
+    scrub_at: Option<scrub::Cursor>,
 }
 
 impl<P: LocalStorageProvider> std::fmt::Debug for Journal<P> {
@@ -416,12 +424,13 @@ async fn delete_pair<P: LocalStorageProvider>(
 /// The header of an open pair: the copy of either file that checks out.
 /// Returns it and how many copies were damaged.
 async fn read_header<F: LocalStorageFile>(
-    pair: &Pair<F>,
+    data: &BlockFile<F>,
+    hint: &BlockFile<F>,
 ) -> Result<(Option<FileHeader>, u32), OpenError> {
     let mut found = None;
     let mut damaged = 0;
     let mut other = None;
-    for (file, copy) in [(&pair.data, DATA_COPY), (&pair.hint, HINT_COPY)] {
+    for (file, copy) in [(data, DATA_COPY), (hint, HINT_COPY)] {
         if file.size_in_blocks().await? == 0 {
             damaged += 1;
             continue;
@@ -507,6 +516,7 @@ impl<P: LocalStorageProvider> Journal<P> {
             poisoned: false,
             layout_shard: None,
             layout_whole: false,
+            scrub_at: None,
         })
     }
 
@@ -622,6 +632,7 @@ impl<P: LocalStorageProvider> Journal<P> {
                 poisoned: false,
                 layout_shard: None,
                 layout_whole: false,
+                scrub_at: None,
             },
             recovery,
         )))
@@ -673,17 +684,16 @@ impl<P: LocalStorageProvider> Journal<P> {
             .await?;
             read_from_device(&data).await?;
             read_from_device(&hint).await?;
-            let pair = Pair { data, hint };
-            let (header, damaged) = read_header(&pair).await?;
+            let (header, damaged) = read_header(&data, &hint).await?;
             // A crashed creation: no header copy decodes and nothing is past
             // them. One damaged copy is a fault its twin serves, even on an
             // empty pair.
             let torn_creation = is_newest
                 && header.is_none()
-                && pair.data.size_in_blocks().await? <= 1
-                && pair.hint.size_in_blocks().await? <= 1;
+                && data.size_in_blocks().await? <= 1
+                && hint.size_in_blocks().await? <= 1;
             if torn_creation {
-                drop(pair);
+                drop((data, hint));
                 delete_pair(provider, dir, number).await?;
                 provider.sync_dir(dir).await?;
                 recovery.files_removed += 1;
@@ -723,7 +733,7 @@ impl<P: LocalStorageProvider> Journal<P> {
                 });
             }
             headers.push(header);
-            pairs.insert(number, pair);
+            pairs.insert(number, Pair { data, hint, header });
         }
         Ok((pairs, headers))
     }
@@ -1053,12 +1063,27 @@ impl<P: LocalStorageProvider> Journal<P> {
         if entry_bytes > MAX_OFFSET / 2 {
             return Err(CommitError::BatchTooLarge);
         }
+        self.commit_unchecked(batch, floor, entry_bytes, false)
+            .await
+    }
+
+    /// Write a checked batch. `release`: write the metainfo when the
+    /// oldest pair no longer holds a live position, even if the batch
+    /// changes neither the floor nor the metainfo, so that pair is deleted
+    /// (a merge).
+    async fn commit_unchecked(
+        &mut self,
+        batch: Batch,
+        floor: u64,
+        entry_bytes: u64,
+        release: bool,
+    ) -> Result<(), CommitError> {
         // Poisoned from the first await until memory follows the disk: a
         // commit dropped in the middle leaves it poisoned.
         self.poisoned = true;
         let mut issued = false;
         let result = self
-            .commit_inner(batch, floor, entry_bytes, &mut issued)
+            .commit_inner(batch, (floor, entry_bytes, release), &mut issued)
             .await;
         self.publish_regions(Vec::new());
         match result {
@@ -1080,8 +1105,7 @@ impl<P: LocalStorageProvider> Journal<P> {
     async fn commit_inner(
         &mut self,
         batch: Batch,
-        floor: u64,
-        entry_bytes: u64,
+        (floor, entry_bytes, release): (u64, u64, bool),
         issued: &mut bool,
     ) -> std::io::Result<()> {
         let raises_floor = floor > self.meta.floor;
@@ -1093,7 +1117,8 @@ impl<P: LocalStorageProvider> Journal<P> {
             *issued = true;
             self.write_batch(&batch.writes).await?;
         }
-        if raises_floor || batch.meta.is_some() {
+        let releases = release && self.first_live_pair() > self.first_pair();
+        if raises_floor || batch.meta.is_some() || releases {
             if !batch.writes.is_empty() {
                 // The batch is durable and the metainfo still names the old
                 // one.
@@ -1121,6 +1146,10 @@ impl<P: LocalStorageProvider> Journal<P> {
     /// or the active one. Every pair before it holds nothing live, and its
     /// tombstones can only clear what is older still, which is gone too:
     /// bitcask drops a tombstone only when no older file is left.
+    fn first_pair(&self) -> u64 {
+        *self.pairs.keys().next().expect("an active pair")
+    }
+
     fn first_live_pair(&self) -> u64 {
         let active = *self.pairs.keys().next_back().expect("an active pair");
         self.keydir

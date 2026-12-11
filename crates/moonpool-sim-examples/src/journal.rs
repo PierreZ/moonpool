@@ -36,6 +36,14 @@
 //! bytes, so the journal drops it, and its positions may read as they were
 //! before it.
 //!
+//! Now and then the node merges the oldest pairs or scrubs a stretch of the
+//! journal instead of committing, with a random budget (`maintain`).
+//! Neither changes what a position holds, so nothing is in flight and no
+//! exception is added: a crash anywhere in them must keep every
+//! acknowledged entry. After each, in the same life, the journal must hold
+//! exactly the acknowledged positions, each read as its value or, on the
+//! faulty disk, reported damaged under its acknowledged id.
+//!
 //! What the node does with a report is a replication layer's job, played
 //! from the ledger as a peer would: a damaged acknowledged entry is written
 //! again, a damaged entry that was never acknowledged is cleared, and a
@@ -81,7 +89,7 @@ use moonpool_journal::{
     Batch, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, OpenError,
     Recovery,
 };
-use moonpool_journal::{Layout, ReadError, State};
+use moonpool_journal::{Layout, ReadError, Scrub, ScrubError, State};
 use moonpool_sim::{
     FaultContext, FaultInjector, Process, RandomProvider, RebootKind, SimContext,
     SimStorageProvider, SimulationResult, StorageFault, StorageFaultMask, StorageProvider,
@@ -465,7 +473,7 @@ pub(crate) async fn live(
 ) -> Ended {
     if ledger.with(|state| state.rebuilding) {
         return match rebuild(ctx, ledger).await {
-            Ok(journal) => run(ctx, journal, ledger, writer).await,
+            Ok(journal) => run(ctx, journal, ledger, (disk, writer)).await,
             Err(ended) => ended,
         };
     }
@@ -473,7 +481,7 @@ pub(crate) async fn live(
         Opened::Journal(journal, recovery) => (*journal, recovery),
         Opened::Refused => {
             return match rebuild(ctx, ledger).await {
-                Ok(journal) => run(ctx, journal, ledger, writer).await,
+                Ok(journal) => run(ctx, journal, ledger, (disk, writer)).await,
                 Err(ended) => ended,
             };
         }
@@ -483,7 +491,7 @@ pub(crate) async fn live(
     if let Err(error) = reconcile(ctx, &mut journal, ledger, (disk, writer)).await {
         return Ended::Commit(error);
     }
-    run(ctx, journal, ledger, writer).await
+    run(ctx, journal, ledger, (disk, writer)).await
 }
 
 /// What [`open`] found.
@@ -531,15 +539,24 @@ pub(crate) async fn open(ctx: &SimContext, disk: Disk) -> Opened {
     }
 }
 
-/// Commit until an error ends it.
+/// Commit until an error ends it; now and then merge or scrub instead.
 async fn run(
     ctx: &SimContext,
     mut journal: Journal<SimStorageProvider>,
     ledger: &Ledger,
-    writer: Writer,
+    (disk, writer): (Disk, Writer),
 ) -> Ended {
     loop {
-        if let Err(error) = step(ctx, &mut journal, ledger, writer).await {
+        if ctx.random().random_range(0..6) == 0 {
+            match maintain(ctx, &mut journal, ledger, disk).await {
+                Ok(Maintained::Kept) => {}
+                Ok(Maintained::Rebuild) => match rebuild(ctx, ledger).await {
+                    Ok(rebuilt) => journal = rebuilt,
+                    Err(ended) => return ended,
+                },
+                Err(ended) => return ended,
+            }
+        } else if let Err(error) = step(ctx, &mut journal, ledger, writer).await {
             return Ended::Commit(error);
         }
         let pause = Duration::from_millis(ctx.random().random_range(1..20));
@@ -975,6 +992,161 @@ async fn repair(
         state.rewriting = false;
     });
     Ok(())
+}
+
+/// What a merge or a scrub left the node with.
+enum Maintained {
+    /// The journal, checked against the ledger.
+    Kept,
+    /// The scrub found two faults on one write: rebuild from the ledger.
+    Rebuild,
+}
+
+/// Merge the oldest pairs or scrub a stretch of the journal, with a random
+/// budget. Then check, in this life, that every acknowledged position reads
+/// its value (or, on the faulty disk, is reported damaged under its id),
+/// and play the replication layer for what was found damaged.
+///
+/// Neither changes what a position holds, so the ledger has nothing in
+/// flight: a crash anywhere in them must keep every acknowledged entry, and
+/// the oracle of the next open is the same as after a commit.
+async fn maintain(
+    ctx: &SimContext,
+    journal: &mut Journal<SimStorageProvider>,
+    ledger: &Ledger,
+    disk: Disk,
+) -> Result<Maintained, Ended> {
+    let budget = ctx.random().random_range(0..64_000_u64);
+    let mut damaged = if ctx.random().random_bool(0.5) {
+        let merge = journal.merge(budget).await.map_err(Ended::Commit)?;
+        if merge.copied > 0 {
+            assert_reachable!("a merge copied live entries forward");
+        }
+        if merge.pairs_removed > 0 {
+            assert_reachable!("a merge deleted a pair");
+            // Its metainfo's high-water mark covers every batch before it:
+            // nothing acknowledged is the unwitnessed last batch any more.
+            ledger.with(|state| state.last.witnessed = true);
+        }
+        if merge.done {
+            assert_reachable!("a merge left only the active pair");
+        }
+        merge.damaged
+    } else {
+        match journal.scrub(budget).await {
+            Ok(scrub) => {
+                note_scrub(&scrub);
+                scrub.damaged
+            }
+            Err(ScrubError::DoubleFault { .. }) => {
+                assert_always!(
+                    disk == Disk::Faulty,
+                    "on an honest disk a scrub never finds a double fault"
+                );
+                assert_reachable!("a scrub found a hint record and its entry both damaged");
+                return Ok(Maintained::Rebuild);
+            }
+            Err(ScrubError::Io(error)) => return Err(Ended::Open(OpenError::Io(error))),
+            Err(ScrubError::Poisoned) => return Err(Ended::Commit(CommitError::Poisoned)),
+        }
+    };
+    damaged.extend(check_live(journal, ledger, disk).await?);
+    damaged.sort_unstable_by_key(|(position, _)| *position);
+    damaged.dedup();
+    if damaged.is_empty() {
+        return Ok(Maintained::Kept);
+    }
+    assert_always!(
+        disk == Disk::Faulty,
+        "on an honest disk a merge or a scrub never finds damage"
+    );
+    let acked = ledger.with(|state| state.acked.clone());
+    let mut rewrite = Vec::new();
+    for (position, id) in damaged {
+        let value = acked.get(&position);
+        assert_always!(
+            value.is_some_and(|(acked_id, _)| *acked_id == id),
+            "damage found in a live journal names the acknowledged id",
+            { "position" => position }
+        );
+        if let Some(value) = value {
+            assert_reachable!("the node wrote again an entry a merge or a scrub found damaged");
+            rewrite.push((position, value.clone()));
+        }
+    }
+    repair(ctx, journal, ledger, (rewrite, Vec::new()))
+        .await
+        .map_err(Ended::Commit)?;
+    Ok(Maintained::Kept)
+}
+
+/// Record what a scrub exercised.
+fn note_scrub(scrub: &Scrub) {
+    if scrub.pass_done {
+        assert_reachable!("a scrub finished a pass");
+    }
+    if scrub.hints_repaired > 0 {
+        assert_reachable!("a scrub rewrote a hint record from its entry");
+    }
+    if scrub.hints_unrepaired > 0 {
+        assert_reachable!("a scrub left a hint block whose other entry is damaged");
+    }
+    if scrub.meta_repaired > 0 {
+        assert_reachable!("a scrub rewrote a metainfo copy");
+    }
+    if scrub.headers_repaired > 0 {
+        assert_reachable!("a scrub rewrote a file header copy");
+    }
+    if !scrub.damaged.is_empty() {
+        assert_reachable!("a scrub found a damaged entry");
+    }
+}
+
+/// In a live journal nothing is in flight: the positions are exactly the
+/// acknowledged ones, and each reads its acknowledged value, or, on the
+/// faulty disk, is reported damaged under its acknowledged id. Returns the
+/// damaged ones.
+async fn check_live(
+    journal: &Journal<SimStorageProvider>,
+    ledger: &Ledger,
+    disk: Disk,
+) -> Result<Vec<(u64, Id)>, Ended> {
+    let acked = ledger.with(|state| state.acked.clone());
+    let positions: Vec<u64> = journal.positions().map(|(p, _)| p).collect();
+    assert_always!(
+        positions.iter().eq(acked.keys()),
+        "a live journal holds exactly the acknowledged positions",
+        { "journal" => positions.len(), "acked" => acked.len() }
+    );
+    let replay = journal.replay(..).await.map_err(|error| {
+        Ended::Commit(CommitError::Io {
+            error,
+            durable: Durable::No,
+        })
+    })?;
+    let mut damaged = Vec::new();
+    for (position, read) in replay {
+        let value = acked.get(&position);
+        match read {
+            Ok(entry) => assert_always!(
+                value.is_some_and(|(id, payload)| *id == entry.id && *payload == entry.payload),
+                "a live journal reads each position's acknowledged value",
+                { "position" => position }
+            ),
+            Err(ReadError::Damaged { id, .. }) => {
+                assert_always!(
+                    disk == Disk::Faulty,
+                    "on an honest disk no entry is ever reported damaged",
+                    { "position" => position }
+                );
+                damaged.push((position, id));
+            }
+            Err(error) => assert_always!(false, "a replay reports damage, nothing else", {
+                "position" => position, "error" => error
+            }),
+        }
+    }
+    Ok(damaged)
 }
 
 /// An id unique to `(position, version)`.

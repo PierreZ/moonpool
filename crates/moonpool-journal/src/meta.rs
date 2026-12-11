@@ -182,6 +182,22 @@ impl<F: LocalStorageFile> MetaFile<F> {
         Ok(())
     }
 
+    /// Read both copies from the device and rewrite each that is not
+    /// `held`, the value this open holds, one copy at a time. Returns how
+    /// many copies were rewritten. Both copies damaged is no loss here: the
+    /// open holds the value, so both are written again.
+    pub async fn scrub(&self, held: &Meta) -> std::io::Result<u32> {
+        read_from_device(&self.file).await?;
+        let mut repaired = 0;
+        for copy in [Copy::A, Copy::B] {
+            if self.read(copy).await?.ok().as_ref() != Some(held) {
+                self.write_durable(copy, held).await?;
+                repaired += 1;
+            }
+        }
+        Ok(repaired)
+    }
+
     /// Replace the value: copy A, durable, then copy B, durable, so at most
     /// one copy is ever in flight. Each copy is one durable write where a
     /// write and a sync were two. The file never changes size, and every

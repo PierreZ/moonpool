@@ -83,7 +83,15 @@ journal.commit(batch).await?;
   They are no-ops in production; in a simulation the simulator may reboot
   the process at one of them.
 
-No merge yet: space comes back through the floor only.
+- **Merge.** `merge(budget)` copies the live entries of the oldest pairs
+  into the active pair, as one batch, then deletes each pair that holds
+  nothing live, once the metainfo that lets it go is durable (bitcask's
+  merge). A damaged entry is reported and keeps its pair.
+- **Scrub.** `scrub(budget)` reads the journal back from the device in
+  steps: it rewrites a damaged metainfo or file header copy from the value
+  the open holds, rebuilds a damaged hint record from its entry, and reports
+  a damaged live entry, before a second fault on the same twin makes the
+  next open refuse.
 
 ## On disk
 
@@ -123,8 +131,8 @@ filesystem.
   cache;
 - crash loops under two fault models (the paper's sector-atomic model, and
   moonpool's full model with lost, latent and shorn sectors), with crashes
-  inside recovery, floor raises that delete pairs, rolls, one hint rotted
-  between rounds, and restarts right after a failed commit. The oracle
+  inside recovery, floor raises and merges that delete pairs, scrubs, rolls,
+  one hint rotted between rounds, and restarts right after a failed commit. The oracle
   accepts no damage at all on acknowledged data, and a batch is whole or
   absent.
 

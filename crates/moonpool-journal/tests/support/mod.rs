@@ -52,6 +52,21 @@ pub(crate) struct Tally {
     pub hints_rotted: u32,
     /// The most pairs a journal had at once.
     pub most_pairs: usize,
+    /// Merges that ran to the end, and the pairs they deleted.
+    pub merges: usize,
+    pub pairs_merged: u32,
+    /// Scrub calls that ran to the end, passes they finished, and hint
+    /// records they rewrote.
+    pub scrubs: usize,
+    pub scrub_passes: usize,
+    pub hints_scrubbed: u32,
+}
+
+/// One step of a round: a commit, a merge or a scrub, each with its budget.
+enum Step {
+    Commit(Pending),
+    Merge(u64),
+    Scrub(u64),
 }
 
 /// A tiny deterministic generator.
@@ -109,7 +124,12 @@ struct Ledger {
     /// The batch in flight when the writer stopped.
     pending: Option<Pending>,
     commits: usize,
-    /// Whether the last commit failed.
+    merges: usize,
+    pairs_merged: u32,
+    scrubs: usize,
+    scrub_passes: usize,
+    hints_scrubbed: u32,
+    /// Whether the last commit, merge or scrub failed.
     failed: bool,
 }
 
@@ -186,8 +206,14 @@ pub(crate) fn crash_loop(seed: u64, model: CrashModel, tally: &mut Tally) {
             let ops = 1 + rng.below(10);
             let mut plan = Vec::new();
             for _ in 0..ops {
-                version += 1;
-                plan.push(random_batch(&mut rng, &ledger, version));
+                plan.push(match rng.below(8) {
+                    0 => Step::Merge(rng.below(40_000)),
+                    1 => Step::Scrub(rng.below(40_000)),
+                    _ => {
+                        version += 1;
+                        Step::Commit(random_batch(&mut rng, &ledger, version))
+                    }
+                });
             }
             let handle = tokio::spawn(write(journal, plan, Arc::clone(&ledger)));
             let budget = rng.below(500);
@@ -202,7 +228,15 @@ pub(crate) fn crash_loop(seed: u64, model: CrashModel, tally: &mut Tally) {
                 sim.simulate_crash_for_process(ip(), true);
             }
         }
-        tally.commits += ledger.lock().expect("ledger").commits;
+        {
+            let ledger = ledger.lock().expect("ledger");
+            tally.commits += ledger.commits;
+            tally.merges += ledger.merges;
+            tally.pairs_merged += ledger.pairs_merged;
+            tally.scrubs += ledger.scrubs;
+            tally.scrub_passes += ledger.scrub_passes;
+            tally.hints_scrubbed += ledger.hints_scrubbed;
+        }
         let names = run(&mut sim, |provider| async move {
             moonpool_core::StorageProvider::list_dir(&provider, DIR).await
         })
@@ -231,7 +265,12 @@ pub(crate) async fn cut_after<T>(
         tokio::task::yield_now().await;
     }
     handle.abort();
-    let _ = handle.await;
+    // A check inside the task that failed fails the test.
+    if let Err(error) = handle.await
+        && error.is_panic()
+    {
+        std::panic::resume_unwind(error.into_panic());
+    }
 }
 
 /// Flip one byte of one valid hint record of a random pair, durably, whose
@@ -360,8 +399,51 @@ fn random_batch(rng: &mut Rng, ledger: &Shared, version: u64) -> Pending {
     pending
 }
 
-async fn write(mut journal: J, plan: Vec<Pending>, ledger: Shared) {
-    for pending in plan {
+async fn write(mut journal: J, plan: Vec<Step>, ledger: Shared) {
+    for step in plan {
+        let pending = match step {
+            Step::Commit(pending) => pending,
+            Step::Merge(budget) => {
+                // The copies hold the values the ledger holds: nothing is
+                // in flight, and a crash anywhere in the merge must keep
+                // every acknowledged entry.
+                let Ok(merge) = journal.merge(budget).await else {
+                    ledger.lock().expect("ledger").failed = true;
+                    return;
+                };
+                assert!(
+                    merge.damaged.is_empty(),
+                    "no fault damaged a durable byte, yet the merge found damage: {merge:?}"
+                );
+                let mut ledger = ledger.lock().expect("ledger");
+                ledger.merges += 1;
+                ledger.pairs_merged += merge.pairs_removed;
+                continue;
+            }
+            Step::Scrub(budget) => {
+                let scrub = match journal.scrub(budget).await {
+                    Ok(scrub) => scrub,
+                    Err(moonpool_journal::ScrubError::DoubleFault { batch, index }) => {
+                        panic!(
+                            "one fault at most, yet the scrub found two: batch {batch} write {index}"
+                        )
+                    }
+                    Err(_) => {
+                        ledger.lock().expect("ledger").failed = true;
+                        return;
+                    }
+                };
+                assert!(
+                    scrub.damaged.is_empty(),
+                    "no fault damaged a durable byte, yet the scrub found damage: {scrub:?}"
+                );
+                let mut ledger = ledger.lock().expect("ledger");
+                ledger.scrubs += 1;
+                ledger.scrub_passes += usize::from(scrub.pass_done);
+                ledger.hints_scrubbed += scrub.hints_repaired;
+                continue;
+            }
+        };
         let mut batch = Batch::new();
         for (position, (id, bytes)) in &pending.puts {
             batch.put(*position, *id, bytes.clone());

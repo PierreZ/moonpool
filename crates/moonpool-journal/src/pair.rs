@@ -47,6 +47,9 @@ pub(crate) fn parse_name(name: &str) -> Option<(u64, bool)> {
 pub(crate) struct Pair<F> {
     pub data: BlockFile<F>,
     pub hint: BlockFile<F>,
+    /// The header both files hold: the scrub rewrites a damaged copy from
+    /// it.
+    pub header: FileHeader,
 }
 
 pub(crate) async fn open_file<P: LocalStorageProvider>(
@@ -117,11 +120,16 @@ pub(crate) async fn create<P: LocalStorageProvider>(
                 direct_io,
             )
             .await?,
+            header: *header,
         });
     }
     let hint = files.pop().expect("two files");
     let data = files.pop().expect("two files");
-    Ok(Pair { data, hint })
+    Ok(Pair {
+        data,
+        hint,
+        header: *header,
+    })
 }
 
 #[cfg(test)]

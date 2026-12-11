@@ -1,0 +1,144 @@
+//! Merge: copy the live entries of the oldest pairs forward and delete those
+//! pairs. Bitcask's `bitcask:merge/3` (`merge1/4`, `merge_files/1`,
+//! `merge_single_entry/6`, `inner_merge_write/6`) with a prefix of the
+//! readable files as input.
+//!
+//! Bitcask folds each input file and copies an entry when the keydir still
+//! points at it (`out_of_date/8`); here the keydir already says where each
+//! live position is, so the merge walks it and reads only what it copies.
+//! Bitcask writes into separate merge files while the writer goes on; here
+//! one owner does both, so the copies are an ordinary batch in the active
+//! pair: whole or absent after a crash, and the chain of pairs stays one
+//! line. A tombstone is never copied: the input is always the oldest pairs,
+//! so nothing older is left for it to hide (bitcask drops a tombstone in a
+//! `prefix` or `full` merge for the same reason). A damaged entry is never
+//! skipped as bitcask's fold does: it is reported, and its pair stays until
+//! the caller writes the position again or clears it.
+
+use super::{Journal, entry_footprint};
+use crate::batch::Batch;
+use crate::format::{Id, MAX_BATCH_RECORDS, MAX_OFFSET};
+use crate::{CommitError, Durable, ReadError};
+use moonpool_core::LocalStorageProvider;
+
+/// What one [`Journal::merge`] call did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Merge {
+    /// Live entries copied into the active pair, in one batch.
+    pub copied: u32,
+    /// The bytes those entries take in the data file.
+    pub bytes: u64,
+    /// File pairs deleted: they held nothing live any more.
+    pub pairs_removed: u32,
+    /// Live positions whose entry is damaged, with their identity: they
+    /// keep their pair, and every pair after it, from going. As for a
+    /// [`read`](Journal::read) that returned [`ReadError::Damaged`], fetch
+    /// each from a peer and write it again, or clear it.
+    pub damaged: Vec<(u64, Id)>,
+    /// Only the active pair is left: there is nothing to merge.
+    pub done: bool,
+}
+
+impl<P: LocalStorageProvider> Journal<P> {
+    /// Copy the live entries of the oldest pairs into the active pair, up to
+    /// about `budget` bytes, then delete each pair that holds nothing live
+    /// any more. A call copies at least one entry when there is one, so a
+    /// budget of 0 still makes progress.
+    ///
+    /// The copies are one batch, committed like any other: a crash leaves
+    /// all of them or none, and the old entries stay live until the batch is
+    /// durable. A pair is deleted only after the metainfo that lets it go is
+    /// durable, and that metainfo's high-water mark covers the batch of
+    /// copies, so the copies are witnessed before their originals are gone.
+    ///
+    /// Entries are read and checked before they are copied. A damaged one is
+    /// reported in [`Merge::damaged`] and marked
+    /// [`State::Corrupt`](crate::State::Corrupt); its pair stays, and the
+    /// merge goes no further than it.
+    ///
+    /// # Errors
+    /// [`CommitError::Io`] (the journal is then poisoned: reopen), with
+    /// [`Durable::No`] when a read failed before anything was written;
+    /// [`CommitError::Poisoned`] after an earlier failure.
+    pub async fn merge(&mut self, budget: u64) -> Result<Merge, CommitError> {
+        if self.poisoned {
+            return Err(CommitError::Poisoned);
+        }
+        let mut out = Merge::default();
+        let active = self.active_pair();
+        let mut batch = Batch::new();
+        let mut entry_bytes = 0_u64;
+        let inputs: Vec<u64> = self.pairs.range(..active).map(|(n, _)| *n).collect();
+        'pairs: for number in inputs {
+            let mut live: Vec<(u64, u64, bool, Id)> = self
+                .keydir
+                .slots
+                .iter()
+                .filter(|(_, at)| at.file == number)
+                .map(|(position, at)| (*position, at.offset, at.damaged, at.ident.id))
+                .collect();
+            // In file order: the reads go through the data file once.
+            live.sort_unstable_by_key(|(_, offset, _, _)| *offset);
+            for (position, _, damaged, id) in live {
+                if damaged {
+                    out.damaged.push((position, id));
+                    continue;
+                }
+                if batch.len() == MAX_BATCH_RECORDS || (!batch.is_empty() && entry_bytes >= budget)
+                {
+                    break 'pairs;
+                }
+                match self.read(position).await {
+                    Ok(entry) => {
+                        let footprint = u32::try_from(entry.payload.len())
+                            .map_or(u64::MAX / 4, entry_footprint);
+                        if entry_bytes.saturating_add(footprint) > MAX_OFFSET / 2 {
+                            break 'pairs;
+                        }
+                        entry_bytes += footprint;
+                        out.copied += 1;
+                        batch.put(position, entry.id, entry.payload);
+                    }
+                    Err(ReadError::Damaged { id, .. }) => {
+                        if let Some(at) = self.keydir.slots.get_mut(&position) {
+                            at.damaged = true;
+                        }
+                        out.damaged.push((position, id));
+                    }
+                    Err(ReadError::Io(error)) => {
+                        self.poisoned = true;
+                        return Err(CommitError::Io {
+                            error,
+                            durable: Durable::No,
+                        });
+                    }
+                    Err(ReadError::Empty { .. }) => {}
+                }
+            }
+            if !out.damaged.is_empty() {
+                // The pair stays: no later pair can go before it.
+                break;
+            }
+        }
+        out.bytes = entry_bytes;
+        // Counted by number: the commit may roll onto a new pair too.
+        let before: Vec<u64> = self.pairs.range(..active).map(|(n, _)| *n).collect();
+        if !batch.is_empty() || self.first_live_pair() > self.first_pair() {
+            let floor = self.meta.floor;
+            self.commit_unchecked(batch, floor, entry_bytes, true)
+                .await?;
+        }
+        let removed = before
+            .iter()
+            .filter(|n| !self.pairs.contains_key(n))
+            .count();
+        out.pairs_removed = u32::try_from(removed).unwrap_or(u32::MAX);
+        out.done = self.pairs.len() == 1;
+        Ok(out)
+    }
+
+    /// The number of the active pair.
+    pub(super) fn active_pair(&self) -> u64 {
+        *self.pairs.keys().next_back().expect("an active pair")
+    }
+}

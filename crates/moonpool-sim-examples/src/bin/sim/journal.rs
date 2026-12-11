@@ -11,6 +11,9 @@
 //!   reported durable. Every boot checks that the journal returned each
 //!   acknowledged write, with no damage reported and no open refused.
 //!
+//! The node also merges and scrubs the journal now and then; each run must
+//! see a merge delete a pair and a scrub finish a pass.
+//!
 //! Then the same two disks again with the hash-chain writer
 //! (`journal_chain::ChainNode`): blocks at sequential positions, each naming
 //! the hash of the chain before it, judged on disk after every open.
@@ -118,6 +121,19 @@ fn run(disk: Disk, writer: Writer, iterations: usize) -> SimulationReport {
     builder.run().expect("simulation configuration is valid")
 }
 
+/// What every run must reach, unless it replays one seed.
+const MUST_REACH: [&str; 2] = ["a merge deleted a pair", "a scrub finished a pass"];
+
+/// Fail unless `report` reached each of [`MUST_REACH`].
+fn finish(report: &SimulationReport) {
+    finish_or_exit_on_failure(report);
+    if env::<u64>("JOURNAL_SIM_SEED").is_none() {
+        for msg in MUST_REACH {
+            finish_or_exit_unless_reached(report, msg);
+        }
+    }
+}
+
 fn main() {
     moonpool_sim::init_sim_tracing(tracing::Level::WARN);
 
@@ -126,7 +142,7 @@ fn main() {
 
     if wanted("faulty") {
         eprintln!("=== journal on a faulty disk ===");
-        finish_or_exit_on_failure(&run(Disk::Faulty, Writer::Random, seeds(50)));
+        finish(&run(Disk::Faulty, Writer::Random, seeds(50)));
     }
     // More seeds: a seed is cheap, and the path this disk is for (a failed
     // writeback, then a restart that keeps the page cache, then a power
@@ -134,17 +150,17 @@ fn main() {
     if wanted("honest") {
         eprintln!("=== journal on an honest disk ===");
         let honest = run(Disk::Honest, Writer::Random, seeds(500));
-        finish_or_exit_on_failure(&honest);
+        finish(&honest);
         if env::<u64>("JOURNAL_SIM_SEED").is_none() {
             finish_or_exit_unless_reached(&honest, STRANDED_KEPT);
         }
     }
     if wanted("chain-faulty") {
         eprintln!("=== hash chain on a faulty disk ===");
-        finish_or_exit_on_failure(&run(Disk::Faulty, Writer::Chain, seeds(50)));
+        finish(&run(Disk::Faulty, Writer::Chain, seeds(50)));
     }
     if wanted("chain-honest") {
         eprintln!("=== hash chain on an honest disk ===");
-        finish_or_exit_on_failure(&run(Disk::Honest, Writer::Chain, seeds(200)));
+        finish(&run(Disk::Honest, Writer::Chain, seeds(200)));
     }
 }
