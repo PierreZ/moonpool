@@ -13,7 +13,7 @@ use moonpool_core::{DirectIo, IoConstraints, OpenOptions};
 use super::{
     DiskDegradationState, DiskEpisodeKind, FileId, HandleId, OperationId, StorageEvent,
     state::{
-        FileState, HandleState, Name, PendingOpType, PendingStorageOp, StorageState, Wait,
+        FileState, HandleState, Name, PendingOpType, PendingStorageOp, Queued, StorageState, Wait,
         WritebackErrors,
     },
 };
@@ -51,34 +51,14 @@ pub(crate) struct StorageActions {
     pub(crate) wakes: WakeBatch,
 }
 
-/// One operation in flight that a faster disk serves sooner: its completion
-/// moves from `at` to `now + (at - now) * to / from`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Reprice {
-    /// The operation whose completion moves.
-    pub(crate) operation_id: OperationId,
-    /// The disk slowness the operation was priced at.
-    pub(crate) from: u32,
-    /// The disk slowness it drains at from now on (smaller than `from`).
-    pub(crate) to: u32,
-}
+/// One operation that a faster disk serves sooner, and its new completion
+/// time on the scheduler's clock.
+pub(crate) type Reprice = (OperationId, Duration);
 
-impl Reprice {
-    /// When an operation due at `at` completes once what is left of its wait
-    /// after `now` runs at the new speed.
-    pub(crate) fn at(self, at: Duration, now: Duration) -> Duration {
-        drain_faster(at, now, self.from, self.to)
-    }
-}
-
-/// When work due at `at`, priced at slowness `from`, is done once what is
-/// left of it after `now` runs at slowness `to`.
-fn drain_faster(at: Duration, now: Duration, from: u32, to: u32) -> Duration {
-    let left = at.saturating_sub(now).as_nanos();
-    let scaled = left * u128::from(to) / u128::from(from.max(1));
-    now.saturating_add(Duration::from_nanos(
-        u64::try_from(scaled).unwrap_or(u64::MAX),
-    ))
+/// `wait` priced at slowness `from`, run at slowness `to` instead.
+fn rescale(wait: Duration, from: u32, to: u32) -> Duration {
+    let scaled = wait.as_nanos() * u128::from(to) / u128::from(from.max(1));
+    Duration::from_nanos(u64::try_from(scaled).unwrap_or(u64::MAX))
 }
 
 /// Value captured when one exact storage operation completes.
@@ -1180,16 +1160,22 @@ impl StorageEngine {
             }) => expires_at,
             _ => now,
         };
-        let free_at = self
-            .state
-            .busy_until
-            .get(&owner_ip)
-            .map_or(now, |&(free_at, _)| free_at);
+        let free_at = self.state.busy_until.get(&owner_ip).copied().unwrap_or(now);
         let start = now.max(free_at).max(stall_end);
         let done = start.saturating_add(service.saturating_mul(slow));
-        self.state.busy_until.insert(owner_ip, (done, slow));
-        done.saturating_add(base.saturating_mul(slow))
-            .saturating_sub(now)
+        self.state.busy_until.insert(owner_ip, done);
+        let at = done.saturating_add(base.saturating_mul(slow));
+        self.state.last_queued = Some(Queued {
+            owner_ip,
+            issued: now,
+            stall_end,
+            start,
+            service,
+            base,
+            slow,
+            at,
+        });
+        at.saturating_sub(now)
     }
 
     /// Shorten one transfer to a deterministic prefix, the way a real
@@ -1278,15 +1264,15 @@ impl StorageEngine {
         Ok((operation_id, actions))
     }
 
-    /// Remember that `operation_id` was priced on a slow disk, so a disk
-    /// that gets faster can reprice it.
+    /// File the place in the disk queue that the last `queued_latency`
+    /// priced under `operation_id`, so a disk that gets faster can replay
+    /// its queue (see [`set_slow_factor`](Self::set_slow_factor)).
     pub(super) fn note_price(&mut self, operation_id: OperationId, owner_ip: IpAddr) {
-        let slow = self.slow_factor(owner_ip);
-        if slow > 1 {
-            self.state
-                .priced_slow
-                .insert(operation_id, (owner_ip, slow));
-        }
+        let Some(queued) = self.state.last_queued.take() else {
+            return;
+        };
+        debug_assert_eq!(queued.owner_ip, owner_ip, "priced on the disk it runs on");
+        self.state.queued.insert(operation_id, queued);
     }
 
     fn register_operation(
@@ -1311,7 +1297,7 @@ impl StorageEngine {
     /// Remove one operation from the in-flight set, ending its disk activity.
     fn take_pending(&mut self, operation_id: OperationId) -> Option<PendingStorageOp> {
         let pending = self.state.pending_ops.remove(&operation_id)?;
-        self.state.priced_slow.remove(&operation_id);
+        self.state.queued.remove(&operation_id);
         let now = self.state.clock;
         self.state
             .activity
@@ -1352,50 +1338,102 @@ impl StorageEngine {
     /// Set the disk slowness of `ip` (1 is healthy).
     ///
     /// A disk that gets faster serves the rest of its queue at the new
-    /// speed: what is left of the wait of each operation in flight that was
-    /// priced slower is scaled down from `now`, and so is the end of the
-    /// queue. The caller moves the returned completions in the scheduler.
-    /// The disk drained at the old speed until `now` and drains at the new
-    /// one after, so the queue a gray failure built does not outlive it, and
-    /// no wait gets longer. A disk that gets slower changes only what it is
-    /// asked next: the work already queued keeps its price.
+    /// speed. The queue is replayed from `now` (the scheduler's clock) in
+    /// the order the disk started it: an operation in service finishes what
+    /// is left of its service at the new speed, the next ones start when the
+    /// disk is free again (never before they were issued, and never before
+    /// the stall they waited for ends), and an operation past its service
+    /// finishes what is left of its latency at the new speed. Work priced at
+    /// a slowness below the new one keeps its own. No completion moves
+    /// later and the order of service stays the same, so the queue a gray
+    /// failure built does not outlive it. The caller moves the returned
+    /// completions in the scheduler. A disk that gets slower changes only
+    /// what it is asked next.
     pub(crate) fn set_slow_factor(
         &mut self,
         ip: IpAddr,
         factor: u32,
         now: Duration,
     ) -> Vec<Reprice> {
+        let from = self.slow_factor(ip);
         let to = factor.max(1);
         if to == 1 {
             self.state.slow_factors.remove(&ip);
         } else {
             self.state.slow_factors.insert(ip, to);
         }
-        let mut reprices = Vec::new();
+        if to >= from {
+            return Vec::new();
+        }
+        let reprices = self.replay_queue(ip, from, to, now);
+        if !reprices.is_empty() {
+            assert_reachable!("disk: a faster disk repriced the work it had queued");
+        }
+        reprices
+    }
+
+    /// Replay `ip`'s disk queue from `now` at slowness `to` (see
+    /// [`set_slow_factor`](Self::set_slow_factor)); `from` is the slowness
+    /// the disk had until now.
+    fn replay_queue(&mut self, ip: IpAddr, from: u32, to: u32, now: Duration) -> Vec<Reprice> {
         let state = &mut self.state;
         let (pending, namespace) = (&state.pending_ops, &state.namespace_ops);
         state
-            .priced_slow
+            .queued
             .retain(|id, _| pending.contains_key(id) || namespace.contains_key(id));
-        for (&operation_id, (owner_ip, priced)) in &mut state.priced_slow {
-            if *owner_ip == ip && *priced > to {
-                reprices.push(Reprice {
-                    operation_id,
-                    from: *priced,
-                    to,
-                });
-                *priced = to;
+        let mut order = state
+            .queued
+            .iter()
+            .filter(|(_, queued)| queued.owner_ip == ip)
+            .map(|(&id, queued)| (queued.start, id))
+            .collect::<Vec<_>>();
+        order.sort_unstable();
+        let mut reprices = Vec::new();
+        let mut free = now;
+        let mut in_service = false;
+        for (_, id) in order {
+            let queued = state.queued.get_mut(&id).expect("listed from the queue");
+            let rate = queued.slow.min(to);
+            let done = queued
+                .start
+                .saturating_add(queued.service.saturating_mul(queued.slow));
+            let (new_done, new_at) = if done <= now {
+                // Past its service: only its latency is left.
+                let left = rescale(queued.at.saturating_sub(now), queued.slow, rate);
+                (done, now.saturating_add(left))
+            } else {
+                let new_done = if queued.start < now {
+                    now.saturating_add(rescale(done.saturating_sub(now), queued.slow, rate))
+                } else {
+                    free.max(queued.issued)
+                        .max(queued.stall_end)
+                        .saturating_add(queued.service.saturating_mul(rate))
+                };
+                in_service = true;
+                free = free.max(new_done);
+                (
+                    new_done,
+                    new_done.saturating_add(queued.base.saturating_mul(rate)),
+                )
+            };
+            let new_done = new_done.min(done);
+            let new_at = new_at.min(queued.at);
+            queued.start = new_done.saturating_sub(queued.service.saturating_mul(rate));
+            queued.slow = rate;
+            if new_at < queued.at {
+                queued.at = new_at;
+                reprices.push((id, new_at));
             }
         }
-        state.priced_slow.retain(|_, (_, priced)| *priced > 1);
-        if let Some((busy, priced)) = state.busy_until.get_mut(&ip)
-            && *priced > to
-        {
-            *busy = drain_faster(*busy, now, *priced, to);
-            *priced = to;
-        }
-        if !reprices.is_empty() {
-            assert_reachable!("disk: a faster disk repriced the work it had queued");
+        if let Some(busy) = state.busy_until.get_mut(&ip) {
+            let replayed = if in_service {
+                free
+            } else {
+                // Only work of operations that left (a crash, a cancel)
+                // holds the disk: it drains at the new speed too.
+                now.saturating_add(rescale(busy.saturating_sub(now), from, to))
+            };
+            *busy = (*busy).min(replayed);
         }
         reprices
     }

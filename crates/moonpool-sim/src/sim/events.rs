@@ -468,6 +468,41 @@ mod tests {
     }
 
     #[test]
+    fn a_retimed_item_may_jump_ahead_but_never_before_now() {
+        let mut scheduler = Scheduler::new();
+        scheduler
+            .schedule_at(Duration::from_secs(1), "first")
+            .expect("first item should schedule");
+        let middle = scheduler
+            .schedule_at(Duration::from_secs(5), "middle")
+            .expect("middle item should schedule");
+        let last = scheduler
+            .schedule_at(Duration::from_secs(9), "last")
+            .expect("last item should schedule");
+        let first = scheduler.pop().expect("first item is due");
+        assert_eq!(*first.value(), "first");
+        scheduler.retime(|id, _| {
+            if id == last {
+                Some(Duration::from_secs(2))
+            } else if id == middle {
+                Some(Duration::ZERO)
+            } else {
+                None
+            }
+        });
+        let order = std::iter::from_fn(|| scheduler.pop())
+            .map(|item| (item.time(), *item.value()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            vec![
+                (Duration::from_secs(1), "middle"),
+                (Duration::from_secs(2), "last"),
+            ]
+        );
+    }
+
+    #[test]
     fn cancellation_does_not_advance_time() {
         let mut scheduler = Scheduler::new();
         let cancelled = scheduler

@@ -311,17 +311,15 @@ impl SimInner {
         if reprices.is_empty() {
             return;
         }
-        let now = self.scheduler.now();
         let moved = reprices
             .iter()
-            .filter_map(|reprice| {
+            .filter_map(|&(operation_id, at)| {
                 self.storage_schedules
-                    .get(&reprice.operation_id)
-                    .map(|&schedule_id| (schedule_id, *reprice))
+                    .get(&operation_id)
+                    .map(|&schedule_id| (schedule_id, at))
             })
             .collect::<std::collections::BTreeMap<_, _>>();
-        self.scheduler
-            .retime(|id, at| moved.get(&id).map(|reprice| reprice.at(at, now)));
+        self.scheduler.retime(|id, _| moved.get(&id).copied());
     }
 
     /// The wakes deferred under `id`.

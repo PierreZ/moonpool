@@ -491,35 +491,31 @@ fn gray_factors_multiply_disk_and_network_latency() {
     assert_eq!(*lock(&round_trip), Some(latency * 4 * 2));
 }
 
-/// Ten writes queue on a disk slowed ×10 whose operation costs 10 ms: the
-/// queue holds one second of work. At 5.05 s, 50 ms after they were issued,
-/// recovery mode makes the disk healthy, and what is left of the queue drains
-/// at the healthy speed: the last write lands near 5.145 s, not at 6 s. The
-/// writes still finish in the order they were queued, and the control run
-/// that never heals shows the queue it would have kept.
-#[test]
-fn a_healed_disk_drains_its_queue_at_the_healthy_speed() {
-    let healed = finish_times(true);
-    let control = finish_times(false);
-    let last = |times: &[Duration]| times.iter().copied().max().expect("ten writes");
-    assert!(
-        last(&control) >= Duration::from_millis(5_990),
-        "the control queue holds a second of slow work: {control:?}"
-    );
-    assert!(
-        last(&healed) <= Duration::from_millis(5_150)
-            && last(&healed) >= Duration::from_millis(5_140),
-        "the rest of the queue drains at the healthy speed: {healed:?}"
-    );
-    assert!(
-        healed.windows(2).all(|pair| pair[0] <= pair[1]),
-        "the queue keeps its order: {healed:?}"
-    );
+/// A change of the disk slowness of `SERVER` at a time of the test.
+#[derive(Clone, Copy)]
+enum Change {
+    /// `SimWorld::set_slowness` with this disk factor.
+    Disk(u32),
+    /// `SimWorld::enter_recovery_mode`.
+    Recover,
 }
 
-/// When each of ten writes issued at 5 s on a disk slowed ×10 finished,
-/// in the order they were issued; `heal` enters recovery mode at 5.05 s.
-fn finish_times(heal: bool) -> Vec<Duration> {
+const MS: Duration = Duration::from_millis(1);
+
+/// Each write of `writes` is issued at its time on `SERVER`'s disk, whose
+/// operation costs 10 ms and no latency; each change of `changes` runs at
+/// its time. Answers when each write finished, in the order of `writes`.
+fn queue_run(writes: &[Duration], changes: &[(Duration, Change)]) -> Vec<Duration> {
+    queue_run_with(writes, changes, None)
+}
+
+/// [`queue_run`], with the first operation of the disk entering a stall
+/// of `stall` when it is `Some`.
+fn queue_run_with(
+    writes: &[Duration],
+    changes: &[(Duration, Change)],
+    stall: Option<Duration>,
+) -> Vec<Duration> {
     let mut sim = SimWorld::new_with_network_config_and_seed(zero_latency(), 9);
     let zero = LatencyDistribution::Uniform {
         start: Duration::ZERO,
@@ -532,19 +528,19 @@ fn finish_times(heal: bool) -> Vec<Duration> {
         write_latency: zero.clone(),
         sync_latency: zero.clone(),
         namespace_latency: zero,
+        disk_stall_probability: if stall.is_some() { 1.0 } else { 0.0 },
+        disk_stall_duration: stall.unwrap_or_default(),
         ..crate::StorageConfiguration::fast_local()
     });
-    sim.set_slowness(
-        SERVER,
-        Slowness {
-            disk: 10,
-            ..Slowness::HEALTHY
-        },
-    );
     let finished: Shared<Vec<(usize, Duration)>> = Arc::default();
-    let heal_now: Shared<bool> = Arc::default();
+    let due: Shared<Vec<Change>> = Arc::default();
+    // A change at time zero holds before the first operation.
+    for &(_, change) in changes.iter().filter(|(at, _)| at.is_zero()) {
+        apply(&mut sim, change);
+    }
+    let changes = changes.iter().filter(|(at, _)| !at.is_zero());
     Executor::new(9).block_on(async {
-        for index in 0..10 {
+        for (index, &start) in writes.iter().enumerate() {
             let storage = sim.storage_provider(SERVER);
             let time = sim.time_provider();
             let finished = Arc::clone(&finished);
@@ -553,7 +549,6 @@ fn finish_times(heal: bool) -> Vec<Duration> {
                     .open(&format!("queue-{index}.dat"), OpenOptions::create_write())
                     .await
                     .expect("open");
-                let start = Duration::from_secs(5) + Duration::from_micros(index as u64);
                 time.sleep(start.saturating_sub(time.now()))
                     .await
                     .expect("sleep");
@@ -561,18 +556,19 @@ fn finish_times(heal: bool) -> Vec<Duration> {
                 lock(&finished).push((index, time.now()));
             });
         }
-        let time = sim.time_provider();
-        let flag = Arc::clone(&heal_now);
-        let _healer = spawn("healer", async move {
-            time.sleep(Duration::from_millis(5_050))
-                .await
-                .expect("sleep");
-            *lock(&flag) = heal;
-        });
+        for &(at, change) in changes {
+            let time = sim.time_provider();
+            let due = Arc::clone(&due);
+            let _change = spawn("change", async move {
+                time.sleep(at).await.expect("sleep");
+                lock(&due).push(change);
+            });
+        }
         loop {
             until_stalled().await;
-            if std::mem::take(&mut *lock(&heal_now)) {
-                sim.enter_recovery_mode();
+            let changes_due = std::mem::take(&mut *lock(&due));
+            for change in changes_due {
+                apply(&mut sim, change);
             }
             if !sim.has_pending_events() {
                 break;
@@ -581,7 +577,110 @@ fn finish_times(heal: bool) -> Vec<Duration> {
         }
     });
     let mut finished = lock(&finished).clone();
-    assert_eq!(finished.len(), 10, "every write finished");
+    assert_eq!(finished.len(), writes.len(), "every write finished");
     finished.sort_by_key(|&(index, _)| index);
     finished.into_iter().map(|(_, at)| at).collect()
+}
+
+/// Run one change on `SERVER`.
+fn apply(sim: &mut SimWorld, change: Change) {
+    match change {
+        Change::Disk(disk) => sim.set_slowness(
+            SERVER,
+            Slowness {
+                disk,
+                ..Slowness::HEALTHY
+            },
+        ),
+        Change::Recover => sim.enter_recovery_mode(),
+    }
+}
+
+/// Ten writes issued at 5 s, one microsecond apart.
+fn ten_writes() -> Vec<Duration> {
+    (0..10)
+        .map(|index| Duration::from_secs(5) + Duration::from_micros(index))
+        .collect()
+}
+
+fn near(at: Duration, expected: Duration) -> bool {
+    at.abs_diff(expected) <= Duration::from_micros(20)
+}
+
+/// Ten writes queue on a disk slowed ×10 whose operation costs 10 ms: the
+/// queue holds one second of work. At 5.05 s recovery mode makes the disk
+/// healthy, and what is left of the queue drains at the healthy speed: the
+/// last write lands at 5.145 s, not at 6 s, and the writes finish in the
+/// order they were queued. A write issued after the heal waits behind the
+/// repriced queue, at the healthy price.
+#[test]
+fn a_healed_disk_drains_its_queue_at_the_healthy_speed() {
+    let mut writes = ten_writes();
+    writes.push(Duration::from_millis(5_060));
+    let slow = [(Duration::ZERO, Change::Disk(10))];
+    let control = queue_run(&writes, &slow);
+    assert!(
+        near(control[9], Duration::from_secs(6)),
+        "the control queue holds a second of slow work: {control:?}"
+    );
+    let healed = queue_run(&writes, &[slow[0], (5_050 * MS, Change::Recover)]);
+    for (index, &at) in healed.iter().take(10).enumerate() {
+        let expected = 5_055 * MS + 10 * MS * u32::try_from(index).expect("ten");
+        assert!(near(at, expected), "write {index} at {at:?}: {healed:?}");
+    }
+    assert!(
+        near(healed[10], 5_155 * MS),
+        "a new write waits behind the repriced queue: {healed:?}"
+    );
+}
+
+/// A healthy backlog of ten writes (100 ms of work) is ahead of a write
+/// issued once the disk is slowed ×10. When the disk heals, that write
+/// still waits for the whole backlog: it finishes at 5.11 s, after every
+/// write queued before it, not 20 ms after the heal.
+#[test]
+fn a_healed_disk_keeps_the_order_of_its_queue() {
+    let mut writes = ten_writes();
+    writes.push(5_002 * MS);
+    let run = queue_run(
+        &writes,
+        &[
+            (5_001 * MS, Change::Disk(10)),
+            (5_003 * MS, Change::Disk(1)),
+        ],
+    );
+    assert!(near(run[9], 5_100 * MS), "the backlog is healthy: {run:?}");
+    assert!(
+        near(run[10], 5_110 * MS),
+        "the slow write stays last: {run:?}"
+    );
+}
+
+/// A disk that gets slower leaves the work it already queued alone: a
+/// queue priced at ×2 finishes at the same times when the disk goes to ×10
+/// in the middle of it.
+#[test]
+fn a_slower_disk_keeps_the_price_of_its_queue() {
+    let writes = ten_writes();
+    let at_two = [(Duration::ZERO, Change::Disk(2))];
+    let kept = queue_run(&writes, &at_two);
+    let slowed = queue_run(&writes, &[at_two[0], (5_050 * MS, Change::Disk(10))]);
+    assert_eq!(kept, slowed);
+}
+
+/// A disk slowed ×10 enters a one-second stall with its first operation
+/// (the open, priced at 1 s + 100 ms). Healed at 0.5 s, the open still
+/// waits for the stall to end: it finishes at 1.01 s, and the write after
+/// it at 1.02 s.
+#[test]
+fn a_healed_disk_still_waits_for_its_stall() {
+    let run = queue_run_with(
+        &[Duration::ZERO],
+        &[
+            (Duration::ZERO, Change::Disk(10)),
+            (500 * MS, Change::Recover),
+        ],
+        Some(Duration::from_secs(1)),
+    );
+    assert!(near(run[0], 1_020 * MS), "the stall holds: {run:?}");
 }

@@ -85,7 +85,7 @@ impl StorageEngine {
     /// counted in the disk's activity: `/proc/diskstats` counts block reads
     /// and writes, not the metadata operations that cause them.
     fn take_namespace(&mut self, operation_id: OperationId) -> Option<PendingNamespaceOp> {
-        self.state.priced_slow.remove(&operation_id);
+        self.state.queued.remove(&operation_id);
         self.state.namespace_ops.remove(&operation_id)
     }
 
