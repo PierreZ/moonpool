@@ -1454,9 +1454,11 @@ fn state_of(at: &Located) -> State {
 
 const _: () = assert!(BLOCK.is_multiple_of(RECORD_SIZE));
 
-/// Whether `range` holds no position: its start is above its end, or both
-/// bounds sit on one position and one of them excludes it. A `BTreeMap`
-/// panics on such a range.
+/// Whether `range` is one that `BTreeMap::range` panics on: its start is
+/// above its end, or both bounds sit on one position and one of them
+/// excludes it. Such a range holds no position. (A range such as
+/// `(Excluded(5), Excluded(6))` holds none either, and `BTreeMap::range`
+/// takes it.)
 fn holds_nothing(range: &impl RangeBounds<u64>) -> bool {
     use std::ops::Bound::{Excluded, Included, Unbounded};
     match (range.start_bound(), range.end_bound()) {

@@ -196,11 +196,15 @@ impl Pending {
         batch
     }
 
+    /// The value this batch leaves at `position`: its last put there. An
+    /// earlier put at the same position is replaced and never lands.
     fn put_at(&self, position: u64) -> impl Iterator<Item = &Value> {
         self.puts
             .iter()
-            .filter(move |(p, _)| *p == position)
+            .rev()
+            .find(|(p, _)| *p == position)
             .map(|(_, v)| v)
+            .into_iter()
     }
 }
 
@@ -351,8 +355,10 @@ impl LedgerState {
             self.acked.retain(|p, _| !range.contains(p));
         }
         if let Some(floor) = pending.floor {
+            if floor > self.floor {
+                assert_reachable!("the node raised its floor");
+            }
             self.floor = self.floor.max(floor);
-            assert_reachable!("the node raised its floor");
         }
         if let Some(meta) = pending.meta {
             self.meta = meta;
@@ -600,10 +606,8 @@ async fn run(
             .filter(|_| writer == Writer::Random)
         {
             if let Err(error) = crate::journal_edges::call(ctx, &mut journal, ledger, edge).await {
-                return Ended::Commit(CommitError::Io {
-                    error,
-                    durable: Durable::No,
-                });
+                // A read failed: nothing was written.
+                return Ended::Open(OpenError::Io(error));
             }
         } else if let Err(error) = step(ctx, &mut journal, ledger, writer).await {
             return Ended::Commit(error);
@@ -1360,7 +1364,15 @@ async fn step(
             .iter()
             .filter_map(|(position, _)| journal.layout(*position))
             .collect(),
-        puts_only: pending.clears.is_empty(),
+        // Two puts at one position share one layout, so the hint records no
+        // longer follow the puts one for one: the strikes that need that
+        // order skip such a batch.
+        puts_only: pending.clears.is_empty()
+            && pending
+                .puts
+                .iter()
+                .enumerate()
+                .all(|(i, (p, _))| pending.puts[i + 1..].iter().all(|(q, _)| q != p)),
     };
     // While this batch is the last one, random faults spare its hint
     // records past the first block: a strike on that block then leaves

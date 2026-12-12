@@ -157,7 +157,9 @@ impl Edge {
         )
     }
 
-    /// Whether the edge is a batch that the journal refuses.
+    /// Whether the edge is a batch that the journal refuses, or the empty
+    /// batch, which it takes and which changes nothing: both are judged by
+    /// [`refuse`], which checks that nothing changed after them.
     fn is_refusal(self) -> bool {
         matches!(
             self,
@@ -182,19 +184,19 @@ impl Edge {
     }
 
     /// Changes `pending`, a batch drawn at `floor` for commit `version`,
-    /// so that it holds this edge. Returns whether it does: an edge that
-    /// needs a floor above zero does nothing at floor zero.
+    /// so that it holds this edge. An edge that needs a floor above zero,
+    /// or a put to copy, does nothing without one.
     pub(crate) fn batch(
         self,
         ctx: &SimContext,
         pending: &mut Pending,
         (floor, version): (u64, u64),
-    ) -> bool {
+    ) {
         let random = ctx.random();
         match self {
             Self::DuplicatePut => {
                 let Some(&(position, _)) = pending.puts.first() else {
-                    return false;
+                    return;
                 };
                 // Another id: the oracle tells the two values apart.
                 let mut id = id_of(position, version);
@@ -209,7 +211,7 @@ impl Edge {
             }
             Self::ClearBelowFloor => {
                 if floor == 0 {
-                    return false;
+                    return;
                 }
                 let start = floor - random.random_range(1..floor.min(8) + 1);
                 pending
@@ -228,7 +230,7 @@ impl Edge {
             }
             Self::FloorLower => {
                 if floor == 0 {
-                    return false;
+                    return;
                 }
                 pending.floor = Some(random.random_range(0..floor));
                 assert_reachable!("journal edge: a floor below the one in force");
@@ -260,9 +262,8 @@ impl Edge {
                 put(ctx, pending, u64::MAX - 1, version);
                 assert_reachable!("journal edge: a put at the last position a clear reaches");
             }
-            _ => return false,
+            _ => {}
         }
-        true
     }
 }
 
@@ -506,7 +507,6 @@ async fn read(
         Edge::ReplayPart => {
             let start = floor + random.random_range(0..96);
             let end = start + random.random_range(1..96);
-            assert_reachable!("journal edge: a replay of a part of the positions");
             match random.random_range(0..3) {
                 0 => (Bound::Included(start), Bound::Excluded(end)),
                 1 => (Bound::Excluded(start), Bound::Included(end)),
@@ -515,13 +515,11 @@ async fn read(
         }
         Edge::ReplayEmpty => {
             let at = floor + random.random_range(0..96);
-            assert_reachable!("journal edge: a replay of an empty range");
             (Bound::Included(at), Bound::Excluded(at))
         }
         Edge::ReplayReversed => {
             let start = floor + random.random_range(1..96);
             let end = random.random_range(0..start);
-            assert_reachable!("journal edge: a replay of a reversed range");
             (Bound::Included(start), Bound::Excluded(end))
         }
         _ => return Ok(()),
@@ -547,6 +545,11 @@ async fn read(
             );
         }
     }
+    match edge {
+        Edge::ReplayPart => assert_reachable!("journal edge: a replay of a part of the positions"),
+        Edge::ReplayEmpty => assert_reachable!("journal edge: a replay of an empty range"),
+        _ => assert_reachable!("journal edge: a replay of a reversed range"),
+    }
     Ok(())
 }
 
@@ -556,13 +559,25 @@ async fn read(
 pub(crate) async fn at_boot(ctx: &SimContext, edges: &Edges, dir: &str, id: JournalId) {
     let provider = ctx.storage().clone();
     let config = crate::journal::config();
+    let meta = format!("{dir}/meta");
     if edges.has(Edge::OpenOtherId) && ctx.random().random_bool(0.3) {
+        let held = provider.exists(&meta).await.unwrap_or(false);
         let other = JournalId(id.0 ^ 1);
         let answer = moonpool_journal::Journal::open(provider.clone(), dir, other, config).await;
         assert_always!(
             !matches!(answer, Ok(Some(_))),
             "an open under another journal's id never opens its files"
         );
+        if held {
+            // A journal is there: the open refuses it (or meets damage or
+            // an I/O error first), never answers that nothing is there.
+            assert_always!(
+                matches!(&answer, Err(OpenError::WrongJournal { .. } | OpenError::Io(_)))
+                    || matches!(&answer, Err(error) if error.is_evidence()),
+                "an open under another journal's id refuses the journal there",
+                { "answer" => format!("{:?}", answer.as_ref().err()) }
+            );
+        }
         if matches!(answer, Err(OpenError::WrongJournal { .. })) {
             assert_reachable!("journal edge: an open under another journal's id");
         }
@@ -570,18 +585,16 @@ pub(crate) async fn at_boot(ctx: &SimContext, edges: &Edges, dir: &str, id: Jour
     if edges.has(Edge::CreateOver) && ctx.random().random_bool(0.3) {
         // Only over a journal: in an empty directory a create succeeds,
         // which is the node's own path.
-        if provider
-            .exists(&format!("{dir}/meta"))
-            .await
-            .unwrap_or(false)
-        {
+        if provider.exists(&meta).await.unwrap_or(false) {
             let answer = moonpool_journal::Journal::create(provider, dir, id, config, b"").await;
             assert_always!(
                 matches!(answer, Err(OpenError::AlreadyExists | OpenError::Io(_))),
                 "a create over a journal is refused as AlreadyExists",
                 { "answer" => format!("{:?}", answer.as_ref().err()) }
             );
-            assert_reachable!("journal edge: a create over a journal");
+            if matches!(answer, Err(OpenError::AlreadyExists)) {
+                assert_reachable!("journal edge: a create over a journal");
+            }
         }
     }
 }
