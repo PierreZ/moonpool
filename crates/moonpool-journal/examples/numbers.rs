@@ -12,7 +12,8 @@
 //!    amplification (bytes written over payload bytes), latency p50 and p99.
 //! 2. **Merge.** A journal of 1 KiB records over many pairs, with 10%, 50%
 //!    or 90% of its positions still live: what merging every old pair
-//!    writes, per byte of live payload, and what it frees.
+//!    writes, per byte of live payload, and what it frees. Then the cost of
+//!    one merge call with a small budget as the keydir grows.
 //! 3. **Open.** A journal of N small records: the time of `Journal::open`
 //!    (which syncs each file and drops its cached pages, then reads every
 //!    hint record and the last batch's entries), the bytes it reads and its
@@ -321,6 +322,7 @@ struct Plan {
     commits: u64,
     merge_records: u64,
     merge_file: u64,
+    merge_keys: Vec<u64>,
     open_keys: Vec<u64>,
 }
 
@@ -331,6 +333,7 @@ impl Plan {
                 commits: 40,
                 merge_records: 1024,
                 merge_file: 128 * KIB,
+                merge_keys: vec![10_000],
                 open_keys: vec![1_000, 10_000],
             }
         } else {
@@ -338,6 +341,7 @@ impl Plan {
                 commits: 2_000,
                 merge_records: 32 * 1024,
                 merge_file: 2 * MIB,
+                merge_keys: vec![100_000, 1_000_000],
                 open_keys: vec![10_000, 100_000, 1_000_000],
             }
         }
@@ -399,6 +403,7 @@ async fn main() -> Result<()> {
     environment(&mut out, &args.path)?;
     commits(&mut out, &mut bench, &plan).await?;
     merges(&mut out, &mut bench, &plan).await?;
+    merge_calls(&mut out, &mut bench, &plan).await?;
     opens(&mut out, &mut bench, &plan).await?;
     replays(&mut out, &mut bench, &plan).await?;
     print!("{out}");
@@ -625,6 +630,75 @@ async fn merges(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> 
             mebibytes(disk_before),
             mebibytes(dir_bytes(Path::new(&dir))?),
             elapsed.as_millis(),
+        )?;
+    }
+    writeln!(out)?;
+    Ok(())
+}
+
+/// Merge calls timed on each journal of the merge-call table.
+const MERGE_CALLS: u64 = 50;
+
+/// The budget of each of those calls.
+const MERGE_CALL_BUDGET: u64 = 64 * KIB;
+
+/// What one merge call with a small budget costs as the keydir grows: a
+/// journal of N live records of 64 B, 1,024 per commit, files rolling at
+/// 2 MiB, then [`MERGE_CALLS`] calls of [`MERGE_CALL_BUDGET`].
+async fn merge_calls(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> {
+    const RECORD: usize = 64;
+    const BATCH: u64 = 1024;
+    writeln!(
+        out,
+        "## Merge calls on a large keydir
+"
+    )?;
+    writeln!(
+        out,
+        "A journal of N live records of {RECORD} B, {BATCH} per commit, files \
+         rolling at 2 MiB, then {MERGE_CALLS} `merge` calls with a budget of \
+         {} KiB each: the cost of one call, which copies about the same \
+         entries whatever N is.\n",
+        MERGE_CALL_BUDGET / KIB,
+    )?;
+    writeln!(
+        out,
+        "| keys | pairs | copied per call | µs per call | bytes read per call | read calls per call |"
+    )?;
+    writeln!(out, "|---|---|---|---|---|---|")?;
+    let config = JournalConfig {
+        max_file_size: 2 * MIB,
+        ..JournalConfig::default()
+    };
+    let payload = vec![0x3C_u8; RECORD];
+    for &keys in &plan.merge_keys {
+        let (mut journal, _dir, _) = bench.create("merge-calls", config).await?;
+        for first in (0..keys).step_by(usize::try_from(BATCH)?) {
+            let mut batch = Batch::new();
+            for position in first..(first + BATCH).min(keys) {
+                batch.put(position, [0; ID_SIZE], payload.clone());
+            }
+            journal.commit(batch).await?;
+        }
+        let pairs = journal.pairs().len();
+        let before = bench.counter.get();
+        let started = Instant::now();
+        let mut copied = 0_u64;
+        for _ in 0..MERGE_CALLS {
+            let merge = journal.merge(MERGE_CALL_BUDGET).await?;
+            copied += u64::from(merge.copied);
+            if !merge.damaged.is_empty() {
+                return Err(format!("merge stopped: {merge:?}").into());
+            }
+        }
+        let micros = started.elapsed().as_micros() / u128::from(MERGE_CALLS);
+        let counts = bench.counter.get().since(before);
+        writeln!(
+            out,
+            "| {keys} | {pairs} | {} | {micros} | {} | {} |",
+            copied / MERGE_CALLS,
+            mebibytes(counts.bytes_read / MERGE_CALLS),
+            ratio(counts.reads, MERGE_CALLS),
         )?;
     }
     writeln!(out)?;

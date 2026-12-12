@@ -110,8 +110,9 @@
 //! - **Merge.** [`Journal::merge`] copies the live entries of the oldest
 //!   pairs into the active pair, as one batch, then deletes each pair that
 //!   holds nothing live, once the metainfo that lets it go is durable:
-//!   bitcask's merge. A damaged entry is reported ([`Merge::damaged`]) and
-//!   keeps its pair.
+//!   bitcask's merge. Each call goes on from a cursor in the oldest pair's
+//!   hint file, so it costs the records it passes, not the keydir. A
+//!   damaged entry is reported ([`Merge::damaged`]) and keeps its pair.
 //! - **Scrub.** [`Journal::scrub`] reads the journal back from the device,
 //!   a byte budget per call: it rewrites a damaged metainfo or file header
 //!   copy from the value the open holds, rebuilds a damaged hint record
@@ -231,7 +232,7 @@
 //! | `fold_keys` falls back to the data file | the same, per hint record |
 //! | CRC errors skipped (up to 20) | never skipped: a damaged entry is reported or refuses the open |
 //! | tombstone dropped once no older file is left | a pair is deleted only after every older one |
-//! | `merge/3`: fold the input files, copy what the keydir points at | [`Journal::merge`]: walk the keydir, copy into the active pair as one batch |
+//! | `merge/3`: fold the input files, copy what the keydir points at | [`Journal::merge`]: walk the oldest pair's hint records from a cursor kept between calls, copy what the keydir points at into the active pair as one batch; walk the keydir for a pair whose hints hide a live entry |
 //! | merge files written beside the writer | one owner: the copies are a batch, whole or absent |
 //! | `prefix` merge drops tombstones | always the oldest pairs: tombstones are dropped |
 //! | no scrub | [`Journal::scrub`]: each copy repaired from its twin |

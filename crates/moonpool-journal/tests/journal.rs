@@ -1069,6 +1069,7 @@ fn a_merge_copies_the_live_entries_forward_and_deletes_the_old_pairs() {
             journal = back;
             calls += 1;
             assert!(step.damaged.is_empty(), "{step:?}");
+            assert_eq!(step.keydir_walks, 0, "intact hints: {step:?}");
             if step.done {
                 break;
             }
@@ -1272,6 +1273,152 @@ fn a_merge_that_rolls_onto_a_new_pair_and_deletes_nothing_counts_no_pair() {
         assert_eq!(found.copied, 1, "{found:?}");
         assert_eq!(found.pairs_removed, 0, "{found:?}");
         assert!(journal.pairs().len() > pairs.len(), "{:?}", journal.pairs());
+    });
+}
+
+/// Four batches of 64 small puts, positions 1 to 256, sealed in pair 1 by a
+/// reopen: four blocks of hint records.
+async fn four_hint_blocks(sim: &mut SimWorld) -> J {
+    let mut journal = create(sim).await;
+    for batch in 0..4_u64 {
+        let puts: Vec<(u64, u64, usize)> = (1..=64).map(|i| (batch * 64 + i, 1, 10)).collect();
+        journal = put(sim, journal, &puts).await;
+    }
+    drop(journal);
+    let (journal, _) = reopen(sim).await.expect("reopen");
+    assert_eq!(journal.pairs(), vec![1, 2]);
+    journal
+}
+
+#[test]
+fn a_merge_goes_on_from_its_cursor() {
+    runtime().block_on(async {
+        let mut sim = sim(49);
+        let mut journal = four_hint_blocks(&mut sim).await;
+        // Budget 0: one copy per call, each call reads one block of hint
+        // records from where the last one stopped. A call that started at
+        // the first record would read the dead first block again, and more,
+        // from call 65 on.
+        for position in 1..=70 {
+            let (back, step) = merge(&mut sim, journal, 0).await;
+            journal = back;
+            assert_eq!(step.copied, 1, "{step:?}");
+            assert_eq!(step.hints_read, 64, "{step:?}");
+            assert_eq!(step.keydir_walks, 0, "{step:?}");
+            assert!(matches!(journal.state(position), State::Live { .. }));
+        }
+    });
+}
+
+#[test]
+fn a_merge_stops_reading_hints_once_it_met_every_live_position() {
+    runtime().block_on(async {
+        let mut sim = sim(53);
+        let journal = four_hint_blocks(&mut sim).await;
+        // Only position 1 is left live in pair 1: the walk meets it in the
+        // first block it reads and reads none of the other three.
+        let puts: Vec<(u64, u64, usize)> = (2..=256).map(|p| (p, 2, 10)).collect();
+        let journal = put(&mut sim, journal, &puts).await;
+        let (journal, step) = merge(&mut sim, journal, 1 << 20).await;
+        assert_eq!(step.copied, 1, "{step:?}");
+        assert_eq!(step.hints_read, 64, "{step:?}");
+        assert_eq!(step.pairs_removed, 1, "{step:?}");
+        assert!(!journal.pairs().contains(&1));
+        let (_, read) = read(&mut sim, journal, 1).await;
+        assert_eq!(read.expect("live"), payload(1, 1, 10));
+    });
+}
+
+#[test]
+fn a_merge_walks_the_keydir_for_a_live_entry_whose_hint_record_rotted() {
+    runtime().block_on(async {
+        let mut sim = sim(50);
+        let journal = five(&mut sim).await;
+        let ((hint, at), _) = spots(&journal, 3);
+        drop(journal);
+        flip(&mut sim, hint, at).await;
+        // The open rebuilds position 3 from its entry; the hint file keeps
+        // the damaged record.
+        let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(recovery.rebuilt, 1);
+        let (mut journal, found) = merge(&mut sim, journal, 1 << 20).await;
+        assert_eq!(found.copied, 5, "{found:?}");
+        assert_eq!(found.keydir_walks, 1, "{found:?}");
+        assert!(found.damaged.is_empty(), "{found:?}");
+        assert!(!journal.pairs().contains(&1), "{:?}", journal.pairs());
+        for position in 1..=5 {
+            let (back, read) = read(&mut sim, journal, position).await;
+            journal = back;
+            assert_eq!(read.expect("live"), payload(position, 1, 100));
+        }
+    });
+}
+
+#[test]
+fn a_merge_with_a_small_budget_still_copies_a_position_whose_hint_record_rotted() {
+    runtime().block_on(async {
+        let mut sim = sim(51);
+        let journal = four_hint_blocks(&mut sim).await;
+        // The record of position 70, in the second block, rots: the cursor
+        // passes it, and the keydir walk must still copy position 70.
+        let ((hint, at), _) = spots(&journal, 70);
+        drop(journal);
+        flip(&mut sim, hint, at).await;
+        let (mut journal, _) = reopen(&mut sim).await.expect("reopen");
+        let mut walks = 0;
+        let mut calls = 0;
+        loop {
+            let (back, step) = merge(&mut sim, journal, 4_000).await;
+            journal = back;
+            walks += step.keydir_walks;
+            calls += 1;
+            assert!(step.damaged.is_empty(), "{step:?}");
+            if !journal.pairs().contains(&1) {
+                break;
+            }
+            assert!(calls < 100, "the merge never finished: {step:?}");
+        }
+        assert!(walks >= 1, "the rotted record was never met");
+        for position in 1..=256 {
+            let (back, read) = read(&mut sim, journal, position).await;
+            journal = back;
+            assert_eq!(read.expect("live"), payload(position, 1, 10), "{position}");
+        }
+    });
+}
+
+#[test]
+fn a_damaged_entry_the_cursor_passed_is_reported_by_every_call_and_pins_nothing() {
+    runtime().block_on(async {
+        let mut sim = sim(52);
+        let journal = four_hint_blocks(&mut sim).await;
+        let (_, (entry, at)) = spots(&journal, 2);
+        drop(journal);
+        flip(&mut sim, entry, at).await;
+        let (mut journal, _) = reopen(&mut sim).await.expect("reopen");
+        // Budget 0: the first call copies position 1 and stops before 2.
+        // Each next call reports position 2 again, copies one entry, and
+        // reads one block of hints from where the last one stopped, not
+        // from position 2's record.
+        let (back, first) = merge(&mut sim, journal, 0).await;
+        journal = back;
+        assert!(first.damaged.is_empty(), "{first:?}");
+        for call in 1..100 {
+            let (back, step) = merge(&mut sim, journal, 0).await;
+            journal = back;
+            assert_eq!(step.damaged, vec![(2, id(2, 1))], "call {call}: {step:?}");
+            assert_eq!(step.copied, 1, "call {call}: {step:?}");
+            assert_eq!(step.hints_read, 64, "call {call}: {step:?}");
+            assert_eq!(step.keydir_walks, 0, "call {call}: {step:?}");
+        }
+        // The caller writes it again: the pair goes once the rest is copied.
+        journal = put(&mut sim, journal, &[(2, 2, 10)]).await;
+        // The hundred merge commits rolled onto new pairs too: they go as
+        // well.
+        let (journal, step) = merge(&mut sim, journal, 1 << 20).await;
+        assert!(step.damaged.is_empty(), "{step:?}");
+        assert!(step.pairs_removed >= 1, "{step:?}");
+        assert!(!journal.pairs().contains(&1));
     });
 }
 

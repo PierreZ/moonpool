@@ -279,6 +279,9 @@ pub struct Journal<P: LocalStorageProvider> {
     layout_whole: bool,
     /// Where the next [`Journal::scrub`] goes on; `None` starts a pass.
     scrub_at: Option<scrub::Cursor>,
+    /// Where the next [`Journal::merge`] goes on in the oldest pair's hint
+    /// file; `None` starts at the oldest pair's first record.
+    merge_at: Option<merge::Cursor>,
 }
 
 impl<P: LocalStorageProvider> std::fmt::Debug for Journal<P> {
@@ -529,6 +532,7 @@ impl<P: LocalStorageProvider> Journal<P> {
             layout_shard: None,
             layout_whole: false,
             scrub_at: None,
+            merge_at: None,
         })
     }
 
@@ -645,6 +649,7 @@ impl<P: LocalStorageProvider> Journal<P> {
                 layout_shard: None,
                 layout_whole: false,
                 scrub_at: None,
+                merge_at: None,
             },
             recovery,
         )))

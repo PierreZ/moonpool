@@ -86,7 +86,9 @@ journal.commit(batch).await?;
 - **Merge.** `merge(budget)` copies the live entries of the oldest pairs
   into the active pair, as one batch, then deletes each pair that holds
   nothing live, once the metainfo that lets it go is durable (bitcask's
-  merge). A damaged entry is reported and keeps its pair.
+  merge). Each call goes on from a cursor in the oldest pair's hint file,
+  so it costs the records it passes, not the size of the keydir. A damaged
+  entry is reported and keeps its pair.
 - **Scrub.** `scrub(budget)` reads the journal back from the device in
   steps: it rewrites a damaged metainfo or file header copy from the value
   the open holds, rebuilds a damaged hint record from its entry, and reports
