@@ -77,8 +77,8 @@
 //!   **keydir** in memory maps each position to its latest entry.
 //! - **A batch is whole or absent.** After a crash, an open finds every
 //!   write of a committed batch or none of them.
-//! - **Tombstones and a floor.** [`Batch::clear`] removes a range (a Raft
-//!   suffix truncation). [`Batch::truncate_prefix`] raises the floor, and
+//! - **Tombstones and a floor.** [`Batch::clear`] removes any range of
+//!   positions, up to and with `u64::MAX` (a Raft suffix truncation). [`Batch::truncate_prefix`] raises the floor, and
 //!   the journal deletes from the front the file pairs that hold nothing
 //!   live.
 //! - **Metainfo.** The caller's node-unique state (a promise, a vote, a

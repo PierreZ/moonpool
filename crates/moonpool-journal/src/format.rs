@@ -69,8 +69,9 @@ const FILE_MAGIC: u32 = u32::from_le_bytes(*b"MPJF");
 const META_MAGIC: u32 = u32::from_le_bytes(*b"MPJM");
 
 /// The on-disk format. Version 7 is the bitcask layout: file pairs instead
-/// of segments. Nothing of version 6 or older is read.
-pub(crate) const VERSION: u16 = 7;
+/// of segments; version 8 makes a tombstone's range inclusive, so it reaches
+/// `u64::MAX`. Nothing of version 7 or older is read.
+pub(crate) const VERSION: u16 = 8;
 
 const _: () = assert!(META_MAX >= 4000);
 const _: () = assert!(RECORDS_PER_BLOCK == 64);
@@ -202,8 +203,9 @@ impl FileHeader {
 pub(crate) enum Kind {
     /// An entry at a position.
     Put = 1,
-    /// A tombstone for a range of positions: `position..end`, with `end` in
-    /// the first 8 bytes of the id.
+    /// A tombstone for a range of positions: `position..=last`, with `last`
+    /// in the first 8 bytes of the id. Inclusive, so a tombstone reaches
+    /// `u64::MAX`.
     Clear = 2,
 }
 
@@ -234,15 +236,15 @@ pub(crate) struct Ident {
 }
 
 impl Ident {
-    /// The end of a tombstone's range.
-    pub fn clear_end(&self) -> u64 {
+    /// The last position of a tombstone's range.
+    pub fn clear_last(&self) -> u64 {
         get_u64(&self.id, 0)
     }
 
-    /// The id a tombstone for `start..end` carries.
-    pub fn clear_id(end: u64) -> Id {
+    /// The id a tombstone for `start..=last` carries.
+    pub fn clear_id(last: u64) -> Id {
         let mut id = [0; ID_SIZE];
-        put_u64(&mut id, 0, end);
+        put_u64(&mut id, 0, last);
         id
     }
 
@@ -265,7 +267,7 @@ impl Ident {
         if buf[1] != 0 || get_u16(buf, 6) != 0 || index >= count {
             return None;
         }
-        Some(Self {
+        let ident = Self {
             kind,
             index,
             count,
@@ -273,7 +275,13 @@ impl Ident {
             batch: get_u64(buf, 12),
             position: get_u64(buf, 20),
             id: buf[28..52].try_into().expect("24 bytes"),
-        })
+        };
+        // A tombstone carries no payload and a range that holds a position:
+        // a commit never writes another, so another is damage.
+        if kind == Kind::Clear && (ident.len != 0 || ident.position > ident.clear_last()) {
+            return None;
+        }
+        Some(ident)
     }
 }
 

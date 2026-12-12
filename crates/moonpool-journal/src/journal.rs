@@ -262,7 +262,7 @@ impl Keydir {
     fn apply(&mut self, at: Located) {
         match at.ident.kind {
             Kind::Put => self.insert(at.ident.position, at),
-            Kind::Clear => self.remove_range(at.ident.position..at.ident.clear_end()),
+            Kind::Clear => self.remove_range(at.ident.position..=at.ident.clear_last()),
         }
     }
 }
@@ -1343,7 +1343,7 @@ impl<P: LocalStorageProvider> Journal<P> {
                     payload.as_slice(),
                     *carried_crc,
                 ),
-                Write::Clear { start, end } => (
+                Write::Clear { start, last } => (
                     Ident {
                         kind: Kind::Clear,
                         index: index_u16,
@@ -1351,7 +1351,7 @@ impl<P: LocalStorageProvider> Journal<P> {
                         len: 0,
                         batch: number,
                         position: *start,
-                        id: Ident::clear_id(*end),
+                        id: Ident::clear_id(*last),
                     },
                     &[][..],
                     None,

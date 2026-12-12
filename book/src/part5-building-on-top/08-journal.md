@@ -47,7 +47,8 @@ batch
 journal.commit(batch).await?;
 ```
 
-`Batch::clear(range)` removes positions (a Raft suffix truncation).
+`Batch::clear(range)` removes positions (a Raft suffix truncation). It
+takes any range: `5..` and `5..=u64::MAX` reach the last position.
 `Batch::truncate_prefix(floor)` drops everything below a floor.
 `Batch::set_meta` replaces the metainfo (at most `META_MAX` bytes, just under
 4 KiB). A batch holds at most `MAX_BATCH_RECORDS` writes, and after a crash
@@ -409,8 +410,9 @@ with a random rate. Some batches the journal takes: two puts at one
 position (the later one wins), a clear of an empty range, from below the
 floor or to `u64::MAX`, a floor at or below the one in force (it never goes
 down), empty metainfo or exactly `META_MAX` bytes of it, a payload larger
-than a file pair, a put 2^40 positions up or at `u64::MAX - 1`. The ledger
-and the oracles judge these like any batch. Other batches the journal
+than a file pair, a put 2^40 positions up or at `u64::MAX` (a run must
+see a clear remove it). The ledger and the oracles judge these like any
+batch. Other batches the journal
 refuses before it writes anything, each with its exact error: a put below
 the floor, or below the floor its own batch raises (`BelowFloor`),
 `META_MAX + 1` bytes of metainfo (`MetaTooLarge`), and

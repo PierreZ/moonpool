@@ -60,9 +60,9 @@ journal.commit(batch).await?;
   in arrival order, and the keydir in memory maps each position to its
   latest entry, as in bitcask.
 - **A batch is whole or absent** after a crash.
-- **Tombstones and a floor.** `clear` removes a range. `truncate_prefix`
-  raises the floor and deletes from the front the file pairs that hold
-  nothing live.
+- **Tombstones and a floor.** `clear` removes any range of positions,
+  `u64::MAX` included. `truncate_prefix` raises the floor and deletes
+  from the front the file pairs that hold nothing live.
 - **Metainfo.** The caller's node-unique state (a promise, a vote) is up to
   4 KiB, in two copies in its own file. A crash can leave a batch durable
   without its metainfo, never the metainfo without its batch.

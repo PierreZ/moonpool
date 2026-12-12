@@ -406,6 +406,58 @@ fn the_floor_and_tombstones_free_the_oldest_pairs_without_resurrection() {
 }
 
 #[test]
+fn a_clear_reaches_the_last_position_and_stays_across_a_reopen() {
+    runtime().block_on(async {
+        let mut sim = sim(5);
+        let mut journal = create(&mut sim).await;
+        let last = u64::MAX;
+        journal = put(
+            &mut sim,
+            journal,
+            &[(4, 1, 10), (9, 1, 10), (last - 1, 1, 10), (last, 1, 10)],
+        )
+        .await;
+        // A clear to the end of the positions takes `u64::MAX` too.
+        let mut batch = Batch::new();
+        batch.clear(last - 1..);
+        journal = commit(&mut sim, journal, batch).await.expect("clear");
+        assert_eq!(journal.state(last - 1), State::Empty);
+        assert_eq!(journal.state(last), State::Empty);
+        // Each form of range ends where it says.
+        journal = put(&mut sim, journal, &[(last, 2, 10)]).await;
+        let mut batch = Batch::new();
+        batch.clear(last..last).clear(5..last);
+        journal = commit(&mut sim, journal, batch)
+            .await
+            .expect("exclusive end");
+        let positions: Vec<u64> = journal.positions().map(|(p, _)| p).collect();
+        assert_eq!(positions, vec![4, last], "an exclusive end keeps its end");
+        let mut batch = Batch::new();
+        batch.clear(last..=last);
+        journal = commit(&mut sim, journal, batch).await.expect("inclusive");
+        let positions: Vec<u64> = journal.positions().map(|(p, _)| p).collect();
+        assert_eq!(positions, vec![4]);
+        journal = put(&mut sim, journal, &[(last, 3, 10)]).await;
+        let mut batch = Batch::new();
+        batch.clear(..);
+        journal = commit(&mut sim, journal, batch).await.expect("all");
+        assert_eq!(journal.positions().count(), 0, "`..` clears every position");
+        journal = put(&mut sim, journal, &[(7, 4, 10), (last, 4, 10)]).await;
+        let mut batch = Batch::new();
+        batch.clear(8..=last);
+        journal = commit(&mut sim, journal, batch).await.expect("to the last");
+        drop(journal);
+        let (journal, _) = reopen(&mut sim).await.expect("reopen");
+        let positions: Vec<u64> = journal.positions().map(|(p, _)| p).collect();
+        assert_eq!(
+            positions,
+            vec![7],
+            "the tombstone at u64::MAX holds after a reopen"
+        );
+    });
+}
+
+#[test]
 fn a_damaged_hint_record_is_rebuilt_from_its_intact_entry() {
     runtime().block_on(async {
         let mut sim = sim(5);

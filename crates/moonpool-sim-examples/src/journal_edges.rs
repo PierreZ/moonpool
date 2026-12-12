@@ -18,7 +18,7 @@
 //!   floor or to the end of the positions, a floor at or below the one in
 //!   force (a floor never goes down), empty metainfo or metainfo of exactly
 //!   [`META_MAX`] bytes, a payload larger than a file pair, a put far above
-//!   the floor or at the last position a clear can reach. Each goes through
+//!   the floor or at `u64::MAX`, the last position, which a clear must reach. Each goes through
 //!   the ledger like any batch, and the oracle of the example judges it.
 //! - **A batch that the journal refuses before it writes anything**
 //!   ([`refuse`]): a put below the floor, a put below the floor that the
@@ -63,7 +63,7 @@ pub(crate) enum Edge {
     EmptyClear,
     /// A clear that starts below the floor.
     ClearBelowFloor,
-    /// A clear from a position to `u64::MAX`.
+    /// A clear from a position to `u64::MAX`, included.
     ClearToTheEnd,
     /// A floor equal to the one in force.
     FloorKept,
@@ -77,7 +77,7 @@ pub(crate) enum Edge {
     BigPayload,
     /// A put 2^40 positions above the floor.
     FarPosition,
-    /// A put at `u64::MAX - 1`, the last position a clear can reach.
+    /// A put at `u64::MAX`, the last position: a clear must reach it.
     LastPosition,
     /// A put below the floor: `BelowFloor`.
     BelowFloor,
@@ -206,7 +206,8 @@ impl Edge {
             }
             Self::EmptyClear => {
                 let start = floor + random.random_range(0..96);
-                pending.clears.push(start..start);
+                // An inclusive range whose start is past its end.
+                pending.clears.push(start + 1..=start);
                 assert_reachable!("journal edge: a clear of an empty range");
             }
             Self::ClearBelowFloor => {
@@ -216,12 +217,12 @@ impl Edge {
                 let start = floor - random.random_range(1..floor.min(8) + 1);
                 pending
                     .clears
-                    .push(start..floor + random.random_range(1..4));
+                    .push(start..=floor + random.random_range(0..3));
                 assert_reachable!("journal edge: a clear from below the floor");
             }
             Self::ClearToTheEnd => {
                 let start = floor + random.random_range(48..96);
-                pending.clears.push(start..u64::MAX);
+                pending.clears.push(start..=u64::MAX);
                 assert_reachable!("journal edge: a clear to the last position");
             }
             Self::FloorKept => {
@@ -259,8 +260,8 @@ impl Edge {
                 assert_reachable!("journal edge: a put 2^40 positions above the floor");
             }
             Self::LastPosition => {
-                put(ctx, pending, u64::MAX - 1, version);
-                assert_reachable!("journal edge: a put at the last position a clear reaches");
+                put(ctx, pending, u64::MAX, version);
+                assert_reachable!("journal edge: a put at u64::MAX");
             }
             _ => {}
         }
@@ -430,7 +431,7 @@ async fn refuse(
         Edge::TooManyWrites => {
             let start = floor + 1000;
             for position in start..=start + crate::journal::u64_of(MAX_BATCH_RECORDS) {
-                batch.clear(position..position + 1);
+                batch.clear(position..=position);
             }
             let answer = journal.commit(batch).await;
             assert_always!(
@@ -600,7 +601,7 @@ pub(crate) async fn at_boot(ctx: &SimContext, edges: &Edges, dir: &str, id: Jour
 }
 
 /// What a run on either disk must reach, besides the example's own marks.
-pub const MUST_REACH: [&str; 26] = [
+pub const MUST_REACH: [&str; 27] = [
     "journal edge: a commit after a failed one",
     "journal edge: two puts at one position",
     "journal edge: a clear of an empty range",
@@ -612,7 +613,8 @@ pub const MUST_REACH: [&str; 26] = [
     "journal edge: metainfo of exactly META_MAX bytes",
     "journal edge: a payload larger than a file pair",
     "journal edge: a put 2^40 positions above the floor",
-    "journal edge: a put at the last position a clear reaches",
+    "journal edge: a put at u64::MAX",
+    "journal edge: a clear removes an earlier put at u64::MAX",
     "journal edge: a put below the floor",
     "journal edge: a put below the floor its batch raises",
     "journal edge: metainfo of META_MAX + 1 bytes",

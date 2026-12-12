@@ -126,7 +126,7 @@ pub(crate) async fn draw(
         0 if positions.len() > 3 => {
             let cut = random.random_range(1..3);
             let from = positions[positions.len() - cut];
-            pending.clears.push(from..next);
+            pending.clears.push(from..=next - 1);
             assert_reachable!("the chain writer cut the chain's tail");
             return Some(pending);
         }
