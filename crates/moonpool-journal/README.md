@@ -48,7 +48,7 @@ journal.commit(batch).await?;
 | `Journal<P>` | `create`, `open` (recover), `commit`, `read`, `replay`, over any `LocalStorageProvider`; `Send` when `P` is |
 | `Journal::peek_meta` | Read a closed journal's metainfo without recovery, repair or sync |
 | `Batch` | What one commit makes durable, whole or not at all: `put`, `clear`, `truncate_prefix`, `set_meta` |
-| `JournalConfig` | The size at which a data file rolls (`max_file_size`, bitcask's knob); direct I/O |
+| `JournalConfig` | The size at which a data file rolls (`max_file_size`, bitcask's knob); the step by which the active files grow ahead with zeros (`grow_step`); direct I/O |
 | `Id` / `JournalId` | The caller's 24-byte identity per entry; the journal's own identity |
 | `State` / `Recovery` | What a position holds (`Live`, `Corrupt`); what opening found and repaired |
 | `Journal::layout` / `Journal::regions` / `Layout` | Byte ranges of hint records, entries, metainfo and file headers, for aiming faults |
@@ -107,8 +107,11 @@ As in bitcask, each open starts a new pair, and a pair rolls once its data
 file passes `max_file_size`. Block 0 of both files holds a copy of the pair's
 header, which fences the pair before it: its last batch and where its two
 files end. Every batch starts on a fresh 4 KiB block in both files, so a
-commit never writes a sector that holds acknowledged data. Every CRC is
-seeded with the journal's id. The format is version 7.
+commit never writes a sector that holds acknowledged data. The active
+pair's files grow ahead of the batches by `grow_step` of zeros, written
+durable, so a commit's durable write syncs its own blocks and not the
+file's size and block allocation; the zeros read as nothing at open. Every
+CRC is seeded with the journal's id. The format is version 7.
 
 ## Feature flags
 

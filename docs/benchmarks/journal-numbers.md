@@ -14,12 +14,22 @@ section compares each number with what `basho/bitcask` does at `d84c8d9`.
   Linux. (Where `RWF_DSYNC` is not supported, the Tokio provider falls back
   to a write and an `fdatasync` inside the call; the counter cannot see
   that.)
-- **Small commits pay for whole blocks.** Every batch starts on a fresh
-  4 KiB block in both files, so one 128-byte record writes 8 KiB (write
-  amplification 64). Batching removes it: 64 records of 128 B write 16 KiB
-  (2.0), 64 records of 4 KiB write 1.0 times their payload.
-- **Commit latency** on this disk is about 0.26 to 0.6 ms at p50 and 0.5
-  to 1.5 ms at p99. A roll to a new pair costs up to about 17 ms in these
+- **A small commit syncs its own blocks, not the file's size.** The
+  active files grow ahead of the batches by steps of zeros, written
+  durable (`JournalConfig::grow_step`, 256 KiB), so a batch lands in space
+  the file already holds and its durable write moves no file size and no
+  block allocation. On this disk that halves a small commit: p50 0.35 ms
+  to 0.18 ms for one 128-byte record, and one journal commits about 2.3
+  times as often (section [Growing ahead](#growing-ahead)). A write of
+  more than a quarter of a step (64 KiB) appends instead.
+- **Small commits pay for whole blocks, twice.** Every batch starts on a
+  fresh 4 KiB block in both files, so one 128-byte record takes 8 KiB, and
+  the zeros written ahead of it take 8 KiB more: 16 KiB written (write
+  amplification 129.8; 64 before the growth ahead). Batching removes it:
+  64 records of 128 B write 32 KiB (4.0), 64 records of 4 KiB write 1.0
+  times their payload (they append).
+- **Commit latency** on this disk is about 0.17 to 0.9 ms at p50 and 1.3
+  to 3.3 ms at p99. A roll to a new pair costs up to about 17 ms in these
   runs (new files and a directory sync; 67 ms in an earlier run).
 - **A merge writes about 1.1 bytes per payload byte it copies**, from 10%
   to 90% live: the entry headers, the hint records and the padding of each
@@ -66,7 +76,7 @@ of Tokio and compio, buffered and direct, is `examples/backends.rs`
 | kernel | 6.18.44 |
 | filesystem | ext4, the guest's root filesystem on virtio-blk |
 | build | release |
-| date | 2026-12-12, moonpool `main` at `9c83db9` plus the change that reads entries in runs |
+| date | 2026-12-12, moonpool `main` at `9c83db9` plus the change that reads entries in runs; the Commits and Growing ahead sections at `3deb393` plus `grow_step` |
 
 **This is not a database host.** A sync here takes a few hundred
 microseconds, so the host very likely absorbs flushes in a write-back cache
@@ -81,19 +91,52 @@ Write amplification is bytes written over payload bytes.
 
 | batch | durable writes | fsyncs | dir syncs | bytes written | write amplification | p50 µs | p99 µs | max µs |
 |---|---|---|---|---|---|---|---|---|
-| 1 × 128 B | 2.0 | 0.0 | 0.0 | 8192.0 | 64.0 | 310 | 528 | 1503 |
-| 1 × 4 KiB | 2.0 | 0.0 | 0.0 | 12288.0 | 3.0 | 275 | 765 | 2513 |
-| 64 × 128 B | 2.0 | 0.0 | 0.0 | 16384.0 | 2.0 | 368 | 738 | 2253 |
-| 64 × 4 KiB | 2.0 | 0.0 | 0.0 | 270364.7 | 1.0 | 614 | 1487 | 3089 |
-| 1 × 4 KiB + metainfo | 4.0 | 0.0 | 0.0 | 20480.0 | 5.0 | 496 | 1386 | 5687 |
-| 1 × 4 KiB, roll every 64 KiB | 2.2 | 0.0 | 0.1 | 13307.9 | 3.2 | 258 | 1236 | 6315 |
+| 1 × 128 B | 2.0 | 0.0 | 0.0 | 16609.3 | 129.8 | 178 | 1597 | 15359 |
+| 1 × 4 KiB | 2.1 | 0.0 | 0.0 | 24768.5 | 6.0 | 172 | 1398 | 3985 |
+| 64 × 128 B | 2.1 | 0.0 | 0.0 | 32927.7 | 4.0 | 193 | 1583 | 3131 |
+| 64 × 4 KiB | 2.0 | 0.0 | 0.0 | 274673.7 | 1.0 | 888 | 3289 | 11567 |
+| 1 × 4 KiB + metainfo | 4.1 | 0.0 | 0.0 | 32960.5 | 8.0 | 359 | 1725 | 34495 |
+| 1 × 4 KiB, roll every 64 KiB | 2.7 | 0.0 | 0.1 | 25595.9 | 6.2 | 219 | 3037 | 8567 |
+
+These rows were measured with the files growing ahead (2026-12-12, the PR
+that adds `grow_step`). The same run on the code before it, on the same
+VM, gave p50 354, 506, 527, 926 and 649 µs for the first five rows, with
+the bytes written halved (8,192, 12,288, 16,384, 270,365 and 20,480).
 
 Where the bytes go, for one 4 KiB record: the entry is a 64-byte header and
 the payload, padded to two blocks (8 KiB); its hint record is 64 bytes,
-padded to one block (4 KiB). A metainfo update writes one block per copy.
+padded to one block (4 KiB); the zeros the two files grew by ahead of them
+are as many bytes again, written once per step (about 0.1 more durable
+writes per commit). A metainfo update writes one block per copy.
 A roll writes the new pair's headers (one block per file) and syncs the
 directory; at a 64 KiB file size, about one commit in eight rolls (the
 1,020 extra bytes per commit over the 1 × 4 KiB row, at 8 KiB per roll).
+
+## Growing ahead
+
+`examples/bench.rs`, 150-byte records (one per commit unless noted), each
+writer on its own journal, 5 s per run, the code before and after the
+change run in turn on the same VM, 2 or 3 runs each, means:
+
+| writers | shape | commits/s before | commits/s after | p50 µs before | p50 µs after |
+|---|---|---|---|---|---|
+| 1 | 150 B | 1,743 | 3,974 | 472 | 185 |
+| 4 | 150 B | 6,430 | 10,052 | 574 | 321 |
+| 16 | 150 B | 11,261 | 15,095 | 1,254 | 810 |
+| 100 | 150 B | 15,163 | 15,870 | 5,051 | 5,168 |
+| 4 | 4 KiB | 5,920 | 9,221 | 604 | 323 |
+| 4 | 64 × 128 B | 5,471 | 6,561 | 651 | 439 |
+| 4 | 64 × 1 KiB | 3,925 | 4,473 | 853 | 695 |
+
+Why: a profile of one writer (`perf`, the code before) spent about 40% of
+its time in the file system syncing the inode and the block allocation
+that each append changed (`ext4_write_inode`, `fsync_buffers_list`), on top
+of the data blocks. This root filesystem has no ext4 journal, so each of
+those is one more synchronous write; on a journaled ext4 or xfs it is a
+journal commit. A batch that lands in zeros the file already holds changes
+neither. With 100 writers the device queue is full either way, so the gain
+is small; the p99 rises a little where a commit pays for the next step of
+zeros.
 
 ## Merge
 
@@ -225,6 +268,7 @@ come from the source, not from a run.
 
 | | bitcask | moonpool-journal |
 |---|---|---|
+| file growth | appends: each synced write moves the file's size too | the active files grow ahead by steps of zeros, written durable; a batch lands in them and syncs only its blocks; a write of more than a quarter of a step appends |
 | syncs per write | `sync_strategy` `none` (the default): no sync, the OS writes back. `o_sync`: the data file and the hint file are both opened `O_SYNC`, so each `put` is two synchronous writes. `{seconds, N}`: a timer syncs | two durable writes per **batch**, always; a batch of any size is whole or absent after a crash |
 | bytes per entry | 14-byte header (CRC, timestamp, key size, value size) + key + value, appended with no padding | 64-byte header + payload, 8-byte aligned; each batch padded to a 4 KiB block in both files |
 | hint record | 18 bytes + key (timestamp, key size, total size, tombstone bit, offset); one CRC over the whole hint file | 64 bytes with its own CRC and the whole identity: one damaged hint names one entry |
@@ -259,6 +303,6 @@ Measured here, not changed yet:
    keydir that keeps only the pair, the offset, the length and the CRC
    would be closer to bitcask's size, at the price of a read of the hint
    when the identity is needed (a damaged read, a merge).
-2. **Small commits write 8 KiB.** Padding is the price of never rewriting
-   an acknowledged sector. A caller that commits one small record at a
-   time should batch.
+2. **Small commits write 16 KiB.** Padding is the price of never rewriting
+   an acknowledged sector, and the zeros written ahead double it. A caller
+   that commits one small record at a time should batch.

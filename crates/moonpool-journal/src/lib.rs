@@ -101,10 +101,19 @@
 //!   [`AlignedBuf`](moonpool_core::AlignedBuf)s that the commit encodes in
 //!   place, through the zero-copy [`BlockFile`](moonpool_core::BlockFile)
 //!   writes.
+//! - **Files grow ahead.** The active data and hint files grow by
+//!   [`JournalConfig::grow_step`] (256 KiB) of zeros, written durable, before
+//!   the batches reach them. A batch then lands in space the file already
+//!   holds: its durable write moves no file size and allocates no block, so
+//!   it syncs the batch's blocks alone, not the inode and the allocation
+//!   metadata too. On the bench's disk this halves the latency of a small
+//!   commit. A write of more than a quarter of a step appends instead:
+//!   zeros under it would cost about what they save.
 //! - **Crash hints.** A commit names its moments with
 //!   [`hint!`](moonpool_buggify::hint!): the entries durable and the hints
 //!   not written, the batch durable and the metainfo stale, a new file pair
-//!   written before its directory is synced. In production these are no-ops.
+//!   written before its directory is synced, the files grown before the
+//!   batch is written. In production these are no-ops.
 //!   In a simulation the simulator may reboot the process there.
 //!
 //! - **Merge.** [`Journal::merge`] copies the live entries of the oldest

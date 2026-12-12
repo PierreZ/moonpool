@@ -46,6 +46,15 @@ pub struct JournalConfig {
     pub max_file_size: u64,
     /// Direct-I/O policy for the data and hint files.
     pub direct_io: DirectIo,
+    /// The step, in bytes, by which the active data and hint files grow
+    /// ahead of the batches: zeros, written durable, before a batch lands
+    /// in them. A batch then writes into space the file already holds, so
+    /// its durable write moves no file size and no block allocation, and
+    /// syncs its data blocks alone instead of the inode and the allocation
+    /// metadata as well. A write of more than a quarter of a step appends
+    /// instead: zeros under it would cost as much as they save. A multiple
+    /// of [`BLOCK`]. Default: 256 KiB.
+    pub grow_step: u64,
 }
 
 impl JournalConfig {
@@ -59,6 +68,7 @@ impl JournalConfig {
     pub fn small() -> Self {
         Self {
             max_file_size: 64 << 10,
+            grow_step: 16 << 10,
             ..Self::default()
         }
     }
@@ -69,6 +79,7 @@ impl Default for JournalConfig {
         Self {
             max_file_size: 64 << 20,
             direct_io: DirectIo::Disabled,
+            grow_step: 256 << 10,
         }
     }
 }
@@ -77,6 +88,14 @@ fn check_config(config: &JournalConfig) -> Result<(), OpenError> {
     if config.max_file_size < BLOCK_U64 || config.max_file_size > JournalConfig::MAX_FILE_SIZE {
         return Err(OpenError::InvalidConfig(
             "max_file_size is out of BLOCK..=MAX_FILE_SIZE",
+        ));
+    }
+    if config.grow_step < BLOCK_U64
+        || !config.grow_step.is_multiple_of(BLOCK_U64)
+        || config.grow_step > JournalConfig::MAX_FILE_SIZE
+    {
+        return Err(OpenError::InvalidConfig(
+            "grow_step is not a multiple of BLOCK in BLOCK..=MAX_FILE_SIZE",
         ));
     }
     Ok(())
@@ -266,6 +285,11 @@ pub struct Journal<P: LocalStorageProvider> {
     /// Where the next batch goes in the active pair.
     data_end: u64,
     hint_end: u64,
+    /// How far the active pair's files hold zeros written durable
+    /// ([`JournalConfig::grow_step`]): a batch below these ends moves no
+    /// file size.
+    data_grown: u64,
+    hint_grown: u64,
     last_batch: u64,
     keydir: Keydir,
     /// A commit failed, or was dropped while it wrote: memory may not match
@@ -526,6 +550,8 @@ impl<P: LocalStorageProvider> Journal<P> {
             pairs: BTreeMap::from([(1, pair)]),
             data_end: BLOCK_U64,
             hint_end: BLOCK_U64,
+            data_grown: BLOCK_U64,
+            hint_grown: BLOCK_U64,
             last_batch: 0,
             keydir: Keydir::default(),
             poisoned: false,
@@ -627,6 +653,14 @@ impl<P: LocalStorageProvider> Journal<P> {
         }
 
         let pair = pair::create(&provider, dir, &fence_header, config.direct_io).await?;
+        if let Some(sealed) = pairs.get(&fence_header.prev) {
+            pair::trim(
+                sealed,
+                fence_header.prev_data_end,
+                fence_header.prev_hint_end,
+            )
+            .await?;
+        }
         pairs.insert(fence_header.number, pair);
 
         recovery.corrupt = keydir.damaged();
@@ -643,6 +677,8 @@ impl<P: LocalStorageProvider> Journal<P> {
                 pairs,
                 data_end: BLOCK_U64,
                 hint_end: BLOCK_U64,
+                data_grown: BLOCK_U64,
+                hint_grown: BLOCK_U64,
                 last_batch,
                 keydir,
                 poisoned: false,
@@ -1255,9 +1291,12 @@ impl<P: LocalStorageProvider> Journal<P> {
             prev_hint_end: self.hint_end,
         };
         let pair = pair::create(&self.provider, &self.dir, &header, self.config.direct_io).await?;
+        pair::trim(&self.pairs[&active], self.data_end, self.hint_end).await?;
         self.pairs.insert(header.number, pair);
         self.data_end = BLOCK_U64;
         self.hint_end = BLOCK_U64;
+        self.data_grown = BLOCK_U64;
+        self.hint_grown = BLOCK_U64;
         Ok(())
     }
 
@@ -1270,15 +1309,7 @@ impl<P: LocalStorageProvider> Journal<P> {
         let count = u16::try_from(writes.len()).expect("bounded by MAX_BATCH_RECORDS");
         let stamp = self.meta.stamp();
         let active = *self.pairs.keys().next_back().expect("an active pair");
-        let entries_len: u64 = writes
-            .iter()
-            .map(|write| match write {
-                Write::Put { payload, .. } => {
-                    entry_footprint(u32::try_from(payload.len()).expect("checked"))
-                }
-                Write::Clear { .. } => entry_footprint(0),
-            })
-            .sum();
+        let entries_len = entries_len(writes);
         let mut entries = block_buf(usize_of(align_up(entries_len, BLOCK_U64)));
         let hint_blocks = u64_of(writes.len()).div_ceil(RECORDS_PER_BLOCK);
         let mut hints = block_buf(usize_of(hint_blocks * BLOCK_U64));
@@ -1348,6 +1379,15 @@ impl<P: LocalStorageProvider> Journal<P> {
             at += usize_of(entry_footprint(ident.len));
         }
         self.publish_in_flight(&located);
+        self.grow(
+            active,
+            (
+                self.data_end,
+                self.data_end + align_up(entries_len, BLOCK_U64),
+            ),
+            (self.hint_end, self.hint_end + hint_blocks * BLOCK_U64),
+        )
+        .await?;
         let pair = &self.pairs[&active];
         write_blocks_durable(&pair.data, self.data_end / BLOCK_U64, entries).await?;
         // The entries are durable and no hint names them yet: a power loss
@@ -1359,6 +1399,65 @@ impl<P: LocalStorageProvider> Journal<P> {
         self.last_batch = number;
         for at in located {
             self.keydir.apply(at);
+        }
+        Ok(())
+    }
+
+    /// Grow the active pair's files with zeros, written durable, so that
+    /// each holds the `(from, to)` range the batch writes in it: by
+    /// steps of the file's size so far, from an eighth of
+    /// [`JournalConfig::grow_step`] up to all of it,
+    /// from where each file ends, and no further than `max_file_size` unless the batch needs it.
+    /// A file that holds them already is left alone, and a write of more
+    /// than a quarter of `grow_step` appends instead. The roll trims the
+    /// zeros no batch reached ([`pair::trim`]).
+    ///
+    /// Bitcask appends: each write moves the file's size, and a sync of it
+    /// writes the inode and the block allocation too (a file system journal
+    /// commit on ext4 and xfs). Here a batch lands in zeros the file already
+    /// holds, so its durable write syncs its own blocks alone. The zeros
+    /// past the last batch are read as nothing at open: no hint record or
+    /// entry header decodes from them.
+    async fn grow(
+        &mut self,
+        active: u64,
+        data: (u64, u64),
+        hint: (u64, u64),
+    ) -> std::io::Result<()> {
+        let step = self.config.grow_step;
+        // A pair rolls once its data passes `max_file_size`: a step past it
+        // would hold zeros no batch ever reaches.
+        let cap = align_up(self.config.max_file_size, BLOCK_U64);
+        let pair = &self.pairs[&active];
+        let mut grown = false;
+        for (file, end, (from, to)) in [
+            (&pair.data, &mut self.data_grown, data),
+            (&pair.hint, &mut self.hint_grown, hint),
+        ] {
+            if to <= *end {
+                continue;
+            }
+            if to - from > step / 4 {
+                // A large write: zeros under it would cost as much again as
+                // the sync of the file's size they save. It appends.
+                *end = to;
+                continue;
+            }
+            // The step doubles from an eighth of `grow_step` up to
+            // `grow_step`: a file that stays small (the hints of large
+            // batches, a pair that rolls early) is never grown by a whole
+            // step it does not use.
+            let step = step.min((*end).max(align_up(step / 8, BLOCK_U64)));
+            let target = (*end + align_up(to - *end, step)).min(cap).max(to);
+            write_blocks_durable(file, *end / BLOCK_U64, block_buf(usize_of(target - *end)))
+                .await?;
+            *end = target;
+            grown = true;
+        }
+        if grown {
+            // The files hold zeros past the last batch and the batch is not
+            // written yet.
+            moonpool_buggify::hint!("journal: files grown, batch not written", HINT_PROB).await;
         }
         Ok(())
     }
@@ -1434,6 +1533,20 @@ impl std::fmt::Display for CopyChanged {
 }
 
 impl std::error::Error for CopyChanged {}
+
+/// The bytes a checked batch's entries take in the data file, before the
+/// padding to a block.
+fn entries_len(writes: &[Write]) -> u64 {
+    writes
+        .iter()
+        .map(|write| match write {
+            Write::Put { payload, .. } => {
+                entry_footprint(u32::try_from(payload.len()).expect("checked"))
+            }
+            Write::Clear { .. } => entry_footprint(0),
+        })
+        .sum()
+}
 
 fn state_of(at: &Located) -> State {
     if at.damaged {

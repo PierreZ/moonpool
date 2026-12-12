@@ -276,6 +276,87 @@ fn each_open_starts_a_new_pair_and_a_big_log_rolls() {
     });
 }
 
+/// The sizes of pair `number`'s data and hint files.
+async fn pair_sizes(sim: &mut SimWorld, number: u64) -> (u64, u64) {
+    run(sim, move |provider| async move {
+        let mut sizes = [0; 2];
+        for (at, ext) in ["data", "hint"].into_iter().enumerate() {
+            let path = format!("{DIR}/{number:020}.{ext}");
+            sizes[at] = provider
+                .open(&path, OpenOptions::read_only())
+                .await?
+                .size()
+                .await?;
+        }
+        Ok::<_, std::io::Error>((sizes[0], sizes[1]))
+    })
+    .await
+    .expect("sizes")
+}
+
+#[test]
+fn files_grow_ahead_in_steps_and_their_zeros_read_as_nothing() {
+    runtime().block_on(async {
+        let mut sim = sim(4);
+        let step = config().grow_step;
+        let mut journal = create(&mut sim).await;
+        // Created: the headers alone. Nothing is grown before a batch.
+        assert_eq!(pair_sizes(&mut sim, 1).await, (4096, 4096));
+        // Each file doubles from its header up to a whole step: one block,
+        // then two, then four, then a step at a time.
+        let mut sizes = Vec::new();
+        let batches = 2 * step / 4096;
+        for position in 1..=batches {
+            journal = put(&mut sim, journal, &[(position, 1, 100)]).await;
+            sizes.push(pair_sizes(&mut sim, 1).await.0);
+        }
+        sizes.dedup();
+        assert_eq!(sizes, vec![8192, 16384, 32768, 16384 + 2 * step]);
+        assert_eq!(pair_sizes(&mut sim, 1).await.1, 16384 + 2 * step);
+        // A batch of more than a quarter of a step appends: the data file
+        // ends where the batch ends, and no zeros follow it.
+        let big = usize::try_from(2 * step).expect("small");
+        journal = put(&mut sim, journal, &[(100, 1, big)]).await;
+        let data_end = 4096 + batches * 4096 + (64 + 2 * step).div_ceil(4096) * 4096;
+        let (data, hint) = pair_sizes(&mut sim, 1).await;
+        assert_eq!(data, data_end, "appended");
+        assert_eq!(hint, 16384 + 2 * step, "one more hint block fits");
+        drop(journal);
+        // The open reads the zeros past the last batch as the end of the
+        // log: every batch is back, none torn, nothing damaged.
+        let (mut journal, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(recovery.last_batch, batches + 1);
+        assert!(!recovery.torn && recovery.corrupt.is_empty() && recovery.rebuilt == 0);
+        for position in 1..=batches {
+            let (back, bytes) = read(&mut sim, journal, position).await;
+            journal = back;
+            assert_eq!(bytes.expect("intact"), payload(position, 1, 100));
+        }
+        let (back, bytes) = read(&mut sim, journal, 100).await;
+        journal = back;
+        assert_eq!(bytes.expect("intact"), payload(100, 1, big));
+        // The open trimmed the sealed pair at its fence: no zeros are left.
+        assert_eq!(
+            pair_sizes(&mut sim, 1).await,
+            (data_end, 4096 + (batches + 1) * 4096)
+        );
+        drop(journal);
+        // A step that is not a whole number of blocks is refused.
+        let bad = JournalConfig {
+            grow_step: 4096 + 512,
+            ..config()
+        };
+        let refused = run(&mut sim, move |provider| async move {
+            Journal::open(provider, DIR, JOURNAL, bad).await.map(|_| ())
+        })
+        .await;
+        assert!(
+            matches!(refused, Err(OpenError::InvalidConfig(_))),
+            "{refused:?}"
+        );
+    });
+}
+
 #[test]
 fn the_floor_and_tombstones_free_the_oldest_pairs_without_resurrection() {
     runtime().block_on(async {
