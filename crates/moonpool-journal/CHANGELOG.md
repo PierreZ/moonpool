@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-12
+
+### 🚀 Features
+
+- **moonpool-journal**: Examples for merge and scrub, and the store's numbers ([#605](https://github.com/PierreZ/moonpool/pull/605))
+- **moonpool-journal**: Merge and scrub for the bitcask store ([#604](https://github.com/PierreZ/moonpool/pull/604))
+- **moonpool-journal**: Rewrite as a CLSTORE bitcask store ([#602](https://github.com/PierreZ/moonpool/pull/602))
+
+### 🐛 Bug Fixes
+
+- **moonpool-journal**: A merge copy keeps its original payload CRC ([#610](https://github.com/PierreZ/moonpool/pull/610))
+- **moonpool-journal**: Any hint record of a batch witnesses it at open ([#607](https://github.com/PierreZ/moonpool/pull/607))
+
+### ⚡ Performance
+
+- **moonpool-journal**: Merge walks the oldest pair's hint records with a cursor ([#609](https://github.com/PierreZ/moonpool/pull/609))
+- **moonpool-journal**: Read entries in runs ([#608](https://github.com/PierreZ/moonpool/pull/608))
+
+
 ## [0.9.0] - 2026-12-08
 
 ### 🚀 Features
