@@ -614,7 +614,7 @@ pub const MUST_REACH: [&str; 27] = [
     "journal edge: a payload larger than a file pair",
     "journal edge: a put 2^40 positions above the floor",
     "journal edge: a put at u64::MAX",
-    "journal edge: a clear removes a put at u64::MAX",
+    "journal edge: a clear removes an earlier put at u64::MAX",
     "journal edge: a put below the floor",
     "journal edge: a put below the floor its batch raises",
     "journal edge: metainfo of META_MAX + 1 bytes",

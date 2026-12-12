@@ -354,12 +354,15 @@ impl LedgerState {
             witnessed: pending.meta.is_some() || pending.floor.is_some_and(|f| f > self.floor),
             before,
         };
+        // A put at `u64::MAX` that an earlier batch made durable: a clear
+        // of this batch must hide it in an older pair.
+        let held_last = self.acked.contains_key(&u64::MAX);
         for (position, value) in pending.puts {
             self.acked.insert(position, value);
         }
         for range in pending.clears {
-            if range.contains(&u64::MAX) && self.acked.contains_key(&u64::MAX) {
-                assert_reachable!("journal edge: a clear removes a put at u64::MAX");
+            if held_last && range.contains(&u64::MAX) {
+                assert_reachable!("journal edge: a clear removes an earlier put at u64::MAX");
             }
             self.acked.retain(|p, _| !range.contains(p));
         }

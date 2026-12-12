@@ -267,7 +267,7 @@ impl Ident {
         if buf[1] != 0 || get_u16(buf, 6) != 0 || index >= count {
             return None;
         }
-        Some(Self {
+        let ident = Self {
             kind,
             index,
             count,
@@ -275,7 +275,13 @@ impl Ident {
             batch: get_u64(buf, 12),
             position: get_u64(buf, 20),
             id: buf[28..52].try_into().expect("24 bytes"),
-        })
+        };
+        // A tombstone carries no payload and a range that holds a position:
+        // a commit never writes another, so another is damage.
+        if kind == Kind::Clear && (ident.len != 0 || ident.position > ident.clear_last()) {
+            return None;
+        }
+        Some(ident)
     }
 }
 
