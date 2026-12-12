@@ -116,9 +116,10 @@ written durable, before a batch lands in them. Bitcask appends, so each of
 its synced writes also moves the file's size, and the file system syncs the
 inode and the block allocation with the data (a journal commit on ext4 and
 xfs). A batch here lands in space the file already holds, so its durable
-write syncs its own blocks alone. The zeros past the last batch read as
+write syncs its own blocks alone (on a copy-on-write file system such as
+btrfs or zfs it gains nothing, and costs the zeros). The zeros past the last batch read as
 nothing at open: no hint record or entry header decodes from them. The step
-doubles from an eighth of `grow_step` up to all of it, never passes `max_file_size`,
+doubles from an eighth of `grow_step` up to all of it, stops at `max_file_size` (a batch that crosses it appends),
 and a roll or an open trims the zeros no batch reached. A write of more than
 a quarter of a step appends instead, as bitcask does: zeros under it would
 cost about as much as the sync they save. On the

@@ -53,7 +53,8 @@ pub struct JournalConfig {
     /// syncs its data blocks alone instead of the inode and the allocation
     /// metadata as well. A write of more than a quarter of a step appends
     /// instead: zeros under it would cost as much as they save. A multiple
-    /// of [`BLOCK`]. Default: 256 KiB.
+    /// of [`BLOCK`], at least four blocks (below that every write appends).
+    /// Default: 256 KiB.
     pub grow_step: u64,
 }
 
@@ -90,12 +91,12 @@ fn check_config(config: &JournalConfig) -> Result<(), OpenError> {
             "max_file_size is out of BLOCK..=MAX_FILE_SIZE",
         ));
     }
-    if config.grow_step < BLOCK_U64
+    if config.grow_step < 4 * BLOCK_U64
         || !config.grow_step.is_multiple_of(BLOCK_U64)
         || config.grow_step > JournalConfig::MAX_FILE_SIZE
     {
         return Err(OpenError::InvalidConfig(
-            "grow_step is not a multiple of BLOCK in BLOCK..=MAX_FILE_SIZE",
+            "grow_step is not a multiple of BLOCK in 4 * BLOCK..=MAX_FILE_SIZE",
         ));
     }
     Ok(())
@@ -1448,7 +1449,13 @@ impl<P: LocalStorageProvider> Journal<P> {
             // batches, a pair that rolls early) is never grown by a whole
             // step it does not use.
             let step = step.min((*end).max(align_up(step / 8, BLOCK_U64)));
-            let target = (*end + align_up(to - *end, step)).min(cap).max(to);
+            let target = (*end + align_up(to - *end, step)).min(cap);
+            if target <= to {
+                // At the cap: zeros would end where the batch ends, an
+                // append of their own. The batch appends.
+                *end = to;
+                continue;
+            }
             write_blocks_durable(file, *end / BLOCK_U64, block_buf(usize_of(target - *end)))
                 .await?;
             *end = target;

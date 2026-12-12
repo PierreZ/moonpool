@@ -341,19 +341,22 @@ fn files_grow_ahead_in_steps_and_their_zeros_read_as_nothing() {
             (data_end, 4096 + (batches + 1) * 4096)
         );
         drop(journal);
-        // A step that is not a whole number of blocks is refused.
-        let bad = JournalConfig {
-            grow_step: 4096 + 512,
-            ..config()
-        };
-        let refused = run(&mut sim, move |provider| async move {
-            Journal::open(provider, DIR, JOURNAL, bad).await.map(|_| ())
-        })
-        .await;
-        assert!(
-            matches!(refused, Err(OpenError::InvalidConfig(_))),
-            "{refused:?}"
-        );
+        // A step that is not a whole number of blocks, or under four blocks
+        // (every write would append), is refused.
+        for grow_step in [4096 + 512, 8192] {
+            let bad = JournalConfig {
+                grow_step,
+                ..config()
+            };
+            let refused = run(&mut sim, move |provider| async move {
+                Journal::open(provider, DIR, JOURNAL, bad).await.map(|_| ())
+            })
+            .await;
+            assert!(
+                matches!(refused, Err(OpenError::InvalidConfig(_))),
+                "{grow_step}: {refused:?}"
+            );
+        }
     });
 }
 

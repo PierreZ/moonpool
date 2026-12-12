@@ -108,8 +108,8 @@ file passes `max_file_size`. Block 0 of both files holds a copy of the pair's
 header, which fences the pair before it: its last batch and where its two
 files end. Every batch starts on a fresh 4 KiB block in both files, so a
 commit never writes a sector that holds acknowledged data. The active
-pair's files grow ahead of the batches by `grow_step` of zeros, written
-durable, so a commit's durable write syncs its own blocks and not the
+pair's files grow ahead of the batches by steps of zeros (up to
+`grow_step`), written durable, so a commit's durable write syncs its own blocks and not the
 file's size and block allocation; the zeros read as nothing at open. Every
 CRC is seeded with the journal's id. The format is version 7.
 

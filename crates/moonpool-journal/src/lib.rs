@@ -101,9 +101,10 @@
 //!   [`AlignedBuf`](moonpool_core::AlignedBuf)s that the commit encodes in
 //!   place, through the zero-copy [`BlockFile`](moonpool_core::BlockFile)
 //!   writes.
-//! - **Files grow ahead.** The active data and hint files grow by
-//!   [`JournalConfig::grow_step`] (256 KiB) of zeros, written durable, before
-//!   the batches reach them. A batch then lands in space the file already
+//! - **Files grow ahead.** The active data and hint files grow by steps of
+//!   zeros, written durable, before the batches reach them: about the
+//!   file's size so far, from an eighth of [`JournalConfig::grow_step`]
+//!   (256 KiB) up to all of it. A batch then lands in space the file already
 //!   holds: its durable write moves no file size and allocates no block, so
 //!   it syncs the batch's blocks alone, not the inode and the allocation
 //!   metadata too. On the bench's disk this halves the latency of a small
