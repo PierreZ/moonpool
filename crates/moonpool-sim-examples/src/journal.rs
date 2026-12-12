@@ -436,9 +436,10 @@ impl Disk {
         let all = StorageFaultMask::all().without(StorageFault::DiskFailure);
         match self {
             Self::Faulty => all,
-            // Rot, misdirected and phantom writes damage durable bytes. A
-            // read that fails with EIO is the medium failing: the journal
-            // counts its blocks as damaged, by design.
+            // Rot, misdirected and phantom writes damage durable bytes, and
+            // so does a read that fails with EIO: it is a latent sector
+            // error, which stays until the sector is written again, and the
+            // journal counts its blocks as damaged.
             Self::Honest => all
                 .without(StorageFault::Corruption)
                 .without(StorageFault::Eio)

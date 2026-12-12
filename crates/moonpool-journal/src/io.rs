@@ -1,7 +1,10 @@
 //! Block I/O over owned, aligned buffers, and block reads that treat a
 //! failing medium as damaged bytes, CLSTORE's treatment of EIO: the block is
-//! zero-filled, so whatever lived there fails its checksum and goes down the
-//! one detection path.
+//! read once more on its own (a passing transport error clears there), and
+//! if the medium still fails it, it is zero-filled. An entry or a metainfo
+//! copy there then fails its checksum and goes down the one detection path;
+//! a hint record there reads as never written, which a crash can leave too,
+//! so the scan judges it as it judges a crash.
 //!
 //! Every write and read here moves an [`AlignedBuf`] through
 //! [`BlockFile`]'s zero-copy methods: the journal encodes a batch, a header

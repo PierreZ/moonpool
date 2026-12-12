@@ -1758,3 +1758,94 @@ fn replay_scrub_and_merge_read_in_runs_and_answer_what_each_read_answers() {
         assert!(journal.pairs().contains(&1));
     });
 }
+
+/// What one open of a journal saw: a refusal on evidence, or the
+/// positions it reported damaged.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Refused,
+    /// The positions reported damaged, and those that read as absent.
+    Read {
+        damaged: Vec<u64>,
+        lost: Vec<u64>,
+    },
+}
+
+/// Open the journal and read every position of [`five`].
+async fn judge(sim: &mut SimWorld) -> Verdict {
+    let mut journal = match reopen(sim).await {
+        Ok((journal, _)) => journal,
+        Err(error) if error.is_evidence() => return Verdict::Refused,
+        Err(error) => panic!("an open either recovers or refuses on evidence: {error}"),
+    };
+    let (mut damaged, mut lost) = (Vec::new(), Vec::new());
+    for position in 1..=5 {
+        let (back, bytes) = read(sim, journal, position).await;
+        journal = back;
+        match bytes {
+            Ok(bytes) => assert_eq!(bytes, payload(position, 1, 100)),
+            Err(ReadError::Damaged { .. }) => damaged.push(position),
+            Err(ReadError::Empty { .. }) => lost.push(position),
+            Err(error) => panic!("position {position}: {error}"),
+        }
+    }
+    Verdict::Read { damaged, lost }
+}
+
+/// A read that fails with `EIO` is the medium failing: the journal counts
+/// its blocks as damaged and may refuse to open on them. That verdict is
+/// evidence only if the medium keeps failing there. A disk that has stopped
+/// failing new reads must show the next open the same damage, until the
+/// sectors are written again: a refusal that a restart would not see is a
+/// node lost for nothing.
+#[test]
+fn damage_read_through_eio_is_seen_again_by_the_next_open() {
+    runtime().block_on(async {
+        let mut damaged_runs = 0;
+        for seed in 0..40 {
+            let mut sim = sim(seed);
+            drop(five(&mut sim).await);
+            let mut failing = StorageConfiguration::fast_local();
+            failing.read_eio_probability = 0.6;
+            sim.set_storage_config(failing);
+            let first = judge(&mut sim).await;
+            sim.set_storage_config(StorageConfiguration::fast_local());
+            let second = judge(&mut sim).await;
+            if first
+                == (Verdict::Read {
+                    damaged: Vec::new(),
+                    lost: Vec::new(),
+                })
+            {
+                continue;
+            }
+            damaged_runs += 1;
+            match (&first, &second) {
+                // The damage is still there; the next open may weigh it
+                // harder (the batches the first open dropped as a torn tail
+                // now sit before a newer pair).
+                (Verdict::Refused | Verdict::Read { .. }, Verdict::Refused) => {}
+                (
+                    Verdict::Read { damaged, lost },
+                    Verdict::Read {
+                        damaged: damaged_after,
+                        lost: lost_after,
+                    },
+                ) => {
+                    assert!(
+                        damaged
+                            .iter()
+                            .all(|position| damaged_after.contains(position)),
+                        "seed {seed}: damage {damaged:?} read through EIO healed by itself: \
+                         {damaged_after:?}"
+                    );
+                    assert_eq!(lost, lost_after, "seed {seed}");
+                }
+                _ => panic!(
+                    "seed {seed}: the open under EIO saw {first:?}, the next open {second:?}"
+                ),
+            }
+        }
+        assert!(damaged_runs > 0, "no seed read damage through EIO");
+    });
+}
