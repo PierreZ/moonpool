@@ -202,9 +202,11 @@ costs the records it passes, not the size of the keydir, and a call that
 has met every live position of the pair (the keydir counts them per pair)
 reads no further. A damaged hint record, or a hint block the medium fails
 to read, can hide a live entry that the open rebuilt from its data file:
-the cursor never moves past a damaged record, and when a walk reaches the
-end of the hint file without meeting every live position, the merge walks
-the keydir for that pair instead (`Merge::keydir_walks`).
+when a walk reaches the end of the hint file without meeting every live
+position, the merge walks the keydir for that pair instead
+(`Merge::keydir_walks`). A damaged live entry that the cursor passes is
+carried with the cursor and reported again by every call, until the caller
+writes it again or clears it.
 
 Where it follows bitcask (`bitcask:merge/3`, `merge_files/1`,
 `merge_single_entry/6`, `out_of_date/8`, `inner_merge_write/6` at

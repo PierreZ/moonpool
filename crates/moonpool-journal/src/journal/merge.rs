@@ -19,7 +19,10 @@
 //! entry, so the keydir knows it and the hint file does not. When a walk
 //! ends without meeting every live position of the pair, the merge walks
 //! the keydir for that pair instead, as it did before the cursor
-//! ([`Merge::keydir_walks`]). Bitcask's fold has no such fallback: it skips
+//! ([`Merge::keydir_walks`]). The cursor goes past such a record: the
+//! keydir walk finds what it hides, whatever the cursor says. A damaged
+//! live entry the cursor passes is carried with it, and reported again by
+//! each call until the caller writes it again or clears it. Bitcask's fold has no such fallback: it skips
 //! a file whose fold fails (`merge_files/1` logs "skipping file"), and the
 //! file stays.
 //!
@@ -46,13 +49,16 @@ use crate::runs::{RUN_BYTES, Run, Want, plan, read_run};
 use crate::{CommitError, Durable};
 use moonpool_core::LocalStorageProvider;
 
-/// Where the next merge goes on: a hint record of the oldest pair that
-/// still holds a live position. Every position that points into the pair
-/// has its hint record here or later.
-#[derive(Clone, Copy, Debug)]
+/// Where the next merge goes on in the oldest pair that still holds a live
+/// position: a hint record, and the damaged live entries the merge passed
+/// in the pair, to report again. A live position whose hint record is
+/// before the cursor and not in that list (its record was damaged, or the
+/// medium failed to read it) is found by the keydir walk.
+#[derive(Clone, Debug)]
 pub(super) struct Cursor {
     pair: u64,
     hint_off: u64,
+    damaged: Vec<u64>,
 }
 
 /// What one [`Journal::merge`] call did.
@@ -147,18 +153,27 @@ struct PairPass {
     /// Positions this call copied or reported from the pair: a keydir walk
     /// after the hint walk leaves them out.
     handled: BTreeSet<u64>,
-    /// The batch took no more before the pair was done.
-    stopped: bool,
-    /// The lowest hint record the next call must start at or before: the
-    /// first entry not taken, a damaged entry, or a damaged hint record.
-    hold: Option<u64>,
-    /// A live entry of the pair is damaged: the pair stays.
-    damaged: bool,
+    /// The batch took no more before the pair was done: the hint record of
+    /// the first live entry it did not take, where the next call starts.
+    stopped: Option<u64>,
+    /// Where the pair's hint records end.
+    hint_end: u64,
+    /// The live positions of the pair whose entry is damaged, reported by
+    /// this call: the pair stays.
+    damaged: Vec<u64>,
 }
 
 impl PairPass {
-    fn hold(&mut self, hint_at: u64) {
-        self.hold = Some(self.hold.map_or(hint_at, |held| held.min(hint_at)));
+    /// Where the next call goes on in this pair, if the pair stays.
+    fn cursor(self, pair: u64) -> Option<Cursor> {
+        if self.stopped.is_none() && self.damaged.is_empty() {
+            return None;
+        }
+        Some(Cursor {
+            pair,
+            hint_off: self.stopped.unwrap_or(self.hint_end),
+            damaged: self.damaged,
+        })
     }
 }
 
@@ -196,15 +211,14 @@ impl<P: LocalStorageProvider> Journal<P> {
         };
         let active = self.active_pair();
         let inputs: Vec<u64> = self.pairs.range(..active).map(|(n, _)| *n).collect();
+        let mut from = self.merge_at.take();
         let mut cursor = None;
         for number in inputs {
-            let pass = self.merge_pair(number, &mut copies).await?;
-            if pass.stopped || pass.damaged {
+            let start = from.take().filter(|cursor| cursor.pair == number);
+            let pass = self.merge_pair(number, start, &mut copies).await?;
+            cursor = pass.cursor(number);
+            if cursor.is_some() {
                 // The pair stays, and no later pair can go before it.
-                cursor = pass.hold.map(|hint_off| Cursor {
-                    pair: number,
-                    hint_off,
-                });
                 break;
             }
         }
@@ -239,6 +253,7 @@ impl<P: LocalStorageProvider> Journal<P> {
     async fn merge_pair(
         &mut self,
         number: u64,
+        start: Option<Cursor>,
         copies: &mut Copies,
     ) -> Result<PairPass, CommitError> {
         let mut pass = PairPass::default();
@@ -246,19 +261,29 @@ impl<P: LocalStorageProvider> Journal<P> {
         if live_count == 0 {
             return Ok(pass);
         }
-        let mut at = match self.merge_at {
-            Some(cursor) if cursor.pair == number => cursor.hint_off,
-            _ => BLOCK_U64,
-        };
+        let hint_end = self.hint_end_of(number);
+        pass.hint_end = hint_end;
+        let (mut at, passed) = start.map_or((BLOCK_U64, Vec::new()), |cursor| {
+            (cursor.hint_off, cursor.damaged)
+        });
+        let mut met = 0_usize;
+        // The damaged entries the cursor passed, reported again while they
+        // still point here: the caller has not written them again.
+        for position in passed {
+            if let Some(located) = self.keydir.slots.get(&position).copied()
+                && located.file == number
+                && located.damaged
+            {
+                Self::report_damaged(position, located, copies, &mut pass);
+                met += 1;
+            }
+        }
         if copies.full() {
-            pass.stopped = true;
-            pass.hold(at);
+            pass.stopped = Some(at);
             return Ok(pass);
         }
-        let hint_end = self.hint_end_of(number);
         let mut piece = FIRST_HINT_READ;
-        let mut met = 0_usize;
-        while at < hint_end && met < live_count && !pass.stopped {
+        while at < hint_end && met < live_count && pass.stopped.is_none() {
             let len = piece.min(hint_end - at);
             let bytes = match read_bytes(&self.pairs[&number].hint, at, usize_of(len)).await {
                 Ok(bytes) => bytes,
@@ -270,14 +295,16 @@ impl<P: LocalStorageProvider> Journal<P> {
                 let hint_at = at + u64_of(index) * RECORD_U64;
                 match Hint::decode(record, self.tag) {
                     Slot::Valid(hint) => {
-                        if let Some(located) = self.live_at(number, hint, hint_at) {
+                        if let Some(located) = self.live_at(number, hint, hint_at)
+                            && !pass.handled.contains(&hint.ident.position)
+                        {
                             live.push((hint.ident.position, located));
                         }
                     }
-                    // It may name a live entry the open rebuilt from the
-                    // data file: the next call starts no later than here.
-                    Slot::Damaged => pass.hold(hint_at),
-                    Slot::Zero => {}
+                    // A damaged record may name a live entry the open
+                    // rebuilt from the data file: the walk does not meet
+                    // it, and the keydir walk below finds it.
+                    Slot::Damaged | Slot::Zero => {}
                 }
             }
             met += live.len();
@@ -285,7 +312,7 @@ impl<P: LocalStorageProvider> Journal<P> {
             piece = (piece * 2).min(RUN_BYTES);
             self.copy_live(number, &live, copies, &mut pass).await?;
         }
-        if met < live_count && !pass.stopped {
+        if met < live_count && pass.stopped.is_none() {
             // The walk reached the end of the hint file without meeting
             // every live position: the keydir knows the rest.
             copies.out.keydir_walks += 1;
@@ -343,8 +370,7 @@ impl<P: LocalStorageProvider> Journal<P> {
                 continue;
             }
             if copies.full() {
-                pass.stopped = true;
-                pass.hold(located.hint_at);
+                pass.stopped = Some(located.hint_at);
                 return Ok(());
             }
             let want = located.want();
@@ -376,8 +402,7 @@ impl<P: LocalStorageProvider> Journal<P> {
             if let Some((_, payload)) = payload {
                 let footprint = entry_footprint(want.ident.len);
                 if copies.entry_bytes.saturating_add(footprint) > MAX_OFFSET / 2 {
-                    pass.stopped = true;
-                    pass.hold(located.hint_at);
+                    pass.stopped = Some(located.hint_at);
                     return Ok(());
                 }
                 copies.entry_bytes += footprint;
@@ -395,12 +420,11 @@ impl<P: LocalStorageProvider> Journal<P> {
     }
 
     /// Report a live position whose entry is damaged: it keeps its pair,
-    /// and the next call starts no later than its hint record, to report it
-    /// again until the caller writes it again or clears it.
+    /// and the cursor carries it, so the next call reports it again until
+    /// the caller writes it again or clears it.
     fn report_damaged(position: u64, located: Located, copies: &mut Copies, pass: &mut PairPass) {
         copies.out.damaged.push((position, located.ident.id));
-        pass.damaged = true;
-        pass.hold(located.hint_at);
+        pass.damaged.push(position);
         pass.handled.insert(position);
     }
 
