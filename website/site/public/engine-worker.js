@@ -27,6 +27,11 @@ self.onmessage = async (msg) => {
   }
   const t0 = performance.now();
   current = id;
-  const json = (OPS[op] || run)(JSON.stringify(config));
-  self.postMessage({ id, json, ms: performance.now() - t0 });
+  try {
+    const json = (OPS[op] || run)(JSON.stringify(config));
+    self.postMessage({ id, json, ms: performance.now() - t0 });
+  } catch (e) {
+    // A panic of the engine is a trap here: answer, so the page does not wait.
+    self.postMessage({ id, error: "the engine stopped: " + (e?.message || e) });
+  }
 };

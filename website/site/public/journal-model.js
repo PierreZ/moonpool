@@ -58,7 +58,7 @@ export function filesSvg(run, snapshot) {
       const w = Math.max(1.5, x(e.entry[1]) - x0 - 0.8);
       const cls = e.live ? "jl" : "jd";
       out.push(`<rect class="${cls}" x="${x0.toFixed(1)}" y="${data}" width="${w.toFixed(1)}" height="${BAR}"><title>position ${e.position}, version ${e.version}${e.live ? "" : " (dead)"}</title></rect>`);
-      if (w > 11) out.push(`<text class="${e.live ? "jt" : "mu"} small" x="${(x0 + w / 2).toFixed(1)}" y="${data + 11}" text-anchor="middle">${e.position}</text>`);
+      if (w > (e.position > 9 ? 14 : 10)) out.push(`<text class="${e.live ? "jt" : "mu"} small" x="${(x0 + w / 2).toFixed(1)}" y="${data + 11}" text-anchor="middle">${e.position}</text>`);
       out.push(`<rect class="${cls}" x="${x(e.hint[0]).toFixed(1)}" y="${hint}" width="2" height="${BAR - 4}" />`);
     }
   });
@@ -89,10 +89,17 @@ export function journalHtml(run) {
   const chips = crash.positions
     .map((p) => `<li><code>${p}</code></li>`)
     .join("");
+  const crashStep = crash.acknowledged
+    ? `The commit returned after ${crash.events} disk events. Then the machine crashes.`
+    : `The machine crashes after ${crash.events} disk ${crash.events === 1 ? "event" : "events"} of the commit. The commit had not returned.`;
+  const rebuiltSay = crash.rebuilt
+    ? ` No hint record was written, but every entry read back whole: the open kept the batch and wrote its ${crash.rebuilt} hint records.`
+    : "";
   const crashSay =
     crash.verdict === "refused"
       ? `The open refused: ${esc(crash.open_error)}.`
-      : `${crash.acknowledged ? "The commit returned before the crash." : "The commit had not returned."} After the open, ${crash.found} of ${crash.positions.length} positions hold version ${crash.version}: the batch is <strong class="${crash.verdict === "half" ? "j-bad" : "j-ok"}">${esc(crash.verdict)}</strong>.`;
+      : `After the open, ${crash.found} of ${crash.positions.length} positions hold version ${crash.version}: the batch is <strong class="${crash.verdict === "half" ? "j-bad" : "j-ok"}">${esc(crash.verdict)}</strong>.${rebuiltSay}`;
+  const notRun = "<p class=\"j-step\">Not run: the open after the crash refused.</p>";
   const rotSay = rot.named
     ? `The read says: <q>${esc(rot.read)}</q>, with the id of version ${rot.version}.`
     : `The read says: <q>${esc(rot.read)}</q>.`;
@@ -114,8 +121,8 @@ export function journalHtml(run) {
     afterSay: esc(
       `The merge copied ${merge.copied} live ${merge.copied === 1 ? "entry" : "entries"} forward and deleted ${merge.pairs_removed} ${merge.pairs_removed === 1 ? "pair" : "pairs"}. ${filesSay(run, merge.after)}`,
     ),
-    crash: `<p class="j-step">The batch writes positions</p><ul class="j-chips">${chips}</ul><p class="j-step"><span class="j-ft">⚡</span> The machine crashes after ${crash.events} disk ${crash.events === 1 ? "event" : "events"} of the commit.</p><p class="j-say">${crashSay}</p>`,
-    rot: `<p class="j-step"><span class="j-ft">⚡</span> One bit of position ${rot.position} flips: byte ${rot.byte} of <code>${esc(rot.file)}</code>, in batch ${rot.batch}.</p><p class="j-step">A log that cuts at the first bad checksum loses the ${rot.later_batches} batches after it.</p><p class="j-say">${rotSay} ${scrubSay} The other entries read back.</p><p class="j-step">${rot.repaired ? `<span class="j-ok">✓</span> The entry is written again, as a peer would send it, and the read returns it.` : "The entry is written again, and the read still fails."}</p>`,
-    twins: `<p class="j-step"><span class="j-ft">⚡</span> One bit of the hint record of position ${twins.position} flips (byte ${twins.hint_byte} of <code>${esc(twins.hint_file)}</code>), and one bit of the first metainfo copy (byte ${twins.meta_byte}).</p><p class="j-say">${twins.meta_repaired ? `<span class="j-ok">✓</span> The open rewrote the metainfo copy from its twin.` : "The open did not repair the metainfo."} ${hintFix}</p><p class="j-step">${twins.all_read ? `<span class="j-ok">✓</span> Every live position reads back its last version.` : "Some position did not read back."}</p>`,
+    crash: `<p class="j-step">The batch writes positions</p><ul class="j-chips">${chips}</ul><p class="j-step"><span class="j-ft">⚡</span> ${crashStep}</p><p class="j-say">${crashSay}</p>`,
+    rot: crash.verdict === "refused" ? notRun : `<p class="j-step"><span class="j-ft">⚡</span> One bit of position ${rot.position} flips: byte ${rot.byte} of <code>${esc(rot.file)}</code>, in batch ${rot.batch}.</p><p class="j-step">A log that cuts at the first bad checksum loses the ${rot.later_batches} batches after it.</p><p class="j-say">${rotSay} ${scrubSay} ${rot.others_read ? "The other entries read back." : "Another entry did not read back."}</p><p class="j-step">${rot.repaired ? `<span class="j-ok">✓</span> The entry is written again, as a peer would send it, and the read returns it.` : "The entry is written again, and the read still fails."}</p>`,
+    twins: crash.verdict === "refused" ? notRun : `<p class="j-step"><span class="j-ft">⚡</span> One bit of the hint record of position ${twins.position} flips (byte ${twins.hint_byte} of <code>${esc(twins.hint_file)}</code>), and one bit of the first metainfo copy (byte ${twins.meta_byte}).</p><p class="j-say">${twins.meta_repaired ? `<span class="j-ok">✓</span> The open rewrote the metainfo copy from its twin.` : "The open did not repair the metainfo."} ${hintFix}</p><p class="j-step">${twins.all_read ? `<span class="j-ok">✓</span> Every live position reads back its last version.` : "Some position did not read back."}</p>`,
   };
 }

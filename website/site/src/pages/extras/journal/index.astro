@@ -18,7 +18,7 @@ const open = excerpt(test, "let (journal, recovery) =", "recovery.corrupt.is_emp
   <p class="lede">Your log reads an entry with a bad checksum. Is it the end of a write that a crash cut? Or an old
     entry that the disk damaged?</p>
   <p>A cut write was never acknowledged: drop it. A rotted entry was acknowledged: a log that cuts there erases data.
-    Each drawing below is one seed of the real journal on a simulated disk, in your browser.</p>
+    Each part below is one run of the real journal on a simulated disk, in your browser.</p>
   <ol class="beats">
     <li>
       <h2>Append, and keep a map.</h2>
@@ -35,8 +35,9 @@ const open = excerpt(test, "let (journal, recovery) =", "recovery.corrupt.is_emp
     <li>
       <h2>A crash keeps a batch whole or absent.</h2>
       <p>A commit writes its entries, then their hint records, each durable. One intact hint record proves its whole
-        batch. A batch with no proof was not acknowledged, and the open drops it.</p>
-      <JournalPart part="crash" caption="The simulated disk keeps, loses or tears each sector in flight, as the seed decides." />
+        batch. With no hint record, the open keeps the batch only when every entry reads back whole. Else it drops the
+        batch, which was not acknowledged.</p>
+      <JournalPart part="crash" caption="The simulated disk keeps the old or the new bytes of each sector in flight, as the seed decides." />
     </li>
     <li>
       <h2>Rot names the entry.</h2>

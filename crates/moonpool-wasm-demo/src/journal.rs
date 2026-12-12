@@ -10,8 +10,8 @@
 //! 3. **Crash.** A commit is cut after a number of disk events that the
 //!    seed draws, the simulator crashes the machine
 //!    ([`SimWorld::simulate_crash_for_process`]: each sector written since
-//!    the last sync is kept, lost or torn as the seed decides), and the
-//!    journal is opened again. The batch is whole or absent.
+//!    the last sync keeps its old or its new bytes, as the seed decides),
+//!    and the journal is opened again. The batch is whole or absent.
 //! 4. **Rot and twins.** One bit of an old entry flips: a read names the
 //!    damaged position and its id, and a scrub reports it. Then one bit of
 //!    a hint record and one of the first metainfo copy flip: the open
@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 
 /// The version of the [`JournalRun`] model. Bump it when a field changes
 /// meaning.
-pub const JOURNAL_MODEL: u32 = 1;
+pub const JOURNAL_MODEL: u32 = 2;
 
 /// The directory of the journal on the simulated disk.
 const DIR: &str = "wal";
@@ -69,8 +69,9 @@ pub struct JournalRunConfig {
 /// One entry that a commit wrote, where the journal put it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Write {
-    /// The journal's number of the batch ([`Journal::last_batch`]).
-    pub batch: u64,
+    /// The journal's number of the batch that wrote it
+    /// ([`Journal::last_batch`]); `None` for a copy that a merge wrote.
+    pub batch: Option<u64>,
     /// The position.
     pub position: u64,
     /// The version of the position that this entry holds (in its id).
@@ -125,12 +126,16 @@ pub struct CrashAct {
     pub positions: Vec<u64>,
     /// The version that the batch writes at each of them.
     pub version: u64,
-    /// The disk events that the commit ran before the crash.
+    /// The disk events that the commit ran before the crash (all of them
+    /// when it returned).
     pub events: u64,
     /// The commit returned before the crash: the batch was acknowledged.
     pub acknowledged: bool,
     /// The open found the last batch torn and dropped it ([`Recovery::torn`]).
     pub torn: bool,
+    /// Hint records that the open rebuilt from intact entries: the crash
+    /// came before the commit wrote them ([`Recovery::rebuilt`]).
+    pub rebuilt: u32,
     /// Positions of the batch that hold the new version after the open.
     pub found: u32,
     /// `"whole"`, `"absent"`, or `"half"` (a bug of the journal).
@@ -151,7 +156,7 @@ pub struct RotAct {
     /// The batches after it: a log that cuts at the first bad checksum
     /// loses them.
     pub later_batches: u64,
-    /// The data file and the byte that flipped.
+    /// The data file.
     pub file: String,
     /// The byte offset.
     pub byte: u64,
@@ -159,6 +164,8 @@ pub struct RotAct {
     pub read: String,
     /// The read named this position and this version.
     pub named: bool,
+    /// Every other live position read back its version.
+    pub others_read: bool,
     /// Positions that a full scrub pass reported damaged.
     pub scrub_damaged: Vec<u64>,
     /// After the entry is written again (from a peer, in a real system),
@@ -286,7 +293,7 @@ fn located(journal: &J, position: u64) -> Option<Write> {
         State::Empty => return None,
     };
     Some(Write {
-        batch: 0,
+        batch: None,
         position,
         version,
         pair: pair_of(&layout.entry.path),
@@ -319,12 +326,13 @@ impl World {
         self.sim.block_on(self.seed, future)
     }
 
-    /// Run `future` for at most `budget` disk events. `None` when it was
-    /// cut: the future is dropped there.
-    fn cut<F: Future>(&mut self, future: F, budget: u64) -> Option<F::Output> {
+    /// Run `future` for at most `budget` disk events: its output (`None`
+    /// when it was cut, and the future is dropped there) and the events it
+    /// ran.
+    fn cut<F: Future>(&mut self, future: F, budget: u64) -> (Option<F::Output>, u64) {
         let sim = &mut self.sim;
         let mut left = budget;
-        Executor::new(self.seed).block_on(async move {
+        let output = Executor::new(self.seed).block_on(async {
             let mut future = pin!(future);
             poll_fn(|context| match future.as_mut().poll(context) {
                 Poll::Ready(output) => Poll::Ready(Some(output)),
@@ -339,7 +347,8 @@ impl World {
                 }
             })
             .await
-        })
+        });
+        (output, budget - left)
     }
 
     /// Open the journal; the scenario needs it there.
@@ -397,13 +406,9 @@ impl World {
     }
 
     fn snapshot(&mut self, journal: &J) -> Snapshot {
-        let keydir = journal
-            .positions()
-            .filter_map(|(position, _)| located(journal, position))
-            .collect();
         Snapshot {
             files: self.files(),
-            keydir,
+            keydir: keydir(journal),
         }
     }
 }
@@ -421,6 +426,17 @@ fn keydir(journal: &J) -> Vec<Write> {
         .positions()
         .filter_map(|(position, _)| located(journal, position))
         .collect()
+}
+
+/// Every `(position, version)` reads back that version.
+async fn read_all(journal: &J, positions: Vec<(u64, u64)>) -> bool {
+    for (position, version) in positions {
+        match journal.read(position).await {
+            Ok(entry) if version_of(&entry.id) == version => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// One scrub pass to its end: what each call reported.
@@ -496,7 +512,10 @@ impl Scenario {
             journal = commit(&mut self.world, journal, batch);
             let last = journal.last_batch();
             writes.extend(put.iter().filter_map(|&position| {
-                located(&journal, position).map(|w| Write { batch: last, ..w })
+                located(&journal, position).map(|w| Write {
+                    batch: Some(last),
+                    ..w
+                })
             }));
             if b == REOPEN_AFTER {
                 drop(journal);
@@ -557,11 +576,11 @@ impl Scenario {
                 payload(position, version, 3000),
             );
         }
-        let events = self.draw.below(MAX_CUT + 1);
-        let acknowledged = self
+        let budget = self.draw.below(MAX_CUT + 1);
+        let (acknowledged, events) = self
             .world
-            .cut(async move { journal.commit(batch).await.is_ok() }, events)
-            .unwrap_or(false);
+            .cut(async move { journal.commit(batch).await.is_ok() }, budget);
+        let acknowledged = acknowledged.unwrap_or(false);
         self.world.sim.simulate_crash_for_process(ip(), true);
         let mut act = CrashAct {
             positions: positions.clone(),
@@ -569,6 +588,7 @@ impl Scenario {
             events,
             acknowledged,
             torn: false,
+            rebuilt: 0,
             found: 0,
             verdict: "refused".into(),
             open_error: None,
@@ -576,6 +596,7 @@ impl Scenario {
         let journal = match self.world.open() {
             Ok((journal, recovery)) => {
                 act.torn = recovery.torn;
+                act.rebuilt = recovery.rebuilt;
                 journal
             }
             Err(error) => {
@@ -608,15 +629,19 @@ impl Scenario {
     /// the first bad checksum would lose the most after it.
     fn rot(&mut self, journal: J, writes: &[Write]) -> (J, RotAct) {
         let last = journal.last_batch();
-        let victim = keydir(&journal)
+        // The oldest live entry that a commit of act 1 wrote where it is
+        // now (not a merge copy), with the batch of that commit.
+        let (victim, batch) = keydir(&journal)
             .into_iter()
-            .min_by_key(|w| (w.pair, w.entry[0]))
-            .unwrap_or_else(|| panic!("the journal holds live entries"));
-        let batch = writes
-            .iter()
-            .rev()
-            .find(|w| w.position == victim.position && w.version == victim.version)
-            .map_or(0, |w| w.batch);
+            .filter_map(|k| {
+                writes
+                    .iter()
+                    .find(|w| w.pair == k.pair && w.entry == k.entry)
+                    .and_then(|w| w.batch)
+                    .map(|b| (k, b))
+            })
+            .min_by_key(|(w, _)| (w.pair, w.entry[0]))
+            .unwrap_or_else(|| panic!("a live entry of act 1 is where its commit put it"));
         // A byte of the payload, past the 64-byte entry header.
         let span = victim.entry[1] - victim.entry[0] - 64;
         let byte = victim.entry[0] + 64 + self.draw.below(span);
@@ -635,6 +660,15 @@ impl Scenario {
             ),
             Err(error) => (error.to_string(), false),
         };
+        let others: Vec<(u64, u64)> = keydir(&j)
+            .iter()
+            .filter(|w| w.position != position)
+            .map(|w| (w.position, w.version))
+            .collect();
+        let (j, others_read) = self.world.run(async move {
+            let ok = read_all(&j, others).await;
+            (j, ok)
+        });
         let (j, calls) = scrub_pass(&mut self.world, j);
         let scrub_damaged = calls
             .iter()
@@ -662,6 +696,7 @@ impl Scenario {
             byte,
             read,
             named,
+            others_read,
             scrub_damaged,
             repaired,
         };
@@ -708,15 +743,9 @@ impl Scenario {
                 _ => None,
             })
             .collect();
-        act.all_read = self.world.run(async move {
-            for (position, version) in live {
-                match journal.read(position).await {
-                    Ok(entry) if version_of(&entry.id) == version => {}
-                    _ => return false,
-                }
-            }
-            true
-        });
+        act.all_read = self
+            .world
+            .run(async move { read_all(&journal, live).await });
         act
     }
 }
@@ -764,7 +793,7 @@ pub fn journal(config: &JournalRunConfig) -> JournalRun {
 pub fn journal_json(config: &str) -> String {
     match serde_json::from_str::<JournalRunConfig>(config) {
         Ok(config) => serde_json::to_string(&journal(&config))
-            .unwrap_or_else(|error| format!(r#"{{"error":"{error}"}}"#)),
+            .unwrap_or_else(|error| serde_json::json!({ "error": error.to_string() }).to_string()),
         Err(error) => serde_json::json!({ "error": error.to_string() }).to_string(),
     }
 }
