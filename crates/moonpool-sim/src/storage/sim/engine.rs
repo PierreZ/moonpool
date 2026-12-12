@@ -51,6 +51,36 @@ pub(crate) struct StorageActions {
     pub(crate) wakes: WakeBatch,
 }
 
+/// One operation in flight that a faster disk serves sooner: its completion
+/// moves from `at` to `now + (at - now) * to / from`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Reprice {
+    /// The operation whose completion moves.
+    pub(crate) operation_id: OperationId,
+    /// The disk slowness the operation was priced at.
+    pub(crate) from: u32,
+    /// The disk slowness it drains at from now on (smaller than `from`).
+    pub(crate) to: u32,
+}
+
+impl Reprice {
+    /// When an operation due at `at` completes once what is left of its wait
+    /// after `now` runs at the new speed.
+    pub(crate) fn at(self, at: Duration, now: Duration) -> Duration {
+        drain_faster(at, now, self.from, self.to)
+    }
+}
+
+/// When work due at `at`, priced at slowness `from`, is done once what is
+/// left of it after `now` runs at slowness `to`.
+fn drain_faster(at: Duration, now: Duration, from: u32, to: u32) -> Duration {
+    let left = at.saturating_sub(now).as_nanos();
+    let scaled = left * u128::from(to) / u128::from(from.max(1));
+    now.saturating_add(Duration::from_nanos(
+        u64::try_from(scaled).unwrap_or(u64::MAX),
+    ))
+}
+
 /// Value captured when one exact storage operation completes.
 #[derive(Debug)]
 pub(crate) enum StorageCompletion {
@@ -1150,10 +1180,14 @@ impl StorageEngine {
             }) => expires_at,
             _ => now,
         };
-        let free_at = self.state.busy_until.get(&owner_ip).copied().unwrap_or(now);
+        let free_at = self
+            .state
+            .busy_until
+            .get(&owner_ip)
+            .map_or(now, |&(free_at, _)| free_at);
         let start = now.max(free_at).max(stall_end);
         let done = start.saturating_add(service.saturating_mul(slow));
-        self.state.busy_until.insert(owner_ip, done);
+        self.state.busy_until.insert(owner_ip, (done, slow));
         done.saturating_add(base.saturating_mul(slow))
             .saturating_sub(now)
     }
@@ -1233,13 +1267,26 @@ impl StorageEngine {
         at: Duration,
     ) -> Result<(OperationId, StorageActions), StorageError> {
         let handle_id = pending.handle_id;
+        let owner_ip = pending.owner_ip;
         let operation_id = self.register_operation(pending)?;
+        self.note_price(operation_id, owner_ip);
         let mut actions = StorageActions::default();
         actions.schedule(
             at,
             StorageEvent::new(operation_id, Some(handle_id), operation),
         );
         Ok((operation_id, actions))
+    }
+
+    /// Remember that `operation_id` was priced on a slow disk, so a disk
+    /// that gets faster can reprice it.
+    pub(super) fn note_price(&mut self, operation_id: OperationId, owner_ip: IpAddr) {
+        let slow = self.slow_factor(owner_ip);
+        if slow > 1 {
+            self.state
+                .priced_slow
+                .insert(operation_id, (owner_ip, slow));
+        }
     }
 
     fn register_operation(
@@ -1264,6 +1311,7 @@ impl StorageEngine {
     /// Remove one operation from the in-flight set, ending its disk activity.
     fn take_pending(&mut self, operation_id: OperationId) -> Option<PendingStorageOp> {
         let pending = self.state.pending_ops.remove(&operation_id)?;
+        self.state.priced_slow.remove(&operation_id);
         let now = self.state.clock;
         self.state
             .activity
@@ -1302,12 +1350,54 @@ impl StorageEngine {
     }
 
     /// Set the disk slowness of `ip` (1 is healthy).
-    pub(crate) fn set_slow_factor(&mut self, ip: IpAddr, factor: u32) {
-        if factor <= 1 {
+    ///
+    /// A disk that gets faster serves the rest of its queue at the new
+    /// speed: what is left of the wait of each operation in flight that was
+    /// priced slower is scaled down from `now`, and so is the end of the
+    /// queue. The caller moves the returned completions in the scheduler.
+    /// The disk drained at the old speed until `now` and drains at the new
+    /// one after, so the queue a gray failure built does not outlive it, and
+    /// no wait gets longer. A disk that gets slower changes only what it is
+    /// asked next: the work already queued keeps its price.
+    pub(crate) fn set_slow_factor(
+        &mut self,
+        ip: IpAddr,
+        factor: u32,
+        now: Duration,
+    ) -> Vec<Reprice> {
+        let to = factor.max(1);
+        if to == 1 {
             self.state.slow_factors.remove(&ip);
         } else {
-            self.state.slow_factors.insert(ip, factor);
+            self.state.slow_factors.insert(ip, to);
         }
+        let mut reprices = Vec::new();
+        let state = &mut self.state;
+        let (pending, namespace) = (&state.pending_ops, &state.namespace_ops);
+        state
+            .priced_slow
+            .retain(|id, _| pending.contains_key(id) || namespace.contains_key(id));
+        for (&operation_id, (owner_ip, priced)) in &mut state.priced_slow {
+            if *owner_ip == ip && *priced > to {
+                reprices.push(Reprice {
+                    operation_id,
+                    from: *priced,
+                    to,
+                });
+                *priced = to;
+            }
+        }
+        state.priced_slow.retain(|_, (_, priced)| *priced > 1);
+        if let Some((busy, priced)) = state.busy_until.get_mut(&ip)
+            && *priced > to
+        {
+            *busy = drain_faster(*busy, now, *priced, to);
+            *priced = to;
+        }
+        if !reprices.is_empty() {
+            assert_reachable!("disk: a faster disk repriced the work it had queued");
+        }
+        reprices
     }
 
     /// The disk slowness of `ip` (1 is healthy).
@@ -1316,8 +1406,16 @@ impl StorageEngine {
     }
 
     /// Forget every disk slowness: every disk is healthy again.
-    pub(crate) fn clear_slow_factors(&mut self) {
-        self.state.slow_factors.clear();
+    ///
+    /// Every queue drains at the healthy speed from `now` (see
+    /// [`set_slow_factor`](Self::set_slow_factor)).
+    pub(crate) fn clear_slow_factors(&mut self, now: Duration) -> Vec<Reprice> {
+        let slow = self.state.slow_factors.keys().copied().collect::<Vec<_>>();
+        let mut reprices = Vec::new();
+        for ip in slow {
+            reprices.extend(self.set_slow_factor(ip, 1, now));
+        }
+        reprices
     }
 
     /// The disk counters of `ip` at `now` (see [`DiskActivity`]).

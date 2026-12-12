@@ -294,8 +294,9 @@ pub(crate) struct StorageState {
     /// submitted to it. A new operation starts its service at this time or
     /// later, so parallel operations wait for each other, as on a real
     /// device (the `FoundationDB` `DiskParameters::nextOperation`). A process
-    /// absent here has an idle disk.
-    pub(crate) busy_until: BTreeMap<IpAddr, Duration>,
+    /// absent here has an idle disk. Beside the time, the disk slowness it
+    /// was priced at, so a disk that gets faster can reprice it.
+    pub(crate) busy_until: BTreeMap<IpAddr, (Duration, u32)>,
     /// The clock of the caller of the current transition: the scheduler's
     /// for a completion, or the local clock of the process whose poll
     /// submits (see the CPU model, `crate::sim::cpu`). It may go back between
@@ -338,6 +339,12 @@ pub(crate) struct StorageState {
     /// [`Slowness`](crate::Slowness)): every latency of that disk is
     /// multiplied by it. A process absent here is healthy (factor 1).
     pub(crate) slow_factors: BTreeMap<IpAddr, u32>,
+    /// The operations in flight that were priced on a slow disk: their
+    /// process and the slowness they were priced at. When the disk gets
+    /// faster, what is left of their wait is repriced (see
+    /// `StorageEngine::set_slow_factor`). An operation priced on a healthy
+    /// disk is absent.
+    pub(crate) priced_slow: BTreeMap<OperationId, (IpAddr, u32)>,
     /// Per-process disk size limits (see [`DiskCapacity`]). A process absent
     /// here has a disk with no limit.
     pub(crate) capacities: BTreeMap<IpAddr, DiskCapacity>,
@@ -365,6 +372,7 @@ impl StorageState {
             clock: Duration::ZERO,
             activity: BTreeMap::new(),
             slow_factors: BTreeMap::new(),
+            priced_slow: BTreeMap::new(),
             capacities: BTreeMap::new(),
             eligibility: EligibilitySlot::default(),
             focus: BTreeMap::new(),

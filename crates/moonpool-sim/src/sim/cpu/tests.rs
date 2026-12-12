@@ -490,3 +490,98 @@ fn gray_factors_multiply_disk_and_network_latency() {
     assert_eq!(took(OTHER), took(SERVER) * 5);
     assert_eq!(*lock(&round_trip), Some(latency * 4 * 2));
 }
+
+/// Ten writes queue on a disk slowed ×10 whose operation costs 10 ms: the
+/// queue holds one second of work. At 5.05 s, 50 ms after they were issued,
+/// recovery mode makes the disk healthy, and what is left of the queue drains
+/// at the healthy speed: the last write lands near 5.145 s, not at 6 s. The
+/// writes still finish in the order they were queued, and the control run
+/// that never heals shows the queue it would have kept.
+#[test]
+fn a_healed_disk_drains_its_queue_at_the_healthy_speed() {
+    let healed = finish_times(true);
+    let control = finish_times(false);
+    let last = |times: &[Duration]| times.iter().copied().max().expect("ten writes");
+    assert!(
+        last(&control) >= Duration::from_millis(5_990),
+        "the control queue holds a second of slow work: {control:?}"
+    );
+    assert!(
+        last(&healed) <= Duration::from_millis(5_150)
+            && last(&healed) >= Duration::from_millis(5_140),
+        "the rest of the queue drains at the healthy speed: {healed:?}"
+    );
+    assert!(
+        healed.windows(2).all(|pair| pair[0] <= pair[1]),
+        "the queue keeps its order: {healed:?}"
+    );
+}
+
+/// When each of ten writes issued at 5 s on a disk slowed ×10 finished,
+/// in the order they were issued; `heal` enters recovery mode at 5.05 s.
+fn finish_times(heal: bool) -> Vec<Duration> {
+    let mut sim = SimWorld::new_with_network_config_and_seed(zero_latency(), 9);
+    let zero = LatencyDistribution::Uniform {
+        start: Duration::ZERO,
+        end: Duration::ZERO,
+    };
+    sim.set_storage_config(crate::StorageConfiguration {
+        iops: 100,
+        bandwidth: u64::MAX,
+        read_latency: zero.clone(),
+        write_latency: zero.clone(),
+        sync_latency: zero.clone(),
+        namespace_latency: zero,
+        ..crate::StorageConfiguration::fast_local()
+    });
+    sim.set_slowness(
+        SERVER,
+        Slowness {
+            disk: 10,
+            ..Slowness::HEALTHY
+        },
+    );
+    let finished: Shared<Vec<(usize, Duration)>> = Arc::default();
+    let heal_now: Shared<bool> = Arc::default();
+    Executor::new(9).block_on(async {
+        for index in 0..10 {
+            let storage = sim.storage_provider(SERVER);
+            let time = sim.time_provider();
+            let finished = Arc::clone(&finished);
+            let _write = spawn_owned("write", SERVER, async move {
+                let file = storage
+                    .open(&format!("queue-{index}.dat"), OpenOptions::create_write())
+                    .await
+                    .expect("open");
+                let start = Duration::from_secs(5) + Duration::from_micros(index as u64);
+                time.sleep(start.saturating_sub(time.now()))
+                    .await
+                    .expect("sleep");
+                file.write_at(0, &[1_u8; 8]).await.expect("write");
+                lock(&finished).push((index, time.now()));
+            });
+        }
+        let time = sim.time_provider();
+        let flag = Arc::clone(&heal_now);
+        let _healer = spawn("healer", async move {
+            time.sleep(Duration::from_millis(5_050))
+                .await
+                .expect("sleep");
+            *lock(&flag) = heal;
+        });
+        loop {
+            until_stalled().await;
+            if std::mem::take(&mut *lock(&heal_now)) {
+                sim.enter_recovery_mode();
+            }
+            if !sim.has_pending_events() {
+                break;
+            }
+            sim.step();
+        }
+    });
+    let mut finished = lock(&finished).clone();
+    assert_eq!(finished.len(), 10, "every write finished");
+    finished.sort_by_key(|&(index, _)| index);
+    finished.into_iter().map(|(_, at)| at).collect()
+}

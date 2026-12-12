@@ -353,6 +353,31 @@ impl<E> Scheduler<E> {
         Some(scheduled)
     }
 
+    /// Moves live items to new times, in one pass over the queue.
+    ///
+    /// `new_time` answers for each live item from its identifier and its
+    /// time: `None` keeps the time. A time before the current logical time
+    /// is clamped to it. An item keeps its identifier and so its sequence:
+    /// items that land at the same time keep the order they were scheduled
+    /// in. Tombstones are dropped on the way.
+    #[instrument(level = "trace", skip(self, new_time))]
+    pub fn retime(&mut self, mut new_time: impl FnMut(ScheduleId, Duration) -> Option<Duration>) {
+        let now = self.now;
+        let live = &self.live;
+        let heap = std::mem::take(&mut self.heap)
+            .into_vec()
+            .into_iter()
+            .filter(|scheduled| live.contains(&scheduled.id))
+            .map(|mut scheduled| {
+                if let Some(time) = new_time(scheduled.id, scheduled.time) {
+                    scheduled.time = time.max(now);
+                }
+                scheduled
+            })
+            .collect();
+        self.heap = heap;
+    }
+
     /// Returns the number of live queued items.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -406,6 +431,40 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(values, ["first", "second", "third"]);
+    }
+
+    #[test]
+    fn retimed_items_move_and_keep_their_order() {
+        let mut scheduler = Scheduler::new();
+        let early = scheduler
+            .schedule_at(Duration::from_secs(1), "early")
+            .expect("early item should schedule");
+        let slow = scheduler
+            .schedule_at(Duration::from_secs(10), "slow")
+            .expect("slow item should schedule");
+        let slower = scheduler
+            .schedule_at(Duration::from_secs(20), "slower")
+            .expect("slower item should schedule");
+        let gone = scheduler
+            .schedule_at(Duration::from_secs(3), "gone")
+            .expect("gone item should schedule");
+        assert!(scheduler.cancel(gone));
+        scheduler.retime(|id, at| {
+            assert_ne!(id, gone, "a cancelled item is never asked about");
+            (id == slow || id == slower).then(|| at.min(Duration::from_secs(2)))
+        });
+        assert_eq!(scheduler.len(), 3);
+        let order = std::iter::from_fn(|| scheduler.pop())
+            .map(|item| (item.time(), *item.value(), item.id()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            vec![
+                (Duration::from_secs(1), "early", early),
+                (Duration::from_secs(2), "slow", slow),
+                (Duration::from_secs(2), "slower", slower),
+            ]
+        );
     }
 
     #[test]
