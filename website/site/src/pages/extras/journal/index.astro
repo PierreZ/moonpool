@@ -1,30 +1,55 @@
 ---
-// Extras, the journal: a bad checksum is a crash or rot, and the journal
-// tells which. The code is the doc test of the crate.
+// Extras, the journal: bitcask's files, and CLSTORE's rules that tell a
+// crash from rot. Each live part is one seed of the real journal on the
+// simulated disk (crates/moonpool-wasm-demo/src/journal.rs), recorded in
+// src/runs/journal.json and run again in the browser. The code is the doc
+// test of the crate.
 import { Code } from "astro:components";
 import Extra from "../../../layouts/Extra.astro";
-import Rot from "../../../components/figures/Rot.astro";
+import JournalPart from "../../../components/JournalPart.astro";
+import { url } from "../../../nav";
 import { crateDocTest, excerpt, repoFile } from "../../../lib/source.mjs";
 
 const test = crateDocTest(repoFile("crates/moonpool-journal/src/lib.rs"));
 const commit = excerpt(test, "let ballot =", "journal.commit(batch)");
 const open = excerpt(test, "let (journal, recovery) =", "recovery.corrupt.is_empty()");
 ---
-<Extra path="extras/journal/" description="A write-ahead journal that tells a crash apart from corruption and names the damaged entry.">
+<Extra path="extras/journal/" description="A write-ahead journal with the files of bitcask that tells a crash apart from corruption and names the damaged entry, run live on a simulated disk.">
   <p class="lede">Your log reads an entry with a bad checksum. Is it the end of a write that a crash cut? Or an old
     entry that the disk damaged?</p>
-  <Rot />
+  <p>A cut write was never acknowledged: drop it. A rotted entry was acknowledged: a log that cuts there erases data.
+    Each part below is one run of the real journal on a simulated disk, in your browser.</p>
   <ol class="beats">
     <li>
-      <h2>The two cases need opposite actions.</h2>
-      <p>A write that a crash cut was never acknowledged: drop it. An entry that rotted was acknowledged: a log
-        that cuts there can erase data that the whole system agreed on.</p>
+      <h2>Append, and keep a map.</h2>
+      <p>The journal has the files of bitcask. A commit appends each entry to a data file, and a small hint record per
+        entry to a hint file. In memory, the keydir maps each position to its newest entry.</p>
+      <JournalPart part="before" caption="A number is a position. Each open starts a new pair, and a full data file rolls to the next pair." />
     </li>
     <li>
-      <h2>A record in another file.</h2>
-      <p>The journal keeps the identity of each entry twice: in the entry, and in a hint record in a second file, as
-        bitcask does. When the entry is damaged, the hint proves that it was written and says which entry it
-        was.</p>
+      <h2>Merge gives the space back.</h2>
+      <p>An overwrite leaves a dead entry. A merge copies the live entries of the oldest pairs forward in one batch,
+        then deletes those pairs.</p>
+      <JournalPart part="after" caption="The same journal after the merge, at the same scale." />
+    </li>
+    <li>
+      <h2>A crash keeps a batch whole or absent.</h2>
+      <p>A commit writes its entries, then their hint records, each durable. One intact hint record proves its whole
+        batch. With no hint record, the open keeps the batch only when every entry reads back whole. Else it drops the
+        batch, which was not acknowledged.</p>
+      <JournalPart part="crash" caption="The simulated disk keeps the old or the new bytes of each sector in flight, as the seed decides." />
+    </li>
+    <li>
+      <h2>Rot names the entry.</h2>
+      <p>The hint record keeps the position and the id of its entry. When the entry rots, the journal names it, and
+        your replication layer gets it again from a peer.</p>
+      <JournalPart part="rot" caption="The damage is named; the log is not cut." />
+    </li>
+    <li>
+      <h2>Each copy has a twin.</h2>
+      <p>The entry header repeats its hint record, and the metainfo has two copies. A damaged copy comes back from
+        its twin, at the open or in a scrub.</p>
+      <JournalPart part="twins" caption="One fault on a copy loses nothing." />
     </li>
     <li>
       <h2>Commit a batch.</h2>
@@ -34,7 +59,7 @@ const open = excerpt(test, "let (journal, recovery) =", "recovery.corrupt.is_emp
     <li>
       <h2>Open, and read what recovery found.</h2>
       <Code theme="css-variables" lang="rust" code={open} />
-      <p>A damaged position is <code>Corrupt</code>. Your replication layer gets it again from a peer.</p>
+      <p>A damaged position is <code>Corrupt</code>.</p>
     </li>
   </ol>
   <aside class="limits">
@@ -44,6 +69,7 @@ const open = excerpt(test, "let (journal, recovery) =", "recovery.corrupt.is_emp
       commit that must never be dropped: the metainfo then proves the batch.</p>
     <p>It does not replicate and it knows no protocol. It names the damage on one machine; the repair from a peer is
       your code. The design is CLSTORE, from the paper "Protocol-Aware Recovery for Consensus-Based Storage"
-      (FAST '18).</p>
+      (FAST '18), with the files of <a href="https://github.com/basho/bitcask">bitcask</a>.</p>
   </aside>
 </Extra>
+<script is:inline type="module" src={url("journal.js")}></script>

@@ -7,7 +7,7 @@
 # Builds the engine (crates/moonpool-wasm-demo) natively and for wasm32, runs
 # each seed through both (the wasm bundle under node), with the planted bug
 # off and on, plus a short exploration of the dungeon from each seed (the
-# explorer runs in process on wasm32), and fails when any line differs. Run it inside `nix develop`
+# explorer runs in process on wasm32) and a seed of the journal page, and fails when any line differs. Run it inside `nix develop`
 # (wasm-bindgen-cli and node come from the flake).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -23,7 +23,7 @@ mkdir -p "$OUT"
 
 configs=()
 for seed in "$@"; do
-  configs+=("{\"seed\":$seed}" "{\"seed\":$seed,\"bug\":true}" "explore:{\"seed\":$seed,\"runs\":60}")
+  configs+=("{\"seed\":$seed}" "{\"seed\":$seed,\"bug\":true}" "explore:{\"seed\":$seed,\"runs\":60}" "journal:{\"seed\":$seed}")
 done
 
 echo "building the engine natively and for wasm32-unknown-unknown…"
@@ -39,7 +39,7 @@ node -e '
   const engine = require(process.argv[1]);
   globalThis.dungeonProgress = () => {};
   for (const c of process.argv.slice(2)) {
-    const out = c.startsWith("explore:") ? engine.explore(c.slice(8)) : engine.run(c);
+    const out = c.startsWith("explore:") ? engine.explore(c.slice(8)) : c.startsWith("journal:") ? engine.journal(c.slice(8)) : engine.run(c);
     process.stdout.write(out + "\n");
   }
 ' "$PWD/$OUT/pkg/moonpool_wasm_demo.js" "${configs[@]}" >"$OUT/wasm.txt"
@@ -55,6 +55,10 @@ node -e '
     if (r.nodes) {
       const deepest = Math.max(...r.nodes.map((n) => n.journey.floor));
       console.log(`dungeon seed ${r.config.seed}: ${r.nodes.length} timelines, deepest floor ${deepest}`);
+      continue;
+    }
+    if (r.crash) {
+      console.log(`journal seed ${r.seed}: ${r.writes.length} entries, crash ${r.crash.verdict}, rot named ${r.rot.named}`);
       continue;
     }
     console.log(`seed ${r.config.seed} bug ${r.config.bug}: ${r.events.length} events, print ${r.fingerprint.events}/${r.fingerprint.draws}, passed ${r.report.passed}`);

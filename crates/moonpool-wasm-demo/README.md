@@ -55,6 +55,16 @@ assertion counts, the summary of the report with the first event that broke
 the invariant, and a fingerprint: a hash of the events and the count of random
 draws.
 
+## The journal
+
+`src/journal.rs` (wasm export `journal`) is the page `/extras/journal/`: one
+seed of `moonpool-journal` on the simulated disk. Batches with overwrites go
+to the files of bitcask, a merge deletes the oldest pairs, a commit is cut by
+a crash, then one bit of an old entry, of a hint record and of a metainfo
+copy flips. The run records what the journal said at each step.
+`tests/journal.rs` checks each act on 64 seeds and writes the recorded run of
+the page.
+
 ## Coverage
 
 `coverage(&CoverageConfig)` (and `coverage_json`, exported to wasm as

@@ -41,6 +41,9 @@
 //! [`explore`] runs the frontier explorer on it, in process: on `wasm32`
 //! there is no fork, so every timeline runs in the tab, one after the other.
 //!
+//! The third scenario is the [`journal`] page: `moonpool-journal` on the
+//! simulated disk, in four acts (bitcask, merge, a crash, rot and twins).
+//!
 //! # Feature flags
 //!
 //! None. The crate depends on `moonpool-sim` with `default-features =
@@ -53,6 +56,7 @@ pub mod dungeon;
 pub mod engine;
 pub mod explore;
 pub mod forks;
+pub mod journal;
 pub mod transfer;
 
 pub use engine::{ChaosSet, RunConfig, run, run_json};
@@ -89,6 +93,17 @@ pub fn coverage_wasm(config: &str) -> String {
 pub fn forks_wasm(config: &str) -> String {
     console_error_panic_hook::set_once();
     forks::forks_json(config)
+}
+
+/// JavaScript entry point exported as `journal(config)` on wasm: a
+/// [`journal::JournalRunConfig`] as JSON in, the [`journal::JournalRun`] as
+/// JSON out.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(js_name = journal)]
+#[must_use]
+pub fn journal_wasm(config: &str) -> String {
+    console_error_panic_hook::set_once();
+    journal::journal_json(config)
 }
 
 /// JavaScript entry point exported as `explore(config)` on wasm: an
