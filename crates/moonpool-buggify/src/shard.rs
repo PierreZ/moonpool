@@ -44,7 +44,10 @@
 //! last view of a stopped declarer would hold the shard to an old
 //! replication for the rest of the run. A move it had in flight stays: its
 //! `next` may still take effect without it, so the move ends only when a
-//! declaration names that `next` as `current`.
+//! declaration names that `next` as `current`. A declarer that gave up its own
+//! move declares its `current` again (the abort), then withdraws. Withdraw
+//! only after the declarers that take over have declared their views: a
+//! shard with no view left is not protected.
 //!
 //! Like [`hint!`](crate::hint!), a declaration is **inert** outside a
 //! simulation: no sink is installed, the arguments are not evaluated, and

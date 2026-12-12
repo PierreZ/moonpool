@@ -40,7 +40,12 @@
 //! Its stable view leaves the book at once, so the gate judges the shard on
 //! the declarers still serving it, at the edge. A move it had in flight
 //! stays, for the same reason a stale declarer cannot abort one: the move's
-//! `next` may still take effect without it.
+//! `next` may still take effect without it. A declarer that gave up its
+//! own move for good declares its `current` again first (the abort), then
+//! withdraws. Withdraw only once the declarers that take over have
+//! declared their views: a shard with no view left is not protected.
+//! Every declaration outside a process (the driver, a workload) is the one
+//! declarer `None` unless it names itself with `by`.
 //!
 //! # The gate
 //!
@@ -337,8 +342,9 @@ pub struct ShardEvent {
     pub current: Option<Replication>,
     /// The replication a move goes to.
     pub next: Option<Replication>,
-    /// The declarer withdrew its view (`shard!(name, withdraw)`), rather
-    /// than declaring one.
+    /// The declarer withdrew its stable view (`shard!(name, withdraw)`),
+    /// rather than declaring one. A withdraw that removed nothing (a move
+    /// in flight, or no view of that declarer) records no event.
     pub withdrawn: bool,
 }
 
@@ -704,6 +710,7 @@ impl ShardBook {
 
     /// Withdraw the view of `name` that `by` inside `declarer` holds, at
     /// `at`: a stable view leaves the book, a move stays until it is done.
+    /// Only a view that left is counted and recorded as an event.
     pub(crate) fn withdraw(
         &self,
         declarer: Option<IpAddr>,
@@ -711,17 +718,6 @@ impl ShardBook {
         (name, by, site): (&str, Option<String>, &'static str),
     ) {
         let mut book = self.lock();
-        book.counts.declarations += 1;
-        book.events.push(ShardEvent {
-            at,
-            name: name.to_string(),
-            process: declarer.map(|ip| ip.to_string()),
-            by: by.clone(),
-            site,
-            current: None,
-            next: None,
-            withdrawn: true,
-        });
         let Some(views) = book.shards.get_mut(name) else {
             return;
         };
@@ -731,10 +727,24 @@ impl ShardBook {
         if empty {
             book.shards.remove(name);
         }
-        if left {
-            book.counts.withdrawn += 1;
-            crate::assert_reachable!("shard: a declarer withdrew its view");
+        if !left {
+            // No stable view of this declarer: nothing changed, and no
+            // event says otherwise.
+            return;
         }
+        book.counts.declarations += 1;
+        book.counts.withdrawn += 1;
+        book.events.push(ShardEvent {
+            at,
+            name: name.to_string(),
+            process: declarer.map(|ip| ip.to_string()),
+            by,
+            site,
+            current: None,
+            next: None,
+            withdrawn: true,
+        });
+        crate::assert_reachable!("shard: a declarer withdrew its view");
     }
 
     /// The replica at `ip` lost its data: it is not intact until it heals.
@@ -1662,6 +1672,10 @@ mod tests {
         // The move's target may still take effect without its declarer.
         assert_eq!(requirements(&book)[0].1, vec![r1, r2.clone()]);
         assert_eq!(book.snapshot().counts.withdrawn, 0);
+        assert!(
+            book.snapshot().events.iter().all(|event| !event.withdrawn),
+            "a withdraw that removed nothing records no event"
+        );
         book.declare(
             Some(ip("10.0.0.4")),
             Duration::ZERO,
