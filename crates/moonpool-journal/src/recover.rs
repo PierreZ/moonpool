@@ -134,6 +134,11 @@ impl Hints {
         }
     }
 
+    /// The offset in the hint file past the last slot held.
+    fn end(&self) -> u64 {
+        self.base + u64_of(self.bytes.len())
+    }
+
     pub(crate) fn slot(&self, at: u64) -> Slot {
         let Some(at) = at.checked_sub(self.base) else {
             return Slot::Zero;
@@ -212,9 +217,15 @@ pub(crate) fn hint_at(
     }
 }
 
-/// The size of the batch that starts at `hint_off` and `data_off`: from any
+/// The size of the batch that starts at `hint_off` and `data_off`: from a
 /// valid record of it in its first hint block, or from its first entry
-/// (which comes back, read).
+/// (which comes back, read), or from a valid record of it in any later
+/// hint block.
+///
+/// Every hint record of a batch witnesses it, the last of its 65 535 too:
+/// a batch whose first hint block and first entry are both damaged is still
+/// found here, and the scan refuses it as a double fault instead of taking
+/// it for the end of the log.
 pub(crate) async fn batch_size<F: LocalStorageFile>(
     data: &BlockFile<F>,
     data_len: u64,
@@ -222,13 +233,18 @@ pub(crate) async fn batch_size<F: LocalStorageFile>(
     (batch, hint_off, data_off): (u64, u64, u64),
     context: &Context,
 ) -> Result<(Option<u16>, Option<EntryRead>), OpenError> {
-    for index in 0..RECORDS_PER_BLOCK {
-        let at = hint_off + index * RECORD_U64;
-        let index = u16::try_from(index).expect("64 records to a block");
-        let offset = (index == 0).then_some(data_off);
-        if let Some(hint) = hint_at(hints.slot(at), batch, index, None, offset) {
-            return Ok((Some(hint.ident.count), None));
-        }
+    let count_at = |indexes: std::ops::Range<u16>| {
+        indexes
+            .map(|index| (index, hint_off + u64::from(index) * RECORD_U64))
+            .take_while(|(_, at)| *at < hints.end())
+            .find_map(|(index, at)| {
+                let offset = (index == 0).then_some(data_off);
+                hint_at(hints.slot(at), batch, index, None, offset).map(|hint| hint.ident.count)
+            })
+    };
+    let first_block = u16::try_from(RECORDS_PER_BLOCK).expect("64 records to a block");
+    if let Some(count) = count_at(0..first_block) {
+        return Ok((Some(count), None));
     }
     let entry = read_entry(data, data_len, data_off, context.tag).await?;
     if let Some(header) = entry.header()
@@ -237,7 +253,8 @@ pub(crate) async fn batch_size<F: LocalStorageFile>(
     {
         return Ok((Some(header.ident.count), Some(entry)));
     }
-    Ok((None, None))
+    // A batch has at most 65 535 writes: indexes 0 to 65 534.
+    Ok((count_at(first_block..u16::MAX), None))
 }
 
 /// What [`resolve`] found of one batch's slots.
