@@ -259,6 +259,18 @@ impl SimWorld {
         self.storage_transition(|inner| ((), inner.storage.simulate_kill_keep_cache(ip)));
     }
 
+    /// A kill of `ip` that leaves its disk alone (a graceful reboot whose
+    /// grace ran out, a restart in place): the boot's I/O still in flight
+    /// is failed and never lands, and every write and name it made stays.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the simulation lock is poisoned by a prior task panic.
+    #[instrument(skip(self))]
+    pub fn simulate_exit_for_process(&self, ip: IpAddr) {
+        self.storage_transition(|inner| ((), inner.storage.simulate_exit(ip)));
+    }
+
     /// Install the run's shard book in the storage engine.
     pub(crate) fn set_shard_book(&self, book: Option<crate::runner::shard::ShardBook>) {
         self.inner.write().storage.set_shard_book(book);

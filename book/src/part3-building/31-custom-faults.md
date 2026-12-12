@@ -114,7 +114,7 @@ Each process has a **lifecycle generation** (`SimWorld::process_generation(ip)`)
 - A `crash` after a timed reboot holds the process down; the recovery restart of the reboot is dropped and does not end the hold-down.
 - A `restart` before a timed reboot's recovery restart boots the process; the recovery restart is dropped and does not restart the new boot in place.
 
-`restart` on a process that is still running is an **in-place restart**. The old boot is killed like a force kill: its task, the tasks it spawned and its connections, which peers see aborted. Storage is left alone, as when a process exits on its own. The fresh boot starts one scheduler tick later, after the executor has dropped the old one, so two boots of one process never overlap. The kill is recorded in the fault timeline as a `process_force_kill` with cause `restart_in_place`.
+`restart` on a process that is still running is an **in-place restart**. The old boot is killed like a force kill: its task, the tasks it spawned and its connections, which peers see aborted. The disk keeps what it holds, as when a process exits on its own. But the I/O that the old boot still had in flight ends, failed, and its open files close. So a write or an open of the old boot never lands after the fresh boot starts. The fresh boot starts one scheduler tick later, after the executor has dropped the old one, so two boots of one process never overlap. The kill is recorded in the fault timeline as a `process_force_kill` with cause `restart_in_place`.
 
 ## Publishing Vetoes and Reading Landings
 

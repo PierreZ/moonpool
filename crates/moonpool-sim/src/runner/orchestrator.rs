@@ -1620,6 +1620,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             process_manager.abort_process(ip);
             sim.reset_cpu_owner(ip);
             sim.kill_connections_for_ip(ip, crate::network::sim::DeathNotice::Reset);
+            Self::apply_kill_to_storage(sim, env.state, ip, ProcessKillKind::RestartInPlace);
             sim.schedule_event(
                 crate::sim::Event::ProcessRestart { ip, generation },
                 Duration::from_nanos(1),
@@ -1674,7 +1675,11 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         cause: ProcessKillKind,
     ) {
         match cause {
-            ProcessKillKind::GracePeriodExpired | ProcessKillKind::RestartInPlace => {}
+            // The disk stays as the boot left it, but the boot's I/O in
+            // flight ends with it: it never lands in the next boot.
+            ProcessKillKind::GracePeriodExpired | ProcessKillKind::RestartInPlace => {
+                sim.simulate_exit_for_process(ip);
+            }
             ProcessKillKind::Crash => sim.simulate_crash_for_process(ip, true),
             ProcessKillKind::KillKeepCache => sim.simulate_kill_keep_cache_for_process(ip),
             ProcessKillKind::CrashAndWipe => {
