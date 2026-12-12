@@ -11,9 +11,9 @@
 //!
 //! Each declarer keeps its latest view of a shard. A declarer is the
 //! declaring process (or the driver, for a workload), and, when the
-//! declaration names one with `by`, one declarer inside that process. A view is `current`, plus `next` while a move is in
-//! flight. The shard requires every replication of every view not yet
-//! superseded. A view is superseded when:
+//! declaration names one with `by`, one declarer inside that process. A
+//! view is `current`, plus `next` while a move is in flight. The shard
+//! requires every replication of every view not yet superseded. A view is superseded when:
 //!
 //! - its declarer declares the shard again (when its view was a move and
 //!   the new `current` is the old `current` with another `next`, the move
@@ -26,8 +26,10 @@
 //! Only the declarer of a move aborts it. Another declarer that declares the
 //! old `current` may hold a stale view: it does not know of the move, and
 //! the move's `next` can still take effect. Its view joins the book, and the
-//! move stays. So a stale view of an old replication only makes the shard
-//! stricter, until its declarer declares again. A process that dies mid-move
+//! move stays. So a stale view of an old replication makes the shard
+//! stricter, until its declarer declares again or the move it missed is
+//! done: a done move supersedes the stable views of its old `current`,
+//! whatever order they came in. A process that dies mid-move
 //! leaves the shard moving until it declares again or a replica declares the
 //! move's `next` as `current`.
 //!
@@ -904,7 +906,6 @@ impl ShardBook {
     }
 }
 
-/// The book's sites: at a move's end, the aim's per-site assertion.
 /// A declaration at `site` starts a move: count it, and draw the site's aim
 /// activation with `activate` the first time.
 fn start_move(book: &mut Book, site: &'static str, activate: impl FnOnce() -> bool) {
@@ -925,6 +926,7 @@ fn start_move(book: &mut Book, site: &'static str, activate: impl FnOnce() -> bo
     }
 }
 
+/// The book's sites: at a move's end, the aim's per-site assertion.
 fn end_move(book: &mut Book, site: &'static str) {
     if book.config.aim.is_none() {
         return;
