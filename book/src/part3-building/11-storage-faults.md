@@ -73,7 +73,8 @@ SimulationBuilder::new()
 | `StorageFault` | Knobs | What it finds |
 |----------------|-------|---------------|
 | `Corruption` | `read_corruption_probability`, `write_corruption_probability` | Missing checksums. Damage is deterministic: a retry returns the same wrong bytes. |
-| `Eio` | `read_eio_probability`, `write_eio_probability` | Error paths. An error is not corrupt data, and both halves need driving. A read error is a latent sector error: the sector stays unreadable, across restarts, until a write lands on it. |
+| `ReadEio` | `read_eio_probability` | Read error paths. A read error is a latent sector error: the sector stays unreadable, across restarts, until a write lands on it, so it destroys durable bytes. |
+| `WriteEio` | `write_eio_probability` | Write error paths. The write fails and nothing lands: no durable byte changes, so a harness that judges damage strictly can keep it. |
 | `Misdirect` | `misdirect_read_probability`, `misdirect_write_probability` | Records without their own address in the checksum. |
 | `PhantomWrite` | `phantom_write_probability` | Firmware that acknowledges a write it never stored. |
 | `SyncFailure` | `sync_failure_probability` | Unchecked `fsync` results. A failed `sync_dir` reports `storage_sync_fault` on the timeline. |

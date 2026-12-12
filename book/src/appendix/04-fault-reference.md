@@ -44,7 +44,8 @@ Enabled by `Chaos::Storage(mode)`, limited by `storage_fault_mask`. Fault coordi
 | `StorageFault` | What happens | Config fields | Reported as |
 |----------------|--------------|---------------|-------------|
 | `Corruption` | A read or write plants a latent, deterministic sector corruption. | `read_corruption_probability`, `write_corruption_probability` | `StorageFaultKind::ReadCorruption`, `WriteCorruption` |
-| `Eio` | A read or write fails with an I/O error. The bytes are not corrupt. A read error is a latent sector error: one sector of the read stays unreadable, across retries, restarts and crashes, until a write lands on it, and counts as damaged durable bytes for the shard gate. | `read_eio_probability`, `write_eio_probability` | `EioRead`, `EioWrite` |
+| `ReadEio` | A read fails with an I/O error. The bytes are not corrupt. It is a latent sector error: one sector of the read stays unreadable, across retries, restarts and crashes, until a write lands on it, and counts as damaged durable bytes for the shard gate. | `read_eio_probability` | `EioRead` |
+| `WriteEio` | A write fails with an I/O error and nothing lands. No durable byte changes. | `write_eio_probability` | `EioWrite` |
 | `Misdirect` | A read is served from, or a write lands at, the wrong offset. | `misdirect_read_probability`, `misdirect_write_probability` | `MisdirectedRead`, `MisdirectedWrite` |
 | `PhantomWrite` | A write reports success and never reaches the disk. | `phantom_write_probability` | `PhantomWrite` |
 | `SyncFailure` | `sync_all`, `sync_data` or `sync_dir` fails. | `sync_failure_probability` | `SyncFailure` |

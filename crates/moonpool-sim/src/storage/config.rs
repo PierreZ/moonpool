@@ -120,8 +120,12 @@ pub enum StorageFault {
     /// Read and write corruption (`read_corruption_probability`,
     /// `write_corruption_probability`).
     Corruption,
-    /// Read and write `EIO` (`read_eio_probability`, `write_eio_probability`).
-    Eio,
+    /// Read `EIO` (`read_eio_probability`): a latent sector error, which
+    /// stays until the sector is written and so destroys durable bytes.
+    ReadEio,
+    /// Write `EIO` (`write_eio_probability`): the write fails and nothing
+    /// lands; no durable byte changes.
+    WriteEio,
     /// Misdirected reads and writes.
     Misdirect,
     /// Writes that report success and never persist.
@@ -179,9 +183,9 @@ impl WritebackErrorReporting {
 
 impl StorageFault {
     /// Every storage fault family, in mask order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Corruption,
-        Self::Eio,
+        Self::ReadEio,
         Self::Misdirect,
         Self::PhantomWrite,
         Self::SyncFailure,
@@ -192,6 +196,7 @@ impl StorageFault {
         Self::DiskFailure,
         Self::DroppedMutationDiscard,
         Self::WritebackError,
+        Self::WriteEio,
     ];
 
     /// The family's name in `snake_case`, as the `chaos_families` fault
@@ -200,7 +205,8 @@ impl StorageFault {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Corruption => "corruption",
-            Self::Eio => "eio",
+            Self::ReadEio => "read_eio",
+            Self::WriteEio => "write_eio",
             Self::Misdirect => "misdirect",
             Self::PhantomWrite => "phantom_write",
             Self::SyncFailure => "sync_failure",
@@ -217,7 +223,7 @@ impl StorageFault {
     const fn bit(self) -> u16 {
         match self {
             Self::Corruption => 1 << 0,
-            Self::Eio => 1 << 1,
+            Self::ReadEio => 1 << 1,
             Self::Misdirect => 1 << 2,
             Self::PhantomWrite => 1 << 3,
             Self::SyncFailure => 1 << 4,
@@ -228,6 +234,7 @@ impl StorageFault {
             Self::DiskFailure => 1 << 9,
             Self::DroppedMutationDiscard => 1 << 10,
             Self::WritebackError => 1 << 11,
+            Self::WriteEio => 1 << 12,
         }
     }
 }
@@ -261,7 +268,7 @@ impl Default for StorageFaultMask {
 }
 
 impl StorageFaultMask {
-    const ALL: u16 = (1 << 12) - 1;
+    const ALL: u16 = (1 << 13) - 1;
 
     /// Retain every selected storage fault family.
     #[must_use]
@@ -303,10 +310,8 @@ impl StorageFaultMask {
                 config.read_corruption_probability > 0.0
                     || config.write_corruption_probability > 0.0,
             ),
-            (
-                StorageFault::Eio,
-                config.read_eio_probability > 0.0 || config.write_eio_probability > 0.0,
-            ),
+            (StorageFault::ReadEio, config.read_eio_probability > 0.0),
+            (StorageFault::WriteEio, config.write_eio_probability > 0.0),
             (
                 StorageFault::Misdirect,
                 config.misdirect_read_probability > 0.0 || config.misdirect_write_probability > 0.0,
@@ -373,8 +378,10 @@ impl StorageFaultMask {
             config.read_corruption_probability = 0.0;
             config.write_corruption_probability = 0.0;
         }
-        if !self.contains(StorageFault::Eio) {
+        if !self.contains(StorageFault::ReadEio) {
             config.read_eio_probability = 0.0;
+        }
+        if !self.contains(StorageFault::WriteEio) {
             config.write_eio_probability = 0.0;
         }
         if !self.contains(StorageFault::Misdirect) {
@@ -1302,9 +1309,23 @@ mod swarm_tests {
         assert_zero(config.sync_failure_probability);
         assert!(
             StorageFaultMask::none()
-                .with(StorageFault::Eio)
-                .contains(StorageFault::Eio)
+                .with(StorageFault::ReadEio)
+                .contains(StorageFault::ReadEio)
         );
+        // The two EIO halves are separate families: masking one keeps the
+        // other.
+        let mut config = StorageConfiguration {
+            read_eio_probability: 0.5,
+            write_eio_probability: 0.5,
+            ..StorageConfiguration::fast_local()
+        };
+        StorageFaultMask::all()
+            .without(StorageFault::ReadEio)
+            .apply_to(&mut config);
+        assert_zero(config.read_eio_probability);
+        assert_eq!(config.write_eio_probability.to_bits(), 0.5_f64.to_bits());
+        assert!(!StorageFaultMask::of(&config).names().contains("read_eio"));
+        assert!(StorageFaultMask::of(&config).contains(StorageFault::WriteEio));
     }
 
     #[test]
@@ -1338,8 +1359,11 @@ mod swarm_tests {
             assert!(!on.names().contains("crash_damage"));
         }
         assert_eq!(
-            StorageFaultMask::none().with(StorageFault::Eio).names(),
-            "eio"
+            StorageFaultMask::none()
+                .with(StorageFault::ReadEio)
+                .with(StorageFault::WriteEio)
+                .names(),
+            "read_eio,write_eio"
         );
     }
 }

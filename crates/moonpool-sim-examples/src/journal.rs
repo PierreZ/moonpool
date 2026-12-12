@@ -81,7 +81,7 @@
 //!   reporting oracle above.
 //! - [`Disk::Honest`]: only the families that never change bytes a sync
 //!   reported durable ([`Disk::faults`]): crashes with their torn, lost and
-//!   shorn sectors, failed syncs and writebacks, short transfers, lost
+//!   shorn sectors, failed writes, syncs and writebacks, short transfers, lost
 //!   directory entries, slow disks. No strike. On this disk nothing explains
 //!   damage, so the oracle is strict: every read returns its entry, nothing
 //!   is reported damaged, an open never refuses, and the last batch is never
@@ -439,10 +439,11 @@ impl Disk {
             // Rot, misdirected and phantom writes damage durable bytes, and
             // so does a read that fails with EIO: it is a latent sector
             // error, which stays until the sector is written again, and the
-            // journal counts its blocks as damaged.
+            // journal counts its blocks as damaged. A write that fails with
+            // EIO changes no durable byte, so the honest disk keeps it.
             Self::Honest => all
                 .without(StorageFault::Corruption)
-                .without(StorageFault::Eio)
+                .without(StorageFault::ReadEio)
                 .without(StorageFault::Misdirect)
                 .without(StorageFault::PhantomWrite),
         }

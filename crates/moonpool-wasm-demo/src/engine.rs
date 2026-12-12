@@ -103,7 +103,7 @@ pub const NETWORK_FAULTS: &[(&str, NetworkFault)] = &[
 /// The storage fault families a config can name, and their mask bits.
 pub const STORAGE_FAULTS: &[(&str, StorageFault)] = &[
     ("corruption", StorageFault::Corruption),
-    ("eio", StorageFault::Eio),
+    ("read_eio", StorageFault::ReadEio),
     ("misdirect", StorageFault::Misdirect),
     ("phantom_write", StorageFault::PhantomWrite),
     ("sync_failure", StorageFault::SyncFailure),
@@ -117,6 +117,7 @@ pub const STORAGE_FAULTS: &[(&str, StorageFault)] = &[
         StorageFault::DroppedMutationDiscard,
     ),
     ("writeback_error", StorageFault::WritebackError),
+    ("write_eio", StorageFault::WriteEio),
 ];
 
 /// The families of `names` in `table`, or the first name it does not know.
