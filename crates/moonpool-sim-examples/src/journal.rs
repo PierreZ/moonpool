@@ -120,6 +120,11 @@ const WINDOW: u64 = 96;
 /// first block and leave records that still witness it.
 const RECORDS_PER_BLOCK: usize = BLOCK / RECORD_SIZE;
 
+/// The path of pair `number`'s hint file, as `moonpool-journal` names it.
+fn hint_path(number: u64) -> String {
+    format!("{DIR}/{number:020}.hint")
+}
+
 /// A count or offset as a disk offset.
 fn u64_of(n: usize) -> u64 {
     u64::try_from(n).expect("a usize fits in a u64")
@@ -1238,6 +1243,21 @@ async fn step(
     let batch = pending.batch();
     ledger.with(|state| state.pending = Some(pending.clone()));
     let active = journal.pairs().last().copied();
+    // A wide batch: random faults spare the hint files it may write while
+    // it commits (the active pair's, or the next one's if it rolls), so a
+    // fault in its own hint write cannot leave a first-block strike with no
+    // witness (see after the ack).
+    let wide = pending.clears.is_empty() && pending.puts.len() > RECORDS_PER_BLOCK;
+    let spared: Vec<String> = match active {
+        Some(number) if wide => vec![hint_path(number), hint_path(number + 1)],
+        _ => Vec::new(),
+    };
+    if !spared.is_empty() {
+        let focus = spared.iter().fold(FaultFocus::new(), |focus, path| {
+            focus.spot(path, 0..u64::MAX, 0.0)
+        });
+        let _ = ctx.storage().focus_faults(focus);
+    }
     if let Err(error) = journal.commit(batch).await {
         if matches!(
             error,
@@ -1272,6 +1292,11 @@ async fn step(
     let mut focus = FaultFocus::new();
     if target.puts_only {
         for layout in target.puts.iter().skip(RECORDS_PER_BLOCK) {
+            assert_always!(
+                spared.contains(&layout.record.path),
+                "a wide batch's hint records sit in a hint file spared during its commit",
+                { "path" => layout.record.path.clone() }
+            );
             focus = focus.spot(&layout.record.path, layout.record.bytes.clone(), 0.0);
         }
     }

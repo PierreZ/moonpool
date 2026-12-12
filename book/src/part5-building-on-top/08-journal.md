@@ -279,9 +279,10 @@ one byte of a hint and one of its entry (or of every hint and the first
 entry), then crashes the node. One batch in sixteen is wider than a hint
 block (65 to 96 puts); on such a batch the strike may instead rot every
 record of the first hint block and the first entry's header. The records
-past that block still witness the batch, and random faults spare them until
-the next open, so the oracle holds the open to a refusal: the batch is
-never dropped as a torn tail.
+past that block still witness the batch: random faults spare the hint files
+while a wide batch commits, and its records past the first block until the
+next open. So the oracle holds the open to a refusal: the batch is never
+dropped as a torn tail.
 
 The node's memory dies with it, so what it acknowledged lives in a `Ledger`
 published in the iteration's `StateHandle`. A lone node cannot repair rot, so
