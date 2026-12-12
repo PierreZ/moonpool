@@ -21,7 +21,9 @@
 //! - a later declaration of any declarer has a `current` equal to its
 //!   `next`: the move is done, and stable views of its old `current` go
 //!   too;
-//! - a later declaration says the shard is gone (`shard!(name)`).
+//! - a later declaration says the shard is gone (`shard!(name)`);
+//! - its declarer withdraws it (`shard!(name, withdraw)`), and it is not a
+//!   move.
 //!
 //! Only the declarer of a move aborts it. Another declarer that declares the
 //! old `current` may hold a stale view: it does not know of the move, and
@@ -32,6 +34,13 @@
 //! whatever order they came in. A process that dies mid-move
 //! leaves the shard moving until it declares again or a replica declares the
 //! move's `next` as `current`.
+//!
+//! A declarer that stops serving a shard withdraws its view: a member that
+//! left, or a set of coordinators that handed the shard over and stopped.
+//! Its stable view leaves the book at once, so the gate judges the shard on
+//! the declarers still serving it, at the edge. A move it had in flight
+//! stays, for the same reason a stale declarer cannot abort one: the move's
+//! `next` may still take effect without it.
 //!
 //! # The gate
 //!
@@ -282,6 +291,8 @@ pub struct ShardCounts {
     pub moves_done: u64,
     /// Moves that ended back on their `current`.
     pub moves_aborted: u64,
+    /// Stable views their declarers withdrew.
+    pub withdrawn: u64,
     /// Faults the gate downgraded, by kind.
     pub downgrades: BTreeMap<Downgrade, u64>,
     /// Attrition victims drawn under an active aim.
@@ -321,10 +332,14 @@ pub struct ShardEvent {
     pub by: Option<String>,
     /// The call site, `file:line`.
     pub site: &'static str,
-    /// The replication declared now, or `None` for a shard that is gone.
+    /// The replication declared now, or `None` for a shard that is gone or
+    /// a view withdrawn.
     pub current: Option<Replication>,
     /// The replication a move goes to.
     pub next: Option<Replication>,
+    /// The declarer withdrew its view (`shard!(name, withdraw)`), rather
+    /// than declaring one.
+    pub withdrawn: bool,
 }
 
 /// One declarer's view of a shard.
@@ -609,6 +624,7 @@ impl ShardBook {
             site: declaration.site,
             current: resolved_current.clone(),
             next: resolved_next.clone(),
+            withdrawn: false,
         });
         let Declaration {
             name,
@@ -683,6 +699,41 @@ impl ShardBook {
         }
         if starts_move {
             start_move(book, site, activate);
+        }
+    }
+
+    /// Withdraw the view of `name` that `by` inside `declarer` holds, at
+    /// `at`: a stable view leaves the book, a move stays until it is done.
+    pub(crate) fn withdraw(
+        &self,
+        declarer: Option<IpAddr>,
+        at: Duration,
+        (name, by, site): (&str, Option<String>, &'static str),
+    ) {
+        let mut book = self.lock();
+        book.counts.declarations += 1;
+        book.events.push(ShardEvent {
+            at,
+            name: name.to_string(),
+            process: declarer.map(|ip| ip.to_string()),
+            by: by.clone(),
+            site,
+            current: None,
+            next: None,
+            withdrawn: true,
+        });
+        let Some(views) = book.shards.get_mut(name) else {
+            return;
+        };
+        let before = views.len();
+        views.retain(|view| !(view.declarer == declarer && view.by == by && view.next.is_none()));
+        let (left, empty) = (views.len() < before, views.is_empty());
+        if empty {
+            book.shards.remove(name);
+        }
+        if left {
+            book.counts.withdrawn += 1;
+            crate::assert_reachable!("shard: a declarer withdrew its view");
         }
     }
 
@@ -1121,6 +1172,16 @@ impl Sink for ShardSink {
         self.book.caught_up(shard, replica);
     }
 
+    fn withdraw(&self, shard: &str, by: Option<String>, site: &'static str) {
+        let at = self
+            .world
+            .upgrade()
+            .map_or(Duration::ZERO, |world| world.current_time());
+        let declarer = crate::executor::current_owner();
+        tracing::debug!(shard, site, process = ?declarer, "shard view withdrawn");
+        self.book.withdraw(declarer, at, (shard, by, site));
+    }
+
     fn intact(&self, shard: &str) {
         if let Some(ip) = crate::executor::current_owner() {
             self.book.intact(ip, shard);
@@ -1545,6 +1606,69 @@ mod tests {
         );
         let state = book.snapshot().shards.remove("s").expect("declared");
         assert!(!state.is_moving());
+        assert_eq!(book.snapshot().counts.moves_done, 1);
+    }
+
+    #[test]
+    fn a_withdrawn_view_leaves_and_the_others_stay() {
+        let book = ShardBook::new(ShardFaults::default());
+        let old = r(&["10.0.0.1", "10.0.0.2", "10.0.0.3"]);
+        let new = r(&["10.0.0.4", "10.0.0.5", "10.0.0.6"]);
+        let stopped = Some(ip("10.0.0.1"));
+        let serving = Some(ip("10.0.0.4"));
+        // A stopped coordinator's last view, and the new set's view.
+        book.declare(
+            stopped,
+            Duration::ZERO,
+            declaration("s", Some(old.clone()), None, "s:1"),
+            || true,
+        );
+        book.declare(
+            serving,
+            Duration::ZERO,
+            declaration("s", Some(new.clone()), None, "s:1"),
+            || true,
+        );
+        assert_eq!(requirements(&book)[0].1, vec![old.clone(), new.clone()]);
+        // Another declarer's withdraw, and a withdraw of a shard the book
+        // does not hold, change nothing.
+        book.withdraw(Some(ip("10.0.0.9")), Duration::ZERO, ("s", None, "s:2"));
+        book.withdraw(stopped, Duration::ZERO, ("t", None, "s:2"));
+        assert_eq!(requirements(&book)[0].1, vec![old.clone(), new.clone()]);
+        assert_eq!(book.snapshot().counts.withdrawn, 0);
+        book.withdraw(stopped, Duration::ZERO, ("s", None, "s:2"));
+        assert_eq!(requirements(&book)[0].1, vec![new.clone()]);
+        assert_eq!(book.snapshot().counts.withdrawn, 1);
+        let event = book.snapshot().events.pop().expect("recorded");
+        assert!(event.withdrawn && event.current.is_none());
+        // The last view withdrawn: the shard leaves the book.
+        book.withdraw(serving, Duration::ZERO, ("s", None, "s:2"));
+        assert!(book.snapshot().shards.is_empty());
+    }
+
+    #[test]
+    fn a_withdraw_keeps_a_move_in_flight_until_it_is_done() {
+        let book = ShardBook::new(ShardFaults::default());
+        let r1 = r(&["10.0.0.1", "10.0.0.2", "10.0.0.3"]);
+        let r2 = r(&["10.0.0.4", "10.0.0.5", "10.0.0.6"]);
+        let leader = Some(ip("10.0.0.1"));
+        book.declare(
+            leader,
+            Duration::ZERO,
+            declaration("s", Some(r1.clone()), Some(r2.clone()), "s:1"),
+            || true,
+        );
+        book.withdraw(leader, Duration::ZERO, ("s", None, "s:2"));
+        // The move's target may still take effect without its declarer.
+        assert_eq!(requirements(&book)[0].1, vec![r1, r2.clone()]);
+        assert_eq!(book.snapshot().counts.withdrawn, 0);
+        book.declare(
+            Some(ip("10.0.0.4")),
+            Duration::ZERO,
+            declaration("s", Some(r2.clone()), None, "s:3"),
+            || true,
+        );
+        assert_eq!(requirements(&book)[0].1, vec![r2]);
         assert_eq!(book.snapshot().counts.moves_done, 1);
     }
 
