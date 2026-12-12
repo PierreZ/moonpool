@@ -531,6 +531,65 @@ fn a_witnessed_last_batch_with_two_faults_refuses_to_open() {
     });
 }
 
+/// A last batch of more than one hint block: its first hint block lost and
+/// its first entry header damaged. The records of its second hint block are
+/// intact and witness it, so the open refuses with a double fault; it must
+/// not take the batch for a torn tail and drop it in silence.
+#[test]
+fn a_witnessed_last_batch_past_its_first_hint_block_with_two_faults_refuses_to_open() {
+    runtime().block_on(async {
+        let mut sim = sim(18);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+        // 70 writes: hint records 0 to 63 in the first block, 64 to 69 in
+        // the second. No metainfo in the batch, so only its hints witness it.
+        let puts: Vec<(u64, u64, usize)> = (10..80).map(|position| (position, 1, 20)).collect();
+        let journal = put(&mut sim, journal, &puts).await;
+        let first = journal.layout(10).expect("live");
+        assert_eq!(
+            first.record.bytes.start % 4096,
+            0,
+            "a batch starts a hint block"
+        );
+        let second = journal.layout(74).expect("live");
+        assert_eq!(second.record.bytes.start, first.record.bytes.start + 4096);
+        let (entry, entry_at) = header_spot(&journal, 10);
+        drop(journal);
+        zero(&mut sim, first.record.path, first.record.bytes.start, 4096).await;
+        flip(&mut sim, entry, entry_at).await;
+        let opened = reopen(&mut sim).await;
+        assert!(
+            matches!(opened, Err(OpenError::DoubleFault { batch: 2, index: 0 })),
+            "hint records 64 to 69 witness batch 2: {opened:?}"
+        );
+    });
+}
+
+/// The same batch with only its first hint block lost: the entries are
+/// whole, so the batch is kept and its hints written back.
+#[test]
+fn a_last_batch_past_its_first_hint_block_with_one_fault_is_kept() {
+    runtime().block_on(async {
+        let mut sim = sim(19);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+        let puts: Vec<(u64, u64, usize)> = (10..80).map(|position| (position, 1, 20)).collect();
+        let journal = put(&mut sim, journal, &puts).await;
+        let first = journal.layout(10).expect("live");
+        drop(journal);
+        zero(&mut sim, first.record.path, first.record.bytes.start, 4096).await;
+        let (journal, recovery) = reopen(&mut sim).await.expect("one fault");
+        assert!(!recovery.torn && recovery.corrupt.is_empty());
+        assert_eq!(recovery.rebuilt, 64);
+        for position in 10..80 {
+            assert!(
+                matches!(journal.state(position), State::Live { .. }),
+                "{position}"
+            );
+        }
+    });
+}
+
 #[test]
 fn a_lost_batch_in_the_middle_is_refused_not_read_as_the_end() {
     runtime().block_on(async {

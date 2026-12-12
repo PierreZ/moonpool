@@ -276,7 +276,12 @@ disk. Rot, EIO, misdirected and phantom writes are on, and a `JournalStrike`
 fault injector adds the double faults the random families almost never
 reach: it reads the `Journal::layout` of the last acknowledged batch, rots
 one byte of a hint and one of its entry (or of every hint and the first
-entry), then crashes the node.
+entry), then crashes the node. One batch in sixteen is wider than a hint
+block (65 to 96 puts); on such a batch the strike may instead rot every
+record of the first hint block and the first entry's header. The records
+past that block still witness the batch, and random faults spare them until
+the next open, so the oracle holds the open to a refusal: the batch is
+never dropped as a torn tail.
 
 The node's memory dies with it, so what it acknowledged lives in a `Ledger`
 published in the iteration's `StateHandle`. A lone node cannot repair rot, so
@@ -329,7 +334,10 @@ refuse them: deleting the merged pairs before their metainfo is durable (an
 honest-disk open refuses), forgetting one live entry of a merged pair,
 putting each copied payload at the next position (the chain's "a block sits
 at its own position" fails too), and a scrub that reports a sound entry
-damaged (honest disk).
+damaged (honest disk). An open that looks for the size of a batch only in
+its first hint block drops that wide batch in silence: the faulty disk
+fails with "a position returns only its acknowledged value or one in
+flight".
 
 Then both disks run again with a second writer, `ChainNode`
 (`journal_chain.rs`), which writes a **hash chain**. The block at position

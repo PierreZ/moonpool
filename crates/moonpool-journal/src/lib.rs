@@ -204,7 +204,8 @@
 //!
 //! A sealed pair whose batches end before its fence, or a log that ends
 //! before the high-water mark, is [`OpenError::LostBatch`]; a batch the
-//! fence or a later batch proves, with its first hint and first entry both
+//! fence, a later batch or one of its own hint records proves (any record,
+//! in any of its hint blocks), with its first hint and first entry both
 //! damaged, is [`OpenError::DoubleFault`]. An intact entry stamped
 //! later than the metainfo proves that the metainfo lost an update
 //! ([`OpenError::MetaUpdateLost`]). A medium error reads as damaged bytes

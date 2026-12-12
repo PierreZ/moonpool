@@ -14,8 +14,9 @@
 //! transfers, and also rot, EIO, misdirected and phantom writes, which
 //! damage data a lone node has no second copy of. A [`JournalStrike`]
 //! injector adds aimed double faults: it rots a hint record and its entry
-//! in the last acknowledged batch (or every hint and the first entry of it),
-//! then crashes the node.
+//! in the last acknowledged batch (or every hint and the first entry of it,
+//! or, for a batch wider than one hint block, its first hint block and its
+//! first entry header), then crashes the node.
 //!
 //! A lone node cannot repair such damage, so the check is not "nothing is
 //! lost". It is the **reporting oracle**: the journal never hides damage.
@@ -86,12 +87,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use moonpool_journal::{
-    Batch, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, OpenError,
-    Recovery,
+    BLOCK, Batch, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, OpenError,
+    RECORD_SIZE, Recovery,
 };
 use moonpool_journal::{Layout, ReadError, Scrub, ScrubError, State};
 use moonpool_sim::{
-    FaultContext, FaultInjector, Process, RandomProvider, RebootKind, SimContext,
+    FaultContext, FaultFocus, FaultInjector, Process, RandomProvider, RebootKind, SimContext,
     SimStorageProvider, SimulationResult, StorageFault, StorageFaultMask, StorageProvider,
     TimeProvider, Workload, assert_always, assert_reachable, assert_sometimes,
 };
@@ -113,6 +114,16 @@ pub const RUN_FOR: Duration = Duration::from_secs(40);
 
 /// Positions are drawn in this window above the floor, in any order.
 const WINDOW: u64 = 96;
+
+/// Hint records in one hint block. A batch of more puts than this has its
+/// hint records in more than one block: a [`JournalStrike`] can rot its
+/// first block and leave records that still witness it.
+const RECORDS_PER_BLOCK: usize = BLOCK / RECORD_SIZE;
+
+/// A count or offset as a disk offset.
+fn u64_of(n: usize) -> u64 {
+    u64::try_from(n).expect("a usize fits in a u64")
+}
 
 /// Pairs that roll every 64 KiB, so a run rolls over many pairs and the
 /// floor deletes them.
@@ -510,11 +521,14 @@ pub(crate) async fn open(ctx: &SimContext, disk: Disk) -> Opened {
     let provider = ctx.storage().clone();
     let opened = match Journal::open(provider.clone(), DIR, ID, config()).await {
         Ok(Some(found)) => Ok(found),
-        Ok(None) => Journal::create(provider, DIR, ID, config(), b"")
+        Ok(None) => Journal::create(provider.clone(), DIR, ID, config(), b"")
             .await
             .map(|journal| (journal, Recovery::default())),
         Err(error) => Err(error),
     };
+    // The open judged the last batch: the records it was told to spare
+    // are fair game again.
+    let _ = provider.clear_fault_focus();
     match opened {
         Ok((journal, recovery)) => Opened::Journal(Box::new(journal), recovery),
         Err(error @ OpenError::Io(_)) => Opened::Ended(Ended::Open(error)),
@@ -1162,6 +1176,18 @@ pub(crate) fn id_of(position: u64, version: u64) -> Id {
 fn draw(ctx: &SimContext, floor: u64, version: u64) -> Pending {
     let random = ctx.random();
     let mut pending = Pending::default();
+    if random.random_range(0..16) == 0 {
+        // A wide batch: its hint records fill more than one hint block.
+        let wide = random.random_range(u64_of(RECORDS_PER_BLOCK) + 1..WINDOW + 1);
+        for position in floor..floor + wide {
+            let len = random.random_range(0..64);
+            let payload: Vec<u8> = (0..len).map(|_| random.random::<u8>()).collect();
+            pending
+                .puts
+                .push((position, (id_of(position, version), payload)));
+        }
+        assert_reachable!("the node drew a batch wider than one hint block");
+    }
     for _ in 0..random.random_range(1..6) {
         let position = floor + random.random_range(0..WINDOW);
         if pending.puts.iter().any(|(p, _)| *p == position) {
@@ -1239,6 +1265,17 @@ async fn step(
             .collect(),
         puts_only: pending.clears.is_empty(),
     };
+    // While this batch is the last one, random faults spare its hint
+    // records past the first block: a strike on that block then leaves
+    // records that witness the batch for sure, and the oracle can hold the
+    // open to it. The next open lifts this.
+    let mut focus = FaultFocus::new();
+    if target.puts_only {
+        for layout in target.puts.iter().skip(RECORDS_PER_BLOCK) {
+            focus = focus.spot(&layout.record.path, layout.record.bytes.clone(), 0.0);
+        }
+    }
+    let _ = ctx.storage().focus_faults(focus);
     // Acknowledged: the batch is durable.
     ledger.with(|state| state.ack(pending));
     Targets::shared(ctx.state()).set(Some(target));
@@ -1276,7 +1313,10 @@ impl Workload for JournalWorkload {
 /// two-fault cases the random families almost never reach.
 ///
 /// Each strike rots one byte of a hint record and one byte of its entry,
-/// or one byte of every hint of a batch of puts and of its first entry.
+/// or one byte of every hint of a batch of puts and of its first entry, or
+/// one byte of every record of the first hint block of a batch wider than
+/// that block and of its first entry header. The last leaves records that
+/// witness the batch, so the oracle no longer lets the open drop it.
 /// The bytes change on the durable image, so the crash keeps them.
 pub struct JournalStrike;
 
@@ -1308,9 +1348,24 @@ impl FaultInjector for JournalStrike {
             let Some(first) = target.puts.first() else {
                 continue;
             };
-            let whole = target.puts_only && ctx.random().random_bool(0.3);
+            let wide = target.puts_only && target.puts.len() > RECORDS_PER_BLOCK;
+            let first_block = wide && ctx.random().random_bool(0.5);
+            let whole = !first_block && target.puts_only && ctx.random().random_bool(0.3);
             let mut spots: Vec<(&str, u64)> = Vec::new();
-            if whole {
+            if first_block {
+                // Every record of the first hint block and the first entry's
+                // header: the records past that block still witness the batch.
+                for (index, layout) in target.puts.iter().take(RECORDS_PER_BLOCK).enumerate() {
+                    assert_always!(
+                        layout.record.bytes.start
+                            == first.record.bytes.start + u64_of(index * RECORD_SIZE),
+                        "a batch's hint records follow its puts, one block after another",
+                        { "index" => index }
+                    );
+                    spots.push((&layout.record.path, layout.record.bytes.start + 20));
+                }
+                spots.push((&first.entry.path, first.entry.bytes.start + 20));
+            } else if whole {
                 for layout in &target.puts {
                     spots.push((&layout.record.path, layout.record.bytes.start + 20));
                 }
@@ -1330,7 +1385,15 @@ impl FaultInjector for JournalStrike {
                 assert_reachable!("a strike found its batch past the durable bytes");
                 continue;
             }
-            if whole {
+            if first_block {
+                // Its records past the first block are intact (random faults
+                // spare them): the batch is witnessed, and two faults on it
+                // are evidence the open must refuse, never a torn tail.
+                Ledger::shared(ctx.state()).with(|state| state.last.witnessed = true);
+                assert_reachable!(
+                    "a strike rotted the first hint block and first header of a batch"
+                );
+            } else if whole {
                 assert_reachable!("a strike rotted every hint and the first entry of a batch");
             } else {
                 assert_reachable!("a strike rotted a hint and its entry");
