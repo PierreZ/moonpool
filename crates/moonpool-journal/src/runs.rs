@@ -50,8 +50,12 @@ impl Want {
     }
 }
 
-/// Split `wants`, in offset order, into runs: ranges of indexes into
-/// `wants`, each read with one call.
+/// Split `wants` into runs: ranges of indexes into `wants`, each read with
+/// one call.
+///
+/// `wants` must be in offset order: a run starts at its first entry, so an
+/// entry before it would read as damaged. Every caller sorts by offset (the
+/// keydir's entries) or walks a batch, whose entries are in order.
 pub(crate) fn plan(wants: &[Want]) -> Vec<Range<usize>> {
     let mut runs = Vec::new();
     let Some(first) = wants.first() else {

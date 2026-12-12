@@ -101,21 +101,24 @@ it copied. Live keys that are already in the active pair are not copied.
 
 | live | pairs merged | calls | payload copied | bytes written | write amplification | syncs | bytes read | read calls | disk before | disk after | time ms |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| 10% | 16 | 2 | 3.1 MiB | 3.5 MiB | 1.1 | 11 | 22.8 MiB | 1298 | 36.6 MiB | 5.1 MiB | 79 |
-| 50% | 16 | 9 | 16.9 MiB | 19.3 MiB | 1.1 | 60 | 39.7 MiB | 52 | 36.6 MiB | 20.8 MiB | 154 |
-| 90% | 16 | 15 | 28.2 MiB | 32.1 MiB | 1.1 | 102 | 40.9 MiB | 49 | 36.6 MiB | 33.6 MiB | 124 |
+| 10% | 16 | 2 | 3.1 MiB | 3.5 MiB | 1.1 | 11 | 22.8 MiB | 1298 | 36.6 MiB | 5.1 MiB | 89 |
+| 50% | 16 | 9 | 16.9 MiB | 19.3 MiB | 1.1 | 60 | 35.1 MiB | 52 | 36.6 MiB | 20.8 MiB | 117 |
+| 90% | 16 | 15 | 28.2 MiB | 32.1 MiB | 1.1 | 102 | 33.5 MiB | 49 | 36.6 MiB | 33.6 MiB | 137 |
 
 Each call commits one batch of copies (two durable writes) and the metainfo
 that lets the merged pairs go (two more); deleting files and rolling onto
 new pairs add directory syncs, about 6 syncs per call in all. The merge
 reads the live entries of each input pair in file order, in runs: entries
 that sit at most one block apart are read with one call, up to 1 MiB per
-call, and each entry's CRCs are checked in memory before it is copied. At
-50% and 90% live, about 50 read calls read the input (one call per entry
-before: 17,352 and 28,920 calls, 603 and 1,002 ms, now 154 and 124 ms).
+call, and each entry's CRCs are checked in memory before it is copied. A
+run reads no further than the call's budget and its batch can take, so a
+merge with a small budget does not read 1 MiB for one entry. At 50% and
+90% live, about 50 read calls read the input (one call per entry before:
+17,352 and 28,920 calls, 84.7 and 141.2 MiB, 603 and 1,002 ms; now 35.1
+and 33.5 MiB, 117 and 137 ms).
 At 10% live, the runs read the dead entries between two live ones when
 the gap is one block or less: 22.8 MiB read where one read per live entry
-read 15.5 MiB, in 1,298 calls instead of 3,174, and 79 ms instead of 140.
+read 15.5 MiB, in 1,298 calls instead of 3,174, and 89 ms instead of 140.
 
 ## Open
 

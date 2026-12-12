@@ -1387,16 +1387,26 @@ fn replay_scrub_and_merge_read_in_runs_and_answer_what_each_read_answers() {
         }
         assert_eq!(errors, damaged);
 
+        drop(journal);
+
+        // A fresh open trusts the hints again: the merge finds the damage
+        // itself, in its runs. The batch at position 1,000 went to the next
+        // pair (the mixed batch passed the file size), and the merge stops
+        // at the damaged pair: it copies the 297 intact entries of pair 1,
+        // and keeps the pair.
+        let (journal, _) = reopen(&mut sim).await.expect("reopen");
+        let (journal, found) = merge(&mut sim, journal, 1 << 30).await;
+        assert_eq!(found.damaged, damaged, "{found:?}");
+        assert_eq!(found.copied, 297, "{found:?}");
+        assert_eq!(found.pairs_removed, 0, "{found:?}");
+        assert!(journal.pairs().contains(&1));
+        drop(journal);
+
+        // So does the scrub, on another fresh open.
+        let (journal, _) = reopen(&mut sim).await.expect("reopen");
         let (journal, found) = scrub_pass(&mut sim, journal, 0).await;
         assert_eq!(found.damaged, damaged, "{found:?}");
         assert_eq!(found.hints_repaired, 0);
-
-        let (journal, found) = merge(&mut sim, journal, 1 << 30).await;
-        assert_eq!(found.damaged, damaged, "{found:?}");
-        // Every intact entry of the pair is copied; the damaged ones keep
-        // the pair.
-        assert_eq!(found.copied, 297, "{found:?}");
-        assert_eq!(found.pairs_removed, 0, "{found:?}");
         assert!(journal.pairs().contains(&1));
     });
 }

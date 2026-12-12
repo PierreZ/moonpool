@@ -44,6 +44,42 @@ pub struct Merge {
     pub done: bool,
 }
 
+/// The length of the prefix of `run` (at least one entry) that
+/// a merge with `entry_bytes` copied so far can still take: entries are taken
+/// while the copied bytes stay under `budget` and `slots` records are free,
+/// as the merge loop checks them.
+fn fits(run: &[Want], entry_bytes: u64, budget: u64, slots: usize) -> usize {
+    let mut bytes = entry_bytes;
+    let mut taken = 0;
+    for want in run {
+        if taken > 0 && (taken >= slots || bytes >= budget) {
+            break;
+        }
+        bytes = bytes.saturating_add(entry_footprint(want.ident.len));
+        taken += 1;
+    }
+    taken
+}
+
+/// The next run of `runs` to read, no further than the merge has room for:
+/// `(entry_bytes, budget, slots)`, as [`fits`] takes them. What is left of a
+/// cut run is the next run.
+fn next_range(
+    runs: &mut [Range<usize>],
+    next_run: &mut usize,
+    wants: &[Want],
+    (entry_bytes, budget, slots): (u64, u64, usize),
+) -> Range<usize> {
+    let planned = runs[*next_run].clone();
+    let end = planned.start + fits(&wants[planned.clone()], entry_bytes, budget, slots);
+    if end < planned.end {
+        runs[*next_run].start = end;
+    } else {
+        *next_run += 1;
+    }
+    planned.start..end
+}
+
 impl<P: LocalStorageProvider> Journal<P> {
     /// Copy the live entries of the oldest pairs into the active pair, up to
     /// about `budget` bytes, then delete each pair that holds nothing live
@@ -90,13 +126,10 @@ impl<P: LocalStorageProvider> Journal<P> {
                 .filter(|(_, damaged, _)| !damaged)
                 .map(|(_, _, want)| *want)
                 .collect();
-            let data_len = match self.pairs[&number].data.size_in_blocks().await {
-                Ok(blocks) => blocks * BLOCK_U64,
-                Err(error) => return Err(self.read_failed(error)),
-            };
-            let runs = plan(&wants);
+            let mut runs = plan(&wants);
             let mut next_run = 0;
             let mut run: Option<(Range<usize>, Run)> = None;
+            let mut data_len = None;
             let mut next_want = 0;
             for (position, damaged, want) in live {
                 if damaged {
@@ -115,10 +148,12 @@ impl<P: LocalStorageProvider> Journal<P> {
                 {
                     // Runs cover the wants in order, so the next want
                     // starts the next run.
-                    let range = runs[next_run].clone();
-                    next_run += 1;
-                    let data = &self.pairs[&number].data;
-                    match read_run(data, data_len, &wants[range.clone()]).await {
+                    let room = (entry_bytes, budget, MAX_BATCH_RECORDS - batch.len());
+                    let range = next_range(&mut runs, &mut next_run, &wants, room);
+                    match self
+                        .read_merge_run(number, &mut data_len, &wants[range.clone()])
+                        .await
+                    {
                         Ok(bytes) => run = Some((range, bytes)),
                         Err(error) => return Err(self.read_failed(error)),
                     }
@@ -163,6 +198,23 @@ impl<P: LocalStorageProvider> Journal<P> {
         Ok(out)
     }
 
+    /// Read one run of pair `number`'s data file. The file's length is
+    /// read once, when the pair's first run is: a pair with nothing to copy
+    /// costs no call.
+    async fn read_merge_run(
+        &self,
+        number: u64,
+        data_len: &mut Option<u64>,
+        wants: &[Want],
+    ) -> std::io::Result<Run> {
+        let data = &self.pairs[&number].data;
+        let len = match *data_len {
+            Some(len) => len,
+            None => *data_len.insert(data.size_in_blocks().await? * BLOCK_U64),
+        };
+        read_run(data, len, wants).await
+    }
+
     /// A read of the merge input failed before anything was written: the
     /// journal is poisoned, as for a failed commit.
     fn read_failed(&mut self, error: std::io::Error) -> CommitError {
@@ -176,5 +228,47 @@ impl<P: LocalStorageProvider> Journal<P> {
     /// The number of the active pair.
     pub(super) fn active_pair(&self) -> u64 {
         *self.pairs.keys().next_back().expect("an active pair")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fits;
+    use crate::format::{Ident, Kind, entry_footprint};
+    use crate::runs::Want;
+
+    fn wants(lens: &[u32]) -> Vec<Want> {
+        let mut offset = 4096;
+        lens.iter()
+            .map(|&len| {
+                let want = Want {
+                    offset,
+                    ident: Ident {
+                        kind: Kind::Put,
+                        index: 0,
+                        count: 1,
+                        len,
+                        batch: 1,
+                        position: offset,
+                        id: [0; crate::ID_SIZE],
+                    },
+                    entry_crc: 0,
+                };
+                offset += entry_footprint(len);
+                want
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_run_takes_what_the_budget_and_the_batch_can_take() {
+        let run = wants(&[64; 10]);
+        // Each entry is 128 bytes: the loop takes entries while the copied
+        // bytes stay under the budget, the one that crosses it included.
+        assert_eq!(fits(&run, 0, 300, usize::MAX), 3);
+        assert_eq!(fits(&run, 0, 1 << 20, usize::MAX), 10);
+        assert_eq!(fits(&run, 0, 1 << 20, 4), 4);
+        // At least one entry, even past the budget.
+        assert_eq!(fits(&run, 500, 300, usize::MAX), 1);
     }
 }
