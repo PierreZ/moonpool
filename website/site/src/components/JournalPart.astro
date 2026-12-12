@@ -1,0 +1,24 @@
+---
+// One live part of the journal page (/extras/journal/): the recorded seed,
+// drawn by public/journal-model.js; public/journal.js redraws every part
+// with the seed that the engine runs in the browser.
+import run from "../runs/journal.json";
+import { journalHtml } from "../../public/journal-model.js";
+
+interface Props {
+  /** The part of `journalHtml`: "before", "after", "crash", "rot" or "twins". */
+  part: "before" | "after" | "crash" | "rot" | "twins";
+  /** The one-line caption. */
+  caption: string;
+}
+const { part, caption } = Astro.props;
+const html = journalHtml(run);
+const say = part === "before" ? html.beforeSay : part === "after" ? html.afterSay : null;
+---
+<figure class="fig jr">
+  <p class="label jr-seed"><span>Seed <span data-journal="seed">{html.seed}</span></span>
+    <button class="btn small" type="button" data-journal-next>Run the next seed</button></p>
+  <div class={part === "before" || part === "after" ? "jr-files" : "jr-text"} data-journal={part} set:html={html[part]} />
+  {say !== null && <p class="jr-say" data-journal={`${part}Say`} set:html={say} />}
+  <figcaption>{caption}</figcaption>
+</figure>

@@ -80,3 +80,11 @@ export function runForks(config) {
 export function runTimeline(config) {
   return ask("timeline", config);
 }
+
+/**
+ * Run one seed of the journal page (crates/moonpool-wasm-demo/src/journal.rs):
+ * resolves to `{ run, ms }`, where `run` is the four acts of the seed.
+ */
+export function runJournal(config) {
+  return ask("journal", config);
+}

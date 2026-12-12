@@ -390,6 +390,22 @@ body.bare .main { padding: 0; max-width: none; }
 @media (prefers-reduced-motion: reduce) { .tr-dot { transition: none; } }
 
 /* The tree of timelines of "Guide the search" (public/forks.js). */
+/* ---- the journal page (/extras/journal/, public/journal.js) ---- */
+
+.fig.jr { max-width: 560px; }
+.fig .jl { fill: var(--accent); }
+.fig .jd { fill: var(--bg); stroke: var(--muted); stroke-width: 1; stroke-dasharray: 2 2; }
+.fig .jt { fill: var(--bg); font-weight: 700; }
+.fig .jr-seed { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 10px; }
+.fig .jr-say, .fig .jr-text p { margin: 6px 0 0; font-size: 14px; }
+.fig .jr-text .j-say { padding: 6px 8px; border-left: 2px solid var(--accent); background: var(--bg); }
+.fig ul.j-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; padding: 0; list-style: none; }
+.fig ul.j-chips li { padding: 0 6px; border: 1px solid var(--rule-strong); }
+.fig ul.j-chips li::before { content: none; }
+.fig .j-ok { color: var(--pass); }
+.fig .j-ft { color: var(--fault); }
+.fig .j-bad { color: var(--fail); }
+
 .fig.forks { max-width: 560px; }
 .fig .fk { fill: var(--bg); font-size: 9.5px; font-weight: 700; }
 /* On a phone the drawing is about half its size: its labels grow to stay readable. */

@@ -62,6 +62,15 @@ wasm32-unknown-unknown` then `wasm-bindgen` to generate the JS glue.
   `tests/forks.rs` checks, for any seed, that the engine runs each line
   again from its recipe with the same end (fails or passes), and writes
   `website/site/src/runs/forks.json`.
+- `journal` (`src/journal.rs`, wasm export `journal`) runs one seed of
+  `moonpool-journal` on the simulated disk, in the acts of the page
+  `/extras/journal/`: batches with overwrites and a reopen, a merge, a
+  commit cut after a drawn number of disk events then a crash, one bit of
+  an old entry flipped (read, scrub, write again), then one bit of a hint
+  record and of metainfo copy A (open, scrub). It drives the journal only
+  through its public API. `tests/journal.rs` checks every act on 64 seeds
+  (whole or absent, never half; the rot named; the twins repaired) and
+  writes `website/site/src/runs/journal.json`.
 - `--bin sim-transfer` is the same system as an example simulation
   (`cargo xtask sim run transfer`, with `check_determinism`).
 - A config can narrow the chaos: `network_faults` and `storage_faults` keep
