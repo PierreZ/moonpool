@@ -1,7 +1,11 @@
 //! Block I/O over owned, aligned buffers, and block reads that treat a
 //! failing medium as damaged bytes, CLSTORE's treatment of EIO: the block is
-//! zero-filled, so whatever lived there fails its checksum and goes down the
-//! one detection path.
+//! read once more on its own (a passing transport error clears there), and
+//! if the medium still fails it, it is zero-filled. An entry or a metainfo
+//! copy there then fails its checksum and goes down the one detection path.
+//! A hint record there would read as never written, which a crash can leave
+//! too, so [`read_bytes`] also says which bytes were unreadable, and the
+//! open scan never takes them for an end a crash left.
 //!
 //! Every write and read here moves an [`AlignedBuf`] through
 //! [`BlockFile`]'s zero-copy methods: the journal encodes a batch, a header
@@ -9,7 +13,7 @@
 //! direct-I/O segment never copies it on the way.
 
 use std::io;
-use std::ops::Deref;
+use std::ops::{Deref, Range};
 
 use moonpool_core::{AlignedBuf, BlockFile, LocalStorageFile};
 
@@ -61,23 +65,37 @@ pub(crate) async fn read_blocks<F: LocalStorageFile>(
     first_block: u64,
     buf: AlignedBuf,
 ) -> io::Result<AlignedBuf> {
+    Ok(read_blocks_marked(file, first_block, buf).await?.0)
+}
+
+/// [`read_blocks`], and the indexes (from `first_block`) of the blocks the
+/// medium failed to read twice, which read as zeros.
+async fn read_blocks_marked<F: LocalStorageFile>(
+    file: &BlockFile<F>,
+    first_block: u64,
+    buf: AlignedBuf,
+) -> io::Result<(AlignedBuf, Vec<usize>)> {
     let len = buf.len();
     match file.read_blocks_aligned(first_block, buf).await {
-        Ok(buf) => return Ok(buf),
+        Ok(buf) => return Ok((buf, Vec::new())),
         Err(error) if !is_media_error(&error) => return Err(error),
         Err(_) => {}
     }
     // The failed read took the buffer: the block-by-block retry, the rare
     // path, reads into a new one.
     let mut buf = file.buffer(len / BLOCK)?;
+    let mut unreadable = Vec::new();
     for (at, chunk) in buf.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
         match file.read_blocks(first_block + u64_of(at), chunk).await {
             Ok(()) => {}
-            Err(error) if is_media_error(&error) => chunk.fill(0),
+            Err(error) if is_media_error(&error) => {
+                chunk.fill(0);
+                unreadable.push(at);
+            }
             Err(error) => return Err(error),
         }
     }
-    Ok(buf)
+    Ok((buf, unreadable))
 }
 
 /// Bytes read through whole blocks: the blocks' buffer and the range of it
@@ -86,6 +104,18 @@ pub(crate) struct ReadBytes {
     buf: AlignedBuf,
     skip: usize,
     len: usize,
+    /// The byte ranges, in the bytes asked for, that the medium failed to
+    /// read: they read as zeros.
+    unreadable: Vec<Range<usize>>,
+}
+
+impl ReadBytes {
+    /// The byte ranges, in the bytes asked for, that the medium failed to
+    /// read. Zeros there are not bytes the disk holds: a hint record there
+    /// is not "never written", which a crash could explain.
+    pub(crate) fn unreadable(&self) -> &[Range<usize>] {
+        &self.unreadable
+    }
 }
 
 impl Deref for ReadBytes {
@@ -107,16 +137,24 @@ pub(crate) async fn read_bytes<F: LocalStorageFile>(
             buf: AlignedBuf::default(),
             skip: 0,
             len: 0,
+            unreadable: Vec::new(),
         });
     }
     let start = offset / BLOCK_U64 * BLOCK_U64;
     let end = align_up(offset + u64_of(len), BLOCK_U64);
     let buf = file.buffer(usize_of((end - start) / BLOCK_U64))?;
-    let buf = read_blocks(file, start / BLOCK_U64, buf).await?;
+    let (buf, failed) = read_blocks_marked(file, start / BLOCK_U64, buf).await?;
+    let skip = usize_of(offset - start);
+    let unreadable = failed
+        .into_iter()
+        .map(|block| (block * BLOCK).saturating_sub(skip)..((block + 1) * BLOCK - skip).min(len))
+        .filter(|range| !range.is_empty())
+        .collect();
     Ok(ReadBytes {
         buf,
-        skip: usize_of(offset - start),
+        skip,
         len,
+        unreadable,
     })
 }
 

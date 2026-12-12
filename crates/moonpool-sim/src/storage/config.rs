@@ -24,7 +24,7 @@
 //!
 //! | Fault | Config Field | Default | Real-World Scenario |
 //! |-------|--------------|---------|---------------------|
-//! | Read EIO | `read_eio_probability` | 0% | The device refusing a read |
+//! | Read EIO | `read_eio_probability` | 0% | A latent sector error: the sector stays unreadable until written |
 //! | Write EIO | `write_eio_probability` | 0% | The device refusing a write |
 //! | Read corruption | `read_corruption_probability` | 0% | ECC failures, DRAM bit flips, media degradation |
 //! | Write corruption | `write_corruption_probability` | 0% | Bad sectors, controller bugs |
@@ -492,14 +492,24 @@ pub struct StorageConfiguration {
     /// lands is not what was sent. Caught only by an end-to-end checksum.
     pub write_corruption_probability: f64,
 
-    /// Probability that a read fails outright with an I/O error (0.0 - 1.0).
+    /// Probability that a read meets a *latent sector error* and fails with
+    /// an I/O error (0.0 - 1.0).
     ///
     /// # Real-World Scenario
-    /// EIO is an *operating condition* — the device reporting that it could
-    /// not serve the request — and is a different thing from a read that
-    /// succeeds and returns corrupt bytes. Code has to handle both, and
-    /// conflating them hides half the bugs, so they are separate families
-    /// here: this one errors, `read_corruption_probability` damages.
+    /// A read error is a different thing from a read that succeeds and
+    /// returns corrupt bytes. Code has to handle both, and conflating them
+    /// hides half the bugs, so they are separate families here: this one
+    /// errors, `read_corruption_probability` damages.
+    ///
+    /// The error is sticky. Before an `EIO` reaches the program, the drive
+    /// has retried the sector for seconds and the kernel has retried its
+    /// own transport errors; what is left is a sector the medium cannot
+    /// read (Bairavasundaram et al., *An Analysis of Latent Sector Errors in
+    /// Disk Drives*, SIGMETRICS'07). One sector of the read is planted
+    /// unreadable: every later read that touches it fails too, across
+    /// retries, restarts and crashes, until a write lands on it (the drive
+    /// remaps it). The sector counts as damaged durable bytes, so the shard
+    /// gate and the replicated fault patterns weigh it like rot.
     pub read_eio_probability: f64,
 
     /// Probability that a write fails outright with an I/O error (0.0 - 1.0).

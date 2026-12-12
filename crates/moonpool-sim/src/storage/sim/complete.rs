@@ -66,22 +66,7 @@ impl StorageEngine {
         self.state.settle_turns(owner_ip);
         let sectors = sector_range(pending.offset, len);
 
-        // EIO: a targeted injection fires unconditionally; the random family
-        // is rolled first, then gated by the eligibility mask, so installing a
-        // mask never shifts the stream.
-        let eio_roll = sim_random::<f64>();
-        let targeted = self
-            .state
-            .files
-            .get(&pending.file_id)
-            .is_some_and(|file| file.image.read_fails(sectors.clone()));
-        let random_hit = config.read_eio_probability > 0.0
-            && eio_roll
-                < weighted(
-                    config.read_eio_probability,
-                    self.state.weight_range(owner_ip, &path, sectors.clone()),
-                );
-        if targeted || random_hit {
+        if self.read_meets_eio((pending.file_id, owner_ip, &path), &config, sectors.clone()) {
             assert_reachable!("disk fault: read failed with EIO");
             self.record(&path, StorageFaultKind::EioRead, Some(sectors));
             actions.fault(SimFaultEvent::StorageReadFault {
@@ -496,6 +481,70 @@ impl StorageEngine {
         Ok(())
     }
 
+    /// Whether a read of `sectors` fails with `EIO`.
+    fn read_meets_eio(
+        &mut self,
+        (file_id, owner_ip, path): (FileId, IpAddr, &str),
+        config: &StorageConfiguration,
+        sectors: Range<u64>,
+    ) -> bool {
+        // EIO: a targeted injection or a latent sector error fires
+        // unconditionally; the random family is rolled first, then gated by
+        // the eligibility mask, so installing a mask never shifts the stream.
+        //
+        // A random hit is a latent sector error, not a passing refusal: the
+        // drive has already retried the sector for seconds and the kernel
+        // its own transport errors before an `EIO` reaches the caller, and
+        // what is left is a sector the medium cannot read. It stays so,
+        // across retries and restarts, until a write lands on it (the drive
+        // remaps it). Bairavasundaram et al., SIGMETRICS'07; TigerBeetle's
+        // simulated read faults stay until the sector is written, too. So
+        // the sector is damaged durable bytes, and counts as such.
+        //
+        // The planted sector comes from the same roll, so a hit draws
+        // nothing more. A sector the page cache holds dirty is read from
+        // memory, never from the medium: it is not planted, and the read
+        // does not fail.
+        let eio_roll = sim_random::<f64>();
+        let (targeted, latent) = self
+            .state
+            .files
+            .get(&file_id)
+            .map_or((false, false), |file| {
+                (
+                    file.image.read_fails(sectors.clone()),
+                    file.image.unreadable_in(sectors.clone()),
+                )
+            });
+        let threshold = if config.read_eio_probability > 0.0 {
+            weighted(
+                config.read_eio_probability,
+                self.state.weight_range(owner_ip, path, sectors.clone()),
+            )
+        } else {
+            0.0
+        };
+        let planted = (eio_roll < threshold)
+            .then(|| planted_sector(&sectors, eio_roll / threshold))
+            .filter(|sector| {
+                self.state
+                    .files
+                    .get(&file_id)
+                    .is_some_and(|file| !file.image.is_dirty(*sector))
+            });
+        let random_hit = planted.is_some();
+        if let Some(sector) = planted {
+            if let Some(file) = self.state.files.get_mut(&file_id) {
+                file.image.make_unreadable(sector);
+            }
+            self.mark_damaged(file_id, sector..sector + 1);
+        }
+        if latent && !targeted && !random_hit {
+            assert_reachable!("disk fault: a latent sector error failed a read again");
+        }
+        targeted || latent || random_hit
+    }
+
     /// Fail a write with an injected `EIO`: nothing landed.
     fn refuse_eio(
         &mut self,
@@ -648,4 +697,19 @@ impl StorageEngine {
         }
         Ok(())
     }
+}
+
+/// The sector of `sectors` that a hit plants unreadable, from where the hit
+/// fell under its threshold (`fraction`, in `0..1`): no extra draw, so an
+/// eligibility mask that blocks a hit never shifts the random stream.
+fn planted_sector(sectors: &Range<u64>, fraction: f64) -> u64 {
+    let len = sectors.end - sectors.start;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "a fraction in 0..1 of a sector count, floored and clamped"
+    )]
+    let at = ((fraction * len as f64) as u64).min(len.saturating_sub(1));
+    sectors.start + at
 }

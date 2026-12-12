@@ -361,7 +361,7 @@ impl<P: LocalStorageProvider> Journal<P> {
                     // A damaged record may name a live entry the open
                     // rebuilt from the data file: the walk does not meet
                     // it, and the keydir walk below finds it.
-                    Slot::Damaged | Slot::Zero => {}
+                    Slot::Damaged | Slot::Zero | Slot::Unreadable => {}
                 }
             }
             met += live.len();

@@ -242,6 +242,12 @@ pub struct FileImage {
     /// The latent read faults of the durable image: what `faults` returns
     /// to when a crash rolls a sector back.
     durable_faults: SectorBitSet,
+    /// Sectors with a latent sector error: every read touching one fails
+    /// with `EIO` until the sector is rewritten.
+    unreadable: SectorBitSet,
+    /// The latent sector errors of the durable image: what `unreadable`
+    /// returns to when a crash rolls a sector back.
+    durable_unreadable: SectorBitSet,
     /// Targeted EIO injections.
     eio_read: SectorBitSet,
     eio_write: SectorBitSet,
@@ -293,6 +299,8 @@ impl FileImage {
             stranded: SectorBitSet::new(0),
             faults: SectorBitSet::new(0),
             durable_faults: SectorBitSet::new(0),
+            unreadable: SectorBitSet::new(0),
+            durable_unreadable: SectorBitSet::new(0),
             eio_read: SectorBitSet::new(0),
             eio_write: SectorBitSet::new(0),
             damaged: SectorBitSet::new(0),
@@ -341,6 +349,31 @@ impl FileImage {
     #[must_use]
     pub fn read_fails(&self, sectors: Range<u64>) -> bool {
         self.eio_read.any_in(sectors)
+    }
+
+    /// Whether `sector` holds bytes written since the last sync: the page
+    /// cache serves its reads.
+    #[must_use]
+    pub fn is_dirty(&self, sector: u64) -> bool {
+        self.dirty.is_set(as_index(sector))
+    }
+
+    /// Whether a read touching `sectors` meets a latent sector error.
+    #[must_use]
+    pub fn unreadable_in(&self, sectors: Range<u64>) -> bool {
+        self.unreadable.any_in(sectors)
+    }
+
+    /// Plant a latent sector error on `sector`: every read touching it
+    /// fails with `EIO` until the sector is rewritten, as a disk keeps
+    /// failing an unreadable sector until a write remaps it.
+    #[instrument(level = "trace", skip(self))]
+    pub fn make_unreadable(&mut self, sector: u64) {
+        let index = as_index(sector);
+        self.unreadable.set(index);
+        if !self.dirty.is_set(index) {
+            self.durable_unreadable.set(index);
+        }
     }
 
     /// Whether a write touching `sectors` is under a targeted EIO injection.
@@ -414,6 +447,7 @@ impl FileImage {
             self.damaged.clear(index);
             self.dirty.set(index);
             self.faults.clear(index);
+            self.unreadable.clear(index);
             self.lied.clear(index);
             self.stranded.clear(index);
             self.oracle.remove(&sector);
@@ -694,6 +728,7 @@ impl FileImage {
         let sectors = self.sectors();
         self.resize_bitsets(sectors);
         self.faults.clone_from(&self.durable_faults);
+        self.unreadable.clone_from(&self.durable_unreadable);
         self.damaged.clone_from(&self.durable_damaged);
         self.dirty.clear_all();
         self.lied.clear_all();
@@ -1073,6 +1108,8 @@ impl FileImage {
         self.lied.resize(len);
         self.stranded.resize(len);
         self.faults.resize(len);
+        self.unreadable.resize(len);
+        self.durable_unreadable.resize(len);
         self.eio_read.resize(len);
         self.eio_write.resize(len);
         self.damaged.resize(len);
@@ -1177,6 +1214,7 @@ impl FileImage {
     /// The sector's latent-fault and damage marks become its durable ones.
     fn commit_marks(&mut self, index: usize) {
         copy_bit(&self.faults, &mut self.durable_faults, index);
+        copy_bit(&self.unreadable, &mut self.durable_unreadable, index);
         copy_bit(&self.damaged, &mut self.durable_damaged, index);
     }
 
@@ -1187,6 +1225,7 @@ impl FileImage {
         let index = as_index(sector);
         if weight(sector) > 0.0 {
             copy_bit(&self.durable_faults, &mut self.faults, index);
+            copy_bit(&self.durable_unreadable, &mut self.unreadable, index);
             copy_bit(&self.durable_damaged, &mut self.damaged, index);
         } else {
             self.commit_marks(index);
@@ -1669,6 +1708,27 @@ mod tests {
             .map(|(a, b)| (a ^ b).count_ones())
             .sum();
         assert_eq!(flipped, 1, "one bit, as a latent sector fault");
+    }
+
+    #[test]
+    fn a_latent_sector_error_stays_until_the_sector_is_written() {
+        seeded(5);
+        let config = StorageConfiguration::fast_local();
+        let mut image = image(0);
+        image.write(0, &vec![0x11; 2 * SECTOR_SIZE]);
+        image.sync(&config, &always_eligible);
+        image.make_unreadable(1);
+        assert!(image.unreadable_in(1..2) && image.unreadable_in(0..2));
+        assert!(!image.unreadable_in(0..1), "only the planted sector fails");
+        // A crash keeps it: the medium lost the sector, not the cache.
+        image.crash("f", &config, false, &always_eligible);
+        assert!(image.unreadable_in(1..2), "a restart reads the same error");
+        // A write remaps it, and that heal is durable once synced.
+        image.write(SECTOR_SIZE as u64, &vec![0x22; SECTOR_SIZE]);
+        assert!(!image.unreadable_in(1..2));
+        image.sync(&config, &always_eligible);
+        image.crash("f", &config, false, &always_eligible);
+        assert!(!image.unreadable_in(1..2), "the remap survives a crash");
     }
 
     #[test]

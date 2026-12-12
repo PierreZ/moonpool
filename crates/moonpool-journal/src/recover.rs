@@ -119,6 +119,8 @@ pub(crate) struct Hints {
     /// after.
     later: Vec<u64>,
     tag: u32,
+    /// Offsets in the hint file the medium failed to read.
+    unreadable: Vec<std::ops::Range<u64>>,
 }
 
 impl Hints {
@@ -143,7 +145,31 @@ impl Hints {
             bytes,
             later,
             tag,
+            unreadable: Vec::new(),
         }
+    }
+
+    /// Mark `ranges` (offsets in `bytes`) as bytes the medium failed to
+    /// read: their slots are [`Slot::Unreadable`], never "never written".
+    fn with_unreadable(mut self, ranges: &[std::ops::Range<usize>]) -> Self {
+        self.unreadable = ranges
+            .iter()
+            .map(|range| self.base + u64_of(range.start)..self.base + u64_of(range.end))
+            .collect();
+        self
+    }
+
+    /// Whether any byte at `from` or later is one the medium failed to
+    /// read: a record of a later batch may hide there.
+    fn unreadable_from(&self, from: u64) -> bool {
+        self.unreadable.iter().any(|range| range.end > from)
+    }
+
+    /// Whether any byte of `range` is one the medium failed to read.
+    fn unreadable_in(&self, range: std::ops::Range<u64>) -> bool {
+        self.unreadable
+            .iter()
+            .any(|bad| bad.start < range.end && range.start < bad.end)
     }
 
     /// The offset in the hint file past the last slot held.
@@ -158,6 +184,10 @@ impl Hints {
         let at = usize_of(at);
         if at + RECORD_SIZE > self.bytes.len() {
             return Slot::Zero;
+        }
+        let file_at = self.base + u64_of(at);
+        if self.unreadable_in(file_at..file_at + RECORD_U64) {
+            return Slot::Unreadable;
         }
         Hint::decode(&self.bytes[at..at + RECORD_SIZE], self.tag)
     }
@@ -358,8 +388,8 @@ pub(crate) async fn scan<F: LocalStorageFile>(
         Some(fence) => fence.hint_end.min(hint.size_in_blocks().await? * BLOCK_U64),
         None => hint.size_in_blocks().await? * BLOCK_U64,
     };
-    let bytes = read_bytes(hint, 0, usize_of(hint_len)).await?.to_vec();
-    let hints = Hints::new(bytes, context.tag);
+    let read = read_bytes(hint, 0, usize_of(hint_len)).await?;
+    let hints = Hints::new(read.to_vec(), context.tag).with_unreadable(read.unreadable());
 
     let mut out = FileScan::default();
     let mut batch = first_batch;
@@ -379,10 +409,15 @@ pub(crate) async fn scan<F: LocalStorageFile>(
         let Some(count) = count else {
             // Nothing names this batch: the end of the log, unless something
             // proves it was written.
-            if fence.is_some() || hints.later_than(hint_off, batch) {
+            if fence.is_some()
+                || hints.later_than(hint_off, batch)
+                || hints.unreadable_from(hint_off)
+            {
                 // A later batch exists, or the next pair's header says this
                 // one is here: its first hint and its first entry are both
-                // damaged.
+                // damaged. Or the medium failed to read a hint here or past
+                // here: a crash leaves no such thing, and the record that
+                // names this batch, or a later one, may be there.
                 return Err(OpenError::DoubleFault { batch, index: 0 });
             }
             if context.high_water >= batch {
@@ -399,7 +434,10 @@ pub(crate) async fn scan<F: LocalStorageFile>(
                 Slot::Valid(hint) if hint.ident.batch == batch)
         });
         let tail = fence.is_none() && !hints.later_than(next_hint_off, batch);
-        let witnessed = proven || !tail || context.high_water >= batch;
+        // A hint the medium failed to read may have been written: only a
+        // record a crash can explain lets the scan drop the tail batch.
+        let hidden = hints.unreadable_from(hint_off);
+        let witnessed = proven || !tail || hidden || context.high_water >= batch;
 
         let Slots {
             mut writes,
