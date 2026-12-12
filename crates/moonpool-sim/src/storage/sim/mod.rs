@@ -11,7 +11,7 @@ mod shards;
 mod state;
 
 pub use engine::StorageEngine;
-pub(crate) use engine::{StorageActions, StorageCompletion};
+pub(crate) use engine::{Reprice, StorageActions, StorageCompletion};
 pub use event::{OperationId, StorageEvent};
 pub(crate) use state::NamespaceOp;
 pub use state::{DiskDegradationState, DiskEpisodeKind, FileId, HandleId};

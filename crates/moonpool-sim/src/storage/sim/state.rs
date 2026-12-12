@@ -140,6 +140,39 @@ impl PendingOpType {
     }
 }
 
+/// One operation's place in its disk's queue, as `StorageEngine::enqueue` priced it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Queued {
+    /// The process whose disk serves it.
+    pub(crate) owner_ip: IpAddr,
+    /// When it was issued, on the issuing process's clock.
+    pub(crate) issued: Duration,
+    /// The end of the stall it waited for (`issued` when none).
+    pub(crate) stall_end: Duration,
+    /// When the disk starts (or started) serving it.
+    pub(crate) start: Duration,
+    /// How long it occupies a healthy disk.
+    pub(crate) service: Duration,
+    /// Its latency after its service on a healthy disk.
+    pub(crate) base: Duration,
+    /// The disk slowness it is priced at.
+    pub(crate) slow: u32,
+    /// When it completes.
+    pub(crate) at: Duration,
+    /// It left the in-flight set (a cancel, a crash) before the disk
+    /// finished serving it: it still holds the disk, but nothing waits for
+    /// its completion.
+    pub(crate) gone: bool,
+}
+
+impl Queued {
+    /// When the disk finishes serving it.
+    pub(crate) fn done(&self) -> Duration {
+        self.start
+            .saturating_add(self.service.saturating_mul(self.slow))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PendingStorageOp {
     pub(crate) handle_id: HandleId,
@@ -338,6 +371,11 @@ pub(crate) struct StorageState {
     /// [`Slowness`](crate::Slowness)): every latency of that disk is
     /// multiplied by it. A process absent here is healthy (factor 1).
     pub(crate) slow_factors: BTreeMap<IpAddr, u32>,
+    /// Each operation the disk still serves (in flight, or gone with its
+    /// service not finished) and its place in its disk's queue, so a disk
+    /// that gets faster can replay the queue
+    /// (`StorageEngine::set_slow_factor`).
+    pub(crate) queued: BTreeMap<OperationId, Queued>,
     /// Per-process disk size limits (see [`DiskCapacity`]). A process absent
     /// here has a disk with no limit.
     pub(crate) capacities: BTreeMap<IpAddr, DiskCapacity>,
@@ -365,6 +403,7 @@ impl StorageState {
             clock: Duration::ZERO,
             activity: BTreeMap::new(),
             slow_factors: BTreeMap::new(),
+            queued: BTreeMap::new(),
             capacities: BTreeMap::new(),
             eligibility: EligibilitySlot::default(),
             focus: BTreeMap::new(),

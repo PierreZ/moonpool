@@ -114,7 +114,7 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 | `network` | `2..=20` | Network latency factor range. |
 | `kinds` | `GrayKinds::ALL` | `cpu`, `disk`, `network` flags. `Swarm` masks each per seed. |
 
-`SimContext::slowness(ip)` and `FaultContext::slowness(ip)` return the current `Slowness { cpu, disk, network }`. `Slowness::HEALTHY` is all ones.
+`SimContext::slowness(ip)` and `FaultContext::slowness(ip)` return the current `Slowness { cpu, disk, network }`. `Slowness::HEALTHY` is all ones. When a disk factor goes down, the operations already queued on that disk drain at the new factor from that moment.
 
 ## CPU Model
 

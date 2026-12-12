@@ -300,8 +300,26 @@ impl SimInner {
     /// Make every machine healthy again (recovery mode).
     pub(crate) fn clear_slowness(&mut self) {
         self.cpu.slow.clear();
-        self.storage.clear_slow_factors();
+        let reprices = self.storage.clear_slow_factors(self.scheduler.now());
+        self.reprice_storage(&reprices);
         self.network.clear_slow_factors();
+    }
+
+    /// Move the completions of the disk operations that a faster disk
+    /// serves sooner (see `StorageEngine::set_slow_factor`).
+    fn reprice_storage(&mut self, reprices: &[crate::storage::sim::Reprice]) {
+        if reprices.is_empty() {
+            return;
+        }
+        let moved = reprices
+            .iter()
+            .filter_map(|&(operation_id, at)| {
+                self.storage_schedules
+                    .get(&operation_id)
+                    .map(|&schedule_id| (schedule_id, at))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        self.scheduler.retime(|id, _| moved.get(&id).copied());
     }
 
     /// The wakes deferred under `id`.
@@ -448,7 +466,9 @@ impl SimWorld {
         } else {
             inner.cpu.slow.insert(ip, slowness.cpu);
         }
-        inner.storage.set_slow_factor(ip, slowness.disk);
+        let now = inner.scheduler.now();
+        let reprices = inner.storage.set_slow_factor(ip, slowness.disk, now);
+        inner.reprice_storage(&reprices);
         inner.network.set_slow_factor(ip, slowness.network);
     }
 
