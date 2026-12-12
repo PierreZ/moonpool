@@ -9,20 +9,27 @@
 //!
 //! # The book
 //!
-//! Each declaring process (or the driver, for a workload) keeps its latest
-//! view of a shard. A view is `current`, plus `next` while a move is in
+//! Each declarer keeps its latest view of a shard. A declarer is the
+//! declaring process (or the driver, for a workload), and, when the
+//! declaration names one with `by`, one declarer inside that process. A view is `current`, plus `next` while a move is in
 //! flight. The shard requires every replication of every view not yet
 //! superseded. A view is superseded when:
 //!
-//! - its declarer declares the shard again;
-//! - a later declaration resolves its move: a `current` equal to its `next`
-//!   (the move is done, and stable views of its old `current` go too) or
-//!   to its `current` (the move is aborted);
+//! - its declarer declares the shard again (when its view was a move and
+//!   the new `current` is the old `current` with another `next`, the move
+//!   is aborted);
+//! - a later declaration of any declarer has a `current` equal to its
+//!   `next`: the move is done, and stable views of its old `current` go
+//!   too;
 //! - a later declaration says the shard is gone (`shard!(name)`).
 //!
-//! A stale view of an old replication stays until its declarer declares
-//! again, so it only makes the shard stricter. A process that dies mid-move
-//! leaves the shard moving until a replica declares it again.
+//! Only the declarer of a move aborts it. Another declarer that declares the
+//! old `current` may hold a stale view: it does not know of the move, and
+//! the move's `next` can still take effect. Its view joins the book, and the
+//! move stays. So a stale view of an old replication only makes the shard
+//! stricter, until its declarer declares again. A process that dies mid-move
+//! leaves the shard moving until it declares again or a replica declares the
+//! move's `next` as `current`.
 //!
 //! # The gate
 //!
@@ -308,6 +315,8 @@ pub struct ShardEvent {
     pub name: String,
     /// The declaring process's IP, or `None` for the driver or a workload.
     pub process: Option<String>,
+    /// The declarer inside the process, when the declaration names one.
+    pub by: Option<String>,
     /// The call site, `file:line`.
     pub site: &'static str,
     /// The replication declared now, or `None` for a shard that is gone.
@@ -321,6 +330,8 @@ pub struct ShardEvent {
 pub struct ShardView {
     /// The declaring process's IP, or `None` for the driver or a workload.
     pub process: Option<String>,
+    /// The declarer inside the process, when the declaration names one.
+    pub by: Option<String>,
     /// The call site of the declaration.
     pub site: &'static str,
     /// The replication declared now.
@@ -506,6 +517,7 @@ impl Book {
 #[derive(Debug, Clone)]
 struct View {
     declarer: Option<IpAddr>,
+    by: Option<String>,
     site: &'static str,
     current: Replication,
     next: Option<Replication>,
@@ -591,6 +603,7 @@ impl ShardBook {
             at,
             name: declaration.name.clone(),
             process: declarer.map(|ip| ip.to_string()),
+            by: declaration.by.clone(),
             site: declaration.site,
             current: resolved_current.clone(),
             next: resolved_next.clone(),
@@ -600,7 +613,9 @@ impl ShardBook {
             current,
             next,
             site,
+            by,
         } = declaration;
+        let mine = |view: &View| view.declarer == declarer && view.by == by;
         let Some(current) = current else {
             let views = book.shards.remove(&name).unwrap_or_default();
             for view in views.iter().filter(|view| view.next.is_some()) {
@@ -621,7 +636,7 @@ impl ShardBook {
         let views = book.shards.entry(name).or_default();
         let previous = views
             .iter()
-            .find(|view| view.declarer == declarer)
+            .find(|view| mine(view))
             .and_then(|view| view.next.clone().map(|next| (view.current.clone(), next)));
         let mut ended: Vec<&'static str> = Vec::new();
         let mut done_from: Vec<Replication> = Vec::new();
@@ -635,14 +650,14 @@ impl ShardBook {
                     ended.push(view.site);
                     continue;
                 }
-                if view.current == current && next.as_ref() != Some(view_next) {
+                if mine(&view) && view.current == current && next.as_ref() != Some(view_next) {
                     book.counts.moves_aborted += 1;
                     crate::assert_reachable!("shard: a move is aborted");
                     ended.push(view.site);
                     continue;
                 }
             }
-            if view.declarer == declarer {
+            if mine(&view) {
                 continue;
             }
             kept.push(view);
@@ -655,6 +670,7 @@ impl ShardBook {
             .is_some_and(|next| previous.as_ref().is_none_or(|(_, before)| before != next));
         kept.push(View {
             declarer,
+            by,
             site,
             current,
             next,
@@ -664,21 +680,7 @@ impl ShardBook {
             end_move(book, site);
         }
         if starts_move {
-            book.counts.moves_started += 1;
-            crate::assert_reachable!("shard: a move starts");
-            if book.config.aim.is_some() && !book.sites.contains_key(site) {
-                let active = activate();
-                book.sites.insert(
-                    site,
-                    Site {
-                        active,
-                        landed: false,
-                    },
-                );
-            }
-            if let Some(state) = book.sites.get_mut(site) {
-                state.landed = false;
-            }
+            start_move(book, site, activate);
         }
     }
 
@@ -903,6 +905,26 @@ impl ShardBook {
 }
 
 /// The book's sites: at a move's end, the aim's per-site assertion.
+/// A declaration at `site` starts a move: count it, and draw the site's aim
+/// activation with `activate` the first time.
+fn start_move(book: &mut Book, site: &'static str, activate: impl FnOnce() -> bool) {
+    book.counts.moves_started += 1;
+    crate::assert_reachable!("shard: a move starts");
+    if book.config.aim.is_some() && !book.sites.contains_key(site) {
+        let active = activate();
+        book.sites.insert(
+            site,
+            Site {
+                active,
+                landed: false,
+            },
+        );
+    }
+    if let Some(state) = book.sites.get_mut(site) {
+        state.landed = false;
+    }
+}
+
 fn end_move(book: &mut Book, site: &'static str) {
     if book.config.aim.is_none() {
         return;
@@ -925,6 +947,7 @@ fn state_of(book: &Book, name: &str, views: &[View]) -> ShardState {
             .iter()
             .map(|view| ShardView {
                 process: view.declarer.map(|ip| ip.to_string()),
+                by: view.by.clone(),
                 site: view.site,
                 current: book.resolved_replication(view.current.clone()),
                 next: view
@@ -1342,6 +1365,7 @@ mod tests {
             current,
             next,
             site,
+            by: None,
         }
     }
 
@@ -1432,6 +1456,94 @@ mod tests {
         );
         assert_eq!(requirements(&book)[0].1, vec![r1]);
         assert_eq!(book.snapshot().counts.moves_aborted, 1);
+    }
+
+    #[test]
+    fn another_declarer_of_the_old_current_does_not_abort_a_move() {
+        let book = ShardBook::new(ShardFaults::default());
+        let r1 = r(&["10.0.0.1", "10.0.0.2", "10.0.0.3"]);
+        let r2 = r(&["10.0.0.4", "10.0.0.5", "10.0.0.6"]);
+        let leader = Some(ip("10.0.0.1"));
+        let follower = Some(ip("10.0.0.2"));
+        book.declare(
+            leader,
+            Duration::ZERO,
+            declaration("s", Some(r1.clone()), Some(r2.clone()), "s:2"),
+            || true,
+        );
+        // A stale declarer still believes in `r1` with no move: `r2` can
+        // still take effect, so the move stays and the book needs both.
+        book.declare(
+            follower,
+            Duration::ZERO,
+            declaration("s", Some(r1.clone()), None, "s:3"),
+            || true,
+        );
+        let state = book.snapshot().shards.remove("s").expect("declared");
+        assert!(state.is_moving());
+        assert_eq!(requirements(&book)[0].1, vec![r1.clone(), r2.clone()]);
+        assert_eq!(book.snapshot().counts.moves_aborted, 0);
+        // A stale declarer with another move does not abort it either.
+        let r3 = r(&["10.0.0.7", "10.0.0.8", "10.0.0.9"]);
+        book.declare(
+            follower,
+            Duration::ZERO,
+            declaration("s", Some(r1.clone()), Some(r3.clone()), "s:2"),
+            || true,
+        );
+        assert_eq!(requirements(&book)[0].1, vec![r1.clone(), r2, r3]);
+        assert_eq!(book.snapshot().counts.moves_aborted, 0);
+        // The declarer of the move aborts it.
+        book.declare(
+            leader,
+            Duration::ZERO,
+            declaration("s", Some(r1.clone()), None, "s:3"),
+            || true,
+        );
+        assert_eq!(book.snapshot().counts.moves_aborted, 1);
+    }
+
+    #[test]
+    fn declarers_inside_one_process_keep_their_own_views() {
+        let book = ShardBook::new(ShardFaults::default());
+        let r1 = r(&["10.0.0.1:1", "10.0.0.1:2", "10.0.0.1:3"]);
+        let r2 = r(&["10.0.0.1:2", "10.0.0.1:3", "10.0.0.1:4"]);
+        let process = Some(ip("10.0.0.1"));
+        let by = |declaration: Declaration, key: &str| Declaration {
+            by: Some(key.to_string()),
+            ..declaration
+        };
+        book.declare(
+            process,
+            Duration::ZERO,
+            by(
+                declaration("s", Some(r1.clone()), Some(r2.clone()), "s:2"),
+                "node 1",
+            ),
+            || true,
+        );
+        // Another node of the same process still leads on `r1`: its view
+        // joins the book, and neither replaces nor aborts the move.
+        book.declare(
+            process,
+            Duration::ZERO,
+            by(declaration("s", Some(r1.clone()), None, "s:3"), "node 2"),
+            || true,
+        );
+        let state = book.snapshot().shards.remove("s").expect("declared");
+        assert!(state.is_moving());
+        assert_eq!(state.views.len(), 2);
+        assert_eq!(book.snapshot().counts.moves_aborted, 0);
+        // The move ends when any declarer declares its target.
+        book.declare(
+            process,
+            Duration::ZERO,
+            by(declaration("s", Some(r2.clone()), None, "s:3"), "node 3"),
+            || true,
+        );
+        let state = book.snapshot().shards.remove("s").expect("declared");
+        assert!(!state.is_moving());
+        assert_eq!(book.snapshot().counts.moves_done, 1);
     }
 
     #[test]

@@ -406,6 +406,9 @@ macro_rules! hint {
 /// shard!("journal/orders", current = r1, next = r2.clone());   // moving
 /// shard!("journal/orders", current = r2);                      // move done
 /// shard!("journal/orders");                                    // gone
+/// // One declarer among several in this process: its view is its own.
+/// # let r3 = Replication::tolerates(vec![Replica::new("10.0.1.3")], 0, 0);
+/// shard!("journal/orders", by = "node 2", current = r3);
 /// ```
 ///
 /// Outside a simulation the arguments are not evaluated.
@@ -413,18 +416,47 @@ macro_rules! hint {
 macro_rules! shard {
     ($name:expr $(,)?) => {
         if $crate::shard::is_active() {
-            $crate::shard::declare_at($name, None, None, concat!(file!(), ":", line!()));
+            $crate::shard::declare_at($name, None, None, None, concat!(file!(), ":", line!()));
         }
     };
     ($name:expr, current = $current:expr $(,)?) => {
         if $crate::shard::is_active() {
-            $crate::shard::declare_at($name, Some($current), None, concat!(file!(), ":", line!()));
+            $crate::shard::declare_at(
+                $name,
+                None,
+                Some($current),
+                None,
+                concat!(file!(), ":", line!()),
+            );
         }
     };
     ($name:expr, current = $current:expr, next = $next:expr $(,)?) => {
         if $crate::shard::is_active() {
             $crate::shard::declare_at(
                 $name,
+                None,
+                Some($current),
+                Some($next),
+                concat!(file!(), ":", line!()),
+            );
+        }
+    };
+    ($name:expr, by = $by:expr, current = $current:expr $(,)?) => {
+        if $crate::shard::is_active() {
+            $crate::shard::declare_at(
+                $name,
+                Some(::std::string::ToString::to_string(&$by)),
+                Some($current),
+                None,
+                concat!(file!(), ":", line!()),
+            );
+        }
+    };
+    ($name:expr, by = $by:expr, current = $current:expr, next = $next:expr $(,)?) => {
+        if $crate::shard::is_active() {
+            $crate::shard::declare_at(
+                $name,
+                Some(::std::string::ToString::to_string(&$by)),
                 Some($current),
                 Some($next),
                 concat!(file!(), ":", line!()),

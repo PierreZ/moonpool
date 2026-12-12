@@ -30,7 +30,10 @@
 //!
 //! Several replicas may declare one shard, and a stale replica may declare an
 //! old view. The simulator keeps every replication not yet superseded and
-//! requires all of them, so a stale view only makes the shard stricter.
+//! requires all of them, so a stale view only makes the shard stricter. A
+//! view belongs to its declarer: the calling process, or, with `by = key`,
+//! one declarer inside it (`shard!(name, by = key, current = r1)`). Only
+//! the declarer of a move aborts it.
 //!
 //! Like [`hint!`](crate::hint!), a declaration is **inert** outside a
 //! simulation: no sink is installed, the arguments are not evaluated, and
@@ -311,6 +314,11 @@ pub struct Declaration {
     pub next: Option<Replication>,
     /// The call site, `file:line`.
     pub site: &'static str,
+    /// Who declares inside the calling process, or `None` for the process
+    /// as a whole. A process that runs several replicas that each keep
+    /// their own view (several Paxos nodes, say) names each one, so that
+    /// one replica's stale view does not replace another's.
+    pub by: Option<String>,
 }
 
 /// The simulator's side of the shards, installed per thread for a run.
@@ -346,10 +354,12 @@ pub fn is_active() -> bool {
     SINK.with(|slot| slot.borrow().is_some())
 }
 
-/// Declare `name` at `site`. Use [`shard!`](crate::shard!), which names the
-/// site and skips the call outside a simulation.
+/// Declare `name` at `site`, by `by` inside the calling process. Use
+/// [`shard!`](crate::shard!), which names the site and skips the call
+/// outside a simulation.
 pub fn declare_at(
     name: impl Into<String>,
+    by: Option<String>,
     current: Option<Replication>,
     next: Option<Replication>,
     site: &'static str,
@@ -361,6 +371,7 @@ pub fn declare_at(
                 current,
                 next,
                 site,
+                by,
             });
         }
     });
