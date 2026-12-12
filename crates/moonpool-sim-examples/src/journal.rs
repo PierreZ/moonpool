@@ -91,7 +91,7 @@
 //! so it survives the reboots that the node's memory does not.
 
 use std::collections::BTreeMap;
-use std::ops::Range;
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -157,7 +157,7 @@ type Positions = Vec<(u64, Value)>;
 #[derive(Clone, Default)]
 pub(crate) struct Pending {
     pub(crate) puts: Vec<(u64, Value)>,
-    pub(crate) clears: Vec<Range<u64>>,
+    pub(crate) clears: Vec<RangeInclusive<u64>>,
     pub(crate) floor: Option<u64>,
     pub(crate) meta: Option<Vec<u8>>,
     /// What a repair batch clears that nothing acknowledged: an entry
@@ -185,7 +185,12 @@ impl Pending {
             batch.put(*position, *id, payload.clone());
         }
         for range in &self.clears {
-            batch.clear(range.clone());
+            // A clear to the last position takes either form of range.
+            if *range.end() == u64::MAX && range.start() % 2 == 0 {
+                batch.clear(*range.start()..);
+            } else {
+                batch.clear(range.clone());
+            }
         }
         if let Some(floor) = self.floor {
             batch.truncate_prefix(floor);
@@ -336,7 +341,8 @@ impl LedgerState {
         for (position, _) in &pending.puts {
             before.insert(*position, self.acked.get(position).cloned());
         }
-        for range in &pending.clears {
+        for range in pending.clears.iter().filter(|r| !r.is_empty()) {
+            // `BTreeMap::range` panics on an empty inclusive range.
             for (position, value) in self.acked.range(range.clone()) {
                 before.insert(*position, Some(value.clone()));
             }
@@ -352,6 +358,9 @@ impl LedgerState {
             self.acked.insert(position, value);
         }
         for range in pending.clears {
+            if range.contains(&u64::MAX) && self.acked.contains_key(&u64::MAX) {
+                assert_reachable!("journal edge: a clear removes a put at u64::MAX");
+            }
             self.acked.retain(|p, _| !range.contains(p));
         }
         if let Some(floor) = pending.floor {
@@ -1028,7 +1037,7 @@ async fn repair(
     // The metainfo records the repair batch: it is witnessed.
     let pending = Pending {
         puts: rewrite,
-        clears: cleared.iter().map(|(p, _)| *p..*p + 1).collect(),
+        clears: cleared.iter().map(|(p, _)| *p..=*p).collect(),
         floor: None,
         meta: Some(journal.meta().to_vec()),
         cleared,
@@ -1276,7 +1285,7 @@ fn draw(ctx: &SimContext, floor: u64, version: u64) -> Pending {
             let start = floor + random.random_range(0..WINDOW);
             pending
                 .clears
-                .push(start..start + random.random_range(1..8));
+                .push(start..=start + random.random_range(0..7));
         }
         1 => pending.floor = Some(floor + random.random_range(1..12)),
         2 => pending.meta = Some(format!("term={version}").into_bytes()),

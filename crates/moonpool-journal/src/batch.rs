@@ -1,6 +1,24 @@
 //! A batch: what one commit makes durable together, whole or not at all.
 
+use std::ops::{Bound, RangeBounds};
+
 use crate::format::Id;
+
+/// The first and the last position of `range`, or `None` when it holds
+/// none.
+fn inclusive(range: &impl RangeBounds<u64>) -> Option<(u64, u64)> {
+    let start = match range.start_bound() {
+        Bound::Included(&start) => start,
+        Bound::Excluded(&start) => start.checked_add(1)?,
+        Bound::Unbounded => 0,
+    };
+    let last = match range.end_bound() {
+        Bound::Included(&last) => last,
+        Bound::Excluded(&end) => end.checked_sub(1)?,
+        Bound::Unbounded => u64::MAX,
+    };
+    (start <= last).then_some((start, last))
+}
 
 /// One write a batch carries, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,10 +33,9 @@ pub(crate) enum Write {
         /// caller's put, whose CRC is computed from its bytes.
         carried_crc: Option<u32>,
     },
-    Clear {
-        start: u64,
-        end: u64,
-    },
+    /// A tombstone for `start..=last`: inclusive, so it can reach
+    /// `u64::MAX`.
+    Clear { start: u64, last: u64 },
 }
 
 /// The writes one [`commit`](crate::Journal::commit) makes durable: entries
@@ -66,14 +83,13 @@ impl Batch {
         });
     }
 
-    /// Remove every entry in `start..end` (a Raft suffix truncation, or a
-    /// caller discarding a damaged entry). An empty range does nothing.
-    pub fn clear(&mut self, range: std::ops::Range<u64>) -> &mut Self {
-        if !range.is_empty() {
-            self.writes.push(Write::Clear {
-                start: range.start,
-                end: range.end,
-            });
+    /// Remove every entry in `range` (a Raft suffix truncation, or a
+    /// caller discarding a damaged entry). Any range: `5..`,
+    /// `5..=u64::MAX` and `..` reach the last position, `u64::MAX`. An
+    /// empty range does nothing.
+    pub fn clear(&mut self, range: impl RangeBounds<u64>) -> &mut Self {
+        if let Some((start, last)) = inclusive(&range) {
+            self.writes.push(Write::Clear { start, last });
         }
         self
     }
