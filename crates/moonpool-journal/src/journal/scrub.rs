@@ -25,10 +25,8 @@ use crate::format::{
 };
 use crate::io::{block_buf, read_bytes, read_from_device, write_blocks_durable};
 use crate::pair::{DATA_COPY, HINT_COPY};
-use crate::recover::{
-    Context, EntryRead, Hints, Resolved, Slots, batch_size, encode_hints, hint_at, read_entry,
-    resolve,
-};
+use crate::recover::{Context, Hints, Resolved, Slots, batch_size, encode_hints, hint_at, resolve};
+use crate::runs::{Want, plan, read_run};
 
 /// Where the scrub goes on: the next batch to check, and where it starts.
 #[derive(Clone, Copy, Debug)]
@@ -399,20 +397,23 @@ impl<P: LocalStorageProvider> Journal<P> {
     }
 }
 
-/// Whether each write's entry reads back whole and matches its identity.
+/// Whether each write's entry reads back whole and matches its identity,
+/// read in runs ([`runs`](crate::runs)).
 async fn entries_intact<F: LocalStorageFile>(
     data: &BlockFile<F>,
     data_len: u64,
     writes: &[Resolved],
     tag: u32,
 ) -> std::io::Result<Vec<bool>> {
+    let wants: Vec<Want> = writes.iter().map(Resolved::want).collect();
     let mut intact = Vec::with_capacity(writes.len());
-    for write in writes {
-        intact.push(matches!(
-            read_entry(data, data_len, write.offset, tag).await?,
-            EntryRead::Intact(header)
-                if header.ident == write.ident && header.crc == write.entry_crc
-        ));
+    for range in plan(&wants) {
+        let run = read_run(data, data_len, &wants[range.clone()]).await?;
+        intact.extend(
+            wants[range]
+                .iter()
+                .map(|want| run.checked(want, tag).is_some()),
+        );
     }
     Ok(intact)
 }

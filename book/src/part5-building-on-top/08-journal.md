@@ -132,6 +132,15 @@ restart without a power loss would read the failed batch as written. Then
 the open reads the hint files pair by pair and rebuilds the keydir. It reads
 an entry only where its hint is damaged, and every entry of the last batch.
 
+Where the journal reads many entries (the last batch at open, `replay`, the
+input of a merge, a scrub), it reads them **in runs**: entries that sit at
+most one block apart are read with one call, up to 1 MiB, and each one is
+then checked in memory, with the same checks as a read of it alone. A
+block the medium fails to read is zero-filled, so only the entries that
+touch it are damaged. Bitcask folds a file the same way, in chunks
+(`fold_file_loop/8`), but reads every entry of the file; here the keydir
+or the hint records say which entries to read.
+
 A batch is **witnessed** when something other than its own damaged parts
 proves it durable: an intact hint of it, a later batch, the fence in the next
 pair's header, or the high-water mark. A crash in a commit can damage only
@@ -191,7 +200,7 @@ Where it follows bitcask (`bitcask:merge/3`, `merge_single_entry/6`,
 
 | bitcask | here |
 |---|---|
-| folds each input file, copies an entry the keydir still points at | walks the keydir for the input pair, reads only what it copies |
+| folds each input file in chunks, copies an entry the keydir still points at | walks the keydir for the input pair, reads only what it copies, in runs |
 | writes into separate merge files beside the writer | one owner: the copies are a batch in the active pair, whole or absent |
 | `prefix` or `full` merge drops tombstones; `partial` forwards them | always the oldest pairs: tombstones are dropped |
 | a file whose fold fails is skipped, CRC errors skipped | a damaged entry is reported and keeps its pair |

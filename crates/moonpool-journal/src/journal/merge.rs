@@ -5,7 +5,9 @@
 //!
 //! Bitcask folds each input file and copies an entry when the keydir still
 //! points at it (`out_of_date/8`); here the keydir already says where each
-//! live position is, so the merge walks it and reads only what it copies.
+//! live position is, so the merge walks it and reads only what it copies,
+//! in runs of entries that sit close together ([`runs`](crate::runs)), where
+//! bitcask reads the whole file in chunks, dead entries too.
 //! Bitcask writes into separate merge files while the writer goes on; here
 //! one owner does both, so the copies are an ordinary batch in the active
 //! pair: whole or absent after a crash, and the chain of pairs stays one
@@ -15,10 +17,13 @@
 //! skipped as bitcask's fold does: it is reported, and its pair stays until
 //! the caller writes the position again or clears it.
 
+use std::ops::Range;
+
 use super::{Journal, entry_footprint};
 use crate::batch::Batch;
-use crate::format::{Id, MAX_BATCH_RECORDS, MAX_OFFSET};
-use crate::{CommitError, Durable, ReadError};
+use crate::format::{BLOCK_U64, Id, MAX_BATCH_RECORDS, MAX_OFFSET};
+use crate::runs::{Run, Want, plan, read_run};
+use crate::{CommitError, Durable};
 use moonpool_core::LocalStorageProvider;
 
 /// What one [`Journal::merge`] call did.
@@ -37,6 +42,42 @@ pub struct Merge {
     pub damaged: Vec<(u64, Id)>,
     /// Only the active pair is left: there is nothing to merge.
     pub done: bool,
+}
+
+/// The length of the prefix of `run` (at least one entry) that
+/// a merge with `entry_bytes` copied so far can still take: entries are taken
+/// while the copied bytes stay under `budget` and `slots` records are free,
+/// as the merge loop checks them.
+fn fits(run: &[Want], entry_bytes: u64, budget: u64, slots: usize) -> usize {
+    let mut bytes = entry_bytes;
+    let mut taken = 0;
+    for want in run {
+        if taken > 0 && (taken >= slots || bytes >= budget) {
+            break;
+        }
+        bytes = bytes.saturating_add(entry_footprint(want.ident.len));
+        taken += 1;
+    }
+    taken
+}
+
+/// The next run of `runs` to read, no further than the merge has room for:
+/// `(entry_bytes, budget, slots)`, as [`fits`] takes them. What is left of a
+/// cut run is the next run.
+fn next_range(
+    runs: &mut [Range<usize>],
+    next_run: &mut usize,
+    wants: &[Want],
+    (entry_bytes, budget, slots): (u64, u64, usize),
+) -> Range<usize> {
+    let planned = runs[*next_run].clone();
+    let end = planned.start + fits(&wants[planned.clone()], entry_bytes, budget, slots);
+    if end < planned.end {
+        runs[*next_run].start = end;
+    } else {
+        *next_run += 1;
+    }
+    planned.start..end
 }
 
 impl<P: LocalStorageProvider> Journal<P> {
@@ -70,49 +111,69 @@ impl<P: LocalStorageProvider> Journal<P> {
         let mut entry_bytes = 0_u64;
         let inputs: Vec<u64> = self.pairs.range(..active).map(|(n, _)| *n).collect();
         'pairs: for number in inputs {
-            let mut live: Vec<(u64, u64, bool, Id)> = self
+            let mut live: Vec<(u64, bool, Want)> = self
                 .keydir
                 .slots
                 .iter()
                 .filter(|(_, at)| at.file == number)
-                .map(|(position, at)| (*position, at.offset, at.damaged, at.ident.id))
+                .map(|(position, at)| (*position, at.damaged, at.want()))
                 .collect();
-            // In file order: the reads go through the data file once.
-            live.sort_unstable_by_key(|(_, offset, _, _)| *offset);
-            for (position, _, damaged, id) in live {
+            // In file order: the reads go through the data file once, in
+            // runs.
+            live.sort_unstable_by_key(|(_, _, want)| want.offset);
+            let wants: Vec<Want> = live
+                .iter()
+                .filter(|(_, damaged, _)| !damaged)
+                .map(|(_, _, want)| *want)
+                .collect();
+            let mut runs = plan(&wants);
+            let mut next_run = 0;
+            let mut run: Option<(Range<usize>, Run)> = None;
+            let mut data_len = None;
+            let mut next_want = 0;
+            for (position, damaged, want) in live {
                 if damaged {
-                    out.damaged.push((position, id));
+                    out.damaged.push((position, want.ident.id));
                     continue;
                 }
                 if batch.len() == MAX_BATCH_RECORDS || (!batch.is_empty() && entry_bytes >= budget)
                 {
                     break 'pairs;
                 }
-                match self.read(position).await {
-                    Ok(entry) => {
-                        let footprint = u32::try_from(entry.payload.len())
-                            .map_or(u64::MAX / 4, entry_footprint);
-                        if entry_bytes.saturating_add(footprint) > MAX_OFFSET / 2 {
-                            break 'pairs;
-                        }
-                        entry_bytes += footprint;
-                        out.copied += 1;
-                        batch.put(position, entry.id, entry.payload);
+                let index = next_want;
+                next_want += 1;
+                if !run
+                    .as_ref()
+                    .is_some_and(|(range, _)| range.contains(&index))
+                {
+                    // Runs cover the wants in order, so the next want
+                    // starts the next run.
+                    let room = (entry_bytes, budget, MAX_BATCH_RECORDS - batch.len());
+                    let range = next_range(&mut runs, &mut next_run, &wants, room);
+                    match self
+                        .read_merge_run(number, &mut data_len, &wants[range.clone()])
+                        .await
+                    {
+                        Ok(bytes) => run = Some((range, bytes)),
+                        Err(error) => return Err(self.read_failed(error)),
                     }
-                    Err(ReadError::Damaged { id, .. }) => {
-                        if let Some(at) = self.keydir.slots.get_mut(&position) {
-                            at.damaged = true;
-                        }
-                        out.damaged.push((position, id));
+                }
+                let payload = run
+                    .as_ref()
+                    .and_then(|(_, bytes)| bytes.checked(&want, self.tag));
+                if let Some((_, payload)) = payload {
+                    let footprint = entry_footprint(want.ident.len);
+                    if entry_bytes.saturating_add(footprint) > MAX_OFFSET / 2 {
+                        break 'pairs;
                     }
-                    Err(ReadError::Io(error)) => {
-                        self.poisoned = true;
-                        return Err(CommitError::Io {
-                            error,
-                            durable: Durable::No,
-                        });
+                    entry_bytes += footprint;
+                    out.copied += 1;
+                    batch.put(position, want.ident.id, payload.to_vec());
+                } else {
+                    if let Some(at) = self.keydir.slots.get_mut(&position) {
+                        at.damaged = true;
                     }
-                    Err(ReadError::Empty { .. }) => {}
+                    out.damaged.push((position, want.ident.id));
                 }
             }
             if !out.damaged.is_empty() {
@@ -137,8 +198,77 @@ impl<P: LocalStorageProvider> Journal<P> {
         Ok(out)
     }
 
+    /// Read one run of pair `number`'s data file. The file's length is
+    /// read once, when the pair's first run is: a pair with nothing to copy
+    /// costs no call.
+    async fn read_merge_run(
+        &self,
+        number: u64,
+        data_len: &mut Option<u64>,
+        wants: &[Want],
+    ) -> std::io::Result<Run> {
+        let data = &self.pairs[&number].data;
+        let len = match *data_len {
+            Some(len) => len,
+            None => *data_len.insert(data.size_in_blocks().await? * BLOCK_U64),
+        };
+        read_run(data, len, wants).await
+    }
+
+    /// A read of the merge input failed before anything was written: the
+    /// journal is poisoned, as for a failed commit.
+    fn read_failed(&mut self, error: std::io::Error) -> CommitError {
+        self.poisoned = true;
+        CommitError::Io {
+            error,
+            durable: Durable::No,
+        }
+    }
+
     /// The number of the active pair.
     pub(super) fn active_pair(&self) -> u64 {
         *self.pairs.keys().next_back().expect("an active pair")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fits;
+    use crate::format::{Ident, Kind, entry_footprint};
+    use crate::runs::Want;
+
+    fn wants(lens: &[u32]) -> Vec<Want> {
+        let mut offset = 4096;
+        lens.iter()
+            .map(|&len| {
+                let want = Want {
+                    offset,
+                    ident: Ident {
+                        kind: Kind::Put,
+                        index: 0,
+                        count: 1,
+                        len,
+                        batch: 1,
+                        position: offset,
+                        id: [0; crate::ID_SIZE],
+                    },
+                    entry_crc: 0,
+                };
+                offset += entry_footprint(len);
+                want
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_run_takes_what_the_budget_and_the_batch_can_take() {
+        let run = wants(&[64; 10]);
+        // Each entry is 128 bytes: the loop takes entries while the copied
+        // bytes stay under the budget, the one that crosses it included.
+        assert_eq!(fits(&run, 0, 300, usize::MAX), 3);
+        assert_eq!(fits(&run, 0, 1 << 20, usize::MAX), 10);
+        assert_eq!(fits(&run, 0, 1 << 20, 4), 4);
+        // At least one entry, even past the budget.
+        assert_eq!(fits(&run, 500, 300, usize::MAX), 1);
     }
 }
