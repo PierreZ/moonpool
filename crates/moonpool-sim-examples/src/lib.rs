@@ -90,6 +90,7 @@ pub mod axum_web;
 pub use moonpool_wasm_demo::dungeon;
 pub mod journal;
 pub mod journal_chain;
+pub mod journal_edges;
 pub mod maze;
 pub mod metrics_service;
 pub mod operator;

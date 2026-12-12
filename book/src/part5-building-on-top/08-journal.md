@@ -386,6 +386,27 @@ its first hint block drops that wide batch in silence: the faulty disk
 fails with "a position returns only its acknowledged value or one in
 flight".
 
+The node also sends the inputs that a careful caller sends rarely or
+never (`journal_edges.rs`). Each seed turns on a random subset of them,
+with a random rate. Some batches the journal takes: two puts at one
+position (the later one wins), a clear of an empty range, from below the
+floor or to `u64::MAX`, a floor at or below the one in force (it never goes
+down), empty metainfo or exactly `META_MAX` bytes of it, a payload larger
+than a file pair, a put 2^40 positions up or at `u64::MAX - 1`. The ledger
+and the oracles judge these like any batch. Other batches the journal
+refuses before it writes anything, each with its exact error: a put below
+the floor, or below the floor its own batch raises (`BelowFloor`),
+`META_MAX + 1` bytes of metainfo (`MetaTooLarge`), and
+`MAX_BATCH_RECORDS + 1` writes (`BatchTooLarge`). After each refusal an
+empty batch commits and nothing changed. A read of a position that holds
+nothing answers `Empty`; a replay of a part, of an empty range or of a
+reversed range returns exactly the acknowledged positions in it; a merge
+or a scrub runs with a budget of zero or of `u64::MAX`; at a boot an open
+under another journal's id never opens the files and a create over the
+journal answers `AlreadyExists`; and the commit after a failed one answers
+`Poisoned`. Each run of the random writer, on both disks, must send every
+one of them.
+
 Then both disks run again with a second writer, `ChainNode`
 (`journal_chain.rs`), which writes a **hash chain**. The block at position
 `p` carries `n = p + 1`, the hash of the chain before it, and a nonce. The

@@ -1010,12 +1010,18 @@ impl<P: LocalStorageProvider> Journal<P> {
     /// (`runs`): entries that sit close together cost one
     /// read, not one each.
     ///
+    /// An empty or reversed range (its start above its end) reads
+    /// nothing.
+    ///
     /// # Errors
     /// An I/O error that is not the medium's.
     pub async fn replay(
         &self,
         range: impl RangeBounds<u64>,
     ) -> Result<Vec<(u64, Result<Entry, ReadError>)>, std::io::Error> {
+        if holds_nothing(&range) {
+            return Ok(Vec::new());
+        }
         let located: Vec<(u64, Located)> = self
             .keydir
             .slots
@@ -1448,6 +1454,20 @@ fn state_of(at: &Located) -> State {
 
 const _: () = assert!(BLOCK.is_multiple_of(RECORD_SIZE));
 
+/// Whether `range` holds no position: its start is above its end, or both
+/// bounds sit on one position and one of them excludes it. A `BTreeMap`
+/// panics on such a range.
+fn holds_nothing(range: &impl RangeBounds<u64>) -> bool {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    match (range.start_bound(), range.end_bound()) {
+        (Unbounded, _) | (_, Unbounded) => false,
+        (Included(start), Included(end)) => start > end,
+        (Included(start) | Excluded(start), Excluded(end)) | (Excluded(start), Included(end)) => {
+            start >= end
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ancestors_of;
@@ -1457,5 +1477,19 @@ mod tests {
         assert_eq!(ancestors_of("wal"), vec!["."]);
         assert_eq!(ancestors_of("a/b/c"), vec![".", "a", "a/b"]);
         assert_eq!(ancestors_of("/a/b"), vec!["/", "/a"]);
+    }
+
+    #[test]
+    fn an_empty_or_reversed_range_holds_nothing() {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        assert!(super::holds_nothing(&(5..5)));
+        assert!(super::holds_nothing(&(Included(6), Excluded(5))));
+        assert!(super::holds_nothing(&(Included(6), Included(5))));
+        assert!(super::holds_nothing(&(Excluded(5), Excluded(5))));
+        assert!(super::holds_nothing(&(Excluded(5), Included(5))));
+        assert!(!super::holds_nothing(&(5..6)));
+        assert!(!super::holds_nothing(&(5..=5)));
+        assert!(!super::holds_nothing(&(Excluded(5), Unbounded)));
+        assert!(!super::holds_nothing(&(..)));
     }
 }

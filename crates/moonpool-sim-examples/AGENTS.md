@@ -15,7 +15,7 @@ racing, the attrition preset, the binaries' report-and-exit) lives in
 | `axum_web/` | an unmodified axum/hyper HTTP/1 service over simulated TCP; the two small adapters it needs (`hyper_io.rs`, `tower_adapter.rs`) live in the example. hyper is not deterministic: example only, not a supported integration |
 | `metrics_service.rs` | application metrics through `.metrics_factory()` / `.metric()` |
 | `topology.rs` | failure domains with `.cluster(LocalityConfig, ..)` and machine-scoped attrition |
-| `journal.rs` | a storage engine (`moonpool-journal`) on the simulated disk under crash attrition and `Chaos::Storage(Random)` with a `storage_fault_mask`, with a ledger in the `StateHandle` that outlives reboots; two runs, a faulty disk (damage must be reported) and an honest disk (no damage may be reported); `journal_chain.rs` runs the same node with a hash-chain writer on both disks |
+| `journal.rs` | a storage engine (`moonpool-journal`) on the simulated disk under crash attrition and `Chaos::Storage(Random)` with a `storage_fault_mask`, with a ledger in the `StateHandle` that outlives reboots; two runs, a faulty disk (damage must be reported) and an honest disk (no damage may be reported); `journal_chain.rs` runs the same node with a hash-chain writer on both disks; `journal_edges.rs` holds the edge inputs (refused batches, odd floors, metainfo, positions, reads and budgets) that each run of the random writer must send |
 
 ## Adding an example
 
