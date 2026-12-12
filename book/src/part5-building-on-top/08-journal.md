@@ -212,10 +212,14 @@ A copy keeps the payload CRC of its original entry. The merge checks the
 entry when it reads it; the commit computes the CRC of the bytes it is
 about to write and refuses the batch when they differ from the carried
 one (`CommitError::CopyChanged`), so a bit that flips in memory between
-the read and the write never gets a fresh, valid checksum. Nothing is
-written, the originals stay live and the journal stays usable: merge
-again. The carried value is the one the copy's header holds, so a flip
-after that check is found by the next read of the copy.
+the read and the write never gets a fresh, valid checksum. Nothing of the
+batch is written (a roll before it may have started a new, empty pair),
+the originals stay live and the journal stays usable: the next merge goes
+on from the same cursor. The carried value is the one the copy's header
+holds, so a flip after that check, in the buffer the disk gets, is found
+by the next read of the copy. That window is detected, not closed: the
+same commit lets the original's pair go, so the copy reads as damaged and
+comes back from a peer.
 
 Where it follows bitcask (`bitcask:merge/3`, `merge_files/1`,
 `merge_single_entry/6`, `out_of_date/8`, `inner_merge_write/6` at

@@ -1153,23 +1153,24 @@ impl<P: LocalStorageProvider> Journal<P> {
                 self.poisoned = false;
                 Ok(())
             }
-            Err(error) if CopyChanged::position_in(&error).is_some() => {
-                // Refused while the batch was encoded, before its first
-                // write: memory still matches the disk, and the originals
-                // stay live.
-                self.poisoned = false;
-                Err(CommitError::CopyChanged {
-                    position: CopyChanged::position_in(&error).unwrap_or_default(),
-                })
-            }
-            Err(error) => Err(CommitError::Io {
-                error,
-                durable: if issued {
-                    Durable::Unknown
-                } else {
-                    Durable::No
-                },
-            }),
+            Err(error) => match CopyChanged::position_in(&error) {
+                Some(position) => {
+                    // Refused while the batch was encoded, before its first
+                    // write (a roll before it may have started a new, empty
+                    // pair, which memory records): memory still matches the
+                    // disk, and the originals stay live.
+                    self.poisoned = false;
+                    Err(CommitError::CopyChanged { position })
+                }
+                None => Err(CommitError::Io {
+                    error,
+                    durable: if issued {
+                        Durable::Unknown
+                    } else {
+                        Durable::No
+                    },
+                }),
+            },
         }
     }
 
@@ -1361,9 +1362,7 @@ impl<P: LocalStorageProvider> Journal<P> {
         }
         Ok(())
     }
-}
 
-impl<P: LocalStorageProvider> Journal<P> {
     /// Encode one entry, header then payload, at the start of `buf`, and
     /// return its header CRC. The payload CRC is taken from the bytes in
     /// `buf`, the ones the disk gets. A merge copy carries the CRC its

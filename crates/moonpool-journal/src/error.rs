@@ -152,9 +152,10 @@ pub enum CommitError {
     /// A [`merge`](crate::Journal::merge) refused to write a copy: its
     /// bytes no longer match the payload CRC of the original entry, read
     /// and checked a moment before, so they changed in memory. Nothing of
-    /// the batch was written, the originals stay live and the journal is
-    /// not poisoned: merge again. Memory that flips bits is worth a look.
-    #[error("the merge copy of position {position} changed in memory; nothing was written")]
+    /// the batch was written (a roll before it may have started a new,
+    /// empty pair), the originals stay live and the journal is not
+    /// poisoned: merge again. Memory that flips bits is worth a look.
+    #[error("the merge copy of position {position} changed in memory; the batch was not written")]
     CopyChanged {
         /// The position of the copy.
         position: u64,

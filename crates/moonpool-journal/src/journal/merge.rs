@@ -42,7 +42,9 @@
 //! a valid checksum. Here the commit computes the CRC of the bytes it is
 //! about to write and refuses the batch when it differs from the carried
 //! one ([`CommitError::CopyChanged`]); the header then holds the carried
-//! value, so a flip after that check is found by the next read.
+//! value, so a flip after that check is found by the next read. That last
+//! window is detected, not closed: the same commit lets the original's
+//! pair go, so such a copy reads as damaged and comes back from a peer.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -236,8 +238,9 @@ impl<P: LocalStorageProvider> Journal<P> {
     /// [`Durable::No`] when a read failed before anything was written;
     /// [`CommitError::Poisoned`] after an earlier failure;
     /// [`CommitError::CopyChanged`] when a copy's bytes changed in memory
-    /// after the merge read them: nothing was written, and the journal is
-    /// not poisoned.
+    /// after the merge read them: nothing of the batch was written, the
+    /// journal is not poisoned, and the next call goes on from the same
+    /// cursor.
     pub async fn merge(&mut self, budget: u64) -> Result<Merge, CommitError> {
         if self.poisoned {
             return Err(CommitError::Poisoned);
@@ -250,6 +253,7 @@ impl<P: LocalStorageProvider> Journal<P> {
         };
         let active = self.active_pair();
         let inputs: Vec<u64> = self.pairs.range(..active).map(|(n, _)| *n).collect();
+        let started_at = self.merge_at.clone();
         let mut from = self.merge_at.take();
         let mut cursor = None;
         for number in inputs {
@@ -278,8 +282,16 @@ impl<P: LocalStorageProvider> Journal<P> {
         let before: Vec<u64> = self.pairs.range(..active).map(|(n, _)| *n).collect();
         if !batch.is_empty() || self.first_live_pair() > self.first_pair() {
             let floor = self.meta.floor;
-            self.commit_unchecked(batch, floor, entry_bytes, true)
-                .await?;
+            match self.commit_unchecked(batch, floor, entry_bytes, true).await {
+                Ok(()) => {}
+                Err(error @ CommitError::CopyChanged { .. }) => {
+                    // Nothing of the batch was written: the next call
+                    // starts where this one did.
+                    self.merge_at = started_at;
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
         }
         self.merge_at = cursor;
         let removed = before
