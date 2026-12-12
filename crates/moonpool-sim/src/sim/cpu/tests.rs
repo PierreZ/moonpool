@@ -506,15 +506,17 @@ const MS: Duration = Duration::from_millis(1);
 /// operation costs 10 ms and no latency; each change of `changes` runs at
 /// its time. Answers when each write finished, in the order of `writes`.
 fn queue_run(writes: &[Duration], changes: &[(Duration, Change)]) -> Vec<Duration> {
-    queue_run_with(writes, changes, None)
+    queue_run_with(writes, changes, None, Duration::ZERO)
 }
 
 /// [`queue_run`], with the first operation of the disk entering a stall
-/// of `stall` when it is `Some`.
+/// of `stall` when it is `Some`, and a write latency of `latency` after
+/// each write's service.
 fn queue_run_with(
     writes: &[Duration],
     changes: &[(Duration, Change)],
     stall: Option<Duration>,
+    latency: Duration,
 ) -> Vec<Duration> {
     let mut sim = SimWorld::new_with_network_config_and_seed(zero_latency(), 9);
     let zero = LatencyDistribution::Uniform {
@@ -525,7 +527,10 @@ fn queue_run_with(
         iops: 100,
         bandwidth: u64::MAX,
         read_latency: zero.clone(),
-        write_latency: zero.clone(),
+        write_latency: LatencyDistribution::Uniform {
+            start: latency,
+            end: latency,
+        },
         sync_latency: zero.clone(),
         namespace_latency: zero,
         disk_stall_probability: if stall.is_some() { 1.0 } else { 0.0 },
@@ -681,6 +686,52 @@ fn a_healed_disk_still_waits_for_its_stall() {
             (500 * MS, Change::Recover),
         ],
         Some(Duration::from_secs(1)),
+        Duration::ZERO,
     );
     assert!(near(run[0], 1_020 * MS), "the stall holds: {run:?}");
+}
+
+/// Two drops in a row, with a write latency of 1 ms: ten writes at 5 s on
+/// a disk slowed ×50 (500 ms of service each). At 5.1 s the disk goes to
+/// ×10: write 0 has 400 ms of slow service left, 80 ms at ×10, so it is
+/// served at 5.18 s and lands 10 ms later. At 5.2 s the disk heals: write 1
+/// has 80 ms at ×10 left, 8 ms healthy, and lands at 5.209 s; each next
+/// write 10 ms later.
+#[test]
+fn a_disk_that_heals_in_steps_replays_its_queue_each_time() {
+    let run = queue_run_with(
+        &ten_writes(),
+        &[
+            (Duration::ZERO, Change::Disk(50)),
+            (5_100 * MS, Change::Disk(10)),
+            (5_200 * MS, Change::Disk(1)),
+        ],
+        None,
+        MS,
+    );
+    assert!(near(run[0], 5_190 * MS), "write 0 at ×10: {run:?}");
+    for (index, &at) in run.iter().enumerate().skip(1) {
+        let expected = 5_209 * MS + 10 * MS * (u32::try_from(index).expect("ten") - 1);
+        assert!(near(at, expected), "write {index} at {at:?}: {run:?}");
+    }
+}
+
+/// A write past its service when the disk heals finishes only its latency
+/// at the new speed: served at 5.5 s on a disk slowed ×50 with 50 ms of
+/// slow latency left until 5.55 s, healed at 5.52 s, it lands 0.6 ms later.
+#[test]
+fn a_write_past_its_service_finishes_its_latency_at_the_new_speed() {
+    let run = queue_run_with(
+        &[Duration::from_secs(5)],
+        &[
+            (Duration::ZERO, Change::Disk(50)),
+            (5_520 * MS, Change::Disk(1)),
+        ],
+        None,
+        MS,
+    );
+    assert!(
+        near(run[0], 5_520 * MS + Duration::from_micros(600)),
+        "{run:?}"
+    );
 }

@@ -953,13 +953,13 @@ impl StorageEngine {
         if let Some(actions) = self.roll_disk_failure(owner_ip) {
             return self.park_operation(pending, actions);
         }
-        let latency = self.transfer_latency(owner_ip, len, false, now);
+        let queued = self.transfer_latency(owner_ip, len, false, now);
         self.schedule_operation(
             pending,
             StorageOperation::ReadComplete {
                 len: u32::try_from(len).expect("read length fits in u32"),
             },
-            now.saturating_add(latency),
+            queued,
         )
     }
 
@@ -990,13 +990,13 @@ impl StorageEngine {
         if let Some(actions) = self.roll_disk_failure(owner_ip) {
             return self.park_operation(pending, actions);
         }
-        let latency = self.transfer_latency(owner_ip, len, true, now);
+        let queued = self.transfer_latency(owner_ip, len, true, now);
         self.schedule_operation(
             pending,
             StorageOperation::WriteComplete {
                 len: u32::try_from(len).expect("write length fits in u32"),
             },
-            now.saturating_add(latency),
+            queued,
         )
     }
 
@@ -1041,12 +1041,8 @@ impl StorageEngine {
         let config = self.state.config_for(owner_ip);
         let base = sample_latency(&config.sync_latency);
         let service = service_time(config, flushed, episode);
-        let latency = self.queued_latency(owner_ip, episode, service, base, now);
-        self.schedule_operation(
-            pending,
-            StorageOperation::SyncComplete,
-            now.saturating_add(latency),
-        )
+        let queued = self.enqueue(owner_ip, episode, service, base, now);
+        self.schedule_operation(pending, StorageOperation::SyncComplete, queued)
     }
 
     pub(crate) fn schedule_set_len(
@@ -1110,8 +1106,8 @@ impl StorageEngine {
         if let Some(actions) = self.roll_disk_failure(owner_ip) {
             return self.park_operation(pending, actions);
         }
-        let latency = self.transfer_latency(owner_ip, 0, true, now);
-        self.schedule_operation(pending, operation, now.saturating_add(latency))
+        let queued = self.transfer_latency(owner_ip, 0, true, now);
+        self.schedule_operation(pending, operation, queued)
     }
 
     /// Advance `owner_ip`'s disk episode and sample the latency of one
@@ -1123,7 +1119,7 @@ impl StorageEngine {
         len: usize,
         is_write: bool,
         now: Duration,
-    ) -> Duration {
+    ) -> Queued {
         let episode = self.update_disk_episode(owner_ip, now);
         let config = self.state.config_for(owner_ip);
         let base = sample_latency(if is_write {
@@ -1132,11 +1128,11 @@ impl StorageEngine {
             &config.read_latency
         });
         let service = service_time(config, len as u64, episode);
-        self.queued_latency(owner_ip, episode, service, base, now)
+        self.enqueue(owner_ip, episode, service, base, now)
     }
 
-    /// Put one operation in `owner_ip`'s disk queue and return how long after
-    /// `now` it completes.
+    /// Put one operation in `owner_ip`'s disk queue and return its place in
+    /// it, with when it completes (`Queued::at`).
     ///
     /// The disk serves one operation at a time: this one starts when the
     /// disk is free (and a stall has expired), occupies the disk for
@@ -1144,14 +1140,14 @@ impl StorageEngine {
     /// finish one after the other, and a slow disk builds a backlog, as with
     /// the `FoundationDB` `waitUntilDiskReady`. The disk's slowness multiplies
     /// both parts. Draws nothing.
-    pub(super) fn queued_latency(
+    pub(super) fn enqueue(
         &mut self,
         owner_ip: IpAddr,
         episode: Option<DiskDegradationState>,
         service: Duration,
         base: Duration,
         now: Duration,
-    ) -> Duration {
+    ) -> Queued {
         let slow = self.slow_factor(owner_ip);
         let stall_end = match episode {
             Some(DiskDegradationState {
@@ -1164,8 +1160,7 @@ impl StorageEngine {
         let start = now.max(free_at).max(stall_end);
         let done = start.saturating_add(service.saturating_mul(slow));
         self.state.busy_until.insert(owner_ip, done);
-        let at = done.saturating_add(base.saturating_mul(slow));
-        self.state.last_queued = Some(Queued {
+        Queued {
             owner_ip,
             issued: now,
             stall_end,
@@ -1173,9 +1168,9 @@ impl StorageEngine {
             service,
             base,
             slow,
-            at,
-        });
-        at.saturating_sub(now)
+            at: done.saturating_add(base.saturating_mul(slow)),
+            gone: false,
+        }
     }
 
     /// Shorten one transfer to a deterministic prefix, the way a real
@@ -1250,29 +1245,44 @@ impl StorageEngine {
         &mut self,
         pending: PendingStorageOp,
         operation: StorageOperation,
-        at: Duration,
+        queued: Queued,
     ) -> Result<(OperationId, StorageActions), StorageError> {
         let handle_id = pending.handle_id;
-        let owner_ip = pending.owner_ip;
         let operation_id = self.register_operation(pending)?;
-        self.note_price(operation_id, owner_ip);
+        self.state.queued.insert(operation_id, queued);
         let mut actions = StorageActions::default();
         actions.schedule(
-            at,
+            queued.at,
             StorageEvent::new(operation_id, Some(handle_id), operation),
         );
         Ok((operation_id, actions))
     }
 
-    /// File the place in the disk queue that the last `queued_latency`
-    /// priced under `operation_id`, so a disk that gets faster can replay
-    /// its queue (see [`set_slow_factor`](Self::set_slow_factor)).
-    pub(super) fn note_price(&mut self, operation_id: OperationId, owner_ip: IpAddr) {
-        let Some(queued) = self.state.last_queued.take() else {
+    /// `operation_id` leaves the in-flight set. If the disk has not finished
+    /// serving it (a cancel, a crash), the disk time it took stays in the
+    /// queue, as in `busy_until`: its record stays, marked gone, until that
+    /// time has passed, so a replay counts it but never moves it.
+    pub(super) fn leave_queue(&mut self, operation_id: OperationId) {
+        let now = self.state.clock;
+        let Some(queued) = self.state.queued.get_mut(&operation_id) else {
             return;
         };
-        debug_assert_eq!(queued.owner_ip, owner_ip, "priced on the disk it runs on");
-        self.state.queued.insert(operation_id, queued);
+        if queued.done() > now {
+            queued.gone = true;
+        } else {
+            self.state.queued.remove(&operation_id);
+        }
+        let gone = self
+            .state
+            .queued
+            .values()
+            .filter(|queued| queued.gone)
+            .count();
+        if gone > 64 && gone * 2 > self.state.queued.len() {
+            self.state
+                .queued
+                .retain(|_, queued| !queued.gone || queued.done() > now);
+        }
     }
 
     fn register_operation(
@@ -1297,7 +1307,7 @@ impl StorageEngine {
     /// Remove one operation from the in-flight set, ending its disk activity.
     fn take_pending(&mut self, operation_id: OperationId) -> Option<PendingStorageOp> {
         let pending = self.state.pending_ops.remove(&operation_id)?;
-        self.state.queued.remove(&operation_id);
+        self.leave_queue(operation_id);
         let now = self.state.clock;
         self.state
             .activity
@@ -1365,7 +1375,7 @@ impl StorageEngine {
         if to >= from {
             return Vec::new();
         }
-        let reprices = self.replay_queue(ip, from, to, now);
+        let reprices = self.replay_queue(ip, to, now);
         if !reprices.is_empty() {
             assert_reachable!("disk: a faster disk repriced the work it had queued");
         }
@@ -1375,12 +1385,11 @@ impl StorageEngine {
     /// Replay `ip`'s disk queue from `now` at slowness `to` (see
     /// [`set_slow_factor`](Self::set_slow_factor)); `from` is the slowness
     /// the disk had until now.
-    fn replay_queue(&mut self, ip: IpAddr, from: u32, to: u32, now: Duration) -> Vec<Reprice> {
+    fn replay_queue(&mut self, ip: IpAddr, to: u32, now: Duration) -> Vec<Reprice> {
         let state = &mut self.state;
-        let (pending, namespace) = (&state.pending_ops, &state.namespace_ops);
         state
             .queued
-            .retain(|id, _| pending.contains_key(id) || namespace.contains_key(id));
+            .retain(|_, queued| !queued.gone || queued.done() > now);
         let mut order = state
             .queued
             .iter()
@@ -1394,9 +1403,7 @@ impl StorageEngine {
         for (_, id) in order {
             let queued = state.queued.get_mut(&id).expect("listed from the queue");
             let rate = queued.slow.min(to);
-            let done = queued
-                .start
-                .saturating_add(queued.service.saturating_mul(queued.slow));
+            let done = queued.done();
             let (new_done, new_at) = if done <= now {
                 // Past its service: only its latency is left.
                 let left = rescale(queued.at.saturating_sub(now), queued.slow, rate);
@@ -1422,18 +1429,15 @@ impl StorageEngine {
             queued.slow = rate;
             if new_at < queued.at {
                 queued.at = new_at;
-                reprices.push((id, new_at));
+                if !queued.gone {
+                    reprices.push((id, new_at));
+                }
             }
         }
-        if let Some(busy) = state.busy_until.get_mut(&ip) {
-            let replayed = if in_service {
-                free
-            } else {
-                // Only work of operations that left (a crash, a cancel)
-                // holds the disk: it drains at the new speed too.
-                now.saturating_add(rescale(busy.saturating_sub(now), from, to))
-            };
-            *busy = (*busy).min(replayed);
+        // Every operation the disk still serves, gone or not, has a record,
+        // so the replayed queue ends the disk's work.
+        if in_service && let Some(busy) = state.busy_until.get_mut(&ip) {
+            *busy = (*busy).min(free);
         }
         reprices
     }
@@ -1866,6 +1870,7 @@ impl StorageEngine {
         self.state.failed_disks.remove(&ip);
         self.state.disk_episodes.remove(&ip);
         self.state.busy_until.remove(&ip);
+        self.state.queued.retain(|_, queued| queued.owner_ip != ip);
         self.state.focus.remove(&ip);
         self.state.layouts.remove(&ip);
         let files = self

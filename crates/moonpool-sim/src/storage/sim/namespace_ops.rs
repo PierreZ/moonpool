@@ -72,10 +72,10 @@ impl StorageEngine {
         let config = self.state.config_for(owner_ip);
         let base = sample_latency(&config.namespace_latency);
         let service = service_time(config, 0, episode);
-        let latency = self.queued_latency(owner_ip, episode, service, base, now);
-        self.note_price(operation_id, owner_ip);
+        let queued = self.enqueue(owner_ip, episode, service, base, now);
+        self.state.queued.insert(operation_id, queued);
         actions.schedule(
-            now.saturating_add(latency),
+            queued.at,
             StorageEvent::new(operation_id, None, StorageOperation::NamespaceComplete),
         );
         (operation_id, actions)
@@ -85,7 +85,7 @@ impl StorageEngine {
     /// counted in the disk's activity: `/proc/diskstats` counts block reads
     /// and writes, not the metadata operations that cause them.
     fn take_namespace(&mut self, operation_id: OperationId) -> Option<PendingNamespaceOp> {
-        self.state.queued.remove(&operation_id);
+        self.leave_queue(operation_id);
         self.state.namespace_ops.remove(&operation_id)
     }
 
