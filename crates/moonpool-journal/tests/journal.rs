@@ -7,8 +7,8 @@ use std::net::IpAddr;
 
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_journal::{
-    Batch, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, Merge, OpenError,
-    ReadError, Recovery, Scrub, ScrubError, State,
+    Batch, COPY_FLIP, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, Merge,
+    OpenError, ReadError, Recovery, Scrub, ScrubError, State,
 };
 use moonpool_sim::{SimStorageProvider, SimWorld, StorageConfiguration, WritebackErrorReporting};
 
@@ -1024,6 +1024,71 @@ async fn scrub_pass(sim: &mut SimWorld, mut journal: J, budget: u64) -> (J, Scru
             return (journal, total);
         }
     }
+}
+
+/// A random source that makes every active buggify site fire.
+fn always() -> f64 {
+    0.0
+}
+
+#[test]
+fn a_merge_refuses_a_copy_that_changed_in_memory_and_writes_nothing() {
+    runtime().block_on(async {
+        let mut sim = sim(41);
+        let mut journal = create(&mut sim).await;
+        for position in 1..=12 {
+            journal = put(&mut sim, journal, &[(position, 1, 3000)]).await;
+        }
+        // An open starts a new pair: the old one is the merge's input.
+        drop(journal);
+        let (mut journal, _) = reopen(&mut sim).await.expect("reopen");
+        let pairs = journal.pairs().len();
+        assert!(pairs >= 2, "{:?}", journal.pairs());
+        let data_files = names(&mut sim).await;
+
+        // Only the merge's flip site is on, and it fires on every call: one
+        // bit of one copy changes between the merge's read and its commit.
+        moonpool_buggify::set_random_source(always);
+        moonpool_buggify::buggify_init(0.0);
+        moonpool_buggify::set_activation(COPY_FLIP, true);
+        let (back, refused) = run(&mut sim, move |_| async move {
+            let refused = journal.merge(1 << 20).await;
+            (journal, refused)
+        })
+        .await;
+        journal = back;
+        moonpool_buggify::buggify_reset();
+        moonpool_buggify::clear_random_source();
+        let Err(CommitError::CopyChanged { position }) = refused else {
+            panic!("the changed copy was written: {refused:?}");
+        };
+        assert!((1..=12).contains(&position), "position {position}");
+        // Nothing was written: the same pairs, the same files, and every
+        // position reads its own payload from its original entry.
+        assert_eq!(journal.pairs().len(), pairs);
+        assert_eq!(names(&mut sim).await, data_files);
+        for position in 1..=12 {
+            let (back, read) = read(&mut sim, journal, position).await;
+            journal = back;
+            assert_eq!(read.expect("live"), payload(position, 1, 3000));
+        }
+
+        // The journal is not poisoned: the same merge now goes through.
+        loop {
+            let (back, step) = merge(&mut sim, journal, 1 << 20).await;
+            journal = back;
+            if step.done {
+                break;
+            }
+        }
+        drop(journal);
+        let (mut journal, _) = reopen(&mut sim).await.expect("reopen");
+        for position in 1..=12 {
+            let (back, read) = read(&mut sim, journal, position).await;
+            journal = back;
+            assert_eq!(read.expect("live"), payload(position, 1, 3000));
+        }
+    });
 }
 
 #[test]

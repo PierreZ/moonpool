@@ -9,6 +9,11 @@ pub(crate) enum Write {
         position: u64,
         id: Id,
         payload: Vec<u8>,
+        /// The payload CRC a merge read and checked in the original entry,
+        /// carried to the copy: the commit checks the bytes it is about to
+        /// write against it and writes it, never a fresh one. `None` for a
+        /// caller's put, whose CRC is computed from its bytes.
+        carried_crc: Option<u32>,
     },
     Clear {
         start: u64,
@@ -45,8 +50,20 @@ impl Batch {
             position,
             id,
             payload: payload.into(),
+            carried_crc: None,
         });
         self
+    }
+
+    /// A merge's copy of a live entry: `payload` with the CRC `crc` it
+    /// had in the original entry, checked when the merge read it.
+    pub(crate) fn copy(&mut self, position: u64, id: Id, payload: Vec<u8>, crc: u32) {
+        self.writes.push(Write::Put {
+            position,
+            id,
+            payload,
+            carried_crc: Some(crc),
+        });
     }
 
     /// Remove every entry in `start..end` (a Raft suffix truncation, or a

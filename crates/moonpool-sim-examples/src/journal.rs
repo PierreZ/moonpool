@@ -45,6 +45,16 @@
 //! exactly the acknowledged positions, each read as its value or, on the
 //! faulty disk, reported damaged under its acknowledged id.
 //!
+//! On some seeds the journal's [`COPY_FLIP`](moonpool_journal::COPY_FLIP)
+//! site flips one bit of one merge copy between the merge's read and its
+//! commit, as failing memory would. The merge must refuse the copy
+//! (`CommitError::CopyChanged`) before it writes anything: the same check
+//! that follows every merge then finds each acknowledged entry with its
+//! exact value, on the honest disk too, and the next commit finds the
+//! journal usable. A merge that gave the changed bytes a fresh checksum
+//! would hand them out as the acknowledged value; one that wrote them under
+//! the old checksum would report damage on the honest disk.
+//!
 //! What the node does with a report is a replication layer's job, played
 //! from the ledger as a peer would: a damaged acknowledged entry is written
 //! again, a damaged entry that was never acknowledged is cleared, and a
@@ -90,7 +100,7 @@ use moonpool_journal::{
     BLOCK, Batch, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, OpenError,
     RECORD_SIZE, Recovery,
 };
-use moonpool_journal::{Layout, ReadError, Scrub, ScrubError, State};
+use moonpool_journal::{Layout, Merge, ReadError, Scrub, ScrubError, State};
 use moonpool_sim::{
     FaultContext, FaultFocus, FaultInjector, Process, RandomProvider, RebootKind, SimContext,
     SimStorageProvider, SimulationResult, StorageFault, StorageFaultMask, StorageProvider,
@@ -1037,7 +1047,24 @@ async fn maintain(
 ) -> Result<Maintained, Ended> {
     let budget = ctx.random().random_range(0..64_000_u64);
     let mut damaged = if ctx.random().random_bool(0.5) {
-        let merge = journal.merge(budget).await.map_err(Ended::Commit)?;
+        let merge = match journal.merge(budget).await {
+            Ok(merge) => merge,
+            Err(CommitError::CopyChanged { position }) => {
+                // The merge read a live entry and a bit of its copy flipped
+                // in memory before the commit (the journal's COPY_FLIP
+                // site). The copy must be refused before anything is
+                // written: the check below finds every acknowledged entry
+                // intact, and the next commit finds the journal usable.
+                assert_reachable!("a merge refused a copy that changed in memory");
+                assert_always!(
+                    ledger.with(|state| state.acked.contains_key(&position)),
+                    "a refused merge copy names a live acknowledged position",
+                    { "position" => position }
+                );
+                Merge::default()
+            }
+            Err(error) => return Err(Ended::Commit(error)),
+        };
         if merge.copied > 0 {
             assert_reachable!("a merge copied live entries forward");
         }

@@ -208,6 +208,15 @@ position, the merge walks the keydir for that pair instead
 carried with the cursor and reported again by every call, until the caller
 writes it again or clears it.
 
+A copy keeps the payload CRC of its original entry. The merge checks the
+entry when it reads it; the commit computes the CRC of the bytes it is
+about to write and refuses the batch when they differ from the carried
+one (`CommitError::CopyChanged`), so a bit that flips in memory between
+the read and the write never gets a fresh, valid checksum. Nothing is
+written, the originals stay live and the journal stays usable: merge
+again. The carried value is the one the copy's header holds, so a flip
+after that check is found by the next read of the copy.
+
 Where it follows bitcask (`bitcask:merge/3`, `merge_files/1`,
 `merge_single_entry/6`, `out_of_date/8`, `inner_merge_write/6` at
 `d84c8d9`) and where it differs:
@@ -221,6 +230,7 @@ Where it follows bitcask (`bitcask:merge/3`, `merge_files/1`,
 | `prefix` or `full` merge drops tombstones; `partial` forwards them | always the oldest pairs: tombstones are dropped |
 | a file whose fold fails is skipped, CRC errors skipped | a damaged entry is reported and keeps its pair |
 | files deleted later, once no iterator reads them | files deleted once the metainfo that lets them go is durable |
+| `inner_merge_write/6` calls `bitcask_fileops:write/4`, which computes a new CRC over the copy's bytes | the copy keeps its original payload CRC, and the commit refuses bytes that no longer match it |
 
 ## Scrubbing: One Fault Before the Second
 
@@ -354,9 +364,16 @@ keep every acknowledged entry. After each one, in the same life, a stricter
 check runs: the journal holds exactly the acknowledged positions, each reads
 its acknowledged value, and on the faulty disk a damaged one is reported
 under its acknowledged id; on the honest disk a merge or a scrub never finds
-damage, and a scrub never finds a double fault. The node writes the damaged
+damage, and a scrub never finds a double fault. On some seeds the merge's
+`COPY_FLIP` site flips one bit of one copy before the commit, as failing
+memory would; the merge must refuse it, every run must reach "a merge
+refused a copy that changed in memory", and the check that follows finds
+each entry with its exact value. The node writes the damaged
 entries again from the ledger. Bugs planted on purpose show that the checks
-refuse them: deleting the merged pairs before their metainfo is durable (an
+refuse them: a merge that gives its copies a fresh CRC ("a live journal
+reads each position's acknowledged value" fails on both disks), one that
+writes the carried CRC without the check (the honest disk reports damage),
+deleting the merged pairs before their metainfo is durable (an
 honest-disk open refuses), forgetting one live entry of a merged pair,
 putting each copied payload at the next position (the chain's "a block sits
 at its own position" fails too), and a scrub that reports a sound entry

@@ -122,7 +122,11 @@ fn run(disk: Disk, writer: Writer, iterations: usize) -> SimulationReport {
 }
 
 /// What every run must reach, unless it replays one seed.
-const MUST_REACH: [&str; 2] = ["a merge deleted a pair", "a scrub finished a pass"];
+const MUST_REACH: [&str; 3] = [
+    "a merge deleted a pair",
+    "a scrub finished a pass",
+    "a merge refused a copy that changed in memory",
+];
 
 /// Fail unless `report` reached each of [`MUST_REACH`].
 fn finish(report: &SimulationReport) {

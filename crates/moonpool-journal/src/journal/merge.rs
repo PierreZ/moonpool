@@ -34,12 +34,21 @@
 //! `prefix` or `full` merge for the same reason). A damaged entry is never
 //! skipped as bitcask's fold does: it is reported, and its pair stays until
 //! the caller writes the position again or clears it.
+//!
+//! A copy keeps the payload CRC of its original entry, the one the read
+//! checked (`Batch::copy`). Bitcask's `inner_merge_write/6` hands the
+//! value to `bitcask_fileops:write/4`, which computes a new CRC over it, so
+//! a bit that flips in memory between the fold's check and the write gets
+//! a valid checksum. Here the commit computes the CRC of the bytes it is
+//! about to write and refuses the batch when it differs from the carried
+//! one ([`CommitError::CopyChanged`]); the header then holds the carried
+//! value, so a flip after that check is found by the next read.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
 
 use super::{Journal, Located, entry_footprint};
-use crate::batch::Batch;
+use crate::batch::{Batch, Write};
 use crate::format::{
     BLOCK_U64, Hint, Id, Kind, MAX_BATCH_RECORDS, MAX_OFFSET, RECORD_SIZE, RECORD_U64, Slot,
     u64_of, usize_of,
@@ -72,7 +81,7 @@ pub struct Merge {
     pub pairs_removed: u32,
     /// Live positions whose entry is damaged, with their identity: they
     /// keep their pair, and every pair after it, from going. As for a
-    /// [`read`](Journal::read) that returned [`ReadError::Damaged`], fetch
+    /// [`read`](Journal::read) that returned [`ReadError::Damaged`](crate::ReadError::Damaged), fetch
     /// each from a peer and write it again, or clear it.
     pub damaged: Vec<(u64, Id)>,
     /// Hint records this call read: the records it passed from where the
@@ -120,6 +129,33 @@ fn next_range(
         *next_run += 1;
     }
     planned.start..end
+}
+
+/// The [`buggify_named!`](moonpool_buggify::buggify_named) label of the
+/// site that flips one bit of one copy before the merge commits it, as
+/// memory that fails would. A simulation can turn it on per seed.
+pub const COPY_FLIP: &str = "journal: a merge copy changes in memory";
+
+/// Flip one bit of the middle copy of `batch`, if it holds a copy with a
+/// payload.
+fn flip_one_copy(batch: &mut Batch) {
+    let mut copies: Vec<&mut Vec<u8>> = batch
+        .writes
+        .iter_mut()
+        .filter_map(|write| match write {
+            Write::Put {
+                payload,
+                carried_crc: Some(_),
+                ..
+            } if !payload.is_empty() => Some(payload),
+            _ => None,
+        })
+        .collect();
+    let middle = copies.len() / 2;
+    if let Some(payload) = copies.get_mut(middle) {
+        let at = payload.len() / 2;
+        payload[at] ^= 0x10;
+    }
 }
 
 /// The first hint read of a pair takes one block; each next one twice as
@@ -198,7 +234,10 @@ impl<P: LocalStorageProvider> Journal<P> {
     /// # Errors
     /// [`CommitError::Io`] (the journal is then poisoned: reopen), with
     /// [`Durable::No`] when a read failed before anything was written;
-    /// [`CommitError::Poisoned`] after an earlier failure.
+    /// [`CommitError::Poisoned`] after an earlier failure;
+    /// [`CommitError::CopyChanged`] when a copy's bytes changed in memory
+    /// after the merge read them: nothing was written, and the journal is
+    /// not poisoned.
     pub async fn merge(&mut self, budget: u64) -> Result<Merge, CommitError> {
         if self.poisoned {
             return Err(CommitError::Poisoned);
@@ -229,6 +268,12 @@ impl<P: LocalStorageProvider> Journal<P> {
             ..
         } = copies;
         out.bytes = entry_bytes;
+        let mut batch = batch;
+        // Memory that flips a bit between the read above and the commit:
+        // the commit must refuse the copy, not give it a fresh checksum.
+        if moonpool_buggify::buggify_named!(COPY_FLIP, 0.1) {
+            flip_one_copy(&mut batch);
+        }
         // Counted by number: the commit may roll onto a new pair too.
         let before: Vec<u64> = self.pairs.range(..active).map(|(n, _)| *n).collect();
         if !batch.is_empty() || self.first_live_pair() > self.first_pair() {
@@ -399,7 +444,7 @@ impl<P: LocalStorageProvider> Journal<P> {
             let payload = run
                 .as_ref()
                 .and_then(|(_, bytes)| bytes.checked(&want, self.tag));
-            if let Some((_, payload)) = payload {
+            if let Some((header, payload)) = payload {
                 let footprint = entry_footprint(want.ident.len);
                 if copies.entry_bytes.saturating_add(footprint) > MAX_OFFSET / 2 {
                     pass.stopped = Some(located.hint_at);
@@ -407,7 +452,12 @@ impl<P: LocalStorageProvider> Journal<P> {
                 }
                 copies.entry_bytes += footprint;
                 copies.out.copied += 1;
-                copies.batch.put(position, want.ident.id, payload.to_vec());
+                copies.batch.copy(
+                    position,
+                    want.ident.id,
+                    payload.to_vec(),
+                    header.payload_crc,
+                );
                 pass.handled.insert(position);
             } else {
                 if let Some(at) = self.keydir.slots.get_mut(&position) {
