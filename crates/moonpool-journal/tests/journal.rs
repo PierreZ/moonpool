@@ -1839,7 +1839,13 @@ fn damage_read_through_eio_is_seen_again_by_the_next_open() {
                         "seed {seed}: damage {damaged:?} read through EIO healed by itself: \
                          {damaged_after:?}"
                     );
-                    assert_eq!(lost, lost_after, "seed {seed}");
+                    // Every batch was acknowledged: a crash cannot explain
+                    // an unreadable sector, so none may read as never written.
+                    assert!(
+                        lost.is_empty() && lost_after.is_empty(),
+                        "seed {seed}: acknowledged positions {lost:?} then {lost_after:?} \
+                         read as absent"
+                    );
                 }
                 _ => panic!(
                     "seed {seed}: the open under EIO saw {first:?}, the next open {second:?}"

@@ -24,7 +24,7 @@
 //!
 //! | Fault | Config Field | Default | Real-World Scenario |
 //! |-------|--------------|---------|---------------------|
-//! | Read EIO | `read_eio_probability` | 0% | The device refusing a read |
+//! | Read EIO | `read_eio_probability` | 0% | A latent sector error: the sector stays unreadable until written |
 //! | Write EIO | `write_eio_probability` | 0% | The device refusing a write |
 //! | Read corruption | `read_corruption_probability` | 0% | ECC failures, DRAM bit flips, media degradation |
 //! | Write corruption | `write_corruption_probability` | 0% | Bad sectors, controller bugs |

@@ -351,6 +351,13 @@ impl FileImage {
         self.eio_read.any_in(sectors)
     }
 
+    /// Whether `sector` holds bytes written since the last sync: the page
+    /// cache serves its reads.
+    #[must_use]
+    pub fn is_dirty(&self, sector: u64) -> bool {
+        self.dirty.is_set(as_index(sector))
+    }
+
     /// Whether a read touching `sectors` meets a latent sector error.
     #[must_use]
     pub fn unreadable_in(&self, sectors: Range<u64>) -> bool {

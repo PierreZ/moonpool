@@ -500,6 +500,11 @@ impl StorageEngine {
         // remaps it). Bairavasundaram et al., SIGMETRICS'07; TigerBeetle's
         // simulated read faults stay until the sector is written, too. So
         // the sector is damaged durable bytes, and counts as such.
+        //
+        // The planted sector comes from the same roll, so a hit draws
+        // nothing more. A sector the page cache holds dirty is read from
+        // memory, never from the medium: it is not planted, and the read
+        // does not fail.
         let eio_roll = sim_random::<f64>();
         let (targeted, latent) = self
             .state
@@ -511,14 +516,24 @@ impl StorageEngine {
                     file.image.unreadable_in(sectors.clone()),
                 )
             });
-        let random_hit = config.read_eio_probability > 0.0
-            && eio_roll
-                < weighted(
-                    config.read_eio_probability,
-                    self.state.weight_range(owner_ip, path, sectors.clone()),
-                );
-        if random_hit {
-            let sector = sim_random_range(sectors.clone());
+        let threshold = if config.read_eio_probability > 0.0 {
+            weighted(
+                config.read_eio_probability,
+                self.state.weight_range(owner_ip, path, sectors.clone()),
+            )
+        } else {
+            0.0
+        };
+        let planted = (eio_roll < threshold)
+            .then(|| planted_sector(&sectors, eio_roll / threshold))
+            .filter(|sector| {
+                self.state
+                    .files
+                    .get(&file_id)
+                    .is_some_and(|file| !file.image.is_dirty(*sector))
+            });
+        let random_hit = planted.is_some();
+        if let Some(sector) = planted {
             if let Some(file) = self.state.files.get_mut(&file_id) {
                 file.image.make_unreadable(sector);
             }
@@ -682,4 +697,19 @@ impl StorageEngine {
         }
         Ok(())
     }
+}
+
+/// The sector of `sectors` that a hit plants unreadable, from where the hit
+/// fell under its threshold (`fraction`, in `0..1`): no extra draw, so an
+/// eligibility mask that blocks a hit never shifts the random stream.
+fn planted_sector(sectors: &Range<u64>, fraction: f64) -> u64 {
+    let len = sectors.end - sectors.start;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "a fraction in 0..1 of a sector count, floored and clamped"
+    )]
+    let at = ((fraction * len as f64) as u64).min(len.saturating_sub(1));
+    sectors.start + at
 }

@@ -350,6 +350,9 @@ pub(crate) enum Slot {
     Zero,
     /// The CRC fails.
     Damaged,
+    /// The medium failed to read it: nothing is known of what it holds.
+    /// Never decoded; only a read that reported the failure says so.
+    Unreadable,
     Valid(Hint),
 }
 
