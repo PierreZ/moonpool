@@ -112,7 +112,10 @@
 //!   holds nothing live, once the metainfo that lets it go is durable:
 //!   bitcask's merge. Each call goes on from a cursor in the oldest pair's
 //!   hint file, so it costs the records it passes, not the keydir. A
-//!   damaged entry is reported ([`Merge::damaged`]) and keeps its pair.
+//!   damaged entry is reported ([`Merge::damaged`]) and keeps its pair. A
+//!   copy keeps its original payload CRC, and the commit refuses bytes that
+//!   changed in memory since the merge read them
+//!   ([`CommitError::CopyChanged`]).
 //! - **Scrub.** [`Journal::scrub`] reads the journal back from the device,
 //!   a byte budget per call: it rewrites a damaged metainfo or file header
 //!   copy from the value the open holds, rebuilds a damaged hint record
@@ -235,6 +238,7 @@
 //! | `merge/3`: fold the input files, copy what the keydir points at | [`Journal::merge`]: walk the oldest pair's hint records from a cursor kept between calls, copy what the keydir points at into the active pair as one batch; walk the keydir for a pair whose hints hide a live entry |
 //! | merge files written beside the writer | one owner: the copies are a batch, whole or absent |
 //! | `prefix` merge drops tombstones | always the oldest pairs: tombstones are dropped |
+//! | a merge write computes a new CRC over the copy | the copy keeps its original payload CRC, checked against the bytes written |
 //! | no scrub | [`Journal::scrub`]: each copy repaired from its twin |
 //!
 //! # Examples and tests
@@ -270,5 +274,6 @@ pub use batch::Batch;
 pub use error::{CommitError, Durable, OpenError, ReadError};
 pub use format::{BLOCK, ID_SIZE, Id, MAX_BATCH_RECORDS, META_MAX, RECORD_SIZE};
 pub use journal::{
-    Entry, Journal, JournalConfig, JournalId, Layout, Merge, Recovery, Scrub, ScrubError, State,
+    COPY_FLIP, Entry, Journal, JournalConfig, JournalId, Layout, Merge, Recovery, Scrub,
+    ScrubError, State,
 };

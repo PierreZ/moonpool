@@ -14,7 +14,7 @@ use crate::batch::{Batch, Write};
 use crate::format::{
     BLOCK, BLOCK_U64, ENTRY_HEADER, ENTRY_HEADER_U64, EntryHeader, FileHeader, Hint, Id, Ident,
     Kind, MAX_BATCH_RECORDS, MAX_OFFSET, META_COPY_B_AT, META_MAX, Meta, RECORD_SIZE, RECORD_U64,
-    RECORDS_PER_BLOCK, align_up, entry_footprint, journal_tag, u64_of, usize_of,
+    RECORDS_PER_BLOCK, align_up, crc, entry_footprint, journal_tag, u64_of, usize_of,
 };
 use crate::io::{block_buf, read_bytes, read_from_device, write_blocks_durable};
 use crate::meta::{META_NAME, MetaFile, remove_leftover};
@@ -28,7 +28,7 @@ use crate::{CommitError, Durable, OpenError, ReadError};
 mod merge;
 mod scrub;
 
-pub use merge::Merge;
+pub use merge::{COPY_FLIP, Merge};
 pub use scrub::{Scrub, ScrubError};
 
 /// A journal's identity, stamped in its meta file, its file headers and
@@ -1007,7 +1007,7 @@ impl<P: LocalStorageProvider> Journal<P> {
     /// [`read`](Self::read) answers.
     ///
     /// The entries are read pair by pair in file order, in runs
-    /// ([`runs`](crate::runs)): entries that sit close together cost one
+    /// (`runs`): entries that sit close together cost one
     /// read, not one each.
     ///
     /// # Errors
@@ -1153,14 +1153,24 @@ impl<P: LocalStorageProvider> Journal<P> {
                 self.poisoned = false;
                 Ok(())
             }
-            Err(error) => Err(CommitError::Io {
-                error,
-                durable: if issued {
-                    Durable::Unknown
-                } else {
-                    Durable::No
-                },
-            }),
+            Err(error) => match CopyChanged::position_in(&error) {
+                Some(position) => {
+                    // Refused while the batch was encoded, before its first
+                    // write (a roll before it may have started a new, empty
+                    // pair, which memory records): memory still matches the
+                    // disk, and the originals stay live.
+                    self.poisoned = false;
+                    Err(CommitError::CopyChanged { position })
+                }
+                None => Err(CommitError::Io {
+                    error,
+                    durable: if issued {
+                        Durable::Unknown
+                    } else {
+                        Durable::No
+                    },
+                }),
+            },
         }
     }
 
@@ -1275,15 +1285,17 @@ impl<P: LocalStorageProvider> Journal<P> {
         let mut located = Vec::with_capacity(writes.len());
         let mut at = 0_usize;
         for (index, write) in writes.iter().enumerate() {
-            let (ident, payload) = match write {
+            let index_u16 = u16::try_from(index).expect("bounded");
+            let (ident, payload, carried) = match write {
                 Write::Put {
                     position,
                     id,
                     payload,
+                    carried_crc,
                 } => (
                     Ident {
                         kind: Kind::Put,
-                        index: u16::try_from(index).expect("bounded"),
+                        index: index_u16,
                         count,
                         len: u32::try_from(payload.len()).expect("checked"),
                         batch: number,
@@ -1291,11 +1303,12 @@ impl<P: LocalStorageProvider> Journal<P> {
                         id: *id,
                     },
                     payload.as_slice(),
+                    *carried_crc,
                 ),
                 Write::Clear { start, end } => (
                     Ident {
                         kind: Kind::Clear,
-                        index: u16::try_from(index).expect("bounded"),
+                        index: index_u16,
                         count,
                         len: 0,
                         batch: number,
@@ -1303,17 +1316,16 @@ impl<P: LocalStorageProvider> Journal<P> {
                         id: Ident::clear_id(*end),
                     },
                     &[][..],
+                    None,
                 ),
             };
-            let buf = entries.as_mut_slice();
-            let entry_crc = EntryHeader::encode(
+            let entry_crc = self.encode_entry(
                 &ident,
                 payload,
+                carried,
                 stamp,
-                self.tag,
-                &mut buf[at..at + ENTRY_HEADER],
-            );
-            buf[at + ENTRY_HEADER..at + ENTRY_HEADER + payload.len()].copy_from_slice(payload);
+                &mut entries.as_mut_slice()[at..],
+            )?;
             let offset = self.data_end + u64_of(at);
             let hint_at = self.hint_end + u64_of(index) * RECORD_U64;
             Hint {
@@ -1350,7 +1362,78 @@ impl<P: LocalStorageProvider> Journal<P> {
         }
         Ok(())
     }
+
+    /// Encode one entry, header then payload, at the start of `buf`, and
+    /// return its header CRC. The payload CRC is taken from the bytes in
+    /// `buf`, the ones the disk gets. A merge copy carries the CRC its
+    /// original entry had (`carried`): the copy is refused when the bytes
+    /// differ from it, so a bit that flipped in memory between the merge's
+    /// read and this write never gets a fresh, valid checksum. The carried
+    /// value is the one written, so a flip after this check is found by the
+    /// next read of the entry.
+    fn encode_entry(
+        &self,
+        ident: &Ident,
+        payload: &[u8],
+        carried: Option<u32>,
+        stamp: u32,
+        buf: &mut [u8],
+    ) -> std::io::Result<u32> {
+        let body = &mut buf[ENTRY_HEADER..ENTRY_HEADER + payload.len()];
+        body.copy_from_slice(payload);
+        let written = crc(body);
+        let payload_crc = match carried {
+            Some(carried) if carried != written => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    CopyChanged {
+                        position: ident.position,
+                    },
+                ));
+            }
+            Some(carried) => carried,
+            None => written,
+        };
+        Ok(EntryHeader::encode(
+            ident,
+            payload_crc,
+            stamp,
+            self.tag,
+            &mut buf[..ENTRY_HEADER],
+        ))
+    }
 }
+
+/// A merge copy whose bytes no longer match the CRC of its original entry:
+/// they changed in memory after the merge read and checked them. Carried
+/// out of the commit inside an [`std::io::Error`], then turned into
+/// [`CommitError::CopyChanged`].
+#[derive(Debug)]
+pub(super) struct CopyChanged {
+    pub(super) position: u64,
+}
+
+impl CopyChanged {
+    /// The position of the copy, when `error` carries a `CopyChanged`.
+    fn position_in(error: &std::io::Error) -> Option<u64> {
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<Self>())
+            .map(|changed| changed.position)
+    }
+}
+
+impl std::fmt::Display for CopyChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the merge copy of position {} changed in memory",
+            self.position
+        )
+    }
+}
+
+impl std::error::Error for CopyChanged {}
 
 fn state_of(at: &Located) -> State {
     if at.damaged {

@@ -295,11 +295,11 @@ pub(crate) struct EntryHeader {
 }
 
 impl EntryHeader {
-    /// Encode the header of an entry with `payload` into `buf` (64 bytes).
-    /// Returns its CRC.
-    pub fn encode(ident: &Ident, payload: &[u8], stamp: u32, tag: u32, buf: &mut [u8]) -> u32 {
+    /// Encode the header of an entry whose payload has CRC `payload_crc`
+    /// into `buf` (64 bytes). Returns the header's own CRC.
+    pub fn encode(ident: &Ident, payload_crc: u32, stamp: u32, tag: u32, buf: &mut [u8]) -> u32 {
         ident.encode(buf);
-        put_u32(buf, 52, crc(payload));
+        put_u32(buf, 52, payload_crc);
         put_u32(buf, 56, stamp);
         let sum = crc32c::crc32c_append(tag, &buf[..60]);
         put_u32(buf, 60, sum);
@@ -508,7 +508,7 @@ mod tests {
     #[test]
     fn an_entry_header_round_trips_and_names_its_payload() {
         let mut buf = [0u8; ENTRY_HEADER];
-        let sum = EntryHeader::encode(&ident(), b"payload", 9, TAG, &mut buf);
+        let sum = EntryHeader::encode(&ident(), crc(b"payload"), 9, TAG, &mut buf);
         let header = EntryHeader::decode(&buf, TAG).expect("intact");
         assert_eq!(header.ident, ident());
         assert_eq!(header.payload_crc, crc(b"payload"));

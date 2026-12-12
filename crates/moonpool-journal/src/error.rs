@@ -149,6 +149,17 @@ pub enum CommitError {
         /// Whether the batch may be on disk.
         durable: Durable,
     },
+    /// A [`merge`](crate::Journal::merge) refused to write a copy: its
+    /// bytes no longer match the payload CRC of the original entry, read
+    /// and checked a moment before, so they changed in memory. Nothing of
+    /// the batch was written (a roll before it may have started a new,
+    /// empty pair), the originals stay live and the journal is not
+    /// poisoned: merge again. Memory that flips bits is worth a look.
+    #[error("the merge copy of position {position} changed in memory; the batch was not written")]
+    CopyChanged {
+        /// The position of the copy.
+        position: u64,
+    },
     /// An earlier commit failed or was dropped: memory no longer matches the
     /// disk. Reopen.
     #[error("the journal is poisoned by an earlier failure; reopen it")]
