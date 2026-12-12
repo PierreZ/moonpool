@@ -195,12 +195,26 @@ caller writes the position again or clears it. The caller decides when to
 merge: bitcask's fragmentation and dead-bytes triggers (`needs_merge`) are
 not here.
 
-Where it follows bitcask (`bitcask:merge/3`, `merge_single_entry/6`,
-`inner_merge_write/6` at `d84c8d9`) and where it differs:
+A call finds the live entries by walking the oldest pair's hint file with a
+cursor that survives between calls, and by asking the keydir of each hint
+record whether its position still points at that very record. So a call
+costs the records it passes, not the size of the keydir, and a call that
+has met every live position of the pair (the keydir counts them per pair)
+reads no further. A damaged hint record, or a hint block the medium fails
+to read, can hide a live entry that the open rebuilt from its data file:
+the cursor never moves past a damaged record, and when a walk reaches the
+end of the hint file without meeting every live position, the merge walks
+the keydir for that pair instead (`Merge::keydir_walks`).
+
+Where it follows bitcask (`bitcask:merge/3`, `merge_files/1`,
+`merge_single_entry/6`, `out_of_date/8`, `inner_merge_write/6` at
+`d84c8d9`) and where it differs:
 
 | bitcask | here |
 |---|---|
-| folds each input file in chunks, copies an entry the keydir still points at | walks the keydir for the input pair, reads only what it copies, in runs |
+| folds each input data file in chunks, dead entries too, and copies an entry the keydir still points at (`out_of_date/8`: same file, same offset) | walks the input pair's hint records from a cursor kept between calls and copies an entry the keydir still points at (same pair, same hint record); reads only what it copies, in runs |
+| one merge folds each input file whole | a call stops at its budget and the next one goes on from the cursor; it stops reading hints once it met every live position of the pair |
+| a file whose fold fails is skipped and stays | a walk that misses a live position falls back to the keydir for that pair |
 | writes into separate merge files beside the writer | one owner: the copies are a batch in the active pair, whole or absent |
 | `prefix` or `full` merge drops tombstones; `partial` forwards them | always the oldest pairs: tombstones are dropped |
 | a file whose fold fails is skipped, CRC errors skipped | a damaged entry is reported and keeps its pair |

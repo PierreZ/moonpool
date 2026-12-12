@@ -25,6 +25,11 @@ section compares each number with what `basho/bitcask` does at `d84c8d9`.
   to 90% live: the entry headers, the hint records and the padding of each
   batch to a block. It frees what is dead (36.6 MiB down to 5.1 MiB at 10%
   live).
+- **A merge call costs what it passes, not the keydir.** With a budget of
+  64 KiB (512 small entries), one call takes about 1.2 to 1.4 ms at 100,000
+  and at 1,000,000 keys, where it took 6.0 and 28.6 ms when each call
+  walked the whole keydir. It walks the oldest pair's hint records from a
+  cursor kept between calls.
 - **An open costs about 0.3 µs per key at 1 million keys** (318 ms). It
   reads every 64-byte hint record and every entry of the last batch.
 - **Entries are read in runs**, not one by one: the last batch at open,
@@ -101,9 +106,9 @@ it copied. Live keys that are already in the active pair are not copied.
 
 | live | pairs merged | calls | payload copied | bytes written | write amplification | syncs | bytes read | read calls | disk before | disk after | time ms |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| 10% | 16 | 2 | 3.1 MiB | 3.5 MiB | 1.1 | 11 | 22.8 MiB | 1298 | 36.6 MiB | 5.1 MiB | 89 |
-| 50% | 16 | 9 | 16.9 MiB | 19.3 MiB | 1.1 | 60 | 35.1 MiB | 52 | 36.6 MiB | 20.8 MiB | 117 |
-| 90% | 16 | 15 | 28.2 MiB | 32.1 MiB | 1.1 | 102 | 33.5 MiB | 49 | 36.6 MiB | 33.6 MiB | 137 |
+| 10% | 16 | 2 | 3.1 MiB | 3.5 MiB | 1.1 | 11 | 24.7 MiB | 1408 | 36.6 MiB | 5.1 MiB | 94 |
+| 50% | 16 | 9 | 16.9 MiB | 19.3 MiB | 1.1 | 60 | 37.6 MiB | 236 | 36.6 MiB | 20.8 MiB | 127 |
+| 90% | 16 | 15 | 28.2 MiB | 32.1 MiB | 1.1 | 102 | 36.0 MiB | 260 | 36.6 MiB | 33.6 MiB | 157 |
 
 Each call commits one batch of copies (two durable writes) and the metainfo
 that lets the merged pairs go (two more); deleting files and rolling onto
@@ -119,6 +124,32 @@ and 33.5 MiB, 117 and 137 ms).
 At 10% live, the runs read the dead entries between two live ones when
 the gap is one block or less: 22.8 MiB read where one read per live entry
 read 15.5 MiB, in 1,298 calls instead of 3,174, and 89 ms instead of 140.
+
+The merge finds the live entries by walking each input pair's hint records,
+so it now also reads the hint files: about 2 MiB more in all, and about 190
+more read calls (the first hint read of a pair is one block, and each next
+one twice as large, up to 1 MiB). The bytes and calls above are this run's;
+the times are within the noise of this disk (the same run on the code
+before the cursor: 103, 117 and 197 ms).
+
+## Merge calls on a large keydir
+
+A journal of N live records of 64 B, 1024 per commit, files rolling at 2 MiB, then 50 `merge` calls with a budget of 64 KiB each: the cost of one call, which copies about the same entries whatever N is.
+
+| keys | pairs | copied per call | µs per call | bytes read per call | read calls per call |
+|---|---|---|---|---|---|
+| 100000 | 7 | 512 | 1395 | 123.4 KiB | 8.0 |
+| 1000000 | 62 | 512 | 1206 | 123.4 KiB | 8.0 |
+
+Before the cursor, each call walked the whole keydir to find the live
+entries of the oldest pair, so its cost grew with the keydir: 5,959 µs per
+call at 100,000 keys and 28,617 µs at 1,000,000 keys (64.0 KiB read in one
+call per call, the same example on `dd1464a`). Now a call reads the hint
+records from where the last one stopped and asks the keydir about each
+one, so it costs the same at both sizes. It reads about 59 KiB of hint
+records per call for 512 entries (32 KiB of records): the doubling hint
+reads go past the last entry the budget takes, and each call reads again
+the block the last one stopped in.
 
 ## Open
 
@@ -201,7 +232,8 @@ come from the source, not from a run.
 | merge trigger | `needs_merge/2`: fragmentation ≥ 60% or dead bytes > 512 MiB trigger; files with ≥ 40% fragmentation, > 128 MiB dead or < 10 MiB join the merge | none: the caller calls `merge(budget)` |
 | merge output | new data and hint files written beside the writer, then the old files deleted | the copies are one batch in the active pair, whole or absent; old pairs go once the metainfo that lets them go is durable |
 | open | reads each hint file (falls back to the data file without one) | syncs and drops the cache of each file, reads each hint record, and every entry of the last batch, in runs |
-| fold, merge input | `fold_file_loop/8` reads the whole data file in chunks of 64 KiB, doubled while one entry does not fit, up to 128 MiB, dead entries too | reads only the entries the keydir names, in runs of up to 1 MiB, with gaps of one block or less read through; an entry larger than a run is read alone |
+| merge, live or dead | `out_of_date/8` asks the keydir of each entry the fold meets: same timestamp, file id and offset | the merge asks the keydir of each hint record: same pair and same hint record; a walk that misses a live position falls back to the keydir for that pair |
+| fold, merge input | `fold_file_loop/8` reads the whole data file in chunks of 64 KiB, doubled while one entry does not fit, up to 128 MiB, dead entries too | the merge walks the input pair's hint records from a cursor kept between calls (one block, doubled per read up to 1 MiB) and asks the keydir of each; it reads only the live entries, in runs of up to 1 MiB, with gaps of one block or less read through; an entry larger than a run is read alone |
 | one `get` | one `pread` of the entry's total size, from the keydir | one read of the entry's header and payload, from the keydir |
 
 What the numbers say against bitcask:

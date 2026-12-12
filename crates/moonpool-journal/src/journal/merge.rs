@@ -1,13 +1,28 @@
 //! Merge: copy the live entries of the oldest pairs forward and delete those
 //! pairs. Bitcask's `bitcask:merge/3` (`merge1/4`, `merge_files/1`,
-//! `merge_single_entry/6`, `inner_merge_write/6`) with a prefix of the
-//! readable files as input.
+//! `merge_single_entry/6`, `out_of_date/8`, `inner_merge_write/6`) with a
+//! prefix of the readable files as input.
 //!
-//! Bitcask folds each input file and copies an entry when the keydir still
-//! points at it (`out_of_date/8`); here the keydir already says where each
-//! live position is, so the merge walks it and reads only what it copies,
-//! in runs of entries that sit close together ([`runs`](crate::runs)), where
-//! bitcask reads the whole file in chunks, dead entries too.
+//! Bitcask folds each input data file from its start, every entry, dead
+//! ones too, and asks the keydir of each whether it still points there
+//! (`out_of_date/8`: same file, same offset). Here the merge walks the
+//! input pair's hint file, the 64-byte records, with a cursor that survives
+//! between calls, and asks the keydir the same question of each record:
+//! does its position still point at this pair and this very record? So a
+//! call costs the records it passes, not the size of the keydir. It reads
+//! only the entries it copies, in runs of entries that sit close together
+//! ([`runs`](crate::runs)), and it stops reading the hint file once it has
+//! met every live position the pair holds (the keydir counts them).
+//!
+//! A hint record can be damaged, or a block of the hint file can fail to
+//! read, while its entry is live: the open rebuilt that position from its
+//! entry, so the keydir knows it and the hint file does not. When a walk
+//! ends without meeting every live position of the pair, the merge walks
+//! the keydir for that pair instead, as it did before the cursor
+//! ([`Merge::keydir_walks`]). Bitcask's fold has no such fallback: it skips
+//! a file whose fold fails (`merge_files/1` logs "skipping file"), and the
+//! file stays.
+//!
 //! Bitcask writes into separate merge files while the writer goes on; here
 //! one owner does both, so the copies are an ordinary batch in the active
 //! pair: whole or absent after a crash, and the chain of pairs stays one
@@ -17,14 +32,28 @@
 //! skipped as bitcask's fold does: it is reported, and its pair stays until
 //! the caller writes the position again or clears it.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
-use super::{Journal, entry_footprint};
+use super::{Journal, Located, entry_footprint};
 use crate::batch::Batch;
-use crate::format::{BLOCK_U64, Id, MAX_BATCH_RECORDS, MAX_OFFSET};
-use crate::runs::{Run, Want, plan, read_run};
+use crate::format::{
+    BLOCK_U64, Hint, Id, Kind, MAX_BATCH_RECORDS, MAX_OFFSET, RECORD_SIZE, RECORD_U64, Slot,
+    u64_of, usize_of,
+};
+use crate::io::read_bytes;
+use crate::runs::{RUN_BYTES, Run, Want, plan, read_run};
 use crate::{CommitError, Durable};
 use moonpool_core::LocalStorageProvider;
+
+/// Where the next merge goes on: a hint record of the oldest pair that
+/// still holds a live position. Every position that points into the pair
+/// has its hint record here or later.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Cursor {
+    pair: u64,
+    hint_off: u64,
+}
 
 /// What one [`Journal::merge`] call did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -40,6 +69,13 @@ pub struct Merge {
     /// [`read`](Journal::read) that returned [`ReadError::Damaged`], fetch
     /// each from a peer and write it again, or clear it.
     pub damaged: Vec<(u64, Id)>,
+    /// Hint records this call read: the records it passed from where the
+    /// last call stopped, padding included, not the whole keydir.
+    pub hints_read: u64,
+    /// Pairs whose hint walk did not meet every live position the pair
+    /// holds (a damaged hint record, a block that failed to read), so the
+    /// merge walked the keydir for them, as a merge did before the cursor.
+    pub keydir_walks: u32,
     /// Only the active pair is left: there is nothing to merge.
     pub done: bool,
 }
@@ -80,11 +116,58 @@ fn next_range(
     planned.start..end
 }
 
+/// The first hint read of a pair takes one block; each next one twice as
+/// many, up to [`RUN_BYTES`]: a call that copies a little reads a little,
+/// and a long walk takes few calls. Bitcask's fold reads 64 KiB and grows
+/// for a large entry (`bitcask_fileops:fold_file_loop/8`).
+const FIRST_HINT_READ: u64 = BLOCK_U64;
+
+/// The batch one merge call builds, and what it found so far.
+struct Copies {
+    out: Merge,
+    batch: Batch,
+    entry_bytes: u64,
+    budget: u64,
+}
+
+impl Copies {
+    /// The batch takes no more: full of records, or past the budget with
+    /// at least one copy.
+    fn full(&self) -> bool {
+        self.batch.len() == MAX_BATCH_RECORDS
+            || (!self.batch.is_empty() && self.entry_bytes >= self.budget)
+    }
+}
+
+/// One pair's part of a merge call.
+#[derive(Default)]
+struct PairPass {
+    /// The pair's data file length, read with its first run.
+    data_len: Option<u64>,
+    /// Positions this call copied or reported from the pair: a keydir walk
+    /// after the hint walk leaves them out.
+    handled: BTreeSet<u64>,
+    /// The batch took no more before the pair was done.
+    stopped: bool,
+    /// The lowest hint record the next call must start at or before: the
+    /// first entry not taken, a damaged entry, or a damaged hint record.
+    hold: Option<u64>,
+    /// A live entry of the pair is damaged: the pair stays.
+    damaged: bool,
+}
+
+impl PairPass {
+    fn hold(&mut self, hint_at: u64) {
+        self.hold = Some(self.hold.map_or(hint_at, |held| held.min(hint_at)));
+    }
+}
+
 impl<P: LocalStorageProvider> Journal<P> {
     /// Copy the live entries of the oldest pairs into the active pair, up to
     /// about `budget` bytes, then delete each pair that holds nothing live
     /// any more. A call copies at least one entry when there is one, so a
-    /// budget of 0 still makes progress.
+    /// budget of 0 still makes progress, and it goes on where the last one
+    /// stopped: the records it passed are not read again.
     ///
     /// The copies are one batch, committed like any other: a crash leaves
     /// all of them or none, and the old entries stay live until the batch is
@@ -105,82 +188,32 @@ impl<P: LocalStorageProvider> Journal<P> {
         if self.poisoned {
             return Err(CommitError::Poisoned);
         }
-        let mut out = Merge::default();
+        let mut copies = Copies {
+            out: Merge::default(),
+            batch: Batch::new(),
+            entry_bytes: 0,
+            budget,
+        };
         let active = self.active_pair();
-        let mut batch = Batch::new();
-        let mut entry_bytes = 0_u64;
         let inputs: Vec<u64> = self.pairs.range(..active).map(|(n, _)| *n).collect();
-        'pairs: for number in inputs {
-            let mut live: Vec<(u64, bool, Want)> = self
-                .keydir
-                .slots
-                .iter()
-                .filter(|(_, at)| at.file == number)
-                .map(|(position, at)| (*position, at.damaged, at.want()))
-                .collect();
-            // In file order: the reads go through the data file once, in
-            // runs.
-            live.sort_unstable_by_key(|(_, _, want)| want.offset);
-            let wants: Vec<Want> = live
-                .iter()
-                .filter(|(_, damaged, _)| !damaged)
-                .map(|(_, _, want)| *want)
-                .collect();
-            let mut runs = plan(&wants);
-            let mut next_run = 0;
-            let mut run: Option<(Range<usize>, Run)> = None;
-            let mut data_len = None;
-            let mut next_want = 0;
-            for (position, damaged, want) in live {
-                if damaged {
-                    out.damaged.push((position, want.ident.id));
-                    continue;
-                }
-                if batch.len() == MAX_BATCH_RECORDS || (!batch.is_empty() && entry_bytes >= budget)
-                {
-                    break 'pairs;
-                }
-                let index = next_want;
-                next_want += 1;
-                if !run
-                    .as_ref()
-                    .is_some_and(|(range, _)| range.contains(&index))
-                {
-                    // Runs cover the wants in order, so the next want
-                    // starts the next run.
-                    let room = (entry_bytes, budget, MAX_BATCH_RECORDS - batch.len());
-                    let range = next_range(&mut runs, &mut next_run, &wants, room);
-                    match self
-                        .read_merge_run(number, &mut data_len, &wants[range.clone()])
-                        .await
-                    {
-                        Ok(bytes) => run = Some((range, bytes)),
-                        Err(error) => return Err(self.read_failed(error)),
-                    }
-                }
-                let payload = run
-                    .as_ref()
-                    .and_then(|(_, bytes)| bytes.checked(&want, self.tag));
-                if let Some((_, payload)) = payload {
-                    let footprint = entry_footprint(want.ident.len);
-                    if entry_bytes.saturating_add(footprint) > MAX_OFFSET / 2 {
-                        break 'pairs;
-                    }
-                    entry_bytes += footprint;
-                    out.copied += 1;
-                    batch.put(position, want.ident.id, payload.to_vec());
-                } else {
-                    if let Some(at) = self.keydir.slots.get_mut(&position) {
-                        at.damaged = true;
-                    }
-                    out.damaged.push((position, want.ident.id));
-                }
-            }
-            if !out.damaged.is_empty() {
-                // The pair stays: no later pair can go before it.
+        let mut cursor = None;
+        for number in inputs {
+            let pass = self.merge_pair(number, &mut copies).await?;
+            if pass.stopped || pass.damaged {
+                // The pair stays, and no later pair can go before it.
+                cursor = pass.hold.map(|hint_off| Cursor {
+                    pair: number,
+                    hint_off,
+                });
                 break;
             }
         }
+        let Copies {
+            mut out,
+            batch,
+            entry_bytes,
+            ..
+        } = copies;
         out.bytes = entry_bytes;
         // Counted by number: the commit may roll onto a new pair too.
         let before: Vec<u64> = self.pairs.range(..active).map(|(n, _)| *n).collect();
@@ -189,6 +222,7 @@ impl<P: LocalStorageProvider> Journal<P> {
             self.commit_unchecked(batch, floor, entry_bytes, true)
                 .await?;
         }
+        self.merge_at = cursor;
         let removed = before
             .iter()
             .filter(|n| !self.pairs.contains_key(n))
@@ -196,6 +230,190 @@ impl<P: LocalStorageProvider> Journal<P> {
         out.pairs_removed = u32::try_from(removed).unwrap_or(u32::MAX);
         out.done = self.pairs.len() == 1;
         Ok(out)
+    }
+
+    /// Copy what the batch has room for of pair `number`'s live entries:
+    /// walk its hint file from the cursor and ask the keydir of each record,
+    /// then walk the keydir for the pair if the hint walk did not meet every
+    /// live position.
+    async fn merge_pair(
+        &mut self,
+        number: u64,
+        copies: &mut Copies,
+    ) -> Result<PairPass, CommitError> {
+        let mut pass = PairPass::default();
+        let live_count = self.keydir.refs.get(&number).copied().unwrap_or(0);
+        if live_count == 0 {
+            return Ok(pass);
+        }
+        let mut at = match self.merge_at {
+            Some(cursor) if cursor.pair == number => cursor.hint_off,
+            _ => BLOCK_U64,
+        };
+        if copies.full() {
+            pass.stopped = true;
+            pass.hold(at);
+            return Ok(pass);
+        }
+        let hint_end = self.hint_end_of(number);
+        let mut piece = FIRST_HINT_READ;
+        let mut met = 0_usize;
+        while at < hint_end && met < live_count && !pass.stopped {
+            let len = piece.min(hint_end - at);
+            let bytes = match read_bytes(&self.pairs[&number].hint, at, usize_of(len)).await {
+                Ok(bytes) => bytes,
+                Err(error) => return Err(self.read_failed(error)),
+            };
+            copies.out.hints_read += len / RECORD_U64;
+            let mut live = Vec::new();
+            for (index, record) in bytes.as_chunks::<RECORD_SIZE>().0.iter().enumerate() {
+                let hint_at = at + u64_of(index) * RECORD_U64;
+                match Hint::decode(record, self.tag) {
+                    Slot::Valid(hint) => {
+                        if let Some(located) = self.live_at(number, hint, hint_at) {
+                            live.push((hint.ident.position, located));
+                        }
+                    }
+                    // It may name a live entry the open rebuilt from the
+                    // data file: the next call starts no later than here.
+                    Slot::Damaged => pass.hold(hint_at),
+                    Slot::Zero => {}
+                }
+            }
+            met += live.len();
+            at += len;
+            piece = (piece * 2).min(RUN_BYTES);
+            self.copy_live(number, &live, copies, &mut pass).await?;
+        }
+        if met < live_count && !pass.stopped {
+            // The walk reached the end of the hint file without meeting
+            // every live position: the keydir knows the rest.
+            copies.out.keydir_walks += 1;
+            let mut live: Vec<(u64, Located)> = self
+                .keydir
+                .slots
+                .iter()
+                .filter(|(position, located)| {
+                    located.file == number && !pass.handled.contains(position)
+                })
+                .map(|(position, located)| (*position, *located))
+                .collect();
+            // In hint order, which is file order: the reads go through the
+            // data file once, in runs, and the cursor moves forward.
+            live.sort_unstable_by_key(|(_, located)| located.hint_at);
+            self.copy_live(number, &live, copies, &mut pass).await?;
+        }
+        Ok(pass)
+    }
+
+    /// The keydir's record of the position `hint` names, if it still points
+    /// at this very hint record of pair `number`: the entry is live.
+    fn live_at(&self, number: u64, hint: Hint, hint_at: u64) -> Option<Located> {
+        if hint.ident.kind != Kind::Put {
+            return None;
+        }
+        self.keydir
+            .slots
+            .get(&hint.ident.position)
+            .filter(|located| located.file == number && located.hint_at == hint_at)
+            .copied()
+    }
+
+    /// Copy `live` (positions of pair `number`, in hint order) into the
+    /// batch while it has room; report the damaged ones.
+    async fn copy_live(
+        &mut self,
+        number: u64,
+        live: &[(u64, Located)],
+        copies: &mut Copies,
+        pass: &mut PairPass,
+    ) -> Result<(), CommitError> {
+        let wants: Vec<Want> = live
+            .iter()
+            .filter(|(_, located)| !located.damaged)
+            .map(|(_, located)| located.want())
+            .collect();
+        let mut runs = plan(&wants);
+        let mut next_run = 0;
+        let mut run: Option<(Range<usize>, Run)> = None;
+        let mut next_want = 0;
+        for &(position, located) in live {
+            if located.damaged {
+                Self::report_damaged(position, located, copies, pass);
+                continue;
+            }
+            if copies.full() {
+                pass.stopped = true;
+                pass.hold(located.hint_at);
+                return Ok(());
+            }
+            let want = located.want();
+            let index = next_want;
+            next_want += 1;
+            if !run
+                .as_ref()
+                .is_some_and(|(range, _)| range.contains(&index))
+            {
+                // Runs cover the wants in order, so the next want starts the
+                // next run.
+                let room = (
+                    copies.entry_bytes,
+                    copies.budget,
+                    MAX_BATCH_RECORDS - copies.batch.len(),
+                );
+                let range = next_range(&mut runs, &mut next_run, &wants, room);
+                match self
+                    .read_merge_run(number, &mut pass.data_len, &wants[range.clone()])
+                    .await
+                {
+                    Ok(bytes) => run = Some((range, bytes)),
+                    Err(error) => return Err(self.read_failed(error)),
+                }
+            }
+            let payload = run
+                .as_ref()
+                .and_then(|(_, bytes)| bytes.checked(&want, self.tag));
+            if let Some((_, payload)) = payload {
+                let footprint = entry_footprint(want.ident.len);
+                if copies.entry_bytes.saturating_add(footprint) > MAX_OFFSET / 2 {
+                    pass.stopped = true;
+                    pass.hold(located.hint_at);
+                    return Ok(());
+                }
+                copies.entry_bytes += footprint;
+                copies.out.copied += 1;
+                copies.batch.put(position, want.ident.id, payload.to_vec());
+                pass.handled.insert(position);
+            } else {
+                if let Some(at) = self.keydir.slots.get_mut(&position) {
+                    at.damaged = true;
+                }
+                Self::report_damaged(position, located, copies, pass);
+            }
+        }
+        Ok(())
+    }
+
+    /// Report a live position whose entry is damaged: it keeps its pair,
+    /// and the next call starts no later than its hint record, to report it
+    /// again until the caller writes it again or clears it.
+    fn report_damaged(position: u64, located: Located, copies: &mut Copies, pass: &mut PairPass) {
+        copies.out.damaged.push((position, located.ident.id));
+        pass.damaged = true;
+        pass.hold(located.hint_at);
+        pass.handled.insert(position);
+    }
+
+    /// Where pair `number`'s hint records end: the next pair's header
+    /// fences it.
+    fn hint_end_of(&self, number: u64) -> u64 {
+        let (_, next) = self
+            .pairs
+            .range(number + 1..)
+            .next()
+            .expect("an input pair has a pair after it");
+        debug_assert_eq!(next.header.prev, number, "pairs chain one to the next");
+        next.header.prev_hint_end
     }
 
     /// Read one run of pair `number`'s data file. The file's length is

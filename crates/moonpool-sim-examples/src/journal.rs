@@ -1050,6 +1050,15 @@ async fn maintain(
         if merge.done {
             assert_reachable!("a merge left only the active pair");
         }
+        if merge.keydir_walks > 0 {
+            // Only a damaged hint record, or a hint block the medium failed
+            // to read, hides a live position from the walk.
+            assert_always!(
+                disk == Disk::Faulty,
+                "on an honest disk a merge's hint walk meets every live position"
+            );
+            assert_reachable!("a merge walked the keydir for a pair its hints did not cover");
+        }
         merge.damaged
     } else {
         match journal.scrub(budget).await {
