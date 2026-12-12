@@ -28,6 +28,7 @@ use crate::format::{
     Slot, align_up, crc, entry_footprint, stamp_is_later, u64_of, usize_of,
 };
 use crate::io::read_bytes;
+use crate::runs::{Want, plan, read_run};
 
 /// Where the file before a pair ends, from the pair's header.
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +50,17 @@ pub(crate) struct Resolved {
     pub hint_at: u64,
     /// The entry is damaged and its identity survived: corrupt.
     pub damaged: bool,
+}
+
+impl Resolved {
+    /// The entry this write expects in the data file.
+    pub(crate) fn want(&self) -> Want {
+        Want {
+            offset: self.offset,
+            ident: self.ident,
+            entry_crc: self.entry_crc,
+        }
+    }
 }
 
 /// What the scan of one pair found.
@@ -441,21 +453,23 @@ pub(crate) async fn scan<F: LocalStorageFile>(
 
 /// The tail batch of the last pair: read each entry whose hint record is
 /// valid. Its hint proves it durable, so a damaged entry is corrupt.
+///
+/// The entries are read in runs ([`runs`](crate::runs)): a full batch of
+/// small entries is one read, not two reads per entry.
 async fn check_tail<F: LocalStorageFile>(
     data: &BlockFile<F>,
     data_len: u64,
     writes: &mut [Resolved],
     context: &Context,
 ) -> Result<(), OpenError> {
-    for write in writes.iter_mut() {
-        let entry = read_entry(data, data_len, write.offset, context.tag).await?;
-        match entry {
-            EntryRead::Intact(header)
-                if header.ident == write.ident && header.crc == write.entry_crc =>
-            {
-                check_stamp(&header, context)?;
+    let wants: Vec<Want> = writes.iter().map(Resolved::want).collect();
+    for range in plan(&wants) {
+        let run = read_run(data, data_len, &wants[range.clone()]).await?;
+        for (write, want) in writes[range.clone()].iter_mut().zip(&wants[range]) {
+            match run.checked(want, context.tag) {
+                Some((header, _)) => check_stamp(&header, context)?,
+                None => write.damaged = true,
             }
-            _ => write.damaged = true,
         }
     }
     Ok(())

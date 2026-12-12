@@ -1292,3 +1292,111 @@ fn a_scrub_leaves_the_hints_of_an_unwitnessed_last_batch_to_the_next_open() {
         assert!(recovery.hints_rewritten);
     });
 }
+
+/// One batch of 300 puts of mixed sizes: most a few dozen bytes (many to a
+/// block), every seventh 5,000 bytes (across blocks), and position 200
+/// larger than one run of reads.
+fn mixed_batch() -> Vec<(u64, u64, usize)> {
+    (1..=300_u64)
+        .map(|position| {
+            let len = match position {
+                200 => 1_200_000,
+                p if p % 7 == 0 => 5_000,
+                p => 20 + usize::try_from(p % 40).expect("small"),
+            };
+            (position, 1, len)
+        })
+        .collect()
+}
+
+/// Damage, in a journal holding [`mixed_batch`], a payload byte of 50, a
+/// header byte of 120 and a payload byte of 200: three entries whose
+/// neighbours share their blocks and must read intact.
+async fn damage_mixed(sim: &mut SimWorld, journal: &J) -> Vec<(u64, Id)> {
+    let (_, (entry, at)) = spots(journal, 50);
+    flip(sim, entry, at).await;
+    let (entry, at) = header_spot(journal, 120);
+    flip(sim, entry, at).await;
+    let (_, (entry, at)) = spots(journal, 200);
+    flip(sim, entry, at).await;
+    vec![(50, id_of(50)), (120, id_of(120)), (200, id_of(200))]
+}
+
+#[test]
+fn a_last_batch_read_in_runs_names_each_damaged_entry_and_only_those() {
+    runtime().block_on(async {
+        let mut sim = sim(60);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &mixed_batch()).await;
+        let damaged = damage_mixed(&mut sim, &journal).await;
+        drop(journal);
+        let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(recovery.corrupt, damaged);
+        assert!(!recovery.torn);
+        for (position, _, _) in mixed_batch() {
+            let corrupt = damaged.iter().any(|(p, _)| *p == position);
+            assert_eq!(
+                matches!(journal.state(position), State::Corrupt { .. }),
+                corrupt,
+                "position {position}"
+            );
+        }
+    });
+}
+
+#[test]
+fn replay_scrub_and_merge_read_in_runs_and_answer_what_each_read_answers() {
+    runtime().block_on(async {
+        let mut sim = sim(61);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &mixed_batch()).await;
+        // A later batch: the mixed one is no longer the tail, so the open
+        // trusts its hints and only the reads find the damage.
+        let journal = put(&mut sim, journal, &[(1_000, 1, 10)]).await;
+        let damaged = damage_mixed(&mut sim, &journal).await;
+        drop(journal);
+        let (mut journal, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(recovery.corrupt, Vec::new());
+
+        let replay = run(&mut sim, move |_| async move {
+            let replay = journal.replay(..).await;
+            (journal, replay)
+        })
+        .await;
+        journal = replay.0;
+        let replay = replay.1.expect("replay");
+        assert_eq!(replay.len(), 301);
+        let mut errors = Vec::new();
+        for (position, answer) in replay {
+            let (back, read) = read(&mut sim, journal, position).await;
+            journal = back;
+            match (answer, read) {
+                (Ok(entry), Ok(bytes)) => {
+                    assert_eq!(entry.payload, bytes, "position {position}");
+                    let len = mixed_batch()
+                        .iter()
+                        .find(|(p, _, _)| *p == position)
+                        .map_or(10, |(_, _, len)| *len);
+                    assert_eq!(bytes, payload(position, 1, len), "position {position}");
+                }
+                (Err(ReadError::Damaged { id, .. }), Err(ReadError::Damaged { .. })) => {
+                    errors.push((position, id));
+                }
+                (answer, read) => panic!("position {position}: replay {answer:?}, read {read:?}"),
+            }
+        }
+        assert_eq!(errors, damaged);
+
+        let (journal, found) = scrub_pass(&mut sim, journal, 0).await;
+        assert_eq!(found.damaged, damaged, "{found:?}");
+        assert_eq!(found.hints_repaired, 0);
+
+        let (journal, found) = merge(&mut sim, journal, 1 << 30).await;
+        assert_eq!(found.damaged, damaged, "{found:?}");
+        // Every intact entry of the pair is copied; the damaged ones keep
+        // the pair.
+        assert_eq!(found.copied, 297, "{found:?}");
+        assert_eq!(found.pairs_removed, 0, "{found:?}");
+        assert!(journal.pairs().contains(&1));
+    });
+}

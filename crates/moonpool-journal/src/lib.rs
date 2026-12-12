@@ -263,6 +263,7 @@ mod journal;
 mod meta;
 mod pair;
 mod recover;
+mod runs;
 
 pub use batch::Batch;
 pub use error::{CommitError, Durable, OpenError, ReadError};

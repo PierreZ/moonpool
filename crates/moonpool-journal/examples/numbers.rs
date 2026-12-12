@@ -15,8 +15,12 @@
 //!    writes, per byte of live payload, and what it frees.
 //! 3. **Open.** A journal of N small records: the time of `Journal::open`
 //!    (which syncs each file and drops its cached pages, then reads every
-//!    hint record) and the bytes it reads.
+//!    hint record and the last batch's entries), the bytes it reads and its
+//!    read calls.
 //! 4. **Keydir.** The heap the open journal holds per live key.
+//! 5. **Replay and scrub.** A journal of N small records: the bytes and the
+//!    read calls of a `replay` of every position and of one whole `scrub`
+//!    pass.
 //!
 //! `--quick` runs small sizes; CI runs it that way, so the example stays
 //! runnable. The numbers recorded in
@@ -111,6 +115,8 @@ struct Counts {
     bytes_written: u64,
     /// Bytes read.
     bytes_read: u64,
+    /// Read calls.
+    reads: u64,
 }
 
 impl Counts {
@@ -121,6 +127,7 @@ impl Counts {
             dir_syncs: self.dir_syncs - before.dir_syncs,
             bytes_written: self.bytes_written - before.bytes_written,
             bytes_read: self.bytes_read - before.bytes_read,
+            reads: self.reads - before.reads,
         }
     }
 
@@ -149,7 +156,10 @@ impl Counter {
     }
 
     fn read(&self, bytes: usize) {
-        self.add(|c| c.bytes_read += bytes as u64);
+        self.add(|c| {
+            c.bytes_read += bytes as u64;
+            c.reads += 1;
+        });
     }
 }
 
@@ -390,6 +400,7 @@ async fn main() -> Result<()> {
     commits(&mut out, &mut bench, &plan).await?;
     merges(&mut out, &mut bench, &plan).await?;
     opens(&mut out, &mut bench, &plan).await?;
+    replays(&mut out, &mut bench, &plan).await?;
     print!("{out}");
     remove_if_present(&args.path)?;
     Ok(())
@@ -571,9 +582,9 @@ async fn merges(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> 
     )?;
     writeln!(
         out,
-        "| live | pairs merged | calls | payload copied | bytes written | write amplification | syncs | disk before | disk after | time ms |"
+        "| live | pairs merged | calls | payload copied | bytes written | write amplification | syncs | bytes read | read calls | disk before | disk after | time ms |"
     )?;
-    writeln!(out, "|---|---|---|---|---|---|---|---|---|---|")?;
+    writeln!(out, "|---|---|---|---|---|---|---|---|---|---|---|---|")?;
     let config = JournalConfig {
         max_file_size: plan.merge_file,
         ..JournalConfig::default()
@@ -602,13 +613,15 @@ async fn merges(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> 
         let live_bytes = copied * MERGE_RECORD;
         writeln!(
             out,
-            "| {}% | {} | {calls} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {}% | {} | {calls} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             100 - dead_tenths * 10,
             sealed.len(),
             mebibytes(live_bytes),
             mebibytes(counts.bytes_written),
             ratio(counts.bytes_written, live_bytes),
             counts.syncs(),
+            mebibytes(counts.bytes_read),
+            counts.reads,
             mebibytes(disk_before),
             mebibytes(dir_bytes(Path::new(&dir))?),
             elapsed.as_millis(),
@@ -634,9 +647,9 @@ async fn opens(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> {
     )?;
     writeln!(
         out,
-        "| keys | data + hint files | pairs | open ms | µs per 1,000 keys | bytes read |"
+        "| keys | data + hint files | pairs | open ms | µs per 1,000 keys | bytes read | read calls |"
     )?;
-    writeln!(out, "|---|---|---|---|---|---|")?;
+    writeln!(out, "|---|---|---|---|---|---|---|")?;
     writeln!(memory, "## Keydir memory\n")?;
     writeln!(
         memory,
@@ -677,12 +690,13 @@ async fn opens(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> {
         let micros = u64::try_from(elapsed.as_micros())?;
         writeln!(
             out,
-            "| {keys} | {} | {} | {} | {} | {} |",
+            "| {keys} | {} | {} | {} | {} | {} | {} |",
             mebibytes(disk),
             journal.pairs().len(),
             elapsed.as_millis(),
             ratio(micros * 1000, keys),
             mebibytes(counts.bytes_read),
+            counts.reads,
         )?;
         writeln!(
             memory,
@@ -695,6 +709,80 @@ async fn opens(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> {
     writeln!(out)?;
     writeln!(memory)?;
     out.push_str(&memory);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 5. Replay and scrub.
+
+async fn replays(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> {
+    const RECORD: usize = 64;
+    const BATCH: u64 = 1024;
+    writeln!(out, "## Replay and scrub\n")?;
+    writeln!(
+        out,
+        "A journal of N records of {RECORD} B, {BATCH} per commit, default files \
+         (64 MiB), opened again. Then `replay(..)` reads every position, and \
+         `scrub` is called with a budget of 1 MiB until it ends a pass. The \
+         scrub counts include its syncs and its reads of the metainfo, the \
+         file headers and every hint record.\n"
+    )?;
+    writeln!(
+        out,
+        "| keys | replay ms | replay bytes read | replay read calls | scrub calls | scrub ms | scrub bytes read | scrub read calls |"
+    )?;
+    writeln!(out, "|---|---|---|---|---|---|---|---|")?;
+    let payload = vec![0x3C_u8; RECORD];
+    for &keys in &plan.open_keys {
+        let (mut journal, dir, id) = bench.create("replay", JournalConfig::default()).await?;
+        for first in (0..keys).step_by(usize::try_from(BATCH)?) {
+            let mut batch = Batch::new();
+            for position in first..(first + BATCH).min(keys) {
+                batch.put(position, [0; ID_SIZE], payload.clone());
+            }
+            journal.commit(batch).await?;
+        }
+        drop(journal);
+        let (mut journal, _recovery) =
+            Journal::open(bench.provider(), &dir, id, JournalConfig::default())
+                .await?
+                .ok_or("the journal is gone")?;
+
+        let before = bench.counter.get();
+        let started = Instant::now();
+        let entries = journal.replay(..).await?;
+        let replay_ms = started.elapsed().as_millis();
+        let replay = bench.counter.get().since(before);
+        if entries.len() as u64 != keys || entries.iter().any(|(_, read)| read.is_err()) {
+            return Err("the replay lost keys".into());
+        }
+        drop(entries);
+
+        let before = bench.counter.get();
+        let started = Instant::now();
+        let mut calls = 0_u64;
+        loop {
+            let scrub = journal.scrub(MIB).await?;
+            calls += 1;
+            if !scrub.damaged.is_empty() {
+                return Err(format!("the scrub found damage: {scrub:?}").into());
+            }
+            if scrub.pass_done {
+                break;
+            }
+        }
+        let scrub_ms = started.elapsed().as_millis();
+        let scrub = bench.counter.get().since(before);
+        writeln!(
+            out,
+            "| {keys} | {replay_ms} | {} | {} | {calls} | {scrub_ms} | {} | {} |",
+            mebibytes(replay.bytes_read),
+            replay.reads,
+            mebibytes(scrub.bytes_read),
+            scrub.reads,
+        )?;
+    }
+    writeln!(out)?;
     Ok(())
 }
 

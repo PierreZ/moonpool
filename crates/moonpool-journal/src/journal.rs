@@ -14,7 +14,7 @@ use crate::batch::{Batch, Write};
 use crate::format::{
     BLOCK, BLOCK_U64, ENTRY_HEADER, ENTRY_HEADER_U64, EntryHeader, FileHeader, Hint, Id, Ident,
     Kind, MAX_BATCH_RECORDS, MAX_OFFSET, META_COPY_B_AT, META_MAX, Meta, RECORD_SIZE, RECORD_U64,
-    RECORDS_PER_BLOCK, align_up, crc, entry_footprint, journal_tag, u64_of, usize_of,
+    RECORDS_PER_BLOCK, align_up, entry_footprint, journal_tag, u64_of, usize_of,
 };
 use crate::io::{block_buf, read_bytes, read_from_device, write_blocks_durable};
 use crate::meta::{META_NAME, MetaFile, remove_leftover};
@@ -22,6 +22,7 @@ use crate::pair::{
     self, DATA_COPY, HINT_COPY, HINT_PROB, Pair, data_name, hint_name, open_file, parse_name,
 };
 use crate::recover::{Context, Fence, FileScan, Resolved, scan};
+use crate::runs::{Run, Want, plan, read_run};
 use crate::{CommitError, Durable, OpenError, ReadError};
 
 mod merge;
@@ -168,6 +169,17 @@ struct Located {
     entry_crc: u32,
     hint_at: u64,
     damaged: bool,
+}
+
+impl Located {
+    /// The entry this write expects in its data file.
+    fn want(&self) -> Want {
+        Want {
+            offset: self.offset,
+            ident: self.ident,
+            entry_crc: self.entry_crc,
+        }
+    }
 }
 
 impl From<(u64, Resolved)> for Located {
@@ -970,29 +982,28 @@ impl<P: LocalStorageProvider> Journal<P> {
             .pairs
             .get(&at.file)
             .ok_or(ReadError::Empty { position })?;
+        let want = at.want();
         let len = usize_of(u64::from(at.ident.len));
         let bytes = match read_bytes(&pair.data, at.offset, ENTRY_HEADER + len).await {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Err(damaged),
             Err(error) => return Err(error.into()),
         };
-        let intact = EntryHeader::decode(&bytes[..ENTRY_HEADER], self.tag).is_some_and(|header| {
-            header.ident == at.ident
-                && header.crc == at.entry_crc
-                && crc(&bytes[ENTRY_HEADER..]) == header.payload_crc
-        });
-        if !intact {
-            return Err(damaged);
-        }
+        let run = Run::new(at.offset, bytes);
+        let (_, payload) = run.checked(&want, self.tag).ok_or(damaged)?;
         Ok(Entry {
             position,
             id: at.ident.id,
-            payload: bytes[ENTRY_HEADER..].to_vec(),
+            payload: payload.to_vec(),
         })
     }
 
     /// Read every position in `range`, in order: what each
     /// [`read`](Self::read) answers.
+    ///
+    /// The entries are read pair by pair in file order, in runs
+    /// ([`runs`](crate::runs)): entries that sit close together cost one
+    /// read, not one each.
     ///
     /// # Errors
     /// An I/O error that is not the medium's.
@@ -1000,15 +1011,61 @@ impl<P: LocalStorageProvider> Journal<P> {
         &self,
         range: impl RangeBounds<u64>,
     ) -> Result<Vec<(u64, Result<Entry, ReadError>)>, std::io::Error> {
-        let positions: Vec<u64> = self.keydir.slots.range(range).map(|(p, _)| *p).collect();
-        let mut out = Vec::with_capacity(positions.len());
-        for position in positions {
-            match self.read(position).await {
-                Err(ReadError::Io(error)) => return Err(error),
-                read => out.push((position, read)),
+        let located: Vec<(u64, Located)> = self
+            .keydir
+            .slots
+            .range(range)
+            .map(|(p, at)| (*p, *at))
+            .collect();
+        // A position whose pair is gone reads as empty, as for `read`.
+        let mut answers: Vec<Result<Entry, ReadError>> = located
+            .iter()
+            .map(|(position, _)| {
+                Err(ReadError::Empty {
+                    position: *position,
+                })
+            })
+            .collect();
+        // The live entries of each pair, as indexes into `located`.
+        let mut by_pair: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        for (index, (position, at)) in located.iter().enumerate() {
+            if at.damaged {
+                answers[index] = Err(ReadError::Damaged {
+                    position: *position,
+                    id: at.ident.id,
+                });
+            } else if self.pairs.contains_key(&at.file) {
+                by_pair.entry(at.file).or_default().push(index);
             }
         }
-        Ok(out)
+        for (number, mut indexes) in by_pair {
+            let data = &self.pairs[&number].data;
+            indexes.sort_unstable_by_key(|index| located[*index].1.offset);
+            let wants: Vec<Want> = indexes.iter().map(|i| located[*i].1.want()).collect();
+            let data_len = data.size_in_blocks().await? * BLOCK_U64;
+            for run_range in plan(&wants) {
+                let run = read_run(data, data_len, &wants[run_range.clone()]).await?;
+                for (index, want) in indexes[run_range.clone()].iter().zip(&wants[run_range]) {
+                    let (position, at) = &located[*index];
+                    answers[*index] = match run.checked(want, self.tag) {
+                        Some((_, payload)) => Ok(Entry {
+                            position: *position,
+                            id: at.ident.id,
+                            payload: payload.to_vec(),
+                        }),
+                        None => Err(ReadError::Damaged {
+                            position: *position,
+                            id: at.ident.id,
+                        }),
+                    };
+                }
+            }
+        }
+        Ok(located
+            .iter()
+            .zip(answers)
+            .map(|((position, _), answer)| (*position, answer))
+            .collect())
     }
 
     /// Make `batch` durable: whole, or absent after a crash.
