@@ -107,6 +107,7 @@ use moonpool_sim::{
     TimeProvider, Workload, assert_always, assert_reachable, assert_sometimes,
 };
 
+use crate::journal_edges::Edges;
 use crate::support::{invalid_state, unless_shutdown};
 
 /// The journal's directory on the node's disk.
@@ -136,7 +137,7 @@ fn hint_path(number: u64) -> String {
 }
 
 /// A count or offset as a disk offset.
-fn u64_of(n: usize) -> u64 {
+pub(crate) fn u64_of(n: usize) -> u64 {
     u64::try_from(n).expect("a usize fits in a u64")
 }
 
@@ -195,11 +196,15 @@ impl Pending {
         batch
     }
 
+    /// The value this batch leaves at `position`: its last put there. An
+    /// earlier put at the same position is replaced and never lands.
     fn put_at(&self, position: u64) -> impl Iterator<Item = &Value> {
         self.puts
             .iter()
-            .filter(move |(p, _)| *p == position)
+            .rev()
+            .find(|(p, _)| *p == position)
             .map(|(_, v)| v)
+            .into_iter()
     }
 }
 
@@ -337,7 +342,10 @@ impl LedgerState {
             }
         }
         self.last = LastBatch {
-            witnessed: pending.meta.is_some() || pending.floor.is_some(),
+            // The commit writes the metainfo only when it changes it or
+            // raises the floor: a floor at or below the one in force
+            // writes nothing more than the batch.
+            witnessed: pending.meta.is_some() || pending.floor.is_some_and(|f| f > self.floor),
             before,
         };
         for (position, value) in pending.puts {
@@ -347,8 +355,10 @@ impl LedgerState {
             self.acked.retain(|p, _| !range.contains(p));
         }
         if let Some(floor) = pending.floor {
+            if floor > self.floor {
+                assert_reachable!("the node raised its floor");
+            }
             self.floor = self.floor.max(floor);
-            assert_reachable!("the node raised its floor");
         }
         if let Some(meta) = pending.meta {
             self.meta = meta;
@@ -375,6 +385,11 @@ impl Ledger {
             .0
             .lock()
             .expect("ledger lock poisoned: prior task panicked"))
+    }
+
+    /// The acknowledged positions, floor and metainfo.
+    pub(crate) fn view(&self) -> (BTreeMap<u64, Value>, u64, Vec<u8>) {
+        self.with(|state| (state.acked.clone(), state.floor, state.meta.clone()))
     }
 
     /// How many positions hold an acknowledged value.
@@ -533,6 +548,7 @@ pub(crate) enum Opened {
 /// Open the journal, or create it in an empty directory, and judge a
 /// refusal: evidence only on the faulty disk.
 pub(crate) async fn open(ctx: &SimContext, disk: Disk) -> Opened {
+    crate::journal_edges::at_boot(ctx, &Edges::shared(ctx), DIR, ID).await;
     let provider = ctx.storage().clone();
     let opened = match Journal::open(provider.clone(), DIR, ID, config()).await {
         Ok(Some(found)) => Ok(found),
@@ -584,6 +600,14 @@ async fn run(
                     Err(ended) => return ended,
                 },
                 Err(ended) => return ended,
+            }
+        } else if let Some(edge) = Edges::shared(ctx)
+            .call(ctx)
+            .filter(|_| writer == Writer::Random)
+        {
+            if let Err(error) = crate::journal_edges::call(ctx, &mut journal, ledger, edge).await {
+                // A read failed: nothing was written.
+                return Ended::Open(OpenError::Io(error));
             }
         } else if let Err(error) = step(ctx, &mut journal, ledger, writer).await {
             return Ended::Commit(error);
@@ -948,9 +972,16 @@ fn check_whole_or_absent(
     let survivors: Vec<&(u64, Value)> = pending
         .puts
         .iter()
-        .filter(|(p, v)| {
-            *p >= floor && !pending.clears.iter().any(|r| r.contains(p)) && acked.get(p) != Some(v)
+        .enumerate()
+        .filter(|(index, (p, v))| {
+            // A later put at the same position replaces this one.
+            let replaced = pending.puts[index + 1..].iter().any(|(q, _)| q == p);
+            !replaced
+                && *p >= floor
+                && !pending.clears.iter().any(|r| r.contains(p))
+                && acked.get(p) != Some(v)
         })
+        .map(|(_, put)| put)
         .collect();
     let landed = |(position, (id, payload)): &(u64, Value)| {
         replay.iter().any(|(p, read)| {
@@ -1045,7 +1076,7 @@ async fn maintain(
     ledger: &Ledger,
     disk: Disk,
 ) -> Result<Maintained, Ended> {
-    let budget = ctx.random().random_range(0..64_000_u64);
+    let budget = Edges::shared(ctx).budget(ctx);
     let mut damaged = if ctx.random().random_bool(0.5) {
         let merge = match journal.merge(budget).await {
             Ok(merge) => merge,
@@ -1251,6 +1282,9 @@ fn draw(ctx: &SimContext, floor: u64, version: u64) -> Pending {
         2 => pending.meta = Some(format!("term={version}").into_bytes()),
         _ => {}
     }
+    if let Some(edge) = Edges::shared(ctx).batch(ctx) {
+        edge.batch(ctx, &mut pending, (floor, version));
+    }
     if let Some(new_floor) = pending.floor {
         pending.puts.retain(|(p, _)| *p >= new_floor);
     }
@@ -1308,6 +1342,17 @@ async fn step(
                 }
             });
         }
+        if matches!(error, CommitError::Io { .. }) {
+            // Memory no longer matches the disk: every later commit is
+            // refused until the node opens the journal again.
+            let again = journal.commit(Batch::new()).await;
+            assert_always!(
+                matches!(again, Err(CommitError::Poisoned)),
+                "a commit after a failed one is refused as Poisoned",
+                { "answer" => format!("{again:?}") }
+            );
+            assert_reachable!("journal edge: a commit after a failed one");
+        }
         return Err(error);
     }
     if journal.pairs().last().copied() != active {
@@ -1319,7 +1364,15 @@ async fn step(
             .iter()
             .filter_map(|(position, _)| journal.layout(*position))
             .collect(),
-        puts_only: pending.clears.is_empty(),
+        // Two puts at one position share one layout, so the hint records no
+        // longer follow the puts one for one: the strikes that need that
+        // order skip such a batch.
+        puts_only: pending.clears.is_empty()
+            && pending
+                .puts
+                .iter()
+                .enumerate()
+                .all(|(i, (p, _))| pending.puts[i + 1..].iter().all(|(q, _)| q != p)),
     };
     // While this batch is the last one, random faults spare its hint
     // records past the first block: a strike on that block then leaves

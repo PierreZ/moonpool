@@ -12,7 +12,10 @@
 //!   acknowledged write, with no damage reported and no open refused.
 //!
 //! The node also merges and scrubs the journal now and then; each run must
-//! see a merge delete a pair and a scrub finish a pass.
+//! see a merge delete a pair and a scrub finish a pass. Among its calls it
+//! sends the edge inputs of `journal_edges` (refused batches, odd floors,
+//! metainfo and positions, reads of nothing, odd budgets and opens), and
+//! each run of the random writer must send every one of them.
 //!
 //! Then the same two disks again with the hash-chain writer
 //! (`journal_chain::ChainNode`): blocks at sequential positions, each naming
@@ -31,6 +34,7 @@ use moonpool_sim::{
 };
 use moonpool_sim_examples::journal::{Disk, JournalNode, JournalStrike, JournalWorkload};
 use moonpool_sim_examples::journal_chain::ChainNode;
+use moonpool_sim_examples::journal_edges;
 use moonpool_sim_examples::support::{finish_or_exit_on_failure, finish_or_exit_unless_reached};
 
 /// A kill kept, in the page cache, sectors that a failed writeback left off
@@ -128,12 +132,18 @@ const MUST_REACH: [&str; 3] = [
     "a merge refused a copy that changed in memory",
 ];
 
-/// Fail unless `report` reached each of [`MUST_REACH`].
-fn finish(report: &SimulationReport) {
+/// Fail unless `report` reached each of [`MUST_REACH`], and, for the
+/// random writer, each edge input of [`journal_edges::MUST_REACH`].
+fn finish(report: &SimulationReport, writer: Writer) {
     finish_or_exit_on_failure(report);
     if env::<u64>("JOURNAL_SIM_SEED").is_none() {
         for msg in MUST_REACH {
             finish_or_exit_unless_reached(report, msg);
+        }
+        if matches!(writer, Writer::Random) {
+            for msg in journal_edges::MUST_REACH {
+                finish_or_exit_unless_reached(report, msg);
+            }
         }
     }
 }
@@ -146,7 +156,10 @@ fn main() {
 
     if wanted("faulty") {
         eprintln!("=== journal on a faulty disk ===");
-        finish(&run(Disk::Faulty, Writer::Random, seeds(50)));
+        finish(
+            &run(Disk::Faulty, Writer::Random, seeds(50)),
+            Writer::Random,
+        );
     }
     // More seeds: a seed is cheap, and the path this disk is for (a failed
     // writeback, then a restart that keeps the page cache, then a power
@@ -154,17 +167,17 @@ fn main() {
     if wanted("honest") {
         eprintln!("=== journal on an honest disk ===");
         let honest = run(Disk::Honest, Writer::Random, seeds(500));
-        finish(&honest);
+        finish(&honest, Writer::Random);
         if env::<u64>("JOURNAL_SIM_SEED").is_none() {
             finish_or_exit_unless_reached(&honest, STRANDED_KEPT);
         }
     }
     if wanted("chain-faulty") {
         eprintln!("=== hash chain on a faulty disk ===");
-        finish(&run(Disk::Faulty, Writer::Chain, seeds(50)));
+        finish(&run(Disk::Faulty, Writer::Chain, seeds(50)), Writer::Chain);
     }
     if wanted("chain-honest") {
         eprintln!("=== hash chain on an honest disk ===");
-        finish(&run(Disk::Honest, Writer::Chain, seeds(200)));
+        finish(&run(Disk::Honest, Writer::Chain, seeds(200)), Writer::Chain);
     }
 }
