@@ -29,6 +29,10 @@ fn io(error: &std::io::Error) -> SimulationError {
 /// The first boot creates files `0`, `1`, ... one after the other, and
 /// counts each create before it is issued and after it returned. A later
 /// boot checks that no create the first boot left in flight ever lands.
+///
+/// The check needs the simulation with no CPU model: then the process sees
+/// each finished create before the next event, so a create that landed is
+/// always counted done before a kill can strike.
 struct CreatingProcess;
 
 #[async_trait]

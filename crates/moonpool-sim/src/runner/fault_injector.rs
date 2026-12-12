@@ -889,8 +889,9 @@ impl FaultContext {
     ///
     /// Restarting a process that is still running is an in-place restart:
     /// the old boot is killed like a force kill — its task, the tasks it
-    /// spawned and its connections (peers see them aborted); storage is
-    /// left alone — and recorded as a `ProcessForceKill` fault with cause
+    /// spawned and its connections (peers see them aborted); the disk keeps
+    /// what it holds, but the boot's in-flight I/O fails and never lands —
+    /// and recorded as a `ProcessForceKill` fault with cause
     /// [`ProcessKillKind::RestartInPlace`].
     /// The fresh instance boots one scheduler tick later, once the executor
     /// has dropped the old boot, so two boots of one process never run side
