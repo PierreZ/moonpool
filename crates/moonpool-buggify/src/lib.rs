@@ -409,11 +409,27 @@ macro_rules! hint {
 /// // One declarer among several in this process: its view is its own.
 /// # let r3 = Replication::tolerates(vec![Replica::new("10.0.1.3")], 0, 0);
 /// shard!("journal/orders", by = "node 2", current = r3);
+/// // That declarer stops serving the shard: its view leaves, others stay.
+/// shard!("journal/orders", by = "node 2", withdraw);
 /// ```
 ///
 /// Outside a simulation the arguments are not evaluated.
 #[macro_export]
 macro_rules! shard {
+    ($name:expr, withdraw $(,)?) => {
+        if $crate::shard::is_active() {
+            $crate::shard::withdraw_at(&$name, None, concat!(file!(), ":", line!()));
+        }
+    };
+    ($name:expr, by = $by:expr, withdraw $(,)?) => {
+        if $crate::shard::is_active() {
+            $crate::shard::withdraw_at(
+                &$name,
+                Some(::std::string::ToString::to_string(&$by)),
+                concat!(file!(), ":", line!()),
+            );
+        }
+    };
     ($name:expr $(,)?) => {
         if $crate::shard::is_active() {
             $crate::shard::declare_at($name, None, None, None, concat!(file!(), ":", line!()));

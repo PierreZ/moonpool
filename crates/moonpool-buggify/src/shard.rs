@@ -16,6 +16,8 @@
 //! shard!("journal/orders", current = r1, next = r2.clone()); // moving
 //! shard!("journal/orders", current = r2); // the move is done
 //! shard!("journal/orders"); // gone
+//! # let key = "node 1";
+//! shard!("journal/orders", by = key, withdraw); // this declarer leaves
 //! ```
 //!
 //! A shard is a named piece of data that several replicas hold. Its
@@ -34,6 +36,18 @@
 //! view belongs to its declarer: the calling process, or, with `by = key`,
 //! one declarer inside it (`shard!(name, by = key, current = r1)`). Only
 //! the declarer of a move aborts it.
+//!
+//! A declarer that stops serving a shard (a member that left, a coordinator
+//! set that handed over and stopped) **withdraws** its view with
+//! `shard!(name, withdraw)` or `shard!(name, by = key, withdraw)`: its stable
+//! view leaves the book, and the other declarers' views stay. Without it the
+//! last view of a stopped declarer would hold the shard to an old
+//! replication for the rest of the run. A move it had in flight stays: its
+//! `next` may still take effect without it, so the move ends only when a
+//! declaration names that `next` as `current`. A declarer that gave up its own
+//! move declares its `current` again (the abort), then withdraws. Withdraw
+//! only after the declarers that take over have declared their views: a
+//! shard with no view left is not protected.
 //!
 //! Like [`hint!`](crate::hint!), a declaration is **inert** outside a
 //! simulation: no sink is installed, the arguments are not evaluated, and
@@ -331,6 +345,9 @@ pub trait Sink {
     /// The calling process opened its copy of `shard` and found it intact
     /// (see [`intact`]).
     fn intact(&self, shard: &str);
+    /// The declarer `by` inside the calling process withdrew its view of
+    /// `shard` at `site` (see [`withdraw_at`]).
+    fn withdraw(&self, shard: &str, by: Option<String>, site: &'static str);
 }
 
 thread_local! {
@@ -373,6 +390,18 @@ pub fn declare_at(
                 site,
                 by,
             });
+        }
+    });
+}
+
+/// Withdraw the view of `name` that `by` inside the calling process
+/// declared, at `site`: the declarer no longer serves the shard. Use
+/// [`shard!`](crate::shard!) with `withdraw`, which names the site and skips
+/// the call outside a simulation.
+pub fn withdraw_at(name: &str, by: Option<String>, site: &'static str) {
+    SINK.with(|slot| {
+        if let Some(sink) = slot.borrow().as_ref() {
+            sink.withdraw(name, by, site);
         }
     });
 }
@@ -480,7 +509,10 @@ mod tests {
         );
     }
 
-    struct Recording(Rc<RefCell<Vec<Declaration>>>);
+    /// Withdrawals as `(shard, by)`.
+    type Withdrawn = Rc<RefCell<Vec<(String, Option<String>)>>>;
+
+    struct Recording(Rc<RefCell<Vec<Declaration>>>, Withdrawn);
 
     impl Sink for Recording {
         fn declare(&self, declaration: Declaration) {
@@ -488,6 +520,29 @@ mod tests {
         }
         fn caught_up(&self, _shard: &str, _replica: &Replica) {}
         fn intact(&self, _shard: &str) {}
+        fn withdraw(&self, shard: &str, by: Option<String>, _site: &'static str) {
+            self.1.borrow_mut().push((shard.to_string(), by));
+        }
+    }
+
+    #[test]
+    fn withdraw_reaches_the_sink_with_its_declarer() {
+        let withdrawn = Rc::new(RefCell::new(Vec::new()));
+        set_sink(Box::new(Recording(
+            Rc::new(RefCell::new(Vec::new())),
+            Rc::clone(&withdrawn),
+        )));
+        crate::shard!("journal/orders", withdraw);
+        crate::shard!("journal/orders", by = 7, withdraw);
+        clear_sink();
+        crate::shard!("journal/orders", withdraw);
+        assert_eq!(
+            *withdrawn.borrow(),
+            vec![
+                ("journal/orders".to_string(), None),
+                ("journal/orders".to_string(), Some("7".to_string())),
+            ]
+        );
     }
 
     #[test]
@@ -505,7 +560,7 @@ mod tests {
     #[test]
     fn a_sink_receives_every_form() {
         let seen = Rc::new(RefCell::new(Vec::new()));
-        set_sink(Box::new(Recording(Rc::clone(&seen))));
+        set_sink(Box::new(Recording(Rc::clone(&seen), Rc::default())));
         let r1 = Replication::tolerates(replicas(&["a", "b", "c"]), 1, 1);
         let r2 = Replication::tolerates(replicas(&["b", "c", "d"]), 1, 1);
         crate::shard!("s", current = r1.clone());
