@@ -15,7 +15,9 @@
 //!
 //! Every commit syncs twice: once for the entries, once for the hint
 //! records. A commit that raises the floor writes the metainfo too (two more
-//! syncs), and a commit that rolls creates a new file pair.
+//! syncs), a commit that rolls creates a new file pair, and a commit that
+//! reaches the end of the zeros the files were grown with first grows them
+//! by another `--grow-kib` (one more durable write per file).
 //! `TokioStorageProvider` runs file I/O on Tokio's blocking pool, so the
 //! numbers include that hand-off.
 //!
@@ -82,6 +84,10 @@ struct Args {
     /// Write a time series (every 500 ms) to this CSV file.
     #[arg(long)]
     csv: Option<PathBuf>,
+    /// KiB by which the active files grow ahead of the batches (zeros
+    /// written durable); 0 keeps the default 256 KiB.
+    #[arg(long, default_value_t = 0)]
+    grow_kib: u64,
     /// Keep the journals on disk after the run.
     #[arg(long)]
     keep: bool,
@@ -109,6 +115,11 @@ impl Args {
                 Direct::Disabled => DirectIo::Disabled,
                 Direct::Optional => DirectIo::Optional,
                 Direct::Required => DirectIo::Required,
+            },
+            grow_step: if self.grow_kib == 0 {
+                JournalConfig::default().grow_step
+            } else {
+                self.grow_kib.saturating_mul(1024)
             },
         }
     }

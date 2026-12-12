@@ -110,6 +110,22 @@ A failed commit poisons the journal. `CommitError::Io` says through
 commit future dropped before it returns (a timeout, a losing `select!`
 branch) is a failed commit too.
 
+The active pair's two files **grow ahead** of the batches, by
+`JournalConfig::grow_step` (256 KiB by default, 16 KiB in `small()`): zeros,
+written durable, before a batch lands in them. Bitcask appends, so each of
+its synced writes also moves the file's size, and the file system syncs the
+inode and the block allocation with the data (a journal commit on ext4 and
+xfs). A batch here lands in space the file already holds, so its durable
+write syncs its own blocks alone (on a copy-on-write file system such as
+btrfs or zfs it gains nothing, and costs the zeros). The zeros past the last batch read as
+nothing at open: no hint record or entry header decodes from them. The step
+doubles from an eighth of `grow_step` up to all of it, stops at `max_file_size` (a batch that crosses it appends),
+and a roll or an open trims the zeros no batch reached. A write of more than
+a quarter of a step appends instead, as bitcask does: zeros under it would
+cost about as much as the sync they save. On the
+cloud disk of the bench this halved the latency of a small commit
+([journal-numbers.md](https://github.com/PierreZ/moonpool/blob/main/docs/benchmarks/journal-numbers.md)).
+
 A commit encodes its entries and hints in place, in block-aligned
 `AlignedBuf`s, and hands them to the zero-copy `BlockFile` writes: the
 kernel reads the journal's own buffer, and a direct-I/O file never copies it.
@@ -118,7 +134,8 @@ kernel reads the journal's own buffer, and a direct-I/O file never copies it.
 
 A commit names its moments with `moonpool_buggify::hint!`: "journal: entries
 durable, hints not written", "journal: batch durable, metainfo stale" and
-"journal: new file pair written, directory not synced". They are no-ops in
+"journal: new file pair written, directory not synced" and "journal: files
+grown, batch not written". They are no-ops in
 production. In a simulation the simulator may reboot the process at one of
 them, so the crash loops land on each boundary of the protocol, not only
 where a random crash falls.

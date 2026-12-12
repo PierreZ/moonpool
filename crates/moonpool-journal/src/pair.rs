@@ -8,7 +8,7 @@
 
 use std::io;
 
-use moonpool_core::{BlockFile, DirectIo, LocalStorageProvider, OpenOptions};
+use moonpool_core::{BlockFile, DirectIo, LocalStorageFile, LocalStorageProvider, OpenOptions};
 
 use crate::format::{BLOCK, FileHeader};
 use crate::io::{block_buf, write_blocks_durable};
@@ -130,6 +130,23 @@ pub(crate) async fn create<P: LocalStorageProvider>(
         hint,
         header: *header,
     })
+}
+
+/// Cut a sealed pair's files at the ends its successor's header fences
+/// them at: what lies past them (the zeros the active files were grown
+/// with, a torn batch) is never read again. Not synced: a crash may keep
+/// the old lengths, and the bytes past the fence stay unread.
+pub(crate) async fn trim<F: LocalStorageFile>(
+    pair: &Pair<F>,
+    data_end: u64,
+    hint_end: u64,
+) -> io::Result<()> {
+    for (file, end) in [(&pair.data, data_end), (&pair.hint, hint_end)] {
+        if file.get_ref().size().await? > end {
+            file.get_ref().set_len(end).await?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
