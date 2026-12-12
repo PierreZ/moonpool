@@ -366,7 +366,7 @@ With rot always possible, every damage report is plausible, also one the
 journal caused itself. So the node runs again on an **honest disk**
 (`Disk::Honest`), with only the families that never change bytes a sync
 reported durable: crashes with their torn, lost and shorn sectors, failed
-syncs and writebacks, short transfers, lost directory entries and slow disks.
+writes, syncs and writebacks, short transfers, lost directory entries and slow disks.
 Nothing on this disk explains damage, so there is no exception left: no
 read is damaged, no entry is `Corrupt`, no open refuses, and nothing
 acknowledged is dropped.

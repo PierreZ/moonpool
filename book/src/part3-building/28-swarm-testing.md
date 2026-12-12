@@ -56,7 +56,7 @@ SimulationBuilder::new()
 
 Both masks have the same shape: `all()`, `none()`, `with(fault)`, `without(fault)` and `contains(fault)`. The default is `all()`. A mask is applied after profile sampling and after `Chaos::BuggifyKnobs`, right before the world is built, and it consumes no randomness. Adding or removing a mask shifts no draw, so recipes and replays stay valid. A family a mask removes is never chosen, whatever the seed's coin said.
 
-The `NetworkFault` families are `Clog`, `Partition`, `BitFlip`, `RandomClose`, `ConnectFailure`, `ClockDrift`, `BuggifiedDelay`, `PairLatency` and `BlackHole`. The `StorageFault` families are `Corruption`, `Eio`, `Misdirect`, `PhantomWrite`, `SyncFailure`, `ShortTransfer`, `DirEntryLoss`, `CrashDamage`, `Degradation`, `DiskFailure`, `DroppedMutationDiscard` and `WritebackError`. Partial reads and writes are TCP behaviour driven by buggify, not a family, so no mask touches them.
+The `NetworkFault` families are `Clog`, `Partition`, `BitFlip`, `RandomClose`, `ConnectFailure`, `ClockDrift`, `BuggifiedDelay`, `PairLatency` and `BlackHole`. The `StorageFault` families are `Corruption`, `ReadEio`, `WriteEio`, `Misdirect`, `PhantomWrite`, `SyncFailure`, `ShortTransfer`, `DirEntryLoss`, `CrashDamage`, `Degradation`, `DiskFailure`, `DroppedMutationDiscard` and `WritebackError`. Partial reads and writes are TCP behaviour driven by buggify, not a family, so no mask touches them.
 
 `NetworkFault::ALL` and `StorageFault::ALL` list the families, and `name()` gives each one in `snake_case` (`bit_flip`, `sync_failure`). `NetworkFaultMask::of(&chaos)` and `StorageFaultMask::of(&config)` go the other way: the families a sampled profile has on. `names()` writes a mask as a comma-separated list.
 

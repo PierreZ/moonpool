@@ -22,7 +22,8 @@ export const NOTES = {
   BlackHole: ["A connection that stays open and delivers nothing: a half-open connection, a dead middlebox.", "A wait with no timeout. A peer that is believed alive with no heartbeat."],
   // StorageFault
   Corruption: ["Bit rot and bad sectors.", "A record that is read without a checksum."],
-  Eio: ["A disk that reports an I/O error.", "An error path that goes on as if the write landed."],
+  ReadEio: ["A sector the disk can no longer read: it fails every read until it is written again.", "A store that takes an unreadable block for an empty one, or never repairs it."],
+  WriteEio: ["A write the disk refuses with an I/O error: nothing lands.", "An error path that goes on as if the write landed."],
   Misdirect: ["Firmware that reads or writes the wrong sector.", "A checksum that does not cover the position of its record."],
   PhantomWrite: ["A lost write: the disk says yes and stores nothing.", "Data that is trusted with no read back and no chain of checksums."],
   SyncFailure: ["A sync that reports an error. The data stays dirty, so a new sync can still write it.", "A sync result that is not checked: data that is acknowledged as durable and is not."],
