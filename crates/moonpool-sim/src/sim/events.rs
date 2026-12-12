@@ -101,7 +101,8 @@ pub enum Event {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessKillKind {
-    /// A graceful reboot's grace period expired: persistent storage survives.
+    /// A graceful reboot's grace period expired: persistent storage survives,
+    /// the boot's in-flight I/O fails and its handles close.
     GracePeriodExpired,
     /// A [`RebootKind::Crash`](crate::RebootKind::Crash) reboot: unsynced
     /// storage state is lost.
@@ -114,8 +115,9 @@ pub enum ProcessKillKind {
     KillKeepCache,
     /// [`FaultContext::restart`](crate::FaultContext::restart) of a
     /// process that was still running: the old boot is killed (task, task
-    /// scope, connections; storage untouched, as when the process exits
-    /// on its own) and the fresh boot follows one tick later.
+    /// scope, connections; the disk keeps what it holds, as when the
+    /// process exits on its own, but the boot's in-flight I/O fails and its
+    /// handles close) and the fresh boot follows one tick later.
     RestartInPlace,
 }
 

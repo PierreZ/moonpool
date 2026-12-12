@@ -1610,6 +1610,50 @@ impl StorageEngine {
         self.crash_process(ip, true, true)
     }
 
+    /// A kill of `ip` that leaves its disk alone: a graceful reboot whose
+    /// grace ran out, or a restart in place. The disk keeps every write and
+    /// name the process made, synced or not, as when a process exits; only
+    /// the I/O of the boot that is still in flight ends here, failed, and
+    /// its handles close. Without this, an operation whose future the kill
+    /// dropped would still land later, in the lifetime of the next boot: a
+    /// file the dead boot was creating would appear while the new boot
+    /// formats the same directory. A real kernel settles a process's
+    /// system calls before the process is gone. Draws nothing.
+    pub(crate) fn simulate_exit(&mut self, ip: IpAddr) -> StorageActions {
+        let file_ids = self.files_owned_by(ip);
+        let mut actions = StorageActions::default();
+        self.end_in_flight_io(ip, &file_ids, true, &mut actions);
+        actions
+    }
+
+    /// End the in-flight I/O of `ip`'s boot: no namespace operation and no
+    /// operation on a handle of its files takes effect any more. With
+    /// `close_files`, every handle closes too, so an unlinked file the
+    /// process still held is gone with it.
+    fn end_in_flight_io(
+        &mut self,
+        ip: IpAddr,
+        file_ids: &[FileId],
+        close_files: bool,
+        actions: &mut StorageActions,
+    ) {
+        self.fail_namespace_ops(ip, actions);
+        let handle_ids = self
+            .state
+            .handles
+            .iter()
+            .filter_map(|(id, handle)| file_ids.contains(&handle.file_id).then_some(*id))
+            .collect::<Vec<_>>();
+        for handle_id in handle_ids {
+            self.fail_handle_operations(handle_id, actions, close_files);
+        }
+        if close_files {
+            for file_id in file_ids {
+                self.drop_file_if_unlinked(*file_id);
+            }
+        }
+    }
+
     fn crash_process(&mut self, ip: IpAddr, close_files: bool, keep_cache: bool) -> StorageActions {
         // The reboot replaces a failed disk; the operations it parked are
         // failed below with the rest of the process's in-flight I/O.
@@ -1668,24 +1712,7 @@ impl StorageEngine {
         self.state.note_damage_changed();
 
         let mut actions = StorageActions::default();
-        // A namespace operation still in flight never takes effect.
-        self.fail_namespace_ops(ip, &mut actions);
-        let handle_ids = self
-            .state
-            .handles
-            .iter()
-            .filter_map(|(id, handle)| file_ids.contains(&handle.file_id).then_some(*id))
-            .collect::<Vec<_>>();
-        for handle_id in handle_ids {
-            self.fail_handle_operations(handle_id, &mut actions, close_files);
-        }
-        // A crash closes every handle the process held, so an unlinked file
-        // it was still reading is gone with it.
-        if close_files {
-            for file_id in file_ids {
-                self.drop_file_if_unlinked(file_id);
-            }
-        }
+        self.end_in_flight_io(ip, &file_ids, close_files, &mut actions);
         actions.fault(SimFaultEvent::StorageCrash { ip: ip.to_string() });
         for event in sector_events {
             actions.fault(event);
