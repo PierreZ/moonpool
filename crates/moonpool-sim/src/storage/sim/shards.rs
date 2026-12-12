@@ -447,6 +447,7 @@ mod tests {
                 current: Some(Replication::tolerates(replicas, 1, 1)),
                 next: None,
                 site: "test:1",
+                by: None,
             },
             || true,
         );
