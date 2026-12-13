@@ -7,10 +7,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use moonpool_sim::{
-    Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, FaultContext, FaultInjector,
-    Invariant, NetworkProvider, Process, RebootKind, SIM_FAULT_EVENT_NAME, SimContext,
-    SimulationBuilder, SimulationResult, TcpListenerTrait, TimeProvider, TraceQuery, Workload,
-    assert_always,
+    Attrition, AttritionScope, Chaos, ChaosMode, FaultContext, FaultInjector, Invariant,
+    NetworkProvider, Process, RebootKind, SIM_FAULT_EVENT_NAME, SimContext, SimulationBuilder,
+    SimulationResult, TcpListenerTrait, TimeProvider, TraceQuery, Workload, assert_always,
 };
 
 use std::cell::Cell;
@@ -220,15 +219,12 @@ fn test_builtin_attrition() {
         .workload(TimedWorkload(Duration::from_secs(25)))
         .enable_chaos([Chaos::Attrition {
             config: Attrition {
-                max_dead: 1,
                 prob_graceful: 0.3,
                 prob_crash: 0.5,
                 prob_wipe: 0.2,
                 recovery_delay_ms: None,
                 grace_period_ms: None,
                 scope: AttritionScope::PerProcess,
-                victims: AttritionVictims::Any,
-                wipe_budget: None,
             },
             mode: ChaosMode::Random,
         }])
@@ -455,10 +451,6 @@ fn test_graceful_reboot_force_kills_stuck_process() {
 }
 
 // ============================================================================
-// Test: max_dead limits concurrent kills
-// ============================================================================
-
-// ============================================================================
 // Reboot timing invariant: validates grace period and event ordering
 // ============================================================================
 
@@ -510,8 +502,13 @@ impl Invariant for RebootTimingInvariant {
                             .u64("grace_period_ms")
                             .expect("graceful shutdown carries grace_period_ms");
                         let actual_delta = entry.time_ms - entries[j].time_ms;
+                        // The chaos end cuts a pending grace short.
+                        let cut_at_chaos_end = moonpool_sim::chaos_ended_at().is_some_and(|end| {
+                            u128::from(entry.time_ms) == end.as_millis()
+                                && actual_delta < grace_period_ms
+                        });
                         assert_always!(
-                            actual_delta == grace_period_ms,
+                            actual_delta == grace_period_ms || cut_at_chaos_end,
                             format!(
                                 "Grace period mismatch for {}: expected {}ms, got {}ms",
                                 ip, grace_period_ms, actual_delta
@@ -576,15 +573,12 @@ fn test_attrition_timing_invariant() {
         .workload(TimedWorkload(Duration::from_secs(25)))
         .enable_chaos([Chaos::Attrition {
             config: Attrition {
-                max_dead: 1,
                 prob_graceful: 0.5,
                 prob_crash: 0.3,
                 prob_wipe: 0.2,
                 recovery_delay_ms: Some(500..2000),
                 grace_period_ms: Some(1000..3000),
                 scope: AttritionScope::PerProcess,
-                victims: AttritionVictims::Any,
-                wipe_budget: None,
             },
             mode: ChaosMode::Random,
         }])
@@ -602,23 +596,20 @@ fn test_attrition_timing_invariant() {
 }
 
 #[test]
-fn test_max_dead_limits_concurrent_kills_via_attrition() {
-    // Use built-in attrition with max_dead=1 — the AttritionInjector
-    // respects dead_count and won't kill more than 1 at a time
+fn crash_attrition_over_five_processes_converges() {
+    // Crashes with no shard to protect: the fault engine admits them all,
+    // and every process comes back before the run ends.
     let report = SimulationBuilder::new()
         .processes(5, || Box::new(EchoProcess))
         .workload(TimedWorkload(Duration::from_secs(25)))
         .enable_chaos([Chaos::Attrition {
             config: Attrition {
-                max_dead: 1,
                 prob_graceful: 0.0,
                 prob_crash: 1.0,
                 prob_wipe: 0.0,
                 recovery_delay_ms: Some(500..2000),
                 grace_period_ms: None,
                 scope: AttritionScope::PerProcess,
-                victims: AttritionVictims::Any,
-                wipe_budget: None,
             },
             mode: ChaosMode::Random,
         }])
@@ -630,7 +621,7 @@ fn test_max_dead_limits_concurrent_kills_via_attrition() {
 
     assert_eq!(
         report.failed_runs, 0,
-        "attrition with max_dead=1 should not cause failures"
+        "crash attrition should converge with no failure"
     );
 }
 

@@ -85,7 +85,7 @@ impl SimStorageProvider {
     }
 
     /// Durably damage `bytes` of this process's file at `path`, unless the
-    /// shard gate refuses it (see
+    /// fault engine refuses it (see
     /// [`SimWorld::corrupt_process_file_bytes_gated`](crate::SimWorld::corrupt_process_file_bytes_gated)).
     /// The in-process twin of
     /// [`FaultContext::corrupt_bytes`](crate::FaultContext::corrupt_bytes):
@@ -104,17 +104,18 @@ impl SimStorageProvider {
     }
 
     /// Durably damage `bytes` of this process's file at `path` without
-    /// asking the shard gate: damage a scenario places on purpose past a
-    /// shard's need (see
+    /// asking the fault engine: damage a scenario places on purpose past
+    /// what a shard must keep (see
     /// [`SimWorld::corrupt_process_file_bytes`](crate::SimWorld::corrupt_process_file_bytes)).
-    /// The gate still sees it, so it places nothing more on that stripe.
-    /// A [`StorageExemption`](super::StorageExemption) does not stop it.
+    /// The engine still reads it off the disk, so it judges every later
+    /// fault with that copy lost. A group that takes no damage does not
+    /// stop it.
     /// Takes no simulated time and draws no randomness.
     ///
     /// # Errors
     ///
     /// As [`corrupt_bytes`](Self::corrupt_bytes).
-    pub fn corrupt_bytes_past_gate(
+    pub fn corrupt_bytes_unjudged(
         &self,
         path: &str,
         bytes: std::ops::Range<u64>,
@@ -122,45 +123,6 @@ impl SimStorageProvider {
         self.sim()?
             .corrupt_process_file_bytes(self.owner_ip, path, bytes)
             .map_err(io::Error::from)
-    }
-
-    /// Ask the shard gate whether this process may lose every copy it
-    /// holds, and count the loss if so (see
-    /// [`SimWorld::lose_replica_gated`](crate::SimWorld::lose_replica_gated)).
-    /// A harness calls it before it destroys this process's data itself.
-    ///
-    /// # Errors
-    ///
-    /// An I/O error if the simulation has shut down.
-    pub fn lose_replica(&self) -> io::Result<bool> {
-        Ok(self.sim()?.lose_replica_gated(self.owner_ip))
-    }
-
-    /// Count every copy this process holds lost, past the shard gate (see
-    /// [`SimWorld::lose_replica_past_gate`](crate::SimWorld::lose_replica_past_gate)).
-    /// A harness calls it when the process finds its data lost for good
-    /// after a fault the gate let land.
-    ///
-    /// # Errors
-    ///
-    /// An I/O error if the simulation has shut down.
-    pub fn lose_replica_past_gate(&self) -> io::Result<()> {
-        self.sim()?.lose_replica_past_gate(self.owner_ip);
-        Ok(())
-    }
-
-    /// Count this process's copy of `shard` alone lost, past the shard gate
-    /// (see [`SimWorld::lose_shard_replica_past_gate`](crate::SimWorld::lose_shard_replica_past_gate)).
-    /// A harness calls it when the process gives up one store for good and
-    /// keeps the others.
-    ///
-    /// # Errors
-    ///
-    /// An I/O error if the simulation has shut down.
-    pub fn lose_shard_past_gate(&self, shard: &str) -> io::Result<()> {
-        self.sim()?
-            .lose_shard_replica_past_gate(self.owner_ip, shard);
-        Ok(())
     }
 
     /// The replicated fault pattern this seed drew for this process's

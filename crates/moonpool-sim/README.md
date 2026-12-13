@@ -55,23 +55,22 @@ A simulation has three parts:
 use std::time::Duration;
 
 use moonpool_sim::{
-    Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, SimulationBuilder,
+    Attrition, AttritionScope, Chaos, ChaosMode, GroupFaults, Keep, SimulationBuilder,
 };
 
 let reboots = Attrition {
-    max_dead: 1,
     prob_graceful: 0.2,
     prob_crash: 0.7,
     prob_wipe: 0.1,
     recovery_delay_ms: None,
     grace_period_ms: None,
     scope: AttritionScope::PerProcess,
-    victims: AttritionVictims::Any,
-    wipe_budget: None,
 };
 
 let report = SimulationBuilder::new()
     .processes(3..=5, || Box::new(MyNode::new()))
+    // A majority of the nodes keeps its data through every reboot and wipe.
+    .faults(GroupFaults::Static(Keep::Majority))
     .workload_factory(|| Box::new(MyClient::default()))
     .enable_chaos([
         Chaos::Network(ChaosMode::Swarm),
@@ -103,14 +102,19 @@ seed, so sharp single-fault configurations happen often.
 |---------|--------|
 | `Chaos::Network` | Partitions, clogs, bit flips, random closes, connect failures, clock drift, buggified delays, slow IP pairs, black holes |
 | `Chaos::Storage` | Corruption, `EIO`, misdirected and phantom writes, sync failures, short transfers, crash damage, disk stalls, disk failure |
-| `Chaos::Attrition` | Graceful reboots, crashes and wipes under a `max_dead` budget, per process group; `.wipe_budget(..)` rolls wipes one healed process at a time |
-| `Chaos::Outage` | A whole group loses power at once; `OutageVeto` lets the harness defer it |
+| `Chaos::Attrition` | Graceful reboots, crashes and wipes, one process or one failure domain at a time |
+| `Chaos::Outage` | A whole group loses power at once |
 | `Chaos::Cpu` | The CPU gate: each poll of a process costs time on its one core |
 | `Chaos::GrayFailure` | Machines stay alive but slow for a long window: disk, network, and CPU when `Chaos::Cpu` is on |
 | `Chaos::BuggifyKnobs` | Pushes the enabled network and storage knobs to extremes |
 
 More controls:
 
+- `.faults(GroupFaults::..)` and `.only(&[Kind])` on a process group tell
+  the fault engine what the group must keep. The engine judges every
+  reboot, hold-down, wipe and storage fault: after the fault, every shard
+  still keeps the copies its `Keep` needs. The code declares its shards
+  with `shard!` (`Dynamic` groups); `ctx.shards()` reads the verdicts.
 - `network_fault_mask` and `storage_fault_mask` remove fault families a
   harness cannot judge, without changing any random draw.
 - `swarm_operations` gives each seed a random subset of the workload's own

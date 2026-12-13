@@ -2,15 +2,15 @@
 //!
 //! Covers the `.cluster()` builder, the `WorkloadTopology` locality accessors,
 //! `MachineRegistry` domain queries, and machine-scoped attrition (collocated
-//! processes reboot together, respecting `max_dead`).
+//! processes reboot together).
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use moonpool_sim::{
-    Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, DomainLevel, FaultContext,
-    FaultInjector, LocalityConfig, NetworkProvider, Process, RebootKind, SimContext,
-    SimulationBuilder, SimulationError, SimulationResult, TcpListenerTrait, TimeProvider, Workload,
+    Attrition, AttritionScope, Chaos, ChaosMode, DomainLevel, FaultContext, FaultInjector,
+    LocalityConfig, NetworkProvider, Process, RebootKind, SimContext, SimulationBuilder,
+    SimulationError, SimulationResult, TcpListenerTrait, TimeProvider, Workload,
 };
 
 // ============================================================================
@@ -199,11 +199,11 @@ fn machine_reboot_is_collocated() {
 }
 
 // ============================================================================
-// Test: built-in machine-scoped attrition respects the max_dead group budget.
+// Test: built-in machine-scoped attrition reboots machines and converges.
 // ============================================================================
 
 #[test]
-fn per_machine_attrition_respects_group_budget() {
+fn per_machine_attrition_converges() {
     let report = SimulationBuilder::new()
         // 1 dc × 1 zone × 3 machines × 2 procs = 6 processes.
         .cluster(LocalityConfig::new(1, 1, 3, 2), || {
@@ -214,16 +214,12 @@ fn per_machine_attrition_respects_group_budget() {
         .workload(TimedWorkload(Duration::from_secs(25)))
         .enable_chaos([Chaos::Attrition {
             config: Attrition {
-                // Exactly one machine's worth of processes may be dead at once.
-                max_dead: 2,
                 prob_graceful: 0.3,
                 prob_crash: 0.5,
                 prob_wipe: 0.2,
                 recovery_delay_ms: None,
                 grace_period_ms: None,
                 scope: AttritionScope::PerMachine,
-                victims: AttritionVictims::Any,
-                wipe_budget: None,
             },
             mode: ChaosMode::Random,
         }])
@@ -256,15 +252,12 @@ fn per_datacenter_attrition_reboots_a_whole_region() {
         .enable_chaos([Chaos::Attrition {
             config: Attrition {
                 // Exactly one datacenter's worth of processes may be dead.
-                max_dead: 2,
                 prob_graceful: 0.3,
                 prob_crash: 0.5,
                 prob_wipe: 0.2,
                 recovery_delay_ms: None,
                 grace_period_ms: None,
                 scope: AttritionScope::PerDatacenter,
-                victims: AttritionVictims::Any,
-                wipe_budget: None,
             },
             mode: ChaosMode::Random,
         }])

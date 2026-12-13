@@ -38,6 +38,8 @@ pub(crate) struct ProcessConfig<'a, P: ProviderBundle> {
     pub(crate) group_registry: GroupRegistry,
     /// How each group tags and places its next spawned process.
     pub(crate) plans: BTreeMap<String, GroupPlan>,
+    /// Each group's fault configuration, by group name.
+    pub(crate) faults: BTreeMap<String, crate::runner::shard::GroupConfig>,
 }
 
 impl<P: ProviderBundle> ProcessConfig<'_, P> {

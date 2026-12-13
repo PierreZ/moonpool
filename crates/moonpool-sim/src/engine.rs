@@ -125,7 +125,8 @@ pub enum Refusal {
         /// The refused fault.
         fault: Fault,
     },
-    /// A reboot, stop or wipe of a machine that is not up.
+    /// A reboot or a wipe of a machine that is not up, or a stop of one
+    /// already stopped or being wiped.
     NotUp {
         /// The refused fault.
         fault: Fault,
@@ -228,6 +229,9 @@ struct Machine {
     live: Live,
     /// The kinds the machine's group allows; `None` for every kind.
     kinds: Option<BTreeSet<Kind>>,
+    /// A wipe landed, and no declaration listed the machine since: its
+    /// disk holds nothing, whether or not it holds a copy of a shard.
+    wiped: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -291,6 +295,15 @@ impl Engine {
         self.machines.entry(ip).or_default().kinds = Some(kinds.iter().copied().collect());
     }
 
+    /// Whether the machine's group allows faults of `kind`.
+    #[must_use]
+    pub fn allows_kind(&self, ip: IpAddr, kind: Kind) -> bool {
+        self.machines
+            .get(&ip)
+            .and_then(|machine| machine.kinds.as_ref())
+            .is_none_or(|kinds| kinds.contains(&kind))
+    }
+
     /// The machines, in order.
     pub fn machines(&self) -> impl Iterator<Item = IpAddr> + '_ {
         self.machines.keys().copied()
@@ -336,9 +349,23 @@ impl Engine {
             .collect();
         for ip in listed {
             shard.copies.entry(ip).or_default().empty = false;
+            if let Some(machine) = self.machines.get_mut(&ip) {
+                machine.wiped = false;
+            }
         }
         self.shards.insert(name.to_string(), shard);
         Ok(())
+    }
+
+    /// Add `ip` to the members of the shard `name` with a whole copy,
+    /// and leave every other copy as it is: a group that grows. Nothing
+    /// happens for a shard that does not exist.
+    pub fn add_member(&mut self, name: &str, ip: IpAddr) {
+        if let Some(shard) = self.shards.get_mut(name)
+            && shard.members.insert(ip)
+        {
+            shard.copies.insert(ip, Copy::default());
+        }
     }
 
     /// The shard is gone: nothing protects it any more.
@@ -367,6 +394,25 @@ impl Engine {
             .and_then(|shard| shard.copies.get(&ip))
             .copied()
             .unwrap_or_default()
+    }
+
+    /// Whether the machine holds a copy of the shard: it is in the
+    /// shard's members, or in its next set during a move.
+    #[must_use]
+    pub fn holds(&self, ip: IpAddr, shard: &str) -> bool {
+        self.shards.get(shard).is_some_and(|shard| shard.holds(ip))
+    }
+
+    /// Whether the machine lost what its disk held: a wipe is decided, or
+    /// a wipe landed and no declaration listed the machine since, or a
+    /// copy it holds is empty after a wipe.
+    #[must_use]
+    pub fn erased(&self, ip: IpAddr) -> bool {
+        self.live(ip) == Live::Wiping
+            || self.machines.get(&ip).is_some_and(|machine| machine.wiped)
+            || self.shards.values().any(|shard| {
+                shard.holds(ip) && shard.copies.get(&ip).is_some_and(|copy| copy.empty)
+            })
     }
 
     /// Whether the machine's copy of the shard is lost now.
@@ -475,16 +521,20 @@ impl Engine {
 
     fn check_with(&self, fault: &Fault, exposure: &[Exposure<'_>]) -> Result<(), Refusal> {
         let ip = fault.machine();
-        let machine = self.machines.get(&ip);
-        if let Some(kinds) = machine.and_then(|machine| machine.kinds.as_ref())
-            && !kinds.contains(&fault.kind())
-        {
+        if !self.allows_kind(ip, fault.kind()) {
             return Err(Refusal::Kind {
                 fault: fault.clone(),
             });
         }
         let live = self.live(ip);
-        if fault.kind() != Kind::Damage && live != Live::Up {
+        // A stop also holds down a machine that is down with a time to
+        // come back; a reboot or a wipe needs a machine that runs.
+        let may_strike = match fault {
+            Fault::Damage(..) => true,
+            Fault::Stop(_) => matches!(live, Live::Up | Live::Crashing | Live::Down),
+            Fault::Reboot(_) | Fault::Wipe(_) => live == Live::Up,
+        };
+        if !may_strike {
             return Err(Refusal::NotUp {
                 fault: fault.clone(),
             });
@@ -582,6 +632,7 @@ impl Engine {
     pub fn crash_landed(&mut self, ip: IpAddr) {
         let machine = self.machines.entry(ip).or_default();
         let wiped = machine.live == Live::Wiping;
+        machine.wiped |= wiped;
         if machine.live != Live::Stopped {
             machine.live = Live::Down;
         }
@@ -673,6 +724,56 @@ mod tests {
             engine.add_machine(ip(last));
         }
         engine
+    }
+
+    #[test]
+    fn a_wiped_machine_with_no_copy_stays_erased_until_listed() {
+        let mut e = engine(3);
+        e.apply(&Fault::Wipe(ip(1))).expect("no shard: free");
+        e.crash_landed(ip(1));
+        e.restarted(ip(1));
+        assert!(e.erased(ip(1)), "its disk holds nothing");
+        e.declare("s", Some(Keep::Majority), [ip(2), ip(3)], None)
+            .expect("rule given");
+        assert!(e.erased(ip(1)), "a declaration that does not list it");
+        e.declare("s", None, [ip(1), ip(2), ip(3)], None)
+            .expect("rule kept");
+        assert!(!e.erased(ip(1)), "listed: the code rebuilt it");
+    }
+
+    #[test]
+    fn a_group_that_grows_keeps_its_erased_copies() {
+        let mut e = engine(4);
+        e.declare("g", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        e.apply(&Fault::Wipe(ip(1))).expect("one loss fits");
+        e.crash_landed(ip(1));
+        e.restarted(ip(1));
+        e.add_member("g", ip(4));
+        assert!(e.erased(ip(1)), "the wiped copy stays empty");
+        assert_eq!(e.slack("g"), Some(0), "3 of 4 whole, a majority needs 3");
+    }
+
+    #[test]
+    fn a_stop_holds_down_a_machine_that_is_down() {
+        let mut e = engine(3);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        e.apply(&Fault::Reboot(ip(1)))
+            .expect("a clean reboot loses nothing");
+        e.crash_landed(ip(1));
+        assert!(matches!(
+            e.check(&Fault::Reboot(ip(1))),
+            Err(Refusal::NotUp { .. })
+        ));
+        e.apply(&Fault::Stop(ip(1)))
+            .expect("one stop keeps a majority");
+        e.apply(&Fault::Stop(ip(2)))
+            .expect_err("a second stop breaks the majority");
+        assert!(matches!(
+            e.check(&Fault::Stop(ip(1))),
+            Err(Refusal::NotUp { .. })
+        ));
     }
 
     #[test]

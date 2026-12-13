@@ -16,7 +16,7 @@
 //! | [`buggify!`] and friends | "a rare but legal branch is here" | force the branch |
 //! | [`hint!`] | "a crash right here would be interesting" | reboot the calling process |
 //! | [`cpu_charge`] | "I just did this much CPU work" | move the process clock forward |
-//! | [`shard!`] | "this data is replicated like this" | keep every fault it draws survivable |
+//! | [`shard!`] | "these machines hold this data, and it must keep this much" | keep every reboot, wipe and storage fault inside the rule |
 //!
 //! ## Buggify: two-phase activation
 //!
@@ -90,8 +90,8 @@
 //!
 //! In a simulation the point is a disruptive buggify location of its own.
 //! When it fires, the simulator's sink may reboot the calling process there,
-//! under the seed's attrition regime, its `max_dead` budget and an optional
-//! harness veto. A killed caller's future never resolves. Outside a
+//! under the seed's attrition regime, when the fault engine admits the
+//! reboot. A killed caller's future never resolves. Outside a
 //! simulation the future resolves at once. See the [`hint`](mod@hint) module.
 //!
 //! ## CPU charges
@@ -392,92 +392,65 @@ macro_rules! hint {
     };
 }
 
-/// Declare a shard's replication: which replicas hold it, and what it needs
-/// from them to make progress and to keep its data. See the
-/// [`shard`](mod@shard) module.
+/// Declare a shard: which machines hold a whole copy of it, and what it
+/// must keep. See the [`shard`](mod@shard) module for the model.
 ///
 /// ```rust
 /// use moonpool_buggify::shard;
-/// use moonpool_buggify::shard::{Replica, Replication};
+/// use moonpool_buggify::shard::Keep;
 ///
-/// let r1 = Replication::tolerates(vec![Replica::new("10.0.1.1")], 0, 0);
-/// let r2 = Replication::tolerates(vec![Replica::new("10.0.1.2")], 0, 0);
-/// shard!("journal/orders", current = r1.clone());              // stable
-/// shard!("journal/orders", current = r1, next = r2.clone());   // moving
-/// shard!("journal/orders", current = r2);                      // move done
-/// shard!("journal/orders");                                    // gone
-/// // One declarer among several in this process: its view is its own.
-/// # let r3 = Replication::tolerates(vec![Replica::new("10.0.1.3")], 0, 0);
-/// shard!("journal/orders", by = "node 2", current = r3);
-/// // That declarer stops serving the shard: its view leaves, others stay.
-/// shard!("journal/orders", by = "node 2", withdraw);
+/// let a = ["10.0.1.1", "10.0.1.2", "10.0.1.3"];
+/// let b = ["10.0.1.2", "10.0.1.3", "10.0.1.4"];
+/// shard!("journal/orders", keep = Keep::Majority, members = a); // the rule once
+/// shard!("journal/orders", members = a, next = b); // a move: both sets hold
+/// shard!("journal/orders", members = b); // the move is done
+/// shard!("journal/orders", gone); // the shard is gone
 /// ```
 ///
-/// Outside a simulation the arguments are not evaluated.
+/// Each call overwrites the last one for that name. `members` and `next`
+/// take any list of addresses (`&str`, `String`, `IpAddr`, `SocketAddr`,
+/// [`Replica`](shard::Replica)). Outside a simulation the arguments are not
+/// evaluated.
 #[macro_export]
 macro_rules! shard {
-    ($name:expr, withdraw $(,)?) => {
+    ($name:expr, gone $(,)?) => {
         if $crate::shard::is_active() {
-            $crate::shard::withdraw_at(&$name, None, concat!(file!(), ":", line!()));
+            $crate::shard::declare_at($crate::shard::Declaration {
+                name: ::std::string::ToString::to_string(&$name),
+                keep: None,
+                members: None,
+                next: None,
+                site: concat!(file!(), ":", line!()),
+            });
         }
     };
-    ($name:expr, by = $by:expr, withdraw $(,)?) => {
+    ($name:expr, keep = $keep:expr, members = $members:expr $(, next = $next:expr)? $(,)?) => {
         if $crate::shard::is_active() {
-            $crate::shard::withdraw_at(
-                &$name,
-                Some(::std::string::ToString::to_string(&$by)),
-                concat!(file!(), ":", line!()),
-            );
+            $crate::shard::declare_at($crate::shard::Declaration {
+                name: ::std::string::ToString::to_string(&$name),
+                keep: Some($keep),
+                members: Some($crate::shard::replicas($members)),
+                next: $crate::shard!(@next $($next)?),
+                site: concat!(file!(), ":", line!()),
+            });
         }
     };
-    ($name:expr $(,)?) => {
+    ($name:expr, members = $members:expr $(, next = $next:expr)? $(,)?) => {
         if $crate::shard::is_active() {
-            $crate::shard::declare_at($name, None, None, None, concat!(file!(), ":", line!()));
+            $crate::shard::declare_at($crate::shard::Declaration {
+                name: ::std::string::ToString::to_string(&$name),
+                keep: None,
+                members: Some($crate::shard::replicas($members)),
+                next: $crate::shard!(@next $($next)?),
+                site: concat!(file!(), ":", line!()),
+            });
         }
     };
-    ($name:expr, current = $current:expr $(,)?) => {
-        if $crate::shard::is_active() {
-            $crate::shard::declare_at(
-                $name,
-                None,
-                Some($current),
-                None,
-                concat!(file!(), ":", line!()),
-            );
-        }
+    (@next) => {
+        None
     };
-    ($name:expr, current = $current:expr, next = $next:expr $(,)?) => {
-        if $crate::shard::is_active() {
-            $crate::shard::declare_at(
-                $name,
-                None,
-                Some($current),
-                Some($next),
-                concat!(file!(), ":", line!()),
-            );
-        }
-    };
-    ($name:expr, by = $by:expr, current = $current:expr $(,)?) => {
-        if $crate::shard::is_active() {
-            $crate::shard::declare_at(
-                $name,
-                Some(::std::string::ToString::to_string(&$by)),
-                Some($current),
-                None,
-                concat!(file!(), ":", line!()),
-            );
-        }
-    };
-    ($name:expr, by = $by:expr, current = $current:expr, next = $next:expr $(,)?) => {
-        if $crate::shard::is_active() {
-            $crate::shard::declare_at(
-                $name,
-                Some(::std::string::ToString::to_string(&$by)),
-                Some($current),
-                Some($next),
-                concat!(file!(), ":", line!()),
-            );
-        }
+    (@next $next:expr) => {
+        Some($crate::shard::replicas($next))
     };
 }
 

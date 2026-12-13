@@ -84,9 +84,10 @@ impl StorageEngine {
         // damaged identically on every retry.
         let mut read_faulted = false;
         if config.read_corruption_probability > 0.0 {
+            let weigh = self.state.weigher(owner_ip, &path);
             for sector in sectors.clone() {
                 let roll = sim_random::<f64>();
-                let weight = self.state.weight(owner_ip, &path, sector);
+                let weight = weigh(sector);
                 if roll < weighted(config.read_corruption_probability, weight) {
                     self.plant_latent(pending.file_id, sector);
                     read_faulted = true;
@@ -210,7 +211,16 @@ impl StorageEngine {
             }
             WriteLanding::Phantom => {
                 // Acknowledged, never applied: the bytes never reach the disk
-                // and a reader keeps seeing the old contents.
+                // and a reader keeps seeing the old contents. A write past
+                // the end still moves the end (the length is metadata the
+                // program was told about): the new bytes read as the fill,
+                // damaged like the rest, so the loss stays visible.
+                let end = offset.saturating_add(data.len() as u64);
+                if let Some(file) = self.state.files.get_mut(&pending.file_id)
+                    && file.image.size() < end
+                {
+                    file.image.set_len(end);
+                }
                 self.record(
                     &path,
                     StorageFaultKind::PhantomWrite,
@@ -348,9 +358,10 @@ impl StorageEngine {
         }
         let owner = self.state.files.get(&file_id).map(|file| file.owner_ip);
         let mut corrupted = false;
+        let weigh = owner.map(|owner| self.state.weigher(owner, path));
         for sector in sector_range(offset, len) {
             let roll = sim_random::<f64>();
-            let weight = owner.map_or(0.0, |owner| self.state.weight(owner, path, sector));
+            let weight = weigh.as_ref().map_or(0.0, |weigh| weigh(sector));
             if roll < weighted(config.write_corruption_probability, weight) {
                 self.plant_latent(file_id, sector);
                 corrupted = true;
@@ -378,10 +389,10 @@ impl StorageEngine {
             });
         };
         let config = self.state.config_for(owner_ip).clone();
-        // The coin is drawn first, so an exemption never shifts the stream.
+        // The coin is drawn first, so immunity never shifts the stream.
         if config.sync_failure_probability > 0.0
             && sim_random::<f64>() < config.sync_failure_probability
-            && !self.state.exempt(&path)
+            && !self.state.immune(owner_ip)
         {
             assert_reachable!("disk fault: sync failed");
             self.record(&path, StorageFaultKind::SyncFailure, None);
@@ -641,7 +652,7 @@ impl StorageEngine {
         if config.writeback_error_probability <= 0.0 {
             return;
         }
-        let exempt = self.state.exempt(path);
+        let immune = self.state.immune(owner_ip);
         let Some(file) = self.state.files.get_mut(&file_id) else {
             return;
         };
@@ -650,34 +661,35 @@ impl StorageEngine {
             return;
         }
         let revert = sim_random::<f64>() < config.writeback_error_revert_probability;
-        // Both coins are drawn first, so an exemption never shifts the stream.
-        if exempt {
-            assert_reachable!("storage exemption: a failed writeback is refused");
+        // Both coins are drawn first, so immunity never shifts the stream.
+        if immune {
+            assert_reachable!("storage immunity: a failed writeback is refused");
             return;
         }
-        // The shard gate: a failed writeback loses the unsynced bytes as a
-        // crash does (a reverted cache drops them and clears their dirty
-        // marks, so the crash gate no longer sees them). It lands only where
-        // every shard those bytes belong to stays durable without this copy.
+        // The fault engine: a failed writeback loses the unsynced bytes as
+        // a crash does, a damage of every copy those bytes belong to. It
+        // lands only when the rule allows it.
         let flushable = file.image.flushable_sectors();
         let size = SECTOR_SIZE as u64;
-        let allowed = crate::runner::shard::pure(|| {
-            flushable.iter().all(|sector| {
-                self.state
-                    .damage_allowed(owner_ip, path, &(sector * size..(sector + 1) * size))
-            })
-        });
-        if !allowed {
-            assert_reachable!("shard gate: a failed writeback is refused");
-            if let Some(book) = &self.state.shards {
-                book.count(crate::runner::shard::Downgrade::WritebackRefused);
-            }
+        let span = flushable
+            .first()
+            .zip(flushable.last())
+            .map_or(0..0, |(first, last)| first * size..(last + 1) * size);
+        if !self.state.damage_allowed(owner_ip, path, &span) {
+            assert_reachable!("fault engine: a failed writeback is refused");
             return;
         }
         let Some(file) = self.state.files.get_mut(&file_id) else {
             return;
         };
         let sectors = file.image.fail_writeback(revert);
+        if revert {
+            // The bytes are gone from the cache: the disk shows the copy
+            // damaged until the store writes them again.
+            for sector in &sectors {
+                file.image.mark_damaged(*sector..*sector + 1);
+            }
+        }
         file.writeback.count += 1;
         if revert {
             assert_reachable!("disk fault: failed writeback reverted the cache");

@@ -22,7 +22,8 @@ Every value on this page is read from the current source. The code wins when the
 | `fault_factory(\|\| Box<dyn FaultInjector>)` | | A custom injector per run. `run()` returns `InvalidConfiguration` without `chaos_duration`. |
 | `network_fault_mask(NetworkFaultMask)` | `all()` | Remove network fault families after the per-seed draw. |
 | `storage_fault_mask(StorageFaultMask)` | `all()` | Remove storage fault families after the per-seed draw. |
-| `storage_exempt(Fn(&str) -> bool)` | none | Paths that take no storage fault of any family, in every process. Draws nothing. |
+| `faults(GroupFaults)` | `Random` | Who gives the last group's rule: `Random`, `Static(Keep)` or `Dynamic` (the code, with `shard!`). Panics with no group before it. |
+| `only(&[Kind])` | every kind | The fault kinds (`Reboot`, `Stop`, `Wipe`, `Damage`) the fault engine may use on the last group. Without `Damage`, no storage fault of any family. Panics with no group before it. |
 | `replicated_storage_faults(ReplicatedFaults)` | none | Bound storage damage to a tolerated set of failure domains. |
 | `swarm_operations()` | off | Draw a per-seed subset of each workload's operation alphabet. |
 | `link_latency(LinkLatencyConfig)` | none | Locality-aware link latency. |
@@ -76,16 +77,14 @@ Adding a draw anywhere shifts every later seed. That is intended. The same seed 
 
 | Field | Type | Default when `None` | Meaning |
 |-------|------|---------------------|---------|
-| `max_dead` | `usize` | | Simultaneously dead processes among this injector's victims. |
 | `prob_graceful` | `f64` | | Weight for `RebootKind::Graceful`. |
 | `prob_crash` | `f64` | | Weight for `RebootKind::Crash`. |
 | `prob_wipe` | `f64` | | Weight for `RebootKind::CrashAndWipe`. |
 | `recovery_delay_ms` | `Option<Range<usize>>` | `1000..10000` | Restart delay after a kill. |
 | `grace_period_ms` | `Option<Range<usize>>` | `2000..5000` | Time between token cancel and force kill. |
 | `scope` | `AttritionScope` | `PerProcess` | `PerProcess`, `PerMachine`, `PerZone`, `PerDatacenter`. |
-| `victims` | `AttritionVictims` | `Any` | `Any`, `Group(String)` via `::group(name)`, `Tagged { key, value }` via `::tagged(key, value)`. |
 
-The weights are relative. `Attrition::swarm_for_seed()` (used by `ChaosMode::Swarm`) draws 6 times: `max_dead` becomes 0 with probability 0.5, each weight is masked with probability 0.5, the recovery delay is scaled between 50% and 200%, and the scope is drawn among the scopes the topology supports.
+The weights are relative, and all three at zero never reboots. Each `Chaos::Attrition` entry is one injector over every live process. The fault engine decides who may go down (see [Fault Engine](#fault-engine)). `Attrition::swarm_for_seed()` (used by `ChaosMode::Swarm`) draws 6 times: every weight becomes 0 with probability 0.5, each weight is masked with probability 0.5, the recovery delay is scaled between 50% and 200%, and the scope is drawn among the scopes the topology supports.
 
 ## Outage
 
@@ -99,7 +98,7 @@ The weights are relative. `Attrition::swarm_for_seed()` (used by `ChaosMode::Swa
 | `down` | `1s..10s` | How long each victim stays down. |
 | `straggler` | `None` | One victim that stays down longer. Must start at or after `down`'s end. |
 
-At most one outage per run. Under `Swarm` the outage is dropped on half the seeds and its straggler on half the rest. A workload publishes `OutageVeto::new(|victims: &[String]| bool)` through `ctx.state()` under `OUTAGE_VETO_KEY` (`"moonpool:outage-veto"`) to hold an outage. The simulator retries every `VETO_RETRY` (1 ms). The landed outage is published as `OutageLanded { at, victims, down, straggler }` under `OUTAGE_STATE_KEY` (`"moonpool.outage"`).
+At most one outage per run. Under `Swarm` the outage is dropped on half the seeds and its straggler on half the rest. A victim the fault engine refuses stays up, and the others go down. The landed outage is published as `OutageLanded { at, victims, down, straggler }` under `OUTAGE_STATE_KEY` (`"moonpool.outage"`).
 
 ## Gray Failure
 
@@ -107,7 +106,7 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 
 | Field | Default | Meaning |
 |-------|---------|---------|
-| `victims` | `AttritionVictims::Any` | Which processes may be slowed. |
+| `victims` | `GrayVictims::Any` | Which processes may be slowed: `Any`, `GrayVictims::group(name)`, `GrayVictims::tagged(key, value)`. Set with `.victims(..)`. |
 | `max_slow` | as given | Machines slow at the same time. Use the tolerated loss `f`. |
 | `window` | `0.3..=1.0` | Slow window as a fraction of the chaos window. |
 | `cpu` | `10..=1000` | CPU slowdown factor range. |
@@ -246,14 +245,25 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 
 `swarm_for_seed()` draws `random_for_seed()` then 16 coins over the families. `apply_buggify_knobs()` spikes iops to 100..5000, bandwidth to 1 MB/s..20 MB/s, sync failure to 0.05..0.2, writeback error to 0.01..0.05 (only when it is already above 0), disk stall to 0.1..0.5 with 100 ms to 500 ms episodes, throttle to 0.1..0.5 with 1 s to 5 s episodes, and disk failure to 0.001..0.01. `disable_fault_injection()` zeroes every family, including barrier violation. Sectors are `SECTOR_SIZE` = 512 bytes. An injected I/O error is `EIO` with its OS code (`raw_os_error() == Some(5)`), and a full disk is `ENOSPC` (`Some(28)`), as a real failure is. An operation that a crash cuts fails with `BrokenPipe`, not `Interrupted`, so a retry helper does not take it for `EINTR`. A crash can bring an unsynced growth back at its old length, its new length, or a sector boundary between the two.
 
+## Fault Engine
+
+| Item | API |
+|------|-----|
+| `GroupFaults` | `Random` (default), `Static(Keep)` (one shard named `group <name>` over the group's machines), `Dynamic` (the code declares with `shard!`; held with `Keep::All` until the first declaration that names one of its machines). |
+| `Kind` | `moonpool_sim::engine::Kind::{Reboot, Stop, Wipe, Damage}`, for `.only(..)`. |
+| `Keep` | `moonpool_sim::Keep`: `Majority` (`n / 2 + 1`), `AllBut(k)` (`n - k`), `All` (`n`), `AtLeast(k)` (capped at `n`). |
+| `shard!` | `shard!(name, keep = k, members = a)`, `shard!(name, members = a, next = b)`, `shard!(name, gone)`. The last call wins. `members` and `next`: iterators of `&str`, `String`, `IpAddr` or `SocketAddr`. |
+| `Shards` | `ctx.shards()`, `FaultContext::shards()`: `get(name) -> Option<ShardState>`, `names()`, `events() -> Vec<ShardEvent>`, `counts() -> ShardCounts`, `slack(name) -> Option<usize>`, `resolve_names(ScriptedResolver)`. |
+| `ShardCounts` | `declarations`, `moves_started`, `moves_done`, `no_rule`, `allowed` and `refused` (per `Kind`), `recorded`; `refused_total()`, `allowed_of(kind)`, `refused_of(kind)`. |
+| `SimWorld::install_shard_book(&[IpAddr])` | A shard book for a hand-driven world. Returns `Shards`. |
+
 ## Aiming Storage Faults
 
 | Type | API |
 |------|-----|
 | `StorageEligibilityMask` | `Arc<dyn Fn(&str, u64) -> bool>` over `(path, sector)`. `SimWorld::set_storage_eligibility_mask`. |
-| `StorageExemption` | `Arc<dyn Fn(&str) -> bool>` over the resolved path. `SimulationBuilder::storage_exempt`, `SimWorld::set_storage_exemption`. |
 | `FaultFocus` | `FaultFocus::new().background(w).spot(path, bytes, w).layout(regions, \|r\| w)`. `weight(path, sector)` is the heaviest spot or the background. `SimWorld::set_fault_focus`, `clear_fault_focus`, `SimStorageProvider::focus_faults`. |
-| `LayoutRegion` | `{ path, bytes: Range<u64>, kind: &'static str, stripe: Option<u64>, shard: Option<String> }` from `moonpool_core`. Published with `SimWorld::publish_layout`. |
+| `LayoutRegion` | `{ path, bytes: Range<u64>, kind: &'static str, stripe: Option<u64>, shard: Option<String> }` from `moonpool_core`. Published with `SimWorld::publish_layout`. A damaged byte in a region whose `shard` names a shard costs that copy. |
 | `ReplicatedFaults` | `ReplicatedFaults::new(DomainLevel).tolerance(n).group("name")`. The pattern per seed is a `FaultPattern`: `Minority { domains }`, `Striped { domains, local }`, `Rolling { .. }`, `Spared`. |
 
 ## ExplorationConfig

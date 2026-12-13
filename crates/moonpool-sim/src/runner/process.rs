@@ -96,8 +96,8 @@ pub enum RebootKind {
     /// power loss can take them.
     ///
     /// Peers see connection resets as for [`Crash`](RebootKind::Crash), but
-    /// the disk loses nothing. The shard gate downgrades a crash to this
-    /// kind when a power cut could cost a shard its data.
+    /// the disk loses nothing. The fault engine turns a crash into this
+    /// kind when a power cut would cost a copy a shard must keep.
     KillKeepCache,
 
     /// Instant kill + wipe all storage for this process.
@@ -126,71 +126,8 @@ pub enum AttritionScope {
     PerZone,
     /// Reboot every process in a single random datacenter atomically.
     ///
-    /// The widest correlated failure: a whole region going down. Only fires when
-    /// the entire datacenter fits in the remaining `max_dead` budget, so a
-    /// datacenter-sized budget is needed for it to ever trigger.
+    /// The widest correlated failure: a whole region going down.
     PerDatacenter,
-}
-
-/// Which server processes the built-in attrition may reboot.
-///
-/// A system under test with more than one **role** — a consensus tier plus a
-/// pool of spares, acceptors plus matchmakers — rarely wants every process to
-/// be an equally likely victim: a campaign that draws uniformly over the whole
-/// pool spends most of its kills on idle spares. The filter narrows the draw to
-/// one process group (a `.processes()` / `.cluster()` registration, named after
-/// its process type) or to processes carrying one tag.
-///
-/// The filter never consumes randomness of its own. The victim is drawn
-/// uniformly over the *eligible* processes, so a filter that excludes nothing
-/// leaves every seed's draw schedule exactly as it was, and a filter that
-/// leaves nothing eligible makes the injector skip the round without drawing.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum AttritionVictims {
-    /// Every server process is eligible (the default).
-    #[default]
-    Any,
-    /// Only processes registered in the named group — see
-    /// [`SimulationBuilder::processes`](super::builder::SimulationBuilder::processes).
-    Group(String),
-    /// Only processes tagged `key=value` — see
-    /// [`SimulationBuilder::tags`](super::builder::SimulationBuilder::tags).
-    Tagged {
-        /// The tag key.
-        key: String,
-        /// The tag value.
-        value: String,
-    },
-}
-
-impl AttritionVictims {
-    /// Restrict attrition to the process group named `group`.
-    #[must_use]
-    pub fn group(group: impl Into<String>) -> Self {
-        Self::Group(group.into())
-    }
-
-    /// Restrict attrition to processes tagged `key=value`.
-    #[must_use]
-    pub fn tagged(key: impl Into<String>, value: impl Into<String>) -> Self {
-        Self::Tagged {
-            key: key.into(),
-            value: value.into(),
-        }
-    }
-
-    /// Whether `ip` may be rebooted under this filter.
-    #[must_use]
-    pub fn admits(&self, ip: std::net::IpAddr, info: &super::fault_injector::ProcessInfo) -> bool {
-        match self {
-            Self::Any => true,
-            Self::Group(group) => info.membership.group_for(ip).as_deref() == Some(group.as_str()),
-            Self::Tagged { key, value } => info
-                .membership
-                .tags_for(ip)
-                .is_some_and(|tags| tags.matches(key, value)),
-        }
-    }
 }
 
 /// Built-in attrition configuration for automatic process reboots.
@@ -207,33 +144,19 @@ impl AttritionVictims {
 /// # Example
 ///
 /// ```rust
-/// use moonpool_sim::{Attrition, AttritionScope, AttritionVictims};
+/// use moonpool_sim::{Attrition, AttritionScope};
 ///
 /// let _regime = Attrition {
-///     max_dead: 1,
 ///     prob_graceful: 0.3,
 ///     prob_crash: 0.5,
 ///     prob_wipe: 0.2,
 ///     recovery_delay_ms: None,
 ///     grace_period_ms: None,
 ///     scope: AttritionScope::PerProcess,
-///     victims: AttritionVictims::Any,
-///     wipe_budget: None,
 /// };
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Attrition {
-    /// Maximum number of simultaneously dead processes **among this
-    /// injector's victims**.
-    ///
-    /// The attrition injector will not kill a process if the number of currently
-    /// dead (not yet restarted) processes in its victim pool is already at this
-    /// limit. With [`AttritionVictims::Any`] the pool is the whole cluster; with
-    /// a group or tag filter it is that pool alone, so two injectors with
-    /// different pools budget independently ("at most one dead acceptor *and*
-    /// at most two dead matchmakers").
-    pub max_dead: usize,
-
     /// Weight for [`RebootKind::Graceful`] reboots.
     pub prob_graceful: f64,
 
@@ -266,65 +189,16 @@ pub struct Attrition {
     /// a time. [`AttritionScope::PerMachine`], [`AttritionScope::PerZone`], and
     /// [`AttritionScope::PerDatacenter`] kill all collocated processes together,
     /// modeling correlated failure; they require a
-    /// [`.cluster()`](super::builder::SimulationBuilder::cluster) topology and
-    /// respect `max_dead` as a whole-group budget. `run()` refuses a
-    /// correlated scope with no cluster among the victims, and, in
-    /// [`ChaosMode::Random`](super::config::ChaosMode::Random), one whose
-    /// smallest domain holds more processes than `max_dead`: it could never
-    /// reboot.
+    /// [`.cluster()`](super::builder::SimulationBuilder::cluster) topology,
+    /// and `run()` refuses a correlated scope with no cluster. The fault
+    /// engine judges each process of the group, one after the other.
     pub scope: AttritionScope,
-
-    /// Which processes may be chosen as victims.
-    ///
-    /// [`AttritionVictims::Any`] (the default) draws over every server
-    /// process. A group or tag filter keeps attrition on the role under test
-    /// — "acceptors, never spares" — scopes `max_dead` to that pool, and
-    /// applies to every scope: a machine-, zone-, or datacenter-scoped reboot
-    /// only picks domains holding an eligible process and only reboots the
-    /// eligible processes in it. Register one [`Chaos::Attrition`](super::config::Chaos::Attrition)
-    /// entry per pool to give each process group its own regime.
-    ///
-    /// [`SimulationBuilder::run`](super::builder::SimulationBuilder::run)
-    /// refuses a group that is not registered and a tag that no group
-    /// carries, because such a filter never matches a process.
-    pub victims: AttritionVictims,
-
-    /// An optional bound on wiped processes of the victim pool that are
-    /// not yet healed, so wipes roll through the pool instead of piling up.
-    ///
-    /// `max_dead` bounds only the processes dead at once. A
-    /// [`RebootKind::CrashAndWipe`] process restarts after its recovery
-    /// delay but comes back empty, so two wipes a few seconds apart can each
-    /// pass `max_dead: 1` and still erase two replicas of the same state.
-    /// With a [`WipeBudget`](super::wipe::WipeBudget), a wiped process stays
-    /// unhealed from the wipe decision until it heals
-    /// ([`WipeHeal`](super::wipe::WipeHeal)); while the pool holds
-    /// `max_unhealed` unhealed processes, a drawn `CrashAndWipe` becomes a
-    /// plain [`RebootKind::Crash`]. The downgrade happens after the kind is
-    /// drawn and draws nothing, on every path this regime reboots through:
-    /// timed reboots, failure-domain reboots (a group wipe counts its
-    /// size), and reboot [hints](mod@moonpool_buggify::hint).
-    ///
-    /// `None` (the default) leaves wipes bounded by `max_dead` alone, with
-    /// the draw schedule unchanged. Swarm mode copies the field through and
-    /// draws nothing for it. Scripted
-    /// [`FaultContext::reboot`](super::fault_injector::FaultContext::reboot)
-    /// wipes are never downgraded, but they count as unhealed in the pool.
-    pub wipe_budget: Option<super::wipe::WipeBudget>,
 }
 
 impl Attrition {
-    /// This regime with a [`WipeBudget`](super::wipe::WipeBudget): at most
-    /// `max_unhealed` wiped processes of the victim pool unhealed at once,
-    /// healed by `heal`. See the `wipe_budget` field.
-    #[must_use]
-    pub fn wipe_budget(mut self, max_unhealed: usize, heal: super::wipe::WipeHeal) -> Self {
-        self.wipe_budget = Some(super::wipe::WipeBudget { max_unhealed, heal });
-        self
-    }
-
     /// Choose a [`RebootKind`] based on the configured probabilities using the
-    /// given random value in `[0.0, 1.0)`.
+    /// given random value in `[0.0, 1.0)`. A regime whose weights are all
+    /// zero never reboots; asked anyway, it answers [`RebootKind::Crash`].
     pub(crate) fn choose_kind(&self, rand_val: f64) -> RebootKind {
         let total = self.prob_graceful + self.prob_crash + self.prob_wipe;
         if total <= 0.0 {
@@ -351,16 +225,12 @@ impl Attrition {
     ///
     /// Draws exactly six values from the simulation stream (fixed sequence ⇒
     /// reproducible per seed). The first draw, with ~50% probability, sets
-    /// `max_dead = 0` — the never-reboot regime, where the injector's
-    /// `dead_count() >= max_dead` gate is always true so it never reboots. The
+    /// every reboot-kind weight to `0.0`: the never-reboot regime. The
     /// remaining three each mask one reboot-kind weight to `0.0` with ~50%
-    /// probability. A fifth draw scales the configured recovery-delay range to
+    /// probability; when all three are masked off the regime never reboots
+    /// either. A fifth draw scales the configured recovery-delay range to
     /// 50%-200% of its pinned values. The sixth is reserved for failure scope;
-    /// the runner uses it to select a topology-backed scope whose groups can fit
-    /// within `max_dead`.
-    ///
-    /// When all three kind weights are masked off, `choose_kind`
-    /// falls back to [`RebootKind::Crash`] — the "always crash" single-mode regime.
+    /// the runner uses it to select a topology-backed scope.
     #[must_use]
     pub fn swarm_for_seed(&self) -> Attrition {
         self.swarm_for_seed_with_topology(None)
@@ -372,9 +242,7 @@ impl Attrition {
         topology: Option<&super::locality::MachineRegistry>,
     ) -> Attrition {
         let mut regime = self.clone();
-        if !crate::sim::sim_random_bool(0.5) {
-            regime.max_dead = 0;
-        }
+        let never = !crate::sim::sim_random_bool(0.5);
         if !crate::sim::sim_random_bool(0.5) {
             regime.prob_graceful = 0.0;
         }
@@ -382,6 +250,11 @@ impl Attrition {
             regime.prob_crash = 0.0;
         }
         if !crate::sim::sim_random_bool(0.5) {
+            regime.prob_wipe = 0.0;
+        }
+        if never {
+            regime.prob_graceful = 0.0;
+            regime.prob_crash = 0.0;
             regime.prob_wipe = 0.0;
         }
 
@@ -396,7 +269,7 @@ impl Attrition {
         // reducing it modulo the viable set does not bias one scope.
         let scope_draw = crate::sim::sim_random_range(0..12);
         if let Some(topology) = topology.filter(|topology| !topology.is_empty()) {
-            let scopes = Self::viable_scopes(topology, regime.max_dead);
+            let scopes = Self::viable_scopes(topology);
             regime.scope = scopes[scope_draw % scopes.len()];
         }
         regime
@@ -414,10 +287,7 @@ impl Attrition {
         start..end
     }
 
-    fn viable_scopes(
-        topology: &super::locality::MachineRegistry,
-        max_dead: usize,
-    ) -> Vec<AttritionScope> {
+    fn viable_scopes(topology: &super::locality::MachineRegistry) -> Vec<AttritionScope> {
         let mut scopes = vec![AttritionScope::PerProcess];
         let candidates = [
             (
@@ -437,11 +307,11 @@ impl Attrition {
             ),
         ];
         for (scope, level, domains) in candidates {
-            let fits_budget = domains.iter().all(|domain| {
-                let group_size = topology.ips_in_domain(level, domain).len();
-                group_size > 0 && group_size <= max_dead
-            });
-            if fits_budget {
+            let populated = !domains.is_empty()
+                && domains
+                    .iter()
+                    .all(|domain| !topology.ips_in_domain(level, domain).is_empty());
+            if populated {
                 scopes.push(scope);
             }
         }
@@ -453,34 +323,20 @@ impl Attrition {
 mod swarm_tests {
     use std::net::IpAddr;
 
-    use super::{Attrition, AttritionScope, AttritionVictims};
+    use super::{Attrition, AttritionScope};
     use crate::sim::rng::{rng_call_count, set_sim_seed};
     use crate::{LocalityInfo, runner::locality::MachineRegistry};
 
     /// A representative base regime: all three reboot kinds enabled.
     fn base() -> Attrition {
         Attrition {
-            max_dead: 2,
             prob_graceful: 0.3,
             prob_crash: 0.5,
             prob_wipe: 0.2,
             recovery_delay_ms: None,
             grace_period_ms: None,
             scope: AttritionScope::PerProcess,
-            victims: AttritionVictims::Any,
-            wipe_budget: None,
         }
-    }
-
-    #[test]
-    fn swarm_keeps_the_victim_filter() {
-        set_sim_seed(7);
-        let mut filtered = base();
-        filtered.victims = AttritionVictims::group("acceptor");
-        assert_eq!(
-            filtered.swarm_for_seed().victims,
-            AttritionVictims::group("acceptor")
-        );
     }
 
     /// Build a swarm regime the way the runner does: the stream seeded per iteration.
@@ -502,10 +358,13 @@ mod swarm_tests {
 
     #[test]
     fn swarm_reaches_never_reboot() {
-        let saw_never_reboot = (0..1000_u64).any(|s| swarm_for(s).max_dead == 0);
+        let saw_never_reboot = (0..1000_u64).any(|s| {
+            let r = swarm_for(s);
+            r.prob_graceful + r.prob_crash + r.prob_wipe <= 0.0
+        });
         assert!(
             saw_never_reboot,
-            "no seed in 0..1000 produced the never-reboot regime (max_dead == 0)"
+            "no seed in 0..1000 produced the never-reboot regime (every weight zero)"
         );
     }
 
@@ -549,25 +408,6 @@ mod swarm_tests {
         assert_eq!(rng_call_count() - before, 6);
     }
 
-    #[test]
-    fn swarm_copies_the_wipe_budget_and_draws_nothing_for_it() {
-        let budgeted = base().wipe_budget(1, crate::WipeHeal::Signal);
-        set_sim_seed(42);
-        let plain = base().swarm_for_seed();
-        set_sim_seed(42);
-        let before = rng_call_count();
-        let swarmed = budgeted.swarm_for_seed();
-        assert_eq!(rng_call_count() - before, 6);
-        assert_eq!(swarmed.wipe_budget, budgeted.wipe_budget);
-        assert_eq!(
-            Attrition {
-                wipe_budget: None,
-                ..swarmed
-            },
-            plain
-        );
-    }
-
     fn topology(processes_per_machine: usize) -> MachineRegistry {
         let mut topology = MachineRegistry::new();
         let mut process = 1_u8;
@@ -606,12 +446,15 @@ mod swarm_tests {
     }
 
     #[test]
-    fn clustered_swarm_rejects_scopes_that_exceed_max_dead() {
+    fn clustered_swarm_draws_wide_scopes_too() {
         let topology = topology(3);
-        for seed in 0..100_u64 {
+        let wide = (0..100_u64).any(|seed| {
             set_sim_seed(seed);
-            let regime = base().swarm_for_seed_with_topology(Some(&topology));
-            assert_eq!(regime.scope, AttritionScope::PerProcess);
-        }
+            base().swarm_for_seed_with_topology(Some(&topology)).scope != AttritionScope::PerProcess
+        });
+        assert!(
+            wide,
+            "a domain of three processes is a scope the swarm draws"
+        );
     }
 }

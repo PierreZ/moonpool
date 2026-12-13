@@ -23,7 +23,7 @@ This is the `main` we are working towards. Every call in it gets its own section
 use std::time::Duration;
 
 use moonpool_sim::{
-    Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, SimulationBuilder,
+    Attrition, AttritionScope, Chaos, ChaosMode, GroupFaults, Keep, SimulationBuilder,
     SimulationError,
 };
 
@@ -33,20 +33,19 @@ fn main() -> Result<(), SimulationError> {
 
     let report = SimulationBuilder::new()
         .processes(3, || Box::new(KvServer))
+        // A majority of the three servers keeps its data through every fault.
+        .faults(GroupFaults::Static(Keep::Majority))
         .workload(KvWorkload::new(200))
         .enable_chaos([
             Chaos::Network(ChaosMode::Swarm),
             Chaos::Attrition {
                 config: Attrition {
-                    max_dead: 1,
                     prob_graceful: 0.3,
                     prob_crash: 0.5,
                     prob_wipe: 0.2,
                     recovery_delay_ms: None,
                     grace_period_ms: None,
                     scope: AttritionScope::PerProcess,
-                    victims: AttritionVictims::Any,
-                    wipe_budget: None,
                 },
                 mode: ChaosMode::Swarm,
             },
@@ -63,7 +62,7 @@ fn main() -> Result<(), SimulationError> {
 }
 ```
 
-Three servers, one client, network faults and process reboots for 30 simulated seconds, 100 seeds. `run()` returns the report. `is_failure()` is true when a seed failed, an always-assertion was violated, or the assertion table overflowed.
+Three servers that must keep a majority, one client, network faults and process reboots for 30 simulated seconds, 100 seeds. `run()` returns the report. `is_failure()` is true when a seed failed, an always-assertion was violated, or the assertion table overflowed.
 
 ## Prerequisites
 

@@ -83,14 +83,14 @@ SimulationBuilder::new()
     .enable_chaos([
         Chaos::Cpu(ChaosMode::Swarm),
         Chaos::GrayFailure {
-            config: GrayFailure::new(2).victims(AttritionVictims::group("acceptor")),
+            config: GrayFailure::new(2).victims(GrayVictims::group("acceptor")),
             mode: ChaosMode::Swarm,
         },
     ])
     .chaos_duration(Duration::from_secs(30))
 ```
 
-When the chaos window opens, the seed draws how many machines are slow (one to `max_slow`, among the processes `victims` admits), which ones, and for each one a window and three factors:
+When the chaos window opens, the seed draws how many machines are slow (one to `max_slow`, among the processes `victims` admits: `GrayVictims::Any`, `GrayVictims::group(name)` or `GrayVictims::tagged(key, value)`), which ones, and for each one a window and three factors:
 
 | `Slowness` field | Default range | What is multiplied |
 |------------------|---------------|--------------------|

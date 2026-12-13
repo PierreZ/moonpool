@@ -68,19 +68,24 @@ async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
 
 A workload tells "no matchmakers this seed" from "this system has no matchmakers" by checking `groups()` against `ips_in_group("matchmaker")`.
 
-### One fault regime per group
+### One fault rule per group
 
-Groups are what role-aware faults aim at. Each `Chaos::Attrition` entry adds one injector, and `AttritionVictims::group(..)` scopes its draw **and** its `max_dead` budget to one pool:
+Groups are what role-aware faults aim at. Each group says what the fault engine may do to it, with `.faults(..)` and `.only(..)` right after its registration:
 
 ```rust
-.enable_chaos([
-    Chaos::Attrition { config: regime(1, AttritionVictims::group("acceptor")), mode: ChaosMode::Random },
-    Chaos::Attrition { config: regime(2, AttritionVictims::group("matchmaker")), mode: ChaosMode::Random },
-])
-.chaos_duration(Duration::from_secs(10))
+use moonpool_sim::engine::Kind;
+use moonpool_sim::{GroupFaults, Keep};
+
+SimulationBuilder::new()
+    .processes(3, || Box::new(Acceptor))
+    .faults(GroupFaults::Static(Keep::Majority)) // a majority stays whole
+    .processes(2..=4, || Box::new(Matchmaker))
+    .faults(GroupFaults::Dynamic)                // the code declares its shards
+    .only(&[Kind::Reboot])                       // and never loses a disk
+    .processes(5, || Box::new(Spare))            // GroupFaults::Random: anything goes
 ```
 
-At most one dead acceptor **and** at most two dead matchmakers, drawn independently. `Chaos::Outage` names groups the same way: `Outage::groups(["acceptor"])` crashes every acceptor at one instant. `ReplicatedFaults::new(DomainLevel::Zone).group("node")` spreads storage damage over one group's domains. A custom injector reads `ctx.ips_in_group(..)` on its `FaultContext`. [Attrition](./09-attrition.md), [Correlated Outages](./30-outages.md) and [Aiming Storage Faults](./33-aimed-faults.md) cover each.
+Attrition draws over every live process, and the engine refuses what would cost an acceptor majority or a matchmaker's disk. The spares take any fault. `Chaos::Outage` names groups the same way: `Outage::groups(["acceptor"])` crashes every acceptor at one instant, as far as the engine allows. `GrayFailure::new(1).victims(GrayVictims::group("acceptor"))` slows one group only. `ReplicatedFaults::new(DomainLevel::Zone).group("node")` spreads storage damage over one group's domains. A custom injector reads `ctx.ips_in_group(..)` on its `FaultContext`. [Attrition](./09-attrition.md), [Correlated Outages](./30-outages.md) and [Shards and the Fault Engine](./33-aimed-faults.md) cover each.
 
 ## Tags
 
@@ -104,7 +109,7 @@ let leaders = ctx.topology().ips_tagged("role", "leader");   // Vec<String>
 let tags = ctx.topology().tags_for("10.0.1.2");               // Option<&ProcessTags>
 ```
 
-The same registry serves fault injectors: `FaultContext::reboot_tagged("role", "leader", kind)` reboots every match, and `AttritionVictims::tagged("role", "voter")` scopes a built-in reboot regime by tag instead of by group. Tags are orthogonal to groups: a group is **which factory booted you**, a tag is **a label the builder handed you**. Use a group when the roles are different code, and a tag when one process type behaves differently by configuration.
+The same registry serves fault injectors: `FaultContext::reboot_tagged("role", "leader", kind)` reboots every match, and `GrayVictims::tagged("role", "voter")` scopes a gray failure by tag instead of by group. Tags are orthogonal to groups: a group is **which factory booted you**, a tag is **a label the builder handed you**. Use a group when the roles are different code, and a tag when one process type behaves differently by configuration.
 
 ## .cluster(): failure domains
 
@@ -151,7 +156,7 @@ Domain ids are `dc1`, `dc1-z2`, `dc1-z2-m3`: globally unique, so two datacenters
 
 ### What a cluster unlocks
 
-- **Correlated reboots.** `AttritionScope::PerMachine`, `PerZone` and `PerDatacenter` reboot every collocated process together, within the `max_dead` budget. Under `ChaosMode::Swarm` the regime picks a scope that fits the budget per seed.
+- **Correlated reboots.** `AttritionScope::PerMachine`, `PerZone` and `PerDatacenter` reboot every collocated process together, each one judged by the fault engine. Under `ChaosMode::Swarm` the regime picks a scope per seed.
 - **Distance-dependent latency.** `.link_latency(LinkLatencyConfig::default())` keeps a cross-datacenter hop slow on a healthy seed. Pairs without locality, workload clients included, are unaffected.
 - **Replicated fault patterns.** `.replicated_storage_faults(ReplicatedFaults::new(DomainLevel::Zone))` damages a replicated record in a minority of zones, in a stripe rotation, or one domain at a time, never everywhere.
 
@@ -159,20 +164,18 @@ Domain ids are `dc1`, `dc1-z2`, `dc1-z2-m3`: globally unique, so two datacenters
 
 ## One Draw for Several Surfaces
 
-A group's count is a range and an attrition's `max_dead` is one number, so on their own they never follow each other. A campaign that draws a shape (a larger cluster on a share of the seeds, with a dead budget that matches what that cluster promises to lose) registers a **seed plan**:
+A group's count is a range, and each seed draws it on its own. A campaign that draws a shape (a larger cluster on a share of the seeds, with a value that tells the workload which shape it got) registers a **seed plan**:
 
 ```rust
 SimulationBuilder::new()
     .processes(1..=4, || Box::new(Machine))
-    .enable_chaos([Chaos::Attrition {
-        config: Attrition { victims: AttritionVictims::group("machine"), ..base },
-        mode: ChaosMode::Swarm,
-    }])
+    // The rule follows the count: 2f + 1 machines may lose f.
+    .faults(GroupFaults::Static(Keep::Majority))
+    .enable_chaos([Chaos::Attrition { config: base, mode: ChaosMode::Swarm }])
     .seed_plan(|plan: &mut SeedPlan| {
         if moonpool_sim::sim_random_bool(0.25) {
             let survive = moonpool_sim::sim_random_range(1..3);
             plan.set_count("machine", 2 * survive + 1);
-            plan.set_max_dead("machine", survive);
             plan.publish("survive", survive as u64);
         } else {
             plan.calm("machine");
@@ -185,11 +188,10 @@ The hook runs once per seed, before the groups resolve, and draws from the same 
 | Method | Effect on this seed |
 |---|---|
 | `set_count(group, n)` | The group runs `n` processes, in place of its own draw. A `.cluster()` group's topology owns its count, so naming one panics. |
-| `set_max_dead(group, n)` | Every attrition regime whose victims are `AttritionVictims::group(group)` gets `max_dead = n` before `ChaosMode::Swarm` draws its regime, so a swarm seed may still draw the never-reboot regime. |
 | `calm(group)` | No outage that names the group strikes, and it makes no draw. |
 | `publish(key, value)` | The run's `StateHandle` holds `value: u64` under `key` before any process starts: `ctx.state().get::<u64>(key)`. |
 
-A builder without a seed plan makes no draw for it, and a group the plan does not name keeps its own draw.
+A builder without a seed plan makes no draw for it, and a group the plan does not name keeps its own draw. The fault engine needs no plan: a `Keep` rule applies to the size each seed drew, so `Keep::Majority` lets 5 machines lose 2 and 3 machines lose 1.
 
 ## Choosing Between Them
 
@@ -198,5 +200,6 @@ A builder without a seed plan makes no draw for it, and a group the plan does no
 | Different code, different factory, independent size | a group per `.processes()` call |
 | Same code, a label that changes behaviour | `.tags()` on the group |
 | Which processes die together | `.cluster()` with a `LocalityConfig` |
+| What a group may lose | `.faults(..)` and `.only(..)` on the group |
 
 All three are visible to processes, workloads and fault injectors through the same registries, so a workload that targets "a follower in dc2 that shares a machine with a leader" composes `ips_tagged`, `ips_in_domain` and `peers_on_my_machine` without any new API.

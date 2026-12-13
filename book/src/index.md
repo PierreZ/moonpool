@@ -66,13 +66,13 @@ This page is a map of the book. Each entry links to one chapter and says what it
 - [Chaos Testing vs Simulation](./part3-building/06-chaos-vs-simulation.md): two schools of breaking things, and where faults enter.
 - [Chaos in Moonpool](./part3-building/07-chaos.md): every `Chaos` surface, `ChaosMode::Random` and `Swarm`, the chaos window.
 - [Buggify: Fault Injection](./part3-building/08-buggify.md): `buggify!`, `buggify_with_prob!`, `buggify_named!`, `buggify_knob!`, two-phase activation.
-- [hint!: Naming Fault Sites](./part3-building/29-hints.md): the code names a moment, the simulator decides; vetoes; the journal example.
+- [hint!: Naming Fault Sites](./part3-building/29-hints.md): the code names a moment, the simulator decides; the three checks; the journal example.
 - [Swarm Testing: Masks and Budgets](./part3-building/28-swarm-testing.md): fault masks, budgets, `swarm_operations`, one workload with many behaviours.
-- [Attrition: Process Reboots](./part3-building/09-attrition.md): reboot kinds, `max_dead`, victims per group, failure domains.
-- [Correlated Outages and Self-Crashes](./part3-building/30-outages.md): `Chaos::Outage`, `OutageVeto`, `SimContext::crash_self`.
+- [Attrition: Process Reboots](./part3-building/09-attrition.md): reboot kinds, swarm regimes, what the fault engine refuses, failure domains.
+- [Correlated Outages and Self-Crashes](./part3-building/30-outages.md): `Chaos::Outage`, the victims the fault engine spares, `SimContext::crash_self`.
 - [Network Faults](./part3-building/10-network-faults.md): the nine families, partitions, black holes, network masks.
 - [Storage Faults](./part3-building/11-storage-faults.md): storage layering, the barrier-bounded crash model, the lost-synced-write oracle.
-- [Aiming Storage Faults](./part3-building/33-aimed-faults.md): `LayoutRegion`, fault focus, targeted injection, replicated fault patterns.
+- [Shards and the Fault Engine](./part3-building/33-aimed-faults.md): one rule for every reboot, wipe and storage fault; `GroupFaults`, `.only`, `shard!` and `Keep`; `LayoutRegion`, fault focus, targeted injection, replicated fault patterns.
 - [CPU Time and Gray Failures](./part3-building/26-cpu-and-gray-failure.md): the CPU gate, `cpu_charge`, `SystemProvider`, `Chaos::GrayFailure`, slow machines.
 - [Custom Fault Injectors](./part3-building/31-custom-faults.md): `FaultInjector`, `fault_factory`, the `FaultContext` methods.
 - [Assertions: Finding Bugs](./part3-building/12-assertions.md): the nine macros, where counts live, how assertions decide when to stop.

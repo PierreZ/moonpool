@@ -42,11 +42,12 @@ The **assertion suite** has 9 macros from the Antithesis taxonomy: always, somet
 
 These landed in the last cycle. Each has a chapter.
 
-- **`hint!`**: shipped code names a moment, and the simulator decides what goes wrong there. `HintVeto` lets a harness cap how many hints strike. See [hint!: Naming Fault Sites](../part3-building/29-hints.md).
+- **`hint!`**: shipped code names a moment, and the simulator decides what goes wrong there. The fault engine judges each hinted reboot like any other. See [hint!: Naming Fault Sites](../part3-building/29-hints.md).
 - **`buggify_named!` and `set_activation`**: per-seed scenarios driven by named sites. See [Buggify](../part3-building/08-buggify.md).
-- **`Chaos::Outage` and `OutageVeto`**: a correlated outage takes a whole process group down at one instant, and a harness can defer it. **`SimContext::crash_self`** and `SelfCrash` let a workload crash its own process. A `.cluster()` group may draw zero processes. See [Correlated Outages and Self-Crashes](../part3-building/30-outages.md).
+- **`Chaos::Outage`**: a correlated outage takes a whole process group down at one instant, minus the victims the fault engine spares. **`SimContext::crash_self`** and `SelfCrash` let a workload crash its own process. A `.cluster()` group may draw zero processes. See [Correlated Outages and Self-Crashes](../part3-building/30-outages.md).
 - **CPU time and gray failures**: `Chaos::Cpu`, `Chaos::GrayFailure`, `cpu_charge` and `SimContext::slowness`. A machine stays alive but slow. `SystemProvider` exposes CPU and disk counters to the code under test. See [CPU Time and Gray Failures](../part3-building/26-cpu-and-gray-failure.md).
-- **Aimed storage faults**: `storage_fault_mask`, owner-scoped and byte-range targeted injection, `LayoutRegion`, `FaultContext::durable_bytes`, and the replicated patterns `Minority`, `Striped` and `Rolling` per process group. See [Aiming Storage Faults](../part3-building/33-aimed-faults.md).
+- **The fault engine and `shard!`**: one rule decides every reboot, hold-down, wipe and storage fault. Each group sets `.faults(GroupFaults::Random | Static(keep) | Dynamic)` and `.only(&[Kind])`, and the code declares its data with `shard!(name, keep = Keep::Majority, members = ..)`. It replaces the per-regime dead budgets, the wipe budget, the harness vetoes and the exempt paths. See [Shards and the Fault Engine](../part3-building/33-aimed-faults.md).
+- **Aimed storage faults**: `storage_fault_mask`, owner-scoped and byte-range targeted injection, `LayoutRegion`, `FaultContext::durable_bytes`, and the replicated patterns `Minority`, `Striped` and `Rolling` per process group. See [Shards and the Fault Engine](../part3-building/33-aimed-faults.md).
 - **`moonpool-journal` v2**: a position-keyed CLSTORE journal with `Batch::fits` and `fits_another`, `Journal::peek_meta`, an `Ambiguous` tail and hints inside a commit. See [A Crash-Aware Journal](../part5-building-on-top/08-journal.md).
 - **`moonpool-rpc`**: admission queues per endpoint, the `derive` and `tls` features, and the `moonpool-rpc-sim` campaigns. See [Typed RPC with moonpool-rpc](../part4-networking/02-rpc.md).
 

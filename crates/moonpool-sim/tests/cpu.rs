@@ -310,7 +310,7 @@ fn a_gray_failure_names_only_registered_groups() {
     let samples: Shared<Vec<SystemSample>> = Arc::default();
     let result = campaign(
         vec![Chaos::GrayFailure {
-            config: GrayFailure::new(1).victims(moonpool_sim::AttritionVictims::group("acceptor")),
+            config: GrayFailure::new(1).victims(moonpool_sim::GrayVictims::group("acceptor")),
             mode: ChaosMode::Random,
         }],
         vec![1],

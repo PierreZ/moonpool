@@ -58,7 +58,11 @@ replayable and the recipe format of the explorer stays valid.
   baseline network faults **on** without `enable_chaos`).
 - New enum shapes go in `runner/config.rs` (`Chaos`, `ChaosMode`,
   `IterationControl`, `WorkloadCount`, `ProcessCount`) and `runner/process.rs`
-  (`Attrition`, `RebootKind`, `AttritionScope`, `AttritionVictims`).
+  (`Attrition`, `RebootKind`, `AttritionScope`). Per-group fault settings
+  (`GroupFaults`, `GroupConfig`, set by `.faults(..)` and `.only(..)`) live in
+  `runner/shard.rs` with the `ShardBook` around the fault engine
+  (`engine.rs`). An injector never decides who may go down: it asks the
+  engine (`FaultContext::admit_reboot`, `SimWorld::admit_fault`).
 - Expose to processes and workloads through `SimContext` (`runner/context.rs`)
   and to fault injectors through `FaultContext` (`runner/fault_injector.rs`);
   keep the two in step (`topology()` vs `ips_in_group`, `state()` in both).

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use moonpool_sim::{
-    Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, FaultContext, FaultInjector,
-    Process, SimContext, SimulationBuilder, SimulationResult, TimeProvider, Workload,
+    Attrition, AttritionScope, Chaos, ChaosMode, FaultContext, FaultInjector, Process, SimContext,
+    SimulationBuilder, SimulationResult, TimeProvider, Workload,
 };
 
 /// A process that waits for shutdown.
@@ -99,15 +99,12 @@ fn shutdown_does_not_fail_the_builtin_injectors() {
         })
         .enable_chaos([Chaos::Attrition {
             config: Attrition {
-                max_dead: 1,
                 prob_graceful: 0.0,
                 prob_crash: 1.0,
                 prob_wipe: 0.0,
                 recovery_delay_ms: None,
                 grace_period_ms: None,
                 scope: AttritionScope::PerProcess,
-                victims: AttritionVictims::Any,
-                wipe_budget: None,
             },
             mode: ChaosMode::Random,
         }])

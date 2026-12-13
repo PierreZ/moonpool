@@ -350,13 +350,16 @@ pub(crate) struct StorageState {
     /// layout (`publish_layout`) and the regions of each store
     /// (`publish_store_layout`), updated in place.
     pub(crate) layouts: BTreeMap<IpAddr, Arc<LayoutIndex>>,
-    /// The run's shard book: damage to a region inside a shard lands only
-    /// while the shard stays durable (see `shards.rs`).
+    /// The run's shard book, around the fault engine: damage to a region
+    /// inside a shard lands only when the engine allows it (see
+    /// `shards.rs`). Its record of wiped machines is the one the
+    /// replicated fault patterns read.
     pub(crate) shards: Option<crate::runner::shard::ShardBook>,
-    /// The run's wipe ledger: a process wiped and not yet healed has lost
-    /// its copy of every record, which the replicated fault patterns count
-    /// as damage in its domain.
-    pub(crate) wipes: Option<crate::runner::wipe::WipeLedger>,
+    /// Names whose directory entry a crash lost: a published file there
+    /// shows its copy damaged until a file is there again.
+    pub(crate) lost_entries: BTreeSet<Name>,
+    /// Machines no storage fault may touch (see [`immune`](Self::immune)).
+    pub(crate) immune: BTreeSet<IpAddr>,
     /// Every fault the disk has injected, oldest first, drained by the caller.
     pub(crate) fault_records: Vec<StorageFaultRecord>,
     /// What each simulated crash did, per file, drained by the caller.
@@ -410,7 +413,8 @@ impl StorageState {
             replication: Vec::new(),
             layouts: BTreeMap::new(),
             shards: None,
-            wipes: None,
+            lost_entries: BTreeSet::new(),
+            immune: BTreeSet::new(),
             fault_records: Vec::new(),
             crash_reports: Vec::new(),
             barrier_violation_armed: false,
@@ -458,35 +462,10 @@ impl StorageState {
         self.eligibility.allows(path, sector)
     }
 
-    /// Whether no storage fault may touch the file at `path` (see
-    /// [`StorageExemption`](crate::storage::StorageExemption)).
-    pub(crate) fn exempt(&self, path: &str) -> bool {
-        self.eligibility.exempt(path)
-    }
-
-    /// Whether `path` on `owner`'s disk is exempt, or is a directory that
-    /// holds an exempt entry, visible or durable, at any depth: a fault on
-    /// that directory (a failed sync, a lost entry) would reach the entry.
-    pub(crate) fn guards_exempt(&self, owner: IpAddr, path: &str) -> bool {
-        if self.exempt(path) {
-            return true;
-        }
-        // The roots hold every relative (`.`) or absolute (`/`) entry.
-        let inside = |entry: &str| match path {
-            "." | "" => !entry.starts_with('/'),
-            "/" => entry.starts_with('/') && entry != "/",
-            _ => entry
-                .strip_prefix(path)
-                .is_some_and(|rest| rest.starts_with('/')),
-        };
-        self.path_to_file
-            .keys()
-            .chain(self.durable_paths.keys())
-            .chain(self.directories.iter())
-            .chain(self.durable_directories.iter())
-            .any(|(entry_owner, entry)| {
-                *entry_owner == owner && inside(entry) && self.exempt(entry)
-            })
+    /// Whether no storage fault may touch `owner`'s disk: its group's
+    /// [`only`](crate::SimulationBuilder::only) leaves out damage.
+    pub(crate) fn immune(&self, owner: IpAddr) -> bool {
+        self.immune.contains(&owner)
     }
 
     /// Whether a random fault may damage every sector in the range.
@@ -496,18 +475,15 @@ impl StorageState {
             .all(|sector| self.eligible(path, sector))
     }
 
-    /// How much more likely than configured a random fault is to damage
-    /// `sector` of `owner`'s file at `path`: 0 where the eligibility mask
-    /// vetoes it or the seed's replicated fault pattern spares it, else the
-    /// owner's [`FaultFocus`] weight (1 without one).
-    pub(crate) fn weight(&self, owner: IpAddr, path: &str, sector: u64) -> f64 {
-        self.weigher(owner, path)(sector)
-    }
-
-    /// [`weight`](Self::weight) for one file, detached from the state so a
+    /// How much more likely than configured a random fault is to damage a
+    /// sector of `owner`'s file at `path`: 0 where the eligibility mask
+    /// vetoes it, the fault engine refuses damage of a copy it holds, or
+    /// the seed's replicated fault pattern spares it, else the owner's
+    /// [`FaultFocus`] weight (1 without one). Detached from the state so a
     /// file image can consult it while the engine holds the image mutably.
     pub(crate) fn weigher(&self, owner: IpAddr, path: &str) -> impl Fn(u64) -> f64 + use<> {
         let mask = self.eligibility.mask();
+        let immune = self.immune(owner);
         let focus = self.focus.get(&owner).cloned();
         let replication: Vec<(Arc<ReplicationPlan>, usize)> = self
             .replication
@@ -517,9 +493,10 @@ impl StorageState {
         let lost = self.lost_copies();
         let layout = self.layouts.get(&owner).cloned();
         let shard_rule = self.shard_rule(owner, path);
+        let machine_ok = self.machine_damage_ok(owner, false);
         let path = path.to_string();
         move |sector| {
-            if !mask.as_ref().is_none_or(|mask| mask(&path, sector)) {
+            if immune || !machine_ok || !mask.as_ref().is_none_or(|mask| mask(&path, sector)) {
                 return 0.0;
             }
             // A region inside a shard takes damage only while the shard
@@ -552,9 +529,9 @@ impl StorageState {
         if self.replication.is_empty() {
             return BTreeSet::new();
         }
-        self.wipes
+        self.shards
             .as_ref()
-            .map_or_default(|wipes| wipes.lost(self.clock))
+            .map_or_default(crate::runner::shard::ShardBook::erased)
     }
 
     /// The processes whose disk is lost now and that a non-spared
@@ -645,7 +622,7 @@ impl StorageState {
     /// victim holds, so a wipe that lands after damage in another domain
     /// would leave some record with no clean copy. A spared group takes no
     /// damage and allows every wipe. Two wipes in two domains are the
-    /// business of a [`WipeBudget`](crate::WipeBudget), not of this check.
+    /// business of the fault engine, not of this check.
     pub(crate) fn wipe_keeps_tolerance(&self, victim: IpAddr) -> bool {
         self.replication.iter().all(|slot| {
             let plan = &slot.plan;
@@ -670,8 +647,9 @@ impl StorageState {
         sectors: std::ops::Range<u64>,
     ) -> f64 {
         let mut heaviest = 0.0_f64;
+        let weigh = self.weigher(owner, path);
         for sector in sectors {
-            let weight = self.weight(owner, path, sector);
+            let weight = weigh(sector);
             if weight <= 0.0 {
                 return 0.0;
             }

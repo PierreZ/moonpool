@@ -124,8 +124,9 @@ crates/
 │                            RNG per run and re-exports the macros. buggify_knob! stays in sim.
 │                            hint!("moment"): the code names a moment, the sim's HintSink decides
 │                            (reboot under the seed's attrition regime, process = task owner).
-│                            shard!(name, current = r1[, next = r2]): the code declares its
-│                            replication; the sim's shard book and gate keep faults survivable.
+│                            shard!(name, keep = Keep::Majority, members = a[, next = b]): the
+│                            code declares its copies; the sim's fault engine keeps each fault
+│                            within what every shard must keep.
 ├── moonpool-tla/          - Model-based trace checking (pure std, ZERO deps, wasm-able): a run's
 │                            events as a TLA+ module, TLC as the judge (Trace, TraceCheck,
 │                            Verdict). moonpool-sim's observability::tla builds the trace
@@ -305,7 +306,8 @@ Strategic placement: error handling, timeouts, retries, resource limits
 **Builder API**:
 - `.processes(count, factory)` — register one server-process group (IPs: `10.0.1.{1..N}`); call once per role — the *g*-th group lives on `10.0.{g+1}.x`, draws its own per-seed count, and is queried with `topology().ips_in_group(name)`
 - `.tags(&[("key", &["val1", "val2"])])` — round-robin tag distribution over the last group
-- `.enable_chaos([Chaos::Attrition { config, mode }])` — built-in chaos reboots (requires `.chaos_duration()`); one injector per entry, `config.victims` (`AttritionVictims::group(..)` / `::tagged(..)`) scopes both the draw and `max_dead` to one pool
+- `.enable_chaos([Chaos::Attrition { config, mode }])` — built-in chaos reboots (requires `.chaos_duration()`); one injector per entry; the fault engine admits each reboot, wipe and storage fault
+- `.faults(GroupFaults::Random | Static(Keep::..) | Dynamic)` / `.only(&[Kind::Reboot])` — per group: who gives the rule (nobody, the harness, the code's `shard!`) and the fault kinds the engine may use
 - `.enable_chaos([Chaos::Network(mode) | Chaos::Storage(mode)])` — network/storage faults per seed (`ChaosMode::Random` all-on, `ChaosMode::Swarm` per-seed subset)
 - `.fault_factory(|| Box::new(injector))` — fresh custom `FaultInjector` per root/explored timeline (exploration-compatible; `FaultContext` has split `crash`/`restart` primitives + workload `state()`)
 - `.swarm_operations()` — per-seed swarm of each workload's operation alphabet

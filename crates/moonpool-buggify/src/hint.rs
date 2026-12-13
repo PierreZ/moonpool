@@ -18,7 +18,7 @@
 //! `FoundationDB`'s server code does the same with `if (buggify()) throw
 //! please_reboot()`, which its simulated worker turns into a reboot.
 //!
-//! Four vetoes stand between a hint and a fault. None of them commands:
+//! Three checks stand between a hint and a fault. None of them commands:
 //!
 //! 1. The point is a disruptive buggify location keyed by its label. It is
 //!    activated once per run, fires at a low rate per call ([`POINT_PROB`],
@@ -26,13 +26,11 @@
 //!    its recovery tail. Because the key is the label, a harness can force
 //!    the activation for one seed with [`set_activation`](crate::set_activation),
 //!    as for a [`buggify_named!`](crate::buggify_named) site.
-//! 2. The seed's chaos: the simulator asks the first attrition regime whose
-//!    victim filter admits the caller. A seed whose regime never reboots
-//!    never reboots on a hint either.
-//! 3. The budget: the regime's `max_dead` limit still applies.
-//! 4. The harness: a `moonpool_sim::HintVeto` published in the run's state
-//!    answers last, for a budget the simulator cannot see (the copies a
-//!    replicated store can lose, say).
+//! 2. The seed's chaos: the simulator asks the seed's first attrition
+//!    regime. A seed whose regime never reboots never reboots on a hint
+//!    either.
+//! 3. The fault engine: the reboot must keep every shard of the caller
+//!    within what it must keep (see [`shard!`](crate::shard!)).
 //!
 //! A caller that is no process (a workload, a fault injector) is never
 //! struck: [`Strike::None`].

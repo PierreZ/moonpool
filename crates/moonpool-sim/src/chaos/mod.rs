@@ -65,7 +65,7 @@
 //! | [`buggify_pick!`](crate::buggify_pick) | Override a choice: `Some(i)` in `0..n` when it fires |
 //! | [`buggify_range!`](crate::buggify_range) | Stretch a value: `Some(v)` in a range when it fires |
 //! | [`buggify_knob!`](crate::buggify_knob) | A configuration value that jumps to an extreme on some seeds |
-//! | [`hint!`](crate::hint!) | Name a moment; the simulator may reboot the process there (see [`HintVeto`](crate::HintVeto)) |
+//! | [`hint!`](crate::hint!) | Name a moment; the simulator may reboot the process there (when the fault engine admits it) |
 //! | [`cpu_charge`](crate::cpu_charge) | Tell the CPU gate that work costs CPU time |
 //!
 //! Place sites at error paths, timeout boundaries, retry entry points,

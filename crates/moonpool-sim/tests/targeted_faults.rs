@@ -1,7 +1,7 @@
 //! Owner-scoped targeted injection from a scripted fault injector: every
 //! process holds the same path, and `FaultContext::corrupt_bytes` damages
-//! exactly the named bytes of one of them (moonpool#296), unless
-//! `SimulationBuilder::storage_exempt` names the path.
+//! exactly the named bytes of one of them (moonpool#296), unless the
+//! group's fault configuration leaves out damage.
 
 use std::time::Duration;
 
@@ -158,12 +158,12 @@ fn a_fault_injector_damages_one_replica_byte_for_byte() {
 }
 
 #[test]
-fn a_fault_injector_leaves_an_exempt_file_alone() {
+fn a_fault_injector_leaves_a_group_that_takes_no_damage_alone() {
     let report = SimulationBuilder::new()
         .processes(3, || Box::new(Replica))
+        .only(&[moonpool_sim::engine::Kind::Reboot])
         .workload_factory(|| Box::new(Judge { exempt: true }))
         .fault_factory(|| Box::new(Corrupter { eio: true }))
-        .storage_exempt(|path: &str| path == "data")
         .chaos_duration(Duration::from_secs(5))
         .set_iterations(3)
         .run()

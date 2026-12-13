@@ -118,20 +118,17 @@
 //! ```rust
 //! use std::time::Duration;
 //! use moonpool_sim::{
-//!     Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, SimulationBuilder,
+//!     Attrition, AttritionScope, Chaos, ChaosMode, SimulationBuilder,
 //! };
 //!
-//! // At most one process down at a time; crashes most of the time.
+//! // Crashes most of the time; the fault engine keeps each one safe.
 //! let reboots = Attrition {
-//!     max_dead: 1,
 //!     prob_graceful: 0.2,
 //!     prob_crash: 0.7,
 //!     prob_wipe: 0.1,
 //!     recovery_delay_ms: None,
 //!     grace_period_ms: None,
 //!     scope: AttritionScope::PerProcess,
-//!     victims: AttritionVictims::Any,
-//!     wipe_budget: None,
 //! };
 //! let builder = SimulationBuilder::new()
 //!     .enable_chaos([
@@ -201,8 +198,8 @@
 //! |---------|--------------|
 //! | [`Chaos::Network`] | Partitions, clogs, bit flips, random closes, connect failures, clock drift, black holes ([`NetworkConfiguration`], [`ChaosConfiguration`]) |
 //! | [`Chaos::Storage`] | Corruption, `EIO`, misdirected and phantom writes, sync failures, crash damage to unsynced sectors, disk stalls, disk failure ([`StorageConfiguration`]) |
-//! | [`Chaos::Attrition`] | Kills and restarts processes under a `max_dead` budget ([`Attrition`], [`AttritionScope`], [`AttritionVictims`]) |
-//! | [`Chaos::Outage`] | A correlated power loss of whole process groups ([`Outage`]); the harness may defer it with an [`OutageVeto`] |
+//! | [`Chaos::Attrition`] | Kills, wipes and restarts processes; the fault engine admits each one ([`Attrition`], [`AttritionScope`]) |
+//! | [`Chaos::Outage`] | A correlated power loss of whole process groups ([`Outage`]) |
 //! | [`Chaos::Cpu`] | The CPU gate: every poll of a process costs CPU time on its one core ([`CpuModel`]) |
 //! | [`Chaos::GrayFailure`] | Machines that stay alive but slow for a long window ([`GrayFailure`], [`Slowness`]) |
 //! | [`Chaos::BuggifyKnobs`] | Pushes enabled network and storage knobs to extremes on some seeds |
@@ -251,8 +248,7 @@
 //!   choice or a configuration value.
 //! - [`hint!`]: names a moment ("mid-append", "after the vote"). The
 //!   simulator's hint sink may reboot the calling process there, under the
-//!   seed's attrition regime and its `max_dead` budget. A [`HintVeto`] adds
-//!   a budget of the harness's own.
+//!   seed's attrition regime, when the fault engine admits the reboot.
 //! - [`cpu_charge`]: tells the CPU gate that a piece of work costs CPU time.
 //!
 //! ## Assertions
@@ -411,17 +407,16 @@ pub use sim::{
 pub use locality::{DomainLevel, LinkClass, LocalityInfo};
 
 // Runner module re-exports
+pub use engine::Keep;
 pub use runner::{
-    Aim, Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, Core, DEFAULT_MAX_SPAWNS,
-    Deployment, DeploymentChanges, DomainSpec, Downgrade, FaultContext, FaultInjector, GrayFailure,
-    GrayKinds, GroupRegistry, HINT_VETO_KEY, HintVeto, INSTANCE_LABEL, IterationControl,
-    KILL_POLICY_KEY, KillAsk, KillPolicy, KillVerdict, LiveClock, LiveSimulation, LiveStatus,
-    LocalityConfig, MachineRegistry, Membership, MetricsHandle, OUTAGE_STATE_KEY, OUTAGE_VETO_KEY,
-    Outage, OutageLanded, OutageVeto, Process, ProcessTags, ProviderBundle, ProviderEnv,
-    ProviderFactory, RebootKind, SHARD_BOOK_KEY, SeedPlan, SelfCrash, ShardBook, ShardCounts,
-    ShardEvent, ShardFaults, ShardState, ShardView, Shards, SimContext, SimulationBuilder,
-    SimulationMetrics, SimulationReport, TIMED_REBOOT_LABEL, TagRegistry, VETO_RETRY,
-    WIPE_LEDGER_KEY, WipeBudget, WipeHeal, WipeLedger, Workload, WorkloadCount, WorkloadTopology,
+    Attrition, AttritionScope, Chaos, ChaosMode, DEFAULT_MAX_SPAWNS, Deployment, DeploymentChanges,
+    DomainSpec, FaultContext, FaultInjector, GrayFailure, GrayKinds, GrayVictims, GroupConfig,
+    GroupFaults, GroupRegistry, INSTANCE_LABEL, IterationControl, LiveClock, LiveSimulation,
+    LiveStatus, LocalityConfig, MachineRegistry, Membership, MetricsHandle, OUTAGE_STATE_KEY,
+    Outage, OutageLanded, Process, ProcessTags, ProviderBundle, ProviderEnv, ProviderFactory,
+    RebootKind, SHARD_BOOK_KEY, SeedPlan, SelfCrash, ShardBook, ShardCounts, ShardEvent,
+    ShardState, Shards, SimContext, SimulationBuilder, SimulationMetrics, SimulationReport,
+    TagRegistry, Workload, WorkloadCount, WorkloadTopology,
 };
 
 // Application-metrics vocabulary, re-exported from moonpool-core so a
@@ -465,8 +460,8 @@ pub use network::{
 pub use storage::{
     CrashOutcome, DiskCapacity, EioTarget, FaultFocus, FaultPattern, FileCrashReport, FileImage,
     ReplicatedFaults, SECTOR_SIZE, SectorBitSet, SectorResolution, SimStorageProvider,
-    StorageConfiguration, StorageEligibilityMask, StorageError, StorageExemption, StorageFault,
-    StorageFaultKind, StorageFaultMask, StorageFaultRecord, WritebackErrorReporting,
+    StorageConfiguration, StorageEligibilityMask, StorageError, StorageFault, StorageFaultKind,
+    StorageFaultMask, StorageFaultRecord, WritebackErrorReporting,
 };
 
 // Provider exports

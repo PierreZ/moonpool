@@ -174,17 +174,17 @@ and under the simulator in its own `#[test]`.
   for the bytes it flushes, and `open`, `rename`, `delete` and `sync_dir`
   are delayed disk operations, so a crash can land between a `rename` and
   its `sync_dir`.
-- `Chaos::Attrition`: graceful, crash and wipe reboots under a `max_dead`
-  budget, scoped per process, machine, zone or datacenter. An optional wipe
-  budget makes wipes roll: a wiped process stays unhealed until the harness
-  signals it healed, and a wipe past the budget becomes a crash. Replicated
-  fault patterns count an unhealed wipe as a lost copy, and a wipe drawn
-  while another domain of its group holds damage becomes a crash.
+- `Chaos::Attrition`: graceful, crash and wipe reboots, scoped per
+  process, machine, zone or datacenter.
 - `Chaos::Outage`: a correlated outage of whole process groups, with an
-  optional straggler. An `OutageVeto` lets the harness defer it.
-- A `KillPolicy`, FoundationDB's `canKillProcesses`: the harness answers
-  every kill and wipe before it runs, and may keep the disk or turn the
-  kill into an in-place restart.
+  optional straggler.
+- One fault engine, FoundationDB's `canKillProcesses`, judges every
+  reboot, hold-down, wipe and storage fault with one rule: every shard
+  keeps the copies its `Keep` needs. Each process group says who gives its
+  rule with `.faults(GroupFaults::Random | Static(keep) | Dynamic)`, and
+  `.only(&[Kind::Reboot])` limits the fault kinds it takes. A refused wipe
+  becomes a crash, a refused crash keeps the page cache, and a refused
+  storage fault does not land. Network faults are not judged.
 - `Chaos::Cpu` and `Chaos::GrayFailure`: a CPU model per process and slow
   but alive machines. Workloads read `SimContext::slowness`.
 - `Chaos::Clocks`: each process boot has its own `now()`, which starts
@@ -195,9 +195,6 @@ and under the simulator in its own `#[test]`.
 - Aimed storage faults: owner-scoped, byte-range targeting through
   `LayoutRegion` and `FaultFocus`, and `replicated_storage_faults` with
   minority, striped and rolling patterns that never hit every replica.
-- Exempt paths: `storage_exempt(|path| ..)` keeps every storage fault
-  family off the files it names, in every process, without shifting the
-  random stream; reboots, wipes and disk timing stay.
 - Full disks: `set_disk_capacity` gives a disk a size (optionally
   amplified), so growth past it fails with `ENOSPC` and a delete or a
   truncate frees space. `SystemSample::space` reports the free bytes
@@ -210,8 +207,12 @@ and under the simulator in its own `#[test]`.
 ### `hint!`, buggify and swarm testing (`moonpool-buggify`)
 
 - `hint!("label").await` names a moment. The simulator may reboot the
-  caller there, under the seed's attrition regime and an optional `HintVeto`,
-  which also guards a per-process regime's timed reboots.
+  caller there, under the seed's attrition regime, as the fault engine
+  allows.
+- `shard!(name, keep = Keep::Majority, members = a)` names the machines
+  that hold a whole copy of a piece of data and what it must keep;
+  `members = a, next = b` declares a move, and `gone` removes it. The last
+  call wins. Inert outside a simulation.
 - `buggify!`, `buggify_with_prob!`, `buggify_fault_with_prob!`,
   `buggify_pick!` and `buggify_range!`: two-phase activation, once per run
   and then per call. `buggify_knob!` (in `moonpool-sim`) for tunables.
@@ -333,7 +334,7 @@ Most code depends only on `moonpool`, the facade.
 | `moonpool` | Facade: features `sim`, `tokio`, `prometheus`, `rpc`, `rpc-derive`, `rpc-tls`, `rpc-tls-pki` | yes |
 | `moonpool-core` | Provider traits, `TokioProviders`, storage and metrics types | yes |
 | `moonpool-sim` | Simulator, runner, chaos, assertion macros | yes |
-| `moonpool-buggify` | `buggify!`, `hint!`, `cpu_charge`; zero dependencies | yes |
+| `moonpool-buggify` | `buggify!`, `hint!`, `shard!`, `cpu_charge`; zero dependencies | yes |
 | `moonpool-assertions` | Assertion accounting; zero dependencies, wasm-clean | yes |
 | `moonpool-explorer` | Frontier exploration with forked workers (Linux, macOS) | yes |
 | `moonpool-sim-examples` | Example simulations (maze, dungeon, axum, journal) | no |

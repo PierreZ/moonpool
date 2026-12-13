@@ -1,9 +1,9 @@
 //! Correlated group outages: every process of one or more groups loses power
 //! at the same instant, and each comes back after its own delay.
 //!
-//! [Attrition](super::process::Attrition) never takes more than `max_dead`
-//! processes at once, by design. A rack-wide power loss is a different fault:
-//! it empties every memory of a group at once, so what survives is exactly
+//! [Attrition](super::process::Attrition) takes one process or one failure
+//! domain at a time. A rack-wide power loss is a different fault: it
+//! empties every memory of a group at once, so what survives is exactly
 //! what the disks hold, and no peer can repair a copy from memory first.
 //! `FoundationDB`'s simulator models it as `killDataCenter`
 //! (`sim2.actor.cpp`), which kills every machine of a datacenter in one loop
@@ -14,20 +14,12 @@
 //! `ProcessRestart` event, not a step of the injector: it runs even once the
 //! chaos window has closed and the injector is gone.
 //!
-//! When the code declares shards (`moonpool_buggify::shard!`), the shard
-//! gate spares each victim whose loss would stop a shard's progress: only
-//! the victims that fit go down. The [`OutageVeto`] below predates the gate
-//! and goes away in a later release.
-//!
-//! The harness may hold an outage back with an [`OutageVeto`] published in
-//! the run's state: the budget a [`HintVeto`](crate::HintVeto) keeps for one
-//! process, kept for the whole victim set at once. A refused outage waits
-//! [`VETO_RETRY`] and asks again, until the veto permits it or the chaos
-//! window closes.
+//! The fault engine judges each crash (see [`shard`](super::shard)): a
+//! victim whose crash the rule refuses stays up, and only the victims that
+//! fit go down.
 
 use std::net::IpAddr;
 use std::ops::Range;
-use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -40,55 +32,6 @@ use crate::{SimulationResult, assert_reachable};
 /// [`OutageLanded`] under, once every victim is down.
 pub const OUTAGE_STATE_KEY: &str = "moonpool.outage";
 
-/// The run's state key an [`OutageVeto`] is published under.
-pub const OUTAGE_VETO_KEY: &str = "moonpool:outage-veto";
-
-/// How long a refused outage waits before it asks its [`OutageVeto`] again.
-pub const VETO_RETRY: Duration = Duration::from_millis(1);
-
-/// A harness's budget over the outages it lets strike.
-///
-/// The injector asks the veto with every victim's IP, in ascending order,
-/// at the outage instant and before any draw of that instant. A `true`
-/// answer is an outage that crashes every victim at once, so the harness
-/// may record it as done. A `false` answer leaves every victim alive; the
-/// injector asks again [`VETO_RETRY`] later, with the victims live then.
-///
-/// Use it for a budget the simulator cannot see, such as a replicated
-/// store's commit in flight that a crash would leave ambiguous. The veto
-/// must not draw randomness: the answer must not change the draw schedule.
-///
-/// Superseded by shards (`moonpool_buggify::shard!`): this veto stays for
-/// one release, then goes.
-#[derive(Clone)]
-pub struct OutageVeto(Arc<OutagePermits>);
-
-/// What an [`OutageVeto`] asks: may every one of these processes crash now.
-type OutagePermits = dyn Fn(&[String]) -> bool + Send + Sync;
-
-impl OutageVeto {
-    /// A veto answering `permits(victims)`.
-    pub fn new(permits: impl Fn(&[String]) -> bool + Send + Sync + 'static) -> Self {
-        Self(Arc::new(permits))
-    }
-
-    /// Install this veto for the run that owns `state`, replacing any
-    /// earlier one.
-    pub fn publish(self, state: &crate::StateHandle) {
-        state.publish(OUTAGE_VETO_KEY, self);
-    }
-
-    fn permits(&self, victims: &[String]) -> bool {
-        (self.0)(victims)
-    }
-}
-
-impl std::fmt::Debug for OutageVeto {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("OutageVeto")
-    }
-}
-
 /// A correlated outage regime (see [`Chaos::Outage`](crate::Chaos::Outage)).
 ///
 /// At most one outage per run, inside the chaos window: with probability
@@ -100,8 +43,7 @@ impl std::fmt::Debug for OutageVeto {
 /// Every runtime draw is made from the simulation stream, the probability
 /// and start when the window opens, the delays at the outage instant in
 /// ascending IP order, so a seed (or an exploration recipe) replays the same
-/// kill and restart schedule. A published [`OutageVeto`] may move the
-/// outage instant later (see the module doc).
+/// kill and restart schedule.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outage {
     /// The process groups (their [`Process::name`](crate::Process::name))
@@ -110,8 +52,7 @@ pub struct Outage {
     /// The probability a seed has an outage at all.
     pub probability: f64,
     /// When the outage strikes, from the opening of the chaos window. A
-    /// draw past the window's end means no outage, and so does an
-    /// [`OutageVeto`] that holds the outage past it.
+    /// draw past the window's end means no outage.
     pub start: Range<Duration>,
     /// How long each victim stays down.
     pub down: Range<Duration>,
@@ -193,7 +134,7 @@ pub struct OutageLanded {
     pub at: Duration,
     /// The victims, in ascending IP order. A process already dead at the
     /// outage instant is not one: it comes back on its own schedule. Nor is
-    /// one the shard gate spared.
+    /// one the fault engine spared.
     pub victims: Vec<String>,
     /// Each victim's time down, parallel to `victims`.
     pub down: Vec<Duration>,
@@ -230,42 +171,6 @@ impl OutageInjector {
     }
 }
 
-impl OutageInjector {
-    /// The live victims, once the run's [`OutageVeto`] permits them all;
-    /// `None` when the chaos window closes first or no victim is live.
-    async fn permitted_victims(&self, ctx: &FaultContext) -> SimulationResult<Option<Vec<IpAddr>>> {
-        let mut refused = false;
-        loop {
-            if ctx.chaos_shutdown().is_cancelled() {
-                if refused {
-                    assert_reachable!("outage: the veto holds an outage past the chaos window");
-                } else {
-                    assert_reachable!("outage: the drawn start fell past the chaos window");
-                }
-                return Ok(None);
-            }
-            let victims = self.victims(ctx);
-            if victims.is_empty() {
-                assert_reachable!("outage: no live victim");
-                return Ok(None);
-            }
-            let names: Vec<String> = victims.iter().map(ToString::to_string).collect();
-            let veto = ctx.state().get::<OutageVeto>(OUTAGE_VETO_KEY);
-            if veto.is_none_or(|veto| veto.permits(&names)) {
-                if refused {
-                    assert_reachable!("outage: a refused outage strikes later");
-                }
-                return Ok(Some(victims));
-            }
-            if !refused {
-                assert_reachable!("outage: the harness's veto holds an outage back");
-            }
-            refused = true;
-            ctx.sleep(VETO_RETRY).await?;
-        }
-    }
-}
-
 /// A uniform draw from `range`, in whole milliseconds (the restart
 /// resolution); an empty range draws nothing.
 fn draw_ms(range: &Range<Duration>) -> u64 {
@@ -286,9 +191,15 @@ impl FaultInjector for OutageInjector {
         }
         let start = draw_ms(&self.config.start);
         ctx.sleep(Duration::from_millis(start)).await?;
-        let Some(victims) = self.permitted_victims(ctx).await? else {
+        if ctx.chaos_shutdown().is_cancelled() {
+            assert_reachable!("outage: the drawn start fell past the chaos window");
             return Ok(());
-        };
+        }
+        let victims = self.victims(ctx);
+        if victims.is_empty() {
+            assert_reachable!("outage: no live victim");
+            return Ok(());
+        }
 
         // Every draw at the outage instant, in IP order.
         let mut down: Vec<u64> = victims.iter().map(|_| draw_ms(&self.config.down)).collect();
@@ -300,14 +211,14 @@ impl FaultInjector for OutageInjector {
         });
 
         let at = ctx.time().now();
-        // The shard gate spares the victims whose loss would stop a shard:
+        // The fault engine spares the victims whose crash the rule refuses:
         // only the victims that fit go down, in IP order.
         let mut landed = Vec::with_capacity(victims.len());
         for (ip, down) in victims.iter().zip(&down) {
             landed.push(ctx.crash_for_gated(&ip.to_string(), Duration::from_millis(*down))?);
         }
         if landed.iter().all(|landed| !landed) {
-            assert_reachable!("outage: the shard gate spares every victim");
+            assert_reachable!("outage: the fault engine spares every victim");
             return Ok(());
         }
         assert_reachable!("outage: a whole group loses power at one instant");

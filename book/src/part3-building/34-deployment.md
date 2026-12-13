@@ -49,7 +49,7 @@ A process gets a handle too, but every call returns an error: only a client chan
 
 ## Chaos sees new members
 
-- **Attrition** draws its victim from the live pool at each decision, and `max_dead` counts against the live pool. A spawned process can be rebooted once it booted, never before.
+- **Attrition** draws its victim from the live pool at each decision. A spawned process can be rebooted once it booted, never before. It joins the fault engine with its group's `.faults(..)` and `.only(..)`: a `Static` group's shard grows by one member, and in a `Dynamic` group it is a spare until a `shard!` call names it.
 - **Outages** pick their groups' live members when they fire.
 - **Gray failure** keeps the windows it drew at the start of the chaos window. Once the deployment changed, a window that starts picks its victim from the live pool (one draw), so a spawned machine can go slow and a retired one never does.
 
@@ -60,7 +60,7 @@ SimulationBuilder::new()
     .processes(3, || Box::new(Node))
     .spawnable_group("cell-2")
     .enable_chaos([Chaos::GrayFailure {
-        config: GrayFailure::new(1).victims(AttritionVictims::group("cell-2")),
+        config: GrayFailure::new(1).victims(GrayVictims::group("cell-2")),
         mode: ChaosMode::Swarm,
     }])
 ```

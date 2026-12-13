@@ -4,7 +4,7 @@
 
 ## The Whole Rack Goes Dark
 
-Attrition never takes more than `max_dead` processes at once, and that is the point: it models the steady drizzle of failures a healthy cluster rides through. A rack-wide power loss is a different fault. Every process of a group loses power **at the same instant**. Every memory is gone. What survives is exactly what the disks hold, and no peer can repair a copy from memory, because no peer is awake. Then the machines come back one by one, each on its own schedule, and one straggler takes much longer than the rest.
+Attrition takes one process or one failure domain at a time, and that is the point: it models the steady drizzle of failures a healthy cluster rides through. A rack-wide power loss is a different fault. Every process of a group loses power **at the same instant**. Every memory is gone. What survives is exactly what the disks hold, and no peer can repair a copy from memory, because no peer is awake. Then the machines come back one by one, each on its own schedule, and one straggler takes much longer than the rest.
 
 FoundationDB's simulator models this as `killDataCenter` in `sim2.actor.cpp`: it kills every machine of a datacenter in one loop and lets each machine's own reboot delay bring it back. A quorum protocol that never faces it has never had its recovery path tested from cold disks alone.
 
@@ -51,7 +51,7 @@ Two properties make the outage safe to build on.
 
 Every draw comes from the simulation stream. The probability and start are drawn when the window opens. The delays are drawn at the outage instant, in ascending IP order. A seed or an exploration recipe replays **the same kill and restart schedule**.
 
-Each restart is a scheduled `ProcessRestart` event, not a step of the injector. A restart lands even after the chaos window closes and the injector is gone, so a victim is never stranded down into the recovery tail. Victims count toward `dead_count`, so attrition holds off while they are down. Give the workload enough time after the window for the last straggler to come back.
+Each restart is a scheduled `ProcessRestart` event, not a step of the injector. A restart lands even after the chaos window closes and the injector is gone, so a victim is never stranded down into the recovery tail. Victims count toward `dead_count`, and attrition never draws a dead process. Give the workload enough time after the window for the last straggler to come back.
 
 ## OutageLanded: Acting at the Instant No Copy Lives
 
@@ -70,21 +70,13 @@ if let Some(landed) = ctx.state().get::<OutageLanded>(OUTAGE_STATE_KEY) {
 
 A custom injector that waits for that key can plan latent disk damage at the one moment no copy lives in memory anywhere. A process can read it after its own reboot to learn it came back from a group-wide cut.
 
-## OutageVeto: A Budget the Simulator Cannot See
+## What the Fault Engine Spares
 
-The harness can hold an outage back. A replicated store with a commit in flight would be left ambiguous by a cut, and only the harness knows a commit is in flight. Publish an `OutageVeto` under `OUTAGE_VETO_KEY`:
+An outage is not a license to lose data no design survives. Each victim's crash goes to the [fault engine](33-aimed-faults.md) before it lands, one victim after the other. The engine applies each admitted crash before it judges the next. A victim whose crash would leave a shard with fewer copies than its `Keep` needs stays up, and only the victims that fit go down. A victim whose group leaves out `Kind::Reboot` stays up too.
 
-```rust
-use moonpool_sim::OutageVeto;
+What can a crash cost? A process that goes down with a restart delay keeps its copies: a reboot is a pause. A crash costs a copy only when that copy holds bytes not synced yet, since the crash may tear them. So on a cold, synced cluster the whole group goes dark. With a commit in flight on every replica, the engine keeps enough of them up for each shard to keep its rule. `OutageLanded::victims` lists only the processes that went down.
 
-// From a fault injector at the start of the window.
-let ledger = ledger.clone();
-OutageVeto::new(move |victims| ledger.safe_to_cut(victims)).publish(ctx.state());
-```
-
-At the outage instant, before it draws anything, the injector asks the veto with every victim's IP in ascending order. A `true` answer is an outage: every victim crashes at once, so the harness may record it as done. A `false` answer leaves every victim alive, and the injector asks again `VETO_RETRY` (1 ms) later, with the victims live at that moment, until the veto permits the outage or the chaos window closes. The veto must not draw randomness, because its answer must not move the draw schedule.
-
-It is the outage's form of `HintVeto`: one answer for the whole victim set, so a budget that counts victims together is judged once. `crates/moonpool-sim/tests/outage.rs` shows a veto that holds the outage until a chosen instant and records every set it was asked about.
+The engine draws nothing, so the delays drawn at the instant are the same whatever it spares. When the engine spares every victim, nothing lands and no `OutageLanded` is published. `crates/moonpool-sim/tests/outage.rs` shows that case: an outage over a group whose `.only(..)` leaves out reboots takes nobody down.
 
 ## Self-Crashes: A Process Chooses the Instant
 
@@ -102,7 +94,7 @@ file.sync_all().await?; // never completes
 
 The call schedules the same force kill a fault injector's `reboot` or `crash` does, one scheduler tick away. The process's tasks abort, its connections reset, and its storage goes through crash resolution, so every write not yet synced, including the one whose sync is in flight, resolves by crash physics. `RebootKind::CrashAndWipe` also wipes the disk. Call it, then keep awaiting the work it interrupts: the kill lands before that work's next storage completion.
 
-With `Some(delay)` the process restarts that long after the kill. With `None` it stays down until a fault injector restarts it. No randomness is drawn, and the process counts as dead until it restarts. Two calls are errors: `RebootKind::Graceful` (a process shuts down gracefully by returning) and a call from a workload (only a process can crash itself).
+With `Some(delay)` the process restarts that long after the kill. With `None` it stays down until a fault injector restarts it. No randomness is drawn, and the process counts as dead until it restarts. A self-crash is the code's own decision, so the fault engine records it and never refuses it. With `None` it is a stop, and every copy the process holds counts as lost until the restart. Two calls are errors: `RebootKind::Graceful` (a process shuts down gracefully by returning) and a call from a workload (only a process can crash itself).
 
 Code that holds no `SimContext`, such as a driver's hooks generic over `Providers`, takes a handle at boot:
 

@@ -59,14 +59,6 @@ pub enum ProcessCount {
 }
 
 impl ProcessCount {
-    /// The smallest count any seed can draw.
-    pub(crate) fn min(&self) -> usize {
-        match self {
-            Self::Fixed(count) => *count,
-            Self::Range(range) => *range.start(),
-        }
-    }
-
     pub(crate) fn resolve(&self) -> usize {
         match self {
             Self::Fixed(count) => *count,
@@ -198,11 +190,10 @@ pub enum Chaos {
     /// removes families afterward. A later entry replaces an earlier one.
     Storage(ChaosMode),
     /// Process reboots under a [`Attrition`] regime: graceful shutdowns,
-    /// crashes and crash-and-wipes, never more than `max_dead` of the
-    /// regime's victims down at once.
+    /// crashes and crash-and-wipes. The fault engine admits each one: it
+    /// never takes a copy that a shard must keep.
     ///
-    /// Each entry adds one independent injector, so each process group can
-    /// have its own regime ([`AttritionVictims`](crate::AttritionVictims)).
+    /// Each entry adds one independent injector.
     /// The regime also decides whether a [`hint!`](crate::hint!) point may
     /// reboot its process.
     Attrition {

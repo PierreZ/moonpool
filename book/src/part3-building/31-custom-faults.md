@@ -75,15 +75,16 @@ A fault factory requires `chaos_duration`. `run()` returns `SimulationError::Inv
 | `crash(ip)` | Force-kill with **no** restart scheduled. The node stays down until `restart`. |
 | `crash_for(ip, down)` | Force-kill and restart after exactly `down`. No draw. |
 | `restart(ip)` | Boot a fresh instance. On a live process it is an in-place restart. |
-| `dead_count()`, `is_dead(ip)` | The budget every injector shares. |
+| `dead_count()`, `is_dead(ip)` | The processes dead now, a reboot decided and its restart not yet run. |
+| `shards()` | The run's shard book, read-only: declarations, verdicts, and the copies each shard can still lose (`slack`). |
 | `partition(a, b)`, `heal_partition(a, b)`, `is_partitioned(a, b)` | A bidirectional partition that holds until healed. |
 | `set_slowness(ip, s)`, `slowness(ip)`, `cpu_model()` | A gray failure by hand. |
 | `set_disk_capacity(ip, Some(DiskCapacity))`, `disk_space(ip)` | A disk that fills up: growth past the capacity fails with `ENOSPC`. `None` lifts it. |
 | `durable_bytes(ip, path)` | The durable bytes of one process's file, to read a layout before aiming. No draw, no simulated time. |
-| `corrupt_bytes(ip, path, range)` | Mutate exactly those bytes, durably, on that process's disk alone. |
+| `corrupt_bytes(ip, path, range)` | Mutate exactly those bytes, durably, on that process's disk alone, if the fault engine allows it. |
 | `fail_file_with_eio(ip, path, sectors, target)`, `clear_file_eio(ip, path, target)` | EIO on reads, writes or both, for a sector range of one file. |
 
-The storage methods are the subject of [Aiming Storage Faults](33-aimed-faults.md). The reboot methods follow the rules in [Attrition](09-attrition.md): a process counts as dead from the decision, a dead process is skipped, and a kill lands one scheduler tick after the call.
+The storage methods are covered in [Shards and the Fault Engine](33-aimed-faults.md). The reboot methods follow the rules in [Attrition](09-attrition.md): a process counts as dead from the decision, a dead process is skipped, and a kill lands one scheduler tick after the call. A scripted fault asks the fault engine as a built-in one does. A refused wipe becomes a crash, a refused crash keeps the page cache, a refused `crash` (hold-down) becomes a restart in place, and a refused `crash_for` crashes nothing.
 
 ## Scripted Lifecycle Faults
 
@@ -116,33 +117,29 @@ Each process has a **lifecycle generation** (`SimWorld::process_generation(ip)`)
 
 `restart` on a process that is still running is an **in-place restart**. The old boot is killed like a force kill: its task, the tasks it spawned and its connections, which peers see aborted. The disk keeps what it holds, as when a process exits on its own. But the I/O that the old boot still had in flight ends, failed, and its open files close. So a write or an open of the old boot never lands after the fresh boot starts. The fresh boot starts one scheduler tick later, after the executor has dropped the old one, so two boots of one process never overlap. The kill is recorded in the fault timeline as a `process_force_kill` with cause `restart_in_place`.
 
-## Publishing Vetoes and Reading Landings
+## Reading Landings and the Shard Book
 
-An injector is the natural home for the harness's budgets. At the start of the window it can publish a `HintVeto` or an `OutageVeto` in `ctx.state()`, and the built-in injectors ask them before they strike. It can also wait on what the built-ins publish: an `OutageLanded` under `OUTAGE_STATE_KEY` marks the instant every memory of a group is gone, the right moment to plant latent disk damage. [hint!](29-hints.md) and [Correlated Outages](30-outages.md) show both vetoes.
+An injector can wait on what the built-ins publish. An `OutageLanded` under `OUTAGE_STATE_KEY` marks the instant every memory of a group is gone, the right moment to plant latent disk damage. [Correlated Outages](30-outages.md) shows it.
 
-## Asking the Harness Before a Kill
+## Faults the System Does Not Promise to Survive
 
-Vetoes hold a fault back. But what about a fault that the system does not promise to survive at all? A cell of three replicas promises to survive one lost disk. A wipe of a second replica before the first one heals is not a bug the run should find: it is a fault the design refuses. FoundationDB's simulator asks `canKillProcesses` before each kill, and turns a delete that would leave too few copies into a plain reboot.
+What about a fault that the system does not promise to survive at all? A cell of three replicas promises to survive one lost disk. A wipe of a second replica before the first one has caught up is not a bug the run should find: it is a fault the design refuses. FoundationDB's simulator asks `canKillProcesses` before each kill, and turns a delete that would leave too few copies into a plain reboot.
 
-A harness does the same with a `KillPolicy`. It publishes the policy in `ctx.state()` under `KILL_POLICY_KEY`, and every kill and wipe of the `FaultContext` asks it first: attrition, a reboot hint, an outage, and a scripted `reboot`, `crash` or `crash_for`. The policy gets a `KillAsk`: the victim, the `RebootKind`, whether the process is held down with no scheduled restart, and the processes dead and wiped at that instant. It answers a `KillVerdict`:
-
-- `Allow`: the fault runs as drawn.
-- `KeepDisk`: a wipe runs as a crash, and the disk stays.
-- `Restart`: no crash. A reboot or a hold-down restarts the process in place, and a timed crash spares it.
+Moonpool asks the [fault engine](33-aimed-faults.md), and the harness writes no policy. The group says who gives the rule (`.faults(GroupFaults::Static(Keep::Majority))`, or `GroupFaults::Dynamic` with `shard!` in the code). A script can then fire `reboot(ip, RebootKind::CrashAndWipe)` at any replica, and the engine turns the wipe that would cost a second copy into a crash. The script reads what happened from `ctx.shards()`:
 
 ```rust
-KillPolicy::new(|_state, ask| {
-    // Our cell survives one lost disk: a second unhealed wipe keeps its disk.
-    if ask.wipes() && !ask.wiped.is_empty() {
-        KillVerdict::KeepDisk
-    } else {
-        KillVerdict::Allow
-    }
-})
-.publish(ctx.state());
+use moonpool_sim::engine::Kind;
+
+let before = ctx.shards().counts();
+ctx.reboot(&target, RebootKind::CrashAndWipe)?;
+let after = ctx.shards().counts();
+if after.refused_of(Kind::Wipe) > before.refused_of(Kind::Wipe) {
+    // The engine kept the disk: the cell had no copy to spare.
+    assert_reachable!("script: a second wipe was refused");
+}
 ```
 
-The policy gets the run's state as its first argument. It must not capture the `StateHandle` it is published in, which would keep the state alive past the run. It runs before the shard gate, and it draws nothing, so the draw schedule does not depend on its answer. The reachables `kill policy: a wipe keeps its disk` and `kill policy: a kill becomes a restart` show that it acted.
+The engine draws nothing, so the draw schedule does not depend on its answer.
 
 ## Rules for an Injector
 
