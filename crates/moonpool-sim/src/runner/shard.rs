@@ -218,9 +218,16 @@ fn guard_name(group: &str) -> String {
     format!("group {group} before its first declaration")
 }
 
-/// What a disk shows for the copies it holds: the shards whose copy is
-/// damaged, and those whose copy holds writes not synced.
-type CopyMarks = (BTreeSet<String>, BTreeSet<String>);
+/// What a disk shows for the copies it holds.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CopyMarks {
+    /// The shards whose whole copy is damaged.
+    pub(crate) damaged: BTreeSet<String>,
+    /// The shards whose whole copy a crash could tear.
+    pub(crate) dirty: BTreeSet<String>,
+    /// For the other shards, the records lost on their own.
+    pub(crate) records: BTreeMap<String, crate::engine::Records>,
+}
 
 #[derive(Debug, Default)]
 struct Book {
@@ -601,14 +608,17 @@ impl ShardBook {
             .map(|(ip, held)| (ip, held, read(ip)))
             .collect();
         let mut book = self.lock();
-        for (ip, held, (damaged, dirty)) in marks {
+        for (ip, held, mut marks) in marks {
             for name in held {
-                if damaged.contains(&name) {
+                if marks.damaged.contains(&name) {
                     book.engine.damaged(ip, &name);
                 } else {
                     book.engine.repaired(ip, &name);
                 }
-                book.engine.set_dirty(ip, &name, dirty.contains(&name));
+                book.engine
+                    .set_dirty(ip, &name, marks.dirty.contains(&name));
+                let records = marks.records.remove(&name).unwrap_or_default();
+                book.engine.set_records(ip, &name, records);
             }
         }
     }

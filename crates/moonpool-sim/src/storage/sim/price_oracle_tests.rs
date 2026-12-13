@@ -1,0 +1,510 @@
+//! The price of a fault against an oracle that tries every case.
+//!
+//! A small world: three machines, two shards (one with two stores on each
+//! machine), three identifiers. A random
+//! program declares records with `record!` and writes them (sometimes only
+//! some locations land), rewrites sectors with no key, and damages sectors
+//! out of band. After each step, every candidate fault (one damaged sector,
+//! or one file taken away) on every machine is judged twice: by the
+//! simulator ([`StorageState::fault_allowed`]) and by a plain model of the
+//! five rules of `record!` that shares no code with it, one key and one
+//! damage flag for each sector. The two answers must agree on every case.
+//!
+//! Many seeds are judged; no seed is pinned.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::net::IpAddr;
+
+use moonpool_buggify::shard::Keep;
+use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
+
+use super::records::Hypothesis;
+use crate::SimWorld;
+
+const SECTOR: u64 = crate::storage::SECTOR_SIZE as u64;
+const SECTORS: u64 = 6;
+const MACHINES: usize = 3;
+const IDS: u64 = 3;
+const STEPS: usize = 40;
+/// The files of each machine: shard `s` keeps its records in two stores,
+/// `a/x` (which shares its directory with `a/z`) and `c/w`; shard `t` keeps
+/// its records in `b/y`.
+const FILES: [&str; 4] = ["a/x", "a/z", "b/y", "c/w"];
+
+/// A small seeded random stream (`SplitMix64`), private to the test.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn chance(&mut self, percent: u64) -> bool {
+        self.below(100) < percent
+    }
+}
+
+fn ip(m: usize) -> IpAddr {
+    IpAddr::from([10, 0, 1, u8::try_from(m + 1).expect("few machines")])
+}
+
+/// The directory of a path, as the rules group stores.
+fn dir(path: &str) -> &str {
+    path.rfind('/').map_or("", |at| &path[..at])
+}
+
+// ---------------------------------------------------------------------------
+// The model: per machine, one key and one damage flag for each sector.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct Decl {
+    shard: &'static str,
+    id: u64,
+    /// `(path, sector)` of each location.
+    locations: Vec<(&'static str, u64)>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Disk {
+    /// `(path, sector)` -> `(declaration, location)`.
+    keys: BTreeMap<(&'static str, u64), (usize, usize)>,
+    damaged: BTreeSet<(&'static str, u64)>,
+    /// `(declaration, location)` not landed yet, in the order of the calls.
+    pending: Vec<(usize, usize)>,
+}
+
+/// What a disk shows, in the model's words.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct View {
+    machine: bool,
+    whole: BTreeSet<&'static str>,
+    damaged: BTreeSet<(&'static str, u64)>,
+}
+
+impl View {
+    fn lost(&self, shard: &str, id: Option<u64>) -> bool {
+        self.machine
+            || self.whole.contains(shard)
+            || id.is_some_and(|id| self.damaged.iter().any(|(s, i)| *s == shard && *i == id))
+    }
+}
+
+/// A candidate fault on one disk.
+#[derive(Debug, Clone, Copy)]
+enum Candidate {
+    Sector(&'static str, u64),
+    File(&'static str),
+}
+
+impl Candidate {
+    fn hypothesis(self) -> Hypothesis {
+        match self {
+            Self::Sector(path, sector) => {
+                Hypothesis::damage(path, sector * SECTOR..(sector + 1) * SECTOR)
+            }
+            Self::File(path) => Hypothesis {
+                damage: vec![(path.to_string(), 0..u64::MAX)],
+                lost: vec![path.to_string()],
+                rekey: None,
+            },
+        }
+    }
+}
+
+fn view(decls: &[Decl], disk: &Disk, fault: Option<Candidate>) -> View {
+    let damaged = |path: &'static str, sector: u64| {
+        disk.damaged.contains(&(path, sector))
+            || match fault {
+                Some(Candidate::Sector(p, s)) => p == path && s == sector,
+                Some(Candidate::File(p)) => p == path,
+                None => false,
+            }
+    };
+    let mut out = View::default();
+    let mut keyed_dirs: BTreeMap<&str, BTreeSet<&'static str>> = BTreeMap::new();
+    let mut bare: BTreeSet<&str> = BTreeSet::new();
+    if let Some(Candidate::File(path)) = fault {
+        bare.insert(dir(path));
+    }
+    for path in FILES {
+        for sector in 0..SECTORS {
+            match disk.keys.get(&(path, sector)) {
+                Some((number, _)) => {
+                    keyed_dirs
+                        .entry(dir(path))
+                        .or_default()
+                        .insert(decls[*number].shard);
+                }
+                None if damaged(path, sector) => {
+                    bare.insert(dir(path));
+                }
+                None => {}
+            }
+        }
+    }
+    for directory in bare {
+        match keyed_dirs.get(directory) {
+            Some(shards) => out.whole.extend(shards),
+            None => out.machine = true,
+        }
+    }
+    let mut copies: BTreeMap<(&str, &str, u64), (usize, bool)> = BTreeMap::new();
+    for (number, decl) in decls.iter().enumerate() {
+        let carried: Vec<bool> = decl
+            .locations
+            .iter()
+            .enumerate()
+            .map(|(index, at)| disk.keys.get(at) == Some(&(number, index)))
+            .collect();
+        if !carried.iter().any(|c| *c) {
+            continue;
+        }
+        let bad = decl
+            .locations
+            .iter()
+            .zip(&carried)
+            .filter(|((path, sector), carried)| !**carried || damaged(path, *sector))
+            .count();
+        if bad >= 2 {
+            out.whole.insert(decl.shard);
+        }
+        if carried.iter().all(|c| *c) {
+            let hurt = decl
+                .locations
+                .iter()
+                .any(|(path, sector)| damaged(path, *sector));
+            let store = dir(decl.locations[0].0);
+            let slot = copies
+                .entry((decl.shard, store, decl.id))
+                .or_insert((number, hurt));
+            if number >= slot.0 {
+                *slot = (number, hurt);
+            }
+        }
+    }
+    for ((shard, _, id), (_, hurt)) in copies {
+        if hurt {
+            out.damaged.insert((shard, id));
+        }
+    }
+    out
+}
+
+/// The shards, their members and what they keep.
+fn shards() -> [(&'static str, Vec<usize>, Keep); 2] {
+    [
+        ("s", vec![0, 1, 2], Keep::Majority),
+        ("t", vec![0, 1], Keep::AtLeast(1)),
+    ]
+}
+
+/// Whether the model allows `fault` on machine `m`.
+fn oracle_allows(decls: &[Decl], disks: &[Disk], m: usize, fault: Candidate) -> bool {
+    let now: Vec<View> = disks.iter().map(|disk| view(decls, disk, None)).collect();
+    let after = view(decls, &disks[m], Some(fault));
+    for (shard, members, keep) in shards() {
+        if !members.contains(&m) {
+            continue;
+        }
+        let whole_now = now[m].lost(shard, None);
+        let whole_after = !whole_now && after.lost(shard, None);
+        for id in std::iter::once(None).chain((0..IDS).map(Some)) {
+            // A record counts on its own even on a copy lost whole: the
+            // copy can come back with the record damaged.
+            let (before, lost_after) = match id {
+                None => (whole_now, after.lost(shard, None)),
+                Some(id) => (
+                    now[m].damaged.contains(&(shard, id)),
+                    whole_after || after.damaged.contains(&(shard, id)),
+                ),
+            };
+            if before || !lost_after {
+                continue;
+            }
+            let others = members
+                .iter()
+                .filter(|member| **member != m && !now[**member].lost(shard, id))
+                .count();
+            if others < keep.needs(members.len()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// The simulator side.
+// ---------------------------------------------------------------------------
+
+fn world(seed: u64) -> SimWorld {
+    let mut sim = SimWorld::new_with_seed(seed);
+    sim.set_storage_config(crate::StorageConfiguration::fast_local());
+    let machines: Vec<IpAddr> = (0..MACHINES).map(ip).collect();
+    let _shards = sim.install_shard_book(&machines);
+    for (shard, members, keep) in shards() {
+        moonpool_buggify::shard!(
+            shard,
+            keep = keep,
+            members = members.iter().map(|m| ip(*m).to_string())
+        );
+    }
+    for m in 0..MACHINES {
+        let provider = sim.storage_provider(ip(m));
+        crate::executor::Executor::new(seed).block_on(sim.drive(async move {
+            provider.create_dir_all("a").await.expect("dir a");
+            provider.create_dir_all("b").await.expect("dir b");
+            provider.create_dir_all("c").await.expect("dir c");
+            for path in FILES {
+                let file = provider
+                    .open(path, OpenOptions::create_write())
+                    .await
+                    .expect("open");
+                file.write_at(
+                    0,
+                    &vec![0; usize::try_from(SECTORS * SECTOR).expect("small")],
+                )
+                .await
+                .expect("fill");
+                file.sync_all().await.expect("sync");
+            }
+            provider.sync_dir("a").await.expect("sync a");
+            provider.sync_dir("b").await.expect("sync b");
+            provider.sync_dir("c").await.expect("sync c");
+        }));
+    }
+    sim
+}
+
+/// What one owned task of a machine declares before its writes.
+type Declared = Option<(&'static str, u64, Vec<(&'static str, std::ops::Range<u64>)>)>;
+
+/// On machine `m`, in a task the machine owns: declare `record` (if any),
+/// then write each of `writes` (a path and a sector) with its own write,
+/// and sync: the out-of-band damage strikes the durable bytes.
+fn write(sim: &mut SimWorld, m: usize, record: Declared, writes: Vec<(&'static str, u64)>) {
+    let provider = sim.storage_provider(ip(m));
+    let mut pending = Some(writer(provider, record, writes));
+    let mut task = None;
+    let mut polls = 0_u32;
+    crate::executor::Executor::new(0)
+        .block_on(std::future::poll_fn(|context| {
+            // The writer runs as its own task, so the world is stepped here
+            // and the driver polled again until the writer is done.
+            let handle = task.get_or_insert_with(|| {
+                let job = pending.take().expect("spawned once");
+                crate::executor::spawn_owned("writer", ip(m), job)
+            });
+            if let std::task::Poll::Ready(done) = std::pin::Pin::new(handle).poll(context) {
+                return std::task::Poll::Ready(done);
+            }
+            polls += 1;
+            assert!(polls < 1_000_000, "the writer never ends");
+            if sim.has_pending_events() {
+                sim.step();
+            }
+            context.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }))
+        .expect("the writer ends");
+}
+
+async fn writer(
+    provider: crate::SimStorageProvider,
+    record: Declared,
+    writes: Vec<(&'static str, u64)>,
+) {
+    {
+        {
+            if let Some((shard, id, locations)) = record {
+                moonpool_buggify::record!(shard, id, locations);
+            }
+            for (path, sector) in writes {
+                let file = provider
+                    .open(path, OpenOptions::read_write())
+                    .await
+                    .expect("open");
+                file.write_at(sector * SECTOR, &[7; crate::storage::SECTOR_SIZE])
+                    .await
+                    .expect("write");
+                file.sync_all().await.expect("sync");
+            }
+        }
+    }
+}
+
+/// The model's side of a write of one sector: the last pending location
+/// that covers it takes it, the earlier ones are overtaken, and the
+/// sector's damage is gone.
+fn model_write(disk: &mut Disk, decls: &[Decl], path: &'static str, sector: u64) {
+    disk.damaged.remove(&(path, sector));
+    let winner = disk
+        .pending
+        .iter()
+        .rev()
+        .copied()
+        .find(|(number, index)| decls[*number].locations[*index] == (path, sector));
+    match winner {
+        Some(at) => {
+            disk.keys.insert((path, sector), at);
+            // The winner lands; an earlier declaration of the same sector is
+            // overtaken, and no later write lands it.
+            disk.pending
+                .retain(|(number, index)| decls[*number].locations[*index] != (path, sector));
+        }
+        None => {
+            disk.keys.remove(&(path, sector));
+        }
+    }
+}
+
+fn step(sim: &mut SimWorld, rng: &mut Rng, decls: &mut Vec<Decl>, disks: &mut [Disk]) {
+    let m = usize::try_from(rng.below(MACHINES as u64)).expect("small");
+    match rng.below(10) {
+        0..=5 => {
+            let (shard, home) = if m < 2 && rng.chance(40) {
+                ("t", "b/y")
+            } else if rng.chance(30) {
+                ("s", "c/w")
+            } else {
+                ("s", "a/x")
+            };
+            let id = rng.below(IDS);
+            let first = (home, rng.below(SECTORS));
+            let mut locations = vec![first];
+            if rng.chance(50) {
+                let other = if rng.chance(50) && home == "a/x" {
+                    "a/z"
+                } else {
+                    home
+                };
+                let second = (other, rng.below(SECTORS));
+                if second != first {
+                    locations.push(second);
+                }
+            }
+            let number = decls.len();
+            decls.push(Decl {
+                shard,
+                id,
+                locations: locations.clone(),
+            });
+            let declared: Vec<(&'static str, std::ops::Range<u64>)> = locations
+                .iter()
+                .map(|(path, sector)| (*path, sector * SECTOR..(sector + 1) * SECTOR))
+                .collect();
+            for index in 0..locations.len() {
+                disks[m].pending.push((number, index));
+            }
+            // Sometimes a location never lands: the declaration stays
+            // pending, and a later write of the machine that covers it
+            // lands it.
+            let landed: Vec<(&'static str, u64)> =
+                locations.into_iter().filter(|_| rng.chance(85)).collect();
+            for (path, sector) in &landed {
+                model_write(&mut disks[m], decls, path, *sector);
+            }
+            write(sim, m, Some((shard, id, declared)), landed);
+        }
+        6 | 7 => {
+            let path = FILES[usize::try_from(rng.below(4)).expect("small")];
+            let sector = rng.below(SECTORS);
+            write(sim, m, None, vec![(path, sector)]);
+            model_write(&mut disks[m], decls, path, sector);
+        }
+        _ => {
+            let path = FILES[usize::try_from(rng.below(4)).expect("small")];
+            let sector = rng.below(SECTORS);
+            sim.corrupt_process_file_bytes(ip(m), path, sector * SECTOR..(sector + 1) * SECTOR)
+                .expect("corrupt");
+            disks[m].damaged.insert((path, sector));
+        }
+    }
+}
+
+fn run(seed: u64) {
+    let mut sim = world(seed);
+    let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
+    let mut decls = Vec::new();
+    let mut disks = vec![Disk::default(); MACHINES];
+    let mut refused = 0;
+    for at in 0..STEPS {
+        step(&mut sim, &mut rng, &mut decls, &mut disks);
+        for m in 0..MACHINES {
+            let candidates = FILES
+                .iter()
+                .flat_map(|path| (0..SECTORS).map(|s| Candidate::Sector(path, s)))
+                .chain(FILES.iter().map(|path| Candidate::File(path)));
+            for candidate in candidates {
+                let expected = oracle_allows(&decls, &disks, m, candidate);
+                let got = sim.inner.read().storage.state.fault_allowed(
+                    ip(m),
+                    &candidate.hypothesis(),
+                    false,
+                );
+                if got != expected && std::env::var_os("PRICE_TRACE").is_some() {
+                    let state = &sim.inner.read().storage.state;
+                    for mm in 0..MACHINES {
+                        eprintln!(
+                            "machine {mm}: marks {:?} holds {:?}",
+                            state.copy_marks(ip(mm)),
+                            state.shards.as_ref().map(|b| b.shards_of(ip(mm)))
+                        );
+                    }
+                    eprintln!(
+                        "view now {:?}",
+                        state.record_view(ip(m), &Hypothesis::default())
+                    );
+                    eprintln!(
+                        "view after {:?}",
+                        state.record_view(ip(m), &candidate.hypothesis())
+                    );
+                }
+                assert_eq!(
+                    got, expected,
+                    "seed {seed} step {at}: {candidate:?} on machine {m}\n\
+                     decls {decls:?}\ndisks {disks:?}"
+                );
+                refused += usize::from(!got);
+            }
+        }
+    }
+    assert!(refused > 0, "seed {seed}: no case was refused");
+    moonpool_buggify::shard::clear_sink();
+}
+
+fn run_seeds(first: u64) {
+    for seed in first..first + 6 {
+        run(seed);
+    }
+}
+
+#[test]
+fn the_price_agrees_with_the_oracle_seeds_0_to_5() {
+    run_seeds(0);
+}
+
+#[test]
+fn the_price_agrees_with_the_oracle_seeds_6_to_11() {
+    run_seeds(6);
+}
+
+#[test]
+fn the_price_agrees_with_the_oracle_seeds_12_to_17() {
+    run_seeds(12);
+}
+
+#[test]
+fn the_price_agrees_with_the_oracle_seeds_18_to_23() {
+    run_seeds(18);
+}

@@ -79,6 +79,8 @@ Terms are listed alphabetically. Cross-references are in **bold**. Type and macr
 
 **Recipe** -- The replay path to a **timeline**: `Vec<(rng_call_count, seed)>` breakpoints from the root seed. Printed as `151@8837201 -> 80@1293847`. Replayed with `replay_timeline`.
 
+**Record** -- `record!(shard, id, [(path, bytes), ..])`: the bytes of the next writes hold one identifier of a shard. The simulator puts a key on those bytes, so a fault there costs that record on that machine, not the whole copy. See [Shards and the Fault Engine](../part3-building/33-aimed-faults.md).
+
 **Recovery mode** -- The state after the **chaos window**: `SimWorld::enter_recovery_mode` turns every configuration-driven fault family off and heals held partitions. `buggify_fault_with_prob!` and hints fall silent. The system must recover on its own.
 
 

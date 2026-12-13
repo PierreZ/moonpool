@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, net::IpAddr};
 
+use super::records::Hypothesis;
 use super::state::Name;
 
 use super::FileId;
@@ -200,7 +201,15 @@ impl StorageEngine {
             }
             // The fault engine: a lost entry damages the copy its file
             // holds, so a loss the rule does not allow is not made.
-            if !self.state.damage_allowed(ip) {
+            let lost = Hypothesis {
+                damage: unit
+                    .iter()
+                    .map(|name| (name.1.clone(), 0..u64::MAX))
+                    .collect(),
+                lost: unit.iter().map(|name| name.1.clone()).collect(),
+                rekey: None,
+            };
+            if !self.state.fault_allowed(ip, &lost, true) {
                 assert_reachable!("fault engine: a directory-entry loss is refused");
                 continue;
             }

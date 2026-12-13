@@ -5,6 +5,9 @@ mod engine;
 mod event;
 mod namespace;
 mod namespace_ops;
+#[cfg(test)]
+mod price_oracle_tests;
+mod records;
 mod shards;
 mod state;
 

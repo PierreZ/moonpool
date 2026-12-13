@@ -146,6 +146,7 @@ fn to_oracle(fault: &Fault) -> OFault {
         Fault::Stop(m) => OFault::Stop(mi(*m)),
         Fault::Wipe(m) => OFault::Wipe(mi(*m)),
         Fault::Damage(m, s) => OFault::Damage(mi(*m), si(s)),
+        Fault::Record(..) => panic!("the engine never lists a record fault: {fault}"),
     }
 }
 

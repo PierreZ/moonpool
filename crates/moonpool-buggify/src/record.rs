@@ -1,0 +1,183 @@
+//! Records: the code says which record of a shard the bytes of its next
+//! write hold, so the simulator can damage one record on one machine and
+//! the same record nowhere else.
+//!
+//! ```
+//! use moonpool_buggify::record;
+//!
+//! // Slot 43 of the shard "journal/orders": its identity in the hint file
+//! // and its data in the data file, written next.
+//! record!("journal/orders", 43, [("j/0001.hint", 128..192), ("j/0001.data", 4096..8192)]);
+//! // ... write_at(128, ..) on the hint file, write_at(4096, ..) on the data file ...
+//! ```
+//!
+//! A **record** is one identifier of a shard (see [`shard!`](crate::shard!)):
+//! a number that names the same thing on every member, such as a Paxos
+//! slot or a page number. A record can live at several places of one store
+//! (its **locations**), such as its identity and its data.
+//!
+//! [`record!`](crate::record!) is said just before the writes of those
+//! bytes. The simulator keeps the declaration and puts its key on the bytes
+//! of each location when the write that covers that location lands. Only
+//! a write names bytes: the code never says when a record dies or moves.
+//! The rules of the simulator:
+//!
+//! 1. **A key lives and dies with its bytes.** An overwrite, a truncate or
+//!    a delete removes it. A rename moves it. A crash keeps the keys of the
+//!    bytes that the disk keeps. A wipe removes all of them.
+//! 2. **No key costs the shards of the directory.** Damage to bytes with
+//!    no key counts against the whole copy of each shard that has a key in
+//!    the same directory, or of every shard on the machine when the
+//!    directory has no key at all. A key that the code forgets is safe.
+//! 3. **A record is all its locations.** A record is damaged when one of
+//!    its locations is damaged, or when one of them did not land while
+//!    another did. A second damaged location of the same declaration costs
+//!    the whole copy, also for an old declaration that is still on the disk.
+//! 4. **The last complete declaration is the copy.** In one directory, the
+//!    last declaration of an identifier whose locations all landed is the
+//!    copy of that identifier.
+//! 5. **Each identifier follows the rule of its shard.** A member loses an
+//!    identifier when it loses its whole copy or when its copy of that
+//!    identifier is damaged; the rule of the shard ([`Keep`](crate::shard::Keep))
+//!    holds for each identifier. A member that never received the
+//!    identifier counts as kept. An unreadable sector costs every key in
+//!    its I/O block.
+//!
+//! The writes that follow the declaration land its locations, in one write
+//! or in several. A newer declaration of the same bytes overtakes an older
+//! one that no write landed there yet. Like
+//! [`shard!`](crate::shard!), a declaration is **inert** outside a
+//! simulation: no sink is installed, the arguments are not evaluated, and
+//! nothing is recorded.
+
+use std::cell::RefCell;
+use std::ops::Range;
+use std::path::Path;
+
+/// One place where a record lives: a byte range of one file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Location {
+    /// The file's path, as the code opens it.
+    pub path: String,
+    /// The bytes of the record in that file.
+    pub bytes: Range<u64>,
+}
+
+impl Location {
+    /// The bytes `bytes` of the file at `path`.
+    pub fn new(path: impl AsRef<Path>, bytes: Range<u64>) -> Self {
+        Self {
+            path: path.as_ref().to_string_lossy().into_owned(),
+            bytes,
+        }
+    }
+}
+
+/// One `record!` call, as the sink receives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    /// The shard the record belongs to, as `shard!` names it.
+    pub shard: String,
+    /// The identifier of the record in its shard: the same on every member.
+    pub id: u64,
+    /// Where the record lives.
+    pub locations: Vec<Location>,
+    /// The call site, `file:line`.
+    pub site: &'static str,
+}
+
+/// The simulator's side of the records, installed per thread for a run.
+pub trait Sink {
+    /// A `record!` call ran.
+    fn declare(&self, record: Record);
+}
+
+thread_local! {
+    static SINK: RefCell<Option<Box<dyn Sink>>> = RefCell::new(None);
+}
+
+/// Install the simulator's sink on this thread.
+pub fn set_sink(sink: Box<dyn Sink>) {
+    SINK.with(|slot| *slot.borrow_mut() = Some(sink));
+}
+
+/// Remove the sink: every declaration is inert again.
+pub fn clear_sink() {
+    SINK.with(|slot| *slot.borrow_mut() = None);
+}
+
+/// Whether a sink is installed: [`record!`](crate::record!) evaluates its
+/// arguments only then.
+#[must_use]
+pub fn is_active() -> bool {
+    SINK.with(|slot| slot.borrow().is_some())
+}
+
+/// The locations of a `record!` call.
+pub fn locations<P: AsRef<Path>>(
+    locations: impl IntoIterator<Item = (P, Range<u64>)>,
+) -> Vec<Location> {
+    locations
+        .into_iter()
+        .map(|(path, bytes)| Location::new(path, bytes))
+        .collect()
+}
+
+/// Send one declaration to the sink. Use [`record!`](crate::record!), which
+/// names the site and skips the call outside a simulation.
+pub fn declare_at(record: Record) {
+    SINK.with(|slot| {
+        if let Some(sink) = slot.borrow().as_ref() {
+            sink.declare(record);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::rc::Rc;
+
+    struct Recording(Rc<RefCell<Vec<Record>>>);
+
+    impl Sink for Recording {
+        fn declare(&self, record: Record) {
+            self.0.borrow_mut().push(record);
+        }
+    }
+
+    #[test]
+    fn without_a_sink_the_arguments_are_not_evaluated() {
+        clear_sink();
+        let evaluated = std::cell::Cell::new(false);
+        let id = || {
+            evaluated.set(true);
+            7
+        };
+        crate::record!("idle", id(), [("a", 0..4)]);
+        assert!(!evaluated.get());
+    }
+
+    #[test]
+    fn a_sink_receives_the_record_and_its_locations() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        set_sink(Box::new(Recording(Rc::clone(&seen))));
+        crate::record!("s", 43, [("j/1.hint", 128..192), ("j/1.data", 4096..8192)]);
+        let dynamic = vec![(std::path::PathBuf::from("j/2.data"), 0..512)];
+        crate::record!(String::from("s"), 44, dynamic,);
+        clear_sink();
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].shard, "s");
+        assert_eq!(seen[0].id, 43);
+        assert_eq!(
+            seen[0].locations,
+            [
+                Location::new("j/1.hint", 128..192),
+                Location::new("j/1.data", 4096..8192)
+            ]
+        );
+        assert_eq!(seen[1].locations, [Location::new("j/2.data", 0..512)]);
+        assert!(seen[0].site.contains("record.rs"));
+    }
+}

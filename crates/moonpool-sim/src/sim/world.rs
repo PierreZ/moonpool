@@ -259,6 +259,7 @@ impl Drop for SimWorld {
         });
         if left == 0 {
             super::rng::uninstall_select_offset();
+            moonpool_buggify::record::clear_sink();
         }
     }
 }
@@ -275,9 +276,10 @@ impl SimWorld {
         LIVE_WORLDS.with(|live| live.set(live.get() + 1));
         super::rng::install_select_offset();
         crate::chaos::assertions::reset_assertion_results();
-        Self {
-            inner: Arc::new(WorldLock::new(SimInner::new_with_config(network_config))),
-        }
+        let inner = Arc::new(WorldLock::new(SimInner::new_with_config(network_config)));
+        // The newest world on the thread keeps the `record!` declarations.
+        moonpool_buggify::record::set_sink(Box::new(RecordSink(Arc::downgrade(&inner))));
+        Self { inner }
     }
 
     /// Creates a simulation with default configuration and seed zero.
@@ -938,6 +940,21 @@ impl SimWorld {
 impl Default for SimWorld {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The simulator's side of [`moonpool_buggify::record!`]: each call goes
+/// to the world's record book, for the process whose task made it.
+struct RecordSink(Weak<WorldLock<SimInner>>);
+
+impl moonpool_buggify::record::Sink for RecordSink {
+    fn declare(&self, record: moonpool_buggify::record::Record) {
+        if let Some(inner) = self.0.upgrade() {
+            inner
+                .write()
+                .storage
+                .declare_record(crate::executor::current_owner(), record);
+        }
     }
 }
 

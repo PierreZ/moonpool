@@ -1,52 +1,83 @@
 //! The storage side of the fault engine: what each disk shows for the
 //! copies of each shard, and the judgement of every storage fault.
 //!
-//! A machine's copy of a shard is its whole disk: no byte of a disk is
-//! outside the copies it holds. The disk shows every copy **damaged** while
-//! any of its files holds a damaged sector (until rewritten, truncated or
-//! deleted), a file lost its directory entry in a crash (until a file is
-//! there again), or the disk has failed. It shows every copy **dirty**
-//! while any of its files holds a write or a directory entry not synced.
+//! The disk shows a machine's copies through the record book
+//! ([`records`](super::records)): the records the code declared with
+//! `record!`, whose keys live on the bytes. A damaged location costs its
+//! record; damage on bytes with no key costs the whole copy of the shards
+//! keyed in its directory, or of every shard on the machine when the
+//! directory holds no key. A machine whose code declares no record has no
+//! key at all, so its copy of each shard is its whole disk. A failed disk
+//! costs every copy; a file that lost its directory entry in a crash is
+//! damage with no key in its directory.
 //!
-//! So every storage fault that can land on a disk that holds a copy is a
-//! [`Fault::Damage`] of each copy there, judged by the one rule before it
-//! lands.
+//! A copy is **dirty** when a crash could tear it: the disk as it would be
+//! if every sector not synced, and every file whose directory entry is not
+//! synced, were lost.
+//!
+//! Every storage fault that can land on a disk is priced as the difference
+//! it makes to that view ([`Hypothesis`]), and lands only when the rule
+//! allows each copy it costs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::ops::Range;
 
+use super::records::{Hypothesis, RecordView, Rekey};
 use super::state::StorageState;
 use crate::engine::{Aim, Fault, Quorum, Refusal};
+use crate::runner::shard::CopyMarks;
 
 impl StorageState {
-    /// What `ip`'s disk shows now: the shards whose copy is damaged, and
-    /// the shards whose copy holds writes not synced.
-    pub(crate) fn copy_marks(&self, ip: IpAddr) -> (BTreeSet<String>, BTreeSet<String>) {
-        let mut damaged = BTreeSet::new();
-        let mut dirty = BTreeSet::new();
+    /// What `ip`'s disk shows now: the shards whose whole copy is damaged
+    /// or could be torn by a crash, and for the others the records lost or
+    /// at risk on their own.
+    pub(crate) fn copy_marks(&self, ip: IpAddr) -> CopyMarks {
         let machine = self.machine_shards(ip);
-        if !machine.is_empty() {
-            let (disk_damaged, disk_dirty) = self.disk_marks(ip);
-            if disk_damaged {
-                damaged.extend(machine.iter().cloned());
-            }
-            if disk_dirty {
-                dirty.extend(machine.iter().cloned());
+        let mut marks = CopyMarks::default();
+        if machine.is_empty() {
+            return marks;
+        }
+        let now = self.disk_now(ip);
+        let view = self.record_view(ip, &now);
+        if self.failed_disks.contains(&ip) {
+            marks.damaged = machine.iter().cloned().collect();
+        } else {
+            let (whole, records) = costs(&view, &machine);
+            marks.damaged = whole;
+            for (shard, ids) in records {
+                marks.records.entry(shard).or_default().damaged = ids;
             }
         }
-        (damaged, dirty)
+        let torn = self
+            .record_view(ip, &self.disk_after_crash(ip, now))
+            .beyond(&view);
+        let (whole, records) = costs(&torn, &machine);
+        marks.dirty = whole;
+        for (shard, ids) in records {
+            marks.records.entry(shard).or_default().dirty = ids;
+        }
+        marks
     }
 
-    /// What `ip`'s whole disk shows: whether it holds damage (a damaged
-    /// sector in any file, a lost entry, a failed disk), and whether it
-    /// holds a write or a directory entry not synced.
-    fn disk_marks(&self, ip: IpAddr) -> (bool, bool) {
-        let mut damaged = self.failed_disks.contains(&ip)
-            || self
+    /// The disk of `ip` as it is: the files that lost their directory entry
+    /// in a crash, and have no file under their name since.
+    fn disk_now(&self, ip: IpAddr) -> Hypothesis {
+        Hypothesis {
+            lost: self
                 .lost_entries
                 .iter()
-                .any(|name| name.0 == ip && !self.path_to_file.contains_key(name));
-        let mut dirty = false;
+                .filter(|name| name.0 == ip && !self.path_to_file.contains_key(*name))
+                .map(|name| name.1.clone())
+                .collect(),
+            ..Hypothesis::default()
+        }
+    }
+
+    /// `now` with everything a crash of `ip` could lose: every sector not
+    /// synced, and every file whose directory entry is not synced.
+    fn disk_after_crash(&self, ip: IpAddr, mut now: Hypothesis) -> Hypothesis {
+        let size = crate::storage::SECTOR_SIZE as u64;
         for ((owner, path), file_id) in &self.path_to_file {
             if *owner != ip {
                 continue;
@@ -54,14 +85,98 @@ impl StorageState {
             let Some(file) = self.files.get(file_id) else {
                 continue;
             };
-            damaged |= file.image.has_damage();
-            dirty |= self.durable_paths.get(&(ip, path.clone())) != Some(file_id)
-                || file.image.has_dirty();
-            if damaged && dirty {
-                break;
+            if self.durable_paths.get(&(ip, path.clone())) != Some(file_id) {
+                now.damage.push((path.clone(), 0..u64::MAX));
+                now.lost.push(path.clone());
+                continue;
+            }
+            for sector in file.image.dirty_sectors() {
+                now.damage
+                    .push((path.clone(), sector * size..(sector + 1) * size));
             }
         }
-        (damaged, dirty)
+        now
+    }
+
+    /// What `fault` costs on `ip`'s disk now.
+    fn price(&self, ip: IpAddr, fault: &Hypothesis) -> RecordView {
+        let now = self.disk_now(ip);
+        let mut after = now.clone();
+        after.damage.extend(fault.damage.iter().cloned());
+        after.lost.extend(fault.lost.iter().cloned());
+        after.rekey.clone_from(&fault.rekey);
+        self.record_view(ip, &after)
+            .beyond(&self.record_view(ip, &now))
+    }
+
+    /// Whether the rule allows `fault` on `ip`'s disk. `count` counts the
+    /// answer in the report: a judgement that decides a fault by itself
+    /// counts; a check that only steers a draw does not.
+    pub(crate) fn fault_allowed(&self, ip: IpAddr, fault: &Hypothesis, count: bool) -> bool {
+        if self.immune(ip) {
+            return false;
+        }
+        let machine = self.machine_shards(ip);
+        if machine.is_empty() || fault.is_empty() {
+            return true;
+        }
+        let price = self.price(ip, fault);
+        let (whole, records) = costs(&price, &machine);
+        let wholes = whole.into_iter().map(|shard| Fault::Damage(ip, shard));
+        let records = records.into_iter().flat_map(|(shard, ids)| {
+            ids.into_iter()
+                .map(move |id| Fault::Record(ip, shard.clone(), id))
+        });
+        wholes
+            .chain(records)
+            .collect::<Vec<_>>()
+            .iter()
+            .all(|fault| self.fault_ok(fault, count))
+    }
+
+    /// The sectors of `path` on `owner`'s disk, among `sectors`, that a
+    /// fault may damage together under the rule: all of them when the rule
+    /// allows that, else the ones taken in order while it still does. A
+    /// fault that damages any part of them stays within the rule, since a
+    /// fault never costs less than a fault it contains. `unit` widens each
+    /// sector to the bytes its fault costs (a latent read error costs its
+    /// whole 4 KiB page). Not counted: it only steers draws.
+    pub(crate) fn allowed_sectors(
+        &self,
+        owner: IpAddr,
+        path: &str,
+        sectors: impl IntoIterator<Item = u64>,
+        rekey: Option<&Rekey>,
+        unit: &dyn Fn(u64) -> Range<u64>,
+    ) -> BTreeSet<u64> {
+        let sectors: Vec<u64> = sectors.into_iter().collect();
+        if self.machine_shards(owner).is_empty() {
+            return sectors.into_iter().collect();
+        }
+        let size = crate::storage::SECTOR_SIZE as u64;
+        let bytes = |sector: u64| {
+            let unit = unit(sector);
+            unit.start * size..unit.end * size
+        };
+        let fault = |taken: &[u64]| Hypothesis {
+            damage: taken
+                .iter()
+                .map(|sector| (path.to_string(), bytes(*sector)))
+                .collect(),
+            lost: Vec::new(),
+            rekey: rekey.cloned(),
+        };
+        if self.fault_allowed(owner, &fault(&sectors), false) {
+            return sectors.into_iter().collect();
+        }
+        let mut taken = Vec::new();
+        for sector in sectors {
+            taken.push(sector);
+            if !self.fault_allowed(owner, &fault(&taken), false) {
+                taken.pop();
+            }
+        }
+        taken.into_iter().collect()
     }
 
     /// The shards with a copy on `ip`: each one is the whole disk.
@@ -74,14 +189,6 @@ impl StorageState {
     /// Whether `ip`'s disk holds a copy of some shard.
     pub(crate) fn holds_copies(&self, ip: IpAddr) -> bool {
         !self.machine_shards(ip).is_empty()
-    }
-
-    /// Whether the rule allows damage anywhere on `ip`'s disk: a damage of
-    /// every copy it holds. `count` as for a damage.
-    pub(crate) fn machine_damage_ok(&self, ip: IpAddr, count: bool) -> bool {
-        self.machine_shards(ip)
-            .iter()
-            .all(|shard| self.damage_ok(ip, shard, count))
     }
 
     /// Read every copy of the shards `names` (every shard for `None`) off
@@ -123,26 +230,23 @@ impl StorageState {
         book.admit(fault)
     }
 
-    /// Whether the rule allows damage of `owner`'s copy of `shard` now.
-    /// `count` counts the answer in the report: a judgement that decides a
-    /// fault by itself counts; the weight of a sector does not.
-    fn damage_ok(&self, owner: IpAddr, shard: &str, count: bool) -> bool {
+    /// Whether the rule allows `fault`, a damage, now. `count` counts the
+    /// answer in the report: a judgement that decides a fault by itself
+    /// counts; a check that only steers a draw does not.
+    fn fault_ok(&self, fault: &Fault, count: bool) -> bool {
         let Some(book) = &self.shards else {
             return true;
         };
-        self.refresh_shards(Some(&[shard.to_string()]));
-        let fault = Fault::Damage(owner, shard.to_string());
+        let shard = match fault {
+            Fault::Damage(_, shard) | Fault::Record(_, shard, _) => shard.clone(),
+            _ => return book.check(fault).is_ok(),
+        };
+        self.refresh_shards(Some(&[shard]));
         if count {
-            book.judge(&fault).is_ok()
+            book.judge(fault).is_ok()
         } else {
-            book.check(&fault).is_ok()
+            book.check(fault).is_ok()
         }
-    }
-
-    /// Whether the rule allows damage on `owner`'s disk, a fault decided
-    /// by itself (counted).
-    pub(crate) fn damage_allowed(&self, owner: IpAddr) -> bool {
-        self.machine_damage_ok(owner, true)
     }
 
     /// Whether the rule allows failing `ip`'s disk: every copy it holds
@@ -158,7 +262,7 @@ impl StorageState {
         }
         book.shards_of(ip)
             .iter()
-            .all(|shard| self.damage_ok(ip, shard, true))
+            .all(|shard| self.fault_ok(&Fault::Damage(ip, shard.clone()), true))
     }
 
     /// After a crash of `owner`: mark damaged every sector of `path` that
@@ -197,6 +301,28 @@ impl StorageState {
         }
         crate::assert_reachable!("fault engine: a crash tore a copy");
     }
+}
+
+/// What `view` costs the shards among `machine` (those with a copy on the
+/// disk): the shards whose whole copy it loses, and for the others the
+/// records it loses.
+fn costs(
+    view: &RecordView,
+    machine: &[String],
+) -> (BTreeSet<String>, BTreeMap<String, BTreeSet<u64>>) {
+    let whole: BTreeSet<String> = machine
+        .iter()
+        .filter(|shard| view.machine || view.whole.iter().any(|whole| **whole == ***shard))
+        .cloned()
+        .collect();
+    let mut records: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    for (shard, id) in &view.damaged {
+        let shard = shard.to_string();
+        if machine.contains(&shard) && !whole.contains(&shard) {
+            records.entry(shard).or_default().insert(*id);
+        }
+    }
+    (whole, records)
 }
 
 #[cfg(test)]

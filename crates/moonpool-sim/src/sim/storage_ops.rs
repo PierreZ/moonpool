@@ -587,7 +587,7 @@ impl SimWorld {
             crate::assert_reachable!("storage immunity: scripted damage is refused");
             return Ok(false);
         }
-        if !inner.storage.shard_damage_allowed(ip) {
+        if !inner.storage.shard_damage_allowed(ip, path, bytes.clone()) {
             crate::assert_reachable!("fault engine: scripted damage is refused");
             return Ok(false);
         }

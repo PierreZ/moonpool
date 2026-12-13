@@ -93,16 +93,46 @@ A **copy** is what one machine holds for one shard. The engine counts a copy as 
 - its machine is **stopped**: down with no time to come back. A hold-down (`FaultContext::crash`), a self-crash with no restart delay and a retired machine are stops. The copy comes back with the restart.
 - its machine has a **wipe** that is decided and has not landed yet.
 - the copy is **empty**: a wipe landed. It stays lost until a `shard!` call lists the machine again.
-- the copy is **damaged**, as read off the disk: a damaged byte anywhere on the machine's disk, a failed disk, or a lost directory entry. The copy is clean again once the damaged bytes are rewritten, truncated or deleted.
-- its machine has a **crash** that is decided and the copy is **dirty**: a byte or a directory entry on its disk is not synced. The crash may tear it.
+- the copy is **damaged**, as read off the disk: a damaged byte that no record names (see [Records](#records-a-copy-finer-than-a-disk)), a failed disk, or a lost directory entry. The copy is clean again once the damaged bytes are rewritten, truncated or deleted.
+- its machine has a **crash** that is decided and the copy is **dirty**: a crash could tear a byte or a directory entry that is not synced, and that tear would damage the copy.
+
+One **record** of a copy is lost on its own when its bytes are damaged, or dirty under a decided crash, while the rest of the copy is whole.
 
 A machine that is down with a time to come back keeps its copies. A reboot is a pause, not a loss.
 
-The engine judges whole copies. A copy is the machine's whole disk, so damage to any byte of it costs every shard the machine holds a copy of. That is conservative, and it is simple to reason about. It fails safe: a byte the simulator knows nothing about is never free to break.
+With no record declared, a copy is the machine's whole disk, so damage to any byte of it costs every shard the machine holds a copy of. That is conservative, and it is simple to reason about. It fails safe: a byte the simulator knows nothing about is never free to break.
+
+## Records: a Copy Finer Than a Disk
+
+Whole copies leave chaos on the table. A journal of a thousand slots on three machines can lose slot 1 on the first machine, slot 2 on the second and slot 3 on the third, and every slot still has a clean majority. TigerBeetle's simulator damages its replicas this way, in a helix. With whole copies, the first damage costs the first machine its copy and the engine refuses the second.
+
+The code names finer pieces with `record!`, said just before the writes of their bytes:
+
+```rust
+use moonpool_buggify::record;
+
+// Slot 43 of the shard: its identity in the hint file and its data in the
+// data file, written next.
+record!("journal/orders", 43, [("j/0001.hint", 128..192), ("j/0001.data", 4096..8192)]);
+hint.write_at(128, &identity).await?;
+data.write_at(4096, &entry).await?;
+```
+
+A **record** is one identifier of a shard, the same on every member (a Paxos slot, a page number). Its **locations** are the byte ranges of one store that hold it. The simulator keeps the declaration, and when a write of the same process covers a location, the bytes of that location take its key. From then on the key belongs to the bytes:
+
+1. **A key lives and dies with its bytes.** An overwrite, a truncate or a delete removes it. A rename moves it. A crash keeps the keys of the bytes the disk keeps. A wipe removes all of them.
+2. **No key costs the shards of the directory.** Damage to bytes with no key costs the whole copy of each shard with a key in the same directory, or of every shard on the machine when the directory has no key. A key the code forgets is safe.
+3. **A record is all its locations.** A record is damaged when one of its locations is damaged, or did not land while another did. A second damaged location of one declaration costs the whole copy, also for an old declaration still on the disk.
+4. **The last complete declaration is the copy.** In one directory, the last declaration of an identifier whose locations all landed is the copy of that identifier. A rewrite of the record repairs it.
+5. **Each identifier follows the rule of its shard.** The shard's `Keep` holds for each identifier on its own. A member that never received the identifier counts as kept. An unreadable sector costs every key in its 4 KiB page.
+
+The **price** of a storage fault is what it changes in that view of the disk: the records it damages, and the whole copies it costs. The engine judges each record it damages as `Fault::Record(ip, shard, id)` and each whole copy as `Fault::Damage(ip, shard)`, and the fault lands only when every one is allowed. Rot, a torn or misdirected write, a phantom write, an unreadable page, a failed writeback and a lost directory entry are all priced this way; a crash is priced by its dirty bytes before the engine admits it. The random families roll their coins first and ask the engine only when a coin hits, so a verdict never moves the stream.
+
+Outside a simulation `record!` does nothing, like `shard!`. In a simulation, a record costs a few hundred bytes of memory while a key of it is on a disk (473 bytes for a record of two locations over 4 KiB, measured by `tests/record_memory.rs`).
 
 ## The Rule
 
-After a fault, every set of every shard on the target still keeps at least the copies its `Keep` needs. A fault that does not lower the count of a set costs that set nothing. So faults pile up for free on a copy that is already lost, and the engine waits for a repair before it takes another copy.
+After a fault, every set of every shard on the target still keeps at least the copies its `Keep` needs, for the whole copies and for each record some copy lost on its own. A fault that does not lower the count of a set costs that set nothing. So faults pile up for free on a copy that is already lost, and the engine waits for a repair before it takes another copy.
 
 A fault that the code causes itself is recorded, not judged. A process that crashes itself (`SimContext::crash`, `SimContext::crash_self`) made that decision, so the engine counts it and never refuses it.
 

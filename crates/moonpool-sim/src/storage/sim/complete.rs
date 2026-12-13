@@ -3,10 +3,12 @@
 use std::{net::IpAddr, ops::Range};
 
 use super::engine::{StorageActions, StorageCompletion, StorageEngine, misdirected_read_offset};
+use super::records::{Hypothesis, Rekey};
 use super::{
     FileId, HandleId, OperationId,
     state::{PendingStorageOp, StorageState},
 };
+use crate::storage::keys::Key;
 use crate::{
     assert_reachable,
     chaos::fault_events::SimFaultEvent,
@@ -84,10 +86,18 @@ impl StorageEngine {
         let mut read_faulted = false;
         if config.read_corruption_probability > 0.0 {
             let weigh = self.state.weigher(owner_ip, &path);
+            let mut allowed = None;
             for sector in sectors.clone() {
                 let roll = sim_random::<f64>();
                 let weight = weigh(sector);
-                if roll < weighted(config.read_corruption_probability, weight) {
+                if roll < weighted(config.read_corruption_probability, weight)
+                    && allowed
+                        .get_or_insert_with(|| {
+                            self.state
+                                .allowed_sectors(owner_ip, &path, sectors.clone(), None, &one)
+                        })
+                        .contains(&sector)
+                {
                     self.plant_latent(pending.file_id, sector);
                     read_faulted = true;
                 }
@@ -151,6 +161,11 @@ impl StorageEngine {
                 .state
                 .weight_range(owner_ip, path, sector_range(served, len))
                 <= 0.0
+            || !self.state.fault_allowed(
+                owner_ip,
+                &Hypothesis::damage(path, offset..offset + len as u64),
+                false,
+            )
         {
             return offset;
         }
@@ -200,8 +215,12 @@ impl StorageEngine {
             actions,
         )?;
 
-        let landing =
-            self.decide_write_landing(pending.file_id, offset, data.len(), file_size, &config);
+        let landing = self.decide_write_landing(
+            pending.file_id,
+            (offset, data.len(), file_size),
+            &pending.keys,
+            &config,
+        );
         let mut fault_kind = None;
         match landing {
             WriteLanding::Eio => {
@@ -240,8 +259,8 @@ impl StorageEngine {
                 self.land_write(pending.file_id, pending.handle_id, landed_at, offset, &data)?;
                 if self.plant_write_corruption(
                     pending.file_id,
-                    &path,
-                    landed_at,
+                    (&path, &pending.keys),
+                    (landed_at, offset),
                     data.len(),
                     &config,
                 ) {
@@ -255,6 +274,9 @@ impl StorageEngine {
             }
         }
 
+        // Where the code meant the bytes to go, whatever the disk did: the
+        // damage marks say when they did not get there.
+        self.land_keys(pending.file_id, offset, data.len(), &pending.keys);
         self.fail_writeback((owner_ip, pending.file_id), &path, &config, actions);
         if let Some(write_kind) = fault_kind {
             actions.fault(SimFaultEvent::StorageWriteFault {
@@ -275,9 +297,8 @@ impl StorageEngine {
     fn decide_write_landing(
         &mut self,
         file_id: FileId,
-        offset: u64,
-        len: usize,
-        file_size: u64,
+        (offset, len, file_size): (u64, usize, u64),
+        keys: &[(Range<u64>, Key)],
         config: &StorageConfiguration,
     ) -> WriteLanding {
         let sectors = sector_range(offset, len);
@@ -298,8 +319,32 @@ impl StorageEngine {
             None => 1.0,
         };
         let range_weight = weigh_range(&self.state, sectors.clone());
+        // What the write's bytes would hold once it lands: the fault engine
+        // prices a fault that strikes them with the write's own keys.
+        let end = offset.saturating_add(len as u64);
+        let rekey = Some(Rekey {
+            path: path.to_string(),
+            bytes: offset..end,
+            keys: keys.to_vec(),
+        });
+        let allowed = |state: &StorageState, extra: Option<Range<u64>>| match owner {
+            Some(owner) => state.fault_allowed(
+                owner,
+                &Hypothesis {
+                    damage: std::iter::once(offset..end)
+                        .chain(extra)
+                        .map(|bytes| (path.to_string(), bytes))
+                        .collect(),
+                    lost: Vec::new(),
+                    rekey: rekey.clone(),
+                },
+                false,
+            ),
+            None => true,
+        };
         let random_eio = config.write_eio_probability > 0.0
-            && eio_roll < weighted(config.write_eio_probability, range_weight);
+            && eio_roll < weighted(config.write_eio_probability, range_weight)
+            && allowed(&self.state, None);
         if targeted || random_eio {
             assert_reachable!("disk fault: write failed with EIO");
             return WriteLanding::Eio;
@@ -309,6 +354,7 @@ impl StorageEngine {
         let misdirect_roll = sim_random::<f64>();
         if config.phantom_write_probability > 0.0
             && phantom_roll < weighted(config.phantom_write_probability, range_weight)
+            && allowed(&self.state, None)
         {
             assert_reachable!("disk fault: phantom write dropped");
             return WriteLanding::Phantom;
@@ -331,6 +377,7 @@ impl StorageEngine {
             if mistaken != offset
                 && range_weight > 0.0
                 && weigh_range(&self.state, mistaken_sectors) > 0.0
+                && allowed(&self.state, Some(mistaken..mistaken + len as u64))
             {
                 assert_reachable!("disk fault: misdirected write landed elsewhere");
                 return WriteLanding::At(mistaken);
@@ -344,8 +391,8 @@ impl StorageEngine {
     fn plant_write_corruption(
         &mut self,
         file_id: FileId,
-        path: &str,
-        offset: u64,
+        (path, keys): (&str, &[(Range<u64>, Key)]),
+        (landed_at, meant): (u64, u64),
         len: usize,
         config: &StorageConfiguration,
     ) -> bool {
@@ -355,10 +402,32 @@ impl StorageEngine {
         let owner = self.state.files.get(&file_id).map(|file| file.owner_ip);
         let mut corrupted = false;
         let weigh = owner.map(|owner| self.state.weigher(owner, path));
-        for sector in sector_range(offset, len) {
+        // The keys land after the corruption: price it with the bytes the
+        // write meant to give them.
+        let rekey = Rekey {
+            path: path.to_string(),
+            bytes: meant..meant.saturating_add(len as u64),
+            keys: keys.to_vec(),
+        };
+        let mut allowed = None;
+        for sector in sector_range(landed_at, len) {
             let roll = sim_random::<f64>();
             let weight = weigh.as_ref().map_or(0.0, |weigh| weigh(sector));
-            if roll < weighted(config.write_corruption_probability, weight) {
+            if roll < weighted(config.write_corruption_probability, weight)
+                && owner.is_some_and(|owner| {
+                    allowed
+                        .get_or_insert_with(|| {
+                            self.state.allowed_sectors(
+                                owner,
+                                path,
+                                sector_range(landed_at, len),
+                                Some(&rekey),
+                                &one,
+                            )
+                        })
+                        .contains(&sector)
+                })
+            {
                 self.plant_latent(file_id, sector);
                 corrupted = true;
             }
@@ -544,6 +613,13 @@ impl StorageEngine {
                     .files
                     .get(&file_id)
                     .is_some_and(|file| !page.clone().any(|sector| file.image.is_dirty(sector)))
+            })
+            .filter(|page| {
+                // An unreadable page costs every record with a byte in it.
+                let size = SECTOR_SIZE as u64;
+                let bytes = page.start * size..page.end * size;
+                self.state
+                    .fault_allowed(owner_ip, &Hypothesis::damage(path, bytes), false)
             });
         let random_hit = planted.is_some();
         if let Some(page) = planted {
@@ -660,9 +736,19 @@ impl StorageEngine {
             return;
         }
         // The fault engine: a failed writeback loses the unsynced bytes as
-        // a crash does, a damage of every copy those bytes belong to. It
-        // lands only when the rule allows it.
-        if !self.state.damage_allowed(owner_ip) {
+        // a crash does, a damage of what those bytes hold. It lands only
+        // when the rule allows it.
+        let size = SECTOR_SIZE as u64;
+        let lost = Hypothesis {
+            damage: file
+                .image
+                .dirty_sectors()
+                .into_iter()
+                .map(|sector| (path.to_string(), sector * size..(sector + 1) * size))
+                .collect(),
+            ..Hypothesis::default()
+        };
+        if !self.state.fault_allowed(owner_ip, &lost, true) {
             assert_reachable!("fault engine: a failed writeback is refused");
             return;
         }
@@ -737,4 +823,9 @@ fn planted_sector(sectors: &Range<u64>, fraction: f64) -> u64 {
     )]
     let at = ((fraction * len as f64) as u64).min(len.saturating_sub(1));
     sectors.start + at
+}
+
+/// A fault on one sector costs that sector.
+fn one(sector: u64) -> Range<u64> {
+    sector..sector + 1
 }
