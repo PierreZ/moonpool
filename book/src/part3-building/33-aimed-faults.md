@@ -36,6 +36,23 @@ sim.set_storage_eligibility_mask(Arc::new(|_path: &str, sector: u64| sector != 0
 
 This is TigerBeetle's `ClusterFaultAtlas` pattern, used by a harness that keeps its own ledger. Coins are rolled **before** the mask is consulted, so installing one never shifts the random stream.
 
+## Exempt Paths
+
+The bluntest control takes a file out of the storage fault model. `SimulationBuilder::storage_exempt(predicate)` (or `SimWorld::set_storage_exemption`) names paths that take **no** storage fault of any family:
+
+```rust
+// Matchmaker stores stay honest while their fault behaviour is undecided.
+let builder = SimulationBuilder::new()
+    .enable_chaos([Chaos::Storage(ChaosMode::Swarm)])
+    .storage_exempt(|path: &str| path.contains("/matchmaker-"));
+```
+
+An exempt file behaves as on an honest disk. No corruption, read or write `EIO`, misdirected I/O, phantom write, lying or failing sync, failed writeback, short transfer, garbage in never-written sectors, crash damage, lost unsynced directory entry or discarded dropped mutation lands on it. An operation on it never parks on a failed disk, and a coin it draws never fails the disk. A directory that holds an exempt entry keeps that entry: its sync does not fail and its own unsynced entry survives a crash. The gated damage of a fault injector (`FaultContext::corrupt_bytes`, `FaultContext::fail_file_with_eio`, `SimStorageProvider::corrupt_bytes`) refuses it.
+
+What stays: a crash still resolves what was never synced to its old or new bytes, as a power loss does, and reboots and wipes are attrition, not storage faults. Timing stays too: the file shares its process's disk queue, degradation episodes and slowness. The predicate gets the path as the owning process resolved it, on every process, so it works when two roles share a process. It is asked at each fault, under the file's name at that moment: damage done to a temporary file stays when it is renamed to an exempt name, so name the temporary files too.
+
+Every fault decision draws its coins whatever the predicate answers, and the veto comes after them: the exemption adds or removes no draw at the decision. What a refused fault would have caused does change the rest of the run: a write that lands instead of failing goes on to its other coins, an operation served instead of parked samples its latency. A run whose exempt files see no fault decision draws exactly as without the exemption. The direct `SimWorld` injections (`corrupt_file`, `fail_file_with_eio`, `corrupt_process_file_bytes`) are the caller's deliberate act and ignore the exemption.
+
 ## Fault Focus
 
 A mask says whether. A `FaultFocus` says **how likely**. It gives a weight to byte ranges of a process's files and a background weight to every other sector of that disk. Every family rolled per sector or per operation (read and write corruption, read and write EIO, phantom writes, sync lies, and the damaging crash outcomes) has its probability multiplied by the weight of the sectors it would hit:
@@ -126,9 +143,10 @@ Failure domains come from the [`.cluster()`](27-process-groups.md) topology. A g
 
 | You want | Use |
 |----------|-----|
+| A store that must take no storage fault at all | `storage_exempt` |
 | A sector that must never break | The eligibility mask |
 | Random faults where recovery has to look | `FaultFocus` with the format's `LayoutRegion`s |
 | One record on one replica, broken now | `FaultContext::corrupt_bytes` after `durable_bytes` |
 | A cluster that stays recoverable under random damage | `replicated_storage_faults` with `publish_layout` |
 
-All four compose. The pattern and the mask veto first, the focus weighs what remains, and a targeted injection ignores all three because the test owns its budget.
+All of them compose. The exemption, the pattern and the mask veto first, the focus weighs what remains, and a targeted injection ignores all three because the test owns its budget.

@@ -18,7 +18,7 @@ use crate::{
     assert_reachable,
     network::sample_latency,
     sim::wakers::WakeBatch,
-    storage::{StorageError, StorageOperation},
+    storage::{StorageError, StorageOperation, faults::normalize_path},
 };
 
 impl NamespaceOp {
@@ -55,7 +55,13 @@ impl StorageEngine {
         let mut actions = StorageActions::default();
         let operation_id = OperationId(self.state.next_operation_id);
         self.state.next_operation_id += 1;
-        let parked = self.state.failed_disks.contains(&owner_ip);
+        let failed = self.state.failed_disks.contains(&owner_ip);
+        let parked = failed && !self.namespace_guards_exempt(owner_ip, &op);
+        if failed && !parked {
+            assert_reachable!(
+                "storage exemption: a namespace operation is served on a failed disk"
+            );
+        }
         self.state.namespace_ops.insert(
             operation_id,
             PendingNamespaceOp {
@@ -79,6 +85,25 @@ impl StorageEngine {
             StorageEvent::new(operation_id, None, StorageOperation::NamespaceComplete),
         );
         (operation_id, actions)
+    }
+
+    /// Whether `op` names an exempt path, or a directory that holds an
+    /// exempt entry (see [`StorageExemption`](crate::storage::StorageExemption)):
+    /// such an operation never parks on a failed disk. Paths are taken
+    /// lexically, as the operation has not resolved them yet.
+    fn namespace_guards_exempt(&self, owner_ip: IpAddr, op: &NamespaceOp) -> bool {
+        let guards = |raw: &str| {
+            let path = normalize_path(raw);
+            let path = if path.is_empty() { "." } else { path.as_str() };
+            self.state.guards_exempt(owner_ip, path)
+        };
+        match op {
+            NamespaceOp::Open { path, .. }
+            | NamespaceOp::Delete { path }
+            | NamespaceOp::CreateDirAll { path }
+            | NamespaceOp::SyncDir { path } => guards(path),
+            NamespaceOp::Rename { from, to } => guards(from) || guards(to),
+        }
     }
 
     /// Remove one namespace operation from the in-flight set. It never

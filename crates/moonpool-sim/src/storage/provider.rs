@@ -108,6 +108,7 @@ impl SimStorageProvider {
     /// shard's need (see
     /// [`SimWorld::corrupt_process_file_bytes`](crate::SimWorld::corrupt_process_file_bytes)).
     /// The gate still sees it, so it places nothing more on that stripe.
+    /// A [`StorageExemption`](super::StorageExemption) does not stop it.
     /// Takes no simulated time and draws no randomness.
     ///
     /// # Errors

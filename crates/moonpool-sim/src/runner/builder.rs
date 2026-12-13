@@ -107,7 +107,7 @@ pub(super) enum TimelineCapture {
 /// |----------|---------|
 /// | The system under test | [`processes`](Self::processes), [`cluster`](Self::cluster), [`tags`](Self::tags) |
 /// | The test driver | [`workload_factory`](Self::workload_factory), [`workloads`](Self::workloads), [`workload`](Self::workload) |
-/// | Chaos | [`enable_chaos`](Self::enable_chaos), [`chaos_duration`](Self::chaos_duration), [`fault_factory`](Self::fault_factory), [`network_fault_mask`](Self::network_fault_mask), [`storage_fault_mask`](Self::storage_fault_mask), [`replicated_storage_faults`](Self::replicated_storage_faults), [`swarm_operations`](Self::swarm_operations) |
+/// | Chaos | [`enable_chaos`](Self::enable_chaos), [`chaos_duration`](Self::chaos_duration), [`fault_factory`](Self::fault_factory), [`network_fault_mask`](Self::network_fault_mask), [`storage_fault_mask`](Self::storage_fault_mask), [`storage_exempt`](Self::storage_exempt), [`replicated_storage_faults`](Self::replicated_storage_faults), [`swarm_operations`](Self::swarm_operations) |
 /// | Deployment shape | [`link_latency`](Self::link_latency), [`tcp_send_window_bytes`](Self::tcp_send_window_bytes), [`accept_backlog_capacity`](Self::accept_backlog_capacity), [`max_spawns`](Self::max_spawns) |
 /// | Checks and observation | [`invariant`](Self::invariant), [`invariant_fn`](Self::invariant_fn), [`trace_level`](Self::trace_level), [`capture_timeline`](Self::capture_timeline), [`metrics_factory`](Self::metrics_factory), [`metric`](Self::metric), [`check_determinism`](Self::check_determinism) |
 /// | Seeds and stopping | [`until_coverage_stable`](Self::until_coverage_stable), [`set_iterations`](Self::set_iterations), [`set_debug_seeds`](Self::set_debug_seeds), [`replay_timeline`](Self::replay_timeline), [`run_time_budget`](Self::run_time_budget), [`wall_clock_budget`](Self::wall_clock_budget), [`corpus_file`](Self::corpus_file), `enable_exploration` (feature `exploration`) |
@@ -152,6 +152,8 @@ pub struct SimulationBuilder<P: ProviderBundle = SimProviders> {
     pub(super) network_fault_mask: crate::NetworkFaultMask,
     /// Storage fault families retained after the storage profile is sampled.
     pub(super) storage_fault_mask: crate::StorageFaultMask,
+    /// Paths no storage fault may touch, installed on every iteration's world.
+    pub(super) storage_exemption: Option<crate::storage::StorageExemption>,
     /// Distance-based link latency, applied to every iteration's network config.
     pub(super) link_latency: Option<crate::network::LinkLatencyConfig>,
     /// End-to-end byte window per stream direction, applied to every
@@ -274,6 +276,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             replicated_faults: Vec::new(),
             network_fault_mask: crate::NetworkFaultMask::all(),
             storage_fault_mask: crate::StorageFaultMask::all(),
+            storage_exemption: None,
             link_latency: None,
             tcp_send_window_bytes: None,
             accept_backlog_capacity: None,
@@ -668,6 +671,40 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     #[must_use]
     pub fn storage_fault_mask(mut self, mask: crate::StorageFaultMask) -> Self {
         self.storage_fault_mask = mask;
+        self
+    }
+
+    /// Keep every storage fault off the files whose path `exempt` names, in
+    /// every process and every iteration.
+    ///
+    /// An exempt file behaves as on an honest disk: no fault family lands on
+    /// it, an operation on it never hangs on a failed disk, and a fault
+    /// injector's gated damage refuses it. A crash still resolves what was
+    /// never synced to its old or new bytes, reboots and wipes stay, and so
+    /// does timing (degradation episodes, slowness). The predicate gets the
+    /// path as the owning process resolved it (lexically normalized), at
+    /// each fault: name temporary files of a write-then-rename store too.
+    /// Each fault decision draws its coins whatever it answers; only what a
+    /// refused fault would have caused afterwards draws differently. See
+    /// [`StorageExemption`](crate::storage::StorageExemption) for the full
+    /// list. Calling it again replaces the predicate.
+    ///
+    /// Use it for a store whose behaviour under storage faults is not decided
+    /// yet, so the rest of the system can be tested under faults meanwhile.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use moonpool_sim::{Chaos, ChaosMode, SimulationBuilder};
+    ///
+    /// // Matchmaker stores take no storage fault; every other file does.
+    /// let _builder = SimulationBuilder::new()
+    ///     .enable_chaos([Chaos::Storage(ChaosMode::Swarm)])
+    ///     .storage_exempt(|path: &str| path.contains("/matchmaker-"));
+    /// ```
+    #[must_use]
+    pub fn storage_exempt(mut self, exempt: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
+        self.storage_exemption = Some(std::sync::Arc::new(exempt));
         self
     }
 

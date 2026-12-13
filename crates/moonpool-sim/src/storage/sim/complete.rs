@@ -378,8 +378,10 @@ impl StorageEngine {
             });
         };
         let config = self.state.config_for(owner_ip).clone();
+        // The coin is drawn first, so an exemption never shifts the stream.
         if config.sync_failure_probability > 0.0
             && sim_random::<f64>() < config.sync_failure_probability
+            && !self.state.exempt(&path)
         {
             assert_reachable!("disk fault: sync failed");
             self.record(&path, StorageFaultKind::SyncFailure, None);
@@ -639,6 +641,7 @@ impl StorageEngine {
         if config.writeback_error_probability <= 0.0 {
             return;
         }
+        let exempt = self.state.exempt(path);
         let Some(file) = self.state.files.get_mut(&file_id) else {
             return;
         };
@@ -647,6 +650,11 @@ impl StorageEngine {
             return;
         }
         let revert = sim_random::<f64>() < config.writeback_error_revert_probability;
+        // Both coins are drawn first, so an exemption never shifts the stream.
+        if exempt {
+            assert_reachable!("storage exemption: a failed writeback is refused");
+            return;
+        }
         // The shard gate: a failed writeback loses the unsynced bytes as a
         // crash does (a reverted cache drops them and clears their dirty
         // marks, so the crash gate no longer sees them). It lands only where

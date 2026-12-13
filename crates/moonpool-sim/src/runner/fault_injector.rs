@@ -250,6 +250,9 @@ impl FaultContext {
     /// leaving every other process's file at that path alone (see
     /// [`SimWorld::corrupt_process_file_bytes`]). No randomness is drawn,
     /// and a later crash does not take the change for a lost synced write.
+    /// Damage to an exempt file (see
+    /// [`StorageExemption`](crate::storage::StorageExemption)) or past the
+    /// shard gate is not placed.
     ///
     /// # Errors
     ///
@@ -271,7 +274,9 @@ impl FaultContext {
     /// Make reads and/or writes touching `sectors` of the file at `path` on
     /// `ip`'s disk fail with an I/O error, until
     /// [`clear_file_eio`](Self::clear_file_eio). Other processes' files at
-    /// that path are unaffected.
+    /// that path are unaffected. An exempt file (see
+    /// [`StorageExemption`](crate::storage::StorageExemption)) is left
+    /// alone.
     ///
     /// # Errors
     ///
@@ -284,6 +289,10 @@ impl FaultContext {
         target: crate::storage::EioTarget,
     ) -> SimulationResult<()> {
         let ip = parse_ip(ip)?;
+        if self.sim.is_process_file_exempt(ip, path) {
+            crate::assert_reachable!("storage exemption: a scripted EIO is refused");
+            return Ok(());
+        }
         self.sim
             .fail_process_file_with_eio(ip, path, sectors, target)
             .map_err(|error| std::io::Error::from(error).into())

@@ -108,6 +108,7 @@ if report.is_failure() { report.eprint(); std::process::exit(1); }
 | `chaos_until_run_ends()` | Chaos ends when the last `run()` returns (`chaos_duration` is the cap); `check()` runs on live processes after the cutoff. `chaos_ended_at()` gives the cutoff. |
 | `fault_factory(\|\| Box<dyn FaultInjector>)` | Custom injector per run. |
 | `network_fault_mask(m)`, `storage_fault_mask(m)` | Remove families after the draw. |
+| `storage_exempt(\|path\| ..)` | Paths that take no storage fault of any family (reboots, wipes and timing stay). |
 | `replicated_storage_faults(ReplicatedFaults)` | Bound damage to tolerated domains. |
 | `swarm_operations()` | Per-seed operation subsets; test with `swarm_op_enabled(op_id)`. |
 | `link_latency(cfg)`, `tcp_send_window_bytes(n)`, `accept_backlog_capacity(n)` | Deployment shape. Defaults none, 64 KiB, 128. |

@@ -195,6 +195,9 @@ and under the simulator in its own `#[test]`.
 - Aimed storage faults: owner-scoped, byte-range targeting through
   `LayoutRegion` and `FaultFocus`, and `replicated_storage_faults` with
   minority, striped and rolling patterns that never hit every replica.
+- Exempt paths: `storage_exempt(|path| ..)` keeps every storage fault
+  family off the files it names, in every process, without shifting the
+  random stream; reboots, wipes and disk timing stay.
 - Full disks: `set_disk_capacity` gives a disk a size (optionally
   amplified), so growth past it fails with `ENOSPC` and a delete or a
   truncate frees space. `SystemSample::space` reports the free bytes

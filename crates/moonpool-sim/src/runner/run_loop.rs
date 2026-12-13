@@ -504,6 +504,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         // delay fault merely because the sampled network config enabled it.
         sim.prepare_buggified_delay_campaign();
         sim.set_storage_config(storage_config);
+        sim.set_storage_exemption(self.storage_exemption.clone());
         if let Some(event) = families {
             sim.note_fault(event);
         }
