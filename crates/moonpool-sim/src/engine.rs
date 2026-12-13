@@ -747,17 +747,12 @@ impl Engine {
             return self.record_breaks(shard, ip, live, *id);
         }
         let (live_after, copy_after) = effect(fault, exposed.name, live, exposed.copy);
-        let struck = match fault {
-            Fault::Record(_, name, id) if name == exposed.name => Some(*id),
-            _ => None,
-        };
-        let mut ids = shard.at_stake();
-        ids.extend(struck);
+        let ids = shard.at_stake();
         let records = shard.records.get(&ip);
         for id in std::iter::once(None).chain(ids.into_iter().map(Some)) {
             let before = shard.lost_of(ip, live, id);
             let after = lost(live_after, copy_after)
-                || id.is_some_and(|id| struck == Some(id) || record_lost(live_after, records, id));
+                || id.is_some_and(|id| record_lost(live_after, records, id));
             if before || !after {
                 continue;
             }

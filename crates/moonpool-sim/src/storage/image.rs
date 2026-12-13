@@ -1644,7 +1644,6 @@ fn latent_flip(sector: u64, pristine: &[u8]) -> Option<(usize, u8)> {
     Some((byte, bit))
 }
 
-/// Copy bit `index` of `from` into `to`.
 /// Add `span` to the sorted, disjoint `spans`, joining the ones it overlaps
 /// or touches.
 fn join_span(spans: &mut Vec<Range<u64>>, mut span: Range<u64>) {
@@ -1659,6 +1658,7 @@ fn join_span(spans: &mut Vec<Range<u64>>, mut span: Range<u64>) {
     spans.insert(at, span);
 }
 
+/// Copy bit `index` of `from` into `to`.
 fn copy_bit(from: &SectorBitSet, to: &mut SectorBitSet, index: usize) {
     if from.is_set(index) {
         to.set(index);

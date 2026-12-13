@@ -351,7 +351,7 @@ pub(crate) struct StorageState {
     pub(crate) records: super::records::RecordBook,
     /// Names whose directory entry a crash lost: a machine that holds a
     /// copy shows it damaged until a file is there again.
-    pub(crate) lost_entries: BTreeSet<Name>,
+    pub(crate) lost_entries: BTreeMap<Name, BTreeSet<Arc<str>>>,
     /// Machines no storage fault may touch (see [`immune`](Self::immune)).
     pub(crate) immune: BTreeSet<IpAddr>,
     /// Every fault the disk has injected, oldest first, drained by the caller.
@@ -405,7 +405,7 @@ impl StorageState {
             focus: BTreeMap::new(),
             shards: None,
             records: super::records::RecordBook::default(),
-            lost_entries: BTreeSet::new(),
+            lost_entries: BTreeMap::new(),
             immune: BTreeSet::new(),
             fault_records: Vec::new(),
             crash_reports: Vec::new(),

@@ -98,6 +98,16 @@ struct Seen {
 }
 
 impl RecordBook {
+    /// The shards whose declarations key some byte of `image`.
+    pub(crate) fn shards_keyed_in(&self, image: &FileImage) -> BTreeSet<Arc<str>> {
+        image
+            .keys()
+            .runs()
+            .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
+            .map(|declaration| Arc::clone(&declaration.shard))
+            .collect()
+    }
+
     /// Keep a `record!` call made by a task of `owner`.
     pub(crate) fn declare(&mut self, owner: Option<IpAddr>, record: Record) {
         assert!(
@@ -317,7 +327,11 @@ impl RecordBook {
             .collect();
         let mut keyed_dirs: BTreeMap<String, BTreeSet<Arc<str>>> = BTreeMap::new();
         for (path, image) in files {
-            let runs = fault.runs_of(path, image);
+            let runs = if fault.durable {
+                image.durable_keys().runs().collect()
+            } else {
+                fault.runs_of(path, image)
+            };
             let struck = |bytes: &Range<u64>| {
                 fault
                     .damage
@@ -349,9 +363,16 @@ impl RecordBook {
             }
         }
         for directory in &bare_damage {
-            match keyed_dirs.get(directory) {
-                Some(shards) => view.whole.extend(shards.iter().cloned()),
-                None => view.machine = true,
+            let shards: BTreeSet<&Arc<str>> = keyed_dirs
+                .get(directory)
+                .into_iter()
+                .chain(fault.lost_keyed.get(directory))
+                .flatten()
+                .collect();
+            if shards.is_empty() {
+                view.machine = true;
+            } else {
+                view.whole.extend(shards.into_iter().cloned());
             }
         }
         // The last complete declaration of each record in each store.
@@ -429,6 +450,14 @@ pub(crate) struct Hypothesis {
     /// A write the fault strikes, whose keys replace the keys on its bytes
     /// before the damage is read.
     pub(crate) rekey: Option<Rekey>,
+    /// The fault takes the disk back to its durable keys (a crash, a
+    /// failed writeback that drops the cache): the bytes it damages are
+    /// read with the keys they had at the last sync.
+    pub(crate) durable: bool,
+    /// For each directory, the shards keyed in the files that lost their
+    /// directory entry there: their keys went with the file, but those
+    /// copies lost it.
+    pub(crate) lost_keyed: BTreeMap<String, BTreeSet<Arc<str>>>,
 }
 
 /// A write as the record book prices it: its normalized path, its bytes,
@@ -483,18 +512,25 @@ impl Hypothesis {
     /// the fault) carries none of `runs`.
     fn bare_damage_in(&self, path: &str, image: &FileImage, runs: &[(Range<u64>, Key)]) -> bool {
         let size = crate::storage::SECTOR_SIZE as u64;
+        // The bytes past the file's end are not there: a mark on the last
+        // sector damages none of them. After a crash the end is the
+        // durable one: an unsynced growth is gone, not damaged.
+        let end = if self.durable {
+            image.durable_size()
+        } else {
+            self.rekey
+                .as_ref()
+                .filter(|rekey| rekey.path == path)
+                .map_or(0, |rekey| rekey.bytes.end)
+                .max(image.size())
+        };
         let marked = image.damaged_sectors().into_iter().any(|sector| {
-            gaps_in(runs, sector * size..(sector + 1) * size).any(|gap| image.damage_overlaps(gap))
+            let bytes = sector * size..((sector + 1) * size).min(end);
+            bytes.start < bytes.end && gaps_in(runs, bytes).any(|gap| image.damage_overlaps(gap))
         });
         if marked {
             return true;
         }
-        let end = self
-            .rekey
-            .as_ref()
-            .filter(|rekey| rekey.path == path)
-            .map_or(0, |rekey| rekey.bytes.end)
-            .max(image.size());
         self.damage
             .iter()
             .filter(|(at, _)| at == path)
@@ -619,7 +655,7 @@ fn split_key(key: Key) -> (u64, u16) {
 }
 
 /// The directory of a normalized path: everything before its last `/`.
-fn directory_of(path: &str) -> &str {
+pub(crate) fn directory_of(path: &str) -> &str {
     path.rfind('/').map_or("", |at| &path[..at])
 }
 
@@ -901,6 +937,114 @@ mod tests {
         assert_eq!(view(&sim), RecordView::default());
         corrupt(&sim, "d/one", 1);
         assert_eq!(view(&sim).damaged, damaged(&[("s", 7)]));
+    }
+
+    fn view_of(sim: &SimWorld, fault: &Hypothesis) -> RecordView {
+        sim.inner.read().storage.state.record_view(ip(), fault)
+    }
+
+    /// `ip` writes `len` bytes at `at` in `path`, under `record` when one is
+    /// given, and syncs them when `synced`.
+    fn write(
+        sim: &mut SimWorld,
+        path: &'static str,
+        at: u64,
+        len: usize,
+        record: Option<u64>,
+        synced: bool,
+    ) {
+        let provider = sim.storage_provider(ip());
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let file = provider
+                .open(path, OpenOptions::create_write())
+                .await
+                .expect("open");
+            if let Some(id) = record {
+                moonpool_buggify::record!("s", id, [(path, at..at + len as u64)]);
+            }
+            file.write_at(at, &vec![5; len]).await.expect("write");
+            if synced {
+                file.sync_all().await.expect("sync");
+            }
+        }));
+    }
+
+    #[test]
+    fn a_crash_reads_the_bytes_it_reverts_with_their_durable_keys() {
+        let mut sim = world(7);
+        put(&mut sim, &[0]);
+        // Synced bytes that no record names, then record 9 over them, not
+        // synced: a crash that keeps the old bytes leaves no key there.
+        write(&mut sim, "d/data", 3 * SECTOR, SECTOR_BYTES, None, true);
+        write(&mut sim, "d/data", 3 * SECTOR, SECTOR_BYTES, Some(9), false);
+        let strike = |durable| Hypothesis {
+            damage: vec![("d/data".to_string(), 3 * SECTOR..4 * SECTOR)],
+            durable,
+            ..Hypothesis::default()
+        };
+        assert_eq!(
+            view_of(&sim, &strike(false)).damaged,
+            damaged(&[("s", 9)]),
+            "damage as the bytes are now costs record 9"
+        );
+        let seen = view_of(&sim, &strike(true));
+        assert!(
+            seen.whole.contains("s"),
+            "after a crash the bytes carry no key: they cost the copy"
+        );
+    }
+
+    #[test]
+    fn damage_past_the_end_of_a_file_costs_nothing() {
+        let mut sim = world(8);
+        write(&mut sim, "d/short", 0, 100, Some(5), true);
+        // A mark on the whole last sector, as a torn crash leaves it.
+        sim.inner
+            .write()
+            .storage
+            .state
+            .files
+            .values_mut()
+            .find(|file| file.path == "d/short")
+            .expect("d/short")
+            .image
+            .mark_damaged(0..1);
+        for durable in [false, true] {
+            let seen = view_of(
+                &sim,
+                &Hypothesis {
+                    damage: vec![("d/short".to_string(), 0..SECTOR)],
+                    durable,
+                    ..Hypothesis::default()
+                },
+            );
+            assert_eq!(seen.damaged, damaged(&[("s", 5)]), "durable {durable}");
+            assert!(seen.whole.is_empty() && !seen.machine, "durable {durable}");
+        }
+    }
+
+    #[test]
+    fn a_lost_directory_entry_costs_the_shards_its_file_held() {
+        let mut sim = world(9);
+        write(&mut sim, "d/data", 0, SECTOR_BYTES, Some(0), true);
+        let provider = sim.storage_provider(ip());
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            provider.delete("d/data").await.expect("delete");
+        }));
+        let mut lost_keyed = std::collections::BTreeMap::new();
+        lost_keyed.insert("d".to_string(), [Arc::from("s")].into_iter().collect());
+        let seen = view_of(
+            &sim,
+            &Hypothesis {
+                lost: vec!["d/data".to_string()],
+                lost_keyed,
+                ..Hypothesis::default()
+            },
+        );
+        assert!(
+            seen.whole.contains("s") && !seen.machine,
+            "the lost file held only shard s: {seen:?}"
+        );
     }
 
     #[test]

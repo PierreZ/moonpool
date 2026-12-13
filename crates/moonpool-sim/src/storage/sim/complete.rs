@@ -327,16 +327,22 @@ impl StorageEngine {
             bytes: offset..end,
             keys: keys.to_vec(),
         });
+        // A phantom or misdirected write marks whole sectors damaged, so it
+        // is priced by whole sectors, not by the write's bytes.
+        let size = SECTOR_SIZE as u64;
+        let whole =
+            |bytes: Range<u64>| (bytes.start / size * size)..bytes.end.div_ceil(size) * size;
         let allowed = |state: &StorageState, extra: Option<Range<u64>>| match owner {
             Some(owner) => state.fault_allowed(
                 owner,
                 &Hypothesis {
                     damage: std::iter::once(offset..end)
                         .chain(extra)
-                        .map(|bytes| (path.to_string(), bytes))
+                        .map(|bytes| (path.to_string(), whole(bytes)))
                         .collect(),
                     lost: Vec::new(),
                     rekey: rekey.clone(),
+                    ..Hypothesis::default()
                 },
                 false,
             ),
@@ -746,6 +752,8 @@ impl StorageEngine {
                 .into_iter()
                 .map(|sector| (path.to_string(), sector * size..(sector + 1) * size))
                 .collect(),
+            // A revert drops the new bytes and their keys from the cache.
+            durable: revert,
             ..Hypothesis::default()
         };
         if !self.state.fault_allowed(owner_ip, &lost, true) {

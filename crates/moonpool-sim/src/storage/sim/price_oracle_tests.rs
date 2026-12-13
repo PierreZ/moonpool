@@ -115,7 +115,7 @@ impl Candidate {
             Self::File(path) => Hypothesis {
                 damage: vec![(path.to_string(), 0..u64::MAX)],
                 lost: vec![path.to_string()],
-                rekey: None,
+                ..Hypothesis::default()
             },
         }
     }

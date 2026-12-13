@@ -207,7 +207,7 @@ impl StorageEngine {
                     .map(|name| (name.1.clone(), 0..u64::MAX))
                     .collect(),
                 lost: unit.iter().map(|name| name.1.clone()).collect(),
-                rekey: None,
+                ..Hypothesis::default()
             };
             if !self.state.fault_allowed(ip, &lost, true) {
                 assert_reachable!("fault engine: a directory-entry loss is refused");
@@ -267,7 +267,7 @@ impl StorageEngine {
             kind: StorageFaultKind::DirEntryLost,
             sectors: None,
         });
-        self.state.path_to_file.remove(&name);
+        let gone = self.state.path_to_file.remove(&name);
         self.state.directories.remove(&name);
         // What the disk shows for the copies it holds: an older file there
         // is damaged until rewritten, and no file there is damaged until a
@@ -286,7 +286,13 @@ impl StorageEngine {
             }
             NamespaceEntry::Missing => {
                 if published {
-                    self.state.lost_entries.insert(name);
+                    // The shards its keys named: their copies lost it.
+                    let shards = gone
+                        .and_then(|file_id| self.state.files.get(&file_id))
+                        .map_or_else(std::collections::BTreeSet::new, |file| {
+                            self.state.records.shards_keyed_in(&file.image)
+                        });
+                    self.state.lost_entries.insert(name, shards);
                 }
             }
         }

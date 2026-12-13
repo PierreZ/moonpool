@@ -1857,7 +1857,7 @@ impl StorageEngine {
         self.state.busy_until.remove(&ip);
         self.state.queued.retain(|_, queued| queued.owner_ip != ip);
         self.state.focus.remove(&ip);
-        self.state.lost_entries.retain(|(owner, _)| *owner != ip);
+        self.state.lost_entries.retain(|(owner, _), _| *owner != ip);
         let files = self
             .state
             .files

@@ -24,7 +24,7 @@ use std::net::IpAddr;
 use std::ops::Range;
 
 use super::records::{Hypothesis, RecordView, Rekey};
-use super::state::StorageState;
+use super::state::{Name, StorageState};
 use crate::engine::{Aim, Fault, Quorum, Refusal};
 use crate::runner::shard::CopyMarks;
 
@@ -63,13 +63,21 @@ impl StorageState {
     /// The disk of `ip` as it is: the files that lost their directory entry
     /// in a crash, and have no file under their name since.
     fn disk_now(&self, ip: IpAddr) -> Hypothesis {
+        let lost: Vec<(&Name, &BTreeSet<std::sync::Arc<str>>)> = self
+            .lost_entries
+            .iter()
+            .filter(|(name, _)| name.0 == ip && !self.path_to_file.contains_key(*name))
+            .collect();
+        let mut lost_keyed: BTreeMap<String, BTreeSet<std::sync::Arc<str>>> = BTreeMap::new();
+        for (name, shards) in &lost {
+            lost_keyed
+                .entry(super::records::directory_of(&name.1).to_string())
+                .or_default()
+                .extend(shards.iter().cloned());
+        }
         Hypothesis {
-            lost: self
-                .lost_entries
-                .iter()
-                .filter(|name| name.0 == ip && !self.path_to_file.contains_key(*name))
-                .map(|name| name.1.clone())
-                .collect(),
+            lost: lost.iter().map(|(name, _)| name.1.clone()).collect(),
+            lost_keyed,
             ..Hypothesis::default()
         }
     }
@@ -95,6 +103,9 @@ impl StorageState {
                     .push((path.clone(), sector * size..(sector + 1) * size));
             }
         }
+        // A crash leaves every file with its durable keys: a sector it
+        // keeps old or loses holds the keys of the last sync.
+        now.durable = true;
         now
     }
 
@@ -105,6 +116,7 @@ impl StorageState {
         after.damage.extend(fault.damage.iter().cloned());
         after.lost.extend(fault.lost.iter().cloned());
         after.rekey.clone_from(&fault.rekey);
+        after.durable = fault.durable;
         self.record_view(ip, &after)
             .beyond(&self.record_view(ip, &now))
     }
@@ -165,6 +177,7 @@ impl StorageState {
                 .collect(),
             lost: Vec::new(),
             rekey: rekey.cloned(),
+            ..Hypothesis::default()
         };
         if self.fault_allowed(owner, &fault(&sectors), false) {
             return sectors.into_iter().collect();
