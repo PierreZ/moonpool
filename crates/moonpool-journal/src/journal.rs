@@ -178,6 +178,12 @@ impl Layout {
     pub const META: &'static str = "metainfo";
     /// The kind of a file header copy's region (no stripe).
     pub const HEADER: &'static str = "file header";
+    /// The kind of what the open reads besides the live positions: the
+    /// hint record and entry header of a record no position names any more
+    /// (an overwritten put, a clear, a put below the floor), and the active
+    /// hint file past its last record. No stripe: the open refuses a record
+    /// damaged in both copies, and an unreadable hint past the tail.
+    pub const DEAD: &'static str = "dead record";
 }
 
 /// Where one write lives.
@@ -221,6 +227,14 @@ impl From<(u64, Resolved)> for Located {
 struct Keydir {
     slots: BTreeMap<u64, Located>,
     refs: BTreeMap<u64, usize>,
+    /// Per pair, the records still on disk that no position names any more
+    /// (an overwritten put, a clear, a put below the floor), as the offsets
+    /// of their hint record and entry header: the open reads them, and
+    /// refuses one whose hint and entry header are both damaged. Kept only
+    /// for a journal that publishes its layout (`track_dead`): nothing else
+    /// reads them, and they grow with every overwrite until a merge.
+    dead: BTreeMap<u64, Vec<(u64, u64)>>,
+    track_dead: bool,
 }
 
 impl Keydir {
@@ -237,7 +251,23 @@ impl Keydir {
         *self.refs.entry(at.file).or_default() += 1;
         if let Some(old) = self.slots.insert(position, at) {
             self.unref(old.file);
+            self.bury(old);
         }
+    }
+
+    /// `at` stays on disk, named by no position.
+    fn bury(&mut self, at: Located) {
+        if self.track_dead {
+            self.dead
+                .entry(at.file)
+                .or_default()
+                .push((at.hint_at, at.offset));
+        }
+    }
+
+    /// Pair `file` is deleted: its dead records go with it.
+    fn forget(&mut self, file: u64) {
+        self.dead.remove(&file);
     }
 
     fn unref(&mut self, file: u64) {
@@ -254,6 +284,7 @@ impl Keydir {
         for position in gone {
             if let Some(old) = self.slots.remove(&position) {
                 self.unref(old.file);
+                self.bury(old);
             }
         }
     }
@@ -262,7 +293,10 @@ impl Keydir {
     fn apply(&mut self, at: Located) {
         match at.ident.kind {
             Kind::Put => self.insert(at.ident.position, at),
-            Kind::Clear => self.remove_range(at.ident.position..=at.ident.clear_last()),
+            Kind::Clear => {
+                self.remove_range(at.ident.position..=at.ident.clear_last());
+                self.bury(at);
+            }
         }
     }
 }
@@ -299,6 +333,9 @@ pub struct Journal<P: LocalStorageProvider> {
     /// The shard this journal's regions are published in
     /// ([`Journal::publish_layout`]); `None` publishes nothing.
     layout: Option<LayoutShard>,
+    /// The regions of the last batch written that memory has not taken in
+    /// yet: published with the rest until a commit succeeds.
+    unsettled: Vec<LayoutRegion>,
     /// Where the next [`Journal::scrub`] goes on; `None` starts a pass.
     scrub_at: Option<scrub::Cursor>,
     /// Where the next [`Journal::merge`] goes on in the oldest pair's hint
@@ -328,9 +365,13 @@ async fn scan_pairs<F: LocalStorageFile>(
     pairs: &BTreeMap<u64, Pair<F>>,
     headers: &[FileHeader],
     context: &Context,
+    track_dead: bool,
     recovery: &mut Recovery,
 ) -> Result<(Keydir, Option<(u64, FileScan)>), OpenError> {
-    let mut keydir = Keydir::default();
+    let mut keydir = Keydir {
+        track_dead,
+        ..Keydir::default()
+    };
     let mut last = None;
     for (at, (number, pair)) in pairs.iter().enumerate() {
         let fence = headers.get(at + 1).map(|next| Fence {
@@ -361,6 +402,28 @@ async fn scan_pairs<F: LocalStorageFile>(
 /// Hint blocks to write back: the pair, the offset in its hint file, the
 /// bytes.
 type Rewrite = (u64, (u64, Vec<u8>));
+
+/// The hint record and the entry header of a record no position names:
+/// what the open reads of it. No stripe: a double fault there refuses the
+/// open, which costs the whole copy.
+fn dead_regions(hint: &str, data: &str, hint_at: u64, offset: u64) -> [LayoutRegion; 2] {
+    [
+        LayoutRegion {
+            path: hint.to_string(),
+            bytes: hint_at..hint_at + RECORD_U64,
+            kind: Layout::DEAD,
+            stripe: None,
+            shard: None,
+        },
+        LayoutRegion {
+            path: data.to_string(),
+            bytes: offset..offset + ENTRY_HEADER_U64,
+            kind: Layout::DEAD,
+            stripe: None,
+            shard: None,
+        },
+    ]
+}
 
 /// After the scan: the last batch, the header of the new pair that fences
 /// the last one, and the tail batch's rebuilt hints to write back.
@@ -652,6 +715,7 @@ impl<P: LocalStorageProvider> Journal<P> {
             keydir: Keydir::default(),
             poisoned: false,
             layout,
+            unsettled: Vec::new(),
             scrub_at: None,
             merge_at: None,
         };
@@ -763,8 +827,19 @@ impl<P: LocalStorageProvider> Journal<P> {
             high_water: meta.high_water,
             stamp: meta.stamp(),
         };
-        let (mut keydir, last) = scan_pairs(&pairs, &headers, &context, &mut recovery).await?;
+        let (mut keydir, last) =
+            scan_pairs(&pairs, &headers, &context, layout.is_some(), &mut recovery).await?;
 
+        // Until the new pair fences it, the last pair's hint file past its
+        // last record (grown zeros, the hints of a torn batch) is read by
+        // the next open: it stays the active pair's tail.
+        let (hint_end, hint_grown) = match &last {
+            Some((number, found)) => (
+                found.hint_end,
+                pairs[number].hint.size_in_blocks().await? * BLOCK_U64,
+            ),
+            None => (BLOCK_U64, BLOCK_U64),
+        };
         let (last_batch, fence_header, rewrite) = next_pair(id, meta.first_file, last);
         if last_batch < meta.high_water {
             return Err(OpenError::LostBatch {
@@ -785,13 +860,14 @@ impl<P: LocalStorageProvider> Journal<P> {
             meta,
             pairs,
             data_end: BLOCK_U64,
-            hint_end: BLOCK_U64,
+            hint_end,
             data_grown: BLOCK_U64,
-            hint_grown: BLOCK_U64,
+            hint_grown,
             last_batch,
             keydir,
             poisoned: false,
             layout,
+            unsettled: Vec::new(),
             scrub_at: None,
             merge_at: None,
         };
@@ -829,6 +905,10 @@ impl<P: LocalStorageProvider> Journal<P> {
         // has that number.
         let result = created.map(|pair| {
             self.pairs.insert(header.number, pair);
+            self.data_end = BLOCK_U64;
+            self.hint_end = BLOCK_U64;
+            self.data_grown = BLOCK_U64;
+            self.hint_grown = BLOCK_U64;
         });
         self.publish_regions(Vec::new());
         result
@@ -1056,8 +1136,11 @@ impl<P: LocalStorageProvider> Journal<P> {
     }
 
     /// Every structure on disk as a [`LayoutRegion`]: the metainfo copies,
-    /// the header copies of each pair, and the hint record and entry of each
-    /// position.
+    /// the header copies of each pair, the hint record and entry of each
+    /// position, and what the open reads of everything else
+    /// ([`Layout::DEAD`]): the hint record and entry header of each record
+    /// no position names any more, and the active hint file past its last
+    /// record.
     #[must_use]
     pub fn regions(&self) -> Vec<LayoutRegion> {
         let mut regions = meta_regions(&self.dir, META_NAME).to_vec();
@@ -1068,6 +1151,27 @@ impl<P: LocalStorageProvider> Journal<P> {
             let layout = self.layout_of(*position, at);
             regions.push(layout.record);
             regions.push(layout.entry);
+        }
+        for (file, dead) in &self.keydir.dead {
+            let hint = format!("{}/{}", self.dir, hint_name(*file));
+            let data = format!("{}/{}", self.dir, data_name(*file));
+            for &(hint_at, offset) in dead {
+                regions.extend(dead_regions(&hint, &data, hint_at, offset));
+            }
+        }
+        // Past the active pair's last hint record, up to the zeros grown
+        // ahead: the open reads them while no next pair fences this one,
+        // and refuses an unreadable sector there.
+        if let Some(active) = self.pairs.keys().next_back()
+            && self.hint_grown > self.hint_end
+        {
+            regions.push(LayoutRegion {
+                path: format!("{}/{}", self.dir, hint_name(*active)),
+                bytes: self.hint_end..self.hint_grown,
+                kind: Layout::DEAD,
+                stripe: None,
+                shard: None,
+            });
         }
         regions
     }
@@ -1089,26 +1193,41 @@ impl<P: LocalStorageProvider> Journal<P> {
     }
 
     /// Publish the regions with those of a batch about to be written.
-    fn publish_in_flight(&self, located: &[Located]) {
+    ///
+    /// They stay published until the commit lands in memory: a commit that
+    /// fails may still leave the batch durable for the next open to judge.
+    fn publish_in_flight(&mut self, located: &[Located]) {
         if self.layout.is_none() {
             return;
         }
-        let in_flight = located
+        self.unsettled = located
             .iter()
-            .filter(|at| at.ident.kind == Kind::Put)
-            .flat_map(|at| {
-                let layout = self.layout_of(at.ident.position, at);
-                [layout.record, layout.entry]
+            .flat_map(|at| match at.ident.kind {
+                Kind::Put => {
+                    let layout = self.layout_of(at.ident.position, at);
+                    [layout.record, layout.entry]
+                }
+                Kind::Clear => dead_regions(
+                    &format!("{}/{}", self.dir, hint_name(at.file)),
+                    &format!("{}/{}", self.dir, data_name(at.file)),
+                    at.hint_at,
+                    at.offset,
+                ),
             })
             .collect();
-        self.publish_regions(in_flight);
+        self.publish_regions(Vec::new());
     }
 
-    /// Publish [`Journal::regions`] and `in_flight`, in the layout shard.
+    /// Publish [`Journal::regions`], the batch not settled in memory, and
+    /// `in_flight`, in the layout shard.
     fn publish_regions(&self, in_flight: Vec<LayoutRegion>) {
         if let Some(layout) = &self.layout {
             layout.publish(&self.provider, &self.dir, || {
-                self.regions().into_iter().chain(in_flight).collect()
+                self.regions()
+                    .into_iter()
+                    .chain(self.unsettled.iter().cloned())
+                    .chain(in_flight)
+                    .collect()
             });
         }
     }
@@ -1302,6 +1421,9 @@ impl<P: LocalStorageProvider> Journal<P> {
         let result = self
             .commit_inner(batch, (floor, entry_bytes, release), &mut issued)
             .await;
+        if result.is_ok() {
+            self.unsettled.clear();
+        }
         self.publish_regions(Vec::new());
         match result {
             Ok(()) => {
@@ -1392,6 +1514,7 @@ impl<P: LocalStorageProvider> Journal<P> {
         let dead: Vec<u64> = self.pairs.range(..first).map(|(n, _)| *n).collect();
         for number in &dead {
             self.pairs.remove(number);
+            self.keydir.forget(*number);
             delete_pair(&self.provider, &self.dir, *number).await?;
         }
         Ok(())
@@ -1410,12 +1533,12 @@ impl<P: LocalStorageProvider> Journal<P> {
             prev_hint_end: self.hint_end,
         };
         self.start_pair(&header).await?;
-        pair::trim(&self.pairs[&active], self.data_end, self.hint_end).await?;
-        self.data_end = BLOCK_U64;
-        self.hint_end = BLOCK_U64;
-        self.data_grown = BLOCK_U64;
-        self.hint_grown = BLOCK_U64;
-        Ok(())
+        pair::trim(
+            &self.pairs[&active],
+            header.prev_data_end,
+            header.prev_hint_end,
+        )
+        .await
     }
 
     /// Write the entries of a batch, durable, then its hint records,

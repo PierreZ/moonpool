@@ -310,7 +310,15 @@ land on bytes no layout names, so a store in a shard always opens with
 `open_published`: `Journal::publish_layout(Some(..))` after a plain `open`
 comes too late for the pair that open started. Before its scan, an open is
 covered by the layout the previous instance published, which the simulator
-keeps across a crash.
+keeps across a crash. What the open reads besides the live positions is
+published as `Layout::DEAD` with no stripe: the hint record and entry header
+of each record no position names any more (an overwritten put, a clear, a
+put below the floor), kept until merge deletes its pair, and the active hint
+file past its last record (during an open, the last pair's, until the new
+pair fences it). Only a journal that publishes its layout keeps the dead
+records in memory. The open refuses a record whose hint and entry
+header are both damaged, live or not. A batch that a failed commit may have
+left durable stays published until the next open.
 
 The crash loops in `tests/support/mod.rs` commit random batches, merge and
 scrub with random budgets, cut the writer off mid-commit, mid-merge or
