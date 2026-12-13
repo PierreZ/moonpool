@@ -24,7 +24,7 @@
 //!
 //! | Fault | Config Field | Default | Real-World Scenario |
 //! |-------|--------------|---------|---------------------|
-//! | Read EIO | `read_eio_probability` | 0% | A latent sector error: the sector stays unreadable until written |
+//! | Read EIO | `read_eio_probability` | 0% | A latent sector error: its 4 KiB page stays unreadable until written |
 //! | Write EIO | `write_eio_probability` | 0% | The device refusing a write |
 //! | Read corruption | `read_corruption_probability` | 0% | ECC failures, DRAM bit flips, media degradation |
 //! | Write corruption | `write_corruption_probability` | 0% | Bad sectors, controller bugs |
@@ -121,7 +121,8 @@ pub enum StorageFault {
     /// `write_corruption_probability`).
     Corruption,
     /// Read `EIO` (`read_eio_probability`): a latent sector error, which
-    /// stays until the sector is written and so destroys durable bytes.
+    /// stays until the sector is written and so destroys durable bytes:
+    /// every read of the 4 KiB page that holds it fails.
     ReadEio,
     /// Write `EIO` (`write_eio_probability`): the write fails and nothing
     /// lands; no durable byte changes.
