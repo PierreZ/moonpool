@@ -7,8 +7,8 @@ use std::net::IpAddr;
 
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_journal::{
-    Batch, COPY_FLIP, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, Merge,
-    OpenError, ReadError, Recovery, Scrub, ScrubError, State,
+    Batch, COPY_FLIP, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId,
+    LayoutShard, Merge, OpenError, ReadError, Recovery, Scrub, ScrubError, State,
 };
 use moonpool_sim::{SimStorageProvider, SimWorld, StorageConfiguration, WritebackErrorReporting};
 
@@ -1853,5 +1853,184 @@ fn damage_read_through_eio_is_seen_again_by_the_next_open() {
             }
         }
         assert!(damaged_runs > 0, "no seed read damage through EIO");
+    });
+}
+
+/// The simulator's provider, watching that every file the journal creates
+/// (the meta file, under its temporary name, and each pair file) already
+/// has its first block published: a simulator may rot both copies of a
+/// structure it does not know.
+#[derive(Clone)]
+struct Watched {
+    inner: SimStorageProvider,
+    /// The regions last published, and every pair file created before its
+    /// header region was among them.
+    seen: std::sync::Arc<std::sync::Mutex<(Vec<moonpool_core::LayoutRegion>, Vec<String>)>>,
+}
+
+impl Watched {
+    fn unpublished(&self) -> Vec<String> {
+        self.seen.lock().expect("Mutex poisoned").1.clone()
+    }
+}
+
+impl moonpool_core::LocalStorageProvider for Watched {
+    type File = <SimStorageProvider as moonpool_core::LocalStorageProvider>::File;
+
+    async fn open(&self, path: &str, options: OpenOptions) -> std::io::Result<Self::File> {
+        let journal_file = path.starts_with(&format!("{DIR}/"));
+        if journal_file && !StorageProvider::exists(&self.inner, path).await? {
+            let mut seen = self.seen.lock().expect("Mutex poisoned");
+            let known = seen
+                .0
+                .iter()
+                .any(|region| region.path == path && region.bytes.start == 0);
+            if !known {
+                seen.1.push(path.to_string());
+            }
+        }
+        StorageProvider::open(&self.inner, path, options).await
+    }
+
+    async fn exists(&self, path: &str) -> std::io::Result<bool> {
+        StorageProvider::exists(&self.inner, path).await
+    }
+
+    async fn delete(&self, path: &str) -> std::io::Result<()> {
+        StorageProvider::delete(&self.inner, path).await
+    }
+
+    async fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        StorageProvider::rename(&self.inner, from, to).await
+    }
+
+    async fn create_dir_all(&self, path: &str) -> std::io::Result<()> {
+        StorageProvider::create_dir_all(&self.inner, path).await
+    }
+
+    async fn list_dir(&self, path: &str) -> std::io::Result<Vec<String>> {
+        StorageProvider::list_dir(&self.inner, path).await
+    }
+
+    async fn sync_dir(&self, path: &str) -> std::io::Result<()> {
+        StorageProvider::sync_dir(&self.inner, path).await
+    }
+
+    fn publish_store_layout(
+        &self,
+        store: &str,
+        regions: impl FnOnce() -> Vec<moonpool_core::LayoutRegion>,
+    ) {
+        let regions = regions();
+        self.seen
+            .lock()
+            .expect("Mutex poisoned")
+            .0
+            .clone_from(&regions);
+        StorageProvider::publish_store_layout(&self.inner, store, || regions);
+    }
+}
+
+/// Create, roll and reopen a journal published from the start, on
+/// `watched`; or published after `create` and after the open when `late`.
+async fn create_roll_reopen(sim: &mut SimWorld, watched: &Watched, late: bool) {
+    let provider = watched.clone();
+    let mut journal = run(sim, move |_| async move {
+        let journal = if late {
+            let mut journal = Journal::create(provider, DIR, JOURNAL, config(), b"born").await?;
+            journal.publish_layout(Some(LayoutShard::Whole("s".into())));
+            journal
+        } else {
+            Journal::create_published(
+                provider,
+                DIR,
+                JOURNAL,
+                config(),
+                b"born",
+                LayoutShard::Whole("s".into()),
+            )
+            .await?
+        };
+        Ok::<_, OpenError>(journal)
+    })
+    .await
+    .expect("create");
+    for version in 1..=40 {
+        let mut batch = Batch::new();
+        batch.put(
+            version,
+            id(version, version),
+            payload(version, version, 3000),
+        );
+        journal = run(sim, move |_| async move {
+            journal.commit(batch).await.map(|()| journal)
+        })
+        .await
+        .expect("commit");
+    }
+    assert!(journal.pairs().len() > 1, "the log rolled");
+    drop(journal);
+    let provider = watched.clone();
+    let (journal, _) = run(sim, move |_| async move {
+        let opened = if late {
+            Journal::open(provider, DIR, JOURNAL, config()).await?
+        } else {
+            Journal::open_published(
+                provider,
+                DIR,
+                JOURNAL,
+                config(),
+                LayoutShard::Whole("s".into()),
+            )
+            .await?
+        };
+        let (mut journal, recovery) = opened.expect("a journal is there");
+        if late {
+            journal.publish_layout(Some(LayoutShard::Whole("s".into())));
+        }
+        Ok::<_, OpenError>((journal, recovery))
+    })
+    .await
+    .expect("reopen");
+    assert!(journal.pairs().len() > 2, "the open started a pair");
+}
+
+/// A journal published from its creation publishes the header regions of
+/// every pair before the pair is written: the first pair, each roll, and
+/// the pair each open starts. Published after `open`, the pair the open
+/// started was written while the simulator did not know its headers.
+#[test]
+fn every_new_pair_is_published_before_its_first_write() {
+    runtime().block_on(async {
+        let watch = |sim: &SimWorld| Watched {
+            inner: sim.storage_provider(ip()),
+            seen: std::sync::Arc::default(),
+        };
+        let mut sim = sim(11);
+        let watched = watch(&sim);
+        create_roll_reopen(&mut sim, &watched, false).await;
+        assert_eq!(watched.unpublished(), Vec::<String>::new());
+
+        let mut sim = self::sim(11);
+        let late = watch(&sim);
+        create_roll_reopen(&mut sim, &late, true).await;
+        // Published late: the meta file, the first pair and the pair of the
+        // open were written unknown; the rolls in between were published.
+        let unpublished = late.unpublished();
+        let opened = unpublished
+            .last()
+            .and_then(|path| path.strip_prefix("wal/"))
+            .and_then(|name| name.split('.').next())
+            .expect("the open's pair is the last");
+        assert_eq!(
+            unpublished,
+            vec![
+                "wal/meta.tmp".to_string(),
+                "wal/00000000000000000001.data".to_string(),
+                "wal/00000000000000000001.hint".to_string(),
+                format!("wal/{opened}.data"),
+                format!("wal/{opened}.hint"),
+            ]
+        );
     });
 }

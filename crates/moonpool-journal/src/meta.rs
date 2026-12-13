@@ -20,7 +20,7 @@ use crate::io::{block_buf, read_blocks, read_from_device, write_blocks, write_bl
 use crate::{JournalId, OpenError};
 
 pub(crate) const META_NAME: &str = "meta";
-const META_TMP: &str = "meta.tmp";
+pub(crate) const META_TMP: &str = "meta.tmp";
 
 /// Which copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
