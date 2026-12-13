@@ -32,7 +32,7 @@ fn drive_on<F: Future>(sim: &mut SimWorld, future: F) -> F::Output {
 
 /// A crash profile that makes the fault-coordinate path observable: the first
 /// dirty sector is lost only when its surviving name has weight in the focus.
-fn masked_rename_sim(seed: u64, dir_loss_probability: f64) -> SimWorld {
+fn focused_rename_sim(seed: u64, dir_loss_probability: f64) -> SimWorld {
     let mut config = StorageConfiguration::fast_local();
     config.unsynced_dir_entry_loss_probability = dir_loss_probability;
     config.clean_crash_probability = 0.0;
@@ -509,10 +509,10 @@ fn rename_durability_needs_the_directory_sync() {
 }
 
 /// When a crash rolls a rename back, the original name must govern that
-/// crash's fault mask and reports, and later I/O through the recovered file.
+/// crash's fault focus and reports, and later I/O through the recovered file.
 #[test]
 fn rolled_back_rename_restores_the_original_fault_coordinate() {
-    let mut sim = masked_rename_sim(17, 1.0);
+    let mut sim = focused_rename_sim(17, 1.0);
     make_unsynced_rename(&mut sim);
     sim.simulate_crash_for_process(test_ip(), true);
 
@@ -541,7 +541,7 @@ fn rolled_back_rename_restores_the_original_fault_coordinate() {
             .open("a-original", OpenOptions::read_write())
             .await
             .expect("reopen recovered file");
-        let error = file.write_at(0, b"later").await.expect_err("masked EIO");
+        let error = file.write_at(0, b"later").await.expect_err("injected EIO");
         assert_eq!(error.raw_os_error(), Some(5), "an injected failure is EIO");
     });
 }
@@ -552,7 +552,7 @@ fn rolled_back_rename_restores_the_original_fault_coordinate() {
 fn a_crash_keeps_exactly_one_name_of_an_unsynced_rename() {
     let (mut kept, mut lost) = (false, false);
     for seed in 0..64_u64 {
-        let mut sim = masked_rename_sim(seed, 0.5);
+        let mut sim = focused_rename_sim(seed, 0.5);
         make_unsynced_rename(&mut sim);
         sim.simulate_crash_for_process(test_ip(), true);
         let provider = sim.storage_provider(test_ip());
@@ -577,7 +577,7 @@ fn a_crash_keeps_exactly_one_name_of_an_unsynced_rename() {
 #[test]
 fn a_sync_of_the_source_directory_commits_a_cross_directory_rename() {
     for seed in 0..32_u64 {
-        let mut sim = masked_rename_sim(seed, 1.0);
+        let mut sim = focused_rename_sim(seed, 1.0);
         let provider = sim.storage_provider(test_ip());
         drive_on(&mut sim, async move {
             provider.create_dir_all("src").await.expect("src");
