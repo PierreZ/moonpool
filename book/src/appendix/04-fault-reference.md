@@ -92,7 +92,9 @@ A crash (any `RebootKind::Crash`, `CrashAndWipe`, `crash_self`, or a disk crash 
 | `fail_disk_for_process(ip)` | `SimWorld` | Permanent disk failure. `is_disk_failed(ip)` queries. |
 | `set_disk_capacity(ip, Option<DiskCapacity>)`, `disk_capacity(ip)`, `disk_space(ip)` | `SimWorld`, `FaultContext` | A disk size limit: growth past it fails with `ENOSPC` (`StorageFaultKind::DiskFull`, a `storage_write_fault` with `write_kind = "full"`). Recovery mode lifts it. |
 | `set_storage_eligibility_mask(mask)` | `SimWorld` | Gate the random families by `(path, sector)`. |
-| `set_storage_exemption(Option<StorageExemption>)`, `is_process_file_exempt(ip, path)` | `SimWorld` | Paths that take no storage fault of any family (`SimulationBuilder::storage_exempt`). |
+| `set_storage_immune(ips)` | `SimWorld` | Machines no storage fault may touch. The runner installs the machines of every group whose `.only(..)` leaves out `Kind::Damage`. |
+| `corrupt_process_file_bytes_gated(ip, path, bytes)` | `SimWorld` | Owner-scoped byte range corruption, asked of the fault engine first. Returns whether the bytes changed. |
+| `install_shard_book(&[IpAddr])` | `SimWorld` | A shard book and fault engine for a hand-driven world. |
 | `set_fault_focus(focus)`, `clear_fault_focus()`, `publish_layout(..)` | `SimWorld` | Weight the random families by byte range or `LayoutRegion`. |
 | `draw_replicated_faults(config, localities)` | `SimWorld` | Draw a `FaultPattern` for a replicated group. |
 | `take_storage_fault_records()` | `SimWorld` | Drain `StorageFaultRecord { path, kind, .. }` entries. |
@@ -112,7 +114,7 @@ A crash (any `RebootKind::Crash`, `CrashAndWipe`, `crash_self`, or a disk crash 
 
 The stripe key comes from `LayoutRegion::stripe` (the journal uses the entry position), so one pattern hits the same position on every replica.
 
-A process wiped and not yet healed (in the `WipeLedger`) counts as damage in its domain for every record, so the patterns never damage a second copy while a wiped replica is still empty. An attrition wipe drawn while another domain of the group holds damage becomes a crash. A process still lost at shutdown is recorded as a `replica_still_lost` sim fault.
+A wiped process that no `shard!` call lists again counts as damage in its domain for every record, so the patterns never damage a second copy while a wiped replica is still empty. An attrition wipe drawn while another domain of the group holds damage becomes a crash. A process still lost at shutdown is recorded as a `replica_still_lost` sim fault.
 
 ## Process Faults
 
@@ -126,10 +128,21 @@ A process wiped and not yet healed (in the `WipeLedger`) counts as damage in its
 | Random victim | `FaultContext::reboot_random(kind)`, `reboot_tagged(..)` | One random eligible process. |
 | Domain reboot | `FaultContext::reboot_machine(..)`, `reboot_domain(..)`; `AttritionScope::{PerMachine, PerZone, PerDatacenter}` | Every process of the domain at once. |
 | Self crash | `SimContext::crash_self(kind, Option<Duration>)`, `SimContext::self_crash() -> SelfCrash` | A process kills itself one scheduler tick from now, at an exact point of its protocol. No randomness is drawn. Only a process may call it. |
-| Outage | `Chaos::Outage` | Every process of the named groups loses power at one instant. A workload can hold it with `OutageVeto`. |
-| Hint | `hint!("label")` in library code | The seed's first admitting attrition regime may reboot the process at that moment. A workload can budget it with `HintVeto::new(\|ip, label\| bool).publish(state)` under `HINT_VETO_KEY`. The veto also guards a per-process regime's timed reboots, asked with `TIMED_REBOOT_LABEL`. |
+| Outage | `Chaos::Outage` | Every process of the named groups loses power at one instant, except the victims the fault engine refuses. |
+| Hint | `hint!("label")` in library code | The seed's first attrition regime may reboot the process at that moment, as the fault engine allows. |
 
-Reboots are bounded by `max_dead` per injector pool. A harness's `KillPolicy` (under `KILL_POLICY_KEY`) is asked before every kill and wipe of the `FaultContext`: `Allow`, `KeepDisk` (a wipe runs as a crash) or `Restart` (no crash). It is FoundationDB's `canKillProcesses`. The restart runs the process factory again: a fresh instance, the same IP, the same disk unless wiped.
+Every process fault but a graceful reboot and a self-crash asks the fault engine, FoundationDB's `canKillProcesses`. The engine refuses a fault that would leave a shard with fewer copies than its `Keep` needs:
+
+| Fault | Refused |
+|-------|---------|
+| Wipe | Runs as a crash. |
+| Crash | Runs as a kill that keeps the page cache (`RebootKind::KillKeepCache`): no crash physics. |
+| Hold-down (`FaultContext::crash`) | Runs as a restart in place. |
+| `crash_for`, outage victim, hint | No crash. |
+
+A process whose group's `.only(..)` leaves out `Kind::Reboot` takes none of them. A self-crash is recorded, never refused. Storage faults ask the same engine: a refused storage fault does not land, and its random draw still happens. Network faults are not judged. See [Shards and the Fault Engine](../part3-building/33-aimed-faults.md).
+
+The restart runs the process factory again: a fresh instance, the same IP, the same disk unless wiped.
 
 ## CPU and Gray Failures
 

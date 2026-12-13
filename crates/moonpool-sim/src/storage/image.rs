@@ -904,6 +904,12 @@ impl FileImage {
         self.damaged.iter_ones().collect()
     }
 
+    /// Whether any sector holds a write not synced.
+    #[must_use]
+    pub fn has_dirty(&self) -> bool {
+        self.dirty.any_in(0..self.dirty.len() as u64)
+    }
+
     /// Whether any sector is [damaged](Self::damaged_sectors).
     #[must_use]
     pub fn has_damage(&self) -> bool {

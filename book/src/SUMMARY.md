@@ -55,7 +55,7 @@
   - [Correlated Outages and Self-Crashes](./part3-building/30-outages.md)
   - [Network Faults](./part3-building/10-network-faults.md)
   - [Storage Faults](./part3-building/11-storage-faults.md)
-  - [Aiming Storage Faults](./part3-building/33-aimed-faults.md)
+  - [Shards and the Fault Engine](./part3-building/33-aimed-faults.md)
   - [CPU Time and Gray Failures](./part3-building/26-cpu-and-gray-failure.md)
   - [Custom Fault Injectors](./part3-building/31-custom-faults.md)
 - [Assertions: Finding Bugs](./part3-building/12-assertions.md)

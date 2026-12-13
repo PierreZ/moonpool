@@ -30,9 +30,62 @@ use async_trait::async_trait;
 use moonpool_core::TimeProvider;
 
 use super::fault_injector::{FaultContext, FaultInjector};
-use super::process::AttritionVictims;
 use crate::sim::{Slowness, sim_random_bool, sim_random_f64, sim_random_range};
 use crate::{SimulationResult, assert_reachable};
+
+/// Which server processes a gray failure may slow.
+///
+/// The filter narrows the draw to one process group (a `.processes()` /
+/// `.cluster()` registration, named after its process type) or to processes
+/// carrying one tag. It never consumes randomness of its own: a filter that
+/// excludes nothing leaves every seed's draw schedule as it was.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum GrayVictims {
+    /// Every server process is eligible (the default).
+    #[default]
+    Any,
+    /// Only processes registered in the named group — see
+    /// [`SimulationBuilder::processes`](super::builder::SimulationBuilder::processes).
+    Group(String),
+    /// Only processes tagged `key=value` — see
+    /// [`SimulationBuilder::tags`](super::builder::SimulationBuilder::tags).
+    Tagged {
+        /// The tag key.
+        key: String,
+        /// The tag value.
+        value: String,
+    },
+}
+
+impl GrayVictims {
+    /// Restrict the gray failure to the process group named `group`.
+    #[must_use]
+    pub fn group(group: impl Into<String>) -> Self {
+        Self::Group(group.into())
+    }
+
+    /// Restrict the gray failure to processes tagged `key=value`.
+    #[must_use]
+    pub fn tagged(key: impl Into<String>, value: impl Into<String>) -> Self {
+        Self::Tagged {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+
+    /// Whether `ip` may be slowed under this filter.
+    #[must_use]
+    pub fn admits(&self, ip: std::net::IpAddr, info: &super::fault_injector::ProcessInfo) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Group(group) => info.membership.group_for(ip).as_deref() == Some(group.as_str()),
+            Self::Tagged { key, value } => info
+                .membership
+                .tags_for(ip)
+                .is_some_and(|tags| tags.matches(key, value)),
+        }
+    }
+}
 
 /// Which kinds of slowness a gray failure applies (the swarm mask).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +117,7 @@ impl GrayKinds {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GrayFailure {
     /// Which processes may be slowed (as for attrition).
-    pub victims: AttritionVictims,
+    pub victims: GrayVictims,
     /// The budget: at most this many machines are slow at the same time.
     /// Keep it at the number of machines the system tolerates losing (`f`).
     pub max_slow: usize,
@@ -88,7 +141,7 @@ impl GrayFailure {
     #[must_use]
     pub fn new(max_slow: usize) -> Self {
         Self {
-            victims: AttritionVictims::Any,
+            victims: GrayVictims::Any,
             max_slow,
             window: 0.3..=1.0,
             cpu: 10..=1000,
@@ -100,13 +153,13 @@ impl GrayFailure {
 
     /// The same regime, restricted to the processes `victims` admits.
     #[must_use]
-    pub fn victims(self, victims: AttritionVictims) -> Self {
+    pub fn victims(self, victims: GrayVictims) -> Self {
         Self { victims, ..self }
     }
 
     /// Why this regime cannot run, if it cannot.
     pub(crate) fn invalid(&self, registered: &[&str]) -> Option<String> {
-        if let AttritionVictims::Group(group) = &self.victims
+        if let GrayVictims::Group(group) = &self.victims
             && !registered.contains(&group.as_str())
         {
             return Some(format!(
@@ -401,7 +454,7 @@ mod tests {
             ..GrayFailure::new(1)
         };
         assert!(bad_factor.invalid(&[]).is_some());
-        let unknown_group = GrayFailure::new(1).victims(crate::AttritionVictims::group("acceptor"));
+        let unknown_group = GrayFailure::new(1).victims(crate::GrayVictims::group("acceptor"));
         assert!(unknown_group.invalid(&["matchmaker"]).is_some());
         assert!(unknown_group.invalid(&["acceptor"]).is_none());
     }

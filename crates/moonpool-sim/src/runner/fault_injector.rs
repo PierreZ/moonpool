@@ -73,17 +73,16 @@ use async_trait::async_trait;
 use moonpool_core::TimeProvider;
 
 use crate::SimulationResult;
+use crate::engine::Fault;
 use crate::locality::DomainLevel;
 use crate::providers::{SimRandomProvider, SimTimeProvider};
 use crate::runner::groups::GroupRegistry;
-use crate::runner::kill_policy::{KillAsk, KillPolicy, KillVerdict};
 use crate::runner::locality::MachineRegistry;
 use crate::runner::membership::Membership;
-use crate::runner::process::{AttritionScope, AttritionVictims, RebootKind};
-use crate::runner::shard::{Downgrade, Requirements, ShardBook, Shards};
-use crate::runner::wipe::{WipeHeal, WipeLedger};
+use crate::runner::process::{AttritionScope, RebootKind};
+use crate::runner::shard::{ShardBook, Shards};
 use crate::sim::{ProcessKillKind, SimWorld};
-use crate::{assert_always, assert_reachable, assert_sometimes_each};
+use crate::{assert_reachable, assert_sometimes_each};
 
 /// Process-related state for fault injection targeting.
 pub struct ProcessInfo {
@@ -210,21 +209,8 @@ impl FaultContext {
     pub fn partition(&self, a: &str, b: &str) -> SimulationResult<()> {
         let a_ip = parse_ip(a)?;
         let b_ip = parse_ip(b)?;
-        if let Some((book, requirements)) = self.gate_requirements() {
-            let dead = self.dead_set();
-            let cut = self.cut();
-            if book.config().judges_progress()
-                && !super::shard::pure(|| {
-                    super::shard::split_ok(&requirements, &dead, &[a_ip], &[b_ip], &cut)
-                })
-            {
-                assert_reachable!("shard gate: a scripted partition is refused");
-                book.count(Downgrade::PartitionRefused);
-                return Ok(());
-            }
-            book.note_fault(a_ip);
-            book.note_fault(b_ip);
-        }
+        // The fault engine does not judge the network: a partition is a
+        // pause, never a loss of data.
         // Use a long duration — heal_partition is the expected way to undo
         self.sim.partition_pair(a_ip, b_ip, Duration::from_hours(1));
         self.sim.partition_pair(b_ip, a_ip, Duration::from_hours(1));
@@ -250,9 +236,9 @@ impl FaultContext {
     /// leaving every other process's file at that path alone (see
     /// [`SimWorld::corrupt_process_file_bytes`]). No randomness is drawn,
     /// and a later crash does not take the change for a lost synced write.
-    /// Damage to an exempt file (see
-    /// [`StorageExemption`](crate::storage::StorageExemption)) or past the
-    /// shard gate is not placed.
+    /// Damage on an immune machine (its group's
+    /// [`only`](crate::SimulationBuilder::only) leaves out damage) or that
+    /// the fault engine refuses is not placed.
     ///
     /// # Errors
     ///
@@ -274,8 +260,8 @@ impl FaultContext {
     /// Make reads and/or writes touching `sectors` of the file at `path` on
     /// `ip`'s disk fail with an I/O error, until
     /// [`clear_file_eio`](Self::clear_file_eio). Other processes' files at
-    /// that path are unaffected. An exempt file (see
-    /// [`StorageExemption`](crate::storage::StorageExemption)) is left
+    /// that path are unaffected. An immune machine (its group's
+    /// [`only`](crate::SimulationBuilder::only) leaves out damage) is left
     /// alone.
     ///
     /// # Errors
@@ -289,8 +275,8 @@ impl FaultContext {
         target: crate::storage::EioTarget,
     ) -> SimulationResult<()> {
         let ip = parse_ip(ip)?;
-        if self.sim.is_process_file_exempt(ip, path) {
-            crate::assert_reachable!("storage exemption: a scripted EIO is refused");
+        if self.sim.is_storage_immune(ip) {
+            crate::assert_reachable!("storage immunity: a scripted EIO is refused");
             return Ok(());
         }
         self.sim
@@ -487,8 +473,8 @@ impl FaultContext {
     /// wiping) its storage, then schedules the restart. The process runs no
     /// further application work during the recovery delay.
     ///
-    /// Either way the process counts as dead from this call on (so a second
-    /// reboot in the same tick sees it against `max_dead`), and a process that
+    /// Either way the process counts as dead from this call on (so the fault
+    /// engine judges a second fault in the same tick with it down), and a process that
     /// is already dead — its kill scheduled, its restart not yet run — is left
     /// alone: rebooting it again would schedule a second restart that kills
     /// and replaces the incarnation the first one boots. A held-down process
@@ -519,27 +505,6 @@ impl FaultContext {
         recovery_delay_range_ms: &std::ops::Range<usize>,
         grace_period_range_ms: &std::ops::Range<usize>,
     ) -> SimulationResult<()> {
-        self.reboot_healing(
-            ip,
-            kind,
-            recovery_delay_range_ms,
-            grace_period_range_ms,
-            WipeHeal::Signal,
-        )
-    }
-
-    /// [`reboot_with_delays`](Self::reboot_with_delays) for a regime whose
-    /// wipes heal under `heal`: a wipe it decides is recorded unhealed
-    /// until then, for the replicated fault patterns that read the
-    /// [`WipeLedger`].
-    pub(crate) fn reboot_healing(
-        &self,
-        ip: &str,
-        kind: RebootKind,
-        recovery_delay_range_ms: &std::ops::Range<usize>,
-        grace_period_range_ms: &std::ops::Range<usize>,
-        heal: WipeHeal,
-    ) -> SimulationResult<()> {
         let ip_addr = parse_ip(ip)?;
         if self.retired(ip_addr) {
             return Ok(());
@@ -549,8 +514,8 @@ impl FaultContext {
             tracing::debug!("Skipped reboot of already-dead process at IP {}", ip);
             return Ok(());
         }
-        let Some(kind) = self.gate_reboot(ip_addr, kind, false) else {
-            return self.restart(ip);
+        let Some(kind) = self.admit_reboot(ip_addr, kind) else {
+            return Ok(());
         };
 
         match kind {
@@ -582,16 +547,6 @@ impl FaultContext {
             RebootKind::Crash | RebootKind::CrashAndWipe | RebootKind::KillKeepCache => {
                 assert_reachable!("reboot: crash path");
                 self.mark_dead(ip_addr);
-                if kind == RebootKind::CrashAndWipe {
-                    // Unhealed from the decision, like dead: a wipe budget
-                    // checked before the kill runs must already count it.
-                    if let Some(ledger) = WipeLedger::of(&self.state) {
-                        ledger.record_wipe(ip_addr, heal);
-                    }
-                    if let Some(book) = ShardBook::of(&self.state) {
-                        book.note_wipe(ip_addr);
-                    }
-                }
                 let delay_ms = crate::sim::sim_random_range(recovery_delay_range_ms.clone()) as u64;
                 let cause = match kind {
                     RebootKind::CrashAndWipe => ProcessKillKind::CrashAndWipe,
@@ -638,14 +593,23 @@ impl FaultContext {
         if self.retired(ip_addr) {
             return Ok(());
         }
-        let Some(kind) = self.gate_reboot(ip_addr, RebootKind::Crash, true) else {
+        // Down with no time to come back: every copy the machine holds is
+        // lost until the restart, so the engine judges a stop. A refused
+        // stop becomes a restart in place, which loses nothing. A group
+        // whose configuration leaves out reboots takes neither, and a
+        // machine already stopped or being wiped stays as it is.
+        if let Err(refusal) = self.sim.admit_fault(&Fault::Stop(ip_addr)) {
+            if !matches!(refusal, crate::engine::Refusal::Rule { .. }) {
+                tracing::debug!(%refusal, "hold-down refused");
+                return Ok(());
+            }
+            assert_reachable!("fault engine: a hold-down becomes a restart in place");
+            tracing::debug!(%refusal, "hold-down refused");
             return self.restart(ip);
-        };
+        }
+        let kind = RebootKind::Crash;
         assert_reachable!("crash: hold-down path");
         self.mark_dead(ip_addr);
-        if let Some(book) = ShardBook::of(&self.state) {
-            book.note_held(ip_addr);
-        }
         // A hold-down starts a new generation: a restart still pending from
         // an earlier reboot, or the kill of a grace period, must not end it.
         let generation = self.sim.advance_process_generation(ip_addr);
@@ -675,8 +639,8 @@ impl FaultContext {
     }
 
     /// [`crash_for`](Self::crash_for), answering whether the crash was
-    /// scheduled: the shard gate spares a victim whose loss would stop a
-    /// shard's progress.
+    /// scheduled: the fault engine spares a victim whose crash the rule
+    /// does not allow.
     pub(crate) fn crash_for_gated(&self, ip: &str, down: Duration) -> SimulationResult<bool> {
         let ip_addr = parse_ip(ip)?;
         if self.retired(ip_addr) {
@@ -686,16 +650,12 @@ impl FaultContext {
             assert_reachable!("crash_for: target already dead, skipped");
             return Ok(false);
         }
-        let Some(kind) = self.ask_kill_policy(ip_addr, RebootKind::Crash, false) else {
+        if let Err(refusal) = self.sim.admit_fault(&Fault::Reboot(ip_addr)) {
+            assert_reachable!("fault engine: a timed crash spares its victim");
+            tracing::debug!(%refusal, "timed crash refused");
             return Ok(false);
-        };
-        let Some(kind) = self.gate_crash(ip_addr, kind, false) else {
-            assert_reachable!("shard gate: a timed crash spares its victim");
-            if let Some(book) = ShardBook::of(&self.state) {
-                book.count(Downgrade::CrashSpared);
-            }
-            return Ok(false);
-        };
+        }
+        let kind = RebootKind::Crash;
         self.mark_dead(ip_addr);
         self.sim.schedule_event(
             crate::sim::Event::ProcessForceKill {
@@ -710,183 +670,52 @@ impl FaultContext {
         Ok(true)
     }
 
-    /// The run's shard book and the shards its gate covers, if any.
-    fn gate_requirements(&self) -> Option<(ShardBook, Requirements)> {
-        let book = ShardBook::of(&self.state)?;
-        let requirements = book.requirements();
-        (!requirements.is_empty()).then_some((book, requirements))
-    }
-
-    /// The processes dead now.
-    fn dead_set(&self) -> std::collections::BTreeSet<std::net::IpAddr> {
-        self.process_info
-            .dead
-            .lock()
-            .expect("Mutex poisoned: prior task panicked")
-            .clone()
-    }
-
-    /// Whether `a` cannot reach `b` now, in either direction.
-    fn cut(&self) -> impl Fn(std::net::IpAddr, std::net::IpAddr) -> bool + '_ {
-        |a, b| self.sim.is_partitioned(a, b) || self.sim.is_partitioned(b, a)
-    }
-
-    /// The replicas whose copies count as lost now: wiped and not healed,
-    /// on a failed disk, or, under `durable_only`, held down with no
-    /// scheduled restart.
-    fn not_intact(
-        &self,
-        book: &ShardBook,
-        requirements: &Requirements,
-    ) -> std::collections::BTreeSet<std::net::IpAddr> {
-        let mut out = book.wiped();
-        if !book.config().judges_progress() {
-            let dead = self.dead_set();
-            out.extend(book.held().into_iter().filter(|ip| dead.contains(ip)));
+    /// The fault engine's judgement of a reboot of `ip` of `kind`: the kind
+    /// to run. A wipe the rule refuses becomes a crash, and a crash the
+    /// rule refuses (its unsynced writes would cost a copy the shard cannot
+    /// lose) becomes a kill that keeps the page cache. A graceful reboot
+    /// and a kill that keeps the page cache lose nothing: the engine counts
+    /// them as a pause, with no judgement of the rule. A machine whose
+    /// group leaves out reboots, or that the engine knows down, takes none
+    /// of them: `None`. Draws nothing.
+    fn admit_reboot(&self, ip: std::net::IpAddr, kind: RebootKind) -> Option<RebootKind> {
+        if !self.sim.fault_kind_allowed(ip, crate::engine::Kind::Reboot) {
+            assert_reachable!("fault engine: a group takes no reboot");
+            return None;
         }
-        for (_, replications) in requirements {
-            for replication in replications {
-                for replica in replication
-                    .replicas
-                    .iter()
-                    .chain(&replication.durable.replicas())
-                {
-                    if let Some(ip) = super::shard::replica_ip(replica)
-                        && self.sim.is_disk_failed(ip)
-                    {
-                        out.insert(ip);
-                    }
-                }
-            }
+        // A machine the engine knows down (a self-crash whose kill has not
+        // landed yet, a stop) takes no reboot of any kind: its restart
+        // would bring a stopped machine back.
+        if !self.sim.fault_machine_up(ip) {
+            tracing::debug!(%ip, "reboot of a machine that is not up skipped");
+            return None;
         }
-        out
-    }
-
-    /// The shard gate for a reboot of `ip` of `kind`: the kind to run, or
-    /// `None` for a clean restart in place instead (see the
-    /// [`shard`](super::shard) module).
-    fn gate_reboot(
-        &self,
-        ip: std::net::IpAddr,
-        kind: RebootKind,
-        held: bool,
-    ) -> Option<RebootKind> {
-        let kind = self.ask_kill_policy(ip, kind, held)?;
-        let kind = self.gate_crash(ip, kind, held);
-        if kind.is_none() {
-            assert_reachable!("shard gate: a kill becomes a clean restart");
-            if let Some(book) = ShardBook::of(&self.state) {
-                book.count(Downgrade::KillToRestart);
-            }
-        }
-        kind
-    }
-
-    /// The harness's [`KillPolicy`] on a fault of `kind` on `ip`: the kind
-    /// to run, or `None` when the policy keeps `ip` up (see the
-    /// [`kill_policy`](super::kill_policy) module). `held` is a crash with
-    /// no scheduled restart. Draws nothing.
-    fn ask_kill_policy(
-        &self,
-        ip: std::net::IpAddr,
-        kind: RebootKind,
-        held: bool,
-    ) -> Option<RebootKind> {
-        let Some(policy) = KillPolicy::of(&self.state) else {
-            return Some(kind);
-        };
-        let mut dead = self.dead_set();
-        dead.remove(&ip);
-        let wiped = WipeLedger::unhealed(&self.state)
-            .into_iter()
-            .filter(|wiped| *wiped != ip)
-            .collect();
-        let ask = KillAsk {
-            victim: ip,
-            kind,
-            held,
-            dead,
-            wiped,
-        };
-        match policy.judge(&self.state, &ask) {
-            KillVerdict::KeepDisk if kind == RebootKind::CrashAndWipe => {
-                assert_reachable!("kill policy: a wipe keeps its disk");
-                Some(RebootKind::Crash)
-            }
-            KillVerdict::Allow | KillVerdict::KeepDisk => Some(kind),
-            KillVerdict::Restart => {
-                assert_reachable!("kill policy: a kill becomes a restart");
-                None
-            }
-        }
-    }
-
-    /// The gate's judgement of `kind` on `ip`: a wipe that would cost a
-    /// shard its data becomes a crash, a crash whose dirty sectors could
-    /// cost a stripe keeps the page cache, and `None` when taking `ip` down
-    /// would stop a shard's progress, or, under `durable_only`, when a
-    /// hold-down (`held`) would cost a shard its data. Draws nothing.
-    fn gate_crash(&self, ip: std::net::IpAddr, kind: RebootKind, held: bool) -> Option<RebootKind> {
-        let Some((book, requirements)) = self.gate_requirements() else {
-            return Some(kind);
-        };
-        let verdict = super::shard::pure(|| {
-            let mut kind = kind;
-            let not_intact = self.not_intact(&book, &requirements);
-            if held
-                && !book.config().judges_progress()
-                && !super::shard::lose_ok(&requirements, &not_intact, &book.losses(), &[ip])
-            {
-                assert_reachable!(
-                    "shard gate: a hold-down that would cost a shard its data restarts"
-                );
-                return None;
-            }
-            if kind == RebootKind::CrashAndWipe {
-                // Also per stripe: a copy damaged elsewhere leaves fewer
-                // clean ones than intact replicas.
-                if !super::shard::lose_ok(&requirements, &not_intact, &book.losses(), &[ip])
-                    || !self.sim.replica_loss_allowed(ip)
-                {
-                    assert_reachable!("shard gate: a wipe becomes a crash");
-                    book.count(Downgrade::WipeToCrash);
+        let mut kind = kind;
+        if kind == RebootKind::CrashAndWipe {
+            match self.sim.admit_fault(&Fault::Wipe(ip)) {
+                Ok(()) => return Some(kind),
+                Err(refusal) => {
+                    assert_reachable!("fault engine: a wipe becomes a crash");
+                    tracing::debug!(%refusal, "wipe refused");
                     kind = RebootKind::Crash;
                 }
             }
-            let dead = self.dead_set();
-            let cut = self.cut();
-            if book.config().judges_progress()
-                && !super::shard::down_ok(&requirements, &dead, &[ip], &cut)
-            {
-                return None;
-            }
-            if kind == RebootKind::Crash && self.sim.crash_endangers_shards(ip) {
-                assert_reachable!("shard gate: a crash keeps the page cache");
-                book.count(Downgrade::CrashToKeepCache);
-                kind = RebootKind::KillKeepCache;
-            }
-            Some(kind)
-        });
-        if verdict.is_some() {
-            book.note_fault(ip);
         }
-        // Until it lands, the next victim is judged as if this crash tore
-        // its dirty whole copies (a domain reboot judges one process at a
-        // time).
-        if verdict == Some(RebootKind::Crash) {
-            book.note_pending_crash(ip);
+        if kind == RebootKind::Crash
+            && let Err(refusal) = self.sim.admit_fault(&Fault::Reboot(ip))
+        {
+            assert_reachable!("fault engine: a crash keeps the page cache");
+            tracing::debug!(%refusal, "crash refused");
+            kind = RebootKind::KillKeepCache;
         }
-        verdict
+        Some(kind)
     }
 
     /// The run's shards, read-only: the book of every declaration, its
     /// counts, and the disks' ground truth (see [`Shards`]).
     #[must_use]
     pub fn shards(&self) -> Shards {
-        Shards::new(
-            ShardBook::of(&self.state).unwrap_or_default(),
-            self.sim.downgrade(),
-        )
+        Shards::new(ShardBook::of(&self.state).unwrap_or_default())
     }
 
     /// Explicitly restart a process, typically one held down by
@@ -915,9 +744,6 @@ impl FaultContext {
             return Ok(());
         }
         assert_reachable!("restart: explicit restart path");
-        if let Some(book) = ShardBook::of(&self.state) {
-            book.clear_held(ip_addr);
-        }
         self.sim
             .schedule_process_restart(ip_addr, Duration::from_nanos(1));
         tracing::info!("Explicitly restarting process at IP {}", ip);
@@ -1073,35 +899,25 @@ pub trait FaultInjector: Send + Sync + 'static {
 
 /// Built-in fault injector that randomly reboots server processes.
 ///
-/// Active only during the chaos phase. Respects `max_dead` to limit the
-/// number of simultaneously dead processes **among its victim pool**: with
-/// [`AttritionVictims::Any`] that is every process, so the budget is
-/// cluster-wide; with a group or tag filter it is that pool alone, so two
-/// injectors with different pools budget independently. The reboot type is
-/// chosen by weighted probability from the
-/// [`Attrition`](super::process::Attrition) config.
+/// Active only during the chaos phase. The reboot type is chosen by
+/// weighted probability from the [`Attrition`](super::process::Attrition)
+/// config; the fault engine judges each reboot (see
+/// [`shard`](super::shard)): a wipe it refuses becomes a crash, and a crash
+/// it refuses keeps the page cache.
 pub(crate) struct AttritionInjector {
     config: super::process::Attrition,
-    /// `attrition`, or `attrition[group=…]` / `attrition[tag=k=v]` for a
-    /// filtered injector, so a report tells the campaign's injectors apart.
-    name: String,
 }
 
 impl AttritionInjector {
     /// Create a new attrition injector from the given configuration.
     pub(crate) fn new(config: super::process::Attrition) -> Self {
-        let name = match &config.victims {
-            AttritionVictims::Any => "attrition".to_string(),
-            AttritionVictims::Group(group) => format!("attrition[group={group}]"),
-            AttritionVictims::Tagged { key, value } => format!("attrition[tag={key}={value}]"),
-        };
-        Self { config, name }
+        Self { config }
     }
 
-    /// How many of `ips` are currently dead: the injector's `max_dead` budget
-    /// is spent against its own victim pool.
-    fn dead_among(ctx: &FaultContext, ips: &[&String]) -> usize {
-        ips.iter().filter(|ip| ctx.is_dead(ip)).count()
+    /// Whether this regime reboots at all: a regime whose reboot kinds all
+    /// weigh zero is the never-reboot regime.
+    fn reboots(&self) -> bool {
+        self.config.prob_graceful + self.config.prob_crash + self.config.prob_wipe > 0.0
     }
 
     /// Draw a reboot kind by weighted probability and record coverage.
@@ -1109,47 +925,6 @@ impl AttritionInjector {
         let rand_val = f64::from(crate::sim::sim_random_range(0..10000)) / 10000.0;
         let kind = self.config.choose_kind(rand_val);
         assert_sometimes_each!("attrition_reboot_kind", [("kind", kind as i64)]);
-        kind
-    }
-
-    /// `kind`, or [`RebootKind::Crash`] when it is a wipe of `victims`
-    /// that would pass the regime's [`WipeBudget`](super::wipe::WipeBudget)
-    /// over the victim pool `eligible`: the pool's unhealed processes other
-    /// than the victims (re-wiping an unhealed process loses nothing more),
-    /// plus the victims, must stay within `max_unhealed`. Called after the
-    /// kind is drawn; draws nothing, and without a budget returns `kind`
-    /// unread.
-    fn within_wipe_budget(
-        &self,
-        ctx: &FaultContext,
-        kind: RebootKind,
-        eligible: &[&String],
-        victims: &[&String],
-    ) -> RebootKind {
-        let Some(budget) = self.config.wipe_budget else {
-            return kind;
-        };
-        if kind != RebootKind::CrashAndWipe {
-            return kind;
-        }
-        let others: Vec<&String> = eligible
-            .iter()
-            .copied()
-            .filter(|ip| !victims.contains(ip))
-            .collect();
-        let unhealed = WipeLedger::of(ctx.state()).map_or(0, |ledger| {
-            ledger.unhealed_among(&others, ctx.sim.current_time())
-        });
-        if unhealed + victims.len() > budget.max_unhealed {
-            assert_reachable!("attrition: wipe budget downgrades a wipe to a crash");
-            tracing::info!(
-                unhealed,
-                victims = victims.len(),
-                max_unhealed = budget.max_unhealed,
-                "attrition: wipe budget spent, crashing instead of wiping"
-            );
-            return RebootKind::Crash;
-        }
         kind
     }
 
@@ -1161,64 +936,22 @@ impl AttritionInjector {
         )
     }
 
-    /// Whether the victim filter admits `ip`; an unparsable IP is never
-    /// eligible.
-    pub(crate) fn admits(&self, ctx: &FaultContext, ip: &str) -> bool {
-        ip.parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| self.config.victims.admits(ip, &ctx.process_info))
-    }
-
-    /// The processes among `ips` the victim filter admits.
-    ///
-    /// With [`AttritionVictims::Any`] this is `ips` itself, so the draw over
-    /// it is the same draw an unfiltered campaign makes: the filter consumes
-    /// no randomness and, when it excludes nothing, shifts no seed.
-    fn eligible<'i>(&self, ctx: &FaultContext, ips: &'i [String]) -> Vec<&'i String> {
-        ips.iter().filter(|ip| self.admits(ctx, ip)).collect()
-    }
-
-    /// Record and guard the filter contract for one chosen victim.
-    fn check_victim(&self, ctx: &FaultContext, ip: &str) {
-        assert_always!(
-            self.admits(ctx, ip),
-            "attrition: victim admitted by the victim filter",
-            { "ip" => ip, "victims" => format!("{:?}", self.config.victims) }
-        );
-        if self.config.victims != AttritionVictims::Any {
-            assert_reachable!("attrition: victim filter narrowed the pool");
-        }
+    /// Record a chosen victim for coverage.
+    fn note_victim(ctx: &FaultContext, ip: &str) {
         if ip.parse().is_ok_and(|ip| ctx.membership().was_spawned(ip)) {
             assert_reachable!("deployment: attrition picks a process spawned mid-run");
         }
     }
 
     /// Reboot `ip` at its own [hint](moonpool_buggify::hint), under this
-    /// regime: within the `max_dead` budget of the eligible pool, with a
-    /// kind and delays drawn as for a timed reboot, except that a graceful
-    /// kind becomes [`RebootKind::Crash`]. Returns whether the
-    /// reboot was scheduled. The hinting process alone is rebooted, whatever
-    /// the regime's failure scope. `permit` is asked last, once the reboot
-    /// fits the budget, and draws nothing: a refusal leaves the process
-    /// alive.
-    pub(crate) fn reboot_on_hint(
-        &self,
-        ctx: &FaultContext,
-        ip: &str,
-        permit: impl FnOnce() -> bool,
-    ) -> SimulationResult<bool> {
-        if ctx.is_dead(ip) {
+    /// regime: with a kind and delays drawn as for a timed reboot, except
+    /// that a graceful kind becomes [`RebootKind::Crash`]. Returns whether
+    /// the reboot was scheduled. The hinting process alone is rebooted,
+    /// whatever the regime's failure scope.
+    pub(crate) fn reboot_on_hint(&self, ctx: &FaultContext, ip: &str) -> SimulationResult<bool> {
+        if ctx.is_dead(ip) || !self.reboots() {
             return Ok(false);
         }
-        let ips = ctx.process_ips();
-        let eligible = self.eligible(ctx, &ips);
-        if Self::dead_among(ctx, &eligible) >= self.config.max_dead {
-            assert_reachable!("attrition: max_dead limit refuses a reboot hint");
-            return Ok(false);
-        }
-        if !permit() {
-            return Ok(false);
-        }
-        let ip_string = ip.to_string();
         // A hint names a moment, and the hinting task never resumes: a
         // graceful reboot would let the other tasks drain and then force-kill
         // with no crash physics, so the moment would get no crash. A hint
@@ -1230,15 +963,12 @@ impl AttritionInjector {
             }
             kind => kind,
         };
-        let kind = self.within_wipe_budget(ctx, kind, &eligible, &[&ip_string]);
-        self.check_victim(ctx, ip);
+        Self::note_victim(ctx, ip);
         self.reboot(ctx, ip, kind)?;
         Ok(true)
     }
 
-    /// Reboot `ip` with this regime's delays, recording a wipe as healing
-    /// under the regime's [`WipeBudget`](super::wipe::WipeBudget) (by a
-    /// signal without one).
+    /// Reboot `ip` with this regime's delays.
     ///
     /// A drawn wipe that would put a replicated fault pattern past its
     /// tolerance, because another domain of the victim's group already
@@ -1260,179 +990,37 @@ impl AttritionInjector {
             kind
         };
         let (recovery_range, grace_range) = self.delay_ranges();
-        let heal = self
-            .config
-            .wipe_budget
-            .map_or(WipeHeal::Signal, |budget| budget.heal);
-        ctx.reboot_healing(ip, kind, &recovery_range, &grace_range, heal)
+        ctx.reboot_with_delays(ip, kind, &recovery_range, &grace_range)
     }
 
-    /// Reboot a single random live eligible process, respecting the
-    /// `max_dead` budget over the whole eligible pool.
+    /// Reboot a single random live process.
     fn inject_process(&self, ctx: &FaultContext) -> SimulationResult<()> {
-        let ips = ctx.process_ips();
-        let eligible = self.eligible(ctx, &ips);
-        if Self::dead_among(ctx, &eligible) >= self.config.max_dead {
-            assert_reachable!("attrition: max_dead limit enforced");
-            return Ok(());
-        }
         // Only a live process can be killed: drawing a dead one would schedule
         // a second restart for it.
-        let live: Vec<&String> = eligible
-            .iter()
-            .copied()
+        let live: Vec<String> = ctx
+            .process_ips()
+            .into_iter()
             .filter(|ip| !ctx.is_dead(ip))
             .collect();
         if live.is_empty() {
-            assert_reachable!("attrition: no eligible victim");
+            assert_reachable!("attrition: no live victim");
             return Ok(());
         }
-        if self.edge_round(ctx, &live)? {
-            return Ok(());
-        }
-        let drawn = self.choose_kind();
-        let idx = Self::draw_victim(ctx, &live);
-        let ip = live[idx].clone();
-        // Judged once the victim is drawn, so the draw order is unchanged.
-        let kind = self.within_wipe_budget(ctx, drawn, &eligible, &[&ip]);
+        let kind = self.choose_kind();
+        let idx = crate::sim::sim_random_range(0..live.len());
+        let ip = &live[idx];
         assert_sometimes_each!(
             "attrition_process_targeted",
             [("process_idx", i64::try_from(idx).unwrap_or(i64::MAX))]
         );
-        // The harness's budget (`HintVeto`) covers a timed reboot as it
-        // covers a hint's: it lands at any instant, inside a commit too.
-        if !super::hint::veto_permits(ctx, &ip, super::hint::TIMED_REBOOT_LABEL) {
-            assert_reachable!("attrition: the harness's veto refuses a timed reboot");
-            return Ok(());
-        }
-        self.check_victim(ctx, &ip);
-        self.reboot(ctx, &ip, kind)
+        Self::note_victim(ctx, ip);
+        self.reboot(ctx, ip, kind)
     }
 
-    /// The index of the victim among `live`: uniform, or, under an active
-    /// [aim](super::shard::ShardFaults::aim), weighted toward the replicas
-    /// of moving shards. One draw either way.
-    fn draw_victim(ctx: &FaultContext, live: &[&String]) -> usize {
-        let aimed = Self::aim(ctx).filter(|(_, aimed)| {
-            live.iter()
-                .any(|ip| ip.parse().is_ok_and(|ip| aimed.contains(&ip)))
-        });
-        let Some((factor, aimed)) = aimed else {
-            return crate::sim::sim_random_range(0..live.len());
-        };
-        let weights: Vec<f64> = live
-            .iter()
-            .map(|ip| {
-                if ip.parse().is_ok_and(|ip| aimed.contains(&ip)) {
-                    factor
-                } else {
-                    1.0
-                }
-            })
-            .collect();
-        let total: f64 = weights.iter().sum();
-        let mut point = crate::sim::sim_random_f64() * total;
-        let mut idx = live.len() - 1;
-        for (at, weight) in weights.iter().enumerate() {
-            if point < *weight {
-                idx = at;
-                break;
-            }
-            point -= weight;
-        }
-        if weights[idx] > 1.0
-            && let Some(book) = ShardBook::of(ctx.state())
-        {
-            assert_reachable!("shard aim: attrition strikes a moving shard");
-            book.count_aimed();
-        }
-        idx
-    }
-
-    /// The active aim: its factor and the processes it points at, when an
-    /// aim is configured and an active site's move is in flight.
-    fn aim(ctx: &FaultContext) -> Option<(f64, std::collections::BTreeSet<std::net::IpAddr>)> {
-        let book = ShardBook::of(ctx.state())?;
-        let aim = book.config().aim_config()?;
-        let aimed = book.aimed();
-        (!aimed.is_empty()).then_some((aim.factor(), aimed))
-    }
-
-    /// An [edge](super::shard::ShardFaults::edge) round, when the edge
-    /// draw says so: pick a shard with a live eligible replica outside one
-    /// of its minimal sets, and take down every live eligible replica
-    /// outside that set. Returns whether the round was an edge round.
-    fn edge_round(&self, ctx: &FaultContext, live: &[&String]) -> SimulationResult<bool> {
-        let Some(book) = ShardBook::of(ctx.state()) else {
-            return Ok(false);
-        };
-        let edge = book.config().edge_fraction();
-        if edge <= 0.0 || !crate::sim::sim_random_bool(edge) {
-            return Ok(false);
-        }
-        let live_ips: Vec<std::net::IpAddr> =
-            live.iter().filter_map(|ip| ip.parse().ok()).collect();
-        let dead = ctx.dead_set();
-        let mut candidates: Vec<(Vec<std::net::IpAddr>, Vec<Vec<std::net::IpAddr>>)> = Vec::new();
-        for (_, replications) in book.requirements() {
-            let need = moonpool_buggify::shard::Need::All(
-                replications
-                    .iter()
-                    .map(|replication| replication.progress.clone())
-                    .collect(),
-            );
-            let up = |replica: &moonpool_buggify::shard::Replica| {
-                super::shard::replica_ip(replica).is_none_or(|ip| !dead.contains(&ip))
-            };
-            let sets: Vec<Vec<std::net::IpAddr>> = need
-                .minimal_sets(&up)
-                .iter()
-                .map(|set| set.iter().filter_map(super::shard::replica_ip).collect())
-                .collect();
-            let replicas: Vec<std::net::IpAddr> = replications
-                .iter()
-                .flat_map(|replication| {
-                    replication
-                        .replicas
-                        .iter()
-                        .chain(&replication.progress.replicas())
-                        .filter_map(super::shard::replica_ip)
-                        .collect::<Vec<_>>()
-                })
-                .filter(|ip| live_ips.contains(ip))
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            if sets
-                .iter()
-                .any(|set| replicas.iter().any(|ip| !set.contains(ip)))
-            {
-                candidates.push((replicas, sets));
-            }
-        }
-        if candidates.is_empty() {
-            assert_reachable!("shard edge: no shard is above its minimum");
-            return Ok(false);
-        }
-        let (replicas, sets) = &candidates[crate::sim::sim_random_range(0..candidates.len())];
-        let set = &sets[crate::sim::sim_random_range(0..sets.len())];
-        let kind = self.choose_kind();
-        for ip in replicas.iter().filter(|ip| !set.contains(ip)) {
-            let ip = ip.to_string();
-            self.check_victim(ctx, &ip);
-            self.reboot(ctx, &ip, kind)?;
-        }
-        assert_reachable!("shard edge: a shard is pushed to its minimum");
-        book.count_edge();
-        Ok(true)
-    }
-
-    /// Reboot every live eligible process in a random failure domain
-    /// *together*, only if the group fits within the `max_dead` budget over
-    /// the eligible pool. A no-op when no locality topology is configured
-    /// (`domains` empty). Domains holding no live eligible process are never
-    /// drawn, so neither the victim filter nor earlier kills can make a round
-    /// silently pick an empty group.
+    /// Reboot every live process in a random failure domain *together*. A
+    /// no-op when no locality topology is configured (`domains` empty).
+    /// Domains holding no live process are never drawn, so earlier kills
+    /// cannot make a round silently pick an empty group.
     fn inject_domain(
         &self,
         ctx: &FaultContext,
@@ -1440,16 +1028,11 @@ impl AttritionInjector {
         domains: &[String],
     ) -> SimulationResult<()> {
         let domain_ips = |domain: &String| -> Vec<String> {
-            let all: Vec<String> = ctx
-                .machine_registry()
+            ctx.machine_registry()
                 .ips_in_domain(level, domain)
                 .into_iter()
                 .map(|ip| ip.to_string())
-                .collect();
-            self.eligible(ctx, &all)
-                .into_iter()
                 .filter(|ip| !ctx.is_dead(ip))
-                .cloned()
                 .collect()
         };
         let domains: Vec<&String> = domains
@@ -1461,22 +1044,15 @@ impl AttritionInjector {
         }
         let di = crate::sim::sim_random_range(0..domains.len());
         let ips = domain_ips(domains[di]);
-        // Whole-group gate: reboot the group atomically only if all of its
-        // processes fit within the remaining budget of the eligible pool.
-        let pool = ctx.process_ips();
-        let eligible = self.eligible(ctx, &pool);
-        if Self::dead_among(ctx, &eligible) + ips.len() > self.config.max_dead {
-            assert_reachable!("attrition: max_dead limit enforced (group)");
-            return Ok(());
-        }
-        let victims: Vec<&String> = ips.iter().collect();
-        let kind = self.within_wipe_budget(ctx, self.choose_kind(), &eligible, &victims);
+        let kind = self.choose_kind();
         assert_sometimes_each!(
             "attrition_domain_targeted",
             [("group_size", i64::try_from(ips.len()).unwrap_or(i64::MAX))]
         );
+        // One at a time: the engine applies each admitted fault before it
+        // judges the next, so the group is judged all together.
         for ip in &ips {
-            self.check_victim(ctx, ip);
+            Self::note_victim(ctx, ip);
             self.reboot(ctx, ip, kind)?;
         }
         Ok(())
@@ -1485,8 +1061,8 @@ impl AttritionInjector {
 
 #[async_trait]
 impl FaultInjector for AttritionInjector {
-    fn name(&self) -> &str {
-        &self.name
+    fn name(&self) -> &'static str {
+        "attrition"
     }
 
     fn hint_regime(&self) -> Option<super::process::Attrition> {
@@ -1494,25 +1070,21 @@ impl FaultInjector for AttritionInjector {
     }
 
     async fn inject(&mut self, ctx: &FaultContext) -> SimulationResult<()> {
+        if !self.reboots() {
+            assert_reachable!("attrition: the never-reboot regime");
+        }
         while !ctx.chaos_shutdown().is_cancelled() {
-            // Random delay between reboot attempts (1-5 seconds), shorter
-            // by the aim's factor while it points at a move.
+            // Random delay between reboot attempts (1-5 seconds).
             let delay = Duration::from_millis(
                 u64::try_from(crate::sim::sim_random_range(1000..5000))
                     .expect("delay_ms is non-negative"),
             );
-            let delay = match Self::aim(ctx) {
-                Some((factor, _)) if self.config.scope == AttritionScope::PerProcess => {
-                    delay.div_f64(factor).max(Duration::from_millis(1))
-                }
-                _ => delay,
-            };
             ctx.sleep(delay).await?;
             if ctx.chaos_shutdown().is_cancelled() {
                 break;
             }
 
-            if ctx.process_ips().is_empty() {
+            if ctx.process_ips().is_empty() || !self.reboots() {
                 continue;
             }
 

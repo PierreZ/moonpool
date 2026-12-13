@@ -276,12 +276,6 @@ impl SimWorld {
         self.inner.write().storage.set_shard_book(book);
     }
 
-    /// Install the run's wipe ledger: a replicated fault pattern counts a
-    /// process wiped and not yet healed as a domain holding damage.
-    pub(crate) fn set_wipe_ledger(&self, ledger: Option<crate::runner::wipe::WipeLedger>) {
-        self.inner.write().storage.set_wipe_ledger(ledger);
-    }
-
     /// The wiped, unhealed processes a non-spared replicated fault pattern
     /// covers now: the domains it counts as damaged for their lost disk.
     pub(crate) fn lost_in_replicated_groups(&self) -> std::collections::BTreeSet<IpAddr> {
@@ -296,18 +290,34 @@ impl SimWorld {
         self.inner.read().storage.wipe_keeps_tolerance(victim)
     }
 
-    /// Whether `ip`'s copy of `(shard, stripe)` is clean on its disk (failed
-    /// disks and damaged sectors; wipes are the book's).
-    pub(crate) fn shard_copy_intact(&self, ip: IpAddr, shard: &str, stripe: Option<u64>) -> bool {
-        self.inner
-            .read()
-            .storage
-            .shard_copy_intact(ip, shard, stripe)
+    /// Judge `fault` with the fault engine on the disks as they are now,
+    /// and apply it to the engine when the rule allows it. Without a shard
+    /// book every fault is allowed. Draws no randomness.
+    pub(crate) fn admit_fault(
+        &self,
+        fault: &crate::engine::Fault,
+    ) -> Result<(), crate::engine::Refusal> {
+        self.inner.read().storage.admit_fault(fault)
     }
 
-    /// Whether a crash of `ip` now could break a shard's `durable` need.
-    pub(crate) fn crash_endangers_shards(&self, ip: IpAddr) -> bool {
-        self.inner.read().storage.crash_endangers_shards(ip)
+    /// Whether the fault engine knows `ip` up. Draws no randomness.
+    pub(crate) fn fault_machine_up(&self, ip: IpAddr) -> bool {
+        self.inner.read().storage.fault_machine_up(ip)
+    }
+
+    /// Whether the group of `ip` allows faults of `kind`. Draws no
+    /// randomness.
+    pub(crate) fn fault_kind_allowed(&self, ip: IpAddr, kind: crate::engine::Kind) -> bool {
+        self.inner.read().storage.fault_kind_allowed(ip, kind)
+    }
+
+    /// Record `fault` in the fault engine with no judgement: a fault the
+    /// code caused itself. The copies are read off the disks first, so the
+    /// copies a crash tears count as they are now.
+    pub(crate) fn record_fault(&self, fault: &crate::engine::Fault) {
+        let inner = self.inner.read();
+        inner.storage.refresh_shards();
+        inner.storage.record_fault(fault);
     }
 
     /// Fail `ip`'s disk outright: every read, write, sync, or `set_len` issued
@@ -336,28 +346,28 @@ impl SimWorld {
         self.storage_transition(|inner| ((), inner.storage.wipe_process(ip)));
     }
 
-    /// Install the paths no storage fault may touch, replacing any installed
-    /// before (see [`StorageExemption`](crate::storage::StorageExemption));
-    /// `None` removes it. Draws no randomness.
+    /// Install the machines no storage fault may touch: the machines of a
+    /// group whose [`only`](crate::SimulationBuilder::only) leaves out
+    /// damage. Replaces the set installed before. Draws no randomness.
     ///
     /// # Panics
     ///
     /// Panics if the simulation lock is poisoned by a prior task panic.
     #[instrument(level = "debug", skip_all)]
-    pub fn set_storage_exemption(&self, exemption: Option<crate::storage::StorageExemption>) {
-        self.inner.write().storage.set_exemption(exemption);
+    pub fn set_storage_immune(&self, ips: std::collections::BTreeSet<IpAddr>) {
+        self.inner.write().storage.set_immune(ips);
     }
 
-    /// Whether `ip`'s file at `path` is exempt from every storage fault
-    /// (see [`StorageExemption`](crate::storage::StorageExemption)). A
-    /// missing file is not. Draws no randomness.
+    /// Whether no storage fault may touch `ip`'s disk (see
+    /// [`set_storage_immune`](Self::set_storage_immune)). Draws no
+    /// randomness.
     ///
     /// # Panics
     ///
     /// Panics if the simulation lock is poisoned by a prior task panic.
     #[must_use]
-    pub fn is_process_file_exempt(&self, ip: IpAddr, path: &str) -> bool {
-        self.inner.read().storage.owner_file_exempt(ip, path)
+    pub fn is_storage_immune(&self, ip: IpAddr) -> bool {
+        self.inner.read().storage.machine_immune(ip)
     }
 
     /// Install the eligibility mask consulted before any random fault damages
@@ -571,11 +581,10 @@ impl SimWorld {
     }
 
     /// [`corrupt_process_file_bytes`](Self::corrupt_process_file_bytes),
-    /// asked of the storage exemption and the shard gate first: damage to an
-    /// exempt file (see [`StorageExemption`](crate::storage::StorageExemption))
-    /// is not placed, nor damage that would cost a declared shard its
-    /// `durable` need (counted as
-    /// [`Downgrade::DamageRefused`](crate::Downgrade::DamageRefused)).
+    /// asked of the fault engine first: damage to an immune machine (see
+    /// [`set_storage_immune`](Self::set_storage_immune)) is not placed, nor
+    /// damage that the engine refuses (a copy of a shard whose rule does
+    /// not allow its loss now).
     /// Returns whether the bytes changed. Draws no randomness.
     ///
     /// # Errors
@@ -593,83 +602,16 @@ impl SimWorld {
         bytes: std::ops::Range<u64>,
     ) -> Result<bool, StorageError> {
         let mut inner = self.inner.write();
-        if inner.storage.owner_file_exempt(ip, path) {
-            crate::assert_reachable!("storage exemption: scripted damage is refused");
+        if inner.storage.machine_immune(ip) {
+            crate::assert_reachable!("storage immunity: scripted damage is refused");
             return Ok(false);
         }
-        let allowed =
-            crate::runner::shard::pure(|| inner.storage.shard_damage_allowed(ip, path, &bytes));
-        if !allowed {
-            crate::assert_reachable!("shard gate: scripted damage is refused");
-            inner
-                .storage
-                .count_shard_downgrade(crate::runner::shard::Downgrade::DamageRefused);
+        if !inner.storage.shard_damage_allowed(ip, path, &bytes) {
+            crate::assert_reachable!("fault engine: scripted damage is refused");
             return Ok(false);
         }
         inner.storage.corrupt_bytes(ip, path, bytes)?;
         Ok(true)
-    }
-
-    /// Whether `ip` may lose every copy it holds and every shard keep its
-    /// `durable` need, per stripe on the copies left clean.
-    pub(crate) fn replica_loss_allowed(&self, ip: IpAddr) -> bool {
-        self.inner.read().storage.replica_loss_allowed(ip)
-    }
-
-    /// Say that `ip` loses every copy it holds, if the shard gate allows
-    /// it: the replica is then not intact until it heals, as after a
-    /// wipe. A harness calls this before it destroys a replica's data
-    /// itself (deletes its files, or damages them so that the format gives
-    /// the whole replica up), so the gate counts the loss. Returns whether
-    /// the loss is allowed; a refusal counts as
-    /// [`Downgrade::WipeToCrash`](crate::Downgrade::WipeToCrash). Draws no
-    /// randomness.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the simulation lock is poisoned by a prior task panic.
-    #[instrument(level = "debug", skip(self))]
-    pub fn lose_replica_gated(&self, ip: IpAddr) -> bool {
-        let inner = self.inner.read();
-        let allowed = crate::runner::shard::pure(|| inner.storage.replica_loss_allowed(ip));
-        if allowed {
-            inner.storage.note_shard_wipe(ip);
-        } else {
-            crate::assert_reachable!("shard gate: a replica loss is refused");
-            inner
-                .storage
-                .count_shard_downgrade(crate::runner::shard::Downgrade::WipeToCrash);
-        }
-        allowed
-    }
-
-    /// Count every copy `ip` holds lost, whatever the shard gate says: the
-    /// process found its data lost for good (a format that refuses a torn
-    /// store, say) after a fault the gate let land. The gate then keeps the
-    /// lost copies out of every shard's clean copies until the replica
-    /// heals ([`moonpool_buggify::shard::caught_up`]). Draws no randomness.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the simulation lock is poisoned by a prior task panic.
-    #[instrument(level = "debug", skip(self))]
-    pub fn lose_replica_past_gate(&self, ip: IpAddr) {
-        self.inner.read().storage.note_shard_wipe(ip);
-    }
-
-    /// Count `ip`'s copy of `shard` alone lost, whatever the shard gate
-    /// says: the process found that one shard's data lost for good (a torn
-    /// store it gives up while it keeps its other stores). The gate then
-    /// keeps that copy out of the shard's clean copies until it heals
-    /// ([`moonpool_buggify::shard::caught_up`]); the replica's copies of
-    /// other shards stay as they are. Draws no randomness.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the simulation lock is poisoned by a prior task panic.
-    #[instrument(level = "debug", skip(self))]
-    pub fn lose_shard_replica_past_gate(&self, ip: IpAddr, shard: &str) {
-        self.inner.read().storage.note_shard_loss(ip, shard);
     }
 
     /// A copy of the durable image of `ip`'s file at `path`: the bytes as of

@@ -285,9 +285,13 @@ impl World {
             if self.run[m] == Run::Up {
                 candidates.push(OFault::Reboot(m));
                 if !limited {
-                    candidates.push(OFault::Stop(m));
                     candidates.push(OFault::Wipe(m));
                 }
+            }
+            // A stop also holds down a machine that is down with a time to
+            // come back.
+            if !limited && matches!(self.run[m], Run::Up | Run::CrashDecided | Run::Down) {
+                candidates.push(OFault::Stop(m));
             }
             if !limited {
                 for (s, shard) in self.shards.iter().enumerate() {

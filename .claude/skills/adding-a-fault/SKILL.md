@@ -20,7 +20,7 @@ the others.
 |---|---|---|---|
 | network | `network/config.rs`: the chaos section of `NetworkConfiguration` with `default()`, `random_for_seed()`, `swarm_for_seed()` | `network/sim/engine.rs`, `delivery.rs`, `faults.rs` (+ `delay.rs`, `stream.rs`) | `NetworkFault` enum + `NetworkFaultMask` (a `u16` of bits: `Clog`, `Partition`, `BitFlip`, `RandomClose`, `ConnectFailure`, `ClockDrift`, `BuggifiedDelay`, `PairLatency`, `BlackHole`), set with `SimulationBuilder::network_fault_mask` |
 | storage | `storage/config.rs`: `StorageConfiguration` with `random_for_seed()`, `swarm_for_seed()` | `storage/sim/engine.rs`, `complete.rs`, `namespace.rs` | the swarm subset drawn per seed |
-| attrition | `runner/process.rs`: `Attrition` (eight fields) with `swarm_for_seed()`, `AttritionScope`, `AttritionVictims` | `runner/process_manager.rs` | `victims` scopes the draw and `max_dead` to a group or tag |
+| attrition | `runner/process.rs`: `Attrition` (six fields) with `swarm_for_seed()`, `AttritionScope` | `runner/fault_injector.rs` (`AttritionInjector`), `runner/process_manager.rs` | the fault engine (`engine.rs`, `runner/shard.rs`): every reboot, hold-down, wipe and storage fault asks it, per group `.faults(..)` and `.only(&[Kind])` |
 | knobs | `Chaos::BuggifyKnobs` perturbs enabled network and storage knobs to extremes | the config samplers | per-seed buggify activation |
 
 `ChaosMode::Random` enables the whole surface and randomizes intensities;
@@ -44,7 +44,15 @@ and the next "only bit flips".
    engine consult the mask before applying it. A fault that cannot be masked
    off breaks every consumer that needs a clean network for one axis.
 4. **Apply it in the engine** through scheduled events, never by mutating
-   another component's state; return effects and a `WakeBatch`.
+   another component's state; return effects and a `WakeBatch`. A storage
+   fault that can damage bytes a process published for a shard, lose a
+   directory entry, or fail a disk asks the fault engine first
+   (`StorageState::damage_allowed`, `entry_loss_allowed`,
+   `disk_failure_allowed` in `storage/sim/shards.rs`), and skips the immune
+   machines (a group whose `.only(..)` leaves out `Kind::Damage`). Draw the
+   coin **before** you ask, so the stream does not depend on the verdict. A
+   new process fault (reboot, stop, wipe) goes through
+   `SimWorld::admit_fault` the same way. Network faults are not judged.
 5. **Record it**: a `SimFaultEvent` variant with a `kind()` string in
    `chaos/fault_events.rs`, so it appears in the timeline as `sim_fault` and
    an invariant can correlate it.
@@ -57,7 +65,8 @@ and the next "only bit flips".
    that the fault fires and is observable, plus the canary. Then
    `cargo xtask sim run-all`.
 8. **Book**: `appendix/04-fault-reference.md`, and `part3-building/10-network-faults.md`
-   or `11-storage-faults.md` (`/update-the-book`).
+   or `11-storage-faults.md`, plus `33-aimed-faults.md` when the fault
+   meets the fault engine (`/update-the-book`).
 
 A fault must never make a run unwinnable: a queue that can hold no traffic or
 a partition that never heals is a defeat of eventual synchrony, not a fault.

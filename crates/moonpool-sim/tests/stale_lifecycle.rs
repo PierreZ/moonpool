@@ -142,6 +142,17 @@ fn a_pending_recovery_restart_does_not_end_a_hold_down() {
     assert_eq!(boots, 1, "the process stays down: no restart boots it");
 }
 
+/// A second hold-down of a process already held down leaves it down: the
+/// engine refuses the stop of a stopped machine, and nothing restarts it.
+#[test]
+fn a_second_hold_down_leaves_the_process_down() {
+    let boots = boots_after(vec![
+        (Duration::ZERO, Step::HoldDown),
+        (Duration::from_secs(1), Step::HoldDown),
+    ]);
+    assert_eq!(boots, 1, "the process stays down: no restart boots it");
+}
+
 /// An explicit restart after a crash reboot: the recovery restart of the
 /// reboot must not restart the healthy new boot in place.
 #[test]

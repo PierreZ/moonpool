@@ -239,8 +239,8 @@ pub enum SimFaultEvent {
     /// At the run's end, a wiped process of a group a replicated fault
     /// pattern covers is still unhealed: since its wipe, the pattern has
     /// counted its domain as damaged, and damage in the group landed only
-    /// there (at the default tolerance). A harness that never calls
-    /// `WipeLedger::heal` shows here.
+    /// there (at the default tolerance). Code that never declares the
+    /// rebuilt copy again with `shard!` shows here.
     ReplicaStillLost {
         /// IP of the wiped, unhealed process.
         ip: String,

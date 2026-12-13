@@ -21,7 +21,7 @@
 //! use std::time::Duration;
 //!
 //! use moonpool_sim::{
-//!     Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, SimulationBuilder,
+//!     Attrition, AttritionScope, Chaos, ChaosMode, SimulationBuilder,
 //! };
 //! use moonpool_sim_examples::journal::{Disk, JournalNode, JournalWorkload};
 //! use moonpool_sim_examples::support::finish_or_exit_on_failure;
@@ -32,7 +32,6 @@
 //!     .enable_chaos([
 //!         Chaos::Attrition {
 //!             config: Attrition {
-//!                 max_dead: 1,
 //!                 prob_graceful: 0.2,
 //!                 prob_crash: 0.8,
 //!                 // A wiped disk is data loss by definition: never wipe.
@@ -40,8 +39,6 @@
 //!                 recovery_delay_ms: None,
 //!                 grace_period_ms: None,
 //!                 scope: AttritionScope::PerProcess,
-//!                 victims: AttritionVictims::Any,
-//!                 wipe_budget: None,
 //!             },
 //!             mode: ChaosMode::Random,
 //!         },

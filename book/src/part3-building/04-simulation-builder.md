@@ -91,10 +91,11 @@ impl Invariant for SingleLeader {
 `enable_chaos` takes a list of surfaces, each with a `ChaosMode`. `Random` samples the full surface every seed. `Swarm` enables a random subset of its fault families per seed and turns the rest fully off.
 
 ```rust
-use moonpool_sim::{Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode};
+use moonpool_sim::{Attrition, AttritionScope, Chaos, ChaosMode, GroupFaults, Keep};
 
 SimulationBuilder::new()
     .processes(3, || Box::new(KvServer))
+    .faults(GroupFaults::Static(Keep::Majority))
     .workload(KvWorkload::new(200))
     .chaos_duration(Duration::from_secs(30))
     .enable_chaos([
@@ -102,15 +103,12 @@ SimulationBuilder::new()
         Chaos::Storage(ChaosMode::Swarm),
         Chaos::Attrition {
             config: Attrition {
-                max_dead: 1,
                 prob_graceful: 0.3,
                 prob_crash: 0.5,
                 prob_wipe: 0.2,
                 recovery_delay_ms: None,
                 grace_period_ms: None,
                 scope: AttritionScope::PerProcess,
-                victims: AttritionVictims::Any,
-                wipe_budget: None,
             },
             mode: ChaosMode::Swarm,
         },
@@ -119,7 +117,7 @@ SimulationBuilder::new()
     .run()?;
 ```
 
-`chaos_duration` opens the window in which new faults may be injected. When it closes, the runner cancels the injectors and enters recovery mode: every configuration-driven fault family switches off and held partitions heal. Damage already done stays done. The quiet tail between the cutoff and workload completion is where the system under test recovers, and [Chaos in Moonpool](./07-chaos.md) describes that lifecycle. Each `Chaos` variant has its own chapter:
+`.faults(..)` tells the fault engine what the last group must keep, so attrition and storage faults never cost more copies than the design survives. `chaos_duration` opens the window in which new faults may be injected. When it closes, the runner cancels the injectors and enters recovery mode: every configuration-driven fault family switches off and held partitions heal. Damage already done stays done. The quiet tail between the cutoff and workload completion is where the system under test recovers, and [Chaos in Moonpool](./07-chaos.md) describes that lifecycle. Each `Chaos` variant has its own chapter:
 
 | Variant | Covers | Chapter |
 |---|---|---|
@@ -141,7 +139,7 @@ SimulationBuilder::new()
 | `workload_factory(f)` | One fresh instance per seed and per explored timeline. | [Multiverse Exploration](../part5-building-on-top/01-exploration.md) |
 | `workloads(count, f)` | `WorkloadCount::Fixed(n)` or `Random(range)` fresh instances per seed, indexed. | [Writing a Workload](./03-writing-workload.md#one-instance-or-many) |
 | `processes(count, f)` | One process group; `usize` or `RangeInclusive<usize>` drawn per seed. Panics on a duplicate group name. | [Process Groups](./27-process-groups.md) |
-| `seed_plan(hook)` | One hook per seed sets a group's count, its attrition `max_dead`, whether its outages strike, and values in the run's state. | [Process Groups](./27-process-groups.md#one-draw-for-several-surfaces) |
+| `seed_plan(hook)` | One hook per seed sets a group's count, whether its outages strike, and values in the run's state. | [Process Groups](./27-process-groups.md#one-draw-for-several-surfaces) |
 | `cluster(config, f)` | One group laid out over `LocalityConfig` failure domains; the topology sets the count. | [Process Groups](./27-process-groups.md#cluster-failure-domains) |
 | `tags(dims)` | Round-robin tag dimensions over the last group. Returns `Result`. | [Process Groups](./27-process-groups.md#tags) |
 | `link_latency(config)` | Distance-dependent latency between `.cluster()` domains. | [Process Groups](./27-process-groups.md#cluster-failure-domains) |
@@ -149,8 +147,9 @@ SimulationBuilder::new()
 | `accept_backlog_capacity(n)` | Maximum unaccepted connections per listener. Must be positive. | [Network Faults](./10-network-faults.md#flow-control) |
 | `network_fault_mask(mask)` | Keep only these network families after per-seed sampling. Draws nothing. | [Swarm Testing](./28-swarm-testing.md) |
 | `storage_fault_mask(mask)` | The storage twin of `network_fault_mask`. | [Swarm Testing](./28-swarm-testing.md) |
-| `storage_exempt(predicate)` | Paths that take no storage fault of any family. Draws nothing. | [Aiming Storage Faults](./33-aimed-faults.md#exempt-paths) |
-| `replicated_storage_faults(config)` | Spread storage damage over a group's failure domains so no record is damaged everywhere. | [Aiming Storage Faults](./33-aimed-faults.md) |
+| `faults(GroupFaults)` | Who gives the last group's rule: `Random` (default), `Static(keep)` or `Dynamic` (the code, with `shard!`). Panics with no group before it. | [Shards and the Fault Engine](./33-aimed-faults.md#who-gives-the-rule) |
+| `only(&[Kind])` | The fault kinds (`Reboot`, `Stop`, `Wipe`, `Damage`) the engine may use on the last group. A group without `Damage` takes no storage fault. Panics with no group before it. | [Shards and the Fault Engine](./33-aimed-faults.md#who-gives-the-rule) |
+| `replicated_storage_faults(config)` | Spread storage damage over a group's failure domains so no record is damaged everywhere. | [Shards and the Fault Engine](./33-aimed-faults.md#aiming-within-the-rule) |
 | `trace_level(level)` | The tracing floor for the subscriber and timeline. `INFO` by default. | [Reproducing](./21-reproducing.md#turning-up-the-logging) |
 | `invariant(i)` | Register an `Invariant`, run after every step. | [Events and Invariants](./17-events-and-invariants.md) |
 | `invariant_fn(name, f)` | Closure invariant over `&dyn TraceQuery`. | [Events and Invariants](./17-events-and-invariants.md) |

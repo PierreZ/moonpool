@@ -42,6 +42,9 @@ pub(crate) struct ProcessEntry<P: ProviderBundle> {
     /// Failure-domain topology. When `Some`, it determines the process count
     /// (sampled per seed) and `count` is ignored.
     pub(crate) locality: Option<LocalityConfig>,
+    /// Who gives the group's rule, and the fault kinds it takes
+    /// ([`SimulationBuilder::faults`], [`SimulationBuilder::only`]).
+    pub(crate) faults: crate::runner::shard::GroupConfig,
 }
 
 impl<P: ProviderBundle> ProcessEntry<P> {
@@ -107,7 +110,7 @@ pub(super) enum TimelineCapture {
 /// |----------|---------|
 /// | The system under test | [`processes`](Self::processes), [`cluster`](Self::cluster), [`tags`](Self::tags) |
 /// | The test driver | [`workload_factory`](Self::workload_factory), [`workloads`](Self::workloads), [`workload`](Self::workload) |
-/// | Chaos | [`enable_chaos`](Self::enable_chaos), [`chaos_duration`](Self::chaos_duration), [`fault_factory`](Self::fault_factory), [`network_fault_mask`](Self::network_fault_mask), [`storage_fault_mask`](Self::storage_fault_mask), [`storage_exempt`](Self::storage_exempt), [`replicated_storage_faults`](Self::replicated_storage_faults), [`swarm_operations`](Self::swarm_operations) |
+/// | Chaos | [`enable_chaos`](Self::enable_chaos), [`chaos_duration`](Self::chaos_duration), [`fault_factory`](Self::fault_factory), [`network_fault_mask`](Self::network_fault_mask), [`storage_fault_mask`](Self::storage_fault_mask), [`faults`](Self::faults), [`only`](Self::only), [`replicated_storage_faults`](Self::replicated_storage_faults), [`swarm_operations`](Self::swarm_operations) |
 /// | Deployment shape | [`link_latency`](Self::link_latency), [`tcp_send_window_bytes`](Self::tcp_send_window_bytes), [`accept_backlog_capacity`](Self::accept_backlog_capacity), [`max_spawns`](Self::max_spawns) |
 /// | Checks and observation | [`invariant`](Self::invariant), [`invariant_fn`](Self::invariant_fn), [`trace_level`](Self::trace_level), [`capture_timeline`](Self::capture_timeline), [`metrics_factory`](Self::metrics_factory), [`metric`](Self::metric), [`check_determinism`](Self::check_determinism) |
 /// | Seeds and stopping | [`until_coverage_stable`](Self::until_coverage_stable), [`set_iterations`](Self::set_iterations), [`set_debug_seeds`](Self::set_debug_seeds), [`replay_timeline`](Self::replay_timeline), [`run_time_budget`](Self::run_time_budget), [`wall_clock_budget`](Self::wall_clock_budget), [`corpus_file`](Self::corpus_file), `enable_exploration` (feature `exploration`) |
@@ -119,8 +122,7 @@ pub struct SimulationBuilder<P: ProviderBundle = SimProviders> {
     /// Server-process groups in registration order; each gets its own IP range.
     pub(super) process_entries: Vec<ProcessEntry<P>>,
     /// Built-in attrition regimes, one injector each, with their per-seed
-    /// sampling mode. Several entries let each process group (or tag) carry
-    /// its own reboot regime and `max_dead` budget.
+    /// sampling mode.
     pub(super) attritions: Vec<(Attrition, ChaosMode)>,
     /// Correlated group outages, one injector each, with their per-seed
     /// sampling mode.
@@ -152,8 +154,6 @@ pub struct SimulationBuilder<P: ProviderBundle = SimProviders> {
     pub(super) network_fault_mask: crate::NetworkFaultMask,
     /// Storage fault families retained after the storage profile is sampled.
     pub(super) storage_fault_mask: crate::StorageFaultMask,
-    /// Paths no storage fault may touch, installed on every iteration's world.
-    pub(super) storage_exemption: Option<crate::storage::StorageExemption>,
     /// Distance-based link latency, applied to every iteration's network config.
     pub(super) link_latency: Option<crate::network::LinkLatencyConfig>,
     /// End-to-end byte window per stream direction, applied to every
@@ -206,7 +206,6 @@ pub struct SimulationBuilder<P: ProviderBundle = SimProviders> {
     pub(super) corpus_file: Option<std::path::PathBuf>,
     /// How many processes the workloads may spawn per run.
     pub(super) max_spawns: usize,
-    pub(super) shard_faults: crate::runner::shard::ShardFaults,
     /// The hook that draws each seed's plan ([`Self::seed_plan`]).
     pub(super) seed_plan: Option<crate::runner::seed_plan::SeedPlanHook>,
     /// Builds each process boot's and each workload's providers bundle.
@@ -276,7 +275,6 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             replicated_faults: Vec::new(),
             network_fault_mask: crate::NetworkFaultMask::all(),
             storage_fault_mask: crate::StorageFaultMask::all(),
-            storage_exemption: None,
             link_latency: None,
             tcp_send_window_bytes: None,
             accept_backlog_capacity: None,
@@ -299,7 +297,6 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             wall_clock_budget: None,
             corpus_file: None,
             max_spawns: DEFAULT_MAX_SPAWNS,
-            shard_faults: crate::runner::shard::ShardFaults::default(),
             seed_plan: None,
         }
     }
@@ -390,8 +387,8 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// answer the group by name, and a process's
     /// [`client_id`](crate::SimContext::client_id) /
     /// [`client_count`](crate::SimContext::client_count) are its index within
-    /// and the size of its own group. [`Attrition::victims`](crate::Attrition::victims)
-    /// keeps the built-in attrition on one group.
+    /// and the size of its own group. [`Self::faults`] and [`Self::only`] say
+    /// what the fault engine may do to the group.
     ///
     /// # Panics
     ///
@@ -458,6 +455,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             tags: TagDistribution::new(),
             name,
             locality,
+            faults: crate::runner::shard::GroupConfig::default(),
         });
         self
     }
@@ -674,40 +672,6 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         self
     }
 
-    /// Keep every storage fault off the files whose path `exempt` names, in
-    /// every process and every iteration.
-    ///
-    /// An exempt file behaves as on an honest disk: no fault family lands on
-    /// it, an operation on it never hangs on a failed disk, and a fault
-    /// injector's gated damage refuses it. A crash still resolves what was
-    /// never synced to its old or new bytes, reboots and wipes stay, and so
-    /// does timing (degradation episodes, slowness). The predicate gets the
-    /// path as the owning process resolved it (lexically normalized), at
-    /// each fault: name temporary files of a write-then-rename store too.
-    /// Each fault decision draws its coins whatever it answers; only what a
-    /// refused fault would have caused afterwards draws differently. See
-    /// [`StorageExemption`](crate::storage::StorageExemption) for the full
-    /// list. Calling it again replaces the predicate.
-    ///
-    /// Use it for a store whose behaviour under storage faults is not decided
-    /// yet, so the rest of the system can be tested under faults meanwhile.
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use moonpool_sim::{Chaos, ChaosMode, SimulationBuilder};
-    ///
-    /// // Matchmaker stores take no storage fault; every other file does.
-    /// let _builder = SimulationBuilder::new()
-    ///     .enable_chaos([Chaos::Storage(ChaosMode::Swarm)])
-    ///     .storage_exempt(|path: &str| path.contains("/matchmaker-"));
-    /// ```
-    #[must_use]
-    pub fn storage_exempt(mut self, exempt: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
-        self.storage_exemption = Some(std::sync::Arc::new(exempt));
-        self
-    }
-
     /// Attach tag distribution to the last `.processes()` / `.cluster()` call.
     ///
     /// Tags are distributed round-robin across that group's process instances
@@ -722,7 +686,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// Inside the simulation, read tags with
     /// [`WorkloadTopology::my_tags`](crate::WorkloadTopology::my_tags) and
     /// [`WorkloadTopology::ips_tagged`](crate::WorkloadTopology::ips_tagged);
-    /// target them with [`AttritionVictims::tagged`](crate::AttritionVictims::tagged).
+    /// target them with [`GrayVictims::tagged`](crate::GrayVictims::tagged).
     ///
     /// # Examples
     ///
@@ -1101,7 +1065,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     }
 
     /// Draw each seed's [`SeedPlan`](crate::SeedPlan) with `hook`: a
-    /// group's process count, its attrition budget, whether its outages
+    /// group's process count, whether its outages
     /// strike, and values published in the run's
     /// [`StateHandle`](crate::StateHandle).
     ///
@@ -1109,12 +1073,10 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// the process groups resolve, so its draws come from the seed's
     /// configuration stream (`sim_random_range`, `sim_random_bool`) like the
     /// group counts it replaces. A count it sets replaces that group's own
-    /// draw. A `max_dead` it sets replaces the base of every attrition regime
-    /// whose victims are that group, before `ChaosMode::Swarm` draws the
-    /// seed's regime. A builder without a hook makes no draw for it.
+    /// draw. A builder without a hook makes no draw for it.
     ///
     /// Use it when one draw decides several surfaces at once: a larger
-    /// cluster on a share of the seeds whose dead budget follows its size.
+    /// cluster on a share of the seeds whose outages follow its size.
     ///
     /// # Panics
     ///
@@ -1147,17 +1109,72 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         self
     }
 
-    /// Shape faults around the shards the code declares with
-    /// [`shard!`](moonpool_buggify::shard!): aim faults at moves, push
-    /// shards to their edge, and keep a liveness core at the end of the
-    /// chaos window (see [`ShardFaults`](crate::ShardFaults)).
+    /// Say who gives the rule of the last process group, and so what the
+    /// fault engine may do to it (see [`GroupFaults`](crate::GroupFaults)):
     ///
-    /// The shard gate itself is always on: once the code declares a shard,
-    /// every destructive fault keeps it alive and durable, with or without
-    /// this call.
+    /// | Configuration | Who gives the rule | What the engine does |
+    /// |---|---|---|
+    /// | `Random` (the default) | Nobody: the group holds nothing to protect. | Any fault, at any time. |
+    /// | `Static(rule)` | The harness, once: the rule counts over the machines of the group. | Faults up to the rule, from time zero. |
+    /// | `Dynamic` | The code, with [`shard!`](moonpool_buggify::shard!), at each change. | Faults up to the rules declared now. Before the first declaration that names a machine of the group, the group loses no data. A machine that no declaration names is a spare and takes any fault. |
+    ///
+    /// The engine judges every reboot, wipe and storage fault with one
+    /// rule: after the fault, every shard on the target still has the clean
+    /// copies its rule says it must keep. The network is not judged.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no process group was registered before this call.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// # use async_trait::async_trait;
+    /// # use moonpool_sim::{Process, SimContext, SimulationResult};
+    /// # struct Replica;
+    /// # #[async_trait]
+    /// # impl Process for Replica {
+    /// #     fn name(&self) -> &str { "replica" }
+    /// #     async fn run(&mut self, _ctx: &SimContext) -> SimulationResult<()> { Ok(()) }
+    /// # }
+    /// use moonpool_sim::{GroupFaults, Keep, SimulationBuilder};
+    ///
+    /// // Six replicas that must keep a majority of clean copies.
+    /// let _builder = SimulationBuilder::new()
+    ///     .processes(6, || Box::new(Replica))
+    ///     .faults(GroupFaults::Static(Keep::Majority));
+    /// ```
     #[must_use]
-    pub fn shard_faults(mut self, faults: crate::runner::shard::ShardFaults) -> Self {
-        self.shard_faults = faults;
+    pub fn faults(mut self, faults: crate::runner::shard::GroupFaults) -> Self {
+        let entry = self.process_entries.last_mut();
+        assert!(
+            entry.is_some(),
+            "faults() follows a .processes() or .cluster() group"
+        );
+        if let Some(entry) = entry {
+            entry.faults.faults = faults;
+        }
+        self
+    }
+
+    /// Limit the kinds of fault the engine may draw for the last process
+    /// group (see [`Kind`](crate::engine::Kind)). The default is every
+    /// kind. A group of matchmakers that must never lose their disk, say,
+    /// takes `.faults(GroupFaults::Dynamic).only(&[Kind::Reboot])`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no process group was registered before this call.
+    #[must_use]
+    pub fn only(mut self, kinds: &[crate::engine::Kind]) -> Self {
+        let entry = self.process_entries.last_mut();
+        assert!(
+            entry.is_some(),
+            "only() follows a .processes() or .cluster() group"
+        );
+        if let Some(entry) = entry {
+            entry.faults.only = Some(kinds.to_vec());
+        }
         self
     }
 
@@ -1317,8 +1334,9 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// not listed stays off. Later entries override earlier ones for the same
     /// surface, except attrition: every [`Chaos::Attrition`] entry adds one
     /// independent injector, so a campaign with several process groups can
-    /// give each its own reboot regime, victim filter, and `max_dead` budget
-    /// (a filtered injector spends its budget on its own pool only). Every
+    /// give each its own reboot regime. They never decide who may go down:
+    /// the fault engine judges every reboot, wipe and storage fault against
+    /// the shards each group protects (see [`Self::faults`]). Every
     /// [`Chaos::Outage`] entry likewise adds one correlated-outage injector.
     /// Attrition and outages, like every fault injector, run only inside the
     /// chaos window and therefore require [`Self::chaos_duration`].
@@ -1338,42 +1356,28 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// ```rust
     /// use std::time::Duration;
     /// use moonpool_sim::{
-    ///     Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, GrayFailure, Outage,
+    ///     Attrition, AttritionScope, Chaos, ChaosMode, GrayFailure, Outage,
     ///     SimulationBuilder,
     /// };
     ///
     /// let crashes = Attrition {
-    ///     max_dead: 1,
     ///     prob_graceful: 0.0,
     ///     prob_crash: 1.0,
     ///     prob_wipe: 0.0,
     ///     recovery_delay_ms: None,
     ///     grace_period_ms: None,
     ///     scope: AttritionScope::PerProcess,
-    ///     victims: AttritionVictims::Any,
-    ///     wipe_budget: None,
     /// };
     ///
     /// let _builder = SimulationBuilder::new()
     ///     .enable_chaos([
     ///         Chaos::Network(ChaosMode::Swarm),
     ///         Chaos::Storage(ChaosMode::Swarm),
-    ///         // One reboot regime per process group: acceptors lose at most
-    ///         // one node at a time, matchmakers up to three.
+    ///         // Reboots and wipes; the fault engine keeps each one within
+    ///         // what the shards of the target can lose.
     ///         Chaos::Attrition {
-    ///             config: Attrition {
-    ///                 victims: AttritionVictims::group("acceptor"),
-    ///                 ..crashes.clone()
-    ///             },
+    ///             config: crashes,
     ///             mode: ChaosMode::Swarm,
-    ///         },
-    ///         Chaos::Attrition {
-    ///             config: Attrition {
-    ///                 max_dead: 3,
-    ///                 victims: AttritionVictims::group("matchmaker"),
-    ///                 ..crashes
-    ///             },
-    ///             mode: ChaosMode::Random,
     ///         },
     ///         // The whole acceptor group loses power once, on some seeds.
     ///         Chaos::Outage {
@@ -1569,15 +1573,12 @@ mod tests {
                 Chaos::Network(ChaosMode::Swarm),
                 Chaos::Attrition {
                     config: Attrition {
-                        max_dead: 1,
                         prob_graceful: 0.0,
                         prob_crash: 1.0,
                         prob_wipe: 0.0,
                         recovery_delay_ms: None,
                         grace_period_ms: None,
                         scope: crate::AttritionScope::PerProcess,
-                        victims: crate::AttritionVictims::Any,
-                        wipe_budget: None,
                     },
                     mode: ChaosMode::Random,
                 },

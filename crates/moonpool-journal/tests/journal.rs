@@ -2176,22 +2176,18 @@ where
 }
 
 /// Three replicas of shard `s`, each a journal published `Striped` with
-/// positions 0..4, in a shard that needs two clean copies of each
-/// position: the world, the replicas and each replica's layouts.
+/// positions 0..4, in a shard that must keep a majority of copies: the world, the replicas and each replica's layouts.
 async fn three_striped_replicas() -> (SimWorld, Vec<IpAddr>, Vec<Vec<Layout>>) {
-    use moonpool_sim::ShardFaults;
-    use moonpool_sim::shard::{Replica, Replication};
-
     let nodes: Vec<IpAddr> = (1..=3)
         .map(|at| format!("10.0.1.{at}").parse().expect("ip"))
         .collect();
     let mut sim = sim(17);
-    drop(sim.install_shard_book(ShardFaults::default()));
-    let replicas = nodes
-        .iter()
-        .map(|ip| Replica::new(ip.to_string()))
-        .collect::<Vec<_>>();
-    moonpool_sim::shard!("s", current = Replication::tolerates(replicas, 1, 1));
+    drop(sim.install_shard_book(&nodes));
+    moonpool_sim::shard!(
+        "s",
+        keep = moonpool_sim::Keep::Majority,
+        members = nodes.iter().copied()
+    );
     let mut layouts = Vec::new();
     for &node in &nodes {
         let layout = run_on(&mut sim, node, |provider| async move {
@@ -2272,12 +2268,12 @@ fn a_double_fault_on_a_striped_record_costs_the_whole_copy() {
     });
 }
 
-/// The same double fault in the other order: damage to position 1 on the
-/// second replica first, then to position 0's entry on the first. The
-/// first replica's hint at 0 would now cost its whole copy while position
-/// 1 has one clean copy left: the simulator refuses it.
+/// The same faults in the other order: damage to position 1 on the second
+/// replica first. The simulator judges whole copies, so the second copy
+/// is lost already and the first copy can take no damage at all, at any
+/// position: the shard must keep a majority.
 #[test]
-fn a_double_fault_landing_last_on_the_hint_is_refused_when_the_copy_is_needed() {
+fn damage_on_a_second_copy_is_refused_when_one_copy_is_lost() {
     runtime().block_on(async {
         let (sim, nodes, layouts) = three_striped_replicas().await;
         let first = sim.storage_provider(nodes[0]);
@@ -2290,16 +2286,16 @@ fn a_double_fault_landing_last_on_the_hint_is_refused_when_the_copy_is_needed() 
         );
         let zero = &layouts[0][0];
         assert!(
-            first
+            !first
                 .corrupt_bytes(&zero.entry.path, byte_of(&zero.entry))
                 .expect("corrupt"),
-            "position 0 keeps two clean copies"
+            "the second copy is lost: the first must stay whole"
         );
         assert!(
             !first
                 .corrupt_bytes(&zero.record.path, byte_of(&zero.record))
                 .expect("corrupt"),
-            "a double fault would cost the first copy, and position 1 needs it"
+            "the second copy is lost: the first must stay whole"
         );
         moonpool_sim::shard::clear_sink();
     });

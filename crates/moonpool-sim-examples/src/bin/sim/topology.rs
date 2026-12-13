@@ -17,10 +17,7 @@ fn main() {
             Box::new(TopologyProcess)
         })
         .workload(TopologyWorkload)
-        .enable_chaos([reboot_attrition(
-            PROCESSES_PER_MACHINE,
-            AttritionScope::PerMachine,
-        )])
+        .enable_chaos([reboot_attrition(AttritionScope::PerMachine)])
         .chaos_duration(Duration::from_secs(10))
         .set_iterations(20)
         .run()

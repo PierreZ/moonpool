@@ -8,8 +8,8 @@ use std::future::Future;
 use std::process;
 
 use moonpool_sim::{
-    Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, ExplorationReport, SimContext,
-    SimulationError, SimulationReport, SimulationResult,
+    Attrition, AttritionScope, Chaos, ChaosMode, ExplorationReport, SimContext, SimulationError,
+    SimulationReport, SimulationResult,
 };
 
 /// Wrap a message as [`SimulationError::InvalidState`].
@@ -39,21 +39,18 @@ pub async fn unless_shutdown<F: Future>(ctx: &SimContext, future: F) -> Option<F
     }
 }
 
-/// Random-mode attrition that reboots at most `max_dead` victims at a time
-/// within `scope`: 30% graceful, 50% crash, 20% wipe, default delays.
+/// Random-mode attrition within `scope`: 30% graceful, 50% crash, 20%
+/// wipe, default delays. The fault engine admits each reboot.
 #[must_use]
-pub fn reboot_attrition(max_dead: usize, scope: AttritionScope) -> Chaos {
+pub fn reboot_attrition(scope: AttritionScope) -> Chaos {
     Chaos::Attrition {
         config: Attrition {
-            max_dead,
             prob_graceful: 0.3,
             prob_crash: 0.5,
             prob_wipe: 0.2,
             recovery_delay_ms: None,
             grace_period_ms: None,
             scope,
-            victims: AttritionVictims::Any,
-            wipe_budget: None,
         },
         mode: ChaosMode::Random,
     }

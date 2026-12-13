@@ -16,7 +16,7 @@ fn main() {
         .cluster(LocalityConfig::new(1, 2, 2, 1), || Box::new(RackNode))
         .workload(OperatorWorkload)
         .workload(PingWorkload)
-        .enable_chaos([reboot_attrition(1, AttritionScope::PerProcess)])
+        .enable_chaos([reboot_attrition(AttritionScope::PerProcess)])
         .chaos_duration(Duration::from_secs(15))
         .max_spawns(8)
         .set_iterations(20)

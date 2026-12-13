@@ -104,9 +104,6 @@ impl NetworkSimulation {
             PartitionStrategy::AsymmetricSend | PartitionStrategy::AsymmetricRecv
         ) {
             let ip = ips[sim_random_range(0..ips.len())];
-            if !self.partition_allowed(&[ip], &[], now) {
-                return (NetworkActions::default(), now);
-            }
             let actions = if strategy == PartitionStrategy::AsymmetricSend {
                 assert_reachable!("network: an asymmetric send partition goes up");
                 self.insert_send_partition(ip, duration, now)
@@ -126,9 +123,6 @@ impl NetworkSimulation {
             .filter(|ip| !selected.contains(ip))
             .copied()
             .collect::<Vec<_>>();
-        if !self.partition_allowed(&selected, &other, now) {
-            return (actions, now);
-        }
         for from in selected {
             for &to in &other {
                 if self.state.is_partitioned(from, to, now) {
@@ -269,18 +263,6 @@ impl NetworkSimulation {
         let id = idle[sim_random_range(0..idle.len())];
         assert_reachable!("network: an idle connection is dropped");
         self.black_hole(id, true, true)
-    }
-
-    /// Whether the partition guard, if one is installed, allows splitting
-    /// `a` from `b` (an empty `b`: cutting `a` off). Draws nothing.
-    fn partition_allowed(&self, a: &[IpAddr], b: &[IpAddr], now: Duration) -> bool {
-        let Some(guard) = self.partition_guard.0.clone() else {
-            return true;
-        };
-        let cut = |x: IpAddr, y: IpAddr| {
-            self.state.is_partitioned(x, y, now) || self.state.is_partitioned(y, x, now)
-        };
-        guard(a, b, &cut)
     }
 
     /// A reach gate per group strategy: it draws nothing, so it shifts no

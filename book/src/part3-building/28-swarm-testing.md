@@ -18,7 +18,7 @@ The fix is counterintuitive. For each run, turn **off** a random subset of featu
 |---------|-----------------------------|
 | `Chaos::Network(Swarm)` | One coin each for clog, partition, bit flip, random close, connect failure, clock drift, buggified delay, pair latency and black hole. |
 | `Chaos::Storage(Swarm)` | One coin each for read and write corruption, crash damage, misdirected reads and writes, phantom writes, sync failure, disk stall, disk throttle, disk failure, short transfer, directory-entry loss, read EIO and write EIO. |
-| `Chaos::Attrition { mode: Swarm, .. }` | Six draws: `max_dead` to 0 on half the seeds (the never-reboot regime), one mask per reboot kind, a recovery-delay range scaled to 50% to 200% of the configured one, and with `.cluster()` a failure scope whose domains fit `max_dead`. All three kinds masked off is the always-crash regime. |
+| `Chaos::Attrition { mode: Swarm, .. }` | Six draws: every weight to 0 on half the seeds (the never-reboot regime), one mask per reboot kind, a recovery-delay range scaled to 50% to 200% of the configured one, and with `.cluster()` a failure scope among the populated ones. All three kinds masked off never reboots either. |
 | `Chaos::Outage { mode: Swarm, .. }` | Two draws: no outage on half the seeds, and no straggler on half the rest. |
 | `Chaos::Cpu(Swarm)` | The CPU model on for half the seeds, with per-seed costs. |
 | `Chaos::GrayFailure { mode: Swarm, .. }` | Each kind (CPU, disk, network) masked per seed. |
@@ -75,16 +75,16 @@ for e in q.since(SIM_FAULT_EVENT_NAME, &self.cursor) {
 
 ## Budgets
 
-A mask says which families may strike. A budget says how much damage may stand at once. Every built-in injector carries one:
+A mask says which families may strike. A budget says how much damage may stand at once. Some built-in injectors carry one:
 
 | Budget | Where | What it bounds |
 |--------|-------|----------------|
-| `max_dead` | `Attrition` | Dead processes among the regime's victim pool. Swarm sets it to 0 on half the seeds. |
+| `Keep` | `.faults(GroupFaults::..)`, `shard!` | Copies each shard must keep. The fault engine judges every reboot, wipe and storage fault with it. |
 | `max_slow` | `GrayFailure` | Machines slow at the same time. |
 | `probability` | `Outage` | Whether a seed has an outage at all. One outage per run at most. |
 | `tolerance` | `ReplicatedFaults` | Failure domains holding damage to one replicated record at once. |
 
-Budgets keep chaos survivable. A system with replication factor 3 tolerates one failure, so `max_dead: 1`. A budget the simulator cannot see belongs to the harness: a `HintVeto` refuses reboot hints and an `OutageVeto` holds an outage back, both published in the run's state. [hint!](29-hints.md) and [Correlated Outages](30-outages.md) show each one.
+Budgets keep chaos survivable. A system with replication factor 3 tolerates one lost copy, so its group takes `GroupFaults::Static(Keep::Majority)`. A system that moves data between machines declares each move with `shard!`, and the budget follows the data. The engine draws nothing, so a mask and a rule never fight over the random stream. [Shards and the Fault Engine](33-aimed-faults.md) has the model.
 
 ## Swarm the Operation Alphabet
 
@@ -137,6 +137,6 @@ A common reflex is to write one workload per scenario: a partition workload, a c
 
 Swarm turns the reflex around. Write **one** workload that exercises the whole operation alphabet and checks every invariant. Enable every surface with `Swarm`. Now each seed is a scenario the harness never had to name: seed 7 is partitions and crash-only attrition with pop disabled, seed 8 is a no-fault baseline with the CPU model on, seed 9 is slow disks and a rack outage. The combinations multiply across seeds, and the ones that find bugs are the ones no one would have written.
 
-The per-seed decisions are visible, so a failing seed explains itself. Each attrition injector carries its filter in its name (`attrition[group=acceptor]`). Every fault the engine injects lands in the timeline as a `sim_fault` event with a `kind` field. The `assert_sometimes_each!` buckets under `attrition_reboot_kind` and `hint_struck` say which regime was live. Pin the seed with `set_debug_seeds`, and the swarm rebuilds the same subset from the seed before the first event runs.
+The per-seed decisions are visible, so a failing seed explains itself. Every fault the engine injects lands in the timeline as a `sim_fault` event with a `kind` field. The `assert_sometimes_each!` buckets under `attrition_reboot_kind` and `hint_struck` say which regime was live, and `ctx.shards().counts()` says how many faults the fault engine allowed and refused, per kind. Pin the seed with `set_debug_seeds`, and the swarm rebuilds the same subset from the seed before the first event runs.
 
 Separate workloads still earn their place when the **invariants** differ, not when the faults do. A workload that checks linearizability and a workload that checks a compaction schedule are two workloads. A workload that checks linearizability under partitions and another under crashes is one workload under swarm.

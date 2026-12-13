@@ -13,9 +13,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::io::{AsyncReadExt, AsyncWriteExt};
 use moonpool_sim::{
-    Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, NetworkProvider, Process,
-    SimContext, SimulationBuilder, SimulationReport, SimulationResult, TcpListenerTrait,
-    TimeProvider, Workload,
+    Attrition, AttritionScope, Chaos, ChaosMode, NetworkProvider, Process, SimContext,
+    SimulationBuilder, SimulationReport, SimulationResult, TcpListenerTrait, TimeProvider,
+    Workload,
 };
 
 const CANARY: &str = "determinism canary: replay matched the recorded draw sequence";
@@ -179,15 +179,12 @@ fn canary_is_green_under_full_chaos() {
             Chaos::Storage(ChaosMode::Swarm),
             Chaos::Attrition {
                 config: Attrition {
-                    max_dead: 1,
                     prob_graceful: 0.3,
                     prob_crash: 0.5,
                     prob_wipe: 0.2,
                     recovery_delay_ms: None,
                     grace_period_ms: None,
                     scope: AttritionScope::PerProcess,
-                    victims: AttritionVictims::Any,
-                    wipe_budget: None,
                 },
                 mode: ChaosMode::Swarm,
             },

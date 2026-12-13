@@ -394,9 +394,7 @@ impl<P: ProviderBundle> SimContext<P> {
 
     /// Get the shared state handle for this run.
     ///
-    /// Processes, workloads, fault injectors and the harness's vetoes
-    /// ([`HintVeto`](crate::HintVeto), [`OutageVeto`](crate::OutageVeto))
-    /// share it. It is fresh for each iteration and survives process
+    /// Processes, workloads and fault injectors share it. It is fresh for each iteration and survives process
     /// reboots.
     #[must_use]
     pub fn state(&self) -> &StateHandle {
@@ -404,15 +402,12 @@ impl<P: ProviderBundle> SimContext<P> {
     }
 
     /// The run's shards, read-only: every `shard!` declaration, what the
-    /// gate did, and the disks' ground truth (see
+    /// fault engine did, and the copies each shard can still lose (see
     /// [`Shards`](crate::Shards)). A harness checks the
     /// [events](crate::Shards::events) against its own model.
     #[must_use]
     pub fn shards(&self) -> crate::Shards {
-        crate::Shards::new(
-            crate::runner::shard::ShardBook::of(&self.state).unwrap_or_default(),
-            self.env.world().clone(),
-        )
+        crate::Shards::new(crate::runner::shard::ShardBook::of(&self.state).unwrap_or_default())
     }
 
     /// Get a clonable handle to the observability layer.
@@ -542,6 +537,10 @@ impl SelfCrash {
     /// [restarts](crate::FaultContext::restart) it. No randomness is drawn.
     /// The process counts as dead from the kill until it restarts.
     ///
+    /// The fault engine records the crash and never refuses it: the code
+    /// decided it. A wipe empties every copy the process holds, and a crash
+    /// with no `recovery_delay` loses them until the restart.
+    ///
     /// Call it, then keep awaiting the work it interrupts: the kill lands
     /// before that work's next storage completion.
     ///
@@ -571,6 +570,15 @@ impl SelfCrash {
         let recovery_delay_ms =
             recovery_delay.map(|delay| u64::try_from(delay.as_millis()).unwrap_or(u64::MAX));
         let sim = self.sim.upgrade()?;
+        let fault = match (kind, recovery_delay) {
+            (crate::RebootKind::CrashAndWipe, _) => Some(crate::engine::Fault::Wipe(self.ip)),
+            (_, None) => Some(crate::engine::Fault::Stop(self.ip)),
+            (crate::RebootKind::Crash, Some(_)) => Some(crate::engine::Fault::Reboot(self.ip)),
+            _ => None,
+        };
+        if let Some(fault) = fault {
+            sim.record_fault(&fault);
+        }
         let generation = sim.process_generation(self.ip);
         sim.schedule_event(
             crate::sim::Event::ProcessForceKill {

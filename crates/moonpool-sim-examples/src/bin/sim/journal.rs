@@ -29,8 +29,7 @@
 use std::time::Duration;
 
 use moonpool_sim::{
-    Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, SimulationBuilder,
-    SimulationReport,
+    Attrition, AttritionScope, Chaos, ChaosMode, SimulationBuilder, SimulationReport,
 };
 use moonpool_sim_examples::journal::{Disk, JournalNode, JournalStrike, JournalWorkload};
 use moonpool_sim_examples::journal_chain::ChainNode;
@@ -89,15 +88,12 @@ fn run(disk: Disk, writer: Writer, iterations: usize) -> SimulationReport {
         .enable_chaos([
             Chaos::Attrition {
                 config: Attrition {
-                    max_dead: 1,
                     prob_graceful: 0.2,
                     prob_crash: 0.8,
                     prob_wipe: 0.0,
                     recovery_delay_ms: None,
                     grace_period_ms: None,
                     scope: AttritionScope::PerProcess,
-                    victims: AttritionVictims::Any,
-                    wipe_budget: None,
                 },
                 mode: ChaosMode::Random,
             },

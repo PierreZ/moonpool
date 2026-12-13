@@ -36,31 +36,19 @@ On `Killed` the kill is scheduled one scheduler tick away through the same `Proc
 
 The simulator finds the process through the task being polled: every task carries the process that spawned it, across `spawn_task`. A hint from a workload, an injector or the driver has no owner, so the sink answers `None` and the hint resolves.
 
-## Three Vetoes and a Fourth
+## Three Checks
 
-Three vetoes stand between a hint and a reboot. None of them commands.
+Three checks stand between a hint and a reboot. None of them commands.
 
 **1. The site.** A hint is a buggify location. It is activated once per run at the runner's 50%, and it fires per call at a low rate: `hint::POINT_PROB` (5%) for `hint!("label")`, or a literal at the site for `hint!("label", 0.2)`. A site at rate `1.0` is a per-seed scenario: activation is the draw. The location is keyed by the label, not by `file:line`, so a harness that needs the moment on one seed forces it with `moonpool_sim::set_activation("journal commit: records written, not synced", true)`, as for a [`buggify_named!`](08-buggify.md) point. Keep each label unique: two sites with one label share one activation. Once the chaos window closes the site is silent, like every `buggify_fault_with_prob!` point, and the runner removes the sink. The rate is a literal next to the moment it describes, never a knob.
 
-**2. The seed's chaos.** The `HintSink` hands the decision to the first `Chaos::Attrition` regime whose `victims` filter admits the process. No regime covers the process? No strike. The regime's reboot-kind weights pick graceful, crash or crash-and-wipe, and a graceful draw becomes a crash: the hinting task never resumes, so a graceful drain would let the moment pass with no crash. Its recovery delay applies. A seed whose swarm drew the never-reboot regime (`max_dead = 0`) never reboots on a hint either. Register attrition with `ChaosMode::Swarm` and the hints follow the same per-seed subset as the timed reboots.
+**2. The seed's chaos.** The `HintSink` hands the decision to the seed's first `Chaos::Attrition` regime. No regime? No strike. The regime's reboot-kind weights pick graceful, crash or crash-and-wipe, and a graceful draw becomes a crash: the hinting task never resumes, so a graceful drain would let the moment pass with no crash. Its recovery delay applies. A seed whose swarm drew the never-reboot regime (every weight at zero) never reboots on a hint either. Register attrition with `ChaosMode::Swarm` and the hints follow the same per-seed subset as the timed reboots. The hinting process alone is rebooted, whatever the regime's failure scope.
 
-**3. The budget.** The regime's `max_dead` counts dead processes among its victim pool. A hint that would exceed it is refused, exactly as a timed reboot would be. The hinting process alone is rebooted, whatever the regime's failure scope.
+**3. The fault engine.** The reboot goes to the [fault engine](33-aimed-faults.md), as a timed reboot does. The engine knows the shards the code declared with `shard!`, and it refuses a fault that would leave a shard with fewer copies than its `Keep` needs. A refused wipe becomes a crash. A refused crash becomes a kill that keeps the page cache. A process whose group leaves out `Kind::Reboot` is not rebooted, and the hint resolves.
 
-**4. The harness's budget.** Some budgets the simulator cannot see. A replicated store can lose copies at only so many replicas before a crash stops being survivable, and only the harness keeps that count. It publishes a `HintVeto` in the run's state. The sink asks it last, once a reboot fits the regime, so a `true` answer is a reboot and the harness can count it as spent:
+Why is this the right place for a budget? A hint fires at the worst moment by design: inside a commit, with bytes not synced. The engine counts a crash there as a lost copy, because the crash may tear those bytes. On three replicas with `Keep::Majority`, a hint may cut one replica mid-commit, and a second hint on another replica at the same time gets a kill that keeps the page cache. No harness ledger is needed.
 
-```rust
-use moonpool_sim::HintVeto;
-
-// From a process at boot, or from a fault injector at the window's start.
-let ledger = ledger.clone();
-HintVeto::new(move |ip, _label| ledger.permit_cut(ip)).publish(ctx.state());
-```
-
-The veto runs inside the hint's call, so it must not draw randomness. `HINT_VETO_KEY` is the state key, and a later `publish` replaces an earlier veto.
-
-The same veto guards the regime's own timed reboots of one process. A timed reboot lands at any instant, inside a commit too, so a budget that only hints asked would leak. Before each one, a per-process regime asks the veto with the label `TIMED_REBOOT_LABEL`. A `false` answer skips that round. A per-domain regime's group reboot does not ask it.
-
-The chain costs nothing until a site fires. Every draw (activation, firing, kind, delay) goes through the one simulation stream from inside the call, so a hinted reboot replays exactly. `crates/moonpool-sim/tests/hint.rs` runs the chain under `check_determinism` and shows a refused veto leaving the process alive.
+The chain costs nothing until a site fires. Every draw (activation, firing, kind, delay) goes through the one simulation stream from inside the call, so a hinted reboot replays exactly, and the engine draws nothing. `crates/moonpool-sim/tests/hint.rs` runs the chain under `check_determinism`.
 
 ## Where to Put a Hint
 
@@ -93,7 +81,7 @@ if let Some(meta) = meta {
 }
 ```
 
-`COMMIT_HINT_PROB` is 0.25, the buggify default, not the 5% of a hot-path point: a commit is short, and a cut inside it is the case its recovery exists for. Each of the three moments maps to a recovery path the journal must take: a torn record, a record rebuilt from its entry, an ambiguous last batch. The ordered protocol writes each log with one durable write (`write_at_durable`), so its two write-then-sync windows sit inside one call each. The simulated storage names them itself, with `hint!("storage: durable write landed, not synced", 0.25)` between the write and the sync it models. A harness that counts the replicas it can afford to lose publishes a `HintVeto`, and the journal never knows. [A Crash-Aware Journal](../part5-building-on-top/08-journal.md) follows those recoveries.
+`COMMIT_HINT_PROB` is 0.25, the buggify default, not the 5% of a hot-path point: a commit is short, and a cut inside it is the case its recovery exists for. Each of the three moments maps to a recovery path the journal must take: a torn record, a record rebuilt from its entry, an ambiguous last batch. The ordered protocol writes each log with one durable write (`write_at_durable`), so its two write-then-sync windows sit inside one call each. The simulated storage names them itself, with `hint!("storage: durable write landed, not synced", 0.25)` between the write and the sync it models. A system that runs the journal on several replicas declares them with `shard!`, the fault engine keeps each cut survivable, and the journal never knows. [A Crash-Aware Journal](../part5-building-on-top/08-journal.md) follows those recoveries.
 
 ## What a Hint Is Not
 

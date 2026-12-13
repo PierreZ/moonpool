@@ -1,36 +1,72 @@
-//! Shards: the code declares its replication with `shard!`, and the gate
-//! keeps every destructive fault survivable (see `moonpool_sim::Shards`).
+//! The fault engine through the builder and the `shard!` macro: one run
+//! holds a group of each kind, and the attrition draws crashes and wipes
+//! for all of them.
+//!
+//! - `node` (`Dynamic`): three replicas of shard `orders`, which must keep a
+//!   majority. A replica that boots with no copy on its disk rebuilds it for
+//!   one second, then declares itself a member again.
+//! - `tb` (`Static(AllBut(1))`): the harness gives the rule. No code says a
+//!   wiped copy is whole again, so the group can lose one copy in a run
+//!   (more wipes of that same machine cost nothing).
+//! - `client` (`Random`): nothing to protect.
+//! - `mm` (`Random`, only reboots): the engine never wipes it.
 
-use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use moonpool_sim::shard::{Replica, Replication};
+use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
+use moonpool_sim::engine::Kind;
 use moonpool_sim::{
-    Aim, Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, Core, Invariant, Process,
-    SIM_FAULT_EVENT_NAME, ShardCounts, ShardFaults, SimContext, SimulationBuilder,
-    SimulationReport, SimulationResult, TaskProvider, TimeProvider, TraceQuery, Workload,
-    assert_always, hint, shard,
+    Attrition, AttritionScope, Chaos, ChaosMode, GroupFaults, Invariant, Keep, Process,
+    SIM_FAULT_EVENT_NAME, ShardCounts, SimContext, SimulationBuilder, SimulationReport,
+    SimulationResult, TimeProvider, TraceQuery, Workload, assert_always, shard,
 };
 
-/// The event a [`Node`] emits when its copy healed after a wipe.
-const HEALED: &str = "shard_healed";
+/// The event a [`Node`] emits when its rebuilt copy is whole again.
+const HEALED: &str = "copy_rebuilt";
 
-/// The replicas of the `node` group, as `shard!` names them.
-fn replicas(ctx: &SimContext) -> Vec<Replica> {
-    ctx.topology()
-        .ips_in_group("node")
-        .into_iter()
-        .map(Replica::new)
-        .collect()
-}
+/// The state key of the replicas that hold a whole copy of `orders`.
+const WHOLE: &str = "orders:whole";
 
-/// A replica of one shard that tolerates one down and one lost copy. Each
-/// boot declares the shard, hints a moment every 50 ms, and says its copy
-/// caught up one second after booting.
+/// The file that tells a replica its copy survived.
+const MARKER: &str = "orders-copy";
+
+/// A replica of shard `orders`.
 struct Node;
+
+impl Node {
+    /// Declare `orders` with the replicas whole now: `me` added or taken
+    /// out first.
+    fn declare(ctx: &SimContext, me: &str, whole: bool) {
+        let mut members: BTreeSet<String> = ctx.state().get(WHOLE).unwrap_or_default();
+        if whole {
+            members.insert(me.to_string());
+        } else {
+            members.remove(me);
+        }
+        ctx.state().publish(WHOLE, members.clone());
+        shard!("orders", keep = Keep::Majority, members = members);
+    }
+
+    /// Whether the copy survived on this disk.
+    async fn has_copy(ctx: &SimContext) -> bool {
+        ctx.storage().exists(MARKER).await.unwrap_or(false)
+    }
+
+    /// Write the copy and make it durable.
+    async fn rebuild(ctx: &SimContext) -> std::io::Result<()> {
+        let file = ctx
+            .storage()
+            .open(MARKER, OpenOptions::create_write())
+            .await?;
+        file.write_at(0, b"whole").await?;
+        file.sync_all().await?;
+        ctx.storage().sync_dir(".").await
+    }
+}
 
 #[async_trait]
 impl Process for Node {
@@ -39,34 +75,51 @@ impl Process for Node {
     }
 
     async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
-        shard!(
-            "orders",
-            current = Replication::tolerates(replicas(ctx), 1, 1)
-        );
-        let time = ctx.time().clone();
-        let _worker = ctx.task().spawn_task("hinting worker", async move {
-            loop {
-                hint!("shards test: a moment", 0.05).await;
-                if time.sleep(Duration::from_millis(50)).await.is_err() {
-                    return;
-                }
+        let me = ctx.my_ip().to_string();
+        if Self::has_copy(ctx).await {
+            Self::declare(ctx, &me, true);
+        } else {
+            Self::declare(ctx, &me, false);
+            if ctx.time().sleep(Duration::from_secs(1)).await.is_err() {
+                return Ok(());
             }
-        });
-        if ctx.time().sleep(Duration::from_secs(1)).await.is_err() {
-            return Ok(());
-        }
-        if ctx.shards().caught_up("orders", &Replica::new(ctx.my_ip())) {
-            tracing::info!(target: "shards_test", "shard_healed");
+            if Self::rebuild(ctx).await.is_err() {
+                return Ok(());
+            }
+            Self::declare(ctx, &me, true);
+            tracing::info!(target: "shards_test", "copy_rebuilt");
         }
         ctx.shutdown().cancelled().await;
         Ok(())
     }
 }
 
-/// Keeps the run alive, then hands the book's counts to the test.
+/// A process with nothing to protect.
+struct Idle(&'static str);
+
+#[async_trait]
+impl Process for Idle {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        ctx.shutdown().cancelled().await;
+        Ok(())
+    }
+}
+
+/// What the run left in the book, read after the chaos window.
+#[derive(Debug, Default, Clone)]
+struct Ending {
+    counts: ShardCounts,
+    orders_slack: Option<usize>,
+    tb_slack: Option<usize>,
+}
+
+/// Keeps the run alive past the chaos window, then reads the book.
 struct Timed {
-    run_for: Duration,
-    counts: Arc<Mutex<Vec<ShardCounts>>>,
+    ending: Arc<Mutex<Option<Ending>>>,
 }
 
 #[async_trait]
@@ -76,41 +129,56 @@ impl Workload for Timed {
     }
 
     async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
-        let _ = ctx.time().sleep(self.run_for).await;
+        let _ = ctx.time().sleep(Duration::from_secs(40)).await;
         Ok(())
     }
 
     async fn check(&mut self, ctx: &SimContext) -> SimulationResult<()> {
-        self.counts
-            .lock()
-            .expect("counts lock")
-            .push(ctx.shards().counts());
+        let shards = ctx.shards();
+        *self.ending.lock().expect("ending lock") = Some(Ending {
+            counts: shards.counts(),
+            orders_slack: shards.slack("orders"),
+            tb_slack: shards.slack("group tb"),
+        });
         Ok(())
+    }
+}
+
+/// The group of a process IP: the *g*-th group lives on `10.0.{g+1}.x`.
+fn group_of(ip: &str) -> &'static str {
+    match ip.split('.').nth(2) {
+        Some("1") => "node",
+        Some("2") => "tb",
+        Some("3") => "client",
+        Some("4") => "mm",
+        _ => "other",
     }
 }
 
 /// What the invariant saw across one run.
 #[derive(Debug, Default, Clone)]
 struct Observed {
-    kills: usize,
-    wipes: usize,
-    most_down: usize,
-    most_unhealed: usize,
+    kills: BTreeMap<&'static str, usize>,
+    wipes: BTreeMap<&'static str, usize>,
+    /// The `tb` machines wiped: a lost copy stays lost, and more faults
+    /// on it cost nothing.
+    tb_wiped: BTreeSet<String>,
+    most_lost_orders: usize,
 }
 
-/// Tracks the processes down and the wiped copies not yet healed from the
-/// fault timeline, and asserts the shard's tolerance at every kill.
-struct Tolerance {
+/// Follows the fault timeline and asserts each group's rule at every
+/// wipe: at most one `orders` copy not rebuilt, at most one `tb` copy
+/// lost in the run, and no wipe of `mm`.
+struct Rules {
     fault_cursor: Cell<usize>,
     heal_cursor: Cell<usize>,
-    down: RefCell<BTreeSet<String>>,
-    unhealed: RefCell<BTreeSet<String>>,
+    lost_orders: std::cell::RefCell<BTreeSet<String>>,
     observed: Arc<Mutex<Observed>>,
 }
 
-impl Invariant for Tolerance {
+impl Invariant for Rules {
     fn name(&self) -> &'static str {
-        "shard_tolerance"
+        "shard_rules"
     }
 
     fn observe(&self, q: &dyn TraceQuery, _sim_time_ms: u64) {
@@ -118,81 +186,85 @@ impl Invariant for Tolerance {
         fresh.extend(q.since(HEALED, &self.heal_cursor));
         fresh.sort_by_key(|event| event.seq);
         let mut observed = self.observed.lock().expect("observations lock");
-        let mut down = self.down.borrow_mut();
-        let mut unhealed = self.unhealed.borrow_mut();
+        let mut lost = self.lost_orders.borrow_mut();
         for event in fresh {
             if event.name == HEALED {
-                unhealed.remove(&event.source);
+                lost.remove(&event.source);
                 continue;
             }
             let Some(ip) = event.str("ip") else {
                 continue;
             };
-            match (event.str("kind"), event.str("cause").unwrap_or("")) {
-                (Some("process_force_kill"), "restart_in_place") => {}
-                (Some("process_force_kill"), cause) => {
-                    down.insert(ip.to_string());
-                    observed.kills += 1;
-                    if cause == "crash_and_wipe" {
-                        unhealed.insert(ip.to_string());
-                        observed.wipes += 1;
-                    }
-                    observed.most_down = observed.most_down.max(down.len());
-                    observed.most_unhealed = observed.most_unhealed.max(unhealed.len());
-                    assert_always!(down.len() <= 1, "shards: one replica down at most", {
-                        "down" => format!("{down:?}")
-                    });
-                    assert_always!(
-                        unhealed.len() <= 1,
-                        "shards: one copy lost at most",
-                        { "unhealed" => format!("{unhealed:?}") }
-                    );
-                }
-                (Some("process_restart"), _) => {
-                    down.remove(ip);
-                }
-                _ => {}
+            if event.str("kind") != Some("process_force_kill") {
+                continue;
             }
+            let cause = event.str("cause").unwrap_or("");
+            if cause == "restart_in_place" {
+                continue;
+            }
+            let group = group_of(ip);
+            *observed.kills.entry(group).or_default() += 1;
+            if cause != "crash_and_wipe" {
+                continue;
+            }
+            *observed.wipes.entry(group).or_default() += 1;
+            if group == "tb" {
+                observed.tb_wiped.insert(ip.to_string());
+            }
+            if group == "node" {
+                lost.insert(ip.to_string());
+                observed.most_lost_orders = observed.most_lost_orders.max(lost.len());
+            }
+            assert_always!(lost.len() <= 1, "shards: orders keeps a majority", {
+                "lost" => format!("{lost:?}")
+            });
+            assert_always!(
+                observed.tb_wiped.len() <= 1,
+                "shards: tb loses one copy at most"
+            );
+            assert_always!(
+                observed.wipes.get("mm").copied().unwrap_or(0) == 0,
+                "shards: mm is never wiped"
+            );
         }
     }
 
     fn reset(&mut self) {
         self.fault_cursor.set(0);
         self.heal_cursor.set(0);
-        self.down.borrow_mut().clear();
-        self.unhealed.borrow_mut().clear();
+        self.lost_orders.borrow_mut().clear();
     }
 }
 
-fn run_gate(seed: u64) -> (SimulationReport, Observed, ShardCounts) {
+fn run(seed: u64) -> (SimulationReport, Observed, Ending) {
     let observed = Arc::new(Mutex::new(Observed::default()));
-    let counts = Arc::new(Mutex::new(Vec::new()));
+    let ending = Arc::new(Mutex::new(None));
     let report = SimulationBuilder::new()
         .processes(3, || Box::new(Node))
+        .faults(GroupFaults::Dynamic)
+        .processes(3, || Box::new(Idle("tb")))
+        .faults(GroupFaults::Static(Keep::AllBut(1)))
+        .processes(2, || Box::new(Idle("client")))
+        .processes(1, || Box::new(Idle("mm")))
+        .only(&[Kind::Reboot])
         .workload(Timed {
-            run_for: Duration::from_secs(40),
-            counts: Arc::clone(&counts),
+            ending: Arc::clone(&ending),
         })
         .enable_chaos([Chaos::Attrition {
-            // max_dead 3 never bounds the faults: the gate does.
             config: Attrition {
-                max_dead: 3,
                 prob_graceful: 0.0,
                 prob_crash: 0.5,
                 prob_wipe: 0.5,
                 recovery_delay_ms: Some(500..3000),
                 grace_period_ms: None,
                 scope: AttritionScope::PerProcess,
-                victims: AttritionVictims::group("node"),
-                wipe_budget: None,
             },
             mode: ChaosMode::Random,
         }])
-        .invariant(Tolerance {
+        .invariant(Rules {
             fault_cursor: Cell::new(0),
             heal_cursor: Cell::new(0),
-            down: RefCell::default(),
-            unhealed: RefCell::default(),
+            lost_orders: std::cell::RefCell::default(),
             observed: Arc::clone(&observed),
         })
         .chaos_duration(Duration::from_secs(30))
@@ -201,290 +273,59 @@ fn run_gate(seed: u64) -> (SimulationReport, Observed, ShardCounts) {
         .run()
         .expect("simulation configuration is valid");
     let observed = observed.lock().expect("observations lock").clone();
-    let counts = counts
+    let ending = ending
         .lock()
-        .expect("counts lock")
-        .pop()
+        .expect("ending lock")
+        .take()
         .unwrap_or_default();
-    (report, observed, counts)
+    (report, observed, ending)
 }
 
 const SEEDS: [u64; 4] = [1, 7, 42, 999];
 
-/// Under heavy attrition with `max_dead: 3`, a shard that tolerates one
-/// down and one lost copy never has two replicas down or two copies lost
-/// at once, and the counts show the downgrades.
+/// Each group gets what its configuration says, and no more.
 #[test]
-fn the_gate_keeps_a_three_replica_shard_within_its_tolerance() {
-    let mut downgrades = 0;
-    let mut wipes = 0;
-    let mut healed = 0;
+fn each_group_takes_the_faults_its_rule_allows() {
+    let mut total = Observed::default();
+    let mut refused_wipes = 0;
     for seed in SEEDS {
-        let (report, observed, counts) = run_gate(seed);
+        let (report, observed, ending) = run(seed);
         assert_eq!(
             report.failed_runs, 0,
             "seed {seed}: {:?}",
             report.assertion_violations
         );
-        assert!(observed.most_down <= 1, "seed {seed}: {observed:?}");
-        assert!(observed.most_unhealed <= 1, "seed {seed}: {observed:?}");
-        assert!(observed.kills > 0, "seed {seed}: {observed:?}");
-        assert!(counts.declarations >= 3, "seed {seed}: {counts:?}");
-        downgrades += counts.downgrades_total();
-        wipes += observed.wipes;
-        healed += counts.healed;
-    }
-    assert!(downgrades > 0, "the gate downgraded some fault");
-    assert!(wipes > 0, "some wipe landed");
-    assert!(healed > 0, "a wiped copy healed");
-}
-
-/// The replicas of a five-replica shard that moves between nodes 1..=5 and
-/// 2..=6. The node of rank 0 drives the moves; every node beats a heart in
-/// the run's state.
-struct Mover;
-
-impl Mover {
-    fn replication(nodes: &[String]) -> Replication {
-        Replication::tolerates(nodes.iter().map(Replica::new).collect(), 2, 2)
-    }
-}
-
-#[async_trait]
-impl Process for Mover {
-    fn name(&self) -> &'static str {
-        "node"
-    }
-
-    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
-        let nodes = ctx.topology().ips_in_group("node");
-        let r1 = Self::replication(&nodes[..5]);
-        let r2 = Self::replication(&nodes[1..]);
-        let me = ctx.my_ip().to_string();
-        let leader = nodes.first() == Some(&me);
-        if !leader {
-            shard!("log", current = r1.clone());
-        }
-        let mut beat: u64 = 0;
-        let mut on_r1 = true;
-        loop {
-            let (from, to) = if on_r1 { (&r1, &r2) } else { (&r2, &r1) };
-            if leader {
-                shard!("log", current = from.clone());
-            }
-            for _ in 0..10 {
-                beat += 1;
-                ctx.state().publish(&format!("beat:{me}"), beat);
-                if ctx.time().sleep(Duration::from_millis(100)).await.is_err() {
-                    return Ok(());
-                }
-            }
-            if leader {
-                shard!("log", current = from.clone(), next = to.clone());
-            }
-            for _ in 0..10 {
-                beat += 1;
-                ctx.state().publish(&format!("beat:{me}"), beat);
-                if ctx.time().sleep(Duration::from_millis(100)).await.is_err() {
-                    return Ok(());
-                }
-            }
-            on_r1 = !on_r1;
-        }
-    }
-}
-
-/// Checks that the core's replicas beat after the chaos window.
-struct CoreCheck {
-    counts: Arc<Mutex<Vec<(ShardCounts, bool)>>>,
-}
-
-#[async_trait]
-impl Workload for CoreCheck {
-    fn name(&self) -> &'static str {
-        "core_check"
-    }
-
-    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
-        // The chaos window closes at 20 s; the core is set by then.
-        let _ = ctx.time().sleep(Duration::from_secs(25)).await;
-        let shards = ctx.shards();
-        let core = shards.core("log").unwrap_or_default();
-        let beat = |replica: &Replica| {
-            ctx.state()
-                .get::<u64>(&format!("beat:{}", replica.address()))
-                .unwrap_or(0)
-        };
-        let before: Vec<u64> = core.iter().map(beat).collect();
-        let _ = ctx.time().sleep(Duration::from_secs(2)).await;
-        let after: Vec<u64> = core.iter().map(beat).collect();
-        let alive = !core.is_empty() && before.iter().zip(&after).all(|(b, a)| a > b);
-        self.counts
-            .lock()
-            .expect("counts lock")
-            .push((shards.counts(), alive));
-        Ok(())
-    }
-}
-
-/// A moving five-replica shard under aimed, edge-pushing attrition
-/// converges on its liveness core: every core replica runs after the chaos
-/// window, and the counts show the aim, the edge and the core.
-#[test]
-fn a_moving_shard_converges_on_its_core() {
-    let (mut aimed, mut edge, mut moves) = (0, 0, 0);
-    for seed in SEEDS {
-        let counts = Arc::new(Mutex::new(Vec::new()));
-        let report = SimulationBuilder::new()
-            .processes(6, || Box::new(Mover))
-            .workload(CoreCheck {
-                counts: Arc::clone(&counts),
-            })
-            .enable_chaos([Chaos::Attrition {
-                config: Attrition {
-                    max_dead: 2,
-                    prob_graceful: 0.0,
-                    prob_crash: 1.0,
-                    prob_wipe: 0.0,
-                    recovery_delay_ms: Some(1000..4000),
-                    grace_period_ms: None,
-                    scope: AttritionScope::PerProcess,
-                    victims: AttritionVictims::group("node"),
-                    wipe_budget: None,
-                },
-                mode: ChaosMode::Random,
-            }])
-            .shard_faults(
-                ShardFaults::default()
-                    .aim(Aim::moves(8.0))
-                    .edge(0.3)
-                    .core(Core::RandomMinimal),
-            )
-            .chaos_duration(Duration::from_secs(20))
-            .set_iterations(1)
-            .set_debug_seeds(vec![seed])
-            .run()
-            .expect("simulation configuration is valid");
+        assert!(observed.most_lost_orders <= 1, "seed {seed}: {observed:?}");
         assert_eq!(
-            report.failed_runs, 0,
-            "seed {seed}: {:?}",
-            report.assertion_violations
+            ending.orders_slack,
+            Some(1),
+            "seed {seed}: every orders copy is rebuilt after the chaos window"
         );
-        let (counts, alive) = counts
-            .lock()
-            .expect("counts lock")
-            .pop()
-            .expect("check ran");
-        assert!(alive, "seed {seed}: the core runs after the chaos window");
-        assert_eq!(counts.core, 1, "seed {seed}: {counts:?}");
-        aimed += counts.aimed;
-        edge += counts.edge;
-        moves += counts.moves_started;
-    }
-    assert!(moves > 0, "the shard moved");
-    assert!(aimed > 0, "the aim struck a moving shard");
-    assert!(edge > 0, "the edge pushed a shard to its minimum");
-}
-
-/// A replica of `orders` (three replicas, one copy lost at most) that idles.
-struct Idle;
-
-#[async_trait]
-impl Process for Idle {
-    fn name(&self) -> &'static str {
-        "node"
-    }
-
-    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
-        shard!(
-            "orders",
-            current = Replication::tolerates(replicas(ctx), 1, 1)
+        assert_eq!(
+            ending.tb_slack,
+            Some(1 - observed.tb_wiped.len()),
+            "seed {seed}: a tb copy lost stays lost: {observed:?}"
         );
-        ctx.shutdown().cancelled().await;
-        Ok(())
-    }
-}
-
-/// What the hold-down script saw after each step.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct HeldSteps {
-    first_held_down: bool,
-    second_held_down: bool,
-    wipes_to_crash: u64,
-    held_after_restart: bool,
-}
-
-/// Holds node 0 down, then node 1, wipes node 2, restarts node 0 and holds
-/// node 1 down again.
-struct HoldScript(Arc<Mutex<HeldSteps>>);
-
-#[async_trait]
-impl moonpool_sim::FaultInjector for HoldScript {
-    fn name(&self) -> &'static str {
-        "hold-script"
-    }
-
-    async fn inject(&mut self, ctx: &moonpool_sim::FaultContext) -> SimulationResult<()> {
-        let sleep = |ms| async move {
-            ctx.time()
-                .sleep(Duration::from_millis(ms))
-                .await
-                .map_err(|e| moonpool_sim::SimulationError::InvalidState(format!("sleep: {e}")))
-        };
-        sleep(500).await?;
-        let ips = ctx.process_ips();
-        let mut steps = HeldSteps::default();
-        ctx.crash(&ips[0])?;
-        steps.first_held_down = ctx.is_dead(&ips[0]);
-        sleep(50).await?;
-        ctx.crash(&ips[1])?;
-        steps.second_held_down = ctx.is_dead(&ips[1]);
-        sleep(50).await?;
-        ctx.reboot(&ips[2], moonpool_sim::RebootKind::CrashAndWipe)?;
-        steps.wipes_to_crash = ctx
-            .shards()
-            .counts()
-            .downgrades_of(moonpool_sim::Downgrade::WipeToCrash);
-        sleep(5_000).await?;
-        ctx.restart(&ips[0])?;
-        sleep(500).await?;
-        ctx.crash(&ips[1])?;
-        steps.held_after_restart = ctx.is_dead(&ips[1]);
-        *self.0.lock().expect("steps lock") = steps;
-        Ok(())
-    }
-}
-
-/// Under `durable_only`, a hold-down is a lost copy until its restart: the
-/// gate holds one replica of a shard that tolerates one lost copy down,
-/// restarts the second in place, counts the held one when it judges a
-/// wipe, and holds a replica down again once the first came back.
-#[test]
-fn under_durable_only_a_hold_down_counts_as_a_lost_copy() {
-    let steps = Arc::new(Mutex::new(HeldSteps::default()));
-    let script = Arc::clone(&steps);
-    let report = SimulationBuilder::new()
-        .processes(3, || Box::new(Idle))
-        .workload(Timed {
-            run_for: Duration::from_secs(10),
-            counts: Arc::default(),
-        })
-        .shard_faults(ShardFaults::default().durable_only())
-        .fault_factory(move || Box::new(HoldScript(Arc::clone(&script))))
-        .chaos_duration(Duration::from_secs(9))
-        .set_iterations(1)
-        .set_debug_seeds(vec![1])
-        .run()
-        .expect("simulation configuration is valid");
-    assert_eq!(report.failed_runs, 0, "{:?}", report.assertion_violations);
-    let steps = steps.lock().expect("steps lock").clone();
-    assert_eq!(
-        steps,
-        HeldSteps {
-            first_held_down: true,
-            second_held_down: false,
-            wipes_to_crash: 1,
-            held_after_restart: true,
+        assert_eq!(ending.counts.no_rule, 0, "seed {seed}");
+        refused_wipes += ending.counts.refused_of(Kind::Wipe);
+        for (group, kills) in observed.kills {
+            *total.kills.entry(group).or_default() += kills;
         }
-    );
+        for (group, wipes) in observed.wipes {
+            *total.wipes.entry(group).or_default() += wipes;
+        }
+    }
+    for group in ["node", "tb", "client", "mm"] {
+        assert!(
+            total.kills.get(group).copied().unwrap_or(0) > 0,
+            "{group} took some crash: {total:?}"
+        );
+    }
+    for group in ["node", "tb", "client"] {
+        assert!(
+            total.wipes.get(group).copied().unwrap_or(0) > 0,
+            "{group} took some wipe: {total:?}"
+        );
+    }
+    assert!(refused_wipes > 0, "the engine refused some wipe");
 }

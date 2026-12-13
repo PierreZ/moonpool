@@ -2,18 +2,18 @@
 //!
 //! Covers independent `.processes()` groups on one builder (each with its own
 //! per-seed count draw and its own `10.0.{group}.x` IP range), the
-//! `WorkloadTopology` / `FaultContext` group accessors, the
-//! `Attrition::victims` filter (never rebooting outside the pool, replaying
-//! identically for one seed), and one attrition regime per group.
+//! `WorkloadTopology` / `FaultContext` group accessors, and a group whose
+//! fault configuration leaves out reboots (never rebooted, replaying
+//! identically for one seed).
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use moonpool_sim::{
-    Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, NetworkProvider, Process,
-    SimContext, SimulationBuilder, SimulationError, SimulationResult, TcpListenerTrait,
-    TimeProvider, Workload, assert_always,
+    Attrition, AttritionScope, Chaos, ChaosMode, NetworkProvider, Process, SimContext,
+    SimulationBuilder, SimulationError, SimulationResult, TcpListenerTrait, TimeProvider, Workload,
+    assert_always,
 };
 
 /// A boot log shared with the process factories: every `run()` appends the
@@ -108,18 +108,15 @@ impl Workload for TimedWorkload {
     }
 }
 
-/// Every group gets its own attrition regime; the base is shared.
-fn regime(max_dead: usize, victims: AttritionVictims) -> Attrition {
+/// The attrition regime of every test here.
+fn regime() -> Attrition {
     Attrition {
-        max_dead,
         prob_graceful: 0.3,
         prob_crash: 0.5,
         prob_wipe: 0.2,
         recovery_delay_ms: None,
         grace_period_ms: None,
         scope: AttritionScope::PerProcess,
-        victims,
-        wipe_budget: None,
     }
 }
 
@@ -223,23 +220,20 @@ fn registering_the_same_group_twice_panics() {
 }
 
 // ============================================================================
-// Test: a victim filter never reboots a process outside its pool.
+// Test: a group whose configuration leaves out reboots is never rebooted.
 // ============================================================================
 
-/// Run five seeds of filtered attrition over 3 acceptors + 2 spares and
-/// return the boot log.
-fn filtered_attrition(victims: AttritionVictims, seeds: Vec<u64>) -> Vec<String> {
+/// Run seeds of attrition over 3 acceptors + 2 spares that take no fault,
+/// and return the boot log.
+fn spared_attrition(seeds: Vec<u64>) -> Vec<String> {
     let boots = boot_log();
     let report = SimulationBuilder::new()
         .processes(3, RoleProcess::factory("acceptor", &boots))
-        .tags(&[("role", &["voter"])])
-        .expect("tags follow a group")
         .processes(2, RoleProcess::factory("spare", &boots))
-        .tags(&[("role", &["standby"])])
-        .expect("tags follow a group")
+        .only(&[])
         .workload(TimedWorkload(Duration::from_secs(25)))
         .enable_chaos([Chaos::Attrition {
-            config: regime(1, victims),
+            config: regime(),
             mode: ChaosMode::Random,
         }])
         .chaos_duration(Duration::from_secs(10))
@@ -252,38 +246,25 @@ fn filtered_attrition(victims: AttritionVictims, seeds: Vec<u64>) -> Vec<String>
     booted_ips(&boots)
 }
 
-/// Every reboot lands in the pool: spares boot exactly once per seed, and
-/// acceptors boot more often than that because attrition did fire.
-fn assert_only_pool_rebooted(booted: &[String], seeds: usize) {
+#[test]
+fn a_group_that_takes_no_fault_is_never_rebooted() {
+    let seeds: Vec<u64> = vec![1, 2, 3, 4, 5];
+    let booted = spared_attrition(seeds.clone());
     let spare_boots = booted.iter().filter(|ip| ip.starts_with("10.0.2.")).count();
     let acceptor_boots = booted.iter().filter(|ip| ip.starts_with("10.0.1.")).count();
     assert_eq!(
         spare_boots,
-        2 * seeds,
-        "a spare was rebooted despite the victim filter: {booted:?}"
+        2 * seeds.len(),
+        "a spare was rebooted: {booted:?}"
     );
     assert!(
-        acceptor_boots > 3 * seeds,
+        acceptor_boots > 3 * seeds.len(),
         "attrition never rebooted an acceptor: {booted:?}"
     );
 }
 
-#[test]
-fn group_victim_filter_never_reboots_outside_the_group() {
-    let seeds: Vec<u64> = vec![1, 2, 3, 4, 5];
-    let booted = filtered_attrition(AttritionVictims::group("acceptor"), seeds.clone());
-    assert_only_pool_rebooted(&booted, seeds.len());
-}
-
-#[test]
-fn tag_victim_filter_never_reboots_outside_the_tag() {
-    let seeds: Vec<u64> = vec![1, 2, 3, 4, 5];
-    let booted = filtered_attrition(AttritionVictims::tagged("role", "voter"), seeds.clone());
-    assert_only_pool_rebooted(&booted, seeds.len());
-}
-
-/// Build a campaign over 3 acceptors (tagged `role=voter`) with one
-/// attrition regime, and return the configuration error, if any.
+/// Build a campaign over 3 acceptors with one attrition regime, and return
+/// the configuration error, if any.
 fn attrition_config_error(config: Attrition, cluster: bool) -> Option<String> {
     let boots = boot_log();
     let builder = SimulationBuilder::new();
@@ -297,8 +278,6 @@ fn attrition_config_error(config: Attrition, cluster: bool) -> Option<String> {
         builder.processes(3, RoleProcess::factory("acceptor", &boots))
     };
     let result = builder
-        .tags(&[("role", &["voter"])])
-        .expect("tags follow a group")
         .workload(TimedWorkload(Duration::from_secs(1)))
         .enable_chaos([Chaos::Attrition {
             config,
@@ -315,111 +294,33 @@ fn attrition_config_error(config: Attrition, cluster: bool) -> Option<String> {
     }
 }
 
-/// An attrition regime whose victims can never match a process is refused,
-/// as an outage or a gray failure is (#459).
+/// A failure-domain scope with no cluster can never reboot and is refused
+/// (#459).
 #[test]
-fn attrition_victims_that_never_match_are_refused() {
-    let unknown_group =
-        attrition_config_error(regime(1, AttritionVictims::group("learner")), false);
-    assert!(
-        unknown_group
-            .as_deref()
-            .is_some_and(|m| m.contains("unregistered group 'learner'")),
-        "{unknown_group:?}"
-    );
-    let unknown_tag =
-        attrition_config_error(regime(1, AttritionVictims::tagged("role", "spare")), false);
-    assert!(
-        unknown_tag
-            .as_deref()
-            .is_some_and(|m| m.contains("role=spare")),
-        "{unknown_tag:?}"
-    );
-    let known = attrition_config_error(regime(1, AttritionVictims::tagged("role", "voter")), false);
-    assert_eq!(known, None);
-}
-
-/// A failure-domain scope with no cluster, or whose smallest domain is
-/// larger than `max_dead`, can never reboot and is refused (#459).
-#[test]
-fn a_domain_scope_that_can_never_reboot_is_refused() {
-    let per = |scope, max_dead| Attrition {
-        scope,
-        ..regime(max_dead, AttritionVictims::Any)
-    };
-    let no_cluster = attrition_config_error(per(AttritionScope::PerMachine, 2), false);
+fn a_domain_scope_with_no_cluster_is_refused() {
+    let per = |scope| Attrition { scope, ..regime() };
+    let no_cluster = attrition_config_error(per(AttritionScope::PerMachine), false);
     assert!(
         no_cluster.as_deref().is_some_and(|m| m.contains("cluster")),
         "{no_cluster:?}"
     );
-    // A zone holds 2 machines × 2 processes = 4 processes.
-    let too_big = attrition_config_error(per(AttritionScope::PerZone, 3), true);
-    assert!(
-        too_big
-            .as_deref()
-            .is_some_and(|m| m.contains("holds 4 processes, more than max_dead 3")),
-        "{too_big:?}"
-    );
     assert_eq!(
-        attrition_config_error(per(AttritionScope::PerZone, 4), true),
+        attrition_config_error(per(AttritionScope::PerZone), true),
         None
     );
     assert_eq!(
-        attrition_config_error(per(AttritionScope::PerMachine, 2), true),
+        attrition_config_error(per(AttritionScope::PerMachine), true),
         None
     );
 }
 
 #[test]
-fn filtered_attrition_replays_identically_for_one_seed() {
-    let first = filtered_attrition(AttritionVictims::group("acceptor"), vec![42]);
-    let second = filtered_attrition(AttritionVictims::group("acceptor"), vec![42]);
+fn spared_attrition_replays_identically_for_one_seed() {
+    let first = spared_attrition(vec![42]);
+    let second = spared_attrition(vec![42]);
     assert!(
-        first.len() > 3,
+        first.len() > 5,
         "seed 42 should reboot at least one acceptor: {first:?}"
     );
     assert_eq!(first, second, "same seed, same boot sequence");
-}
-
-// ============================================================================
-// Test: one attrition regime per group, each spending its own budget.
-// ============================================================================
-
-#[test]
-fn one_attrition_regime_per_group_reboots_both_groups() {
-    let boots = boot_log();
-    let seeds: Vec<u64> = vec![1, 2, 3, 4, 5];
-    let report = SimulationBuilder::new()
-        .processes(3, RoleProcess::factory("acceptor", &boots))
-        .processes(3, RoleProcess::factory("matchmaker", &boots))
-        .workload(TimedWorkload(Duration::from_secs(25)))
-        .enable_chaos([
-            Chaos::Attrition {
-                config: regime(1, AttritionVictims::group("acceptor")),
-                mode: ChaosMode::Random,
-            },
-            Chaos::Attrition {
-                config: regime(2, AttritionVictims::group("matchmaker")),
-                mode: ChaosMode::Random,
-            },
-        ])
-        .chaos_duration(Duration::from_secs(10))
-        .set_iterations(seeds.len())
-        .set_debug_seeds(seeds.clone())
-        .run()
-        .expect("simulation configuration is valid");
-
-    assert_eq!(report.failed_runs, 0, "{report}");
-    assert!(report.assertion_violations.is_empty(), "{report}");
-    let booted = booted_ips(&boots);
-    let acceptor_boots = booted.iter().filter(|ip| ip.starts_with("10.0.1.")).count();
-    let matchmaker_boots = booted.iter().filter(|ip| ip.starts_with("10.0.2.")).count();
-    assert!(
-        acceptor_boots > 3 * seeds.len(),
-        "the acceptor regime never fired: {booted:?}"
-    );
-    assert!(
-        matchmaker_boots > 3 * seeds.len(),
-        "the matchmaker regime never fired: {booted:?}"
-    );
 }

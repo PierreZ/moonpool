@@ -7,9 +7,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use moonpool_sim::{
-    Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, LocalityConfig, NetworkProvider,
-    Outage, Process, SeedPlan, SimContext, SimulationBuilder, SimulationError, SimulationResult,
-    TimeProvider, Workload,
+    Chaos, ChaosMode, LocalityConfig, NetworkProvider, Outage, Process, SeedPlan, SimContext,
+    SimulationBuilder, SimulationError, SimulationResult, TimeProvider, Workload,
 };
 
 /// Every boot's IP, so a reboot shows up as a repeated entry.
@@ -143,21 +142,6 @@ fn a_plan_replays_the_same_for_one_seed() {
     assert_eq!(run(), run());
 }
 
-/// A regime that reboots a machine as often as its budget allows.
-fn attrition() -> Attrition {
-    Attrition {
-        max_dead: 1,
-        prob_graceful: 0.0,
-        prob_crash: 1.0,
-        prob_wipe: 0.0,
-        recovery_delay_ms: Some(100..200),
-        grace_period_ms: None,
-        scope: AttritionScope::PerProcess,
-        victims: AttritionVictims::group("machine"),
-        wipe_budget: None,
-    }
-}
-
 /// The boots of four seeds of three machines under `chaos`, with `plan`.
 fn boots_under(chaos: Chaos, plan: impl Fn(&mut SeedPlan) + 'static) -> Vec<String> {
     let log: BootLog = Arc::default();
@@ -177,23 +161,6 @@ fn boots_under(chaos: Chaos, plan: impl Fn(&mut SeedPlan) + 'static) -> Vec<Stri
     assert_eq!(report.failed_runs, 0, "{report}");
     assert!(report.assertion_violations.is_empty(), "{report}");
     boots(&log)
-}
-
-#[test]
-fn a_plan_budget_replaces_the_victims_max_dead() {
-    let regime = || Chaos::Attrition {
-        config: attrition(),
-        mode: ChaosMode::Random,
-    };
-    // The base budget reboots machines: more boots than processes.
-    assert!(boots_under(regime(), |_| {}).len() > 12);
-    // A budget of zero for the machines reboots none.
-    assert_eq!(
-        boots_under(regime(), |plan| plan.set_max_dead("machine", 0)).len(),
-        12
-    );
-    // A budget for another group leaves the machines' regime alone.
-    assert!(boots_under(regime(), |plan| plan.set_max_dead("other", 0)).len() > 12);
 }
 
 #[test]

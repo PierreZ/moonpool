@@ -71,8 +71,6 @@ mod disk_full;
 mod disk_queue;
 #[path = "storage/dropped.rs"]
 mod dropped;
-#[path = "storage/exemption.rs"]
-mod exemption;
 #[path = "storage/faults.rs"]
 mod faults;
 #[path = "storage/focus.rs"]

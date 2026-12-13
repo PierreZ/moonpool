@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use futures::io::{AsyncReadExt, AsyncWriteExt};
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_sim::{
-    Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, FaultContext, FaultInjector,
-    GrayFailure, NetworkProvider, OUTAGE_STATE_KEY, Outage, OutageLanded, Process, SimContext,
+    Attrition, AttritionScope, Chaos, ChaosMode, FaultContext, FaultInjector, GrayFailure,
+    GrayVictims, NetworkProvider, OUTAGE_STATE_KEY, Outage, OutageLanded, Process, SimContext,
     SimulationBuilder, SimulationError, SimulationResult, TcpListenerTrait, TimeProvider, Workload,
 };
 
@@ -327,7 +327,7 @@ fn gray_on_spares(declared: bool, slowed: &Arc<Mutex<Vec<String>>>) -> Simulatio
         .processes(1, Server::factory(&log))
         .workload(StartSpares)
         .enable_chaos([Chaos::GrayFailure {
-            config: GrayFailure::new(1).victims(AttritionVictims::group("spare")),
+            config: GrayFailure::new(1).victims(GrayVictims::group("spare")),
             mode: ChaosMode::Random,
         }])
         .fault_factory(move || Box::new(SlowWatch(watch.clone())))
@@ -500,15 +500,12 @@ fn a_retired_process_never_restarts_and_keeps_its_disk() {
         .fault_factory(|| Box::new(DiskReader))
         .enable_chaos([Chaos::Attrition {
             config: Attrition {
-                max_dead: 1,
                 prob_graceful: 0.0,
                 prob_crash: 1.0,
                 prob_wipe: 0.0,
                 recovery_delay_ms: Some(100..500),
                 grace_period_ms: None,
                 scope: AttritionScope::PerProcess,
-                victims: AttritionVictims::Any,
-                wipe_budget: None,
             },
             mode: ChaosMode::Random,
         }])
@@ -565,15 +562,12 @@ impl Workload for SpawnUnderChaos {
 fn attrition() -> Chaos {
     Chaos::Attrition {
         config: Attrition {
-            max_dead: 1,
             prob_graceful: 0.3,
             prob_crash: 0.7,
             prob_wipe: 0.0,
             recovery_delay_ms: Some(100..1000),
             grace_period_ms: Some(100..500),
             scope: AttritionScope::PerProcess,
-            victims: AttritionVictims::Any,
-            wipe_budget: None,
         },
         mode: ChaosMode::Random,
     }

@@ -43,7 +43,6 @@ pub(super) struct RunOrchestratorInputs<'a, P: ProviderBundle> {
     obs_handle: SimulationLayerHandle,
     run_time_budget: Duration,
     max_spawns: usize,
-    shard_faults: crate::runner::shard::ShardFaults,
     seed_values: Vec<(String, u64)>,
     providers: Arc<ProviderFactory<P>>,
 }
@@ -370,7 +369,6 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             obs_handle,
             run_time_budget,
             max_spawns,
-            shard_faults,
             seed_values,
             providers,
         } = inputs;
@@ -390,7 +388,6 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
                 iteration_count,
                 run_time_budget,
                 max_spawns,
-                shard_faults,
                 seed_values: &seed_values,
                 task_panics: tracker,
                 providers: &*providers,
@@ -504,7 +501,6 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         // delay fault merely because the sampled network config enabled it.
         sim.prepare_buggified_delay_campaign();
         sim.set_storage_config(storage_config);
-        sim.set_storage_exemption(self.storage_exemption.clone());
         if let Some(event) = families {
             sim.note_fault(event);
         }
@@ -512,9 +508,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     }
 
     /// This seed's attrition regimes and outages, in registration order,
-    /// with the seed plan applied: its `max_dead` for a regime's victims
-    /// replaces the base before the swarm draw, and an outage it calms makes
-    /// no draw.
+    /// with the seed plan applied: an outage it calms makes no draw.
     fn regimes_for_seed(
         &self,
         plan: &super::SeedPlan,
@@ -529,12 +523,6 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             .attritions
             .iter()
             .map(|(base, mode)| {
-                // A plan's budget for the victims replaces the base before
-                // the swarm draw.
-                let mut base = base.clone();
-                if let Some(max_dead) = plan.max_dead(&base.victims) {
-                    base.max_dead = max_dead;
-                }
                 ChaosMode::resolve(
                     Some(*mode),
                     || base.clone(),
@@ -659,7 +647,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
                 // A regime on a group spawned mid-run picks its victims late.
                 let late = matches!(
                     &gray.victims,
-                    crate::AttritionVictims::Group(group) if spawnable_groups.contains(group)
+                    crate::GrayVictims::Group(group) if spawnable_groups.contains(group)
                 );
                 fault_injectors.push(Box::new(
                     crate::runner::gray_failure::GrayFailureInjector::new(
@@ -705,7 +693,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         if let Some(reason) = self
             .attritions
             .iter()
-            .find_map(|(attrition, mode)| self.attrition_invalid(attrition, *mode, &registered))
+            .find_map(|(attrition, _)| self.attrition_invalid(attrition))
         {
             return Err(SimulationError::InvalidConfiguration(reason));
         }
@@ -759,79 +747,22 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             .all(|entry| matches!(entry, WorkloadEntry::Factory { .. }))
     }
 
-    /// Why an attrition regime can never reboot a process, if it cannot: its
-    /// victims name a group or a tag that no process has, its failure-domain
-    /// scope has no `.cluster()` topology among its victims, or (with
-    /// [`ChaosMode::Random`], which keeps `max_dead` as written) the smallest
-    /// domain any seed can draw holds more victims than `max_dead`. `Swarm`
-    /// draws its own budget and only picks a scope that fits it.
-    fn attrition_invalid(
-        &self,
-        attrition: &Attrition,
-        mode: ChaosMode,
-        registered: &[&str],
-    ) -> Option<String> {
-        use crate::locality::DomainLevel;
-        use crate::runner::process::{AttritionScope, AttritionVictims};
-        match &attrition.victims {
-            AttritionVictims::Group(group) if !registered.contains(&group.as_str()) => {
-                return Some(format!(
-                    "a Chaos::Attrition names the unregistered group '{group}' \
-                     (declare a group spawned mid-run with SimulationBuilder::spawnable_group)"
-                ));
-            }
-            AttritionVictims::Tagged { key, value }
-                if !self
-                    .process_entries
-                    .iter()
-                    .any(|entry| entry.tags.offers(key, value)) =>
-            {
-                return Some(format!(
-                    "a Chaos::Attrition names the tag '{key}={value}', which no process group \
-                     carries (give it to a group with SimulationBuilder::tags)"
-                ));
-            }
-            _ => {}
-        }
-        let level = match attrition.scope {
-            AttritionScope::PerProcess => return None,
-            AttritionScope::PerMachine => DomainLevel::Machine,
-            AttritionScope::PerZone => DomainLevel::Zone,
-            AttritionScope::PerDatacenter => DomainLevel::Datacenter,
-        };
-        let clusters: Vec<&crate::LocalityConfig> = self
-            .process_entries
-            .iter()
-            .filter(|entry| match &attrition.victims {
-                AttritionVictims::Group(group) => entry.name == *group,
-                AttritionVictims::Any | AttritionVictims::Tagged { .. } => true,
-            })
-            .filter_map(|entry| entry.locality.as_ref())
-            .collect();
-        let scope = attrition.scope;
-        if clusters.is_empty() {
-            return Some(format!(
-                "a Chaos::Attrition with scope {scope:?} reboots whole failure domains, but no \
-                 victim has a SimulationBuilder::cluster topology: it would never reboot"
-            ));
-        }
-        // A tag filter can leave fewer victims in a domain than it holds, so
-        // only the other filters have a known domain size.
-        if mode != ChaosMode::Random || matches!(attrition.victims, AttritionVictims::Tagged { .. })
-        {
+    /// Why an attrition regime can never reboot a process, if it cannot:
+    /// its failure-domain scope has no `.cluster()` topology.
+    fn attrition_invalid(&self, attrition: &Attrition) -> Option<String> {
+        use crate::runner::process::AttritionScope;
+        if attrition.scope == AttritionScope::PerProcess {
             return None;
         }
-        let smallest = clusters
+        let scope = attrition.scope;
+        let clustered = self
+            .process_entries
             .iter()
-            .map(|cluster| cluster.smallest_domain(level))
-            .min()
-            .unwrap_or_default();
-        (smallest > attrition.max_dead).then(|| {
+            .any(|entry| entry.locality.is_some());
+        (!clustered).then(|| {
             format!(
-                "a Chaos::Attrition with scope {scope:?} can never reboot: the smallest domain \
-                 holds {smallest} processes, more than max_dead {} (raise max_dead, or use \
-                 ChaosMode::Swarm, which picks a scope that fits)",
-                attrition.max_dead
+                "a Chaos::Attrition with scope {scope:?} reboots whole failure domains, but no \
+                 process group has a SimulationBuilder::cluster topology: it would never reboot"
             )
         })
     }
@@ -1015,6 +946,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         }
         let mut factories = std::collections::BTreeMap::new();
         let mut plans = std::collections::BTreeMap::new();
+        let mut faults = std::collections::BTreeMap::new();
         let mut registry = crate::runner::tags::TagRegistry::new();
         let mut machine_registry = MachineRegistry::new();
         let mut group_registry = GroupRegistry::new();
@@ -1028,6 +960,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             // Listed even when this seed drew zero members.
             group_registry.declare(base_name);
             factories.insert(base_name.clone(), entry.factory.clone());
+            faults.insert(base_name.clone(), entry.faults.clone());
             plans.insert(
                 base_name.clone(),
                 crate::runner::membership::GroupPlan {
@@ -1061,6 +994,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             machine_registry,
             group_registry,
             plans,
+            faults,
         })
     }
 
@@ -1656,7 +1590,6 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             obs_handle: obs_handle.clone(),
             run_time_budget: self.run_time_budget,
             max_spawns: self.max_spawns,
-            shard_faults: self.shard_faults.clone(),
             seed_values: plan
                 .values()
                 .map(|(key, value)| (key.to_string(), value))

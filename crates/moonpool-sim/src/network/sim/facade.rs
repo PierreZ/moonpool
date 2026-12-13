@@ -47,11 +47,6 @@ impl SimWorld {
         self.inner.write().network.set_localities(localities);
     }
 
-    /// Installs (or with `None` removes) the guard random partitions ask.
-    pub(crate) fn set_partition_guard(&self, guard: Option<crate::network::PartitionGuard>) {
-        self.inner.write().network.set_partition_guard(guard);
-    }
-
     /// Adds a tap that is shown every delivery of stream bytes for the rest
     /// of this world's life (see [`NetworkTap`](crate::network::NetworkTap)).
     pub fn tap_network(&self, tap: crate::network::NetworkTap) {

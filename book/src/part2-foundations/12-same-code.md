@@ -27,7 +27,9 @@ moonpool_buggify::hint!("journal commit: entries written, not synced", COMMIT_HI
 segment.sync().await?;
 ```
 
-The code never names a fault. It says "this is interesting". In production the point draws nothing, asks no one, and the future resolves at once. In a simulation the point is a disruptive buggify site: activated once per run, firing at `POINT_PROB` (5%) per call or at the rate the site gives. When it fires, moonpool-sim's `HintSink` finds the calling process through the owner of the task being polled and asks the first attrition regime whose victim filter admits that process. The regime's `max_dead` budget, reboot kinds and recovery delays apply, as for its own timed reboots. The harness can add a `HintVeto` for a budget the simulator cannot see. A seed whose swarm drew the never-reboot regime never reboots on a hint. [hint!: Naming Fault Sites](../part3-building/29-hints.md) covers the vetoes.
+The code never names a fault. It says "this is interesting". In production the point draws nothing, asks no one, and the future resolves at once. In a simulation the point is a disruptive buggify site: activated once per run, firing at `POINT_PROB` (5%) per call or at the rate the site gives. When it fires, moonpool-sim's `HintSink` finds the calling process through the owner of the task being polled and asks the seed's first attrition regime. The regime's reboot kinds and recovery delays apply, as for its own timed reboots, and the fault engine judges the reboot against the shards the code declared with `shard!`. A seed whose swarm drew the never-reboot regime never reboots on a hint. [hint!: Naming Fault Sites](../part3-building/29-hints.md) covers the three checks.
+
+The same crate lets the code name what it holds. A replicated store calls `shard!("orders", keep = Keep::Majority, members = replicas)` each time it decides who holds a whole copy. In production the call does nothing and evaluates no argument. In a simulation it tells the fault engine which faults the data survives. [Shards and the Fault Engine](../part3-building/33-aimed-faults.md) covers it.
 
 **The code's own choices use buggify.** When the code itself picks a rare but legal behaviour, it uses the inline macros: `buggify!()` fires at 25% while its site is active, `buggify_with_prob!(p)` at a site rate, `buggify_fault_with_prob!(p)` for a site that makes an operation fail and goes silent in the recovery tail, `buggify_named!("label", p)` for a site a harness can switch per seed with `set_activation`, and `buggify_pick!` and `buggify_range!` for a site that overrides a choice or stretches a value. moonpool-rpc uses these inside its shipped transport: a session cut right after a frame, a request refused as `Overloaded`, a deferred stream acknowledgement. `cpu_charge(duration)` is the same idea for CPU time: shipped code reports that it did a known amount of work, and a simulator with a CPU model makes that work take time.
 
@@ -38,6 +40,7 @@ All of this costs nothing outside a simulation. moonpool-buggify is a pure-std c
 - every `buggify!`, `buggify_with_prob!`, `buggify_fault_with_prob!` and `buggify_named!` site evaluates to `false` with no draw and no side effect
 - `buggify_pick!` and `buggify_range!` return `None`
 - `hint!` returns a future that resolves at once, without asking any sink
+- `shard!` records nothing and does not evaluate its arguments
 - `cpu_charge` does one thread-local read and returns
 - `is_simulated()` returns `false`, so code can tilt a rate or a check in simulation without changing an outcome a caller can observe
 

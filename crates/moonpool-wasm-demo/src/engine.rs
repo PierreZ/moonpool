@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use moonpool_sim::runner::builder::{ProcessCount, WorkloadCount};
 use moonpool_sim::{
-    Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, FieldValue, Invariant,
-    NetworkFault, NetworkFaultMask, SIM_FAULT_EVENT_NAME, SimulationBuilder, StorageFault,
-    StorageFaultMask, TraceEvent, TraceQuery, rng_call_count,
+    Attrition, AttritionScope, Chaos, ChaosMode, FieldValue, Invariant, NetworkFault,
+    NetworkFaultMask, SIM_FAULT_EVENT_NAME, SimulationBuilder, StorageFault, StorageFaultMask,
+    TraceEvent, TraceQuery, rng_call_count,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -387,7 +387,6 @@ fn chaos_surfaces(chaos: ChaosSet, swarm: bool) -> Vec<Chaos> {
         out.push(Chaos::Attrition {
             config: Attrition {
                 // The one bank: a reboot stops the whole service.
-                max_dead: 1,
                 prob_graceful: 0.3,
                 prob_crash: 0.7,
                 prob_wipe: 0.0,
@@ -396,8 +395,6 @@ fn chaos_surfaces(chaos: ChaosSet, swarm: bool) -> Vec<Chaos> {
                 recovery_delay_ms: Some(200..1000),
                 grace_period_ms: None,
                 scope: AttritionScope::PerProcess,
-                victims: AttritionVictims::group(BANK),
-                wipe_budget: None,
             },
             mode: ChaosMode::Random,
         });

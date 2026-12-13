@@ -21,24 +21,19 @@ Attrition is moonpool's built-in injector for that drizzle of failures. During t
 ## The Attrition Configuration
 
 ```rust
-use moonpool_sim::{Attrition, AttritionScope, AttritionVictims};
+use moonpool_sim::{Attrition, AttritionScope};
 
 Attrition {
-    max_dead: 1,
     prob_graceful: 0.3,
     prob_crash: 0.5,
     prob_wipe: 0.2,
     recovery_delay_ms: Some(1000..10000),
     grace_period_ms: Some(2000..5000),
     scope: AttritionScope::PerProcess,
-    victims: AttritionVictims::Any,
-    wipe_budget: None,
 }
 ```
 
-**`max_dead`** caps the processes dead at the same time **among this injector's victims**. A process counts as dead from the instant its reboot is decided, graceful or crash, until its restart runs. Victims are drawn only from live processes, and a reboot aimed at a dead process is skipped, so one outage never schedules two restarts.
-
-**`prob_graceful`, `prob_crash`, `prob_wipe`** are weights, not probabilities. They need not sum to 1.0. The injector normalizes them and draws a kind. `prob_wipe: 0.0` disables wipes. All three at zero means always crash.
+**`prob_graceful`, `prob_crash`, `prob_wipe`** are weights, not probabilities. They need not sum to 1.0. The injector normalizes them and draws a kind. `prob_wipe: 0.0` disables wipes. All three at zero is the never-reboot regime.
 
 **`recovery_delay_ms`** is the range a dead process stays dead, drawn per reboot. `None` means `1000..10000`.
 
@@ -46,29 +41,26 @@ Attrition {
 
 **`scope`** is the failure domain a reboot targets. `PerProcess` kills one process. `PerMachine`, `PerZone` and `PerDatacenter` kill every collocated process together and need a `.cluster()` topology.
 
-**`victims`** is who may die at all. `AttritionVictims::Any` draws over every server process. `AttritionVictims::group("acceptor")` and `AttritionVictims::tagged("role", "voter")` narrow the pool.
-
-**`wipe_budget`** bounds the wiped processes of the pool that are not yet healed. `None` (the default) leaves wipes bounded by `max_dead` alone. [Rolling Wipes](#rolling-wipes-the-wipe-budget) explains it.
+What is missing is a count of how many processes may die. Attrition does not decide who may go down. The [fault engine](33-aimed-faults.md) does. Victims are drawn only from live processes, and a reboot aimed at a dead process is skipped, so one outage never schedules two restarts.
 
 ## Using Attrition
 
 ```rust
 use std::time::Duration;
-use moonpool_sim::{Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, SimulationBuilder};
+use moonpool_sim::{Attrition, AttritionScope, Chaos, ChaosMode, GroupFaults, Keep, SimulationBuilder};
 
 SimulationBuilder::new()
     .processes(3, || Box::new(MyProcess::new()))
+    // Three replicas that must keep a majority: one may be down or empty.
+    .faults(GroupFaults::Static(Keep::Majority))
     .enable_chaos([Chaos::Attrition {
         config: Attrition {
-            max_dead: 1,
             prob_graceful: 0.3,
             prob_crash: 0.5,
             prob_wipe: 0.2,
             recovery_delay_ms: None,
             grace_period_ms: None,
             scope: AttritionScope::PerProcess,
-            victims: AttritionVictims::Any,
-            wipe_budget: None,
         },
         mode: ChaosMode::Random,
     }])
@@ -77,99 +69,65 @@ SimulationBuilder::new()
     .run()?;
 ```
 
-`chaos_duration` is required. `run()` returns `SimulationError::InvalidConfiguration` for a builder that registers attrition without it, instead of dropping the injector unrun. It also refuses a regime that can never reboot a process: victims that name an unregistered group or a tag that no group carries, a correlated scope with no `.cluster()` topology among its victims, or (in `ChaosMode::Random`) a correlated scope whose smallest domain holds more processes than `max_dead`. Each of these would leave the seed green while no reboot happens. When the window closes, no new reboot is scheduled. A reboot already decided still completes: its restart is a scheduled event, so no victim is stranded down into the recovery tail. The tail is where the rebooted process rejoins and the cluster reconverges, so give the workload enough time there.
+`chaos_duration` is required. `run()` returns `SimulationError::InvalidConfiguration` for a builder that registers attrition without it, instead of dropping the injector unrun. It also refuses a correlated scope when no group has a `.cluster()` topology: that regime would leave the seed green while no reboot happens. When the window closes, no new reboot is scheduled. A reboot already decided still completes: its restart is a scheduled event, so no victim is stranded down into the recovery tail. The tail is where the rebooted process rejoins and the cluster reconverges, so give the workload enough time there.
 
 ## Random or Swarm
 
 `ChaosMode::Random` runs the regime as written on every seed. `ChaosMode::Swarm` draws the **regime** per seed, in six draws on the simulation stream:
 
-1. `max_dead` becomes 0 on half the seeds. That is the never-reboot regime, which finds the slow leaks and timer bugs that constant restarting hides.
+1. Every weight becomes 0 on half the seeds. That is the never-reboot regime, which finds the slow leaks and timer bugs that constant restarting hides.
 2. Each reboot kind is masked off on half the seeds. One kind left is a single-mode regime, such as always-crash or graceful-only.
 3. The recovery-delay range is scaled to between 50% and 200% of the configured one.
-4. With `.cluster()`, the scope is drawn among `PerProcess` and the correlated scopes whose domains all fit `max_dead`. A flat `.processes()` campaign keeps its scope.
+4. With `.cluster()`, the scope is drawn among `PerProcess` and the correlated scopes whose domains all hold processes. A flat `.processes()` campaign keeps its scope.
 
 The injector still makes its usual draws per reboot for kind, delay and victim. The regime costs a fixed footprint at a fixed position, so it replays with the seed. Regimes are drawn in registration order after the stream is reseeded. [Swarm Testing](28-swarm-testing.md) explains why the never-reboot seed is as valuable as the crash-heavy one.
 
-## The max_dead Constraint
+## Who May Go Down: the Fault Engine
 
-`max_dead` is the bridge between chaos and correctness. Without it, attrition could kill every node at once, which is chaos but not useful chaos. Set it to what your system claims to survive. Replication factor 3 tolerates one failure, so `max_dead: 1`. A system that needs 3 of 5 nodes uses `max_dead: 2`. Attrition then tests failures the system **should** survive, not failures that no design survives.
+Attrition draws a victim and a kind. Then it asks the fault engine. The engine knows what each process group holds, because the harness set it with `.faults(..)` and the code declared it with `shard!`. It answers with one rule: after the fault, every shard still keeps the copies its `Keep` needs. [Shards and the Fault Engine](33-aimed-faults.md) has the full model.
 
-The budget is per victim pool. With `AttritionVictims::Any` it is the whole cluster. With a group or tag filter it is that pool alone, so "at most one dead acceptor" means exactly that, whatever happens to the matchmakers. A reboot hint from the code (see [hint!](29-hints.md)) spends the same budget: the first regime whose filter admits the hinting process decides, and a full budget refuses the hint.
+A refusal does not skip the round. It makes the reboot milder:
 
-## Rolling Wipes: the Wipe Budget
+- A wipe the engine refuses becomes a crash.
+- A crash the engine refuses becomes a kill that keeps the page cache. The process dies, but nothing unsynced is lost, so no copy tears.
+- A graceful reboot and a kill that keeps the page cache lose nothing. The engine is not asked.
 
-`max_dead` counts processes that are **dead**. A wiped process is dead only during its recovery delay. It then restarts, alive but empty, long before the system has rebuilt what it lost. So two wipes a few seconds apart each pass `max_dead: 1`, and together they can erase two of three replicas. A Paxos deployment with three matchmakers lost two of them that way, 6 s apart.
+A process whose group leaves out `Kind::Reboot` (`.only(&[..])`) takes no attrition reboot at all.
 
-A wipe budget makes wipes roll through the pool, one healed process at a time:
+This is why the old dead-process budget is gone. A wiped process is dead only during its recovery delay. It then restarts, alive but empty, long before the system has rebuilt what it lost. A budget that counts dead processes lets two wipes a few seconds apart erase two of three replicas. A Paxos deployment with three matchmakers lost two of them that way, 6 s apart. The engine counts the empty copy as lost until the code lists that machine again in a `shard!` call, so the second wipe becomes a crash.
 
-```rust
-use moonpool_sim::{WipeHeal, WipeLedger};
+The engine draws nothing. The kind is drawn as before, then judged, so a seed draws the same values whatever the verdict. A reboot hint from the code (see [hint!](29-hints.md)) goes to the seed's first regime and asks the engine the same way.
 
-let regime = Attrition {
-    max_dead: 1,
-    victims: AttritionVictims::group("matchmaker"),
-    ..base
-}
-.wipe_budget(1, WipeHeal::Signal); // at most one unhealed wipe
+## One Regime per Entry
 
-// In the system under test, once a wiped node has caught up:
-WipeLedger::heal(ctx.state(), ctx.my_ip());
-```
-
-A wiped process is **unhealed** from the instant its wipe is decided until it heals. While the pool holds `max_unhealed` unhealed processes, a drawn `CrashAndWipe` becomes a plain `Crash`. A group wipe (a machine, zone or datacenter scope) counts every process of the group. A victim that is itself unhealed does not count twice, since wiping it again loses nothing more. The downgrade applies on every path the regime reboots through: timed reboots, failure-domain reboots, and [hints](29-hints.md).
-
-Two ways to heal:
-
-- **`WipeHeal::Signal`**: the harness declares a process healed with `WipeLedger::heal(state, ip)`. It returns whether the process was unhealed, so calling it on every catch-up is safe. Only the system knows when a replaced node has caught up. A process never signaled stays unhealed for the rest of the run, so every later wipe in its pool is a crash.
-- **`WipeHeal::After(duration)`**: healed that long in simulated time after the wiped process restarts. A signal heals it earlier.
-
-`WipeLedger::unhealed(state)` lists the processes wiped and not yet signaled healed. [Replicated fault patterns](33-aimed-faults.md) read the ledger too: an unhealed wipe counts as a lost copy, healed by the signal or by the `WipeHeal::After` bound of the regime that wiped it. Every reader judges a wipe by that one heal, so a scripted wipe that lands in a pool whose budget heals `After` a delay still waits for the signal. And a drawn wipe whose group already holds damage in another domain becomes a crash, whatever the budget.
-
-The budget costs no randomness. The kind is drawn as before, then judged against the ledger, so a seed draws the same values with or without a budget. Swarm mode copies `wipe_budget` through and draws nothing for it. Every wipe enters the ledger, including a scripted `FaultContext::reboot(ip, RebootKind::CrashAndWipe)` and a process that crashes itself with a wipe. A scripted wipe is never downgraded, but it counts against a budgeted pool it lands in.
-
-## Role-Aware Victims: One Regime per Group
-
-A cluster rarely has one kind of node. Once you register [process groups](27-process-groups.md), uniform attrition draws its victim over **every** process. On a seed with three acceptors and five spares, most kills land on the spares, and the consensus tier you meant to stress barely notices. Tell attrition who it may kill:
-
-```rust
-Attrition {
-    max_dead: 1,
-    victims: AttritionVictims::group("acceptor"),   // never a spare
-    ..base
-}
-```
-
-The filter costs no randomness. The victim is drawn uniformly over the **eligible** processes, so a filter that excludes nothing leaves every seed's draw schedule untouched, and a filter that leaves nothing eligible skips the round without a draw. It applies to every scope: a machine-scoped reboot only picks machines that host an eligible process and only kills the eligible processes on it.
-
-Because the budget is per pool, each group can have its own regime. Every `Chaos::Attrition` entry adds one independent injector:
+Every `Chaos::Attrition` entry adds one independent injector, and each injector draws over every live server process. Two entries are two drizzles of failure side by side, for example a slow graceful regime and a fast crash regime:
 
 ```rust
 .enable_chaos([
     Chaos::Attrition {
-        // Acceptors: at most one down at a time, regime swarmed per seed.
-        config: Attrition { max_dead: 1, victims: AttritionVictims::group("acceptor"), ..base.clone() },
+        // Rolling deployments, regime swarmed per seed.
+        config: Attrition { prob_graceful: 1.0, prob_crash: 0.0, prob_wipe: 0.0, ..base.clone() },
         mode: ChaosMode::Swarm,
     },
     Chaos::Attrition {
-        // Matchmakers: hammered independently, up to three down at once.
-        config: Attrition { max_dead: 3, victims: AttritionVictims::group("matchmaker"), ..base },
+        // Kernel panics and lost disks.
+        config: Attrition { prob_graceful: 0.0, prob_crash: 0.7, prob_wipe: 0.3, ..base },
         mode: ChaosMode::Random,
     },
 ])
 ```
 
-The two injectors run side by side and never block each other. In the report each carries its filter in its name (`attrition[group=acceptor]`, `attrition[tag=role=voter]`), so a failing seed says which regime was live.
+To keep a role safe, tell the engine what that role holds instead of filtering victims. A group of spares stays `GroupFaults::Random` and takes any fault. A consensus tier takes `GroupFaults::Static(Keep::Majority)`. A group that must never lose its disk takes `.only(&[Kind::Reboot])`.
 
 ## Failure Domains: Correlated Reboots
 
-`max_dead: 1` protects you from two random deaths at once. Real outages are rarely random and rarely one node at a time. A host reboots and every process pinned to it dies together. These are **correlated failures**, and they break quorum logic because the nodes that die were never independent.
+A per-process regime kills one process at a time. Real outages are rarely random and rarely one node at a time. A host reboots and every process pinned to it dies together. These are **correlated failures**, and they break quorum logic because the nodes that die were never independent.
 
 Flat IPs cannot express this, so moonpool uses FoundationDB's hierarchy: datacenter, zone, machine, process. You describe it with `.cluster()` and a `LocalityConfig`, which [Process Groups, Tags and Topology](27-process-groups.md) covers. With a topology in place, `scope` earns its keep:
 
 ```rust
 .enable_chaos([Chaos::Attrition {
     config: Attrition {
-        max_dead: 2,  // one machine's worth of processes
         scope: AttritionScope::PerMachine,
         ..base
     },
@@ -177,6 +135,6 @@ Flat IPs cannot express this, so moonpool uses FoundationDB's hierarchy: datacen
 }])
 ```
 
-`PerMachine` picks a machine and reboots **every process on it in the same instant**, as a host kernel panic would. `PerZone` does the same one level up, and `PerDatacenter` takes a region. `max_dead` still counts processes, and a group reboot is atomic against it: the injector only kills a domain when the whole group fits the remaining budget. With two processes per machine, `max_dead: 2` lets exactly one machine be down and never leaves a machine half-dead. A domain with no live eligible process is never drawn.
+`PerMachine` picks a machine and reboots **every process on it in the same instant**, as a host kernel panic would. `PerZone` does the same one level up, and `PerDatacenter` takes a region. The fault engine judges each process of the domain, one after the other, and applies each admitted fault before it judges the next. So a machine that holds two copies of one shard is judged as two losses. A process the engine refuses keeps its page cache, or keeps its disk if the refused fault was a wipe. A domain with no live process is never drawn.
 
-A machine reboot and a rack power loss look alike but differ in one way: attrition stays under `max_dead`, so a quorum always survives. A fault that takes a **whole group** at once, past any budget, is `Chaos::Outage`, in [Correlated Outages and Self-Crashes](30-outages.md). A scripted sequence ("crash node X, wait for the workload, bring X back") is a custom injector, in [Custom Fault Injectors](31-custom-faults.md).
+A machine reboot and a rack power loss look alike but differ in one way: attrition asks the engine, so the declared shards always keep their copies. A fault that takes a **whole group** at once is `Chaos::Outage`, in [Correlated Outages and Self-Crashes](30-outages.md). A scripted sequence ("crash node X, wait for the workload, bring X back") is a custom injector, in [Custom Fault Injectors](31-custom-faults.md).

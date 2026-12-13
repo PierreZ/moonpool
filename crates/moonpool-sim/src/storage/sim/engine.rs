@@ -256,10 +256,10 @@ impl StorageEngine {
             }
             let file_id = FileId(self.state.next_file_id);
             self.state.next_file_id += 1;
-            // The coin is drawn first, so an exemption never shifts the stream.
+            // The coin is drawn first, so immunity never shifts the stream.
             let garbage_fill = sim_random::<f64>()
                 < self.state.config_for(owner_ip).garbage_fill_probability
-                && !self.state.exempt(&path);
+                && !self.state.immune(owner_ip);
             if garbage_fill {
                 assert_reachable!("disk: file fills never-written sectors with garbage");
             } else {
@@ -477,10 +477,10 @@ impl StorageEngine {
         self.state.eligibility.set(mask);
     }
 
-    /// Install the paths no storage fault may touch (see
-    /// [`StorageExemption`](crate::storage::StorageExemption)).
-    pub(crate) fn set_exemption(&mut self, exemption: Option<crate::storage::StorageExemption>) {
-        self.state.eligibility.set_exemption(exemption);
+    /// Install the machines no storage fault may touch: those whose group
+    /// leaves out damage.
+    pub(crate) fn set_immune(&mut self, ips: std::collections::BTreeSet<IpAddr>) {
+        self.state.immune = ips;
     }
 
     /// Add one group's replicated fault pattern.
@@ -516,12 +516,6 @@ impl StorageEngine {
         self.state.shards = book;
     }
 
-    /// Install the run's wipe ledger, which the replicated fault patterns
-    /// read (see `StorageState::wipes`).
-    pub(crate) fn set_wipe_ledger(&mut self, ledger: Option<crate::runner::wipe::WipeLedger>) {
-        self.state.wipes = ledger;
-    }
-
     /// The processes whose disk is lost now in a replicated group (see
     /// `StorageState::lost_in_groups`).
     pub(crate) fn lost_in_groups(&self) -> std::collections::BTreeSet<IpAddr> {
@@ -534,40 +528,17 @@ impl StorageEngine {
         self.state.wipe_keeps_tolerance(victim)
     }
 
-    /// Whether `ip` may lose every copy it holds (see
-    /// `StorageState::replica_loss_allowed`).
-    pub(crate) fn replica_loss_allowed(&self, ip: IpAddr) -> bool {
-        self.state.replica_loss_allowed(ip)
+    /// Judge `fault` on the disks as they are now, and apply it to the
+    /// fault engine when the rule allows it (see `StorageState::admit_fault`).
+    pub(crate) fn admit_fault(
+        &self,
+        fault: &crate::engine::Fault,
+    ) -> Result<(), crate::engine::Refusal> {
+        self.state.admit_fault(fault)
     }
 
-    /// Mark `ip` wiped in the shard book, if one is installed.
-    pub(crate) fn note_shard_wipe(&self, ip: IpAddr) {
-        if let Some(book) = &self.state.shards {
-            book.note_wipe(ip);
-        }
-    }
-
-    /// Mark `ip`'s copy of `shard` alone lost in the shard book, if one is
-    /// installed.
-    pub(crate) fn note_shard_loss(&self, ip: IpAddr, shard: &str) {
-        if let Some(book) = &self.state.shards {
-            book.note_shard_loss(ip, shard);
-        }
-    }
-
-    /// Count one shard-gate downgrade, if a book is installed.
-    pub(crate) fn count_shard_downgrade(&self, kind: crate::runner::shard::Downgrade) {
-        if let Some(book) = &self.state.shards {
-            book.count(kind);
-        }
-    }
-
-    /// Whether `ip`'s copy of `(shard, stripe)` is clean on its disk.
-    pub(crate) fn shard_copy_intact(&self, ip: IpAddr, shard: &str, stripe: Option<u64>) -> bool {
-        self.state.copy_intact(ip, shard, stripe)
-    }
-
-    /// Whether damage to `bytes` of `owner`'s `path` keeps every shard durable.
+    /// Whether the fault engine allows damage to `bytes` of `owner`'s
+    /// `path` now.
     pub(crate) fn shard_damage_allowed(
         &self,
         owner: IpAddr,
@@ -577,9 +548,16 @@ impl StorageEngine {
         self.state.damage_allowed(owner, path, bytes)
     }
 
-    /// Whether a crash of `ip` now could break a shard's `durable` need.
-    pub(crate) fn crash_endangers_shards(&self, ip: IpAddr) -> bool {
-        self.state.crash_endangers_shards(ip)
+    /// Record `fault` in the fault engine with no judgement.
+    pub(crate) fn record_fault(&self, fault: &crate::engine::Fault) {
+        if let Some(book) = &self.state.shards {
+            book.record(fault);
+        }
+    }
+
+    /// Read every copy off the disks into the fault engine.
+    pub(crate) fn refresh_shards(&self) {
+        self.state.refresh_shards(None);
     }
 
     /// Replace `ip`'s published layout.
@@ -677,7 +655,7 @@ impl StorageEngine {
         let len = file.image.durable_size();
         if file.image.corrupt_bytes(bytes.clone()) {
             if !bytes.is_empty() {
-                // Exactly these bytes: the shard gate judged them, and the
+                // Exactly these bytes: the fault engine judged them, and the
                 // end-of-run copy count must judge the same ones, not the
                 // sectors' other bytes.
                 file.image.mark_damaged_bytes(bytes);
@@ -748,12 +726,23 @@ impl StorageEngine {
             .ok_or_else(|| not_found(path))
     }
 
-    /// Whether no storage fault may touch `owner`'s file at `path` (see
-    /// [`StorageExemption`](crate::storage::StorageExemption)). A missing
-    /// file is not exempt.
-    pub(crate) fn owner_file_exempt(&self, owner: IpAddr, path: &str) -> bool {
-        self.file_id_of(owner, path)
-            .is_ok_and(|file_id| self.file_exempt(file_id))
+    /// Whether the fault engine knows `ip` up (always, with no shard book).
+    pub(crate) fn fault_machine_up(&self, ip: IpAddr) -> bool {
+        self.state.shards.as_ref().is_none_or(|book| book.is_up(ip))
+    }
+
+    /// Whether the group of `ip` allows faults of `kind` (every kind with
+    /// no shard book).
+    pub(crate) fn fault_kind_allowed(&self, ip: IpAddr, kind: crate::engine::Kind) -> bool {
+        self.state
+            .shards
+            .as_ref()
+            .is_none_or(|book| book.allows_kind(ip, kind))
+    }
+
+    /// Whether no storage fault may touch `owner`'s disk.
+    pub(crate) fn machine_immune(&self, owner: IpAddr) -> bool {
+        self.state.immune(owner)
     }
 
     /// A copy of the durable image of `owner`'s file at `path`. Reads no
@@ -852,10 +841,7 @@ impl StorageEngine {
             return (Err(error), actions);
         }
         let probability = self.state.config_for(owner_ip).sync_failure_probability;
-        if probability > 0.0
-            && sim_random::<f64>() < probability
-            && !self.state.guards_exempt(owner_ip, &directory)
-        {
+        if probability > 0.0 && sim_random::<f64>() < probability && !self.state.immune(owner_ip) {
             assert_reachable!("disk: directory sync failed");
             self.record(&directory, StorageFaultKind::SyncFailure, None);
             actions.fault(SimFaultEvent::StorageSyncFault {
@@ -957,8 +943,8 @@ impl StorageEngine {
         self.ensure_readable(handle_id)?;
         let file_id = self.open_file_id(handle_id)?;
         let owner_ip = self.owner_ip(file_id)?;
-        let exempt = self.file_exempt(file_id);
-        let len = self.shorten_transfer(owner_ip, len, exempt);
+        let immune = self.file_immune(file_id);
+        let len = self.shorten_transfer(owner_ip, len, immune);
         let pending = PendingStorageOp {
             handle_id,
             file_id,
@@ -970,7 +956,7 @@ impl StorageEngine {
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
         };
-        if let Some(actions) = self.roll_disk_failure(owner_ip, exempt) {
+        if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
             return self.park_operation(pending, actions);
         }
         let queued = self.transfer_latency(owner_ip, len, false, now);
@@ -994,8 +980,8 @@ impl StorageEngine {
         self.ensure_writable(handle_id, "write")?;
         let file_id = self.open_file_id(handle_id)?;
         let owner_ip = self.owner_ip(file_id)?;
-        let exempt = self.file_exempt(file_id);
-        data.truncate(self.shorten_transfer(owner_ip, data.len(), exempt));
+        let immune = self.file_immune(file_id);
+        data.truncate(self.shorten_transfer(owner_ip, data.len(), immune));
         let len = data.len();
         let pending = PendingStorageOp {
             handle_id,
@@ -1008,7 +994,7 @@ impl StorageEngine {
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
         };
-        if let Some(actions) = self.roll_disk_failure(owner_ip, exempt) {
+        if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
             return self.park_operation(pending, actions);
         }
         let queued = self.transfer_latency(owner_ip, len, true, now);
@@ -1033,7 +1019,7 @@ impl StorageEngine {
         self.set_clock(now);
         let file_id = self.open_file_id(handle_id)?;
         let owner_ip = self.owner_ip(file_id)?;
-        let exempt = self.file_exempt(file_id);
+        let immune = self.file_immune(file_id);
         let (offset, len) = range.unwrap_or((0, 0));
         let pending = PendingStorageOp {
             handle_id,
@@ -1046,7 +1032,7 @@ impl StorageEngine {
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
         };
-        if let Some(actions) = self.roll_disk_failure(owner_ip, exempt) {
+        if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
             return self.park_operation(pending, actions);
         }
         // A sync pays for the bytes it flushes: the disk is busy writing
@@ -1114,7 +1100,7 @@ impl StorageEngine {
         self.ensure_writable(handle_id, name)?;
         let file_id = self.open_file_id(handle_id)?;
         let owner_ip = self.owner_ip(file_id)?;
-        let exempt = self.file_exempt(file_id);
+        let immune = self.file_immune(file_id);
         let pending = PendingStorageOp {
             handle_id,
             file_id,
@@ -1126,7 +1112,7 @@ impl StorageEngine {
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
         };
-        if let Some(actions) = self.roll_disk_failure(owner_ip, exempt) {
+        if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
             return self.park_operation(pending, actions);
         }
         let queued = self.transfer_latency(owner_ip, 0, true, now);
@@ -1204,28 +1190,28 @@ impl StorageEngine {
     /// one-byte transfer is left alone: the only shorter transfer is zero,
     /// which would mean EOF rather than a short read.
     ///
-    /// On an exempt file the draws are made and the transfer stays whole.
-    fn shorten_transfer(&self, owner_ip: IpAddr, len: usize, exempt: bool) -> usize {
+    /// On an immune machine the draws are made and the transfer stays whole.
+    fn shorten_transfer(&self, owner_ip: IpAddr, len: usize, immune: bool) -> usize {
         let probability = self.state.config_for(owner_ip).short_transfer_probability;
         if probability <= 0.0 || len <= 1 || sim_random::<f64>() >= probability {
             return len;
         }
         let shortened = sim_random_range(1..len);
-        if exempt {
-            assert_reachable!("storage exemption: a short transfer is refused");
+        if immune {
+            assert_reachable!("storage immunity: a short transfer is refused");
             return len;
         }
         assert_reachable!("disk: transfer moved fewer bytes than requested");
         shortened
     }
 
-    /// Whether no storage fault may touch the file `file_id` (see
-    /// [`StorageExemption`](crate::storage::StorageExemption)).
-    pub(super) fn file_exempt(&self, file_id: FileId) -> bool {
+    /// Whether no storage fault may touch the file `file_id`: its owner is
+    /// immune.
+    pub(super) fn file_immune(&self, file_id: FileId) -> bool {
         self.state
             .files
             .get(&file_id)
-            .is_some_and(|file| self.state.exempt(&file.path))
+            .is_some_and(|file| self.state.immune(file.owner_ip))
     }
 
     /// Whether `owner_ip`'s disk is failed, drawing the failure coin first if
@@ -1236,14 +1222,9 @@ impl StorageEngine {
     /// The coin is drawn only while `disk_failure_probability` is positive, so
     /// a configuration with the family off consumes no randomness here.
     ///
-    /// An operation on an exempt file never parks: it is served on a failed
-    /// disk, and a coin it draws that would fail the disk is refused.
-    fn roll_disk_failure(&mut self, owner_ip: IpAddr, exempt: bool) -> Option<StorageActions> {
+    /// On an immune machine a coin that would fail the disk is refused.
+    fn roll_disk_failure(&mut self, owner_ip: IpAddr, immune: bool) -> Option<StorageActions> {
         if self.state.failed_disks.contains(&owner_ip) {
-            if exempt {
-                assert_reachable!("storage exemption: an operation is served on a failed disk");
-                return None;
-            }
             return Some(StorageActions::default());
         }
         // Floor: one failed disk at a time. The coin never takes a second
@@ -1256,17 +1237,14 @@ impl StorageEngine {
         if probability <= 0.0 || sim_random::<f64>() >= probability {
             return None;
         }
-        if exempt {
-            assert_reachable!("storage exemption: a disk failure is refused");
+        if immune {
+            assert_reachable!("storage immunity: a disk failure is refused");
             return None;
         }
-        // The shard gate: a disk failure that would cost a shard its data
-        // is not made.
+        // The fault engine: a disk failure damages every copy the machine
+        // holds, so it lands only when the rule allows all of them.
         if !self.state.disk_failure_allowed(owner_ip) {
-            assert_reachable!("shard gate: a disk failure is refused");
-            if let Some(book) = &self.state.shards {
-                book.count(crate::runner::shard::Downgrade::DiskFailureRefused);
-            }
+            assert_reachable!("fault engine: a disk failure is refused");
             return None;
         }
         assert_reachable!("disk: failed, every later I/O parks forever");
@@ -1696,8 +1674,8 @@ impl StorageEngine {
                 .config_for(pending.owner_ip)
                 .dropped_mutation_discard_probability;
             let file_id = pending.file_id;
-            // The coin is drawn first, so an exemption never shifts the stream.
-            if probability <= 0.0 || sim_random::<f64>() >= probability || self.file_exempt(file_id)
+            // The coin is drawn first, so immunity never shifts the stream.
+            if probability <= 0.0 || sim_random::<f64>() >= probability || self.file_immune(file_id)
             {
                 assert_reachable!("disk: a dropped mutation still lands");
                 if let Some(pending) = self.state.pending_ops.get_mut(&operation_id) {
@@ -1851,11 +1829,6 @@ impl StorageEngine {
         // The reboot replaces a failed disk; the operations it parked are
         // failed below with the rest of the process's in-flight I/O.
         self.state.failed_disks.remove(&ip);
-        // A crash the shard gate let through lands now: its torn copies are
-        // counted below, not presumed any more.
-        if let Some(book) = self.state.shards.as_ref() {
-            book.clear_pending_crash(ip);
-        }
         let config = self.state.config_for(ip).clone();
         let armed = self.state.barrier_violation_armed;
         let file_ids = self.files_owned_by(ip);
@@ -1886,7 +1859,7 @@ impl StorageEngine {
                 file.image.crash(&path, &config, armed, &weigh)
             };
             if !keep_cache {
-                self.state.note_torn_whole_copies(ip, &path, &report);
+                self.state.mark_torn_copies(ip, &path, &report);
             }
             for sector in &report.lost_synced {
                 self.state.record_fault(StorageFaultRecord {
@@ -1926,6 +1899,7 @@ impl StorageEngine {
         self.state.queued.retain(|_, queued| queued.owner_ip != ip);
         self.state.focus.remove(&ip);
         self.state.layouts.remove(&ip);
+        self.state.lost_entries.retain(|(owner, _)| *owner != ip);
         let files = self
             .state
             .files

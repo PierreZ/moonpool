@@ -178,15 +178,12 @@ fn a_live_run_dropped_during_chaos_leaves_no_state_behind() {
     let mut sim = builder(&seen, &commands)
         .enable_chaos([moonpool_sim::Chaos::Attrition {
             config: moonpool_sim::Attrition {
-                max_dead: 1,
                 prob_graceful: 0.0,
                 prob_crash: 1.0,
                 prob_wipe: 0.0,
                 recovery_delay_ms: None,
                 grace_period_ms: None,
                 scope: moonpool_sim::AttritionScope::PerProcess,
-                victims: moonpool_sim::AttritionVictims::Any,
-                wipe_budget: None,
             },
             mode: moonpool_sim::ChaosMode::Random,
         }])

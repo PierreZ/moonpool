@@ -193,27 +193,18 @@ impl StorageEngine {
             if sim_random::<f64>() >= probability {
                 continue;
             }
-            // The coin is drawn first, so an exemption never shifts the
-            // stream. An entry that is exempt, or a directory that holds an
-            // exempt entry, is kept.
-            if unit
-                .iter()
-                .any(|(owner, path)| self.state.guards_exempt(*owner, path))
-            {
-                assert_reachable!("storage exemption: a directory-entry loss is refused");
+            // The coin is drawn first, so immunity never shifts the stream.
+            if self.state.immune(ip) {
+                assert_reachable!("storage immunity: a directory-entry loss is refused");
                 continue;
             }
-            // The shard gate: a lost entry costs the copy its file holds, so
-            // a loss that would break a shard's durable need is not made.
+            // The fault engine: a lost entry damages the copy its file
+            // holds, so a loss the rule does not allow is not made.
             let paths: Vec<&str> = unit.iter().map(|(_, path)| path.as_str()).collect();
             if !self.state.entry_loss_allowed(ip, &paths) {
-                assert_reachable!("shard gate: a directory-entry loss is refused");
-                if let Some(book) = &self.state.shards {
-                    book.count(crate::runner::shard::Downgrade::DirEntryLossRefused);
-                }
+                assert_reachable!("fault engine: a directory-entry loss is refused");
                 continue;
             }
-            self.state.note_lost_entries(ip, &paths);
             assert_reachable!("disk: crash lost an unsynced directory entry");
             if unit.len() > 1 {
                 assert_reachable!("disk: crash rolled back a rename as one unit");
@@ -270,14 +261,30 @@ impl StorageEngine {
         });
         self.state.path_to_file.remove(&name);
         self.state.directories.remove(&name);
+        // What the disk shows for a published copy: an older file there is
+        // damaged until rewritten, and no file there is damaged until a
+        // file is there again.
+        let published = self
+            .state
+            .layouts
+            .get(&name.0)
+            .is_some_and(|layout| !layout.shard_keys(&name.1).is_empty());
         match durable {
             NamespaceEntry::File(file_id) => {
+                if published && let Some(file) = self.state.files.get_mut(&file_id) {
+                    let sectors = file.image.sectors();
+                    file.image.mark_damaged(0..sectors);
+                }
                 self.state.path_to_file.insert(name, file_id);
             }
             NamespaceEntry::Directory => {
                 self.state.directories.insert(name);
             }
-            NamespaceEntry::Missing => {}
+            NamespaceEntry::Missing => {
+                if published {
+                    self.state.lost_entries.insert(name);
+                }
+            }
         }
     }
 

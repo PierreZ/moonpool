@@ -238,8 +238,6 @@ pub(crate) struct OrchestrateInputs<'a, P: ProviderBundle> {
     pub(crate) run_time_budget: Duration,
     /// How many processes workloads may spawn in this run.
     pub(crate) max_spawns: usize,
-    /// The run's shard fault shapes (the gate is always on).
-    pub(crate) shard_faults: crate::runner::shard::ShardFaults,
     /// The values the seed plan publishes in the run's state
     /// ([`SeedPlan::publish`](crate::SeedPlan::publish)).
     pub(crate) seed_values: &'a [(String, u64)],
@@ -315,7 +313,6 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             iteration_count,
             run_time_budget,
             max_spawns,
-            shard_faults,
             seed_values,
             task_panics,
             providers,
@@ -334,14 +331,18 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         for (key, value) in seed_values {
             state.publish(key, *value);
         }
-        // The run's wipe ledger: draws nothing, read by a regime with a
-        // wipe budget and by the replicated fault patterns, which count an
-        // unhealed wipe as a lost copy.
-        crate::runner::wipe::WipeLedger::install(&state);
-        sim.set_wipe_ledger(crate::runner::wipe::WipeLedger::of(&state));
-        // The run's shard book: every `shard!` declaration lands in it, and
-        // the gate, the disks and the network read it.
-        let shard_book = crate::runner::shard::ShardBook::new(shard_faults);
+        // The run's shard book, around the fault engine: every `shard!`
+        // declaration lands in it, each process group adds its machines
+        // with its fault configuration, and every reboot, wipe and storage
+        // fault asks it.
+        let shard_book = crate::runner::shard::ShardBook::new();
+        if let Some(config) = process_config.as_ref() {
+            for (group, faults) in &config.faults {
+                let ips = config.group_registry.ips_in_group(group);
+                shard_book.add_group(group, &ips, faults);
+            }
+        }
+        sim.set_storage_immune(shard_book.immune());
         state.publish(crate::runner::shard::SHARD_BOOK_KEY, shard_book.clone());
         sim.set_shard_book(Some(shard_book.clone()));
         moonpool_buggify::shard::set_sink(Box::new(crate::runner::shard::ShardSink::new(
@@ -861,7 +862,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             let initial_event_count = sim.pending_event_count();
 
             if !chaos_ended && Self::should_end_chaos(sim, chaos_start, chaos_duration) {
-                Self::end_chaos(sim, chaos_shutdown, process_manager, env.state);
+                Self::end_chaos(sim, chaos_shutdown, process_manager);
                 chaos_ended = true;
             }
 
@@ -887,14 +888,14 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         // fault sources, so a run with no chaos loses nothing.
         if !chaos_ended {
             if chaos_duration.is_none() {
-                Self::stop_fault_sources(sim, chaos_shutdown, process_manager, env.state);
+                Self::stop_fault_sources(sim, chaos_shutdown, process_manager);
             } else {
                 if chaos_until_run_ends {
                     assert_reachable!("phase: chaos ends with the run");
                 } else {
                     assert_reachable!("phase: chaos ends early, every workload returned");
                 }
-                Self::end_chaos(sim, chaos_shutdown, process_manager, env.state);
+                Self::end_chaos(sim, chaos_shutdown, process_manager);
             }
         }
         // Final pump: capture events emitted after the last step.
@@ -912,10 +913,9 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         sim: &mut SimWorld,
         chaos_shutdown: &CancellationToken,
         process_manager: &ProcessManager<'_, P>,
-        state: &StateHandle,
     ) {
         tracing::debug!("Chaos phase ended");
-        Self::stop_fault_sources(sim, chaos_shutdown, process_manager, state);
+        Self::stop_fault_sources(sim, chaos_shutdown, process_manager);
         assert_reachable!("phase: chaos ended");
     }
 
@@ -926,12 +926,10 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         sim: &mut SimWorld,
         chaos_shutdown: &CancellationToken,
         process_manager: &ProcessManager<'_, P>,
-        state: &StateHandle,
     ) {
         chaos_shutdown.cancel();
         sim.enter_recovery_mode();
         Self::cut_pending_graces(sim, process_manager);
-        Self::enter_shard_core(sim, process_manager, state);
         // Disruptive buggify sites (`buggify_fault_with_prob!`) stop with the
         // rest of the chaos; ordinary sites keep firing.
         moonpool_buggify::buggify_enter_recovery();
@@ -960,43 +958,6 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
                 Duration::ZERO,
             );
         }
-    }
-
-    /// The liveness core, when the run asks for one (see
-    /// [`ShardFaults::core`](crate::ShardFaults::core)): restart the core
-    /// replicas that are down, make every core replica healthy and heal the
-    /// partitions between them. Replicas outside every core that are down
-    /// stay down (the restart handler drops their restarts).
-    fn enter_shard_core(
-        sim: &SimWorld,
-        process_manager: &ProcessManager<'_, P>,
-        state: &StateHandle,
-    ) {
-        let Some(book) = crate::runner::shard::ShardBook::of(state) else {
-            return;
-        };
-        let dead = process_manager
-            .process_info()
-            .dead
-            .lock()
-            .expect("Mutex poisoned: prior task panicked")
-            .clone();
-        let Some((restart, healthy)) = crate::runner::shard::transition_to_core(&book, &dead)
-        else {
-            return;
-        };
-        for ip in &restart {
-            sim.schedule_process_restart(*ip, Duration::from_nanos(1));
-        }
-        for a in &healthy {
-            sim.set_slowness(*a, crate::Slowness::HEALTHY);
-            for b in &healthy {
-                if a != b {
-                    sim.restore_partition(*a, *b);
-                }
-            }
-        }
-        tracing::info!(?restart, ?healthy, "shard core: the liveness core is set");
     }
 
     /// Spawn the fault injectors for the chaos phase. When `chaos_duration`
@@ -1036,13 +997,6 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             new_fault_ctx(),
             regimes,
         )));
-        // Random partitions ask the shard gate.
-        if let Some(book) = crate::runner::shard::ShardBook::of(env.state) {
-            sim.set_partition_guard(Some(crate::runner::shard::partition_guard(
-                book,
-                process_manager.process_info().dead,
-            )));
-        }
         for mut injector in fault_injectors {
             let fault_ctx = new_fault_ctx();
             let reporter = env.task_panics.reporter("fault-injector");
@@ -1568,6 +1522,11 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
                 // run again. No crash physics and no wipe: its disk keeps
                 // what it held, for a checker to read.
                 process_manager.retire(ip);
+                // Down with no time to come back: its copies are lost. The
+                // workload decided it, so the engine records it unjudged.
+                if let Some(book) = crate::runner::shard::ShardBook::of(env.state) {
+                    book.record(&crate::engine::Fault::Stop(ip));
+                }
                 sim.reset_cpu_owner(ip);
                 sim.kill_connections_for_ip(ip, crate::network::sim::DeathNotice::Reset);
                 sim.set_slowness(ip, crate::Slowness::HEALTHY);
@@ -1593,11 +1552,6 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             return;
         }
         assert_reachable!("event: ProcessRestart");
-        if crate::runner::shard::ShardBook::of(env.state)
-            .is_some_and(|book| book.drops_restart(ip, process_manager.is_running(ip)))
-        {
-            return;
-        }
         if process_manager.is_running(ip) {
             // Restarting a running process is a kill, then a boot.
             // Killing cancels the root task, but the executor drops
@@ -1635,8 +1589,8 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         // IP is unchanged, so counters survive the reboot exactly as a
         // real node's do across a process restart on the same host.
         process_manager.restart(ip, &env.process_env(&weak_sim));
-        if let Some(ledger) = crate::runner::wipe::WipeLedger::of(env.state) {
-            ledger.note_restart(ip, sim.current_time());
+        if let Some(book) = crate::runner::shard::ShardBook::of(env.state) {
+            book.restarted(ip);
         }
     }
 
@@ -1667,31 +1621,42 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         }
     }
 
-    /// What a force kill of `cause` does to `ip`'s disk.
+    /// What a force kill of `cause` does to `ip`'s disk, and what the fault
+    /// engine records of it: a crash or a wipe lands, and every other kill
+    /// is a pause that loses nothing.
     fn apply_kill_to_storage(
         sim: &SimWorld,
         state: &StateHandle,
         ip: std::net::IpAddr,
         cause: ProcessKillKind,
     ) {
+        let book = crate::runner::shard::ShardBook::of(state);
         match cause {
             // The disk stays as the boot left it, but the boot's I/O in
             // flight ends with it: it never lands in the next boot.
             ProcessKillKind::GracePeriodExpired | ProcessKillKind::RestartInPlace => {
                 sim.simulate_exit_for_process(ip);
+                if let Some(book) = book {
+                    book.paused(ip);
+                }
             }
-            ProcessKillKind::Crash => sim.simulate_crash_for_process(ip, true),
-            ProcessKillKind::KillKeepCache => sim.simulate_kill_keep_cache_for_process(ip),
+            ProcessKillKind::KillKeepCache => {
+                sim.simulate_kill_keep_cache_for_process(ip);
+                if let Some(book) = book {
+                    book.paused(ip);
+                }
+            }
+            ProcessKillKind::Crash => {
+                sim.simulate_crash_for_process(ip, true);
+                if let Some(book) = book {
+                    book.crash_landed(ip);
+                }
+            }
             ProcessKillKind::CrashAndWipe => {
                 sim.simulate_crash_for_process(ip, true);
                 sim.wipe_storage_for_process(ip);
-                if let Some(book) = crate::runner::shard::ShardBook::of(state) {
-                    book.note_wipe(ip);
-                }
-                // A process crashing itself decided this wipe
-                // without a fault context: count it here.
-                if let Some(ledger) = crate::runner::wipe::WipeLedger::of(state) {
-                    ledger.note_wipe_kill(ip);
+                if let Some(book) = book {
+                    book.crash_landed(ip);
                 }
             }
         }
@@ -1713,6 +1678,10 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         };
         assert_reachable!("event: ProcessSpawn");
         let ip_string = ip.to_string();
+        if let Some(book) = crate::runner::shard::ShardBook::of(env.state) {
+            book.spawned(&group, ip);
+            sim.set_storage_immune(book.immune());
+        }
         if let Some(factory) = env.metrics_factory {
             env.metrics.register_node(factory, &ip_string, env.obs);
         }
@@ -1735,7 +1704,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
 ///
 /// The first trigger also records a `replica_still_lost` fault for each
 /// wiped process a replicated fault pattern still counts as a lost copy, so
-/// a harness that never heals its wipes sees that the pattern kept damage in
+/// code that never declares its rebuilt copies sees that the pattern kept damage in
 /// that domain (or out of the group) since the wipe.
 fn trigger_shutdown<P: ProviderBundle>(sim: &mut SimWorld, env: &IterationEnv<'_, P>) {
     tracing::debug!("Triggering shutdown signal");

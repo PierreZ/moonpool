@@ -25,36 +25,36 @@ The **code** side is the shipped program. `buggify!` makes a rare-but-legal deci
 | Variant | What it does | Chapter |
 |---------|--------------|---------|
 | `Chaos::Network(mode)` | Clogs, partitions, bit flips, random closes, connect failures, clock drift, buggified delays, slow pairs, black holes, at the TCP connection level. | [Network Faults](10-network-faults.md) |
-| `Chaos::Storage(mode)` | Corruption, EIO, misdirected and phantom writes, sync failures, short transfers, lost directory entries, crash damage, stalls and throttles, disk failure. | [Storage Faults](11-storage-faults.md), [Aiming Storage Faults](33-aimed-faults.md) |
-| `Chaos::Attrition { config, mode }` | Reboots processes one at a time (or one failure domain at a time) under a `max_dead` budget. One injector per entry, so each process group can have its own regime. | [Attrition](09-attrition.md) |
+| `Chaos::Storage(mode)` | Corruption, EIO, misdirected and phantom writes, sync failures, short transfers, lost directory entries, crash damage, stalls and throttles, disk failure. | [Storage Faults](11-storage-faults.md), [Shards and the Fault Engine](33-aimed-faults.md) |
+| `Chaos::Attrition { config, mode }` | Reboots processes one at a time (or one failure domain at a time). The fault engine judges each reboot against the shards each group protects. One injector per entry. | [Attrition](09-attrition.md) |
 | `Chaos::Outage { config, mode }` | A correlated outage: every process of the named groups loses power in the same tick, and each comes back on its own delay. At most once per run. | [Correlated Outages](30-outages.md) |
 | `Chaos::BuggifyKnobs` | A modifier. On surfaces already enabled, some seeds push a knob to an extreme (a disk at 100 IOPS, 1% of sends corrupted). Never switches a surface on by itself. | [Buggify](08-buggify.md#spiking-config-knobs) |
 | `Chaos::Cpu(mode)` | The CPU model: every poll of a process task costs CPU time on the process's one core, so a busy machine answers late. | [CPU Time and Gray Failures](26-cpu-and-gray-failure.md) |
 | `Chaos::Clocks(mode)` | Per-process clocks: each boot starts its `now()` near zero, and each machine's clock runs fast or slow, sleeps included. Workloads keep world time. | [Provider Traits](../part2-foundations/07-provider-traits.md) |
 | `Chaos::GrayFailure { config, mode }` | One or more machines stay alive and slow for a long window: CPU, disk or network multiplied by a factor. At most `max_slow` at once. | [CPU Time and Gray Failures](26-cpu-and-gray-failure.md) |
 
-Two surfaces are not in the list because they are not sampled per seed. Custom fault injectors are registered with `fault_factory` and script whatever they want through `FaultContext`, see [Custom Fault Injectors](31-custom-faults.md). Replicated fault patterns are a shaping of `Chaos::Storage`, registered with `replicated_storage_faults`, see [Aiming Storage Faults](33-aimed-faults.md).
+Two surfaces are not in the list because they are not sampled per seed. Custom fault injectors are registered with `fault_factory` and script whatever they want through `FaultContext`, see [Custom Fault Injectors](31-custom-faults.md). Replicated fault patterns are a shaping of `Chaos::Storage`, registered with `replicated_storage_faults`, see [Shards and the Fault Engine](33-aimed-faults.md).
+
+No surface decides who may go down. The **fault engine** does: each process group says what it must keep with `.faults(..)` and `.only(..)`, the code declares its data with `shard!`, and every reboot, wipe and storage fault is judged against that one rule. Network faults are not judged.
 
 ```rust
-use moonpool_sim::{Attrition, AttritionScope, AttritionVictims, Chaos, ChaosMode, SimulationBuilder};
+use moonpool_sim::{Attrition, AttritionScope, Chaos, ChaosMode, GroupFaults, Keep, SimulationBuilder};
 
 SimulationBuilder::new()
     .processes(3, || Box::new(MyProcess))
+    .faults(GroupFaults::Static(Keep::Majority))
     .workload(MyWorkload)
     .enable_chaos([
         Chaos::Network(ChaosMode::Swarm),
         Chaos::Storage(ChaosMode::Swarm),
         Chaos::Attrition {
             config: Attrition {
-                max_dead: 1,
                 prob_graceful: 0.3,
                 prob_crash: 0.5,
                 prob_wipe: 0.2,
                 recovery_delay_ms: None,
                 grace_period_ms: None,
                 scope: AttritionScope::PerProcess,
-                victims: AttritionVictims::Any,
-                wipe_budget: None,
             },
             mode: ChaosMode::Swarm,
         },
