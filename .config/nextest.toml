@@ -11,6 +11,14 @@ success-output = "never"
 # Run tests in parallel
 test-threads = "num-cpus"
 
+# The fault engine's test compares the engine with an oracle that tries
+# every fault at every step: about 4.5 s per test in the debug profile
+# locally, past the 10 s kill on a loaded CI runner. A wider budget for
+# that binary, still far short of a genuine hang.
+[[profile.default.overrides]]
+filter = 'package(moonpool-sim) and binary(fault_engine)'
+slow-timeout = { period = "10s", terminate-after = 6 }
+
 # The dungeon page's recorded exploration runs 2,000 dungeon timelines of up
 # to 10,000 steps each, in process: about a second in release, several in
 # the debug profile tests are built with. A wider budget for that binary,

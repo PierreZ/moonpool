@@ -36,6 +36,8 @@ Terms are listed alphabetically. Cross-references are in **bold**. Type and macr
 
 **Explorer** -- The frontier controller in `moonpool-explorer`. Owns the **frontier**, exemplars, statistics and the bounded **worker** pool. Talks to the simulation only through the assertion discovery hook and an RNG call-count function.
 
+**Fault engine** -- `moonpool_sim::engine::Engine`: the pure part of the one rule that will decide every reboot, wipe and storage fault (tracking issue #627). It knows the machines, the shards with their `Keep` rule (`Majority`, `AllBut(n)`, `All`, `AtLeast(n)`, applied to the current set and, during a move, to the next set), and the state of each copy (empty after a wipe until listed again, damaged until the disk shows the repair, lost with its machine when that machine is down with no return time, or when a crash is decided and the copy holds unsynced writes). A fault is allowed when every set still keeps what its rule needs; a fault on a copy that is already lost costs nothing. It draws no random number: `choose` takes the caller's draw. `tests/fault_engine.rs` checks it against an oracle that tries every case.
+
 **Fault focus** -- `FaultFocus`: weights per byte range (`spot`) or per `LayoutRegion` (`layout`) plus a background weight that steer the random storage families toward one structure. Installed with `SimWorld::set_fault_focus`.
 
 **Fault injector** -- A custom chaos driver: `FaultInjector { name, inject(&FaultContext) }`, built fresh per run by `fault_factory`. `FaultContext` gives reboots, partitions, byte corruption, slowness and the shared **state handle**.

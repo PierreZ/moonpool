@@ -283,6 +283,58 @@ impl fmt::Display for Need {
     }
 }
 
+/// What a shard must keep: the shape of its rule, with no machine named.
+///
+/// The simulator applies the shape to each set of members of the shard
+/// (the current set, and the next set during a move), also when the size of
+/// the set changes. A fault is allowed only if every set still keeps the
+/// copies that the shape needs.
+///
+/// ```
+/// use moonpool_buggify::shard::Keep;
+///
+/// assert_eq!(Keep::Majority.needs(5), 3);
+/// assert_eq!(Keep::AllBut(1).needs(3), 2);
+/// assert_eq!(Keep::All.needs(4), 4);
+/// assert_eq!(Keep::AtLeast(2).needs(5), 2);
+/// assert_eq!(Keep::AtLeast(4).needs(3), 3);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Keep {
+    /// More than half of the members: `n / 2 + 1` of `n`.
+    Majority,
+    /// Every member but this many: `n - k` of `n` (never below zero).
+    AllBut(usize),
+    /// Every member.
+    All,
+    /// At least this many members, or every member of a smaller set.
+    AtLeast(usize),
+}
+
+impl Keep {
+    /// How many clean copies a set of `members` members must keep.
+    #[must_use]
+    pub fn needs(self, members: usize) -> usize {
+        match self {
+            Self::Majority => members / 2 + 1,
+            Self::AllBut(lost) => members.saturating_sub(lost),
+            Self::All => members,
+            Self::AtLeast(count) => count.min(members),
+        }
+    }
+}
+
+impl fmt::Display for Keep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Majority => f.write_str("a majority"),
+            Self::AllBut(lost) => write!(f, "all but {lost}"),
+            Self::All => f.write_str("all"),
+            Self::AtLeast(count) => write!(f, "at least {count}"),
+        }
+    }
+}
+
 /// How a shard is replicated: the replicas, and what it needs from them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Replication {

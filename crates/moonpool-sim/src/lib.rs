@@ -380,6 +380,8 @@ pub mod runner;
 
 pub mod chaos;
 
+pub mod engine;
+
 pub mod providers;
 
 pub mod network;
