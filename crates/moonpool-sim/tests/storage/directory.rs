@@ -8,11 +8,11 @@ use crate::{local_runtime, run_on, step_until_done, test_ip};
 use moonpool_core::FileCursor;
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_sim::{
-    CrashOutcome, EioTarget, SimFaultEvent, SimWorld, StorageConfiguration, StorageFaultKind,
+    CrashOutcome, EioTarget, FaultFocus, SECTOR_SIZE, SimFaultEvent, SimWorld,
+    StorageConfiguration, StorageFaultKind,
 };
 use std::future::Future;
 use std::net::IpAddr;
-use std::sync::Arc;
 
 /// A world whose crashes always lose an unsynced directory entry, so the
 /// distinction is deterministic rather than statistical.
@@ -31,7 +31,7 @@ fn drive_on<F: Future>(sim: &mut SimWorld, future: F) -> F::Output {
 }
 
 /// A crash profile that makes the fault-coordinate path observable: the first
-/// dirty sector is lost only when its surviving name is admitted by the mask.
+/// dirty sector is lost only when its surviving name has weight in the focus.
 fn masked_rename_sim(seed: u64, dir_loss_probability: f64) -> SimWorld {
     let mut config = StorageConfiguration::fast_local();
     config.unsynced_dir_entry_loss_probability = dir_loss_probability;
@@ -41,7 +41,12 @@ fn masked_rename_sim(seed: u64, dir_loss_probability: f64) -> SimWorld {
     config.length_survives_crash_probability = 1.0;
     let mut sim = SimWorld::new_with_seed(seed);
     sim.set_storage_config(config);
-    sim.set_storage_eligibility_mask(Arc::new(|path, sector| path == "a-original" && sector == 0));
+    sim.set_fault_focus(
+        test_ip(),
+        FaultFocus::new()
+            .background(0.0)
+            .spot("a-original", 0..SECTOR_SIZE as u64, 1.0),
+    );
     sim
 }
 

@@ -1409,7 +1409,7 @@ fn clamp_sector(sector: u64, limit: usize) -> Range<usize> {
 /// Pick the resolution shape for one dirty sector.
 ///
 /// Damaging shapes are weighted by the sector's fault weight (the
-/// eligibility mask and the owner's [`FaultFocus`](super::FaultFocus)):
+/// owner's [`FaultFocus`](super::FaultFocus) and the fault engine):
 /// their bands scale with it, still within one roll, and a sector of weight
 /// zero falls back to a plain rollback. Sectors a sync lied about always roll back
 /// — the whole point of the lie is that the write was never durable. A
@@ -1417,8 +1417,8 @@ fn clamp_sector(sector: u64, limit: usize) -> Range<usize> {
 /// bytes, which restricts the shapes it may take.
 ///
 /// The cut of a shorn write is drawn with the roll whenever the shorn
-/// family is on, whatever the outcome, so a weight (the eligibility mask,
-/// the storage exemption, a focus) never changes how many draws a crash
+/// family is on, whatever the outcome, so a weight (a focus, the storage
+/// exemption, the fault engine) never changes how many draws a crash
 /// makes.
 fn choose_outcome(
     config: &StorageConfiguration,

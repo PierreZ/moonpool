@@ -9,10 +9,9 @@
 use crate::{local_runtime, run_on, test_ip};
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_sim::{
-    CrashOutcome, EioTarget, FileCrashReport, SECTOR_SIZE, SimStorageProvider, SimWorld,
-    StorageConfiguration, StorageFaultKind,
+    CrashOutcome, EioTarget, FaultFocus, FileCrashReport, SECTOR_SIZE, SimStorageProvider,
+    SimWorld, StorageConfiguration, StorageFaultKind,
 };
-use std::sync::Arc;
 
 const SECTOR: u64 = SECTOR_SIZE as u64;
 
@@ -428,10 +427,9 @@ fn a_lying_sync_is_reported_rather_than_failing_the_run() {
     );
 }
 
-/// The eligibility mask keeps damage away from sectors a replication-aware
-/// harness has declared off limits, without moonpool knowing why.
+/// A focus of weight zero keeps crash damage away from the sectors it names.
 #[test]
-fn the_eligibility_mask_shields_the_sectors_it_names() {
+fn a_zero_focus_shields_the_sectors_it_names() {
     local_runtime().block_on(async {
         for seed in 0..40_u64 {
             let config = StorageConfiguration {
@@ -442,7 +440,7 @@ fn the_eligibility_mask_shields_the_sectors_it_names() {
             };
             let mut sim = sim_with(seed, config);
             // Only the second sector may ever be damaged.
-            sim.set_storage_eligibility_mask(Arc::new(|_path: &str, sector: u64| sector != 0));
+            sim.set_fault_focus(test_ip(), FaultFocus::new().spot("replica", 0..SECTOR, 0.0));
 
             run_on(&mut sim, |provider| async move {
                 let file = provider
@@ -464,7 +462,7 @@ fn the_eligibility_mask_shields_the_sectors_it_names() {
                 .collect();
             assert!(
                 !damaged.contains(&0),
-                "seed {seed}: a masked-out sector must never be damaged"
+                "seed {seed}: a sector of weight zero must never be damaged"
             );
         }
     });
@@ -489,17 +487,17 @@ async fn served_sectors(provider: SimStorageProvider) -> Vec<u8> {
     served
 }
 
-/// A misdirected read honours the immunity of the eligibility mask, on the
-/// range it aims at and on the range it would be served from (#473).
+/// A misdirected read honours the immunity of a zero focus, on the range it
+/// aims at and on the range it would be served from (#473).
 #[test]
-fn a_misdirected_read_honours_the_eligibility_mask() {
+fn a_misdirected_read_honours_a_zero_focus() {
     local_runtime().block_on(async {
         let config = StorageConfiguration {
             misdirect_read_probability: 1.0,
             ..StorageConfiguration::fast_local()
         };
 
-        // Control: with no mask, every read comes from elsewhere.
+        // Control: with no focus, every read comes from elsewhere.
         let mut sim = sim_with(5, config.clone());
         let served = run_on(&mut sim, served_sectors).await;
         assert!(
@@ -507,12 +505,12 @@ fn a_misdirected_read_honours_the_eligibility_mask() {
                 .iter()
                 .enumerate()
                 .any(|(at, from)| at != usize::from(*from)),
-            "without a mask reads are misdirected: {served:?}"
+            "without a focus reads are misdirected: {served:?}"
         );
 
         // Every sector immune: every read is served from its own sector.
         let mut sim = sim_with(5, config.clone());
-        sim.set_storage_eligibility_mask(Arc::new(|_path: &str, _sector: u64| false));
+        sim.set_fault_focus(test_ip(), FaultFocus::new().background(0.0));
         let served = run_on(&mut sim, served_sectors).await;
         assert_eq!(served, (0..8u8).collect::<Vec<_>>());
 
@@ -520,7 +518,7 @@ fn a_misdirected_read_honours_the_eligibility_mask() {
         // another sector is served from it.
         for seed in 0..20_u64 {
             let mut sim = sim_with(seed, config.clone());
-            sim.set_storage_eligibility_mask(Arc::new(|_path: &str, sector: u64| sector != 0));
+            sim.set_fault_focus(test_ip(), FaultFocus::new().spot("indexed", 0..SECTOR, 0.0));
             let served = run_on(&mut sim, served_sectors).await;
             assert_eq!(served[0], 0, "seed {seed}: {served:?}");
             assert!(

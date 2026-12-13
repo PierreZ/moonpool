@@ -257,8 +257,9 @@ sim.block_on(seed, async move {
 
 Fault coordinates are **file plus flat sector offset** — no region, no sub-file
 namespace. Targeted injections live on `SimWorld` (`corrupt_file`,
-`fail_file_with_eio`, `corrupt_durable_out_of_band`), gated by the
-`(path, sector)` eligibility mask for the random families.
+`fail_file_with_eio`, `corrupt_durable_out_of_band`). The random families
+are weighed by the owner's `FaultFocus` (a weight of zero makes a sector
+immune) and judged by the fault engine.
 
 ## Assertions & Buggify
 **Always**: Guard invariants (never fail)

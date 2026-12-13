@@ -27,8 +27,7 @@ use crate::{
     },
     storage::{
         CrashOutcome, DiskCapacity, EioTarget, FileCrashReport, FileImage, StorageConfiguration,
-        StorageEligibilityMask, StorageError, StorageFaultKind, StorageFaultRecord,
-        StorageOperation, faults::FaultFocus,
+        StorageError, StorageFaultKind, StorageFaultRecord, StorageOperation, faults::FaultFocus,
     },
 };
 
@@ -469,12 +468,6 @@ impl StorageEngine {
         self.state.path_to_file.insert(to_name, file_id);
         self.state.note_damage_changed();
         Ok(StorageActions::default())
-    }
-
-    /// Install the eligibility mask consulted before any random fault damages
-    /// a sector.
-    pub(crate) fn set_eligibility_mask(&mut self, mask: Option<StorageEligibilityMask>) {
-        self.state.eligibility.set(mask);
     }
 
     /// Install the machines no storage fault may touch: those whose group

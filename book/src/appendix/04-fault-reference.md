@@ -91,7 +91,6 @@ A crash (any `RebootKind::Crash`, `CrashAndWipe`, `crash_self`, or a disk crash 
 | `wipe_storage_for_process(ip)` | `SimWorld` | Delete every file the process owns. |
 | `fail_disk_for_process(ip)` | `SimWorld` | Permanent disk failure. `is_disk_failed(ip)` queries. |
 | `set_disk_capacity(ip, Option<DiskCapacity>)`, `disk_capacity(ip)`, `disk_space(ip)` | `SimWorld`, `FaultContext` | A disk size limit: growth past it fails with `ENOSPC` (`StorageFaultKind::DiskFull`, a `storage_write_fault` with `write_kind = "full"`). Recovery mode lifts it. |
-| `set_storage_eligibility_mask(mask)` | `SimWorld` | Gate the random families by `(path, sector)`. |
 | `set_storage_immune(ips)` | `SimWorld` | Machines no storage fault may touch. The runner installs the machines of every group whose `.only(..)` leaves out `Kind::Damage`. |
 | `corrupt_process_file_bytes_gated(ip, path, bytes)` | `SimWorld` | Owner-scoped byte range corruption, asked of the fault engine first. Returns whether the bytes changed. |
 | `install_shard_book(&[IpAddr])` | `SimWorld` | A shard book and fault engine for a hand-driven world. |

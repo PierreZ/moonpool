@@ -271,8 +271,8 @@ impl StorageEngine {
     /// Decide what the disk does with one write: refuse it, swallow it, or
     /// land it — here, or somewhere else entirely.
     ///
-    /// Every roll happens before the eligibility mask is consulted, so
-    /// installing a mask never shifts the random stream.
+    /// Every roll happens before the sector weight is consulted, so a
+    /// weight of zero never shifts the random stream.
     fn decide_write_landing(
         &mut self,
         file_id: FileId,
@@ -299,7 +299,7 @@ impl StorageEngine {
         let path = path.as_str();
         let weigh_range = |state: &StorageState, sectors: Range<u64>| match owner {
             Some(owner) => state.weight_range(owner, path, sectors),
-            None => f64::from(u8::from(state.eligible_range(path, sectors))),
+            None => 1.0,
         };
         let range_weight = weigh_range(&self.state, sectors.clone());
         let random_eio = config.write_eio_probability > 0.0
@@ -503,7 +503,7 @@ impl StorageEngine {
     ) -> bool {
         // EIO: a targeted injection or a latent sector error fires
         // unconditionally; the random family is rolled first, then gated by
-        // the eligibility mask, so installing a mask never shifts the stream.
+        // the sector weight, so a weight of zero never shifts the stream.
         //
         // A random hit is a latent sector error, not a passing refusal: the
         // drive has already retried the sector for seconds and the kernel
@@ -741,7 +741,7 @@ fn failure_unit(sector: u64, file_sectors: u64) -> Range<u64> {
 
 /// The sector of `sectors` whose page a hit plants unreadable, from where
 /// the hit fell under its threshold (`fraction`, in `0..1`): no extra draw,
-/// so an eligibility mask that blocks a hit never shifts the random stream.
+/// so a weight of zero that blocks a hit never shifts the random stream.
 fn planted_sector(sectors: &Range<u64>, fraction: f64) -> u64 {
     let len = sectors.end - sectors.start;
     #[expect(
