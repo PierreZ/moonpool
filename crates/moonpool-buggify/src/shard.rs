@@ -297,6 +297,7 @@ impl fmt::Display for Need {
 /// assert_eq!(Keep::AllBut(1).needs(3), 2);
 /// assert_eq!(Keep::All.needs(4), 4);
 /// assert_eq!(Keep::AtLeast(2).needs(5), 2);
+/// assert_eq!(Keep::AtLeast(4).needs(3), 3);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Keep {
@@ -306,8 +307,7 @@ pub enum Keep {
     AllBut(usize),
     /// Every member.
     All,
-    /// At least this many members. When the set is smaller, no copy of
-    /// it can be lost.
+    /// At least this many members, or every member of a smaller set.
     AtLeast(usize),
 }
 
@@ -319,7 +319,7 @@ impl Keep {
             Self::Majority => members / 2 + 1,
             Self::AllBut(lost) => members.saturating_sub(lost),
             Self::All => members,
-            Self::AtLeast(count) => count,
+            Self::AtLeast(count) => count.min(members),
         }
     }
 }

@@ -20,12 +20,16 @@
 //! - it is empty after a wipe, until a later declaration lists the machine
 //!   again (a declaration lists only whole copies);
 //! - it is damaged, until the disk shows the repair ([`Engine::repaired`]);
-//! - its machine has a crash that is decided and not landed yet, and the
-//!   copy has writes that are not synced ([`Engine::set_dirty`]): the crash
-//!   can tear them.
+//! - its machine has a wipe that is decided and has not landed yet;
+//! - its machine has a crash that is decided and has not landed yet, and
+//!   the copy holds writes that are not synced ([`Engine::set_dirty`]): the
+//!   crash may tear them. The caller must not let a machine write once its
+//!   crash is decided: a write then is the code's own act, which the engine
+//!   counts but never judged.
 //!
 //! A machine that is down with a time to come back keeps its copies: a
-//! reboot is a pause, not a loss.
+//! reboot is a pause, not a loss. The damage a crash left shows on the disk
+//! when it lands ([`Engine::damaged`]).
 //!
 //! # The one rule
 //!
@@ -200,6 +204,8 @@ pub enum Live {
     Up,
     /// Up, with a crash decided that has not landed yet.
     Crashing,
+    /// Up, with a wipe decided that has not landed yet.
+    Wiping,
     /// Down, with a time to come back.
     Down,
     /// Down with no time to come back.
@@ -519,7 +525,11 @@ impl Engine {
     pub fn record(&mut self, fault: &Fault) {
         let ip = fault.machine();
         let live = self.live(ip);
-        let live_after = effect(fault, "", live, Copy::default()).0;
+        let mut live_after = effect(fault, "", live, Copy::default()).0;
+        if live == Live::Stopped {
+            // A stopped machine stays down until an explicit restart.
+            live_after = Live::Stopped;
+        }
         for (name, shard) in &mut self.shards {
             if shard.holds(ip) {
                 let copy = shard.copies.entry(ip).or_default();
@@ -564,16 +574,21 @@ impl Engine {
         Some(allowed.swap_remove(at))
     }
 
-    /// A crash decided earlier landed: the machine is down until
-    /// [`restarted`](Self::restarted). Report the damage the crash left on
-    /// the disk with [`damaged`](Self::damaged) first: the writes that were
-    /// not synced stop counting as lost here.
+    /// A crash or a wipe decided earlier landed: the machine is down until
+    /// [`restarted`](Self::restarted), and after a wipe every copy it holds
+    /// is empty. Report the damage the crash left on the disk with
+    /// [`damaged`](Self::damaged) first: the writes that were not synced
+    /// stop counting as lost here.
     pub fn crash_landed(&mut self, ip: IpAddr) {
         let machine = self.machines.entry(ip).or_default();
+        let wiped = machine.live == Live::Wiping;
         if machine.live != Live::Stopped {
             machine.live = Live::Down;
         }
         for shard in self.shards.values_mut() {
+            if wiped && shard.holds(ip) {
+                shard.copies.entry(ip).or_default().empty = true;
+            }
             if let Some(copy) = shard.copies.get_mut(&ip) {
                 copy.dirty = false;
             }
@@ -601,7 +616,9 @@ impl Engine {
     }
 
     /// The machine's copy of the shard holds writes that are not synced
-    /// (`true`), or every write is synced (`false`).
+    /// (`true`), or every write is synced (`false`). A copy that becomes
+    /// dirty on a machine whose crash is decided is lost at once, with no
+    /// judgement: the caller keeps such a machine from writing.
     pub fn set_dirty(&mut self, ip: IpAddr, shard: &str, dirty: bool) {
         if let Some(copy) = self.copy_mut(ip, shard) {
             copy.dirty = dirty;
@@ -619,7 +636,10 @@ impl Engine {
 
 /// Whether a copy in this state is lost.
 fn lost(live: Live, copy: Copy) -> bool {
-    live == Live::Stopped || copy.empty || copy.damaged || (live == Live::Crashing && copy.dirty)
+    matches!(live, Live::Stopped | Live::Wiping)
+        || copy.empty
+        || copy.damaged
+        || (live == Live::Crashing && copy.dirty)
 }
 
 /// The machine's liveness and the copy of `shard` after `fault`.
@@ -627,14 +647,7 @@ fn effect(fault: &Fault, shard: &str, live: Live, copy: Copy) -> (Live, Copy) {
     match fault {
         Fault::Reboot(_) => (Live::Crashing, copy),
         Fault::Stop(_) => (Live::Stopped, copy),
-        Fault::Wipe(_) => (
-            Live::Crashing,
-            Copy {
-                empty: true,
-                dirty: false,
-                ..copy
-            },
-        ),
+        Fault::Wipe(_) => (Live::Wiping, copy),
         Fault::Damage(_, target) if target == shard => (
             live,
             Copy {
@@ -676,10 +689,21 @@ mod tests {
             refusal.to_string(),
             "wipe of 10.0.1.2 refused: shard `s` would keep 1 clean copy of 3 and needs 2"
         );
+        e.set_dirty(ip(2), "s", true);
+        assert!(
+            e.check(&Fault::Reboot(ip(2))).is_err(),
+            "a crash would tear a second copy"
+        );
+        e.set_dirty(ip(2), "s", false);
+        e.crash_landed(ip(1));
+        assert!(e.copy(ip(1), "s").empty, "the wipe landed");
         assert!(
             e.check(&Fault::Reboot(ip(2))).is_ok(),
             "a reboot is a pause"
         );
+        e.apply(&Fault::Reboot(ip(2))).expect("fits");
+        e.crash_landed(ip(2));
+        assert_eq!(e.slack("s"), Some(0), "a down machine keeps its copy");
     }
 
     #[test]
@@ -729,8 +753,39 @@ mod tests {
         e.apply(&Fault::Reboot(ip(1))).expect("fits");
         assert_eq!(e.slack("s"), Some(0));
         assert!(e.check(&Fault::Damage(ip(2), "s".into())).is_err());
+        assert!(
+            e.check(&Fault::Reboot(ip(2))).is_ok(),
+            "a clean copy reboots"
+        );
         e.crash_landed(ip(1));
         assert_eq!(e.slack("s"), Some(1), "the disk showed no damage");
+    }
+
+    #[test]
+    fn a_declaration_before_a_wipe_lands_does_not_bring_the_copy_back() {
+        let mut e = engine(3);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        e.apply(&Fault::Wipe(ip(1))).expect("fits");
+        e.declare("s", None, [ip(1), ip(2), ip(3)], None)
+            .expect("rule kept");
+        e.crash_landed(ip(1));
+        e.restarted(ip(1));
+        assert!(
+            e.is_lost(ip(1), "s"),
+            "the wipe erased the copy when it landed"
+        );
+        assert_eq!(e.slack("s"), Some(0));
+    }
+
+    #[test]
+    fn a_recorded_reboot_does_not_undo_a_stop() {
+        let mut e = engine(3);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        e.record(&Fault::Stop(ip(1)));
+        e.record(&Fault::Reboot(ip(1)));
+        assert_eq!(e.live(ip(1)), Live::Stopped);
     }
 
     #[test]

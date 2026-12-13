@@ -59,10 +59,15 @@ fn ip(last: u8) -> IpAddr {
 
 const M: usize = MACHINES as usize;
 
+/// Whether a machine runs, in the oracle's words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Run {
     Up,
-    Crashing,
+    /// A crash is decided and has not landed: a copy with unsynced writes
+    /// may be torn.
+    CrashDecided,
+    /// A wipe is decided and has not landed.
+    WipeDecided,
     Down,
     Stopped,
 }
@@ -72,14 +77,23 @@ struct OracleShard {
     keep: Keep,
     members: Vec<usize>,
     next: Option<Vec<usize>>,
-    empty: [bool; M],
+    /// The time of the last declaration that listed each machine.
+    listed_at: [Option<u64>; M],
+    /// Whether the disk shows damage in each machine's copy.
     damaged: [bool; M],
-    dirty: [bool; M],
+    /// Whether each machine's copy holds writes that are not synced.
+    unsynced: [bool; M],
 }
 
+/// The oracle's world. A copy is whole when its machine runs with no crash
+/// on its way, its disk shows no damage, and no wipe landed on its machine
+/// after the last declaration that listed it (#628, "The model in short").
 #[derive(Debug, Clone)]
 struct World {
+    clock: u64,
     run: [Run; M],
+    /// The time the last wipe of each machine landed.
+    wipe_landed_at: [Option<u64>; M],
     shards: Vec<OracleShard>,
 }
 
@@ -89,7 +103,7 @@ fn oracle_needs(keep: Keep, n: usize) -> usize {
         Keep::Majority => n / 2 + 1,
         Keep::AllBut(k) => n.saturating_sub(k),
         Keep::All => n,
-        Keep::AtLeast(k) => k,
+        Keep::AtLeast(k) => k.min(n),
     }
 }
 
@@ -153,32 +167,77 @@ impl OracleShard {
 impl World {
     fn new() -> Self {
         Self {
+            clock: 0,
             run: [Run::Up; M],
+            wipe_landed_at: [None; M],
             shards: Vec::new(),
         }
     }
 
-    /// Whether copy `(m, s)` is lost after `fault` (or now with `None`).
-    fn lost_after(&self, fault: Option<OFault>, m: usize, s: usize) -> bool {
+    /// Whether copy `(m, s)` is whole after `fault` (or now with `None`).
+    fn whole_after(&self, fault: Option<OFault>, m: usize, s: usize) -> bool {
         let shard = &self.shards[s];
         let mut run = self.run[m];
-        let mut empty = shard.empty[m];
         let mut damaged = shard.damaged[m];
-        let dirty = shard.dirty[m];
         match fault {
-            Some(OFault::Reboot(at)) if at == m => run = Run::Crashing,
+            Some(OFault::Reboot(at)) if at == m => run = Run::CrashDecided,
             Some(OFault::Stop(at)) if at == m => run = Run::Stopped,
-            Some(OFault::Wipe(at)) if at == m => {
-                run = Run::Crashing;
-                empty = true;
-            }
+            Some(OFault::Wipe(at)) if at == m => run = Run::WipeDecided,
             Some(OFault::Damage(at, target)) if at == m && target == s => damaged = true,
             _ => {}
         }
-        if run == Run::Stopped || empty || damaged {
-            return true;
+        let torn = run == Run::CrashDecided && shard.unsynced[m];
+        let runs = matches!(run, Run::Up | Run::Down | Run::CrashDecided);
+        runs && !torn && !damaged && !self.erased(m, s)
+    }
+
+    fn lost_after(&self, fault: Option<OFault>, m: usize, s: usize) -> bool {
+        !self.whole_after(fault, m, s)
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    /// Whether a wipe of `m` landed after the last declaration that listed
+    /// it in shard `s`.
+    fn erased(&self, m: usize, s: usize) -> bool {
+        match (self.wipe_landed_at[m], self.shards[s].listed_at[m]) {
+            (Some(wiped), Some(listed)) => wiped > listed,
+            (Some(_), None) => true,
+            (None, _) => false,
         }
-        run == Run::Crashing && dirty
+    }
+
+    /// A decided crash or wipe lands.
+    fn land(&mut self, m: usize) {
+        if self.run[m] == Run::WipeDecided {
+            self.wipe_landed_at[m] = Some(self.tick());
+        }
+        if self.run[m] != Run::Stopped {
+            self.run[m] = Run::Down;
+        }
+        for shard in &mut self.shards {
+            shard.unsynced[m] = false;
+        }
+    }
+
+    /// The shards whose rule is broken now, with the set: `(shard, next)`.
+    fn below_rule(&self) -> BTreeSet<(usize, bool)> {
+        let mut out = BTreeSet::new();
+        for (s, shard) in self.shards.iter().enumerate() {
+            let mut sets = vec![(false, &shard.members)];
+            if let Some(next) = &shard.next {
+                sets.push((true, next));
+            }
+            for (next, set) in sets {
+                if self.kept(None, set, s) < oracle_needs(shard.keep, set.len()) {
+                    out.insert((s, next));
+                }
+            }
+        }
+        out
     }
 
     fn kept(&self, fault: Option<OFault>, set: &[usize], s: usize) -> usize {
@@ -262,15 +321,15 @@ impl World {
 
     fn apply(&mut self, fault: OFault) {
         match fault {
-            OFault::Reboot(m) => self.run[m] = Run::Crashing,
+            OFault::Reboot(m) => {
+                if self.run[m] != Run::Stopped {
+                    self.run[m] = Run::CrashDecided;
+                }
+            }
             OFault::Stop(m) => self.run[m] = Run::Stopped,
             OFault::Wipe(m) => {
-                self.run[m] = Run::Crashing;
-                for shard in &mut self.shards {
-                    if shard.holds(m) {
-                        shard.dirty[m] = false;
-                        shard.empty[m] = true;
-                    }
+                if self.run[m] != Run::Stopped {
+                    self.run[m] = Run::WipeDecided;
                 }
             }
             OFault::Damage(m, s) => self.shards[s].damaged[m] = true,
@@ -284,14 +343,15 @@ impl World {
         members: Vec<usize>,
         next: Option<Vec<usize>>,
     ) {
+        let now = self.tick();
         if s == self.shards.len() {
             self.shards.push(OracleShard {
                 keep: keep.expect("a new shard gives its rule"),
                 members: Vec::new(),
                 next: None,
-                empty: [false; M],
+                listed_at: [None; M],
                 damaged: [false; M],
-                dirty: [false; M],
+                unsynced: [false; M],
             });
         }
         let shard = &mut self.shards[s];
@@ -299,7 +359,7 @@ impl World {
             shard.keep = keep;
         }
         for m in members.iter().chain(next.iter().flatten()) {
-            shard.empty[*m] = false;
+            shard.listed_at[*m] = Some(now);
         }
         shard.members = members;
         shard.next = next;
@@ -331,7 +391,6 @@ enum Due {
 struct Seen {
     pile_up: u64,
     waited_then_used: u64,
-    wipe_mid_repair: u64,
     loss_in_next_set: u64,
     crash_tore: u64,
 }
@@ -340,7 +399,6 @@ impl Seen {
     fn add(&mut self, other: Self) {
         self.pile_up += other.pile_up;
         self.waited_then_used += other.waited_then_used;
-        self.wipe_mid_repair += other.wipe_mid_repair;
         self.loss_in_next_set += other.loss_in_next_set;
         self.crash_tore += other.crash_tore;
     }
@@ -437,13 +495,12 @@ impl Program {
     fn fire(&mut self, now: u64, due: Due) {
         match due {
             Due::Land(m) => {
-                // The crash resolves the unsynced writes: half of the dirty
-                // copies come back damaged.
+                // The crash tears what was not synced: half of the copies
+                // with unsynced writes come back damaged.
                 for s in 0..self.world.shards.len() {
-                    if !self.world.shards[s].dirty[m] {
+                    if !self.world.shards[s].unsynced[m] {
                         continue;
                     }
-                    self.world.shards[s].dirty[m] = false;
                     if self.rng.chance(50) {
                         self.seen.crash_tore += 1;
                         self.world.shards[s].damaged[m] = true;
@@ -452,9 +509,7 @@ impl Program {
                         self.after(now, delay, Due::Repair(m, s));
                     }
                 }
-                if self.world.run[m] != Run::Stopped {
-                    self.world.run[m] = Run::Down;
-                }
+                self.world.land(m);
                 self.engine.crash_landed(machine(m));
                 let delay = self.delay(1, 4);
                 self.after(now, delay, Due::Restart(m));
@@ -475,7 +530,7 @@ impl Program {
             }
             Due::Relist(m, s, generation) => {
                 let current = self.generation.get(&(m, s)).copied();
-                if current == Some(generation) && self.world.shards[s].empty[m] {
+                if current == Some(generation) && self.world.erased(m, s) {
                     let shard = self.world.shards[s].clone();
                     self.declare(s, None, shard.members, shard.next);
                 }
@@ -510,14 +565,16 @@ impl Program {
                 self.seen.loss_in_next_set += 1;
             }
         }
-        let empty_before: Vec<usize> = holds
-            .iter()
-            .copied()
-            .filter(|s| self.world.shards[*s].empty[m])
-            .collect();
+        let below_before = self.world.below_rule();
         self.trace.push(format!("fault {fault}"));
         self.world.apply(of);
         self.engine.apply(fault).expect("an allowed fault applies");
+        let below_after = self.world.below_rule();
+        assert!(
+            below_after.is_subset(&below_before),
+            "{fault} put a shard below its rule: {:?}",
+            below_after.difference(&below_before).collect::<Vec<_>>()
+        );
         match of {
             OFault::Reboot(_) => {
                 let delay = self.delay(1, 3);
@@ -531,10 +588,6 @@ impl Program {
                 let delay = self.delay(1, 3);
                 self.after(now, delay, Due::Land(m));
                 for s in holds {
-                    if self.generation.contains_key(&(m, s)) && empty_before.contains(&s) {
-                        // The repair of this copy was still running.
-                        self.seen.wipe_mid_repair += 1;
-                    }
                     let generation = self.generation.entry((m, s)).or_default();
                     *generation += 1;
                     let generation = *generation;
@@ -552,14 +605,14 @@ impl Program {
     fn act(&mut self, now: u64) {
         let shards = self.world.shards.len();
         match self.rng.below(100) {
-            0..=39 => {
+            0..=49 => {
                 let rng = &mut self.rng;
                 let chosen = self.engine.choose(&mut |n| rng.below(n));
                 if let Some(fault) = chosen {
                     self.apply_engine_fault(now, &fault);
                 }
             }
-            40..=44 => {
+            50..=59 => {
                 // Wipe a machine again while a repair of it runs, if the
                 // engine allows it.
                 let again: Vec<Fault> = self
@@ -569,7 +622,7 @@ impl Program {
                     .filter(|fault| {
                         let m = mi(fault.machine());
                         matches!(fault, Fault::Wipe(_))
-                            && self.world.shards.iter().any(|shard| shard.empty[m])
+                            && (0..self.world.shards.len()).any(|s| self.world.erased(m, s))
                     })
                     .collect();
                 if !again.is_empty() {
@@ -577,8 +630,9 @@ impl Program {
                     self.apply_engine_fault(now, &fault);
                 }
             }
-            45..=59 => {
-                // A write that is not synced yet, or a sync.
+            60..=74 => {
+                // A write that is not synced yet, or a sync. A machine whose
+                // crash is decided does not write any more.
                 let s = self.rng.below(shards);
                 let shard = &self.world.shards[s];
                 let members: Vec<usize> = shard
@@ -588,11 +642,13 @@ impl Program {
                     .copied()
                     .collect();
                 let m = members[self.rng.below(members.len())];
-                let dirty = !self.world.shards[s].dirty[m];
-                self.world.shards[s].dirty[m] = dirty;
-                self.engine.set_dirty(machine(m), &name(s), dirty);
+                if self.world.run[m] == Run::Up {
+                    let unsynced = !self.world.shards[s].unsynced[m];
+                    self.world.shards[s].unsynced[m] = unsynced;
+                    self.engine.set_dirty(machine(m), &name(s), unsynced);
+                }
             }
-            60..=69 => {
+            75..=82 => {
                 // Start a move: one member is replaced by another machine.
                 let s = self.rng.below(shards);
                 let shard = self.world.shards[s].clone();
@@ -605,14 +661,14 @@ impl Program {
                     self.declare(s, None, shard.members, Some(next));
                 }
             }
-            70..=77 => {
+            83..=88 => {
                 // Finish a move.
                 let s = self.rng.below(shards);
                 if let Some(next) = self.world.shards[s].next.clone() {
                     self.declare(s, None, next, None);
                 }
             }
-            78..=80 => {
+            89..=90 => {
                 // Abort a move.
                 let s = self.rng.below(shards);
                 let shard = self.world.shards[s].clone();
@@ -620,7 +676,7 @@ impl Program {
                     self.declare(s, None, shard.members, None);
                 }
             }
-            81..=83 => {
+            91..=93 => {
                 // The code stops itself: recorded, not judged.
                 let m = self.rng.below(M);
                 if self.world.run[m] == Run::Up {
@@ -632,7 +688,7 @@ impl Program {
                     self.after(now, delay, Due::RestartStopped(m));
                 }
             }
-            84..=85 => {
+            94..=95 => {
                 // The rule changes.
                 let s = self.rng.below(shards);
                 let keep = if self.rng.chance(50) {
@@ -656,6 +712,17 @@ impl Program {
             "time {now}: the engine and the oracle disagree; engine only: {:?}; oracle only: {:?}",
             engine.difference(&oracle).collect::<Vec<_>>(),
             oracle.difference(&engine).collect::<Vec<_>>(),
+        );
+        let below: BTreeSet<(usize, bool)> = self
+            .engine
+            .below_rule()
+            .into_iter()
+            .map(|(shard, next, ..)| (si(&shard), next))
+            .collect();
+        assert_eq!(
+            below,
+            self.world.below_rule(),
+            "time {now}: shards below their rule"
         );
         for s in 0..self.world.shards.len() {
             let slack = self.world.slack(s);
@@ -726,7 +793,7 @@ fn assert_seen(seen: Seen) {
         seen.loss_in_next_set > 0,
         "no loss landed in the next set of a move"
     );
-    assert!(seen.crash_tore > 0, "no crash tore a dirty copy");
+    assert!(seen.crash_tore > 0, "no crash tore a copy");
 }
 
 // Four tests, so that nextest runs the seeds in parallel.
@@ -773,6 +840,7 @@ fn a_wipe_in_the_middle_of_a_repair_is_allowed() {
     world.apply(OFault::Wipe(0));
     engine.crash_landed(machine(0));
     engine.restarted(machine(0));
+    world.land(0);
     world.run[0] = Run::Up;
     check(&engine, &world);
     // The repair runs: the copy is still empty. A second wipe is free.
@@ -783,6 +851,7 @@ fn a_wipe_in_the_middle_of_a_repair_is_allowed() {
     world.apply(OFault::Wipe(0));
     engine.crash_landed(machine(0));
     engine.restarted(machine(0));
+    world.land(0);
     world.run[0] = Run::Up;
     check(&engine, &world);
     assert_eq!(
@@ -862,28 +931,47 @@ fn the_engine_reaches_a_maximal_loss_and_often_the_largest() {
                 .expect("rule given");
             world.declare(s, Some(keep), members, None);
         }
+        // Only wipes, so that `choose` picks among losses.
+        for m in 0..M {
+            let kinds: &[Kind] = if m == mi(ip(REBOOT_ONLY)) {
+                &[]
+            } else {
+                &[Kind::Wipe]
+            };
+            engine.limit(machine(m), kinds);
+        }
         let largest = largest_loss(&world);
         let holders = holders(&world);
         let mut lost = BTreeSet::new();
-        loop {
-            let new_losses: Vec<Fault> = engine
-                .allowed()
-                .into_iter()
-                .filter(|fault| {
-                    matches!(fault, Fault::Wipe(m) if holders.contains(&mi(*m)) && !lost.contains(&mi(*m)))
-                })
-                .collect();
-            if new_losses.is_empty() {
-                break;
-            }
-            let fault = new_losses[rng.below(new_losses.len())].clone();
+        let mut rounds = 0;
+        // Until the oracle sees no machine that can take one more loss.
+        while holders
+            .iter()
+            .any(|m| !lost.contains(m) && world.keeps_rules(OFault::Wipe(*m)))
+        {
+            rounds += 1;
+            assert!(
+                rounds < 10_000,
+                "seed {seed}: the engine stopped choosing new losses"
+            );
+            let fault = engine
+                .choose(&mut |n| rng.below(n))
+                .expect("a loss is still allowed");
             assert!(
                 world.keeps_rules(to_oracle(&fault)),
                 "{fault} breaks a rule"
             );
             world.apply(to_oracle(&fault));
             engine.apply(&fault).expect("allowed");
-            lost.insert(mi(fault.machine()));
+            // The wipe lands and the machine comes back empty.
+            let m = mi(fault.machine());
+            world.land(m);
+            world.run[m] = Run::Up;
+            engine.crash_landed(fault.machine());
+            engine.restarted(fault.machine());
+            if holders.contains(&m) {
+                lost.insert(m);
+            }
         }
         // Maximal: the oracle finds no machine that can take one more loss.
         for m in &holders {
