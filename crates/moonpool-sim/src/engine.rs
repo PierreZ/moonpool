@@ -317,6 +317,9 @@ pub struct Engine {
     /// The shards a fault of the code itself put below their rule, until
     /// they are back within it.
     self_caused: BTreeSet<String>,
+    /// Grows with every change of the state, so a reader can skip work
+    /// when nothing changed.
+    version: u64,
 }
 
 impl Engine {
@@ -328,11 +331,13 @@ impl Engine {
 
     /// Add a machine the engine may choose faults for. It starts up.
     pub fn add_machine(&mut self, ip: IpAddr) {
+        self.version += 1;
         self.machines.entry(ip).or_default();
     }
 
     /// Allow only `kinds` of faults on the machine (its group's `.only`).
     pub fn limit(&mut self, ip: IpAddr, kinds: &[Kind]) {
+        self.version += 1;
         self.machines.entry(ip).or_default().kinds = Some(kinds.iter().copied().collect());
     }
 
@@ -365,6 +370,7 @@ impl Engine {
         members: impl IntoIterator<Item = IpAddr>,
         next: Option<Vec<IpAddr>>,
     ) -> Result<(), NoRule> {
+        self.version += 1;
         let keep = match (keep, self.shards.get(name)) {
             (Some(keep), _) => keep,
             (None, Some(shard)) => shard.keep,
@@ -402,6 +408,7 @@ impl Engine {
     /// and leave every other copy as it is: a group that grows. Nothing
     /// happens for a shard that does not exist.
     pub fn add_member(&mut self, name: &str, ip: IpAddr) {
+        self.version += 1;
         if let Some(shard) = self.shards.get_mut(name)
             && shard.members.insert(ip)
         {
@@ -411,6 +418,7 @@ impl Engine {
 
     /// The shard is gone: nothing protects it any more.
     pub fn gone(&mut self, name: &str) {
+        self.version += 1;
         self.shards.remove(name);
         self.self_caused.remove(name);
     }
@@ -687,6 +695,12 @@ impl Engine {
     /// Apply `fault` with no judgement: a fault the code causes itself (a
     /// self-crash), which the engine counts but never refuses.
     pub fn record(&mut self, fault: &Fault) {
+        self.version += 1;
+        let before: BTreeSet<String> = self
+            .below_rule()
+            .into_iter()
+            .map(|(name, ..)| name)
+            .collect();
         let ip = fault.machine();
         let live = self.live(ip);
         let mut live_after = effect(fault, "", live, Copy::default()).0;
@@ -702,7 +716,9 @@ impl Engine {
         }
         self.machines.entry(ip).or_default().live = live_after;
         for (name, ..) in self.below_rule() {
-            self.self_caused.insert(name);
+            if !before.contains(&name) && self.holds(ip, &name) {
+                self.self_caused.insert(name);
+            }
         }
     }
 
@@ -763,6 +779,7 @@ impl Engine {
     /// [`damaged`](Self::damaged) first: the writes that were not synced
     /// stop counting as lost here.
     pub fn crash_landed(&mut self, ip: IpAddr) {
+        self.version += 1;
         let machine = self.machines.entry(ip).or_default();
         let wiped = machine.live == Live::Wiping;
         machine.wiped |= wiped;
@@ -781,21 +798,28 @@ impl Engine {
 
     /// The machine runs again, also after a stop (an explicit restart).
     pub fn restarted(&mut self, ip: IpAddr) {
+        self.version += 1;
         self.machines.entry(ip).or_default().live = Live::Up;
     }
 
     /// The disk shows damage in the machine's copy of the shard.
     pub fn damaged(&mut self, ip: IpAddr, shard: &str) {
-        if let Some(copy) = self.copy_mut(ip, shard) {
+        if let Some(copy) = self.copy_mut(ip, shard)
+            && !copy.damaged
+        {
             copy.damaged = true;
+            self.version += 1;
         }
     }
 
     /// The disk shows the damage repaired: the damaged sectors were
     /// rewritten, truncated, deleted or no longer published.
     pub fn repaired(&mut self, ip: IpAddr, shard: &str) {
-        if let Some(copy) = self.copy_mut(ip, shard) {
+        if let Some(copy) = self.copy_mut(ip, shard)
+            && copy.damaged
+        {
             copy.damaged = false;
+            self.version += 1;
         }
     }
 
@@ -804,9 +828,29 @@ impl Engine {
     /// dirty on a machine whose crash is decided is lost at once, with no
     /// judgement: the caller keeps such a machine from writing.
     pub fn set_dirty(&mut self, ip: IpAddr, shard: &str, dirty: bool) {
-        if let Some(copy) = self.copy_mut(ip, shard) {
+        if let Some(copy) = self.copy_mut(ip, shard)
+            && copy.dirty != dirty
+        {
             copy.dirty = dirty;
+            self.version += 1;
         }
+    }
+
+    /// Take `ip` out of the members of the shard `name` (a group that
+    /// shrinks: a retired machine). Nothing happens for a shard that does
+    /// not exist.
+    pub fn remove_member(&mut self, name: &str, ip: IpAddr) {
+        self.version += 1;
+        if let Some(shard) = self.shards.get_mut(name) {
+            shard.members.remove(&ip);
+            shard.copies.remove(&ip);
+        }
+    }
+
+    /// A number that grows with every change of the state.
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     /// The machine's copy of a declared shard; `None` for a shard that is
@@ -933,6 +977,15 @@ mod tests {
             engine.unexplained_breaches().len(),
             1,
             "back within its rule, the shard is judged again"
+        );
+        engine
+            .declare("t", Some(Keep::Majority), [ip(4), ip(5), ip(6)], None)
+            .expect("rule");
+        engine.record(&Fault::Stop(ip(4)));
+        assert_eq!(
+            engine.unexplained_breaches().len(),
+            1,
+            "a self-crash on another shard excuses nothing on s"
         );
     }
 

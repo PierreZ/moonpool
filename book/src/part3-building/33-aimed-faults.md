@@ -145,14 +145,14 @@ A wiped machine counts as erased for the replicated fault patterns until a `shar
 
 The engine checks the run, and either check makes it red:
 
-- **Never beyond the rule.** After every step, no set of a shard is below its rule. The copies are read off the disks at most every 100 ms of simulated time. A fault the engine admitted never puts a set there, and a fault the code causes itself (a self-crash) is its own act: the engine records it and leaves that shard out until it is back within its rule. What is left is damage that nobody judged, such as `corrupt_bytes_unjudged` past the rule or a direct world injection: `fault engine: no shard goes below its rule`.
-- **It settles.** When the workloads are done and before `check()` runs, every shard is back within its rule, whatever put it below: `fault engine: every shard is back within its rule after the faults stop`. A copy the code stopped and never restarted fails it.
+- **Never beyond the rule.** After every step, no set of a shard is below its rule. The copies are read off the disks at most every 100 ms of simulated time. A fault the engine admitted never puts a set there (the simulator stops a machine from writing once its crash is decided, so a copy cannot turn dirty and torn behind the engine's back). A fault the code causes itself (a self-crash, a retired process) is its own act: the engine records it and leaves out the shards that fault put below their rule on that machine, until they are back within it. What is left is damage that nobody judged, such as `corrupt_bytes_unjudged` past the rule or a direct world injection: `fault engine: no shard goes below its rule`.
+- **It settles.** When the workloads are done and before `check()` runs, every shard is back within its rule, whatever put it below. The repair must happen in the quiet tail between the end of the chaos window and the end of the workloads, while the processes still run: `fault engine: every shard is back within its rule after the faults stop`. A copy the code stopped and never restarted fails it.
 
 A must-reach mark, `shard: a shard spends time with no room left`, records that some shard reached the limit.
 
 The printed report sums each shard over the passing seeds: the share of time with room for 0, 1 and 2 or more losses, the faults admitted on its machines, and the faults that waited because it needed the copy. `SimulationMetrics::shards` holds the same per iteration.
 
-An empty set (a shard whose every copy is still being built) must keep no copy: `Keep::Majority.needs(0)` is 0.
+A set with no member must keep no copy: `Keep::Majority.needs(0)` is 0. A retired process leaves the shard its group makes (`Static`, or a `Dynamic` group's guard), so the group shrinks.
 
 ## Reading the Book
 

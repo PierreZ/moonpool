@@ -243,6 +243,11 @@ struct Book {
     reports: BTreeMap<String, ShardReport>,
     /// The simulated time of the last tick.
     last_tick: Option<Duration>,
+    /// Each shard's room at the last tick, and the engine's version then.
+    rooms: BTreeMap<String, usize>,
+    rooms_version: Option<u64>,
+    /// The unexplained breaches at the last tick.
+    breaches: Vec<(String, bool, usize, usize, usize)>,
     /// The simulated time the disks were last read for the rule check.
     last_read: Option<Duration>,
     /// The world, to read the disks for a fresh answer.
@@ -486,12 +491,15 @@ impl ShardBook {
         *counts.entry(fault.kind()).or_default() += 1;
         match &verdict {
             Ok(()) => {
-                let held: Vec<String> = book
-                    .engine
-                    .shards()
-                    .filter(|name| book.engine.holds(fault.machine(), name))
-                    .map(str::to_string)
-                    .collect();
+                let held: Vec<String> = match fault {
+                    Fault::Damage(_, shard) => vec![shard.clone()],
+                    _ => book
+                        .engine
+                        .shards()
+                        .filter(|name| book.engine.holds(fault.machine(), name))
+                        .map(str::to_string)
+                        .collect(),
+                };
                 for name in held {
                     let report = book.reports.entry(name).or_default();
                     *report.admitted.entry(fault.kind()).or_default() += 1;
@@ -681,17 +689,57 @@ impl ShardBook {
             .last_tick
             .map_or(Duration::ZERO, |last| now.saturating_sub(last));
         book.last_tick = Some(now);
-        let names: Vec<String> = book.engine.shards().map(str::to_string).collect();
-        for name in names {
-            let Some(slack) = book.engine.slack(&name) else {
-                continue;
-            };
-            if slack == 0 {
-                crate::assert_reachable!("shard: a shard spends time with no room left");
-            }
-            book.reports.entry(name).or_default().room[slack.min(2)] += elapsed;
+        // The time since the last tick goes to the room each shard had
+        // during it.
+        for (name, room) in &book.rooms {
+            book.reports.entry(name.clone()).or_default().room[(*room).min(2)] += elapsed;
         }
-        pure(|| book.engine.unexplained_breaches())
+        let version = book.engine.version();
+        if book.rooms_version == Some(version) {
+            return book.breaches.clone();
+        }
+        book.rooms = book
+            .engine
+            .shards()
+            .filter_map(|name| {
+                book.engine
+                    .slack(name)
+                    .map(|slack| (name.to_string(), slack))
+            })
+            .collect();
+        if book.rooms.values().any(|room| *room == 0) {
+            crate::assert_reachable!("shard: a shard spends time with no room left");
+        }
+        book.breaches = pure(|| book.engine.unexplained_breaches());
+        book.rooms_version = Some(book.engine.version());
+        book.breaches.clone()
+    }
+
+    /// The machine at `ip` is retired: it leaves the shards its group
+    /// makes (a `Static` group's shard, a `Dynamic` group's guard), so the
+    /// group shrinks, and it is down for good.
+    pub(crate) fn retired(&self, ip: IpAddr) {
+        let mut book = self.lock();
+        let book = &mut *book;
+        let grain: Vec<String> = book
+            .machine_grain
+            .iter()
+            .filter(|name| book.engine.holds(ip, name))
+            .cloned()
+            .collect();
+        for name in grain {
+            book.engine.remove_member(&name, ip);
+            if let Some(shard) = book.shards.get_mut(&name) {
+                shard
+                    .members
+                    .retain(|replica| replica_ip(replica) != Some(ip));
+            }
+        }
+        for guard in book.guards.values_mut() {
+            guard.remove(&ip);
+        }
+        book.counts.recorded += 1;
+        book.engine.record(&Fault::Stop(ip));
     }
 
     /// The sets below their rule now, whatever the cause:

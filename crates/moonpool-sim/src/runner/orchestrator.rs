@@ -1527,10 +1527,11 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
                 // run again. No crash physics and no wipe: its disk keeps
                 // what it held, for a checker to read.
                 process_manager.retire(ip);
-                // Down with no time to come back: its copies are lost. The
+                // Down with no time to come back: it leaves its group's
+                // shard, and its copies of the code's shards are lost. The
                 // workload decided it, so the engine records it unjudged.
                 if let Some(book) = crate::runner::shard::ShardBook::of(env.state) {
-                    book.record(&crate::engine::Fault::Stop(ip));
+                    book.retired(ip);
                 }
                 sim.reset_cpu_owner(ip);
                 sim.kill_connections_for_ip(ip, crate::network::sim::DeathNotice::Reset);
