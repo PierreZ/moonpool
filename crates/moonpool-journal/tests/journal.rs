@@ -45,14 +45,7 @@ where
     Fut: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    let handle = tokio::spawn(f(sim.storage_provider(ip())));
-    while !handle.is_finished() {
-        while sim.pending_event_count() > 0 {
-            sim.step();
-        }
-        tokio::task::yield_now().await;
-    }
-    handle.await.expect("task panicked")
+    run_on(sim, ip(), f).await
 }
 
 /// An id every byte of which depends on `position` and `version`.
@@ -154,7 +147,10 @@ async fn names(sim: &mut SimWorld) -> Vec<String> {
 /// A byte of `position`'s hint record, and a byte of its payload.
 fn spots(journal: &J, position: u64) -> ((String, u64), (String, u64)) {
     let layout = journal.layout(position).expect("a live position");
-    assert_eq!(layout.record.stripe, Some(position));
+    // A double fault on a hint and its entry header costs the whole copy:
+    // the hint counts against it, the entry against its position.
+    assert_eq!(layout.record.stripe, None);
+    assert_eq!(layout.entry.stripe, Some(position));
     (
         (layout.record.path, layout.record.bytes.start + 30),
         (layout.entry.path, layout.entry.bytes.end - 1),
@@ -2159,5 +2155,152 @@ fn every_dead_record_is_published_and_its_double_fault_refuses_the_open() {
             "a dead record damaged twice refuses the open: {:?}",
             opened.map(|(_, recovery)| recovery)
         );
+    });
+}
+
+/// Run `f` against the storage of `owner` in `sim`.
+async fn run_on<F, Fut, T>(sim: &mut SimWorld, owner: IpAddr, f: F) -> T
+where
+    F: FnOnce(SimStorageProvider) -> Fut,
+    Fut: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let handle = tokio::spawn(f(sim.storage_provider(owner)));
+    while !handle.is_finished() {
+        while sim.pending_event_count() > 0 {
+            sim.step();
+        }
+        tokio::task::yield_now().await;
+    }
+    handle.await.expect("task panicked")
+}
+
+/// Three replicas of shard `s`, each a journal published `Striped` with
+/// positions 0..4, in a shard that needs two clean copies of each
+/// position: the world, the replicas and each replica's layouts.
+async fn three_striped_replicas() -> (SimWorld, Vec<IpAddr>, Vec<Vec<Layout>>) {
+    use moonpool_sim::ShardFaults;
+    use moonpool_sim::shard::{Replica, Replication};
+
+    let nodes: Vec<IpAddr> = (1..=3)
+        .map(|at| format!("10.0.1.{at}").parse().expect("ip"))
+        .collect();
+    let mut sim = sim(17);
+    drop(sim.install_shard_book(ShardFaults::default()));
+    let replicas = nodes
+        .iter()
+        .map(|ip| Replica::new(ip.to_string()))
+        .collect::<Vec<_>>();
+    moonpool_sim::shard!("s", current = Replication::tolerates(replicas, 1, 1));
+    let mut layouts = Vec::new();
+    for &node in &nodes {
+        let layout = run_on(&mut sim, node, |provider| async move {
+            let mut journal = Journal::create_published(
+                provider,
+                DIR,
+                JOURNAL,
+                config(),
+                b"born",
+                LayoutShard::Striped("s".into()),
+            )
+            .await
+            .expect("create");
+            let mut batch = Batch::new();
+            for position in 0..4 {
+                batch.put(position, id(position, 1), payload(position, 1, 100));
+            }
+            journal.commit(batch).await?;
+            let layouts = (0..4)
+                .map(|position| journal.layout(position).expect("live"))
+                .collect::<Vec<_>>();
+            Ok::<_, CommitError>(layouts)
+        })
+        .await
+        .expect("create and commit");
+        layouts.push(layout);
+    }
+    (sim, nodes, layouts)
+}
+
+/// One byte at the start of `region`, past its first eight.
+fn byte_of(region: &moonpool_core::LayoutRegion) -> std::ops::Range<u64> {
+    region.bytes.start + 8..region.bytes.start + 9
+}
+
+/// A journal published `Striped` costs its whole copy when one record's
+/// hint and entry header are both damaged: the open refuses it. Three
+/// replicas keep a shard that needs two clean copies of each position.
+/// Once one replica holds that double fault, damage to another position
+/// on a second replica would leave that position one clean copy: the
+/// simulator must refuse it. With the hint striped by its position, the
+/// simulator counted the double fault against that one position and let
+/// the second damage land.
+#[test]
+fn a_double_fault_on_a_striped_record_costs_the_whole_copy() {
+    runtime().block_on(async {
+        let (mut sim, nodes, layouts) = three_striped_replicas().await;
+        let first = sim.storage_provider(nodes[0]);
+        let second = sim.storage_provider(nodes[1]);
+        let zero = &layouts[0][0];
+        assert!(
+            first
+                .corrupt_bytes(&zero.record.path, byte_of(&zero.record))
+                .expect("corrupt")
+        );
+        assert!(
+            first
+                .corrupt_bytes(&zero.entry.path, byte_of(&zero.entry))
+                .expect("corrupt")
+        );
+        let one = &layouts[1][1];
+        assert!(
+            !second
+                .corrupt_bytes(&one.entry.path, byte_of(&one.entry))
+                .expect("corrupt"),
+            "the first copy is lost whole: position 1 has two clean copies left and cannot lose one"
+        );
+        let opened = run_on(&mut sim, nodes[0], |provider| async move {
+            Journal::open(provider, DIR, JOURNAL, config()).await
+        })
+        .await;
+        assert!(
+            matches!(opened, Err(OpenError::DoubleFault { .. })),
+            "the first copy is refused whole: {:?}",
+            opened.map(|found| found.map(|(_, recovery)| recovery))
+        );
+        moonpool_sim::shard::clear_sink();
+    });
+}
+
+/// The same double fault in the other order: damage to position 1 on the
+/// second replica first, then to position 0's entry on the first. The
+/// first replica's hint at 0 would now cost its whole copy while position
+/// 1 has one clean copy left: the simulator refuses it.
+#[test]
+fn a_double_fault_landing_last_on_the_hint_is_refused_when_the_copy_is_needed() {
+    runtime().block_on(async {
+        let (sim, nodes, layouts) = three_striped_replicas().await;
+        let first = sim.storage_provider(nodes[0]);
+        let second = sim.storage_provider(nodes[1]);
+        let one = &layouts[1][1];
+        assert!(
+            second
+                .corrupt_bytes(&one.entry.path, byte_of(&one.entry))
+                .expect("corrupt")
+        );
+        let zero = &layouts[0][0];
+        assert!(
+            first
+                .corrupt_bytes(&zero.entry.path, byte_of(&zero.entry))
+                .expect("corrupt"),
+            "position 0 keeps two clean copies"
+        );
+        assert!(
+            !first
+                .corrupt_bytes(&zero.record.path, byte_of(&zero.record))
+                .expect("corrupt"),
+            "a double fault would cost the first copy, and position 1 needs it"
+        );
+        moonpool_sim::shard::clear_sink();
     });
 }

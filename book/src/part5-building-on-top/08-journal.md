@@ -287,8 +287,10 @@ poisons the journal, as a failed commit does.
 The integration tests in `tests/journal.rs` run on `SimWorld` storage with
 `StorageConfiguration::fast_local()`. One test per row of the recovery table
 aims a bit flip with `Journal::layout(position)`, which returns the hint
-record and the entry as two `LayoutRegion`s, each carrying the position as
-its `stripe`. `Journal::regions()` lists every region a fault could hit, so a
+record and the entry as two `LayoutRegion`s. The entry carries the position
+as its `stripe`; the hint record carries none, because the open refuses a
+record whose hint and entry header are both damaged, which costs the whole
+copy. `Journal::regions()` lists every region a fault could hit, so a
 harness aims faults by kind without knowing the format:
 
 ```rust,ignore
@@ -303,7 +305,7 @@ let focus = FaultFocus::new()
 the same regions to the simulator's shard book in `layout`: after every
 commit, the batch in flight before its writes, each new pair's header
 regions before the pair is created, and at creation the meta file before
-its first write. `LayoutShard::Striped(shard)` makes each position a stripe;
+its first write. `LayoutShard::Striped(shard)` makes each position's entry a stripe;
 `LayoutShard::Whole(shard)` drops the stripes, for a store whose replicas
 write different records at the same position. The simulator lets damage
 land on bytes no layout names, so a store in a shard always opens with

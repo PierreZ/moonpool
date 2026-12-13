@@ -92,9 +92,10 @@
 //! - **Fault aiming.** [`Journal::layout`] and [`Journal::regions`] return
 //!   the byte ranges of each hint record, entry, metainfo copy and file
 //!   header as [`LayoutRegion`](moonpool_core::LayoutRegion) values. A
-//!   simulation uses them to aim storage faults at one structure. The
-//!   position is the stripe key, so a replicated fault pattern hits the
-//!   same position on every replica.
+//!   simulation uses them to aim storage faults at one structure. An
+//!   entry's stripe key is its position, so the simulator counts damage to
+//!   it against that position on each replica; hint records, headers and
+//!   metainfo have none, because damage there can cost the whole copy.
 //! - **Durable writes, no copy.** Each file is written with one
 //!   [`write_at_durable`](moonpool_core::StorageFile::write_at_durable)
 //!   (`pwritev2(RWF_DSYNC)` on Linux), from block-aligned
