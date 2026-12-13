@@ -7,7 +7,7 @@ use std::net::IpAddr;
 
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_journal::{
-    Batch, COPY_FLIP, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId,
+    Batch, COPY_FLIP, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, Layout,
     LayoutShard, Merge, OpenError, ReadError, Recovery, Scrub, ScrubError, State,
 };
 use moonpool_sim::{SimStorageProvider, SimWorld, StorageConfiguration, WritebackErrorReporting};
@@ -2032,5 +2032,62 @@ fn every_new_pair_is_published_before_its_first_write() {
                 format!("wal/{opened}.hint"),
             ]
         );
+    });
+}
+
+/// Every written byte of every sealed pair is in a region of
+/// `Journal::regions`: the live records by position, the records nothing
+/// names any more (overwritten puts, clears) and the padding as dead
+/// records. A simulator lets damage land on bytes no region names, and the
+/// open refuses a record whose hint and entry are both damaged, live or
+/// not.
+#[test]
+fn every_written_byte_of_a_sealed_pair_is_published() {
+    runtime().block_on(async {
+        let mut sim = sim(13);
+        let mut journal = create(&mut sim).await;
+        for version in 1..=30 {
+            // Eight positions overwritten again and again, across rolls.
+            journal = put(&mut sim, journal, &[(version % 8, version, 3000)]).await;
+            if version % 10 == 0 {
+                let mut batch = Batch::new();
+                batch.clear(0..2);
+                journal = commit(&mut sim, journal, batch).await.expect("clear");
+            }
+        }
+        drop(journal);
+        let (journal, _) = reopen(&mut sim).await.expect("reopen");
+        let pairs = journal.pairs();
+        assert!(pairs.len() > 2, "the log rolled: {pairs:?}");
+        let regions = journal.regions();
+        assert!(
+            regions.iter().any(|region| region.kind == Layout::DEAD),
+            "overwritten records are named"
+        );
+        let mut checked = 0;
+        for &number in &pairs[..pairs.len() - 1] {
+            let (data, hint) = pair_sizes(&mut sim, number).await;
+            for (ext, size) in [("data", data), ("hint", hint)] {
+                let path = format!("{DIR}/{number:020}.{ext}");
+                let mut covered = regions
+                    .iter()
+                    .filter(|region| region.path == path)
+                    .map(|region| region.bytes.clone())
+                    .collect::<Vec<_>>();
+                covered.sort_unstable_by_key(|bytes| bytes.start);
+                let mut at = 0;
+                for bytes in covered {
+                    assert!(
+                        bytes.start <= at,
+                        "{path}: bytes {at}..{} named by no region",
+                        bytes.start
+                    );
+                    at = at.max(bytes.end);
+                }
+                assert!(at >= size, "{path}: bytes {at}..{size} named by no region");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 4);
     });
 }

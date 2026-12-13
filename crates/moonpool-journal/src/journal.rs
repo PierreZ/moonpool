@@ -178,6 +178,10 @@ impl Layout {
     pub const META: &'static str = "metainfo";
     /// The kind of a file header copy's region (no stripe).
     pub const HEADER: &'static str = "file header";
+    /// The kind of the rest of a pair's written bytes: records no position
+    /// names any more and the padding between batches (no stripe: the
+    /// open reads them, and refuses on a record damaged in both copies).
+    pub const DEAD: &'static str = "dead record";
 }
 
 /// Where one write lives.
@@ -1056,20 +1060,83 @@ impl<P: LocalStorageProvider> Journal<P> {
     }
 
     /// Every structure on disk as a [`LayoutRegion`]: the metainfo copies,
-    /// the header copies of each pair, and the hint record and entry of each
-    /// position.
+    /// the header copies of each pair, the hint record and entry of each
+    /// position, and the rest of each pair's written bytes
+    /// ([`Layout::DEAD`]).
     #[must_use]
     pub fn regions(&self) -> Vec<LayoutRegion> {
         let mut regions = meta_regions(&self.dir, META_NAME).to_vec();
         for number in self.pairs.keys() {
             regions.extend(self.header_regions(*number));
         }
+        // Live bytes per pair file: (pair, hint file?) -> ranges.
+        let mut live: BTreeMap<(u64, bool), Vec<std::ops::Range<u64>>> = BTreeMap::new();
         for (position, at) in &self.keydir.slots {
             let layout = self.layout_of(*position, at);
+            live.entry((at.file, false))
+                .or_default()
+                .push(layout.entry.bytes.clone());
+            live.entry((at.file, true))
+                .or_default()
+                .push(layout.record.bytes.clone());
             regions.push(layout.record);
             regions.push(layout.entry);
         }
+        // The rest of what each pair holds: records no position names any
+        // more (a clear, an overwritten put, a put below the floor) and the
+        // padding between batches. The open still reads them, and refuses
+        // a record whose hint and entry are both damaged, so they belong to
+        // the whole copy: no stripe.
+        for (file, path, end) in self.written_extents() {
+            let mut held = live.remove(&file).unwrap_or_default();
+            held.sort_unstable_by_key(|bytes| bytes.start);
+            let mut at = BLOCK_U64;
+            for bytes in held.into_iter().chain(std::iter::once(end..end)) {
+                if bytes.start > at {
+                    regions.push(LayoutRegion {
+                        path: path.clone(),
+                        bytes: at..bytes.start.min(end),
+                        kind: Layout::DEAD,
+                        stripe: None,
+                        shard: None,
+                    });
+                }
+                at = at.max(bytes.end);
+            }
+        }
         regions
+    }
+
+    /// Each pair file (its pair and whether it is the hint file), its path,
+    /// and where its written part ends: for a sealed pair
+    /// what the header of the next pair says, for the active pair where the
+    /// next batch goes.
+    fn written_extents(&self) -> Vec<((u64, bool), String, u64)> {
+        let mut extents = Vec::with_capacity(self.pairs.len() * 2);
+        let mut numbers = self.pairs.keys().copied().peekable();
+        while let Some(number) = numbers.next() {
+            let (data_end, hint_end) = match numbers.peek() {
+                Some(next) => {
+                    let header = &self.pairs[next].header;
+                    if header.prev != number {
+                        continue;
+                    }
+                    (header.prev_data_end, header.prev_hint_end)
+                }
+                None => (self.data_end, self.hint_end),
+            };
+            extents.push((
+                (number, false),
+                format!("{}/{}", self.dir, data_name(number)),
+                data_end,
+            ));
+            extents.push((
+                (number, true),
+                format!("{}/{}", self.dir, hint_name(number)),
+                hint_end,
+            ));
+        }
+        extents
     }
 
     /// Publish [`Journal::regions`] to the provider in `layout`
