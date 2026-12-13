@@ -2035,19 +2035,18 @@ fn every_new_pair_is_published_before_its_first_write() {
     });
 }
 
-/// Every written byte of every sealed pair is in a region of
-/// `Journal::regions`: the live records by position, the records nothing
-/// names any more (overwritten puts, clears) and the padding as dead
-/// records. A simulator lets damage land on bytes no region names, and the
-/// open refuses a record whose hint and entry are both damaged, live or
-/// not.
+/// Every record no position names any more is published: its hint record
+/// and its entry header, as `Layout::DEAD` with no stripe. Thirty puts on
+/// eight positions and three clears of 0..2 leave six live positions, 24
+/// overwritten or cleared puts and three clear records. A simulator lets
+/// damage land on bytes no region names, and the open refuses a dead
+/// record damaged in both places just as a live one.
 #[test]
-fn every_written_byte_of_a_sealed_pair_is_published() {
+fn every_dead_record_is_published_and_its_double_fault_refuses_the_open() {
     runtime().block_on(async {
         let mut sim = sim(13);
         let mut journal = create(&mut sim).await;
         for version in 1..=30 {
-            // Eight positions overwritten again and again, across rolls.
             journal = put(&mut sim, journal, &[(version % 8, version, 3000)]).await;
             if version % 10 == 0 {
                 let mut batch = Batch::new();
@@ -2057,37 +2056,39 @@ fn every_written_byte_of_a_sealed_pair_is_published() {
         }
         drop(journal);
         let (journal, _) = reopen(&mut sim).await.expect("reopen");
-        let pairs = journal.pairs();
-        assert!(pairs.len() > 2, "the log rolled: {pairs:?}");
-        let regions = journal.regions();
-        assert!(
-            regions.iter().any(|region| region.kind == Layout::DEAD),
-            "overwritten records are named"
+        assert!(journal.pairs().len() > 2, "the log rolled");
+        assert_eq!(journal.positions().count(), 6);
+        let dead = journal
+            .regions()
+            .into_iter()
+            .filter(|region| region.kind == Layout::DEAD)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            dead.len(),
+            2 * 27,
+            "a hint record and an entry header each: {dead:?}"
         );
-        let mut checked = 0;
-        for &number in &pairs[..pairs.len() - 1] {
-            let (data, hint) = pair_sizes(&mut sim, number).await;
-            for (ext, size) in [("data", data), ("hint", hint)] {
-                let path = format!("{DIR}/{number:020}.{ext}");
-                let mut covered = regions
-                    .iter()
-                    .filter(|region| region.path == path)
-                    .map(|region| region.bytes.clone())
-                    .collect::<Vec<_>>();
-                covered.sort_unstable_by_key(|bytes| bytes.start);
-                let mut at = 0;
-                for bytes in covered {
-                    assert!(
-                        bytes.start <= at,
-                        "{path}: bytes {at}..{} named by no region",
-                        bytes.start
-                    );
-                    at = at.max(bytes.end);
-                }
-                assert!(at >= size, "{path}: bytes {at}..{size} named by no region");
-                checked += 1;
-            }
-        }
-        assert!(checked >= 4);
+        assert!(dead.iter().all(|region| region.stripe.is_none()));
+        // The first dead record: damage both its hint and its entry header.
+        let (hint, entry) = (&dead[0], &dead[1]);
+        let ext = |path: &str| {
+            std::path::Path::new(path)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            (ext(&hint.path), ext(&entry.path)),
+            (Some("hint".into()), Some("data".into()))
+        );
+        drop(journal);
+        flip(&mut sim, hint.path.clone(), hint.bytes.start + 8).await;
+        flip(&mut sim, entry.path.clone(), entry.bytes.start + 8).await;
+        let opened = reopen(&mut sim).await;
+        assert!(
+            matches!(opened, Err(OpenError::DoubleFault { .. })),
+            "a dead record damaged twice refuses the open: {:?}",
+            opened.map(|(_, recovery)| recovery)
+        );
     });
 }
