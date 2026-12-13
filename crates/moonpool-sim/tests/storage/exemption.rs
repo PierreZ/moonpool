@@ -299,7 +299,7 @@ fn an_exempt_file_takes_no_fault_of_any_family() {
 }
 
 #[test]
-fn a_file_the_exemption_does_not_name_is_unchanged() {
+fn an_exemption_that_names_no_touched_file_changes_nothing() {
     for (name, config) in families() {
         for seed in 0..8 {
             let without = workload(&mut world(seed, config.clone(), false), PLAIN);
@@ -432,4 +432,88 @@ fn gated_scripted_damage_refuses_an_exempt_file() {
     );
     assert!(sim.is_process_file_exempt(ip(), EXEMPT));
     assert!(!sim.is_process_file_exempt(ip(), PLAIN));
+}
+
+/// One crash resolves an exempt file and a plain file: the plain file's
+/// outcome and the draws are the same with or without the exemption, for
+/// every family a crash rolls (a refused shorn write still draws its cut).
+#[test]
+fn a_crash_resolves_a_plain_file_alike_beside_an_exempt_one() {
+    let crash_families = [
+        ("crash lost", crashing(|c| c.crash_lost_probability = 0.5)),
+        (
+            "crash latent",
+            crashing(|c| c.crash_latent_fault_probability = 0.5),
+        ),
+        ("crash shorn", crashing(|c| c.shorn_write_probability = 0.5)),
+        (
+            "crash mixed",
+            crashing(|c| {
+                c.crash_lost_probability = 0.2;
+                c.crash_latent_fault_probability = 0.2;
+                c.shorn_write_probability = 0.3;
+            }),
+        ),
+    ];
+    for (name, config) in crash_families {
+        for seed in 0..16 {
+            let run = |exemption: bool| {
+                let mut sim = world(seed, config.clone(), exemption);
+                // The exempt file first, so the plain one resolves after it.
+                let exempt = open(&mut sim, EXEMPT);
+                let plain = open(&mut sim, PLAIN);
+                for file in [&exempt, &plain] {
+                    settle(&mut sim, file.write_at(0, &[0x11; 2 * BLOCK])).expect("write");
+                }
+                drop((exempt, plain));
+                let draws = rng_call_count();
+                sim.simulate_crash_for_process(ip(), true);
+                let draws = rng_call_count() - draws;
+                let plain_report = sim
+                    .take_storage_crash_reports()
+                    .into_iter()
+                    .find(|report| report.path == PLAIN)
+                    .expect("the plain file crashed");
+                (plain_report, draws)
+            };
+            assert_eq!(run(true), run(false), "{name}, seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn a_root_directory_that_holds_an_exempt_file_syncs() {
+    let sync_failure = honest_but(|c| c.sync_failure_probability = 1.0);
+    for (root, exempt, plain_dir) in [(".", "mm-store", "other"), ("/", "/mm-store", "/other")] {
+        let mut sim = world(8, sync_failure.clone(), true);
+        sim.set_storage_exemption(Some(Arc::new(|path: &str| path.ends_with("mm-store"))));
+        let provider = sim.storage_provider(ip());
+        settle(&mut sim, provider.create_dir_all(plain_dir)).expect("mkdir");
+        drop(open(&mut sim, exempt));
+        assert!(
+            settle(&mut sim, provider.sync_dir(root)).is_ok(),
+            "root {root}"
+        );
+        assert!(
+            settle(&mut sim, provider.sync_dir(plain_dir)).is_err(),
+            "{plain_dir}"
+        );
+    }
+}
+
+#[test]
+fn namespace_operations_on_exempt_paths_are_served_on_a_failed_disk() {
+    let mut sim = world(9, honest(), true);
+    let provider = sim.storage_provider(ip());
+    sim.fail_disk_for_process(ip());
+    // An exempt file opens, renames and syncs on the failed disk.
+    let file = open(&mut sim, "mm-new");
+    assert_eq!(settle(&mut sim, file.write_at(0, b"v")).expect("write"), 1);
+    settle(&mut sim, file.sync_all()).expect("sync");
+    drop(file);
+    settle(&mut sim, provider.rename("mm-new", "mm-final")).expect("rename");
+    settle(&mut sim, provider.sync_dir(".")).expect("sync dir");
+    // A plain file's open still hangs.
+    let open_plain = provider.open(PLAIN, OpenOptions::read_write().create(true));
+    assert!(try_settle(&mut sim, open_plain).is_none());
 }

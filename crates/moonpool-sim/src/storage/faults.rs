@@ -304,9 +304,18 @@ pub(crate) fn weighted(probability: f64, weight: f64) -> f64 {
 ///
 /// The predicate gets the path as the engine resolves it on the owning
 /// process (lexically normalized, `./a//b` is `a/b`), whichever process
-/// owns the file. Every random draw is made whatever it answers, so an
-/// exemption never shifts the random stream: only what a vetoed fault
-/// would have caused changes. The direct scripted injections of
+/// owns the file, at the moment of each fault. It is not a property of the
+/// file: damage done under another name stays when the file is renamed to
+/// an exempt one, so a write-then-rename store needs its temporary names
+/// exempt too.
+///
+/// Every fault decision draws its coins whatever the predicate answers:
+/// the exemption adds or removes no draw at the decision itself. What a
+/// refused fault would have caused afterwards does change: a write that
+/// lands instead of failing goes on to its other coins, an operation served
+/// instead of parked samples its latency. So a run that touches exempt
+/// files can draw differently after the first refusal; a run that touches
+/// none draws exactly as without the exemption. The direct scripted injections of
 /// [`SimWorld`](crate::SimWorld) (`corrupt_file`, `fail_file_with_eio`,
 /// `corrupt_process_file_bytes` and the like) are a caller's deliberate
 /// act and ignore it.

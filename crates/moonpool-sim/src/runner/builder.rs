@@ -682,9 +682,10 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// injector's gated damage refuses it. A crash still resolves what was
     /// never synced to its old or new bytes, reboots and wipes stay, and so
     /// does timing (degradation episodes, slowness). The predicate gets the
-    /// path as the owning process resolved it (lexically normalized). Every
-    /// random draw is made whatever it answers, so an exemption never shifts
-    /// the random stream. See
+    /// path as the owning process resolved it (lexically normalized), at
+    /// each fault: name temporary files of a write-then-rename store too.
+    /// Each fault decision draws its coins whatever it answers; only what a
+    /// refused fault would have caused afterwards draws differently. See
     /// [`StorageExemption`](crate::storage::StorageExemption) for the full
     /// list. Calling it again replaces the predicate.
     ///

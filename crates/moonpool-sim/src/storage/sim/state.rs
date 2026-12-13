@@ -471,10 +471,13 @@ impl StorageState {
         if self.exempt(path) {
             return true;
         }
-        let inside = |entry: &str| {
-            entry
+        // The roots hold every relative (`.`) or absolute (`/`) entry.
+        let inside = |entry: &str| match path {
+            "." | "" => !entry.starts_with('/'),
+            "/" => entry.starts_with('/') && entry != "/",
+            _ => entry
                 .strip_prefix(path)
-                .is_some_and(|rest| rest.starts_with('/'))
+                .is_some_and(|rest| rest.starts_with('/')),
         };
         self.path_to_file
             .keys()

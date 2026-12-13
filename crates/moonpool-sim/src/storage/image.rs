@@ -698,7 +698,7 @@ impl FileImage {
                 correlated_fired |= in_window;
                 let index = as_index(sector);
                 let protected = self.protected_prefix(sector) > 0;
-                let outcome = choose_outcome(
+                let (outcome, cut) = choose_outcome(
                     config,
                     sector,
                     self.lied.is_set(index),
@@ -706,7 +706,7 @@ impl FileImage {
                     protected,
                     weight,
                 );
-                let outcome = self.apply_outcome(sector, outcome);
+                let outcome = self.apply_outcome(sector, outcome, cut);
                 if outcome == CrashOutcome::KeptOld {
                     self.roll_back_marks(sector, weight);
                 }
@@ -1250,7 +1250,7 @@ impl FileImage {
     /// That differs from `outcome` only for a [`CrashOutcome::Shorn`] on a
     /// sector with fewer than two shared bytes: there is nothing to tear, so it
     /// resolves as [`CrashOutcome::KeptOld`] and is reported as such.
-    fn apply_outcome(&mut self, sector: u64, outcome: CrashOutcome) -> CrashOutcome {
+    fn apply_outcome(&mut self, sector: u64, outcome: CrashOutcome, cut: ShornCut) -> CrashOutcome {
         let index = as_index(sector);
         match outcome {
             CrashOutcome::KeptOld => {
@@ -1285,11 +1285,10 @@ impl FileImage {
                 let range = self.shared_bounds(sector);
                 if range.len() <= 1 {
                     // Nothing to tear: a plain rollback.
-                    return self.apply_outcome(sector, CrashOutcome::KeptOld);
+                    return self.apply_outcome(sector, CrashOutcome::KeptOld, cut);
                 }
-                let split = sim_random_range(1..range.len());
-                let prefix_new = sim_random::<bool>();
-                let kept = if prefix_new {
+                let split = cut.split(range.len());
+                let kept = if cut.prefix_new {
                     range.start..range.start + split
                 } else {
                     range.start + split..range.end
@@ -1410,6 +1409,11 @@ fn clamp_sector(sector: u64, limit: usize) -> Range<usize> {
 /// — the whole point of the lie is that the write was never durable. A
 /// `protected` sector is one carrying a durability stamp over a prefix of its
 /// bytes, which restricts the shapes it may take.
+///
+/// The cut of a shorn write is drawn with the roll whenever the shorn
+/// family is on, whatever the outcome, so a weight (the eligibility mask,
+/// the storage exemption, a focus) never changes how many draws a crash
+/// makes.
 fn choose_outcome(
     config: &StorageConfiguration,
     sector: u64,
@@ -1417,11 +1421,54 @@ fn choose_outcome(
     in_window: bool,
     protected: bool,
     weight: &dyn Fn(u64) -> f64,
-) -> CrashOutcome {
+) -> (CrashOutcome, ShornCut) {
     if in_window || lied {
-        return CrashOutcome::KeptOld;
+        return (CrashOutcome::KeptOld, ShornCut::default());
     }
     let roll = sim_random::<f64>();
+    let cut = if config.shorn_write_probability > 0.0 {
+        ShornCut {
+            fraction: sim_random::<f64>(),
+            prefix_new: sim_random::<bool>(),
+        }
+    } else {
+        ShornCut::default()
+    };
+    (pick_outcome(config, sector, roll, protected, weight), cut)
+}
+
+/// Where a shorn write tears and which side keeps the new bytes, drawn
+/// before the outcome is known.
+#[derive(Debug, Clone, Copy, Default)]
+struct ShornCut {
+    /// Where in the torn range the tear falls, in `0..1`.
+    fraction: f64,
+    /// The bytes before the tear are the new ones.
+    prefix_new: bool,
+}
+
+impl ShornCut {
+    /// The tear's offset in a range of `len` bytes (`len >= 2`): in `1..len`.
+    fn split(self, len: usize) -> usize {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss,
+            reason = "a fraction in 0..1 of a byte count, floored and clamped"
+        )]
+        let at = (self.fraction * (len - 1) as f64) as usize;
+        1 + at.min(len - 2)
+    }
+}
+
+/// The crash outcome `roll` picks for one sector.
+fn pick_outcome(
+    config: &StorageConfiguration,
+    sector: u64,
+    roll: f64,
+    protected: bool,
+    weight: &dyn Fn(u64) -> f64,
+) -> CrashOutcome {
     let damaging_total = config.crash_lost_probability
         + config.crash_latent_fault_probability
         + config.shorn_write_probability;
