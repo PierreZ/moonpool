@@ -203,9 +203,7 @@ pub struct LayoutRegion {
 
 ## Aiming Within the Rule
 
-The engine says whether a fault may land. Three more tools shape where random faults land, and one breaks a byte on purpose.
-
-**The eligibility mask** is a veto per sector: `SimWorld::set_storage_eligibility_mask(mask)` with a `(path, sector) -> bool`. An ineligible sector falls back to the always-legal old-or-new crash resolution. Coins are rolled before the mask is consulted, so a mask never shifts the random stream.
+The engine says whether a fault may land. Two more tools shape where random faults land, and one breaks a byte on purpose.
 
 **A fault focus** gives a weight to byte ranges of a process's files and a background weight to every other sector of that disk:
 
@@ -219,7 +217,7 @@ let focus = FaultFocus::new()
 ctx.storage().focus_faults(focus)?;
 ```
 
-Every family rolled per sector or per operation has its probability multiplied by the weight of the sectors it would hit. A weight of 0 makes a sector immune. A weight never revives a family the configuration leaves at zero. `spot(path, bytes, weight)` adds one range by hand, and `clear_fault_focus()` removes the focus. A focus survives its process's crash and is cleared by a wipe.
+Every family rolled per sector or per operation has its probability multiplied by the weight of the sectors it would hit. A weight of 0 makes a sector immune: a dirty sector of weight 0 falls back to the always-legal old-or-new crash resolution. Coins are rolled before the weight is consulted, so a weight never shifts the random stream. A weight never revives a family the configuration leaves at zero. `spot(path, bytes, weight)` adds one range by hand, and `clear_fault_focus()` removes the focus. A focus survives its process's crash and is cleared by a wipe. A process has one focus: a new one replaces the old, so put a zero spot in the same focus as the other weights, and set it again after a wipe.
 
 **Replicated fault patterns** keep damage to one record inside `tolerance` failure domains at once. `.replicated_storage_faults(ReplicatedFaults::new(DomainLevel::Zone).group("node"))` draws one `FaultPattern` per group and seed: `Minority`, `Striped`, `Rolling` or `Spared` (fewer than two domains). A wiped copy that no `shard!` call lists again counts as damage in its domain for every record. A process still lost that way at the end of the run records a `replica_still_lost` sim fault. Failure domains come from the [`.cluster()`](27-process-groups.md) topology.
 
@@ -243,8 +241,8 @@ The engine judges this damage too. It is not placed on a machine whose group lea
 | Data that moves between machines | `.faults(GroupFaults::Dynamic)` and `shard!` at each change |
 | A store that takes no storage fault at all | `.only(&[Kind::Reboot])` on its group |
 | A run-wide family off | `storage_fault_mask` |
-| A sector that must never break | The eligibility mask |
+| A sector that must never break | `FaultFocus::spot(path, bytes, 0.0)` |
 | Random faults where recovery has to look | `FaultFocus` with the format's `LayoutRegion`s |
 | One record on one replica, broken now | `FaultContext::corrupt_bytes` after `durable_bytes` |
 
-All of them compose. The engine judges first, the pattern and the mask veto, the focus weighs what remains, and a deliberate `SimWorld` injection skips them because the test owns its outcome.
+All of them compose. The engine judges first, the pattern vetoes, the focus weighs what remains, and a deliberate `SimWorld` injection skips them because the test owns its outcome.

@@ -454,18 +454,6 @@ impl SimWorld {
         self.inner.read().storage.machine_immune(ip)
     }
 
-    /// Install the eligibility mask consulted before any random fault damages
-    /// a sector (see
-    /// [`StorageEligibilityMask`](crate::storage::StorageEligibilityMask)).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the simulation lock is poisoned by a prior task panic.
-    #[instrument(level = "debug", skip_all)]
-    pub fn set_storage_eligibility_mask(&self, mask: crate::storage::StorageEligibilityMask) {
-        self.inner.write().storage.set_eligibility_mask(Some(mask));
-    }
-
     /// Weigh where random faults land on `ip`'s disk (see
     /// [`FaultFocus`](crate::storage::FaultFocus)), replacing any focus it
     /// had. A process sets its own through

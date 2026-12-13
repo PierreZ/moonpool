@@ -13,7 +13,6 @@ use super::OperationId;
 use crate::storage::{
     DiskCapacity, FaultFocus, FileCrashReport, FileImage, StorageConfiguration, StorageFaultRecord,
     WritebackErrorReporting,
-    faults::EligibilitySlot,
     replication::{LayoutIndex, ReplicationPlan},
 };
 
@@ -338,9 +337,6 @@ pub(crate) struct StorageState {
     pub(crate) clock: Duration,
     /// Per-process disk activity counters (see [`DiskActivity`]).
     pub(crate) activity: BTreeMap<IpAddr, DiskActivity>,
-    /// Consulted before any random fault damages a sector (see
-    /// [`StorageEligibilityMask`]).
-    pub(crate) eligibility: EligibilitySlot,
     /// Per-process fault weights (see [`FaultFocus`]); a process without one
     /// weighs every sector 1.
     pub(crate) focus: BTreeMap<IpAddr, Arc<FaultFocus>>,
@@ -408,7 +404,6 @@ impl StorageState {
             slow_factors: BTreeMap::new(),
             queued: BTreeMap::new(),
             capacities: BTreeMap::new(),
-            eligibility: EligibilitySlot::default(),
             focus: BTreeMap::new(),
             replication: Vec::new(),
             layouts: BTreeMap::new(),
@@ -457,32 +452,19 @@ impl StorageState {
         self.fault_records.push(record);
     }
 
-    /// Whether a random fault may damage this sector.
-    pub(crate) fn eligible(&self, path: &str, sector: u64) -> bool {
-        self.eligibility.allows(path, sector)
-    }
-
     /// Whether no storage fault may touch `owner`'s disk: its group's
     /// [`only`](crate::SimulationBuilder::only) leaves out damage.
     pub(crate) fn immune(&self, owner: IpAddr) -> bool {
         self.immune.contains(&owner)
     }
 
-    /// Whether a random fault may damage every sector in the range.
-    pub(crate) fn eligible_range(&self, path: &str, sectors: std::ops::Range<u64>) -> bool {
-        sectors
-            .into_iter()
-            .all(|sector| self.eligible(path, sector))
-    }
-
     /// How much more likely than configured a random fault is to damage a
-    /// sector of `owner`'s file at `path`: 0 where the eligibility mask
-    /// vetoes it, the fault engine refuses damage of a copy it holds, or
+    /// sector of `owner`'s file at `path`: 0 on an immune machine, where
+    /// the fault engine refuses damage of a copy it holds, or
     /// the seed's replicated fault pattern spares it, else the owner's
     /// [`FaultFocus`] weight (1 without one). Detached from the state so a
     /// file image can consult it while the engine holds the image mutably.
     pub(crate) fn weigher(&self, owner: IpAddr, path: &str) -> impl Fn(u64) -> f64 + use<> {
-        let mask = self.eligibility.mask();
         let immune = self.immune(owner);
         let focus = self.focus.get(&owner).cloned();
         let replication: Vec<(Arc<ReplicationPlan>, usize)> = self
@@ -496,7 +478,7 @@ impl StorageState {
         let machine_ok = self.machine_damage_ok(owner, false);
         let path = path.to_string();
         move |sector| {
-            if immune || !machine_ok || !mask.as_ref().is_none_or(|mask| mask(&path, sector)) {
+            if immune || !machine_ok {
                 return 0.0;
             }
             // A region inside a shard takes damage only while the shard

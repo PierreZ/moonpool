@@ -6,7 +6,7 @@
 //! What the bytes at that offset mean — a journal record, a page, a
 //! superblock — belongs to the format written on top, never here.
 
-use std::{ops::Range, sync::Arc};
+use std::ops::Range;
 
 /// Sector size of the simulated disk, in bytes.
 ///
@@ -119,19 +119,6 @@ pub struct FileCrashReport {
     pub lost_synced: Vec<u64>,
 }
 
-/// Eligibility mask consulted before injecting any random fault:
-/// `(path, sector) -> eligible`.
-///
-/// A replication-aware harness can enforce "never damage all copies of one
-/// record" without moonpool knowing what a replica is (`TigerBeetle`'s
-/// `ClusterFaultAtlas` pattern). The mask gates the random fault families and
-/// the damaging crash outcomes ([`CrashOutcome::Lost`],
-/// [`CrashOutcome::LatentFault`], [`CrashOutcome::Shorn`]); an ineligible
-/// sector falls back to the always-legal old/new resolution. Random draws are
-/// made *before* the mask is consulted, so installing a mask never shifts the
-/// RNG stream. The mask is consulted in stable (path, ascending sector) order.
-pub type StorageEligibilityMask = Arc<dyn Fn(&str, u64) -> bool + Send + Sync>;
-
 /// Where one process's random storage faults should land more, or less,
 /// often: a weight per byte range of a file, and a background weight for
 /// every other sector of that disk.
@@ -150,8 +137,7 @@ pub type StorageEligibilityMask = Arc<dyn Fn(&str, u64) -> bool + Send + Sync>;
 /// and recovery mode silences every family whatever its weight.
 ///
 /// The random draws are made whatever the weights, so installing or
-/// changing a focus never shifts the random stream. The
-/// [`StorageEligibilityMask`] still vetoes first. A focus belongs to one
+/// changing a focus never shifts the random stream. A focus belongs to one
 /// process's disk (set through
 /// [`SimStorageProvider::focus_faults`](crate::SimStorageProvider::focus_faults)):
 /// it survives that process's crash and is cleared by a wipe of its storage. Paths are compared after
@@ -281,37 +267,6 @@ pub(crate) fn normalize_path(path: &str) -> String {
 /// A probability scaled by a focus weight, still a probability.
 pub(crate) fn weighted(probability: f64, weight: f64) -> f64 {
     (probability * weight).min(1.0)
-}
-
-/// The installed [`StorageEligibilityMask`], in a struct that can sit
-/// inside a `Debug` one (a closure is not `Debug`).
-#[derive(Clone, Default)]
-pub(crate) struct EligibilitySlot {
-    mask: Option<StorageEligibilityMask>,
-}
-
-impl EligibilitySlot {
-    pub(crate) fn set(&mut self, mask: Option<StorageEligibilityMask>) {
-        self.mask = mask;
-    }
-
-    /// Whether a random fault may damage this sector.
-    pub(crate) fn allows(&self, path: &str, sector: u64) -> bool {
-        self.mask.as_ref().is_none_or(|mask| mask(path, sector))
-    }
-
-    /// The sector veto of the mask.
-    pub(crate) fn mask(&self) -> Option<StorageEligibilityMask> {
-        self.mask.clone()
-    }
-}
-
-impl std::fmt::Debug for EligibilitySlot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EligibilitySlot")
-            .field("mask", &self.mask.is_some())
-            .finish()
-    }
 }
 
 /// The sector range one byte range touches.
