@@ -72,6 +72,11 @@ pub struct SimulationMetrics {
     /// group (see [`Deployment`](crate::Deployment)). Empty in the
     /// aggregate: read it per iteration.
     pub deployment: crate::runner::membership::DeploymentChanges,
+    /// Each shard's run in this iteration, by name: the time at each room
+    /// and the faults admitted and waiting (see
+    /// [`ShardReport`](crate::ShardReport)). Empty in the aggregate: read it
+    /// per iteration, or summed in the printed report.
+    pub shards: BTreeMap<String, crate::runner::shard::ShardReport>,
 }
 
 impl Default for SimulationMetrics {
@@ -84,6 +89,7 @@ impl Default for SimulationMetrics {
             app_series: BTreeMap::new(),
             dropped_metric_points: 0,
             deployment: crate::runner::membership::DeploymentChanges::default(),
+            shards: BTreeMap::new(),
         }
     }
 }

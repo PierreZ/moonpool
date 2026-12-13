@@ -691,6 +691,9 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         env: &IterationEnv<'_, P>,
         process_manager: Option<&mut ProcessManager<'_, P>>,
     ) -> Result<CompletedWorkloads<P>, ()> {
+        // The faults stopped and the workloads are done: every shard must
+        // be able to advance again.
+        sim.check_shards_settled();
         let (check_handles, check_ips) = Self::spawn_workload_tasks(
             "check",
             workloads,
@@ -1319,6 +1322,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         for record in sim.take_faults() {
             obs.record_sim_fault(record.time_ms, &record.event);
         }
+        sim.check_shard_rule();
         obs.run_invariants();
     }
 
@@ -1423,6 +1427,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         out.app_metrics = metrics.collect_all();
         out.app_series = metrics.collect_series();
         out.dropped_metric_points = metrics.dropped_points();
+        out.shards = sim.shard_reports();
         out
     }
 

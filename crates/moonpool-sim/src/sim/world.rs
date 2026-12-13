@@ -558,6 +558,7 @@ impl SimWorld {
             app_series: std::collections::BTreeMap::new(),
             dropped_metric_points: 0,
             deployment: crate::runner::membership::DeploymentChanges::default(),
+            shards: std::collections::BTreeMap::new(),
         }
     }
 

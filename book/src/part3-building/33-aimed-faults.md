@@ -141,6 +141,19 @@ A machine whose group leaves out `Reboot` takes none of the reboot forms, and a 
 
 A wiped machine counts as erased for the replicated fault patterns until a `shard!` call lists it again. A machine of a `Random` group is never listed, so its wipe counts for the rest of the run. A refused storage fault still makes its random draw, so the stream of a seed does not depend on the verdict.
 
+## The Engine's Own Checks
+
+The engine checks the run, and either check makes it red:
+
+- **Never beyond the rule.** After every step, no set of a shard is below its rule. The copies are read off the disks at most every 100 ms of simulated time. A fault the engine admitted never puts a set there, and a fault the code causes itself (a self-crash) is its own act: the engine records it and leaves that shard out until it is back within its rule. What is left is damage that nobody judged, such as `corrupt_bytes_unjudged` past the rule or a direct world injection: `fault engine: no shard goes below its rule`.
+- **It settles.** When the workloads are done and before `check()` runs, every shard is back within its rule, whatever put it below: `fault engine: every shard is back within its rule after the faults stop`. A copy the code stopped and never restarted fails it.
+
+A must-reach mark, `shard: a shard spends time with no room left`, records that some shard reached the limit.
+
+The printed report sums each shard over the passing seeds: the share of time with room for 0, 1 and 2 or more losses, the faults admitted on its machines, and the faults that waited because it needed the copy. `SimulationMetrics::shards` holds the same per iteration.
+
+An empty set (a shard whose every copy is still being built) must keep no copy: `Keep::Majority.needs(0)` is 0.
+
 ## Reading the Book
 
 The run keeps every declaration and every verdict in one shard book. `ctx.shards()` on a `SimContext` and `FaultContext::shards()` return a read-only `Shards` view:
@@ -151,7 +164,8 @@ The run keeps every declaration and every verdict in one shard book. `ctx.shards
 | `names()` | Every shard declared now, sorted. A `Static` group is `group <name>`. |
 | `events()` | Every declaration, oldest first: time, caller, site, rule, members. |
 | `counts()` | `ShardCounts`: `declarations`, `moves_started`, `moves_done`, `no_rule`, `allowed` and `refused` per `Kind`, and `recorded`. |
-| `slack(name)` | The copies the shard can still lose now. |
+| `slack(name)` | The copies the shard can still lose now, read fresh off the disks. |
+| `reports()` | Each shard's `ShardReport` so far: `room` (time with room for 0, 1, 2+ losses), `admitted` and `waited` faults by kind. |
 | `resolve_names(table)` | Resolve replicas named `host:port` through a `ScriptedResolver`. |
 
 A workload's `check` reads the counts to prove the engine had work to do:

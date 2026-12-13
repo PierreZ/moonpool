@@ -73,8 +73,8 @@ pub use process::{Attrition, AttritionScope, Process, RebootKind};
 pub use report::{SimulationMetrics, SimulationReport};
 pub use seed_plan::SeedPlan;
 pub use shard::{
-    GroupConfig, GroupFaults, SHARD_BOOK_KEY, ShardBook, ShardCounts, ShardEvent, ShardState,
-    Shards, replica_ip,
+    GroupConfig, GroupFaults, SHARD_BOOK_KEY, ShardBook, ShardCounts, ShardEvent, ShardReport,
+    ShardState, Shards, replica_ip,
 };
 pub use tags::{ProcessTags, TagRegistry};
 pub use topology::WorkloadTopology;

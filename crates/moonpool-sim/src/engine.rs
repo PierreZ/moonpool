@@ -314,6 +314,9 @@ pub struct Quorum {
 pub struct Engine {
     machines: BTreeMap<IpAddr, Machine>,
     shards: BTreeMap<String, Shard>,
+    /// The shards a fault of the code itself put below their rule, until
+    /// they are back within it.
+    self_caused: BTreeSet<String>,
 }
 
 impl Engine {
@@ -409,6 +412,7 @@ impl Engine {
     /// The shard is gone: nothing protects it any more.
     pub fn gone(&mut self, name: &str) {
         self.shards.remove(name);
+        self.self_caused.remove(name);
     }
 
     /// The names of the shards, in order.
@@ -697,6 +701,25 @@ impl Engine {
             }
         }
         self.machines.entry(ip).or_default().live = live_after;
+        for (name, ..) in self.below_rule() {
+            self.self_caused.insert(name);
+        }
+    }
+
+    /// The sets below their rule that no fault of the code explains:
+    /// `(shard, next, keeps, of, needs)`. A fault the engine admits never
+    /// puts a set there, and a fault the code causes itself
+    /// ([`record`](Self::record)) is its own: such a shard is left out
+    /// until it is back within its rule. What is left is a fault that
+    /// nobody judged.
+    pub fn unexplained_breaches(&mut self) -> Vec<(String, bool, usize, usize, usize)> {
+        let below = self.below_rule();
+        self.self_caused
+            .retain(|name| below.iter().any(|(shard, ..)| shard == name));
+        below
+            .into_iter()
+            .filter(|(shard, ..)| !self.self_caused.contains(shard))
+            .collect()
     }
 
     /// Every fault the rule allows now, in a stable order: for each machine,
@@ -877,6 +900,40 @@ mod tests {
         );
         engine.apply(&Fault::Reboot(ip(2))).expect("a pause too");
         assert!(engine.quorums().is_empty(), "too few up to take down");
+    }
+
+    #[test]
+    fn a_breach_is_unexplained_unless_the_code_caused_it() {
+        let mut engine = engine(3);
+        engine
+            .declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule");
+        engine.damaged(ip(1), "s");
+        engine.damaged(ip(2), "s");
+        assert_eq!(
+            engine.unexplained_breaches(),
+            vec![("s".to_string(), false, 1, 3, 2)],
+            "damage nobody judged put s below its rule"
+        );
+        engine.repaired(ip(1), "s");
+        engine.repaired(ip(2), "s");
+        engine.record(&Fault::Stop(ip(1)));
+        engine.record(&Fault::Stop(ip(2)));
+        assert_eq!(
+            engine.unexplained_breaches(),
+            Vec::new(),
+            "the code stopped its own machines"
+        );
+        engine.restarted(ip(1));
+        engine.restarted(ip(2));
+        assert_eq!(engine.unexplained_breaches(), Vec::new());
+        engine.damaged(ip(1), "s");
+        engine.damaged(ip(3), "s");
+        assert_eq!(
+            engine.unexplained_breaches().len(),
+            1,
+            "back within its rule, the shard is judged again"
+        );
     }
 
     fn engine(machines: u8) -> Engine {

@@ -574,6 +574,16 @@ impl StorageEngine {
         self.state.refresh_shards(None);
     }
 
+    /// Read the copies of `names` (every shard for `None`) off the disks.
+    pub(crate) fn refresh_shard_names(&self, names: Option<&[String]>) {
+        self.state.refresh_shards(names);
+    }
+
+    /// The run's shard book, if any.
+    pub(crate) fn shard_book(&self) -> Option<&crate::runner::shard::ShardBook> {
+        self.state.shards.as_ref()
+    }
+
     /// Replace `ip`'s published layout.
     pub(crate) fn publish_layout(&mut self, ip: IpAddr, regions: &[moonpool_core::LayoutRegion]) {
         self.state.layouts.insert(
