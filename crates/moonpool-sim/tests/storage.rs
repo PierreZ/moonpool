@@ -87,8 +87,6 @@ mod performance;
 mod positioned;
 #[path = "storage/recovery.rs"]
 mod recovery;
-#[path = "storage/replicated.rs"]
-mod replicated;
 #[path = "storage/sharded.rs"]
 mod sharded;
 #[path = "storage/writeback.rs"]

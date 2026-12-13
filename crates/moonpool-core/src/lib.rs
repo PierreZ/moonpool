@@ -79,8 +79,7 @@
 //!   I/O and sync barriers, [`IoConstraints`] and [`AlignedBuf`] for direct
 //!   I/O (an owned [`AlignedBuf`] is also the unit of zero-copy positioned
 //!   I/O: [`StorageFile::write_at_aligned`] and its siblings), [`BlockFile`]
-//!   for block addressing, and [`LayoutRegion`] so a
-//!   storage format can tell a fault injector where its bytes live.
+//!   for block addressing.
 //! - System: [`SystemSample`] and [`DiskCounters`], with the
 //!   [`parse_proc_stat`] and [`parse_diskstats`] parsers.
 //! - Metrics: [`MetricsSource`], the registry-agnostic seam the simulation
@@ -162,8 +161,8 @@ pub use resolver::CompioResolver;
 pub use resolver::TokioResolver;
 pub use resolver::{Resolver, split_host_port};
 pub use storage::{
-    AlignedBuf, DirectIo, FileCursor, InvalidOpenOptions, IoConstraints, LayoutRegion,
-    LocalStorageFile, LocalStorageProvider, OpenOptions, StorageFile, StorageProvider,
+    AlignedBuf, DirectIo, FileCursor, InvalidOpenOptions, IoConstraints, LocalStorageFile,
+    LocalStorageProvider, OpenOptions, StorageFile, StorageProvider,
 };
 #[cfg(feature = "compio-providers")]
 pub use storage::{CompioStorageFile, CompioStorageProvider};

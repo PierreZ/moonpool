@@ -68,22 +68,6 @@ impl SimStorageProvider {
         Ok(())
     }
 
-    /// Tell the simulator what this process's disk holds: its storage
-    /// format's regions, each with the replicated record it holds (its
-    /// `stripe`). A run with
-    /// [`SimulationBuilder::replicated_storage_faults`](crate::SimulationBuilder::replicated_storage_faults)
-    /// reads it to damage every record on some replicas and never on all;
-    /// without it, publishing changes nothing. Replaces what was published
-    /// before; a wipe of this process's storage clears it.
-    ///
-    /// # Errors
-    ///
-    /// An I/O error if the simulation has shut down.
-    pub fn publish_layout(&self, regions: &[moonpool_core::LayoutRegion]) -> io::Result<()> {
-        self.sim()?.publish_layout(self.owner_ip, regions);
-        Ok(())
-    }
-
     /// Durably damage `bytes` of this process's file at `path`, unless the
     /// fault engine refuses it (see
     /// [`SimWorld::corrupt_process_file_bytes_gated`](crate::SimWorld::corrupt_process_file_bytes_gated)).
@@ -123,16 +107,6 @@ impl SimStorageProvider {
         self.sim()?
             .corrupt_process_file_bytes(self.owner_ip, path, bytes)
             .map_err(io::Error::from)
-    }
-
-    /// The replicated fault pattern this seed drew for this process's
-    /// group, if the run covers it.
-    ///
-    /// # Errors
-    ///
-    /// An I/O error if the simulation has shut down.
-    pub fn fault_pattern(&self) -> io::Result<Option<super::FaultPattern>> {
-        Ok(self.sim()?.fault_pattern(self.owner_ip))
     }
 
     /// Run one namespace operation through the disk queue.
@@ -222,16 +196,5 @@ impl StorageProvider for SimStorageProvider {
             path: path.to_string(),
         })
         .await
-    }
-
-    fn publish_store_layout(
-        &self,
-        store: &str,
-        regions: impl FnOnce() -> Vec<moonpool_core::LayoutRegion>,
-    ) {
-        // Only a shut-down simulation refuses, and then nothing is placed.
-        if let Ok(sim) = self.sim() {
-            sim.publish_store_layout(self.owner_ip, store, &regions());
-        }
     }
 }

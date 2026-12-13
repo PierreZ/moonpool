@@ -279,20 +279,6 @@ impl SimWorld {
         self.inner.write().storage.set_shard_book(book);
     }
 
-    /// The wiped, unhealed processes a non-spared replicated fault pattern
-    /// covers now: the domains it counts as damaged for their lost disk.
-    pub(crate) fn lost_in_replicated_groups(&self) -> std::collections::BTreeSet<IpAddr> {
-        self.inner.read().storage.lost_in_groups()
-    }
-
-    /// Whether a wipe of `victim` now keeps every replicated fault pattern
-    /// covering it within its tolerance: no other domain of its group holds
-    /// damage that, with the victim's lost copy, would leave a record with
-    /// no clean copy.
-    pub(crate) fn wipe_keeps_tolerance(&self, victim: IpAddr) -> bool {
-        self.inner.read().storage.wipe_keeps_tolerance(victim)
-    }
-
     /// Judge `fault` with the fault engine on the disks as they are now,
     /// and apply it to the engine when the rule allows it. Without a shard
     /// book every fault is allowed. Draws no randomness.
@@ -467,83 +453,6 @@ impl SimWorld {
         self.inner.write().storage.set_fault_focus(ip, Some(focus));
     }
 
-    /// Draw and install a replicated fault pattern over `localities` (one
-    /// group's members), from the simulation stream: what the runner does
-    /// per seed and covered group, for a hand-driven test. Each call adds
-    /// one more group's pattern. Returns the pattern drawn.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the simulation lock is poisoned by a prior task panic.
-    #[must_use = "the pattern drawn says which disks may take damage"]
-    pub fn draw_replicated_faults(
-        &self,
-        config: crate::storage::ReplicatedFaults,
-        localities: &std::collections::BTreeMap<IpAddr, crate::LocalityInfo>,
-    ) -> crate::storage::FaultPattern {
-        use crate::storage::replication::{PatternKind, ReplicationPlan};
-        let kind = PatternKind::nth(crate::sim::rng::sim_random_range(0..3));
-        let plan = ReplicationPlan::draw(config, localities, kind, |n| {
-            crate::sim::rng::sim_random_range(0..n)
-        });
-        let pattern = plan.pattern().clone();
-        self.inner.write().storage.add_replication_plan(plan);
-        pattern
-    }
-
-    /// The replicated fault pattern covering `ip`, if one does.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the simulation lock is poisoned by a prior task panic.
-    #[must_use]
-    pub fn fault_pattern(&self, ip: IpAddr) -> Option<crate::storage::FaultPattern> {
-        self.inner.read().storage.fault_pattern(ip)
-    }
-
-    /// The domains holding the turn of the rolling pattern covering `ip`
-    /// (empty if no rolling pattern covers it).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the simulation lock is poisoned by a prior task panic.
-    #[must_use]
-    pub fn fault_turn(&self, ip: IpAddr) -> Vec<String> {
-        self.inner.read().storage.fault_turn(ip)
-    }
-
-    /// Replace what `ip` says about its own on-disk layout: the regions a
-    /// replicated fault pattern reads (see
-    /// [`SimStorageProvider::publish_layout`](crate::SimStorageProvider::publish_layout)).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the simulation lock is poisoned by a prior task panic.
-    #[instrument(level = "debug", skip(self, regions))]
-    pub fn publish_layout(&self, ip: IpAddr, regions: &[moonpool_core::LayoutRegion]) {
-        self.inner.write().storage.publish_layout(ip, regions);
-    }
-
-    /// Replace what the store `store` of `ip` says about its layout, and
-    /// publish the union of every store of `ip` as its layout (see
-    /// [`StorageProvider::publish_store_layout`](moonpool_core::StorageProvider::publish_store_layout)).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the simulation lock is poisoned by a prior task panic.
-    #[instrument(level = "debug", skip(self, regions))]
-    pub fn publish_store_layout(
-        &self,
-        ip: IpAddr,
-        store: &str,
-        regions: &[moonpool_core::LayoutRegion],
-    ) {
-        self.inner
-            .write()
-            .storage
-            .publish_store_layout(ip, store, regions);
-    }
-
     /// Remove `ip`'s fault focus: every sector of its disk weighs 1 again.
     ///
     /// # Panics
@@ -678,7 +587,7 @@ impl SimWorld {
             crate::assert_reachable!("storage immunity: scripted damage is refused");
             return Ok(false);
         }
-        if !inner.storage.shard_damage_allowed(ip, path, &bytes) {
+        if !inner.storage.shard_damage_allowed(ip) {
             crate::assert_reachable!("fault engine: scripted damage is refused");
             return Ok(false);
         }

@@ -246,7 +246,6 @@ impl StorageEngine {
                 && let Some(file) = self.state.files.get_mut(&existing_id)
             {
                 file.image.set_len(0);
-                self.state.note_damage_changed();
             }
             existing_id
         } else {
@@ -406,7 +405,6 @@ impl StorageEngine {
             return Err(StorageError::NotFound { path });
         };
         self.drop_file_if_unlinked(file_id);
-        self.state.note_damage_changed();
         Ok(StorageActions::default())
     }
 
@@ -466,7 +464,6 @@ impl StorageEngine {
             file.path = to;
         }
         self.state.path_to_file.insert(to_name, file_id);
-        self.state.note_damage_changed();
         Ok(StorageActions::default())
     }
 
@@ -476,49 +473,9 @@ impl StorageEngine {
         self.state.immune = ips;
     }
 
-    /// Add one group's replicated fault pattern.
-    pub(crate) fn add_replication_plan(
-        &mut self,
-        plan: crate::storage::replication::ReplicationPlan,
-    ) {
-        self.state
-            .replication
-            .push(super::state::ReplicationSlot::new(plan));
-    }
-
-    /// The replicated fault pattern covering `ip`, if any.
-    pub(crate) fn fault_pattern(&self, ip: IpAddr) -> Option<crate::storage::FaultPattern> {
-        self.state
-            .replication
-            .iter()
-            .find(|slot| slot.plan.domain(ip).is_some())
-            .map(|slot| slot.plan.pattern().clone())
-    }
-
-    /// The domains holding the turn of the rolling pattern covering `ip`.
-    pub(crate) fn fault_turn(&self, ip: IpAddr) -> Vec<String> {
-        self.state
-            .replication
-            .iter()
-            .find(|slot| slot.plan.is_rolling() && slot.plan.domain(ip).is_some())
-            .map_or_default(|slot| slot.plan.window_ids(slot.turn))
-    }
-
     /// Install the run's shard book (or remove it with `None`).
     pub(crate) fn set_shard_book(&mut self, book: Option<crate::runner::shard::ShardBook>) {
         self.state.shards = book;
-    }
-
-    /// The processes whose disk is lost now in a replicated group (see
-    /// `StorageState::lost_in_groups`).
-    pub(crate) fn lost_in_groups(&self) -> std::collections::BTreeSet<IpAddr> {
-        self.state.lost_in_groups()
-    }
-
-    /// Whether a wipe of `victim` now keeps every replicated group within
-    /// its tolerance (see `StorageState::wipe_keeps_tolerance`).
-    pub(crate) fn wipe_keeps_tolerance(&self, victim: IpAddr) -> bool {
-        self.state.wipe_keeps_tolerance(victim)
     }
 
     /// What `fault` would strike now, when the rule allows it (see
@@ -544,15 +501,9 @@ impl StorageEngine {
         self.state.admit_fault(fault)
     }
 
-    /// Whether the fault engine allows damage to `bytes` of `owner`'s
-    /// `path` now.
-    pub(crate) fn shard_damage_allowed(
-        &self,
-        owner: IpAddr,
-        path: &str,
-        bytes: &Range<u64>,
-    ) -> bool {
-        self.state.damage_allowed(owner, path, bytes)
+    /// Whether the fault engine allows damage on `owner`'s disk now.
+    pub(crate) fn shard_damage_allowed(&self, owner: IpAddr) -> bool {
+        self.state.damage_allowed(owner)
     }
 
     /// Record `fault` in the fault engine with no judgement.
@@ -575,28 +526,6 @@ impl StorageEngine {
     /// The run's shard book, if any.
     pub(crate) fn shard_book(&self) -> Option<&crate::runner::shard::ShardBook> {
         self.state.shards.as_ref()
-    }
-
-    /// Replace `ip`'s published layout.
-    pub(crate) fn publish_layout(&mut self, ip: IpAddr, regions: &[moonpool_core::LayoutRegion]) {
-        self.state.layouts.insert(
-            ip,
-            std::sync::Arc::new(crate::storage::replication::LayoutIndex::new(regions)),
-        );
-        self.state.note_damage_changed();
-    }
-
-    /// Replace the regions of `ip`'s store `store` in `ip`'s layout, in
-    /// place: the regions of `ip`'s other stores stay.
-    pub(crate) fn publish_store_layout(
-        &mut self,
-        ip: IpAddr,
-        store: &str,
-        regions: &[moonpool_core::LayoutRegion],
-    ) {
-        let layout = self.state.layouts.entry(ip).or_default();
-        std::sync::Arc::make_mut(layout).replace_store(store, regions);
-        self.state.note_damage_changed();
     }
 
     /// Install, replace, or (with `None`) remove `ip`'s fault focus.
@@ -676,7 +605,6 @@ impl StorageEngine {
                 // end-of-run copy count must judge the same ones, not the
                 // sectors' other bytes.
                 file.image.mark_damaged_bytes(bytes);
-                self.state.note_damage_changed();
             }
             Ok(())
         } else {
@@ -1617,7 +1545,6 @@ impl StorageEngine {
         if let Some(file) = self.state.files.get_mut(&file_id) {
             file.image.mark_damaged(sectors);
         }
-        self.state.note_damage_changed();
     }
 
     /// Record one injected fault against a path.
@@ -1850,7 +1777,6 @@ impl StorageEngine {
         let armed = self.state.barrier_violation_armed;
         let file_ids = self.files_owned_by(ip);
         let mut sector_events = Vec::new();
-        self.state.settle_turns(ip);
         // First decide which names survive so the same crash's fault mask and
         // reports use the name that actually remains on this process's disk.
         // Keep every original image until the byte-crash oracle has checked it.
@@ -1892,7 +1818,6 @@ impl StorageEngine {
         }
 
         self.collect_unreachable_files(ip);
-        self.state.note_damage_changed();
 
         let mut actions = StorageActions::default();
         self.end_in_flight_io(ip, &file_ids, close_files, &mut actions);
@@ -1915,7 +1840,6 @@ impl StorageEngine {
         self.state.busy_until.remove(&ip);
         self.state.queued.retain(|_, queued| queued.owner_ip != ip);
         self.state.focus.remove(&ip);
-        self.state.layouts.remove(&ip);
         self.state.lost_entries.retain(|(owner, _)| *owner != ip);
         let files = self
             .state
@@ -1938,7 +1862,6 @@ impl StorageEngine {
             self.state.files.remove(&file_id);
             self.invalidate_file_handles(file_id, &mut actions);
         }
-        self.state.note_damage_changed();
         actions.fault(SimFaultEvent::StorageWipe { ip: ip.to_string() });
         actions
     }

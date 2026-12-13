@@ -85,7 +85,7 @@ SimulationBuilder::new()
     .processes(5, || Box::new(Spare))            // GroupFaults::Random: anything goes
 ```
 
-Attrition draws over every live process, and the engine refuses what would cost an acceptor majority or a matchmaker's disk. The spares take any fault. `Chaos::Outage` names groups the same way: `Outage::groups(["acceptor"])` crashes every acceptor at one instant, as far as the engine allows. `GrayFailure::new(1).victims(GrayVictims::group("acceptor"))` slows one group only. `ReplicatedFaults::new(DomainLevel::Zone).group("node")` spreads storage damage over one group's domains. A custom injector reads `ctx.ips_in_group(..)` on its `FaultContext`. [Attrition](./09-attrition.md), [Correlated Outages](./30-outages.md) and [Shards and the Fault Engine](./33-aimed-faults.md) cover each.
+Attrition draws over every live process, and the engine refuses what would cost an acceptor majority or a matchmaker's disk. The spares take any fault. `Chaos::Outage` names groups the same way: `Outage::groups(["acceptor"])` crashes every acceptor at one instant, as far as the engine allows. `GrayFailure::new(1).victims(GrayVictims::group("acceptor"))` slows one group only. A custom injector reads `ctx.ips_in_group(..)` on its `FaultContext`. [Attrition](./09-attrition.md), [Correlated Outages](./30-outages.md) and [Shards and the Fault Engine](./33-aimed-faults.md) cover each.
 
 ## Tags
 
@@ -127,7 +127,7 @@ The `LocalityConfig` **is** the spawn spec: the product of its four dimensions i
 
 ### Zero-process draws
 
-A dimension may draw zero, as in `LocalityConfig::new(0..=2, 1, 1, 1)`. The group is then empty for that seed: an optional role the deployment runs without. It gets no IPs. `ips_in_group(name)` is empty while `groups()` still lists it. Attrition finds no victim in it. A `ReplicatedFaults` scoped to it draws the `Spared` pattern. Every dimension is drawn in order even when an earlier one drew zero, so the shape never changes the draw schedule. The same holds for a plain `.processes(0..=3, ..)` group.
+A dimension may draw zero, as in `LocalityConfig::new(0..=2, 1, 1, 1)`. The group is then empty for that seed: an optional role the deployment runs without. It gets no IPs. `ips_in_group(name)` is empty while `groups()` still lists it. Attrition finds no victim in it. Every dimension is drawn in order even when an earlier one drew zero, so the shape never changes the draw schedule. The same holds for a plain `.processes(0..=3, ..)` group.
 
 ### Locality queries
 
@@ -158,7 +158,6 @@ Domain ids are `dc1`, `dc1-z2`, `dc1-z2-m3`: globally unique, so two datacenters
 
 - **Correlated reboots.** `AttritionScope::PerMachine`, `PerZone` and `PerDatacenter` reboot every collocated process together, each one judged by the fault engine. Under `ChaosMode::Swarm` the regime picks a scope per seed.
 - **Distance-dependent latency.** `.link_latency(LinkLatencyConfig::default())` keeps a cross-datacenter hop slow on a healthy seed. Pairs without locality, workload clients included, are unaffected.
-- **Replicated fault patterns.** `.replicated_storage_faults(ReplicatedFaults::new(DomainLevel::Zone))` damages a replicated record in a minority of zones, in a stripe rotation, or one domain at a time, never everywhere.
 
 `.processes()` and `.cluster()` mix on one builder, so a consensus tier can be clustered while its clients stay flat.
 

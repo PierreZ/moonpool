@@ -1,13 +1,14 @@
 //! Storage faults on the copies of a declared shard: each random family
-//! that damages bytes asks the fault engine first, at the grain of a whole
-//! copy, and lands only while the shard keeps what its rule says.
+//! that damages bytes asks the fault engine first. Bytes no record names
+//! are the machine's whole copy of every shard it holds, so a fault lands
+//! only while every shard of the machine keeps what its rule says.
 
 use std::net::IpAddr;
 
 use crate::{local_runtime, run_as};
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_sim::engine::Kind;
-use moonpool_sim::{Keep, LayoutRegion, SECTOR_SIZE, SimWorld, StorageConfiguration};
+use moonpool_sim::{Keep, SECTOR_SIZE, SimWorld, StorageConfiguration};
 
 const SECTOR: u64 = SECTOR_SIZE as u64;
 
@@ -17,25 +18,11 @@ fn ips(count: u8) -> Vec<IpAddr> {
         .collect()
 }
 
-/// One region over the first four sectors of `path`: a whole copy of
-/// `shard`.
-fn whole_layout(path: &str, shard: &str) -> Vec<LayoutRegion> {
-    vec![LayoutRegion {
-        path: path.to_string(),
-        bytes: 0..4 * SECTOR,
-        kind: "copy",
-        stripe: None,
-        shard: Some(shard.to_string()),
-    }]
-}
-
-/// On `ip`: publish `path` as a whole copy of `shard`, write it and sync
-/// it, name included. Returns how many fault records the writes left.
-fn write_copy(sim: &mut SimWorld, ip: IpAddr, path: &'static str, shard: &'static str) -> usize {
-    let regions = whole_layout(path, shard);
+/// On `ip`: write `path` and sync it, name included. Returns how many
+/// fault records the writes left.
+fn write_copy(sim: &mut SimWorld, ip: IpAddr, path: &'static str) -> usize {
     local_runtime().block_on(async {
         run_as(sim, ip, move |provider| async move {
-            provider.publish_layout(&regions).expect("publish");
             let file = provider
                 .open(path, OpenOptions::create_write().read(true))
                 .await
@@ -72,7 +59,7 @@ fn damaged_replicas(seed: u64, keep: Keep, config: &StorageConfiguration) -> usi
     sim.set_storage_config(config.clone());
     let damaged = nodes
         .iter()
-        .filter(|ip| write_copy(&mut sim, **ip, "copy", "s") > 0)
+        .filter(|ip| write_copy(&mut sim, **ip, "copy") > 0)
         .count();
     moonpool_sim::shard::clear_sink();
     damaged
@@ -114,10 +101,11 @@ fn random_damage_lands_only_where_the_shard_can_lose_the_copy() {
     }
 }
 
-/// Two shards on one machine are judged apart: the damage the loose one
-/// takes costs the strict one nothing.
+/// Two shards on one machine: bytes no record names are the machine's copy
+/// of both, so the strict shard, which must keep every copy, refuses the
+/// damage the loose one could pay.
 #[test]
-fn two_shards_on_one_machine_take_independent_damage() {
+fn damage_with_no_record_costs_every_shard_of_the_machine() {
     let nodes = ips(3);
     let mut sim = SimWorld::new_with_seed(5);
     let _shards = sim.install_shard_book(&nodes);
@@ -128,14 +116,10 @@ fn two_shards_on_one_machine_take_independent_damage() {
         write_corruption_probability: 1.0,
         ..StorageConfiguration::fast_local()
     });
-    let mut loose = 0;
     for ip in &nodes {
-        assert_eq!(write_copy(&mut sim, *ip, "strict", "strict"), 0, "{ip}");
-        if write_copy(&mut sim, *ip, "loose", "loose") > 0 {
-            loose += 1;
-        }
+        assert_eq!(write_copy(&mut sim, *ip, "strict"), 0, "{ip}");
+        assert_eq!(write_copy(&mut sim, *ip, "loose"), 0, "{ip}");
     }
-    assert_eq!(loose, 2, "the loose shard keeps one copy");
     moonpool_sim::shard::clear_sink();
 }
 
@@ -154,7 +138,7 @@ fn fail_a_whole_copys_writeback(damage_one: bool) -> (bool, u64) {
         members = nodes.iter().map(ToString::to_string)
     );
     for ip in &nodes {
-        write_copy(&mut sim, *ip, "registry", "s");
+        write_copy(&mut sim, *ip, "registry");
     }
     if damage_one {
         sim.corrupt_process_file_bytes(nodes[1], "registry", 0..SECTOR)
@@ -217,10 +201,8 @@ fn lose_a_whole_copys_entry(damage_one: bool) -> (bool, u64) {
         members = nodes.iter().map(ToString::to_string)
     );
     for ip in &nodes {
-        let regions = whole_layout("registry", "s");
         local_runtime().block_on(async {
             run_as(&mut sim, *ip, move |provider| async move {
-                provider.publish_layout(&regions).expect("publish");
                 let file = provider
                     .open("registry", OpenOptions::create_write().read(true))
                     .await
@@ -273,9 +255,8 @@ fn a_lost_directory_entry_lands_only_where_the_shard_can_lose_the_copy() {
 }
 
 /// A latent read error costs the reads of its whole 4 KiB page: the page
-/// cache and a direct read move whole pages. A read of a page's first
-/// sector, which no region names, takes the copy in its sixth sector with
-/// it: the engine weighs the whole page before it lets the error land.
+/// cache and a direct read move whole pages. The engine lets it land on
+/// one copy of a majority shard and refuses it on a second.
 #[test]
 fn a_latent_read_error_costs_its_whole_page() {
     let nodes = ips(3);
@@ -286,18 +267,9 @@ fn a_latent_read_error_costs_its_whole_page() {
         keep = Keep::Majority,
         members = nodes.iter().map(ToString::to_string)
     );
-    let regions = vec![LayoutRegion {
-        path: "registry".to_string(),
-        bytes: 5 * SECTOR..6 * SECTOR,
-        kind: "registry",
-        stripe: None,
-        shard: Some("s".to_string()),
-    }];
     for ip in &nodes {
-        let regions = regions.clone();
         local_runtime().block_on(async {
             run_as(&mut sim, *ip, move |provider| async move {
-                provider.publish_layout(&regions).expect("publish");
                 let file = provider
                     .open("registry", OpenOptions::create_write().read(true))
                     .await
@@ -330,7 +302,7 @@ fn a_latent_read_error_costs_its_whole_page() {
     assert!(!read(&mut sim, nodes[0], 0), "the first copy may be lost");
     assert!(
         read(&mut sim, nodes[1], 0),
-        "the second copy cannot be lost: its page is weighed whole"
+        "the second copy cannot be lost"
     );
     sim.set_storage_config(StorageConfiguration::fast_local());
     assert!(!read(&mut sim, nodes[0], 5), "the page stays unreadable");
@@ -352,9 +324,6 @@ fn an_immune_machine_takes_no_storage_fault() {
         ..StorageConfiguration::fast_local()
     });
     assert!(sim.is_storage_immune(nodes[0]));
-    assert_eq!(write_copy(&mut sim, nodes[0], "copy", "s"), 0, "immune");
-    assert!(
-        write_copy(&mut sim, nodes[1], "copy", "s") > 0,
-        "not immune"
-    );
+    assert_eq!(write_copy(&mut sim, nodes[0], "copy"), 0, "immune");
+    assert!(write_copy(&mut sim, nodes[1], "copy") > 0, "not immune");
 }

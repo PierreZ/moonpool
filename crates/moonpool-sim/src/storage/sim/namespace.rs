@@ -200,8 +200,7 @@ impl StorageEngine {
             }
             // The fault engine: a lost entry damages the copy its file
             // holds, so a loss the rule does not allow is not made.
-            let paths: Vec<&str> = unit.iter().map(|(_, path)| path.as_str()).collect();
-            if !self.state.entry_loss_allowed(ip, &paths) {
+            if !self.state.damage_allowed(ip) {
                 assert_reachable!("fault engine: a directory-entry loss is refused");
                 continue;
             }
@@ -261,14 +260,10 @@ impl StorageEngine {
         });
         self.state.path_to_file.remove(&name);
         self.state.directories.remove(&name);
-        // What the disk shows for a published copy: an older file there is
-        // damaged until rewritten, and no file there is damaged until a
+        // What the disk shows for the copies it holds: an older file there
+        // is damaged until rewritten, and no file there is damaged until a
         // file is there again.
-        let published = self
-            .state
-            .layouts
-            .get(&name.0)
-            .is_some_and(|layout| !layout.shard_keys(&name.1).is_empty());
+        let published = self.state.holds_copies(name.0);
         match durable {
             NamespaceEntry::File(file_id) => {
                 if published && let Some(file) = self.state.files.get_mut(&file_id) {

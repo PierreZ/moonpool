@@ -1545,35 +1545,6 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             sim.set_localities(config.machine_registry.locality_map());
         }
         let (attritions, outages) = self.regimes_for_seed(&plan, process_config.as_ref());
-        // The replicated fault pattern draws last, after every draw a run
-        // without it makes, so opting in shifts no other surface's sample.
-        if self.storage_chaos.is_some() {
-            for config in &self.replicated_faults {
-                let mut localities = process_config
-                    .as_ref()
-                    .map_or_default(|config| config.machine_registry.locality_map());
-                if let (Some(group), Some(process_config)) =
-                    (config.group_name(), process_config.as_ref())
-                {
-                    let members = process_config.group_registry.ips_in_group(group);
-                    localities.retain(|ip, _| members.contains(ip));
-                }
-                match sim.draw_replicated_faults(*config, &localities) {
-                    crate::FaultPattern::Minority { .. } => {
-                        crate::assert_reachable!("storage: a seed draws minority corruption");
-                    }
-                    crate::FaultPattern::Striped { .. } => {
-                        crate::assert_reachable!("storage: a seed draws striped corruption");
-                    }
-                    crate::FaultPattern::Rolling { .. } => {
-                        crate::assert_reachable!("storage: a seed draws rolling corruption");
-                    }
-                    crate::FaultPattern::Spared => {
-                        crate::assert_reachable!("storage: too few domains, the disks are spared");
-                    }
-                }
-            }
-        }
         let fault_injectors = self.fault_injectors_for_seed(&sim, attritions, outages);
         RunOrchestratorInputs {
             seed,

@@ -149,7 +149,6 @@ SimulationBuilder::new()
 | `storage_fault_mask(mask)` | The storage twin of `network_fault_mask`. | [Swarm Testing](./28-swarm-testing.md) |
 | `faults(GroupFaults)` | Who gives the last group's rule: `Random` (default), `Static(keep)` or `Dynamic` (the code, with `shard!`). Panics with no group before it. | [Shards and the Fault Engine](./33-aimed-faults.md#who-gives-the-rule) |
 | `only(&[Kind])` | The fault kinds (`Reboot`, `Stop`, `Wipe`, `Damage`) the engine may use on the last group. A group without `Damage` takes no storage fault. Panics with no group before it. | [Shards and the Fault Engine](./33-aimed-faults.md#who-gives-the-rule) |
-| `replicated_storage_faults(config)` | Spread storage damage over a group's failure domains so no record is damaged everywhere. | [Shards and the Fault Engine](./33-aimed-faults.md#aiming-within-the-rule) |
 | `trace_level(level)` | The tracing floor for the subscriber and timeline. `INFO` by default. | [Reproducing](./21-reproducing.md#turning-up-the-logging) |
 | `invariant(i)` | Register an `Invariant`, run after every step. | [Events and Invariants](./17-events-and-invariants.md) |
 | `invariant_fn(name, f)` | Closure invariant over `&dyn TraceQuery`. | [Events and Invariants](./17-events-and-invariants.md) |

@@ -47,10 +47,8 @@ use super::builder::ProcessCount;
 /// A dimension may draw **zero** (`LocalityConfig::new(0..=2, 1, 1, 1)`): the
 /// group is then empty for that seed, an optional role a deployment may run
 /// without. It gets no IPs, `topology().ips_in_group(name)` returns nothing
-/// for it, attrition finds no victim in it, and a
-/// [`ReplicatedFaults`](crate::ReplicatedFaults) scoped to it draws
-/// [`FaultPattern::Spared`](crate::FaultPattern::Spared). Later groups keep
-/// their address ranges.
+/// for it, and attrition finds no victim in it. Later groups keep their
+/// address ranges.
 #[derive(Debug, Clone)]
 pub struct LocalityConfig {
     datacenters: ProcessCount,

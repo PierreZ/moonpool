@@ -33,7 +33,7 @@ The **code** side is the shipped program. `buggify!` makes a rare-but-legal deci
 | `Chaos::Clocks(mode)` | Per-process clocks: each boot starts its `now()` near zero, and each machine's clock runs fast or slow, sleeps included. Workloads keep world time. | [Provider Traits](../part2-foundations/07-provider-traits.md) |
 | `Chaos::GrayFailure { config, mode }` | One or more machines stay alive and slow for a long window: CPU, disk or network multiplied by a factor. At most `max_slow` at once. | [CPU Time and Gray Failures](26-cpu-and-gray-failure.md) |
 
-Two surfaces are not in the list because they are not sampled per seed. Custom fault injectors are registered with `fault_factory` and script whatever they want through `FaultContext`, see [Custom Fault Injectors](31-custom-faults.md). Replicated fault patterns are a shaping of `Chaos::Storage`, registered with `replicated_storage_faults`, see [Shards and the Fault Engine](33-aimed-faults.md).
+Two surfaces are not in the list because they are not sampled per seed. Custom fault injectors are registered with `fault_factory` and script whatever they want through `FaultContext`, see [Custom Fault Injectors](31-custom-faults.md). The fault engine judges every storage fault against the shards' rules, see [Shards and the Fault Engine](33-aimed-faults.md).
 
 No surface decides who may go down. The **fault engine** does: each process group says what it must keep with `.faults(..)` and `.only(..)`, the code declares its data with `shard!`, and every reboot, wipe and storage fault is judged against that one rule. Network faults are not judged.
 

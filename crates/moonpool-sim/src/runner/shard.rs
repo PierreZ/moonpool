@@ -233,8 +233,8 @@ struct Book {
     /// The dynamic groups whose guard a declaration lifted.
     lifted: BTreeSet<String>,
     /// The shards a group makes (a `Static` group's shard, a `Dynamic`
-    /// group's guard): a machine's copy of one is its whole disk.
-    machine_grain: BTreeSet<String>,
+    /// group's guard): a retired machine leaves them.
+    group_shards: BTreeSet<String>,
     /// Each group's fault configuration, for the machines it spawns later.
     configs: BTreeMap<String, GroupConfig>,
     /// The name table a replica named by `host:port` is resolved through.
@@ -334,7 +334,7 @@ impl ShardBook {
                     book.engine
                         .declare(&name, Some(keep), ips.iter().copied(), None)
                         .expect("the rule is given");
-                    book.machine_grain.insert(name.clone());
+                    book.group_shards.insert(name.clone());
                     book.shards.insert(
                         name,
                         ShardState {
@@ -357,7 +357,7 @@ impl ShardBook {
                     book.engine
                         .declare(&name, Some(Keep::All), ips.iter().copied(), None)
                         .expect("the rule is given");
-                    book.machine_grain.insert(name);
+                    book.group_shards.insert(name);
                 } else {
                     for ip in ips {
                         book.engine.add_member(&name, *ip);
@@ -429,7 +429,7 @@ impl ShardBook {
         for group in lifted {
             book.guards.remove(&group);
             book.engine.gone(&guard_name(&group));
-            book.machine_grain.remove(&guard_name(&group));
+            book.group_shards.remove(&guard_name(&group));
             book.lifted.insert(group);
             crate::assert_reachable!("shard: a dynamic group's guard lifts");
         }
@@ -623,30 +623,9 @@ impl ShardBook {
         self.lock().engine.allows_kind(ip, kind)
     }
 
-    /// The machines that lost what their disk held (see
-    /// [`Engine::erased`]).
-    pub(crate) fn erased(&self) -> BTreeSet<IpAddr> {
-        let book = self.lock();
-        book.engine
-            .machines()
-            .filter(|ip| book.engine.erased(*ip))
-            .collect()
-    }
-
     /// The copies `name` can still lose.
     pub(crate) fn slack(&self, name: &str) -> Option<usize> {
         self.lock().engine.slack(name)
-    }
-
-    /// The shards whose copy on `ip` is its whole disk: those a group
-    /// makes, when `ip` holds one.
-    pub(crate) fn machine_shards_of(&self, ip: IpAddr) -> Vec<String> {
-        let book = self.lock();
-        book.machine_grain
-            .iter()
-            .filter(|name| book.engine.holds(ip, name))
-            .cloned()
-            .collect()
     }
 
     /// The shards that `ip` holds a copy of.
@@ -721,13 +700,13 @@ impl ShardBook {
     pub(crate) fn retired(&self, ip: IpAddr) {
         let mut book = self.lock();
         let book = &mut *book;
-        let grain: Vec<String> = book
-            .machine_grain
+        let left: Vec<String> = book
+            .group_shards
             .iter()
             .filter(|name| book.engine.holds(ip, name))
             .cloned()
             .collect();
-        for name in grain {
+        for name in left {
             book.engine.remove_member(&name, ip);
             if let Some(shard) = book.shards.get_mut(&name) {
                 shard

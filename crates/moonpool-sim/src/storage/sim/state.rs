@@ -13,7 +13,6 @@ use super::OperationId;
 use crate::storage::{
     DiskCapacity, FaultFocus, FileCrashReport, FileImage, StorageConfiguration, StorageFaultRecord,
     WritebackErrorReporting,
-    replication::{LayoutIndex, ReplicationPlan},
 };
 
 /// Unique identifier for persistent simulated file contents.
@@ -340,12 +339,6 @@ pub(crate) struct StorageState {
     /// Per-process fault weights (see [`FaultFocus`]); a process without one
     /// weighs every sector 1.
     pub(crate) focus: BTreeMap<IpAddr, Arc<FaultFocus>>,
-    /// The seed's replicated fault patterns, one per covered group.
-    pub(crate) replication: Vec<ReplicationSlot>,
-    /// Per-process published layouts, which the pattern reads: a whole
-    /// layout (`publish_layout`) and the regions of each store
-    /// (`publish_store_layout`), updated in place.
-    pub(crate) layouts: BTreeMap<IpAddr, Arc<LayoutIndex>>,
     /// The run's shard book, around the fault engine: damage to a region
     /// inside a shard lands only when the engine allows it (see
     /// `shards.rs`). Its record of wiped machines is the one the
@@ -405,8 +398,6 @@ impl StorageState {
             queued: BTreeMap::new(),
             capacities: BTreeMap::new(),
             focus: BTreeMap::new(),
-            replication: Vec::new(),
-            layouts: BTreeMap::new(),
             shards: None,
             lost_entries: BTreeSet::new(),
             immune: BTreeSet::new(),
@@ -459,165 +450,23 @@ impl StorageState {
     }
 
     /// How much more likely than configured a random fault is to damage a
-    /// sector of `owner`'s file at `path`: 0 on an immune machine, where
-    /// the fault engine refuses damage of a copy it holds, or
-    /// the seed's replicated fault pattern spares it, else the owner's
-    /// [`FaultFocus`] weight (1 without one). Detached from the state so a
-    /// file image can consult it while the engine holds the image mutably.
+    /// sector of `owner`'s file at `path`: 0 on an immune machine, or where
+    /// the fault engine refuses damage of the copies the machine holds,
+    /// else the owner's [`FaultFocus`] weight (1 without one). Detached from the state so a file image can consult it while
+    /// the engine holds the image mutably.
     pub(crate) fn weigher(&self, owner: IpAddr, path: &str) -> impl Fn(u64) -> f64 + use<> {
         let immune = self.immune(owner);
         let focus = self.focus.get(&owner).cloned();
-        let replication: Vec<(Arc<ReplicationPlan>, usize)> = self
-            .replication
-            .iter()
-            .map(|slot| (Arc::clone(&slot.plan), slot.turn))
-            .collect();
-        let lost = self.lost_copies();
-        let layout = self.layouts.get(&owner).cloned();
-        let shard_rule = self.shard_rule(owner, path);
         let machine_ok = self.machine_damage_ok(owner, false);
         let path = path.to_string();
         move |sector| {
             if immune || !machine_ok {
                 return 0.0;
             }
-            // A region inside a shard takes damage only while the shard
-            // stays durable; one wholly inside shards answers to no
-            // replicated fault pattern.
-            let sharded = shard_rule.as_ref().and_then(|rule| {
-                layout
-                    .as_ref()
-                    .and_then(|layout| rule.verdict(&layout.entries(&path, sector)))
-            });
-            if sharded.is_some_and(|(safe, _)| !safe) {
-                return 0.0;
-            }
-            if !sharded.is_some_and(|(_, only)| only)
-                && !replication.iter().all(|(plan, turn)| {
-                    plan.allows(owner, layout.as_deref(), &path, sector, *turn, &lost)
-                })
-            {
-                return 0.0;
-            }
             focus
                 .as_ref()
                 .map_or(1.0, |focus| focus.weight(&path, sector))
         }
-    }
-
-    /// The processes whose disk is lost now (wiped, not healed), when a
-    /// replicated fault pattern needs them.
-    fn lost_copies(&self) -> BTreeSet<IpAddr> {
-        if self.replication.is_empty() {
-            return BTreeSet::new();
-        }
-        self.shards
-            .as_ref()
-            .map_or_default(crate::runner::shard::ShardBook::erased)
-    }
-
-    /// The processes whose disk is lost now and that a non-spared
-    /// replicated fault pattern covers: each one's domain counts as damaged.
-    pub(crate) fn lost_in_groups(&self) -> BTreeSet<IpAddr> {
-        self.lost_copies()
-            .into_iter()
-            .filter(|ip| {
-                self.replication.iter().any(|slot| {
-                    slot.plan.domain(*ip).is_some()
-                        && !matches!(slot.plan.pattern(), crate::storage::FaultPattern::Spared)
-                })
-            })
-            .collect()
-    }
-
-    /// A random fault damaged or a write repaired some sector, or what a
-    /// process publishes changed: each rolling turn re-reads its window's
-    /// disks before it next moves.
-    pub(crate) fn note_damage_changed(&mut self) {
-        for slot in &mut self.replication {
-            slot.recheck = true;
-        }
-    }
-
-    /// Before `owner`'s disk is up for a fault: every rolling turn that
-    /// covers `owner` from another domain, and whose window holds no
-    /// damage and no lost disk, moves one domain on.
-    pub(crate) fn settle_turns(&mut self, owner: IpAddr) {
-        let lost = self.lost_copies();
-        for at in 0..self.replication.len() {
-            let plan = Arc::clone(&self.replication[at].plan);
-            if !plan.is_rolling() {
-                continue;
-            }
-            let Some(domain) = plan.domain(owner) else {
-                continue;
-            };
-            let turn = self.replication[at].turn;
-            if self.replication[at].recheck {
-                let damaged = self.window_damaged(&plan, turn);
-                let slot = &mut self.replication[at];
-                slot.damaged = damaged;
-                slot.recheck = false;
-            }
-            let slot = &mut self.replication[at];
-            if !slot.damaged && !plan.in_window(domain, turn) && !plan.window_lost(turn, &lost) {
-                slot.turn = (turn + 1) % plan.domain_count();
-                slot.recheck = true;
-                crate::assert_reachable!("storage: a rolling turn moves on");
-            }
-        }
-    }
-
-    /// Whether any domain of the window starting at `turn` holds damage
-    /// (see [`damaged_domains`](Self::damaged_domains)).
-    fn window_damaged(&self, plan: &ReplicationPlan, turn: usize) -> bool {
-        self.damaged_domains(plan)
-            .into_iter()
-            .any(|domain| plan.in_window(domain, turn))
-    }
-
-    /// The domains of `plan` whose processes hold a damaged sector in a
-    /// named file that their process still publishes (or any damaged
-    /// sector, if it publishes nothing).
-    fn damaged_domains(&self, plan: &ReplicationPlan) -> BTreeSet<usize> {
-        self.path_to_file
-            .iter()
-            .filter_map(|((owner, path), file_id)| {
-                let domain = plan.domain(*owner)?;
-                let file = self.files.get(file_id)?;
-                if !file.image.has_damage() {
-                    return None;
-                }
-                let layout = self.layouts.get(owner);
-                file.image
-                    .damaged_sectors()
-                    .into_iter()
-                    .any(|sector| layout.is_none_or(|layout| layout.covers(path, sector)))
-                    .then_some(domain)
-            })
-            .collect()
-    }
-
-    /// Whether a wipe of `victim` now keeps every replicated group covering
-    /// it within its tolerance: the domains holding damage, with the
-    /// victim's, stay within `tolerance`. A wipe loses every copy the
-    /// victim holds, so a wipe that lands after damage in another domain
-    /// would leave some record with no clean copy. A spared group takes no
-    /// damage and allows every wipe. Two wipes in two domains are the
-    /// business of the fault engine, not of this check.
-    pub(crate) fn wipe_keeps_tolerance(&self, victim: IpAddr) -> bool {
-        self.replication.iter().all(|slot| {
-            let plan = &slot.plan;
-            let Some(domain) = plan.domain(victim) else {
-                return true;
-            };
-            if matches!(plan.pattern(), crate::storage::FaultPattern::Spared) {
-                return true;
-            }
-            let mut held = self.damaged_domains(plan);
-            held.insert(domain);
-            held.len() <= plan.tolerance()
-        })
     }
 
     /// The weight of a fault rolled once for a whole range: 0 if any sector
@@ -638,28 +487,5 @@ impl StorageState {
             heaviest = heaviest.max(weight);
         }
         heaviest
-    }
-}
-
-/// One group's replicated fault plan, and its rolling turn.
-#[derive(Debug)]
-pub(crate) struct ReplicationSlot {
-    pub(crate) plan: Arc<ReplicationPlan>,
-    /// Where the rolling window starts (unused by the other patterns).
-    pub(crate) turn: usize,
-    /// Whether the window held damage when last read.
-    pub(crate) damaged: bool,
-    /// Whether the window must be re-read before the turn next moves.
-    pub(crate) recheck: bool,
-}
-
-impl ReplicationSlot {
-    pub(crate) fn new(plan: ReplicationPlan) -> Self {
-        Self {
-            plan: Arc::new(plan),
-            turn: 0,
-            damaged: false,
-            recheck: false,
-        }
     }
 }

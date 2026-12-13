@@ -1,66 +1,22 @@
 //! The storage side of the fault engine: what each disk shows for the
 //! copies of each shard, and the judgement of every storage fault.
 //!
-//! A machine's copy of a shard is the bytes it publishes for that shard
-//! with [`publish_layout`](crate::SimStorageProvider::publish_layout),
-//! whatever the stripe: the engine judges whole copies. The disk shows the
-//! copy **damaged** while its disk has failed, a published byte of the
-//! shard is damaged (until rewritten, truncated, deleted or no longer
-//! published), or a published file of the shard lost its directory entry
-//! in a crash (until a file is there again or the path is no longer
-//! published). It shows the copy **dirty** while a published byte of the
-//! shard, or the directory entry of a published file, is not synced.
+//! A machine's copy of a shard is its whole disk: no byte of a disk is
+//! outside the copies it holds. The disk shows every copy **damaged** while
+//! any of its files holds a damaged sector (until rewritten, truncated or
+//! deleted), a file lost its directory entry in a crash (until a file is
+//! there again), or the disk has failed. It shows every copy **dirty**
+//! while any of its files holds a write or a directory entry not synced.
 //!
-//! The shard a group makes (a `Static` group's shard, a `Dynamic` group's
-//! guard before its first declaration) has no layout: a machine's copy of
-//! it is its whole disk. The disk shows that copy damaged while any of its
-//! files holds a damaged sector, lost its entry in a crash, or the disk
-//! failed; and dirty while any of its files holds a write or an entry not
-//! synced.
-//!
-//! Every storage fault that can land on a published byte of a shard, or
-//! anywhere on a disk that holds a copy of a group's shard, is a
-//! [`Fault::Damage`] of that copy, judged by the one rule before it lands.
+//! So every storage fault that can land on a disk that holds a copy is a
+//! [`Fault::Damage`] of each copy there, judged by the one rule before it
+//! lands.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
-use std::ops::Range;
-use std::sync::Arc;
 
 use super::state::StorageState;
 use crate::engine::{Aim, Fault, Quorum, Refusal};
-
-/// For one file: whether damage may land on each shard of its regions.
-#[derive(Debug, Default)]
-pub(crate) struct ShardRule {
-    shards: Vec<(Arc<str>, bool)>,
-}
-
-impl ShardRule {
-    /// For a sector whose regions are `entries`: `None` when no region is
-    /// inside a shard; else whether damage may land there, and whether
-    /// every region is inside a shard (no replicated fault pattern applies).
-    pub(crate) fn verdict(
-        &self,
-        entries: &[crate::storage::replication::Entry],
-    ) -> Option<(bool, bool)> {
-        let mut any = false;
-        let mut safe = true;
-        for (_, shard) in entries {
-            let Some(shard) = shard else {
-                continue;
-            };
-            any = true;
-            safe &= self
-                .shards
-                .iter()
-                .find(|(name, _)| name == shard)
-                .is_none_or(|(_, allowed)| *allowed);
-        }
-        let only = entries.iter().all(|(_, shard)| shard.is_some());
-        any.then_some((safe, only))
-    }
-}
 
 impl StorageState {
     /// What `ip`'s disk shows now: the shards whose copy is damaged, and
@@ -76,40 +32,6 @@ impl StorageState {
             }
             if disk_dirty {
                 dirty.extend(machine.iter().cloned());
-            }
-        }
-        let Some(layout) = self.layouts.get(&ip) else {
-            return (damaged, dirty);
-        };
-        let failed = self.failed_disks.contains(&ip);
-        for (path, bytes, shard, _) in layout.sharded() {
-            if damaged.contains(shard) && dirty.contains(shard) {
-                continue;
-            }
-            let name = (ip, path.to_string());
-            if failed {
-                damaged.insert(shard.to_string());
-            }
-            let Some(file) = self
-                .path_to_file
-                .get(&name)
-                .and_then(|file_id| self.files.get(file_id).map(|file| (*file_id, file)))
-            else {
-                // A published file whose entry a crash lost.
-                if self.lost_entries.contains(&name) {
-                    damaged.insert(shard.to_string());
-                }
-                continue;
-            };
-            let (file_id, file) = file;
-            if file.image.has_damage() && file.image.damage_overlaps(bytes.clone()) {
-                damaged.insert(shard.to_string());
-            }
-            let size = crate::storage::SECTOR_SIZE as u64;
-            let sectors = bytes.start / size..bytes.end.div_ceil(size);
-            let entry_unsynced = self.durable_paths.get(&name) != Some(&file_id);
-            if entry_unsynced || sectors.clone().any(|sector| file.image.is_dirty(sector)) {
-                dirty.insert(shard.to_string());
             }
         }
         (damaged, dirty)
@@ -142,15 +64,20 @@ impl StorageState {
         (damaged, dirty)
     }
 
-    /// The shards whose copy on `ip` is its whole disk.
+    /// The shards with a copy on `ip`: each one is the whole disk.
     fn machine_shards(&self, ip: IpAddr) -> Vec<String> {
         self.shards
             .as_ref()
-            .map_or_else(Vec::new, |book| book.machine_shards_of(ip))
+            .map_or_else(Vec::new, |book| book.shards_of(ip))
     }
 
-    /// Whether the rule allows damage anywhere on `ip`'s disk, for the
-    /// shards whose copy there is the whole disk. `count` as for a damage.
+    /// Whether `ip`'s disk holds a copy of some shard.
+    pub(crate) fn holds_copies(&self, ip: IpAddr) -> bool {
+        !self.machine_shards(ip).is_empty()
+    }
+
+    /// Whether the rule allows damage anywhere on `ip`'s disk: a damage of
+    /// every copy it holds. `count` as for a damage.
     pub(crate) fn machine_damage_ok(&self, ip: IpAddr, count: bool) -> bool {
         self.machine_shards(ip)
             .iter()
@@ -212,70 +139,10 @@ impl StorageState {
         }
     }
 
-    /// The rule for damage on `owner`'s file at `path`, when the file holds
-    /// regions inside a shard.
-    pub(crate) fn shard_rule(&self, owner: IpAddr, path: &str) -> Option<ShardRule> {
-        self.shards.as_ref()?;
-        let layout = self.layouts.get(&owner)?;
-        let names: BTreeSet<Arc<str>> = layout
-            .shard_keys(path)
-            .into_iter()
-            .map(|(shard, _)| shard)
-            .collect();
-        if names.is_empty() {
-            return None;
-        }
-        let shards = names
-            .into_iter()
-            .map(|shard| {
-                let allowed = self.damage_ok(owner, &shard, false);
-                (shard, allowed)
-            })
-            .collect();
-        Some(ShardRule { shards })
-    }
-
-    /// The shards that `bytes` of `owner`'s file at `path` belong to.
-    fn shards_in(&self, owner: IpAddr, path: &str, bytes: &Range<u64>) -> BTreeSet<Arc<str>> {
-        self.layouts
-            .get(&owner)
-            .map_or_else(BTreeSet::new, |layout| {
-                layout
-                    .entries_in(path, bytes)
-                    .into_iter()
-                    .filter_map(|(_, shard)| shard)
-                    .collect()
-            })
-    }
-
-    /// Whether the rule allows damage to `bytes` of `owner`'s file at
-    /// `path`, a fault decided by itself (counted).
-    pub(crate) fn damage_allowed(&self, owner: IpAddr, path: &str, bytes: &Range<u64>) -> bool {
+    /// Whether the rule allows damage on `owner`'s disk, a fault decided
+    /// by itself (counted).
+    pub(crate) fn damage_allowed(&self, owner: IpAddr) -> bool {
         self.machine_damage_ok(owner, true)
-            && self
-                .shards_in(owner, path, bytes)
-                .iter()
-                .all(|shard| self.damage_ok(owner, shard, true))
-    }
-
-    /// Whether the rule allows a crash to lose the unsynced directory
-    /// entries at `paths` on `owner`'s disk: each shard their files publish
-    /// takes a damage.
-    pub(crate) fn entry_loss_allowed(&self, owner: IpAddr, paths: &[&str]) -> bool {
-        if !self.machine_damage_ok(owner, true) {
-            return false;
-        }
-        let Some(layout) = self.layouts.get(&owner) else {
-            return true;
-        };
-        let shards: BTreeSet<Arc<str>> = paths
-            .iter()
-            .flat_map(|path| layout.shard_keys(path))
-            .map(|(shard, _)| shard)
-            .collect();
-        shards
-            .iter()
-            .all(|shard| self.damage_ok(owner, shard, true))
     }
 
     /// Whether the rule allows failing `ip`'s disk: every copy it holds
@@ -294,28 +161,24 @@ impl StorageState {
             .all(|shard| self.damage_ok(ip, shard, true))
     }
 
-    /// After a crash of `owner`: mark damaged every sector of a published
-    /// region of a shard that the crash did not keep new. The copy stays
-    /// damaged until the store rewrites, truncates or stops publishing
-    /// those bytes.
+    /// After a crash of `owner`: mark damaged every sector of `path` that
+    /// the crash did not keep new, when the machine holds a copy of some
+    /// shard. The copy stays damaged until the store rewrites, truncates or
+    /// deletes those bytes.
     pub(crate) fn mark_torn_copies(
         &mut self,
         owner: IpAddr,
         path: &str,
         report: &crate::storage::faults::FileCrashReport,
     ) {
-        let Some(layout) = self.layouts.get(&owner).cloned() else {
+        if self.machine_shards(owner).is_empty() {
             return;
-        };
+        }
         let torn: Vec<u64> = report
             .resolutions
             .iter()
             .filter(|resolution| {
                 resolution.outcome != crate::storage::faults::CrashOutcome::KeptNew
-                    && layout
-                        .entries(path, resolution.sector)
-                        .iter()
-                        .any(|(_, shard)| shard.is_some())
             })
             .map(|resolution| resolution.sector)
             .collect();
@@ -332,7 +195,7 @@ impl StorageState {
         for sector in torn {
             file.image.mark_damaged(sector..sector + 1);
         }
-        crate::assert_reachable!("fault engine: a crash tore a published copy");
+        crate::assert_reachable!("fault engine: a crash tore a copy");
     }
 }
 
@@ -341,7 +204,7 @@ mod tests {
     use std::{net::IpAddr, time::Duration};
 
     use moonpool_buggify::shard::{Declaration, Keep, replicas};
-    use moonpool_core::{LayoutRegion, OpenOptions, StorageFile, StorageProvider};
+    use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 
     use crate::engine::{Fault, Refusal};
     use crate::runner::shard::{GroupConfig, GroupFaults, ShardBook};
@@ -390,19 +253,9 @@ mod tests {
         (sim, book)
     }
 
-    /// On `owner`: a synced file `path` holding a whole copy of shard `s`,
-    /// then an unsynced write into it.
+    /// On `owner`: a synced file `path` of its copy of shard `s` (the
+    /// whole disk), then an unsynced write into it.
     fn dirty_copy(sim: &mut SimWorld, owner: &str, path: &'static str) {
-        sim.publish_layout(
-            ip(owner),
-            &[LayoutRegion {
-                path: path.to_string(),
-                bytes: 0..4096,
-                kind: "copy",
-                stripe: None,
-                shard: Some("s".to_string()),
-            }],
-        );
         write_unsynced(sim, owner, path);
     }
 
