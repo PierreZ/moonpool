@@ -501,9 +501,19 @@ impl StorageEngine {
         self.state.admit_fault(fault)
     }
 
-    /// Whether the fault engine allows damage on `owner`'s disk now.
-    pub(crate) fn shard_damage_allowed(&self, owner: IpAddr) -> bool {
-        self.state.damage_allowed(owner)
+    /// Whether the fault engine allows damage of `bytes` of `owner`'s
+    /// file at `path` now (counted).
+    pub(crate) fn shard_damage_allowed(
+        &self,
+        owner: IpAddr,
+        path: &str,
+        bytes: Range<u64>,
+    ) -> bool {
+        let fault = super::records::Hypothesis::damage(
+            &crate::storage::faults::normalize_path(path),
+            bytes,
+        );
+        self.state.fault_allowed(owner, &fault, true)
     }
 
     /// Record `fault` in the fault engine with no judgement.
@@ -900,6 +910,7 @@ impl StorageEngine {
             owner_ip,
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
+            keys: Vec::new(),
         };
         if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
             return self.park_operation(pending, actions);
@@ -928,6 +939,7 @@ impl StorageEngine {
         let immune = self.file_immune(file_id);
         data.truncate(self.shorten_transfer(owner_ip, data.len(), immune));
         let len = data.len();
+        let keys = self.write_keys(file_id, offset, len);
         let pending = PendingStorageOp {
             handle_id,
             file_id,
@@ -938,6 +950,7 @@ impl StorageEngine {
             owner_ip,
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
+            keys,
         };
         if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
             return self.park_operation(pending, actions);
@@ -976,6 +989,7 @@ impl StorageEngine {
             owner_ip,
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
+            keys: Vec::new(),
         };
         if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
             return self.park_operation(pending, actions);
@@ -1056,6 +1070,7 @@ impl StorageEngine {
             owner_ip,
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
+            keys: Vec::new(),
         };
         if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
             return self.park_operation(pending, actions);
@@ -1773,6 +1788,7 @@ impl StorageEngine {
         // The reboot replaces a failed disk; the operations it parked are
         // failed below with the rest of the process's in-flight I/O.
         self.state.failed_disks.remove(&ip);
+        self.state.records.crashed(ip);
         let config = self.state.config_for(ip).clone();
         let armed = self.state.barrier_violation_armed;
         let file_ids = self.files_owned_by(ip);
@@ -1836,11 +1852,12 @@ impl StorageEngine {
     /// episode — see [`simulate_crash`](Self::simulate_crash)).
     pub(crate) fn wipe_process(&mut self, ip: IpAddr) -> StorageActions {
         self.state.failed_disks.remove(&ip);
+        self.state.records.crashed(ip);
         self.state.disk_episodes.remove(&ip);
         self.state.busy_until.remove(&ip);
         self.state.queued.retain(|_, queued| queued.owner_ip != ip);
         self.state.focus.remove(&ip);
-        self.state.lost_entries.retain(|(owner, _)| *owner != ip);
+        self.state.lost_entries.retain(|(owner, _), _| *owner != ip);
         let files = self
             .state
             .files

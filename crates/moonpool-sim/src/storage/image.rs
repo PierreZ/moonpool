@@ -60,6 +60,7 @@ use rand_chacha::ChaCha8Rng;
 use super::{
     StorageConfiguration,
     faults::{CrashOutcome, EioTarget, FileCrashReport, SECTOR_SIZE, SectorResolution, weighted},
+    keys::{Key, KeyMap},
 };
 use crate::assert_reachable;
 use crate::sim::rng::{sim_random, sim_random_bool, sim_random_range};
@@ -259,10 +260,11 @@ pub struct FileImage {
     durable_damaged: SectorBitSet,
     /// The bytes an out-of-band [`corrupt_bytes`](Self::corrupt_bytes)
     /// changed, for a damaged sector it changed only in part: file offsets
-    /// inside that sector. Read only while the sector's `damaged` mark is
-    /// set; a sector marked with no span here is damaged whole. Any other
-    /// damage to the sector drops its span, so a span never hides damage.
-    damaged_spans: BTreeMap<u64, Range<u64>>,
+    /// inside that sector, sorted and disjoint. Read only while the
+    /// sector's `damaged` mark is set; a sector marked with no spans here is
+    /// damaged whole. Any other damage to the sector drops its spans, so a
+    /// span never hides damage.
+    damaged_spans: BTreeMap<u64, Vec<Range<u64>>>,
     /// Per-sector `(CRC, byte length)` of the content the caller believes
     /// durable. A stamp exists only for sectors a sync claimed: a write to the
     /// sector drops it, a shrink into the sector narrows it to the surviving
@@ -277,6 +279,11 @@ pub struct FileImage {
     /// [`allocate`](Self::allocate). A sector that `set_len` added is a hole
     /// and uses no space, as an `ftruncate` growth on Linux does.
     allocated: SectorBitSet,
+    /// The keys of the visible bytes: the record each byte holds, as the
+    /// code declared it with `record!` (see [`keys`](super::keys)).
+    keys: KeyMap,
+    /// The keys of the durable bytes: what a crash brings back.
+    durable_keys: KeyMap,
 }
 
 impl FileImage {
@@ -309,6 +316,8 @@ impl FileImage {
             oracle: BTreeMap::new(),
             fill,
             allocated: SectorBitSet::new(0),
+            keys: KeyMap::default(),
+            durable_keys: KeyMap::default(),
         };
         image.resize_visible(size, true);
         for sector in 0..image.sectors() {
@@ -455,6 +464,53 @@ impl FileImage {
         healed
     }
 
+    /// Give the bytes of `bytes` the keys of the write that the code meant
+    /// to put there: `keys` (each inside `bytes`), and no key elsewhere.
+    ///
+    /// The engine calls it for every write, where the code meant it to
+    /// land, also when the disk lost the write or put it elsewhere: the
+    /// damage marks then say that the record is damaged. A sector that
+    /// holds no unsynced write (the write never reached it) takes the keys
+    /// durably, as a damage mark does.
+    pub(crate) fn rekey(&mut self, bytes: Range<u64>, keys: &[(Range<u64>, Key)]) {
+        let bytes = bytes.start..bytes.end.min(self.size());
+        if bytes.is_empty() {
+            return;
+        }
+        self.keys.clear(bytes.clone());
+        for (range, key) in keys {
+            let range = range.start.max(bytes.start)..range.end.min(bytes.end);
+            self.keys.assign(range, *key);
+        }
+        for sector in super::faults::sector_range(bytes.start, as_index(bytes.end - bytes.start)) {
+            if !self.dirty.is_set(as_index(sector)) {
+                self.commit_keys(sector);
+            }
+        }
+    }
+
+    /// The keys of the bytes that reads see.
+    pub(crate) fn keys(&self) -> &KeyMap {
+        &self.keys
+    }
+
+    /// The keys of the durable bytes.
+    pub(crate) fn durable_keys(&self) -> &KeyMap {
+        &self.durable_keys
+    }
+
+    /// The visible bytes, with no read fault applied.
+    #[cfg(test)]
+    pub(crate) fn visible_bytes(&self) -> &[u8] {
+        &self.visible
+    }
+
+    /// Whether `sector` carries a damage mark, visible or durable.
+    #[cfg(test)]
+    pub(crate) fn damage_marked(&self, sector: u64) -> bool {
+        self.damaged.is_set(as_index(sector)) || self.durable_damaged.is_set(as_index(sector))
+    }
+
     /// Resize the visible image; the new length is durable only at the next
     /// sync.
     #[instrument(level = "trace", skip(self))]
@@ -481,6 +537,7 @@ impl FileImage {
     pub fn sync(&mut self, config: &StorageConfiguration, weight: &dyn Fn(u64) -> f64) -> Vec<u64> {
         let old_len = self.committed.len();
         self.committed.resize(self.visible.len(), 0);
+        self.durable_keys.truncate(self.committed.len() as u64);
         // A sector this sync does not flush honestly (stranded, or lied
         // about) keeps the fill pattern in the durable image, never zeros.
         fill_extension(&mut self.committed, old_len, self.fill);
@@ -550,6 +607,7 @@ impl FileImage {
         } else {
             let bytes = self.visible[range.clone()].to_vec();
             self.committed[range].copy_from_slice(&bytes);
+            self.commit_keys(sector);
             self.commit_marks(index);
             self.dirty.clear(index);
             self.lied.clear(index);
@@ -584,6 +642,7 @@ impl FileImage {
             if revert && whole && !self.lied.is_set(index) {
                 let bytes = self.committed[shared.clone()].to_vec();
                 self.visible[shared].copy_from_slice(&bytes);
+                self.revert_keys(sector);
                 // The cache drops the write, but the marks it cleared stay
                 // cleared: a clean sector's marks are its durable ones.
                 self.commit_marks(index);
@@ -615,6 +674,7 @@ impl FileImage {
                     fill[at - base]
                 };
             }
+            self.revert_keys(sector);
             self.stranded.clear(as_index(sector));
             // Whole on the device: nothing left to resolve. A tail past the
             // durable end stays dirty, its length still volatile.
@@ -656,6 +716,7 @@ impl FileImage {
                 assert_reachable!("disk crash: an unsynced length change survived");
                 let old_len = self.committed.len();
                 self.committed.resize(self.visible.len(), 0);
+                self.durable_keys.truncate(self.committed.len() as u64);
                 // Everything the file gained reads the fill pattern, the rest
                 // of a partial tail sector included: the durable image must not
                 // invent zeros where the visible one holds garbage.
@@ -667,13 +728,16 @@ impl FileImage {
                 let old_len = self.committed.len();
                 self.committed.resize(partial, 0);
                 fill_extension(&mut self.committed, old_len, self.fill);
+                self.durable_keys.truncate(partial as u64);
                 self.visible.truncate(partial);
+                self.keys.truncate(partial as u64);
                 self.resize_bitsets(self.sectors());
                 report.length_reverted = true;
             } else {
                 assert_reachable!("disk crash: an unsynced length change reverted");
                 let durable = self.committed.len();
                 self.visible.truncate(durable);
+                self.keys.truncate(durable as u64);
                 self.resize_bitsets(self.sectors());
                 report.length_reverted = true;
             }
@@ -725,6 +789,7 @@ impl FileImage {
         // Converge: the surviving durable image is what the reboot sees.
         self.visible.clear();
         self.visible.extend_from_slice(&self.committed);
+        self.keys.clone_from(&self.durable_keys);
         let sectors = self.sectors();
         self.resize_bitsets(sectors);
         self.faults.clone_from(&self.durable_faults);
@@ -794,6 +859,7 @@ impl FileImage {
         if self.visible.len() != self.committed.len() {
             let old_len = self.committed.len();
             self.committed.resize(self.visible.len(), 0);
+            self.durable_keys.truncate(self.committed.len() as u64);
             fill_extension(&mut self.committed, old_len, self.fill);
         }
         // A sector a sync lied about and a writeback then stranded keeps
@@ -842,7 +908,8 @@ impl FileImage {
     /// damaged whole; a sector it covers in part keeps the span, so
     /// [`damage_overlaps`](Self::damage_overlaps) does not count its other
     /// bytes. A sector already damaged keeps its damage: a whole one stays
-    /// whole, and two spans join into the span that holds both.
+    /// whole, and a new span joins the others with nothing between them
+    /// marked, since the fault engine priced exactly these bytes.
     pub fn mark_damaged_bytes(&mut self, bytes: Range<u64>) {
         if bytes.is_empty() {
             return;
@@ -853,17 +920,17 @@ impl FileImage {
             let within = bytes.start.max(sector * size)..bytes.end.min((sector + 1) * size);
             let whole = within.end - within.start == size;
             if self.damaged.is_set(index) {
-                // Already damaged: whole stays whole, a span grows.
-                if let Some(span) = self.damaged_spans.get_mut(&sector) {
-                    *span = span.start.min(within.start)..span.end.max(within.end);
-                    if span.end - span.start == size {
+                // Already damaged: whole stays whole, spans gain this one.
+                if let Some(spans) = self.damaged_spans.get_mut(&sector) {
+                    join_span(spans, within);
+                    if spans.iter().map(|span| span.end - span.start).sum::<u64>() == size {
                         self.damaged_spans.remove(&sector);
                     }
                 }
             } else if whole {
                 self.damaged_spans.remove(&sector);
             } else {
-                self.damaged_spans.insert(sector, within);
+                self.damaged_spans.insert(sector, vec![within]);
             }
             self.mark_sector_damaged(index);
         }
@@ -889,10 +956,11 @@ impl FileImage {
         let size = SECTOR_SIZE as u64;
         (bytes.start / size..bytes.end.div_ceil(size)).any(|sector| {
             self.damaged.is_set(as_index(sector))
-                && self
-                    .damaged_spans
-                    .get(&sector)
-                    .is_none_or(|span| span.start < bytes.end && bytes.start < span.end)
+                && self.damaged_spans.get(&sector).is_none_or(|spans| {
+                    spans
+                        .iter()
+                        .any(|span| span.start < bytes.end && bytes.start < span.end)
+                })
         })
     }
 
@@ -1090,6 +1158,7 @@ impl FileImage {
         let old_len = self.visible.len();
         let new_len = as_index(new_len);
         self.visible.resize(new_len, 0);
+        self.keys.truncate(new_len as u64);
         self.resize_bitsets(new_len.div_ceil(SECTOR_SIZE) as u64);
         if new_len <= old_len {
             return;
@@ -1211,10 +1280,29 @@ impl FileImage {
             let bytes = self.visible[range.clone()].to_vec();
             self.committed[range].copy_from_slice(&bytes);
         }
+        self.commit_keys(sector);
         let index = as_index(sector);
         self.commit_marks(index);
         self.dirty.clear(index);
         self.lied.clear(index);
+    }
+
+    /// The keys of the sector's visible bytes become the keys of its
+    /// durable bytes, as far as the durable image reaches.
+    fn commit_keys(&mut self, sector: u64) {
+        let range = clamp_sector(sector, self.visible.len());
+        let durable = range.start as u64..range.end.min(self.committed.len()) as u64;
+        if !durable.is_empty() {
+            self.durable_keys.copy_from(&self.keys, durable);
+        }
+    }
+
+    /// The sector's visible bytes are its durable ones again: so are their
+    /// keys. A part past the durable end reads the fill, with no key.
+    fn revert_keys(&mut self, sector: u64) {
+        let range = clamp_sector(sector, self.visible.len());
+        let range = range.start as u64..range.end as u64;
+        self.keys.copy_from(&self.durable_keys, range);
     }
 
     /// The sector's latent-fault and damage marks become its durable ones.
@@ -1282,6 +1370,7 @@ impl FileImage {
                     self.committed[start..range.end]
                         .copy_from_slice(&bytes[start - range.start..range.end - range.start]);
                 }
+                self.commit_keys(sector);
                 self.commit_marks(index);
                 self.mark_durably(index, false);
                 self.dirty.clear(index);
@@ -1301,6 +1390,7 @@ impl FileImage {
                 };
                 let bytes = self.visible[kept.clone()].to_vec();
                 self.committed[kept].copy_from_slice(&bytes);
+                self.commit_keys(sector);
                 self.commit_marks(index);
                 self.mark_durably(index, false);
                 self.dirty.clear(index);
@@ -1552,6 +1642,20 @@ fn latent_flip(sector: u64, pristine: &[u8]) -> Option<(usize, u8)> {
     let byte = rng.random_range(0..pristine.len());
     let bit = rng.random_range(0..8u8);
     Some((byte, bit))
+}
+
+/// Add `span` to the sorted, disjoint `spans`, joining the ones it overlaps
+/// or touches.
+fn join_span(spans: &mut Vec<Range<u64>>, mut span: Range<u64>) {
+    spans.retain(|other| {
+        let joins = other.start <= span.end && span.start <= other.end;
+        if joins {
+            span = span.start.min(other.start)..span.end.max(other.end);
+        }
+        !joins
+    });
+    let at = spans.partition_point(|other| other.start < span.start);
+    spans.insert(at, span);
 }
 
 /// Copy bit `index` of `from` into `to`.
@@ -2095,8 +2199,14 @@ mod tests {
             "the bytes after the span"
         );
         assert!(!image.damage_overlaps(size..2 * size), "the next sector");
-        // A second span joins the first.
+        // A second span stays apart from the first: the bytes between them
+        // were never damaged (the fault engine priced only these bytes).
         image.mark_damaged_bytes(300..310);
+        assert!(image.damage_overlaps(305..306), "the second span");
+        assert!(!image.damage_overlaps(108..300), "the bytes between spans");
+        assert!(!image.damage_overlaps(310..size));
+        // A span that touches both joins them.
+        image.mark_damaged_bytes(108..300);
         assert!(image.damage_overlaps(200..201), "the joined span");
         assert!(!image.damage_overlaps(310..size));
         // A whole-sector fault ends the span.

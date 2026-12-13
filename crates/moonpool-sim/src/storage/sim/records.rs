@@ -1,0 +1,1079 @@
+//! The record book: every `record!` declaration, the keys it puts on the
+//! bytes, and what a machine's disk shows for the records of its shards.
+//!
+//! The code declares a record with [`moonpool_buggify::record!`] just
+//! before the writes of its bytes. The book keeps the declaration as
+//! *pending* for the process that made it. When that process schedules a
+//! write, the book gives the write the keys of the pending locations that
+//! it covers ([`RecordBook::keys_for_write`]), and when the write lands the
+//! file image puts them on the bytes ([`FileImage::rekey`]). From then on
+//! the keys live on the bytes, under the rules of the bytes
+//! ([`keys`](crate::storage::keys)).
+//!
+//! [`RecordBook::view`] reads a machine's disk the way the five rules of
+//! the `record` module say (moonpool-buggify): which records of which
+//! shards are damaged there, and which shards lost their whole copy. The
+//! price of a fault is the difference that the fault makes to that view.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::ops::Range;
+use std::sync::Arc;
+
+use moonpool_buggify::record::Record;
+
+use super::engine::StorageEngine;
+use super::state::FileId;
+use crate::storage::faults::normalize_path;
+use crate::storage::image::FileImage;
+use crate::storage::keys::{Key, KeyMap};
+
+/// The bits of a [`Key`] that number the location inside its declaration.
+const LOCATION_BITS: u32 = 16;
+
+/// One `record!` call, as the book keeps it.
+#[derive(Debug, Clone)]
+struct Declaration {
+    /// The process whose task made the call (`None` outside any process).
+    owner: Option<IpAddr>,
+    /// The shard of the record.
+    shard: Arc<str>,
+    /// The identifier of the record in its shard.
+    id: u64,
+    /// The directory of the first location: the store that holds the copy.
+    store: Arc<str>,
+    /// Each location: its normalized path, its bytes, and the parts of it
+    /// that no landed write has covered yet.
+    locations: Box<[Location]>,
+}
+
+#[derive(Debug, Clone)]
+struct Location {
+    path: Arc<str>,
+    bytes: Range<u64>,
+    unwritten: Vec<Range<u64>>,
+}
+
+/// Every declaration of a run, and the ones still waiting for their
+/// writes.
+#[derive(Debug, Default)]
+pub(crate) struct RecordBook {
+    /// The number of the next declaration.
+    next: u64,
+    /// Every declaration that may still have a key on some disk, by number.
+    declarations: BTreeMap<u64, Declaration>,
+    /// The declarations with a location that no write has covered yet, in
+    /// the order of the calls.
+    pending: Vec<u64>,
+    /// The number of declarations after the last sweep of dead ones.
+    swept_at: usize,
+    /// Every shard, store and path named so far, kept once: a declaration
+    /// holds a reference, not a copy.
+    names: BTreeSet<Arc<str>>,
+}
+
+/// A shard and an identifier of it.
+pub(crate) type RecordId = (Arc<str>, u64);
+
+/// What one machine's disk shows for the records of its shards.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RecordView {
+    /// The records whose copy on this machine is damaged.
+    pub(crate) damaged: BTreeSet<RecordId>,
+    /// The shards whose whole copy on this machine is lost: a second
+    /// damaged location of one declaration (rule 3), or damage on bytes
+    /// with no key in a directory where the shard has keys (rule 2).
+    pub(crate) whole: BTreeSet<Arc<str>>,
+    /// Damage on bytes with no key in a directory with no key at all: it
+    /// costs every shard on the machine (rule 2).
+    pub(crate) machine: bool,
+}
+
+/// What one declaration shows on one disk.
+#[derive(Debug, Default)]
+struct Seen {
+    /// For each location: the bytes that carry its key, and whether any of
+    /// them is damaged.
+    locations: BTreeMap<u16, (u64, bool)>,
+}
+
+impl RecordBook {
+    /// The shards whose declarations key some byte of `image`.
+    pub(crate) fn shards_keyed_in(&self, image: &FileImage) -> BTreeSet<Arc<str>> {
+        image
+            .keys()
+            .runs()
+            .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
+            .map(|declaration| Arc::clone(&declaration.shard))
+            .collect()
+    }
+
+    /// Keep a `record!` call made by a task of `owner`.
+    pub(crate) fn declare(&mut self, owner: Option<IpAddr>, record: Record) {
+        assert!(
+            !record.locations.is_empty(),
+            "record! of `{}` {} at {} names no location",
+            record.shard,
+            record.id,
+            record.site
+        );
+        assert!(
+            record.locations.len() < 1 << LOCATION_BITS,
+            "record! at {} names too many locations",
+            record.site
+        );
+        let locations: Box<[Location]> = record
+            .locations
+            .into_iter()
+            .map(|location| {
+                let path = self.intern(&normalize_path(&location.path));
+                let unwritten = if location.bytes.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![location.bytes.clone()]
+                };
+                Location {
+                    path,
+                    bytes: location.bytes,
+                    unwritten,
+                }
+            })
+            .collect();
+        let store = self.intern(directory_of(&locations[0].path));
+        let shard = self.intern(&record.shard);
+        let number = self.next;
+        self.next += 1;
+        self.declarations.insert(
+            number,
+            Declaration {
+                owner,
+                shard,
+                id: record.id,
+                store,
+                locations,
+            },
+        );
+        self.pending.push(number);
+    }
+
+    /// The one copy of `name` the book keeps.
+    fn intern(&mut self, name: &str) -> Arc<str> {
+        if let Some(kept) = self.names.get(name) {
+            return Arc::clone(kept);
+        }
+        let kept: Arc<str> = name.into();
+        self.names.insert(Arc::clone(&kept));
+        kept
+    }
+
+    /// The keys a write of `bytes` to `path` by a task of `owner` gives its
+    /// bytes: the pending locations of that owner on that file that it
+    /// covers. A later declaration wins over an earlier one on the same
+    /// bytes, and the earlier one is overtaken there: no later write gives
+    /// those bytes its key. The keys come back in the order of the bytes,
+    /// and do not overlap.
+    pub(crate) fn keys_for_write(
+        &mut self,
+        owner: Option<IpAddr>,
+        path: &str,
+        bytes: Range<u64>,
+    ) -> Vec<(Range<u64>, Key)> {
+        let mut map = KeyMap::default();
+        for number in &self.pending {
+            let Some(declaration) = self.declarations.get(number) else {
+                continue;
+            };
+            if declaration.owner != owner {
+                continue;
+            }
+            for (index, location) in declaration.locations.iter().enumerate() {
+                if *location.path != *path {
+                    continue;
+                }
+                let key = key_of(*number, index);
+                for part in &location.unwritten {
+                    let covered = part.start.max(bytes.start)..part.end.min(bytes.end);
+                    if !covered.is_empty() {
+                        map.assign(covered, key);
+                    }
+                }
+            }
+        }
+        let keys: Vec<(Range<u64>, Key)> = map.runs().collect();
+        self.overtake(owner, path, &bytes, &keys);
+        keys
+    }
+
+    /// Drop from the pending locations of `owner` on `path` the parts of
+    /// `bytes` that `keys` gives to a later declaration.
+    fn overtake(
+        &mut self,
+        owner: Option<IpAddr>,
+        path: &str,
+        bytes: &Range<u64>,
+        keys: &[(Range<u64>, Key)],
+    ) {
+        for number in &self.pending {
+            let Some(declaration) = self.declarations.get_mut(number) else {
+                continue;
+            };
+            if declaration.owner != owner {
+                continue;
+            }
+            for (index, location) in declaration.locations.iter_mut().enumerate() {
+                if *location.path != *path {
+                    continue;
+                }
+                let own = key_of(*number, index);
+                let taken = keys
+                    .iter()
+                    .filter(|(run, key)| *key != own && overlaps(run, bytes))
+                    .map(|(run, _)| run.clone());
+                for run in taken {
+                    location.unwritten = location
+                        .unwritten
+                        .iter()
+                        .flat_map(|part| subtract(part, &run))
+                        .collect();
+                }
+            }
+        }
+        let declarations = &self.declarations;
+        self.pending.retain(|number| {
+            declarations.get(number).is_some_and(|declaration| {
+                declaration
+                    .locations
+                    .iter()
+                    .any(|location| !location.unwritten.is_empty())
+            })
+        });
+    }
+
+    /// The write that carried `keys` landed: its locations are written
+    /// there, and a declaration with every location written is no longer
+    /// pending.
+    pub(crate) fn landed(&mut self, keys: &[(Range<u64>, Key)]) {
+        for (bytes, key) in keys {
+            let (number, index) = split_key(*key);
+            let Some(location) = self
+                .declarations
+                .get_mut(&number)
+                .and_then(|declaration| declaration.locations.get_mut(usize::from(index)))
+            else {
+                continue;
+            };
+            location.unwritten = location
+                .unwritten
+                .iter()
+                .flat_map(|part| subtract(part, bytes))
+                .collect();
+        }
+        let declarations = &self.declarations;
+        self.pending.retain(|number| {
+            declarations.get(number).is_some_and(|declaration| {
+                declaration
+                    .locations
+                    .iter()
+                    .any(|location| !location.unwritten.is_empty())
+            })
+        });
+    }
+
+    /// The process at `ip` crashed or was wiped: its pending declarations
+    /// end, and the writes they wait for never come.
+    pub(crate) fn crashed(&mut self, ip: IpAddr) {
+        let declarations = &self.declarations;
+        self.pending.retain(|number| {
+            declarations
+                .get(number)
+                .is_none_or(|declaration| declaration.owner != Some(ip))
+        });
+    }
+
+    /// Whether the book holds many more declarations than at its last
+    /// sweep, so a sweep of the dead ones is worth a pass over the disks.
+    pub(crate) fn wants_sweep(&self) -> bool {
+        self.declarations.len() > 2 * self.swept_at + 1024
+    }
+
+    /// Forget every declaration that is not pending and has no key on any
+    /// of `images`.
+    pub(crate) fn sweep<'a>(&mut self, images: impl IntoIterator<Item = &'a FileImage>) {
+        let mut live: BTreeSet<u64> = self.pending.iter().copied().collect();
+        for image in images {
+            for map in [image.keys(), image.durable_keys()] {
+                live.extend(map.runs().map(|(_, key)| split_key(key).0));
+            }
+        }
+        self.declarations.retain(|number, _| live.contains(number));
+        self.swept_at = self.declarations.len();
+    }
+
+    /// What the disk of one machine shows: its files, by normalized path,
+    /// read with the damage marks and the keys that they carry, changed as
+    /// `fault` says (see [`Hypothesis`]).
+    pub(crate) fn view<'a>(
+        &self,
+        files: impl IntoIterator<Item = (&'a str, &'a FileImage)>,
+        fault: &Hypothesis,
+    ) -> RecordView {
+        let mut view = RecordView::default();
+        let mut seen: BTreeMap<u64, Seen> = BTreeMap::new();
+        // Directories with damage on bytes with no key.
+        let mut bare_damage: BTreeSet<String> = fault
+            .lost
+            .iter()
+            .map(|path| directory_of(path).to_string())
+            .collect();
+        let mut keyed_dirs: BTreeMap<String, BTreeSet<Arc<str>>> = BTreeMap::new();
+        for (path, image) in files {
+            let runs = if fault.durable {
+                image.durable_keys().runs().collect()
+            } else {
+                fault.runs_of(path, image)
+            };
+            let struck = |bytes: &Range<u64>| {
+                fault
+                    .damage
+                    .iter()
+                    .any(|(at, hit)| at == path && overlaps(hit, bytes))
+            };
+            let damaged =
+                |bytes: &Range<u64>| image.damage_overlaps(bytes.clone()) || struck(bytes);
+            for (bytes, key) in &runs {
+                let (number, index) = split_key(*key);
+                let Some(declaration) = self.declarations.get(&number) else {
+                    continue;
+                };
+                keyed_dirs
+                    .entry(directory_of(path).to_string())
+                    .or_default()
+                    .insert(Arc::clone(&declaration.shard));
+                let entry = seen
+                    .entry(number)
+                    .or_default()
+                    .locations
+                    .entry(index)
+                    .or_default();
+                entry.0 += bytes.end - bytes.start;
+                entry.1 |= damaged(bytes);
+            }
+            if fault.bare_damage_in(path, image, &runs) {
+                bare_damage.insert(directory_of(path).to_string());
+            }
+        }
+        for directory in &bare_damage {
+            let shards: BTreeSet<&Arc<str>> = keyed_dirs
+                .get(directory)
+                .into_iter()
+                .chain(fault.lost_keyed.get(directory))
+                .flatten()
+                .collect();
+            if shards.is_empty() {
+                view.machine = true;
+            } else {
+                view.whole.extend(shards.into_iter().cloned());
+            }
+        }
+        // The last complete declaration of each record in each store.
+        let mut copies: BTreeMap<(Arc<str>, &str, u64), (u64, bool)> = BTreeMap::new();
+        for (number, seen) in &seen {
+            let Some(declaration) = self.declarations.get(number) else {
+                continue;
+            };
+            let mut bad = 0;
+            let mut complete = true;
+            for (index, location) in declaration.locations.iter().enumerate() {
+                let index = u16::try_from(index).unwrap_or(u16::MAX);
+                let (carried, damaged) = seen.locations.get(&index).copied().unwrap_or_default();
+                let landed = carried == location.bytes.end - location.bytes.start;
+                complete &= landed;
+                if damaged || !landed {
+                    bad += 1;
+                }
+            }
+            if bad >= 2 {
+                view.whole.insert(Arc::clone(&declaration.shard));
+            }
+            if complete {
+                let damaged = seen.locations.values().any(|(_, damaged)| *damaged);
+                let slot = copies
+                    .entry((
+                        Arc::clone(&declaration.shard),
+                        &declaration.store,
+                        declaration.id,
+                    ))
+                    .or_insert((*number, damaged));
+                if *number >= slot.0 {
+                    *slot = (*number, damaged);
+                }
+            }
+        }
+        for ((shard, _, id), (_, damaged)) in copies {
+            if damaged {
+                view.damaged.insert((shard, id));
+            }
+        }
+        view
+    }
+}
+
+impl super::state::StorageState {
+    /// What the disk of `ip` shows for the records of its shards, changed
+    /// as `fault` says. Only the files that have a name count: an unlinked
+    /// file is gone from the disk for every later open.
+    pub(crate) fn record_view(&self, ip: IpAddr, fault: &Hypothesis) -> RecordView {
+        let files = self
+            .path_to_file
+            .range((ip, String::new())..)
+            .take_while(|((owner, _), _)| *owner == ip)
+            .filter_map(|((_, path), file_id)| {
+                self.files
+                    .get(file_id)
+                    .map(|file| (path.as_str(), &file.image))
+            });
+        self.records.view(files, fault)
+    }
+}
+
+/// A fault the book prices, as the bytes it changes: what it would damage,
+/// the files it would take away, and the keys of the write it rides on.
+/// The default changes nothing: the disk as it is.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Hypothesis {
+    /// Byte ranges, by normalized path, that the fault leaves holding the
+    /// wrong bytes.
+    pub(crate) damage: Vec<(String, Range<u64>)>,
+    /// Paths whose file the fault takes away: damage with no key in its
+    /// directory, since the keys go with the bytes.
+    pub(crate) lost: Vec<String>,
+    /// A write the fault strikes, whose keys replace the keys on its bytes
+    /// before the damage is read.
+    pub(crate) rekey: Option<Rekey>,
+    /// The fault takes the disk back to its durable keys (a crash, a
+    /// failed writeback that drops the cache): the bytes it damages are
+    /// read with the keys they had at the last sync.
+    pub(crate) durable: bool,
+    /// For each directory, the shards keyed in the files that lost their
+    /// directory entry there: their keys went with the file, but those
+    /// copies lost it.
+    pub(crate) lost_keyed: BTreeMap<String, BTreeSet<Arc<str>>>,
+}
+
+/// A write as the record book prices it: its normalized path, its bytes,
+/// and the keys it gives them.
+#[derive(Debug, Clone)]
+pub(crate) struct Rekey {
+    /// The normalized path of the file.
+    pub(crate) path: String,
+    /// The bytes of the write.
+    pub(crate) bytes: Range<u64>,
+    /// The keys the write gives its bytes, in the order of the bytes.
+    pub(crate) keys: Vec<(Range<u64>, Key)>,
+}
+
+impl Hypothesis {
+    /// The fault damages `bytes` of `path`.
+    pub(crate) fn damage(path: &str, bytes: Range<u64>) -> Self {
+        Self {
+            damage: vec![(path.to_string(), bytes)],
+            ..Self::default()
+        }
+    }
+
+    /// Whether the fault changes nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.damage.is_empty() && self.lost.is_empty() && self.rekey.is_none()
+    }
+
+    /// The keys on `path` once the fault's write gave its bytes theirs, in
+    /// the order of the bytes.
+    fn runs_of(&self, path: &str, image: &FileImage) -> Vec<(Range<u64>, Key)> {
+        let Some(Rekey { bytes, keys, .. }) =
+            self.rekey.as_ref().filter(|rekey| rekey.path == path)
+        else {
+            return image.keys().runs().collect();
+        };
+        let mut runs: Vec<(Range<u64>, Key)> = image
+            .keys()
+            .runs()
+            .flat_map(|(run, key)| {
+                subtract(&run, bytes)
+                    .into_iter()
+                    .map(move |part| (part, key))
+            })
+            .chain(keys.iter().cloned())
+            .collect();
+        runs.sort_by_key(|(run, _)| run.start);
+        runs
+    }
+
+    /// Whether a damaged byte of `path` (marked on `image`, or struck by
+    /// the fault) carries none of `runs`.
+    fn bare_damage_in(&self, path: &str, image: &FileImage, runs: &[(Range<u64>, Key)]) -> bool {
+        let size = crate::storage::SECTOR_SIZE as u64;
+        // The bytes past the file's end are not there: a mark on the last
+        // sector damages none of them. After a crash the end is the
+        // durable one: an unsynced growth is gone, not damaged.
+        let end = if self.durable {
+            image.durable_size()
+        } else {
+            self.rekey
+                .as_ref()
+                .filter(|rekey| rekey.path == path)
+                .map_or(0, |rekey| rekey.bytes.end)
+                .max(image.size())
+        };
+        let marked = image.damaged_sectors().into_iter().any(|sector| {
+            let bytes = sector * size..((sector + 1) * size).min(end);
+            bytes.start < bytes.end && gaps_in(runs, bytes).any(|gap| image.damage_overlaps(gap))
+        });
+        if marked {
+            return true;
+        }
+        self.damage
+            .iter()
+            .filter(|(at, _)| at == path)
+            .any(|(_, hit)| gaps_in(runs, hit.start..hit.end.min(end)).next().is_some())
+    }
+}
+
+/// The parts of `range` that carry none of `runs` (sorted, not
+/// overlapping).
+fn gaps_in(runs: &[(Range<u64>, Key)], range: Range<u64>) -> impl Iterator<Item = Range<u64>> {
+    let first = runs.partition_point(|(run, _)| run.end <= range.start);
+    let mut gaps = Vec::new();
+    let mut at = range.start;
+    for (run, _) in &runs[first..] {
+        if run.start >= range.end {
+            break;
+        }
+        if run.start > at {
+            gaps.push(at..run.start);
+        }
+        at = at.max(run.end);
+    }
+    if at < range.end {
+        gaps.push(at..range.end);
+    }
+    gaps.into_iter()
+}
+
+/// Whether two byte ranges share a byte.
+fn overlaps(a: &Range<u64>, b: &Range<u64>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+impl RecordView {
+    /// What `self` loses beyond `base`: the price of the fault that turns
+    /// `base` into `self`. A record of a shard whose whole copy the fault
+    /// loses is counted in the whole copy only. A record damaged on a copy
+    /// already lost whole still counts: the copy can come back (the code
+    /// heals what cost it, a crash that could tear it does not come) with
+    /// the record damaged.
+    pub(crate) fn beyond(&self, base: &Self) -> Self {
+        let machine = self.machine && !base.machine;
+        let whole: BTreeSet<Arc<str>> = if self.machine || base.machine {
+            BTreeSet::new()
+        } else {
+            self.whole.difference(&base.whole).cloned().collect()
+        };
+        let damaged = if machine {
+            BTreeSet::new()
+        } else {
+            self.damaged
+                .iter()
+                .filter(|(shard, _)| !whole.contains(shard))
+                .filter(|record| !base.damaged.contains(*record))
+                .cloned()
+                .collect()
+        };
+        Self {
+            damaged,
+            whole,
+            machine,
+        }
+    }
+}
+
+impl StorageEngine {
+    /// Keep a `record!` call of a task of `owner`.
+    pub(crate) fn declare_record(&mut self, owner: Option<IpAddr>, record: Record) {
+        self.state.records.declare(owner, record);
+    }
+
+    /// The keys that a write of `len` bytes at `offset` to `file_id`, made
+    /// now by the task being polled, gives its bytes.
+    pub(super) fn write_keys(
+        &mut self,
+        file_id: FileId,
+        offset: u64,
+        len: usize,
+    ) -> Vec<(Range<u64>, Key)> {
+        let Some(file) = self.state.files.get(&file_id) else {
+            return Vec::new();
+        };
+        let end = offset.saturating_add(len as u64);
+        self.state
+            .records
+            .keys_for_write(crate::executor::current_owner(), &file.path, offset..end)
+    }
+
+    /// A write of `len` bytes at `offset` to `file_id` landed (or the disk
+    /// lost it): its bytes take `keys`, and no key elsewhere.
+    pub(super) fn land_keys(
+        &mut self,
+        file_id: FileId,
+        offset: u64,
+        len: usize,
+        keys: &[(Range<u64>, Key)],
+    ) {
+        if let Some(file) = self.state.files.get_mut(&file_id) {
+            file.image
+                .rekey(offset..offset.saturating_add(len as u64), keys);
+        }
+        if keys.is_empty() {
+            return;
+        }
+        self.state.records.landed(keys);
+        if self.state.records.wants_sweep() {
+            let images = self.state.files.values().map(|file| &file.image);
+            self.state.records.sweep(images);
+        }
+    }
+}
+
+/// The key of location `index` of declaration `number`.
+fn key_of(number: u64, index: usize) -> Key {
+    (number << LOCATION_BITS) | u64::try_from(index).unwrap_or(0)
+}
+
+/// The declaration and the location of a key.
+fn split_key(key: Key) -> (u64, u16) {
+    let index = u16::try_from(key & ((1 << LOCATION_BITS) - 1)).unwrap_or(u16::MAX);
+    (key >> LOCATION_BITS, index)
+}
+
+/// The directory of a normalized path: everything before its last `/`.
+pub(crate) fn directory_of(path: &str) -> &str {
+    path.rfind('/').map_or("", |at| &path[..at])
+}
+
+/// `part` without the bytes of `cut`.
+fn subtract(part: &Range<u64>, cut: &Range<u64>) -> Vec<Range<u64>> {
+    let mut left = Vec::new();
+    if cut.start > part.start {
+        left.push(part.start..cut.start.min(part.end));
+    }
+    if cut.end < part.end {
+        left.push(cut.end.max(part.start)..part.end);
+    }
+    left.retain(|range| !range.is_empty());
+    left
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+
+    use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
+
+    use super::{Hypothesis, RecordView};
+    use crate::SimWorld;
+
+    const SECTOR: u64 = crate::storage::SECTOR_SIZE as u64;
+    const SECTOR_BYTES: usize = crate::storage::SECTOR_SIZE;
+
+    /// A world whose disk at `ip` has the directories `d` and `other`.
+    fn world(seed: u64) -> SimWorld {
+        let mut sim = SimWorld::new_with_seed(seed);
+        let provider = sim.storage_provider(ip());
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            provider.create_dir_all("d").await.expect("mkdir");
+            provider.create_dir_all("other").await.expect("mkdir");
+        }));
+        sim
+    }
+
+    fn ip() -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1))
+    }
+
+    fn view(sim: &SimWorld) -> RecordView {
+        sim.inner
+            .read()
+            .storage
+            .state
+            .record_view(ip(), &Hypothesis::default())
+    }
+
+    fn damaged(records: &[(&str, u64)]) -> std::collections::BTreeSet<(Arc<str>, u64)> {
+        records
+            .iter()
+            .map(|(shard, id)| (Arc::from(*shard), *id))
+            .collect()
+    }
+
+    /// `ip` writes record `id` of shard `s` with its identity in `d/hint`
+    /// (one sector at `id`) and its data in `d/data` (one sector at `id`),
+    /// and syncs both.
+    fn put(sim: &mut SimWorld, ids: &[u64]) {
+        let provider = sim.storage_provider(ip());
+        let ids = ids.to_vec();
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let hint = provider
+                .open("d/hint", OpenOptions::create_write())
+                .await
+                .expect("open");
+            let data = provider
+                .open("d/data", OpenOptions::create_write())
+                .await
+                .expect("open");
+            for id in ids {
+                let at = id * SECTOR;
+                moonpool_buggify::record!(
+                    "s",
+                    id,
+                    [("d/hint", at..at + SECTOR), ("./d/data", at..at + SECTOR)]
+                );
+                hint.write_at(at, &[1; SECTOR_BYTES]).await.expect("write");
+                data.write_at(at, &[2; SECTOR_BYTES]).await.expect("write");
+            }
+            hint.sync_all().await.expect("sync");
+            data.sync_all().await.expect("sync");
+        }));
+    }
+
+    fn corrupt(sim: &SimWorld, path: &str, sector: u64) {
+        sim.corrupt_process_file_bytes(ip(), path, sector * SECTOR..sector * SECTOR + 8)
+            .expect("corrupt");
+    }
+
+    #[test]
+    fn one_damaged_location_costs_its_record_and_two_cost_the_copy() {
+        let mut sim = world(1);
+        put(&mut sim, &[0, 1, 2]);
+        assert_eq!(
+            view(&sim),
+            RecordView::default(),
+            "clean records cost nothing"
+        );
+        corrupt(&sim, "d/data", 1);
+        let seen = view(&sim);
+        assert_eq!(seen.damaged, damaged(&[("s", 1)]));
+        assert!(seen.whole.is_empty() && !seen.machine);
+        corrupt(&sim, "d/hint", 1);
+        let seen = view(&sim);
+        assert!(
+            seen.whole.contains("s"),
+            "a second location of one record costs the copy"
+        );
+    }
+
+    #[test]
+    fn a_record_written_again_is_clean_again_and_its_old_bytes_are_dead() {
+        let mut sim = world(2);
+        put(&mut sim, &[0]);
+        corrupt(&sim, "d/data", 0);
+        assert_eq!(view(&sim).damaged, damaged(&[("s", 0)]));
+        // The same record, again, somewhere else in the same store.
+        let provider = sim.storage_provider(ip());
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let hint = provider
+                .open("d/hint", OpenOptions::read_write())
+                .await
+                .expect("open");
+            let data = provider
+                .open("d/data", OpenOptions::read_write())
+                .await
+                .expect("open");
+            moonpool_buggify::record!(
+                "s",
+                0,
+                [
+                    ("d/hint", 4 * SECTOR..5 * SECTOR),
+                    ("d/data", 4 * SECTOR..5 * SECTOR)
+                ]
+            );
+            hint.write_at(4 * SECTOR, &[3; SECTOR_BYTES])
+                .await
+                .expect("write");
+            data.write_at(4 * SECTOR, &[4; SECTOR_BYTES])
+                .await
+                .expect("write");
+            hint.sync_all().await.expect("sync");
+            data.sync_all().await.expect("sync");
+        }));
+        assert_eq!(
+            view(&sim),
+            RecordView::default(),
+            "the last complete declaration is the copy"
+        );
+        // A second damaged location of the dead declaration still costs
+        // the copy: an open reads the dead records too.
+        corrupt(&sim, "d/hint", 0);
+        assert!(view(&sim).whole.contains("s"));
+    }
+
+    #[test]
+    fn a_declaration_that_lands_in_part_is_not_the_copy() {
+        let mut sim = world(3);
+        put(&mut sim, &[0]);
+        let provider = sim.storage_provider(ip());
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let hint = provider
+                .open("d/hint", OpenOptions::read_write())
+                .await
+                .expect("open");
+            moonpool_buggify::record!(
+                "s",
+                0,
+                [
+                    ("d/hint", 4 * SECTOR..5 * SECTOR),
+                    ("d/data", 4 * SECTOR..5 * SECTOR)
+                ]
+            );
+            hint.write_at(4 * SECTOR, &[3; SECTOR_BYTES])
+                .await
+                .expect("write");
+            hint.sync_all().await.expect("sync");
+        }));
+        // The new declaration has one location that never landed: it is a
+        // damaged record that is not the copy. The old one stays the copy.
+        assert_eq!(view(&sim), RecordView::default());
+        corrupt(&sim, "d/data", 0);
+        assert_eq!(
+            view(&sim).damaged,
+            damaged(&[("s", 0)]),
+            "the old copy is the one that counts"
+        );
+        corrupt(&sim, "d/hint", 4);
+        assert!(
+            view(&sim).whole.contains("s"),
+            "the part-landed declaration had one bad location already"
+        );
+    }
+
+    #[test]
+    fn damage_with_no_key_costs_the_shards_of_its_directory_or_the_machine() {
+        let mut sim = world(4);
+        put(&mut sim, &[0]);
+        let provider = sim.storage_provider(ip());
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            for path in ["d/meta", "other/file"] {
+                let file = provider
+                    .open(path, OpenOptions::create_write())
+                    .await
+                    .expect("open");
+                file.write_at(0, &[9; SECTOR_BYTES]).await.expect("write");
+                file.sync_all().await.expect("sync");
+            }
+        }));
+        corrupt(&sim, "d/meta", 0);
+        let seen = view(&sim);
+        assert!(
+            seen.whole.contains("s") && !seen.machine,
+            "no key in a keyed directory"
+        );
+        let mut sim = world(4);
+        put(&mut sim, &[0]);
+        let provider = sim.storage_provider(ip());
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let file = provider
+                .open("other/file", OpenOptions::create_write())
+                .await
+                .expect("open");
+            file.write_at(0, &[9; SECTOR_BYTES]).await.expect("write");
+            file.sync_all().await.expect("sync");
+        }));
+        corrupt(&sim, "other/file", 0);
+        let seen = view(&sim);
+        assert!(
+            seen.machine && seen.whole.is_empty(),
+            "no key in the whole directory"
+        );
+    }
+
+    #[test]
+    fn keys_move_with_a_rename_and_go_with_a_delete() {
+        let mut sim = world(5);
+        put(&mut sim, &[0]);
+        let provider = sim.storage_provider(ip());
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            provider.rename("d/data", "d/data2").await.expect("rename");
+        }));
+        corrupt(&sim, "d/data2", 0);
+        assert_eq!(
+            view(&sim).damaged,
+            damaged(&[("s", 0)]),
+            "the key moved with its bytes"
+        );
+        let provider = sim.storage_provider(ip());
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            provider.delete("d/data2").await.expect("delete");
+        }));
+        // The data location is gone: the declaration is no longer complete,
+        // so it is not a copy; its one bad location costs nothing more.
+        assert_eq!(view(&sim), RecordView::default());
+    }
+
+    #[test]
+    fn a_location_written_in_two_short_writes_lands_whole() {
+        let mut sim = world(6);
+        let provider = sim.storage_provider(ip());
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let file = provider
+                .open("d/one", OpenOptions::create_write())
+                .await
+                .expect("open");
+            moonpool_buggify::record!("s", 7, [("d/one", 0..2 * SECTOR)]);
+            file.write_at(0, &[1; SECTOR_BYTES]).await.expect("write");
+            file.write_at(SECTOR, &[1; SECTOR_BYTES])
+                .await
+                .expect("write");
+            file.sync_all().await.expect("sync");
+        }));
+        assert_eq!(view(&sim), RecordView::default());
+        corrupt(&sim, "d/one", 1);
+        assert_eq!(view(&sim).damaged, damaged(&[("s", 7)]));
+    }
+
+    fn view_of(sim: &SimWorld, fault: &Hypothesis) -> RecordView {
+        sim.inner.read().storage.state.record_view(ip(), fault)
+    }
+
+    /// `ip` writes `len` bytes at `at` in `path`, under `record` when one is
+    /// given, and syncs them when `synced`.
+    fn write(
+        sim: &mut SimWorld,
+        path: &'static str,
+        at: u64,
+        len: usize,
+        record: Option<u64>,
+        synced: bool,
+    ) {
+        let provider = sim.storage_provider(ip());
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let file = provider
+                .open(path, OpenOptions::create_write())
+                .await
+                .expect("open");
+            if let Some(id) = record {
+                moonpool_buggify::record!("s", id, [(path, at..at + len as u64)]);
+            }
+            file.write_at(at, &vec![5; len]).await.expect("write");
+            if synced {
+                file.sync_all().await.expect("sync");
+            }
+        }));
+    }
+
+    #[test]
+    fn a_crash_reads_the_bytes_it_reverts_with_their_durable_keys() {
+        let mut sim = world(7);
+        put(&mut sim, &[0]);
+        // Synced bytes that no record names, then record 9 over them, not
+        // synced: a crash that keeps the old bytes leaves no key there.
+        write(&mut sim, "d/data", 3 * SECTOR, SECTOR_BYTES, None, true);
+        write(&mut sim, "d/data", 3 * SECTOR, SECTOR_BYTES, Some(9), false);
+        let strike = |durable| Hypothesis {
+            damage: vec![("d/data".to_string(), 3 * SECTOR..4 * SECTOR)],
+            durable,
+            ..Hypothesis::default()
+        };
+        assert_eq!(
+            view_of(&sim, &strike(false)).damaged,
+            damaged(&[("s", 9)]),
+            "damage as the bytes are now costs record 9"
+        );
+        let seen = view_of(&sim, &strike(true));
+        assert!(
+            seen.whole.contains("s"),
+            "after a crash the bytes carry no key: they cost the copy"
+        );
+    }
+
+    #[test]
+    fn damage_past_the_end_of_a_file_costs_nothing() {
+        let mut sim = world(8);
+        write(&mut sim, "d/short", 0, 100, Some(5), true);
+        // A mark on the whole last sector, as a torn crash leaves it.
+        sim.inner
+            .write()
+            .storage
+            .state
+            .files
+            .values_mut()
+            .find(|file| file.path == "d/short")
+            .expect("d/short")
+            .image
+            .mark_damaged(0..1);
+        for durable in [false, true] {
+            let seen = view_of(
+                &sim,
+                &Hypothesis {
+                    damage: vec![("d/short".to_string(), 0..SECTOR)],
+                    durable,
+                    ..Hypothesis::default()
+                },
+            );
+            assert_eq!(seen.damaged, damaged(&[("s", 5)]), "durable {durable}");
+            assert!(seen.whole.is_empty() && !seen.machine, "durable {durable}");
+        }
+    }
+
+    #[test]
+    fn a_lost_directory_entry_costs_the_shards_its_file_held() {
+        let mut sim = world(9);
+        write(&mut sim, "d/data", 0, SECTOR_BYTES, Some(0), true);
+        let provider = sim.storage_provider(ip());
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            provider.delete("d/data").await.expect("delete");
+        }));
+        let mut lost_keyed = std::collections::BTreeMap::new();
+        lost_keyed.insert("d".to_string(), [Arc::from("s")].into_iter().collect());
+        let seen = view_of(
+            &sim,
+            &Hypothesis {
+                lost: vec!["d/data".to_string()],
+                lost_keyed,
+                ..Hypothesis::default()
+            },
+        );
+        assert!(
+            seen.whole.contains("s") && !seen.machine,
+            "the lost file held only shard s: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_crash_drops_the_declarations_that_wait_for_their_writes() {
+        let mut book = super::RecordBook::default();
+        let record = |id| moonpool_buggify::record::Record {
+            shard: "s".into(),
+            id,
+            locations: vec![moonpool_buggify::record::Location::new("d/one", 0..SECTOR)],
+            site: "test",
+        };
+        let other = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2));
+        book.declare(Some(ip()), record(7));
+        book.declare(Some(other), record(8));
+        assert_eq!(book.keys_for_write(Some(ip()), "d/one", 0..SECTOR).len(), 1);
+        assert!(
+            book.keys_for_write(None, "d/one", 0..SECTOR).is_empty(),
+            "another task's write"
+        );
+        book.crashed(ip());
+        assert!(
+            book.keys_for_write(Some(ip()), "d/one", 0..SECTOR)
+                .is_empty(),
+            "the next boot's write has no key"
+        );
+        assert_eq!(
+            book.keys_for_write(Some(other), "d/one", 0..SECTOR).len(),
+            1,
+            "another process keeps its declaration"
+        );
+    }
+}

@@ -202,7 +202,8 @@ and under the simulator in its own `#[test]`.
 - Aimed storage faults: owner-scoped, byte-range targeting, and
   `FaultFocus` to weigh the random families toward byte ranges. Damage
   on a machine costs every shard copy it holds, so the fault engine keeps
-  each shard's `Keep` rule.
+  each shard's `Keep` rule. `record!` names the record a write holds:
+  every record may then rot, each on a different machine.
 - Full disks: `set_disk_capacity` gives a disk a size (optionally
   amplified), so growth past it fails with `ENOSPC` and a delete or a
   truncate frees space. `SystemSample::space` reports the free bytes

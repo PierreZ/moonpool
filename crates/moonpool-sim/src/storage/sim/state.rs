@@ -185,6 +185,10 @@ pub(crate) struct PendingStorageOp {
     pub(crate) issued_at: Duration,
     /// Who, if anyone, waits for it, and whether it will ever complete.
     pub(crate) wait: Wait,
+    /// For a write: the keys of the records it writes (see
+    /// [`RecordBook::keys_for_write`](super::records::RecordBook::keys_for_write)),
+    /// which its bytes take when it lands.
+    pub(crate) keys: Vec<(std::ops::Range<u64>, crate::storage::keys::Key)>,
 }
 
 /// A namespace operation the engine applies when its completion runs.
@@ -343,9 +347,11 @@ pub(crate) struct StorageState {
     /// holds a copy lands only when the engine allows it (see
     /// `shards.rs`).
     pub(crate) shards: Option<crate::runner::shard::ShardBook>,
+    /// Every `record!` declaration, and the ones waiting for their writes.
+    pub(crate) records: super::records::RecordBook,
     /// Names whose directory entry a crash lost: a machine that holds a
     /// copy shows it damaged until a file is there again.
-    pub(crate) lost_entries: BTreeSet<Name>,
+    pub(crate) lost_entries: BTreeMap<Name, BTreeSet<Arc<str>>>,
     /// Machines no storage fault may touch (see [`immune`](Self::immune)).
     pub(crate) immune: BTreeSet<IpAddr>,
     /// Every fault the disk has injected, oldest first, drained by the caller.
@@ -398,7 +404,8 @@ impl StorageState {
             capacities: BTreeMap::new(),
             focus: BTreeMap::new(),
             shards: None,
-            lost_entries: BTreeSet::new(),
+            records: super::records::RecordBook::default(),
+            lost_entries: BTreeMap::new(),
             immune: BTreeSet::new(),
             fault_records: Vec::new(),
             crash_reports: Vec::new(),
@@ -449,17 +456,18 @@ impl StorageState {
     }
 
     /// How much more likely than configured a random fault is to damage a
-    /// sector of `owner`'s file at `path`: 0 on an immune machine, or where
-    /// the fault engine refuses damage of the copies the machine holds,
-    /// else the owner's [`FaultFocus`] weight (1 without one). Detached from the state so a file image can consult it while
-    /// the engine holds the image mutably.
+    /// sector of `owner`'s file at `path`: 0 on an immune machine, else
+    /// the owner's [`FaultFocus`] weight (1 without one). The fault
+    /// engine's rule is asked apart, only once a draw hits
+    /// ([`allowed_sectors`](Self::allowed_sectors)), since pricing a
+    /// fault reads the disk. Detached from the state so a file image can
+    /// consult it while the engine holds the image mutably.
     pub(crate) fn weigher(&self, owner: IpAddr, path: &str) -> impl Fn(u64) -> f64 + use<> {
         let immune = self.immune(owner);
         let focus = self.focus.get(&owner).cloned();
-        let machine_ok = self.machine_damage_ok(owner, false);
         let path = path.to_string();
         move |sector| {
-            if immune || !machine_ok {
+            if immune {
                 return 0.0;
             }
             focus

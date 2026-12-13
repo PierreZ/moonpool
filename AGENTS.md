@@ -126,7 +126,9 @@ crates/
 │                            (reboot under the seed's attrition regime, process = task owner).
 │                            shard!(name, keep = Keep::Majority, members = a[, next = b]): the
 │                            code declares its copies; the sim's fault engine keeps each fault
-│                            within what every shard must keep.
+│                            within what every shard must keep. record!(shard, id, [(path,
+│                            bytes)]): the next writes hold that record, so damage costs one
+│                            record, not the whole copy.
 ├── moonpool-tla/          - Model-based trace checking (pure std, ZERO deps, wasm-able): a run's
 │                            events as a TLA+ module, TLC as the judge (Trace, TraceCheck,
 │                            Verdict). moonpool-sim's observability::tla builds the trace

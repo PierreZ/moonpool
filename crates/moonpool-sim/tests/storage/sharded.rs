@@ -326,3 +326,76 @@ fn an_immune_machine_takes_no_storage_fault() {
     assert_eq!(write_copy(&mut sim, nodes[0], "copy"), 0, "immune");
     assert!(write_copy(&mut sim, nodes[1], "copy") > 0, "not immune");
 }
+
+/// Each node writes three records of `s` (ids 0, 1 and 2), one sector
+/// each, declared with `record!` just before the write, then a fourth
+/// sector that no record names.
+fn write_records(sim: &mut SimWorld, ip: IpAddr) {
+    local_runtime().block_on(async {
+        run_as(sim, ip, move |provider| async move {
+            provider.create_dir_all("d").await.expect("dir");
+            let file = provider
+                .open("d/data", OpenOptions::create_write().read(true))
+                .await
+                .expect("open");
+            for id in 0..3u64 {
+                let at = id * SECTOR;
+                moonpool_sim::record!("s", id, [("d/data", at..at + SECTOR)]);
+                file.write_at(at, &vec![0x5A; SECTOR_SIZE])
+                    .await
+                    .expect("write");
+            }
+            file.write_at(3 * SECTOR, &vec![0xA5; SECTOR_SIZE])
+                .await
+                .expect("write");
+            file.sync_all().await.expect("sync");
+            provider.sync_dir("d").await.expect("sync dir");
+        })
+        .await;
+    });
+}
+
+/// Helical damage, as the simulator of `TigerBeetle` does it: every record is
+/// damaged, each on a different machine, and every record still has a
+/// clean majority. A second damage of one record, or damage that no record
+/// names, is refused.
+#[test]
+fn every_record_may_rot_each_on_a_different_machine() {
+    let nodes = ips(3);
+    let mut sim = SimWorld::new_with_seed(11);
+    sim.set_storage_config(StorageConfiguration::fast_local());
+    let shards = sim.install_shard_book(&nodes);
+    moonpool_sim::shard!(
+        "s",
+        keep = Keep::Majority,
+        members = nodes.iter().map(ToString::to_string)
+    );
+    for ip in &nodes {
+        write_records(&mut sim, *ip);
+    }
+    let rot = |sim: &mut SimWorld, node: usize, bytes: std::ops::Range<u64>| {
+        sim.corrupt_process_file_bytes_gated(nodes[node], "d/data", bytes)
+            .expect("corrupt")
+    };
+    for (node, id) in [(0, 0u64), (1, 1), (2, 2)] {
+        assert!(
+            rot(&mut sim, node, id * SECTOR..id * SECTOR + 8),
+            "record {id} may rot on node {node}"
+        );
+    }
+    assert!(
+        !rot(&mut sim, 1, 0..8),
+        "record 0 is already damaged on node 0"
+    );
+    assert!(
+        !rot(&mut sim, 0, 3 * SECTOR..3 * SECTOR + 8),
+        "bytes no record names cost node 0's whole copy"
+    );
+    assert!(
+        rot(&mut sim, 0, 8..16),
+        "record 0 is lost on node 0 already: more damage costs nothing"
+    );
+    let counts = shards.counts();
+    assert_eq!(counts.refused_of(Kind::Damage), 2, "{counts:?}");
+    moonpool_sim::shard::clear_sink();
+}

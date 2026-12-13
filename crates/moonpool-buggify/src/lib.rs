@@ -9,7 +9,7 @@
 //! can depend on it without pulling in a simulation runtime. It compiles on
 //! `wasm32-unknown-unknown`, macOS and Linux.
 //!
-//! ## Four kinds of marks
+//! ## Five kinds of marks
 //!
 //! | Mark | The code says | The simulator may |
 //! |------|---------------|-------------------|
@@ -17,6 +17,7 @@
 //! | [`hint!`] | "a crash right here would be interesting" | reboot the calling process |
 //! | [`cpu_charge`] | "I just did this much CPU work" | move the process clock forward |
 //! | [`shard!`] | "these machines hold this data, and it must keep this much" | keep every reboot, wipe and storage fault inside the rule |
+//! | [`record!`] | "the bytes I write next are this record of that shard" | damage one record on one machine, and keep the rule for each record |
 //!
 //! ## Buggify: two-phase activation
 //!
@@ -125,6 +126,7 @@
 
 pub mod cpu;
 pub mod hint;
+pub mod record;
 pub mod shard;
 
 pub use cpu::cpu_charge;
@@ -451,6 +453,34 @@ macro_rules! shard {
     };
     (@next $next:expr) => {
         Some($crate::shard::replicas($next))
+    };
+}
+
+/// Declare which record of a shard the bytes of the next writes hold. See
+/// the [`record`](mod@record) module for the model.
+///
+/// ```rust
+/// use moonpool_buggify::record;
+///
+/// // Slot 43 of the shard: its identity and its data.
+/// record!("journal/orders", 43, [("j/0001.hint", 128..192), ("j/0001.data", 4096..8192)]);
+/// ```
+///
+/// The locations are any list of `(path, bytes)`, with a path that is
+/// `AsRef<Path>` and `bytes` a `Range<u64>`. Say it just before the writes
+/// of those bytes: each location takes its key when the write that covers
+/// it lands. Outside a simulation the arguments are not evaluated.
+#[macro_export]
+macro_rules! record {
+    ($shard:expr, $id:expr, $locations:expr $(,)?) => {
+        if $crate::record::is_active() {
+            $crate::record::declare_at($crate::record::Record {
+                shard: ::std::string::ToString::to_string(&$shard),
+                id: $id,
+                locations: $crate::record::locations($locations),
+                site: concat!(file!(), ":", line!()),
+            });
+        }
     };
 }
 

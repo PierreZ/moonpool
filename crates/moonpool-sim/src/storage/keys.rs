@@ -1,0 +1,232 @@
+//! The keys on the bytes of one file: which declared record each byte
+//! holds.
+//!
+//! The code says, with [`record!`](moonpool_buggify::record!), "the bytes
+//! that I write next at this place are identifier `id` of shard `s`". When
+//! the write lands, the simulator puts the key of that declaration on those
+//! bytes. A [`KeyMap`] keeps the keys of one file as runs of bytes; a file
+//! image keeps two of them, as it keeps two images of its bytes: the keys
+//! of the bytes that reads see, and the keys of the durable bytes. The rule
+//! is the one of the bytes: a key lives and dies with its bytes. A write
+//! replaces the keys of the bytes it covers, a truncate removes the keys of
+//! the bytes it cuts, and a crash keeps the keys of the bytes that the disk
+//! keeps.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+/// The key of one location of one declared record, as the simulator
+/// numbers it. Plain data: the declaration book gives it its meaning.
+pub(crate) type Key = u64;
+
+/// The keys of the bytes of one file, as runs of bytes that do not overlap.
+/// A byte in no run has no key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct KeyMap {
+    /// The start of each run, to its end and its key. No run is empty, and
+    /// no two runs share a byte.
+    runs: BTreeMap<u64, (u64, Key)>,
+}
+
+impl KeyMap {
+    /// Remove every key from the bytes of `range`, and split the runs that
+    /// cross its edges.
+    pub(crate) fn clear(&mut self, range: Range<u64>) {
+        if range.is_empty() {
+            return;
+        }
+        // A run that starts before the range and reaches into it.
+        if let Some((&start, &(end, key))) = self.runs.range(..range.start).next_back()
+            && end > range.start
+        {
+            self.runs.insert(start, (range.start, key));
+            if end > range.end {
+                self.runs.insert(range.end, (end, key));
+            }
+        }
+        let inside: Vec<u64> = self.runs.range(range.clone()).map(|(&s, _)| s).collect();
+        for start in inside {
+            if let Some((end, key)) = self.runs.remove(&start)
+                && end > range.end
+            {
+                self.runs.insert(range.end, (end, key));
+            }
+        }
+    }
+
+    /// Put `key` on the bytes of `range`, in place of their keys.
+    pub(crate) fn assign(&mut self, range: Range<u64>, key: Key) {
+        if range.is_empty() {
+            return;
+        }
+        self.clear(range.clone());
+        self.put(range, key);
+    }
+
+    /// Give the bytes of `range` the keys that `other` has there.
+    pub(crate) fn copy_from(&mut self, other: &Self, range: Range<u64>) {
+        self.clear(range.clone());
+        for (bytes, key) in other.overlapping(range) {
+            self.put(bytes, key);
+        }
+    }
+
+    /// Insert a run on bytes that carry no key, joined to a neighbour that
+    /// touches it with the same key: a record copied sector by sector stays
+    /// one run.
+    fn put(&mut self, mut bytes: Range<u64>, key: Key) {
+        if let Some((&start, &(end, before))) = self.runs.range(..bytes.start).next_back()
+            && end == bytes.start
+            && before == key
+        {
+            self.runs.remove(&start);
+            bytes.start = start;
+        }
+        if let Some(&(end, after)) = self.runs.get(&bytes.end)
+            && after == key
+        {
+            self.runs.remove(&bytes.end);
+            bytes.end = end;
+        }
+        self.runs.insert(bytes.start, (bytes.end, key));
+    }
+
+    /// Remove the keys of every byte at or past `len`.
+    pub(crate) fn truncate(&mut self, len: u64) {
+        self.clear(len..u64::MAX);
+    }
+
+    /// The keys on the bytes of `range`, each with the part of its run that
+    /// lies inside the range, in the order of the bytes.
+    pub(crate) fn overlapping(&self, range: Range<u64>) -> impl Iterator<Item = (Range<u64>, Key)> {
+        let before = self
+            .runs
+            .range(..range.start)
+            .next_back()
+            .filter(|(_, (end, _))| *end > range.start)
+            .map(|(&start, &run)| (start, run));
+        let inside = self
+            .runs
+            .range(range.clone())
+            .map(|(&start, &run)| (start, run));
+        before
+            .into_iter()
+            .chain(inside)
+            .filter_map(move |(start, (end, key))| {
+                let bytes = start.max(range.start)..end.min(range.end);
+                (!bytes.is_empty()).then_some((bytes, key))
+            })
+    }
+
+    /// Whether some byte of `range` has no key.
+    #[cfg(test)]
+    pub(crate) fn has_gap(&self, range: Range<u64>) -> bool {
+        let mut at = range.start;
+        for (bytes, _) in self.overlapping(range.clone()) {
+            if bytes.start > at {
+                return true;
+            }
+            at = bytes.end;
+        }
+        at < range.end
+    }
+
+    /// The key of the byte at `offset`, if it has one.
+    #[cfg(test)]
+    pub(crate) fn key_at(&self, offset: u64) -> Option<Key> {
+        self.overlapping(offset..offset + 1)
+            .next()
+            .map(|(_, key)| key)
+    }
+
+    /// Every run, in the order of the bytes.
+    pub(crate) fn runs(&self) -> impl Iterator<Item = (Range<u64>, Key)> + '_ {
+        self.runs
+            .iter()
+            .map(|(&start, &(end, key))| (start..end, key))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plain model: one optional key for each byte.
+    fn model_of(map: &KeyMap, len: u64) -> Vec<Option<Key>> {
+        (0..len).map(|at| map.key_at(at)).collect()
+    }
+
+    fn well_formed(map: &KeyMap) {
+        let mut last_end = 0;
+        for (bytes, _) in map.runs() {
+            assert!(!bytes.is_empty(), "no run is empty");
+            assert!(bytes.start >= last_end, "runs do not overlap");
+            last_end = bytes.end;
+        }
+    }
+
+    #[test]
+    fn the_runs_agree_with_one_key_for_each_byte() {
+        // A small deterministic walk, against a byte-by-byte model.
+        const LEN: u64 = 96;
+        let mut map = KeyMap::default();
+        let mut other = KeyMap::default();
+        let mut model = vec![None; usize::try_from(LEN).expect("the test map fits")];
+        let mut other_model = vec![None; usize::try_from(LEN).expect("the test map fits")];
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for step in 0..5_000 {
+            let a = next(LEN);
+            let b = next(LEN + 1);
+            let range = a.min(b)..a.max(b);
+            match next(5) {
+                0 => {
+                    let key = next(4);
+                    map.assign(range.clone(), key);
+                    for at in range {
+                        model[as_usize(at)] = Some(key);
+                    }
+                }
+                1 => {
+                    map.clear(range.clone());
+                    for at in range {
+                        model[as_usize(at)] = None;
+                    }
+                }
+                2 => {
+                    map.truncate(a);
+                    for at in a..LEN {
+                        model[as_usize(at)] = None;
+                    }
+                }
+                3 => {
+                    let key = next(4);
+                    other.assign(range.clone(), key);
+                    for at in range {
+                        other_model[as_usize(at)] = Some(key);
+                    }
+                }
+                _ => {
+                    map.copy_from(&other, range.clone());
+                    for at in range {
+                        model[as_usize(at)] = other_model[as_usize(at)];
+                    }
+                }
+            }
+            well_formed(&map);
+            assert_eq!(model_of(&map, LEN), model, "step {step}");
+            let probe = next(LEN)..LEN;
+            let gap = probe.clone().any(|at| model[as_usize(at)].is_none());
+            assert_eq!(map.has_gap(probe), gap, "step {step}");
+        }
+    }
+
+    fn as_usize(value: u64) -> usize {
+        usize::try_from(value).expect("a small test offset")
+    }
+}

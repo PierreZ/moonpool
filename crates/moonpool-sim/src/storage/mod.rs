@@ -83,6 +83,12 @@ pub mod faults;
 /// barrier-bounded crash model, and deterministic damage.
 pub mod image;
 
+/// The keys on the bytes of a file: which declared record each byte holds.
+pub(crate) mod keys;
+
+#[cfg(test)]
+mod keys_model_tests;
+
 /// Storage provider implementation
 pub mod provider;
 

@@ -85,6 +85,9 @@ pub enum Fault {
     Wipe(IpAddr),
     /// Damage the copy of the named shard on the machine.
     Damage(IpAddr, String),
+    /// Damage one record of the named shard on the machine: the rest of
+    /// the copy stays whole.
+    Record(IpAddr, String, u64),
 }
 
 impl Fault {
@@ -92,7 +95,11 @@ impl Fault {
     #[must_use]
     pub fn machine(&self) -> IpAddr {
         match self {
-            Self::Reboot(ip) | Self::Stop(ip) | Self::Wipe(ip) | Self::Damage(ip, _) => *ip,
+            Self::Reboot(ip)
+            | Self::Stop(ip)
+            | Self::Wipe(ip)
+            | Self::Damage(ip, _)
+            | Self::Record(ip, ..) => *ip,
         }
     }
 
@@ -103,7 +110,7 @@ impl Fault {
             Self::Reboot(_) => Kind::Reboot,
             Self::Stop(_) => Kind::Stop,
             Self::Wipe(_) => Kind::Wipe,
-            Self::Damage(..) => Kind::Damage,
+            Self::Damage(..) | Self::Record(..) => Kind::Damage,
         }
     }
 }
@@ -112,6 +119,7 @@ impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Damage(ip, shard) => write!(f, "damage of `{shard}` on {ip}"),
+            Self::Record(ip, shard, id) => write!(f, "damage of record {id} of `{shard}` on {ip}"),
             other => write!(f, "{} of {}", other.kind(), other.machine()),
         }
     }
@@ -224,6 +232,22 @@ pub struct Copy {
     pub dirty: bool,
 }
 
+/// The records of one copy that the disk shows lost on their own, while
+/// the rest of the copy is whole: the code named them with `record!`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Records {
+    /// The records damaged on the disk, and not repaired since.
+    pub damaged: BTreeSet<u64>,
+    /// The records that hold writes not synced: a crash may tear them.
+    pub dirty: BTreeSet<u64>,
+}
+
+impl Records {
+    fn is_empty(&self) -> bool {
+        self.damaged.is_empty() && self.dirty.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct Machine {
     live: Live,
@@ -242,6 +266,8 @@ struct Shard {
     /// since: damage the first read finds there was on the disk before
     /// the code listed the copy, so the code is its cause.
     fresh: BTreeSet<IpAddr>,
+    /// The records of each copy that are lost on their own.
+    records: BTreeMap<IpAddr, Records>,
 }
 
 impl Shard {
@@ -251,6 +277,22 @@ impl Shard {
 
     fn holds(&self, ip: IpAddr) -> bool {
         self.sets().any(|(_, set)| set.contains(&ip))
+    }
+
+    /// Whether `ip`'s copy of the record `id` is lost, with the machine
+    /// `live` (`None`: a record no copy lost on its own).
+    fn lost_of(&self, ip: IpAddr, live: Live, id: Option<u64>) -> bool {
+        let copy = self.copies.get(&ip).copied().unwrap_or_default();
+        lost(live, copy) || id.is_some_and(|id| record_lost(live, self.records.get(&ip), id))
+    }
+
+    /// The records some copy shows lost on their own: each is judged apart
+    /// from the whole copies.
+    fn at_stake(&self) -> BTreeSet<u64> {
+        self.records
+            .values()
+            .flat_map(|records| records.damaged.iter().chain(&records.dirty).copied())
+            .collect()
     }
 }
 
@@ -382,8 +424,12 @@ impl Engine {
             }
         };
         let old = self.shards.remove(name);
-        let (copies, mut fresh) = old.as_ref().map_or_else(Default::default, |shard| {
-            (shard.copies.clone(), shard.fresh.clone())
+        let (copies, records, mut fresh) = old.as_ref().map_or_else(Default::default, |shard| {
+            (
+                shard.copies.clone(),
+                shard.records.clone(),
+                shard.fresh.clone(),
+            )
         });
         let mut shard = Shard {
             keep,
@@ -391,6 +437,7 @@ impl Engine {
             next: next.map(|next| next.into_iter().collect()),
             copies,
             fresh: BTreeSet::new(),
+            records,
         };
         let listed: Vec<IpAddr> = shard
             .sets()
@@ -513,17 +560,24 @@ impl Engine {
         out
     }
 
+    /// The copies of `set` that keep every record: over the records some
+    /// copy lost on their own, the least count of copies that keep it.
     fn kept(&self, name: &str, set: &BTreeSet<IpAddr>) -> usize {
         let Some(shard) = self.shards.get(name) else {
             return 0;
         };
+        std::iter::once(None)
+            .chain(shard.at_stake().into_iter().map(Some))
+            .map(|id| self.kept_of(shard, set, id))
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// The copies of `set` that keep the record `id` (`None`: a record no
+    /// copy lost on its own, so the whole copies).
+    fn kept_of(&self, shard: &Shard, set: &BTreeSet<IpAddr>, id: Option<u64>) -> usize {
         set.iter()
-            .filter(|ip| {
-                !lost(
-                    self.live(**ip),
-                    shard.copies.get(ip).copied().unwrap_or_default(),
-                )
-            })
+            .filter(|ip| !shard.lost_of(**ip, self.live(**ip), id))
             .count()
     }
 
@@ -545,7 +599,7 @@ impl Engine {
                     if !set.contains(&ip) {
                         continue;
                     }
-                    let keeps = self.kept(name, set) - 1;
+                    let keeps = self.kept(name, set).saturating_sub(1);
                     let needs = shard.keep.needs(set.len());
                     if keeps < needs {
                         breaks = Some(Broken {
@@ -589,7 +643,7 @@ impl Engine {
         // A stop also holds down a machine that is down with a time to
         // come back; a reboot or a wipe needs a machine that runs.
         let may_strike = match fault {
-            Fault::Damage(..) => true,
+            Fault::Damage(..) | Fault::Record(..) => true,
             Fault::Stop(_) => matches!(live, Live::Up | Live::Crashing | Live::Down),
             Fault::Reboot(_) | Fault::Wipe(_) => live == Live::Up,
         };
@@ -599,21 +653,26 @@ impl Engine {
             });
         }
         for exposed in exposure {
-            let Some(broken) = exposed.breaks else {
-                continue;
-            };
-            let (live_after, copy_after) = effect(fault, exposed.name, live, exposed.copy);
-            if exposed.lost_now || !lost(live_after, copy_after) {
+            // A copy lost whole loses nothing more, except a record: the
+            // copy can come back with the record still damaged (the code
+            // heals what cost the whole copy, a crash that could tear it
+            // does not come). `breaks` counts the copies that keep every
+            // record: when every set affords one copy less of that, it
+            // affords any record.
+            let record = matches!(fault, Fault::Record(_, name, _) if name == exposed.name);
+            if (exposed.lost_now && !record) || (!exposed.lost_now && exposed.breaks.is_none()) {
                 continue;
             }
-            return Err(Refusal::Rule {
-                fault: fault.clone(),
-                shard: exposed.name.to_string(),
-                next: broken.next,
-                keeps: broken.keeps,
-                of: broken.of,
-                needs: broken.needs,
-            });
+            if let Some(broken) = self.breaks(fault, exposed, live) {
+                return Err(Refusal::Rule {
+                    fault: fault.clone(),
+                    shard: exposed.name.to_string(),
+                    next: broken.next,
+                    keeps: broken.keeps,
+                    of: broken.of,
+                    needs: broken.needs,
+                });
+            }
         }
         Ok(())
     }
@@ -676,6 +735,77 @@ impl Engine {
         out
     }
 
+    /// The set of the exposed shard that `fault` breaks: for the whole
+    /// copies and for each record some copy lost on its own, the first set
+    /// that keeps fewer copies than it needs once the fault takes `ip`'s.
+    fn breaks(&self, fault: &Fault, exposed: &Exposure<'_>, live: Live) -> Option<Broken> {
+        let ip = fault.machine();
+        let shard = self.shards.get(exposed.name)?;
+        if let Fault::Record(_, name, id) = fault
+            && name == exposed.name
+        {
+            return self.record_breaks(shard, ip, live, *id);
+        }
+        let (live_after, copy_after) = effect(fault, exposed.name, live, exposed.copy);
+        let ids = shard.at_stake();
+        let records = shard.records.get(&ip);
+        for id in std::iter::once(None).chain(ids.into_iter().map(Some)) {
+            let before = shard.lost_of(ip, live, id);
+            let after = lost(live_after, copy_after)
+                || id.is_some_and(|id| record_lost(live_after, records, id));
+            if before || !after {
+                continue;
+            }
+            for (next, set) in shard.sets() {
+                if !set.contains(&ip) {
+                    continue;
+                }
+                let keeps = self.kept_of(shard, set, id) - 1;
+                let needs = shard.keep.needs(set.len());
+                if keeps < needs {
+                    return Some(Broken {
+                        next,
+                        keeps,
+                        of: set.len(),
+                        needs,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// The set that the damage of record `id` on `ip` breaks: the first
+    /// set whose other copies keep fewer of `id` than it needs. Judged as
+    /// if the rest of `ip`'s copy were whole, so that the damage still
+    /// fits once the copy comes back.
+    fn record_breaks(&self, shard: &Shard, ip: IpAddr, live: Live, id: u64) -> Option<Broken> {
+        if record_lost(live, shard.records.get(&ip), id) {
+            return None;
+        }
+        for (next, set) in shard.sets() {
+            if !set.contains(&ip) {
+                continue;
+            }
+            let keeps = set
+                .iter()
+                .filter(|other| {
+                    **other != ip && !shard.lost_of(**other, self.live(**other), Some(id))
+                })
+                .count();
+            let needs = shard.keep.needs(set.len());
+            if keeps < needs {
+                return Some(Broken {
+                    next,
+                    keeps,
+                    of: set.len(),
+                    needs,
+                });
+            }
+        }
+        None
+    }
+
     /// Apply `fault` if the rule allows it.
     ///
     /// # Errors
@@ -707,6 +837,11 @@ impl Engine {
             if shard.holds(ip) {
                 let copy = shard.copies.entry(ip).or_default();
                 *copy = effect(fault, name, live, *copy).1;
+                if let Fault::Record(_, target, id) = fault
+                    && target == name
+                {
+                    shard.records.entry(ip).or_default().damaged.insert(*id);
+                }
             }
         }
         self.machines.entry(ip).or_default().live = live_after;
@@ -787,6 +922,15 @@ impl Engine {
             if let Some(copy) = shard.copies.get_mut(&ip) {
                 copy.dirty = false;
             }
+            if let Some(records) = shard.records.get_mut(&ip) {
+                records.dirty.clear();
+                if wiped {
+                    records.damaged.clear();
+                }
+                if records.is_empty() {
+                    shard.records.remove(&ip);
+                }
+            }
         }
     }
 
@@ -850,6 +994,8 @@ impl Engine {
         if let Some(shard) = self.shards.get_mut(name) {
             shard.members.remove(&ip);
             shard.copies.remove(&ip);
+            shard.records.remove(&ip);
+            shard.fresh.remove(&ip);
         }
     }
 
@@ -859,6 +1005,20 @@ impl Engine {
         self.version
     }
 
+    /// The records of the machine's copy of the shard that the disk shows
+    /// lost on their own, while the rest of the copy is whole. A record
+    /// that becomes dirty on a machine whose crash is decided is lost at
+    /// once, as for [`set_dirty`](Self::set_dirty).
+    pub fn set_records(&mut self, ip: IpAddr, shard: &str, records: Records) {
+        if let Some(shard) = self.shards.get_mut(shard) {
+            if records.is_empty() {
+                shard.records.remove(&ip);
+            } else {
+                shard.records.insert(ip, records);
+            }
+        }
+    }
+
     /// The machine's copy of a declared shard; `None` for a shard that is
     /// not declared, whose copies nothing protects.
     fn copy_mut(&mut self, ip: IpAddr, shard: &str) -> Option<&mut Copy> {
@@ -866,6 +1026,13 @@ impl Engine {
             .get_mut(shard)
             .map(|shard| shard.copies.entry(ip).or_default())
     }
+}
+
+/// Whether one record of a copy whose other records are whole is lost.
+fn record_lost(live: Live, records: Option<&Records>, id: u64) -> bool {
+    records.is_some_and(|records| {
+        records.damaged.contains(&id) || (live == Live::Crashing && records.dirty.contains(&id))
+    })
 }
 
 /// Whether a copy in this state is lost.
@@ -889,7 +1056,7 @@ fn effect(fault: &Fault, shard: &str, live: Live, copy: Copy) -> (Live, Copy) {
                 ..copy
             },
         ),
-        Fault::Damage(..) => (live, copy),
+        Fault::Damage(..) | Fault::Record(..) => (live, copy),
     }
 }
 
@@ -1004,6 +1171,63 @@ mod tests {
             engine.add_machine(ip(last));
         }
         engine
+    }
+
+    #[test]
+    fn every_record_may_rot_once_each_on_a_different_machine() {
+        let mut e = engine(3);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        let rot = |m: u8, id: u64| Fault::Record(ip(m), "s".to_string(), id);
+        for (m, id) in [(1, 1), (2, 2), (3, 3)] {
+            e.apply(&rot(m, id))
+                .expect("a helix keeps a majority of each record");
+        }
+        assert!(
+            e.check(&rot(2, 1)).is_err(),
+            "record 1 already rots on machine 1"
+        );
+        assert!(
+            e.check(&rot(1, 1)).is_ok(),
+            "rot on a lost record costs nothing"
+        );
+        e.damaged(ip(3), "s");
+        assert!(
+            e.check(&rot(3, 1)).is_err(),
+            "machine 3's copy is lost whole, but it can come back with record 1 rotten"
+        );
+        e.repaired(ip(3), "s");
+        assert!(
+            e.check(&Fault::Stop(ip(1))).is_err(),
+            "stopping machine 1 loses its copy of record 2"
+        );
+        assert!(e.check(&rot(1, 4)).is_ok(), "a record nobody lost");
+        assert_eq!(e.slack("s"), Some(0), "records 1 to 3 keep two copies each");
+    }
+
+    #[test]
+    fn a_dirty_record_counts_under_a_decided_crash() {
+        let mut e = engine(3);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        e.set_records(
+            ip(1),
+            "s",
+            Records {
+                damaged: BTreeSet::new(),
+                dirty: [7].into(),
+            },
+        );
+        e.apply(&Fault::Record(ip(2), "s".to_string(), 7))
+            .expect("record 7 is whole on machines 1 and 3");
+        assert!(
+            e.check(&Fault::Reboot(ip(1))).is_err(),
+            "the crash may tear record 7 on machine 1"
+        );
+        assert!(
+            e.check(&Fault::Reboot(ip(3))).is_ok(),
+            "machine 3 holds nothing a crash could tear"
+        );
     }
 
     #[test]
