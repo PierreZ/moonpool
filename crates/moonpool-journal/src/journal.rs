@@ -163,7 +163,8 @@ pub struct Recovery {
 /// at one structure in a simulation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
-    /// The hint record ([`Layout::RECORD`]).
+    /// The hint record ([`Layout::RECORD`]), with no stripe: damaged
+    /// together with the entry header, it refuses the open.
     pub record: LayoutRegion,
     /// The entry, header and payload ([`Layout::ENTRY`]).
     pub entry: LayoutRegion,
@@ -559,9 +560,11 @@ async fn read_header<F: LocalStorageFile>(
 /// [`Journal::open_published`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayoutShard {
-    /// Each position is a stripe: the replicas of the shard hold the same
-    /// record at the same position, and a simulator counts damage per
-    /// position.
+    /// Each position's entry is a stripe: the replicas of the shard hold
+    /// the same record at the same position, and a simulator counts damage
+    /// to an entry against its position. Hint records, headers and the
+    /// metainfo have no stripe: the open refuses a record whose hint and
+    /// entry header are both damaged, so they count against the whole copy.
     Striped(String),
     /// No region has a stripe: the copy stands or falls whole. For a store
     /// whose replicas write different records at the same position (a
@@ -1122,7 +1125,12 @@ impl<P: LocalStorageProvider> Journal<P> {
                 path: format!("{}/{}", self.dir, hint_name(at.file)),
                 bytes: at.hint_at..at.hint_at + RECORD_U64,
                 kind: Layout::RECORD,
-                stripe: Some(position),
+                // No stripe: the open refuses a record whose hint and entry
+                // header are both damaged, which costs the whole copy, not
+                // one position. With the hint counted against the whole
+                // copy, a simulator never lets that pair of faults land
+                // where the copy cannot be lost, in either order.
+                stripe: None,
                 shard: None,
             },
             entry: LayoutRegion {
