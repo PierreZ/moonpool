@@ -188,7 +188,10 @@ and under the simulator in its own `#[test]`.
   each seed draws) a fault that leaves a shard no room; some rounds take a
   quorum down by reboots. A refused scripted wipe becomes a crash, a
   refused crash keeps the page cache, and a refused storage fault does not
-  land. Network faults are not judged.
+  land. Network faults are not judged. The engine also checks the run:
+  no shard goes below its rule without a cause, and every shard is back
+  within its rule after the faults stop; the report shows each shard's
+  time at room 0, 1 and 2+.
 - `Chaos::Cpu` and `Chaos::GrayFailure`: a CPU model per process and slow
   but alive machines. Workloads read `SimContext::slowness`.
 - `Chaos::Clocks`: each process boot has its own `now()`, which starts

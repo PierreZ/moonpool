@@ -273,6 +273,9 @@ impl SimWorld {
 
     /// Install the run's shard book in the storage engine.
     pub(crate) fn set_shard_book(&self, book: Option<crate::runner::shard::ShardBook>) {
+        if let Some(book) = &book {
+            book.set_world(self.downgrade());
+        }
         self.inner.write().storage.set_shard_book(book);
     }
 
@@ -298,6 +301,72 @@ impl SimWorld {
         fault: &crate::engine::Fault,
     ) -> Result<(), crate::engine::Refusal> {
         self.inner.read().storage.admit_fault(fault)
+    }
+
+    /// Read the copies of the shards `names` (every shard for `None`) off
+    /// the disks into the fault engine. Draws no randomness.
+    pub(crate) fn refresh_shard_copies(&self, names: Option<&[String]>) {
+        self.inner.read().storage.refresh_shard_names(names);
+    }
+
+    /// One step of the run for the fault engine: read the disks (at most
+    /// every 100 ms of simulated time), count each shard's time at its
+    /// room, and assert that no set is below its rule unless a fault of
+    /// the code put it there. Draws no randomness.
+    pub(crate) fn check_shard_rule(&self) {
+        let now = self.current_time();
+        let inner = self.inner.read();
+        let Some(book) = inner.storage.shard_book() else {
+            return;
+        };
+        if book.read_due(now) {
+            inner.storage.refresh_shard_names(None);
+        }
+        for (shard, next, keeps, of, needs) in book.tick(now) {
+            let set = if next { " in its next set" } else { "" };
+            crate::assert_always!(
+                false,
+                "fault engine: no shard goes below its rule",
+                {
+                    "breach" => format!(
+                        "shard `{shard}` keeps {keeps} clean copies of {of}{set} and needs {needs}, and no fault the engine admitted or the code caused explains it"
+                    )
+                }
+            );
+        }
+    }
+
+    /// After the faults stop: assert that every shard is back within its
+    /// rule, so every shard can advance again. Draws no randomness.
+    pub(crate) fn check_shards_settled(&self) {
+        let inner = self.inner.read();
+        let Some(book) = inner.storage.shard_book() else {
+            return;
+        };
+        inner.storage.refresh_shard_names(None);
+        for (shard, next, keeps, of, needs) in book.below_rule() {
+            let set = if next { " in its next set" } else { "" };
+            crate::assert_always!(
+                false,
+                "fault engine: every shard is back within its rule after the faults stop",
+                {
+                    "unsettled" => format!(
+                        "shard `{shard}` keeps {keeps} clean copies of {of}{set} and needs {needs}"
+                    )
+                }
+            );
+        }
+    }
+
+    /// Each shard's run so far, for the report (empty with no shard book).
+    pub(crate) fn shard_reports(
+        &self,
+    ) -> std::collections::BTreeMap<String, crate::runner::shard::ShardReport> {
+        self.inner
+            .read()
+            .storage
+            .shard_book()
+            .map_or_else(Default::default, crate::runner::shard::ShardBook::reports)
     }
 
     /// What `fault` would strike now, when the rule allows it; counts

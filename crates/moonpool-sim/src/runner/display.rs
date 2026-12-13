@@ -222,6 +222,51 @@ fn write_report_timing(w: &mut impl Write, report: &SimulationReport) {
         fmt_num(f64_to_u64(report.average_events_processed().round())),
     );
     write_report_deployment(w, report);
+    write_report_shards(w, report);
+}
+
+/// Each shard's run over the successful seeds: the share of time with room
+/// for 0, 1 and 2 or more losses, the faults admitted and the faults that
+/// waited for a repair. Silent with no shard.
+fn write_report_shards(w: &mut impl Write, report: &SimulationReport) {
+    let mut total: BTreeMap<&str, crate::runner::shard::ShardReport> = BTreeMap::new();
+    for metrics in report.individual_metrics.iter().flatten() {
+        for (name, shard) in &metrics.shards {
+            total.entry(name.as_str()).or_default().absorb(shard);
+        }
+    }
+    if total.is_empty() {
+        return;
+    }
+    let _ = writeln!(w, "  Shards       room 0 / 1 / 2+, admitted, waited");
+    let kinds = |counts: &BTreeMap<crate::engine::Kind, u64>| -> String {
+        if counts.is_empty() {
+            return "none".to_string();
+        }
+        counts
+            .iter()
+            .map(|(kind, count)| format!("{count} {kind}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    for (name, shard) in total {
+        let all = shard
+            .room
+            .iter()
+            .sum::<std::time::Duration>()
+            .as_millis()
+            .max(1);
+        let pct = |at: usize| shard.room[at].as_millis() * 100 / all;
+        let _ = writeln!(
+            w,
+            "    {name}: {}% / {}% / {}%, admitted {}, waited {}",
+            pct(0),
+            pct(1),
+            pct(2),
+            kinds(&shard.admitted),
+            kinds(&shard.waited),
+        );
+    }
 }
 
 /// The processes workloads spawned and retired, by group, over the

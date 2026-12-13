@@ -138,10 +138,12 @@ pub enum Keep {
 }
 
 impl Keep {
-    /// How many clean copies a set of `members` members must keep.
+    /// How many clean copies a set of `members` members must keep. An
+    /// empty set holds no copy, so it must keep none.
     #[must_use]
     pub fn needs(self, members: usize) -> usize {
         match self {
+            Self::Majority if members == 0 => 0,
             Self::Majority => members / 2 + 1,
             Self::AllBut(lost) => members.saturating_sub(lost),
             Self::All => members,

@@ -112,6 +112,36 @@ impl ShardCounts {
     }
 }
 
+/// One shard's run, for the report: the time it spent with room for 0, 1
+/// and 2 or more losses, and the faults the engine admitted on its copies
+/// and the faults that waited for a repair because of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShardReport {
+    /// Simulated time with room for no loss (`[0]`), one loss (`[1]`), and
+    /// two losses or more (`[2]`).
+    pub room: [Duration; 3],
+    /// Faults the engine admitted on a machine that holds a copy, by kind.
+    pub admitted: BTreeMap<Kind, u64>,
+    /// Faults the engine refused because this shard needs the copy, by
+    /// kind: they wait for a repair.
+    pub waited: BTreeMap<Kind, u64>,
+}
+
+impl ShardReport {
+    /// Add `other` into this report.
+    pub fn absorb(&mut self, other: &Self) {
+        for (sum, add) in self.room.iter_mut().zip(other.room) {
+            *sum += add;
+        }
+        for (kind, count) in &other.admitted {
+            *self.admitted.entry(*kind).or_default() += count;
+        }
+        for (kind, count) in &other.waited {
+            *self.waited.entry(*kind).or_default() += count;
+        }
+    }
+}
+
 /// One declaration, as recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardEvent {
@@ -209,6 +239,19 @@ struct Book {
     configs: BTreeMap<String, GroupConfig>,
     /// The name table a replica named by `host:port` is resolved through.
     names: Option<ScriptedResolver>,
+    /// Each shard's run so far, for the report.
+    reports: BTreeMap<String, ShardReport>,
+    /// The simulated time of the last tick.
+    last_tick: Option<Duration>,
+    /// Each shard's room at the last tick, and the engine's version then.
+    rooms: BTreeMap<String, usize>,
+    rooms_version: Option<u64>,
+    /// The unexplained breaches at the last tick.
+    breaches: Vec<(String, bool, usize, usize, usize)>,
+    /// The simulated time the disks were last read for the rule check.
+    last_read: Option<Duration>,
+    /// The world, to read the disks for a fresh answer.
+    world: Option<WeakSimWorld>,
 }
 
 impl Book {
@@ -439,12 +482,35 @@ impl ShardBook {
     /// of the copies off the disks with [`refresh`](Self::refresh) first.
     pub(crate) fn judge(&self, fault: &Fault) -> Result<(), Refusal> {
         let mut book = self.lock();
+        let book = &mut *book;
         let verdict = pure(|| book.engine.check(fault));
         let counts = match verdict {
             Ok(()) => &mut book.counts.allowed,
             Err(_) => &mut book.counts.refused,
         };
         *counts.entry(fault.kind()).or_default() += 1;
+        match &verdict {
+            Ok(()) => {
+                let held: Vec<String> = match fault {
+                    Fault::Damage(_, shard) => vec![shard.clone()],
+                    _ => book
+                        .engine
+                        .shards()
+                        .filter(|name| book.engine.holds(fault.machine(), name))
+                        .map(str::to_string)
+                        .collect(),
+                };
+                for name in held {
+                    let report = book.reports.entry(name).or_default();
+                    *report.admitted.entry(fault.kind()).or_default() += 1;
+                }
+            }
+            Err(Refusal::Rule { shard, .. }) => {
+                let report = book.reports.entry(shard.clone()).or_default();
+                *report.waited.entry(fault.kind()).or_default() += 1;
+            }
+            Err(_) => {}
+        }
         if let Err(refusal) = &verdict {
             tracing::debug!(%refusal, "fault engine: refused");
         }
@@ -593,6 +659,101 @@ impl ShardBook {
             .collect()
     }
 
+    /// Use `world` to read the disks when a view asks for a fresh answer.
+    pub(crate) fn set_world(&self, world: WeakSimWorld) {
+        self.lock().world = Some(world);
+    }
+
+    /// Whether the disks should be read again at `now` for the rule check:
+    /// at most once every 100 ms of simulated time. Notes the read.
+    pub(crate) fn read_due(&self, now: Duration) -> bool {
+        let mut book = self.lock();
+        let due = book
+            .last_read
+            .is_none_or(|last| now.saturating_sub(last) >= Duration::from_millis(100));
+        if due {
+            book.last_read = Some(now);
+        }
+        due
+    }
+
+    /// One step of the run at `now`: count the time since the last step at
+    /// each shard's room, and answer the sets below their rule that no fault
+    /// of the code explains: `(shard, next, keeps, of, needs)`. Only a fault
+    /// the engine never judged (damage placed past the rule, a world
+    /// injection) can put a shard there.
+    pub(crate) fn tick(&self, now: Duration) -> Vec<(String, bool, usize, usize, usize)> {
+        let mut book = self.lock();
+        let book = &mut *book;
+        let elapsed = book
+            .last_tick
+            .map_or(Duration::ZERO, |last| now.saturating_sub(last));
+        book.last_tick = Some(now);
+        // The time since the last tick goes to the room each shard had
+        // during it.
+        for (name, room) in &book.rooms {
+            book.reports.entry(name.clone()).or_default().room[(*room).min(2)] += elapsed;
+        }
+        let version = book.engine.version();
+        if book.rooms_version == Some(version) {
+            return book.breaches.clone();
+        }
+        book.rooms = book
+            .engine
+            .shards()
+            .filter_map(|name| {
+                book.engine
+                    .slack(name)
+                    .map(|slack| (name.to_string(), slack))
+            })
+            .collect();
+        if book.rooms.values().any(|room| *room == 0) {
+            crate::assert_reachable!("shard: a shard spends time with no room left");
+        }
+        book.breaches = pure(|| book.engine.unexplained_breaches());
+        book.rooms_version = Some(book.engine.version());
+        book.breaches.clone()
+    }
+
+    /// The machine at `ip` is retired: it leaves the shards its group
+    /// makes (a `Static` group's shard, a `Dynamic` group's guard), so the
+    /// group shrinks, and it is down for good.
+    pub(crate) fn retired(&self, ip: IpAddr) {
+        let mut book = self.lock();
+        let book = &mut *book;
+        let grain: Vec<String> = book
+            .machine_grain
+            .iter()
+            .filter(|name| book.engine.holds(ip, name))
+            .cloned()
+            .collect();
+        for name in grain {
+            book.engine.remove_member(&name, ip);
+            if let Some(shard) = book.shards.get_mut(&name) {
+                shard
+                    .members
+                    .retain(|replica| replica_ip(replica) != Some(ip));
+            }
+        }
+        for guard in book.guards.values_mut() {
+            guard.remove(&ip);
+        }
+        book.counts.recorded += 1;
+        book.engine.record(&Fault::Stop(ip));
+    }
+
+    /// The sets below their rule now, whatever the cause:
+    /// `(shard, next, keeps, of, needs)`.
+    pub(crate) fn below_rule(&self) -> Vec<(String, bool, usize, usize, usize)> {
+        let book = self.lock();
+        pure(|| book.engine.below_rule())
+    }
+
+    /// Each shard's run so far, by name.
+    pub(crate) fn reports(&self) -> BTreeMap<String, ShardReport> {
+        self.lock().reports.clone()
+    }
+
     fn snapshot(&self) -> (BTreeMap<String, ShardState>, Vec<ShardEvent>, ShardCounts) {
         let book = self.lock();
         (
@@ -643,9 +804,28 @@ impl Shards {
     /// The copies the shard `name` can still lose now: over its sets, the
     /// least count of clean copies above what its rule needs. `None` for a
     /// shard that is not declared.
+    ///
+    /// The copies are read off the disks first, so damage and repairs since
+    /// the engine last judged a fault count.
     #[must_use]
     pub fn slack(&self, name: &str) -> Option<usize> {
+        let world = self
+            .book
+            .lock()
+            .world
+            .as_ref()
+            .and_then(|world| world.upgrade().ok());
+        if let Some(world) = world {
+            world.refresh_shard_copies(Some(&[name.to_string()]));
+        }
         self.book.slack(name)
+    }
+
+    /// Each shard's run so far: the time at each room, and the faults
+    /// admitted and the faults that waited, by kind.
+    #[must_use]
+    pub fn reports(&self) -> BTreeMap<String, ShardReport> {
+        self.book.reports()
     }
 
     /// [`ShardBook::resolve_names`] on the run's book.
