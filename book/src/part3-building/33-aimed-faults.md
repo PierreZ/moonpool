@@ -42,7 +42,7 @@ SimulationBuilder::new()
 
 A `Dynamic` group is held with `Keep::All` until the first declaration that names one of its machines: it loses no copy, so no wipe, hold-down or failed disk lands there, while reboots still do. After that, a machine that no declaration names is a spare and takes any fault.
 
-The shard that a group makes has no layout: a machine's copy of it is its whole disk. This is true for a `Static` group's shard, and for the hold of a `Dynamic` group before its first declaration. The copy is damaged while any file on the disk holds a damaged sector, a crash lost a directory entry, or the disk failed. It is dirty while any file holds a write or a directory entry that is not synced. So a storage fault anywhere on that disk is a damage of the copy, and the engine judges it.
+A machine's copy of a shard is its whole disk. This is true for a shard the code declares, for a `Static` group's shard, and for the hold of a `Dynamic` group before its first declaration. The copy is damaged while any file on the disk holds a damaged sector, a crash lost a directory entry, or the disk failed. It is dirty while any file holds a write or a directory entry that is not synced. So a storage fault anywhere on that disk is a damage of the copy, and the engine judges it.
 
 A `Static` group has no code that says a wiped copy is whole again. A wiped machine of a `Static` group stays lost for the rest of the run. More faults on that same machine cost nothing, but the group has one copy less to lose.
 

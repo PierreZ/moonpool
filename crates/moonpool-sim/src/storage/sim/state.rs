@@ -339,13 +339,12 @@ pub(crate) struct StorageState {
     /// Per-process fault weights (see [`FaultFocus`]); a process without one
     /// weighs every sector 1.
     pub(crate) focus: BTreeMap<IpAddr, Arc<FaultFocus>>,
-    /// The run's shard book, around the fault engine: damage to a region
-    /// inside a shard lands only when the engine allows it (see
-    /// `shards.rs`). Its record of wiped machines is the one the
-    /// replicated fault patterns read.
+    /// The run's shard book, around the fault engine: damage to a disk that
+    /// holds a copy lands only when the engine allows it (see
+    /// `shards.rs`).
     pub(crate) shards: Option<crate::runner::shard::ShardBook>,
-    /// Names whose directory entry a crash lost: a published file there
-    /// shows its copy damaged until a file is there again.
+    /// Names whose directory entry a crash lost: a machine that holds a
+    /// copy shows it damaged until a file is there again.
     pub(crate) lost_entries: BTreeSet<Name>,
     /// Machines no storage fault may touch (see [`immune`](Self::immune)).
     pub(crate) immune: BTreeSet<IpAddr>,

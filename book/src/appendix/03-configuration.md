@@ -260,7 +260,7 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 
 | Type | API |
 |------|-----|
-| `FaultFocus` | `FaultFocus::new().background(w).spot(path, bytes, w).layout(regions, \|r\| w)`. `weight(path, sector)` is the heaviest spot or the background. `SimWorld::set_fault_focus`, `clear_fault_focus`, `SimStorageProvider::focus_faults`. |
+| `FaultFocus` | `FaultFocus::new().background(w).spot(path, bytes, w)`. `weight(path, sector)` is the heaviest spot or the background. `SimWorld::set_fault_focus`, `clear_fault_focus`, `SimStorageProvider::focus_faults`. |
 
 ## ExplorationConfig
 

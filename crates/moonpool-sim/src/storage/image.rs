@@ -49,7 +49,7 @@
 //! crash that keeps the new bytes) makes that durable. When a crash rolls a
 //! sector back to its old bytes, the old marks come back with them, unless
 //! the sector's fault weight is zero then: an immune or gated sector stays
-//! healed, so a rollback never breaks a replicated fault pattern.
+//! healed, so a rollback never brings back damage the fault engine refused.
 
 use std::{collections::BTreeMap, ops::Range};
 use tracing::instrument;
@@ -252,7 +252,7 @@ pub struct FileImage {
     eio_read: SectorBitSet,
     eio_write: SectorBitSet,
     /// Sectors a random fault left holding the wrong bytes, until rewritten
-    /// or truncated away: what a rolling replicated fault pattern waits on.
+    /// or truncated away: what the fault engine reads as a damaged copy.
     damaged: SectorBitSet,
     /// The damage marks of the durable image: what `damaged` returns to when
     /// a crash rolls a sector back.

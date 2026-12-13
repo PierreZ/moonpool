@@ -1,6 +1,6 @@
 //! Storage faults on the copies of a declared shard: each random family
-//! that damages bytes asks the fault engine first. Bytes no record names
-//! are the machine's whole copy of every shard it holds, so a fault lands
+//! that damages bytes asks the fault engine first. The machine's whole disk
+//! is its copy of every shard it holds, so a fault lands
 //! only while every shard of the machine keeps what its rule says.
 
 use std::net::IpAddr;
@@ -101,11 +101,10 @@ fn random_damage_lands_only_where_the_shard_can_lose_the_copy() {
     }
 }
 
-/// Two shards on one machine: bytes no record names are the machine's copy
-/// of both, so the strict shard, which must keep every copy, refuses the
+/// Two shards on one machine: its disk is its copy of both, so the strict shard, which must keep every copy, refuses the
 /// damage the loose one could pay.
 #[test]
-fn damage_with_no_record_costs_every_shard_of_the_machine() {
+fn damage_costs_every_shard_of_the_machine() {
     let nodes = ips(3);
     let mut sim = SimWorld::new_with_seed(5);
     let _shards = sim.install_shard_book(&nodes);
