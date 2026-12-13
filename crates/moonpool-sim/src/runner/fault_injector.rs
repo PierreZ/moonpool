@@ -1214,8 +1214,11 @@ impl AttritionInjector {
             let ip = up.swap_remove(crate::sim::sim_random_range(0..up.len()));
             let ip = ip.to_string();
             Self::note_victim(ctx, &ip);
-            let kind = Self::strongest_allowed(ctx, &ip, RebootKind::Crash)
-                .unwrap_or(RebootKind::KillKeepCache);
+            // The regime's own kinds: a graceful-only regime takes its
+            // quorums down gracefully.
+            let drawn = self.choose_kind();
+            let kind =
+                Self::strongest_allowed(ctx, &ip, drawn).unwrap_or(RebootKind::KillKeepCache);
             self.reboot(ctx, &ip, kind)?;
         }
         assert_reachable!("attrition: a quorum goes down by reboots");
@@ -1258,6 +1261,11 @@ impl AttritionInjector {
         // One at a time: the engine applies each admitted fault before it
         // judges the next, so the group is judged all together.
         for ip in &ips {
+            // Each process at the strongest kind the rule allows there,
+            // as a process round does.
+            let Some(kind) = Self::strongest_allowed(ctx, ip, kind) else {
+                continue;
+            };
             Self::note_victim(ctx, ip);
             self.reboot(ctx, ip, kind)?;
         }
@@ -1295,7 +1303,12 @@ impl FaultInjector for AttritionInjector {
                 continue;
             }
 
-            if Pressure::roll(pressure.quorum) && self.take_quorum(ctx)? {
+            // A quorum round reboots processes one by one: a regime with a
+            // correlated scope keeps its own rounds.
+            if self.config.scope == AttritionScope::PerProcess
+                && Pressure::roll(pressure.quorum)
+                && self.take_quorum(ctx)?
+            {
                 continue;
             }
             match self.config.scope {

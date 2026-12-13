@@ -474,6 +474,20 @@ impl Engine {
             .min()
     }
 
+    /// The copies the shard can still lose over the sets that hold `ip`:
+    /// the room a loss of `ip`'s copy uses.
+    fn room_of(&self, name: &str, ip: IpAddr) -> Option<usize> {
+        let shard = self.shards.get(name)?;
+        shard
+            .sets()
+            .filter(|(_, set)| set.contains(&ip))
+            .map(|(_, set)| {
+                self.kept(name, set)
+                    .saturating_sub(shard.keep.needs(set.len()))
+            })
+            .min()
+    }
+
     /// The shards with a set below its rule, as refusals of no fault:
     /// `(shard, next, keeps, of, needs)`. Only a recorded fault can put a
     /// shard here.
@@ -616,7 +630,7 @@ impl Engine {
                 .is_some_and(|shard| shard.next.is_some());
             let (live_after, copy_after) = effect(fault, exposed.name, live, exposed.copy);
             if !exposed.lost_now && lost(live_after, copy_after) {
-                let cost = if self.slack(exposed.name) == Some(1) {
+                let cost = if self.room_of(exposed.name, ip) == Some(1) {
                     Cost::Edge
                 } else {
                     Cost::Copy
