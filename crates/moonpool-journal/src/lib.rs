@@ -284,6 +284,6 @@ pub use batch::Batch;
 pub use error::{CommitError, Durable, OpenError, ReadError};
 pub use format::{BLOCK, ID_SIZE, Id, MAX_BATCH_RECORDS, META_MAX, RECORD_SIZE};
 pub use journal::{
-    COPY_FLIP, Entry, Journal, JournalConfig, JournalId, Layout, Merge, Recovery, Scrub,
-    ScrubError, State,
+    COPY_FLIP, Entry, Journal, JournalConfig, JournalId, Layout, LayoutShard, Merge, Recovery,
+    Scrub, ScrubError, State,
 };

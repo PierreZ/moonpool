@@ -494,6 +494,25 @@ async fn read_header<F: LocalStorageFile>(
     Ok((found, damaged))
 }
 
+/// The shard a journal publishes its regions in, from before its first
+/// write ([`Journal::create_published`], [`Journal::open_published`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LayoutShard {
+    /// Each position is a stripe ([`Journal::publish_layout`]).
+    Striped(String),
+    /// No region has a stripe ([`Journal::publish_layout_whole`]).
+    Whole(String),
+}
+
+impl LayoutShard {
+    fn split(self) -> (String, bool) {
+        match self {
+            Self::Striped(shard) => (shard, false),
+            Self::Whole(shard) => (shard, true),
+        }
+    }
+}
+
 impl<P: LocalStorageProvider> Journal<P> {
     /// Create a journal in `dir`, holding the metainfo `meta` and nothing
     /// else, durable on return.
@@ -507,6 +526,35 @@ impl<P: LocalStorageProvider> Journal<P> {
         id: JournalId,
         config: JournalConfig,
         meta: &[u8],
+    ) -> Result<Self, OpenError> {
+        Self::create_in(provider, dir, id, config, (meta, None)).await
+    }
+
+    /// [`Journal::create`], with the journal's regions published in
+    /// `layout` before its first file pair is written. A pair whose header
+    /// copies a simulator does not know yet may lose both to damage; a
+    /// [`Journal::publish_layout`] after [`Journal::create`] comes too late
+    /// for that pair.
+    ///
+    /// # Errors
+    /// As [`Journal::create`].
+    pub async fn create_published(
+        provider: P,
+        dir: &str,
+        id: JournalId,
+        config: JournalConfig,
+        meta: &[u8],
+        layout: LayoutShard,
+    ) -> Result<Self, OpenError> {
+        Self::create_in(provider, dir, id, config, (meta, Some(layout))).await
+    }
+
+    async fn create_in(
+        provider: P,
+        dir: &str,
+        id: JournalId,
+        config: JournalConfig,
+        (meta, layout): (&[u8], Option<LayoutShard>),
     ) -> Result<Self, OpenError> {
         check_config(&config)?;
         if meta.len() > META_MAX {
@@ -539,8 +587,8 @@ impl<P: LocalStorageProvider> Journal<P> {
             prev_data_end: 0,
             prev_hint_end: 0,
         };
-        let pair = pair::create(&provider, dir, &header, config.direct_io).await?;
-        Ok(Self {
+        let (layout_shard, layout_whole) = layout.map(LayoutShard::split).unzip();
+        let mut journal = Self {
             tag: journal_tag(id),
             provider,
             dir: dir.to_string(),
@@ -548,7 +596,7 @@ impl<P: LocalStorageProvider> Journal<P> {
             config,
             meta_file,
             meta: first,
-            pairs: BTreeMap::from([(1, pair)]),
+            pairs: BTreeMap::new(),
             data_end: BLOCK_U64,
             hint_end: BLOCK_U64,
             data_grown: BLOCK_U64,
@@ -556,11 +604,13 @@ impl<P: LocalStorageProvider> Journal<P> {
             last_batch: 0,
             keydir: Keydir::default(),
             poisoned: false,
-            layout_shard: None,
-            layout_whole: false,
+            layout_shard,
+            layout_whole: layout_whole.unwrap_or(false),
             scrub_at: None,
             merge_at: None,
-        })
+        };
+        journal.start_pair(&header).await?;
+        Ok(journal)
     }
 
     /// Open the journal in `dir` and recover it. `Ok(None)`: there is no
@@ -588,6 +638,34 @@ impl<P: LocalStorageProvider> Journal<P> {
         dir: &str,
         id: JournalId,
         config: JournalConfig,
+    ) -> Result<Option<(Self, Recovery)>, OpenError> {
+        Self::open_in(provider, dir, id, config, None).await
+    }
+
+    /// [`Journal::open`], with the journal's regions published in `layout`
+    /// before opening writes: the hints it rewrites and the new pair that
+    /// fences the tail. A pair whose header copies a simulator does not
+    /// know yet may lose both to damage; a [`Journal::publish_layout`] after
+    /// [`Journal::open`] comes too late for the pair the open started.
+    ///
+    /// # Errors
+    /// As [`Journal::open`].
+    pub async fn open_published(
+        provider: P,
+        dir: &str,
+        id: JournalId,
+        config: JournalConfig,
+        layout: LayoutShard,
+    ) -> Result<Option<(Self, Recovery)>, OpenError> {
+        Self::open_in(provider, dir, id, config, Some(layout)).await
+    }
+
+    async fn open_in(
+        provider: P,
+        dir: &str,
+        id: JournalId,
+        config: JournalConfig,
+        layout: Option<LayoutShard>,
     ) -> Result<Option<(Self, Recovery)>, OpenError> {
         check_config(&config)?;
         if provider.exists(dir).await? {
@@ -627,7 +705,6 @@ impl<P: LocalStorageProvider> Journal<P> {
             &mut recovery,
         )
         .await?;
-        let mut pairs = pairs;
 
         let context = Context {
             tag,
@@ -643,18 +720,45 @@ impl<P: LocalStorageProvider> Journal<P> {
             });
         }
         keydir.remove_range(..meta.floor);
+        recovery.corrupt = keydir.damaged();
+        recovery.last_batch = last_batch;
+
+        let (layout_shard, layout_whole) = layout.map(LayoutShard::split).unzip();
+        let mut journal = Self {
+            provider,
+            dir: dir.to_string(),
+            id,
+            tag,
+            config,
+            meta_file,
+            meta,
+            pairs,
+            data_end: BLOCK_U64,
+            hint_end: BLOCK_U64,
+            data_grown: BLOCK_U64,
+            hint_grown: BLOCK_U64,
+            last_batch,
+            keydir,
+            poisoned: false,
+            layout_shard,
+            layout_whole: layout_whole.unwrap_or(false),
+            scrub_at: None,
+            merge_at: None,
+        };
+        // Published before the writes of the open, the new pair included.
+        journal.publish_regions(journal.header_regions(fence_header.number));
 
         // The last batch kept with rebuilt hints: write them back before
         // the fence makes the batch part of a sealed pair.
         if let Some((number, (at, bytes))) = rewrite {
             let mut buf = block_buf(bytes.len());
             buf.as_mut_slice().copy_from_slice(&bytes);
-            write_blocks_durable(&pairs[&number].hint, at / BLOCK_U64, buf).await?;
+            write_blocks_durable(&journal.pairs[&number].hint, at / BLOCK_U64, buf).await?;
             recovery.hints_rewritten = true;
         }
 
-        let pair = pair::create(&provider, dir, &fence_header, config.direct_io).await?;
-        if let Some(sealed) = pairs.get(&fence_header.prev) {
+        journal.start_pair(&fence_header).await?;
+        if let Some(sealed) = journal.pairs.get(&fence_header.prev) {
             pair::trim(
                 sealed,
                 fence_header.prev_data_end,
@@ -662,34 +766,32 @@ impl<P: LocalStorageProvider> Journal<P> {
             )
             .await?;
         }
-        pairs.insert(fence_header.number, pair);
+        Ok(Some((journal, recovery)))
+    }
 
-        recovery.corrupt = keydir.damaged();
-        recovery.last_batch = last_batch;
-        Ok(Some((
-            Self {
-                provider,
-                dir: dir.to_string(),
-                id,
-                tag,
-                config,
-                meta_file,
-                meta,
-                pairs,
-                data_end: BLOCK_U64,
-                hint_end: BLOCK_U64,
-                data_grown: BLOCK_U64,
-                hint_grown: BLOCK_U64,
-                last_batch,
-                keydir,
-                poisoned: false,
-                layout_shard: None,
-                layout_whole: false,
-                scrub_at: None,
-                merge_at: None,
-            },
-            recovery,
-        )))
+    /// Create the pair `header` names and make it the active one, its
+    /// header regions published before its first write.
+    async fn start_pair(&mut self, header: &FileHeader) -> std::io::Result<()> {
+        self.publish_regions(self.header_regions(header.number));
+        let pair = pair::create(&self.provider, &self.dir, header, self.config.direct_io).await?;
+        self.pairs.insert(header.number, pair);
+        self.publish_regions(Vec::new());
+        Ok(())
+    }
+
+    /// The two header regions of pair `number`: block 0 of its data file
+    /// and of its hint file.
+    fn header_regions(&self, number: u64) -> Vec<LayoutRegion> {
+        [data_name(number), hint_name(number)]
+            .into_iter()
+            .map(|name| LayoutRegion {
+                path: format!("{}/{name}", self.dir),
+                bytes: 0..BLOCK_U64,
+                kind: Layout::HEADER,
+                stripe: None,
+                shard: None,
+            })
+            .collect()
     }
 
     /// Open every listed pair, read through to the device, and its header.
@@ -920,13 +1022,7 @@ impl<P: LocalStorageProvider> Journal<P> {
             ),
         ];
         for number in self.pairs.keys() {
-            for name in [data_name(*number), hint_name(*number)] {
-                regions.push(plain(
-                    format!("{}/{name}", self.dir),
-                    0..BLOCK_U64,
-                    Layout::HEADER,
-                ));
-            }
+            regions.extend(self.header_regions(*number));
         }
         for (position, at) in &self.keydir.slots {
             let layout = self.layout_of(*position, at);
@@ -1297,9 +1393,8 @@ impl<P: LocalStorageProvider> Journal<P> {
             prev_data_end: self.data_end,
             prev_hint_end: self.hint_end,
         };
-        let pair = pair::create(&self.provider, &self.dir, &header, self.config.direct_io).await?;
+        self.start_pair(&header).await?;
         pair::trim(&self.pairs[&active], self.data_end, self.hint_end).await?;
-        self.pairs.insert(header.number, pair);
         self.data_end = BLOCK_U64;
         self.hint_end = BLOCK_U64;
         self.data_grown = BLOCK_U64;
