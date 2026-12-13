@@ -1,6 +1,7 @@
 //! Owner-scoped targeted injection from a scripted fault injector: every
 //! process holds the same path, and `FaultContext::corrupt_bytes` damages
-//! exactly the named bytes of one of them (moonpool#296).
+//! exactly the named bytes of one of them (moonpool#296), unless
+//! `SimulationBuilder::storage_exempt` names the path.
 
 use std::time::Duration;
 
@@ -57,8 +58,11 @@ impl Process for Replica {
     }
 }
 
-/// Damages `DAMAGED` of the first replica once every replica has written.
-struct Corrupter;
+/// Damages `DAMAGED` of the first replica once every replica has written;
+/// with `eio`, also fails its reads of those bytes.
+struct Corrupter {
+    eio: bool,
+}
 
 #[async_trait]
 impl FaultInjector for Corrupter {
@@ -84,14 +88,24 @@ impl FaultInjector for Corrupter {
         assert_eq!(bytes, pattern(), "the injector reads the target's bytes");
         assert_eq!(moonpool_sim::rng_call_count(), draws, "the read drew");
         ctx.corrupt_bytes(&ips[0], "data", DAMAGED)?;
+        if self.eio {
+            ctx.fail_file_with_eio(
+                &ips[0],
+                "data",
+                0..1,
+                moonpool_sim::storage::EioTarget::Read,
+            )?;
+        }
         ctx.state().publish("corrupted", true);
         Ok(())
     }
 }
 
 /// Waits for every replica's verdict: the first saw exactly the damaged
-/// bytes change, the others none.
-struct Judge;
+/// bytes change, the others none; with `exempt`, none at all.
+struct Judge {
+    exempt: bool,
+}
 
 #[async_trait]
 impl Workload for Judge {
@@ -108,7 +122,7 @@ impl Workload for Judge {
                 .collect();
             if seen.iter().all(Option::is_some) {
                 for (rank, changed) in seen.into_iter().flatten().enumerate() {
-                    let expected: Vec<u64> = if rank == 0 {
+                    let expected: Vec<u64> = if rank == 0 && !self.exempt {
                         DAMAGED.collect()
                     } else {
                         Vec::new()
@@ -133,8 +147,23 @@ impl Workload for Judge {
 fn a_fault_injector_damages_one_replica_byte_for_byte() {
     let report = SimulationBuilder::new()
         .processes(3, || Box::new(Replica))
-        .workload_factory(|| Box::new(Judge))
-        .fault_factory(|| Box::new(Corrupter))
+        .workload_factory(|| Box::new(Judge { exempt: false }))
+        .fault_factory(|| Box::new(Corrupter { eio: false }))
+        .chaos_duration(Duration::from_secs(5))
+        .set_iterations(3)
+        .run()
+        .expect("simulation configuration is valid");
+    assert_eq!(report.failed_runs, 0, "{report:?}");
+    assert_eq!(report.successful_runs, 3);
+}
+
+#[test]
+fn a_fault_injector_leaves_an_exempt_file_alone() {
+    let report = SimulationBuilder::new()
+        .processes(3, || Box::new(Replica))
+        .workload_factory(|| Box::new(Judge { exempt: true }))
+        .fault_factory(|| Box::new(Corrupter { eio: true }))
+        .storage_exempt(|path: &str| path == "data")
         .chaos_duration(Duration::from_secs(5))
         .set_iterations(3)
         .run()

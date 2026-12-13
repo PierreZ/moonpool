@@ -458,6 +458,34 @@ impl StorageState {
         self.eligibility.allows(path, sector)
     }
 
+    /// Whether no storage fault may touch the file at `path` (see
+    /// [`StorageExemption`](crate::storage::StorageExemption)).
+    pub(crate) fn exempt(&self, path: &str) -> bool {
+        self.eligibility.exempt(path)
+    }
+
+    /// Whether `path` on `owner`'s disk is exempt, or is a directory that
+    /// holds an exempt entry, visible or durable, at any depth: a fault on
+    /// that directory (a failed sync, a lost entry) would reach the entry.
+    pub(crate) fn guards_exempt(&self, owner: IpAddr, path: &str) -> bool {
+        if self.exempt(path) {
+            return true;
+        }
+        let inside = |entry: &str| {
+            entry
+                .strip_prefix(path)
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        self.path_to_file
+            .keys()
+            .chain(self.durable_paths.keys())
+            .chain(self.directories.iter())
+            .chain(self.durable_directories.iter())
+            .any(|(entry_owner, entry)| {
+                *entry_owner == owner && inside(entry) && self.exempt(entry)
+            })
+    }
+
     /// Whether a random fault may damage every sector in the range.
     pub(crate) fn eligible_range(&self, path: &str, sectors: std::ops::Range<u64>) -> bool {
         sectors

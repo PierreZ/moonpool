@@ -283,33 +283,89 @@ pub(crate) fn weighted(probability: f64, weight: f64) -> f64 {
     (probability * weight).min(1.0)
 }
 
-/// Storage for an optional [`StorageEligibilityMask`] that can sit inside a
-/// `Debug` struct (a closure is not `Debug`).
+/// Paths no storage fault may touch: `path -> exempt`.
+///
+/// An exempt file behaves as on an honest disk. No random fault family
+/// lands on it (corruption, read and write `EIO`, misdirected I/O,
+/// phantom writes, lying and failing syncs, failed writebacks, short
+/// transfers, garbage in never-written sectors, crash damage, loss of an
+/// unsynced directory entry, a dropped mutation that never reaches the
+/// device), an operation on it never hangs on a failed disk, and the gated
+/// scripted damage of a fault injector
+/// ([`FaultContext::corrupt_bytes`](crate::FaultContext::corrupt_bytes),
+/// [`FaultContext::fail_file_with_eio`](crate::FaultContext::fail_file_with_eio))
+/// refuses it. A crash still resolves what was never synced to its old or
+/// its new bytes, as a real power loss does, and a reboot or a wipe of
+/// the process is attrition, not a storage fault: both stay. Timing stays
+/// too: an exempt file shares its process's disk queue, its degradation
+/// episodes and its slowness. A directory that holds an exempt entry keeps
+/// that entry: its sync does not fail and its own unsynced entry is not
+/// lost at a crash.
+///
+/// The predicate gets the path as the engine resolves it on the owning
+/// process (lexically normalized, `./a//b` is `a/b`), whichever process
+/// owns the file. Every random draw is made whatever it answers, so an
+/// exemption never shifts the random stream: only what a vetoed fault
+/// would have caused changes. The direct scripted injections of
+/// [`SimWorld`](crate::SimWorld) (`corrupt_file`, `fail_file_with_eio`,
+/// `corrupt_process_file_bytes` and the like) are a caller's deliberate
+/// act and ignore it.
+pub type StorageExemption = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// The installed [`StorageEligibilityMask`] and [`StorageExemption`], in a
+/// struct that can sit inside a `Debug` one (a closure is not `Debug`).
 #[derive(Clone, Default)]
-pub(crate) struct EligibilitySlot(Option<StorageEligibilityMask>);
+pub(crate) struct EligibilitySlot {
+    mask: Option<StorageEligibilityMask>,
+    exemption: Option<StorageExemption>,
+    /// The two folded into one sector veto, rebuilt when either changes.
+    combined: Option<StorageEligibilityMask>,
+}
 
 impl EligibilitySlot {
     pub(crate) fn set(&mut self, mask: Option<StorageEligibilityMask>) {
-        self.0 = mask;
+        self.mask = mask;
+        self.combine();
     }
 
-    /// Whether a random fault may damage this sector.
+    pub(crate) fn set_exemption(&mut self, exemption: Option<StorageExemption>) {
+        self.exemption = exemption;
+        self.combine();
+    }
+
+    fn combine(&mut self) {
+        self.combined = match (self.mask.clone(), self.exemption.clone()) {
+            (mask, None) => mask,
+            (None, Some(exempt)) => Some(Arc::new(move |path: &str, _sector: u64| !exempt(path))),
+            (Some(mask), Some(exempt)) => Some(Arc::new(move |path: &str, sector: u64| {
+                !exempt(path) && mask(path, sector)
+            })),
+        };
+    }
+
+    /// Whether no storage fault may touch the file at `path`.
+    pub(crate) fn exempt(&self, path: &str) -> bool {
+        self.exemption.as_ref().is_some_and(|exempt| exempt(path))
+    }
+
+    /// Whether a random fault may damage this sector: the path is not
+    /// exempt and the mask allows it.
     pub(crate) fn allows(&self, path: &str, sector: u64) -> bool {
-        self.0.as_ref().is_none_or(|mask| mask(path, sector))
+        self.combined.as_ref().is_none_or(|mask| mask(path, sector))
     }
 
+    /// The sector veto of the mask and the exemption together.
     pub(crate) fn mask(&self) -> Option<StorageEligibilityMask> {
-        self.0.clone()
+        self.combined.clone()
     }
 }
 
 impl std::fmt::Debug for EligibilitySlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.is_some() {
-            "EligibilitySlot(installed)"
-        } else {
-            "EligibilitySlot(none)"
-        })
+        f.debug_struct("EligibilitySlot")
+            .field("mask", &self.mask.is_some())
+            .field("exemption", &self.exemption.is_some())
+            .finish_non_exhaustive()
     }
 }
 

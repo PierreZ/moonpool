@@ -149,6 +149,7 @@ SimulationBuilder::new()
 | `accept_backlog_capacity(n)` | Maximum unaccepted connections per listener. Must be positive. | [Network Faults](./10-network-faults.md#flow-control) |
 | `network_fault_mask(mask)` | Keep only these network families after per-seed sampling. Draws nothing. | [Swarm Testing](./28-swarm-testing.md) |
 | `storage_fault_mask(mask)` | The storage twin of `network_fault_mask`. | [Swarm Testing](./28-swarm-testing.md) |
+| `storage_exempt(predicate)` | Paths that take no storage fault of any family. Draws nothing. | [Aiming Storage Faults](./33-aimed-faults.md#exempt-paths) |
 | `replicated_storage_faults(config)` | Spread storage damage over a group's failure domains so no record is damaged everywhere. | [Aiming Storage Faults](./33-aimed-faults.md) |
 | `trace_level(level)` | The tracing floor for the subscriber and timeline. `INFO` by default. | [Reproducing](./21-reproducing.md#turning-up-the-logging) |
 | `invariant(i)` | Register an `Invariant`, run after every step. | [Events and Invariants](./17-events-and-invariants.md) |

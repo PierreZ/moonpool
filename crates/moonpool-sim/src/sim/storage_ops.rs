@@ -336,6 +336,30 @@ impl SimWorld {
         self.storage_transition(|inner| ((), inner.storage.wipe_process(ip)));
     }
 
+    /// Install the paths no storage fault may touch, replacing any installed
+    /// before (see [`StorageExemption`](crate::storage::StorageExemption));
+    /// `None` removes it. Draws no randomness.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the simulation lock is poisoned by a prior task panic.
+    #[instrument(level = "debug", skip_all)]
+    pub fn set_storage_exemption(&self, exemption: Option<crate::storage::StorageExemption>) {
+        self.inner.write().storage.set_exemption(exemption);
+    }
+
+    /// Whether `ip`'s file at `path` is exempt from every storage fault
+    /// (see [`StorageExemption`](crate::storage::StorageExemption)). A
+    /// missing file is not. Draws no randomness.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the simulation lock is poisoned by a prior task panic.
+    #[must_use]
+    pub fn is_process_file_exempt(&self, ip: IpAddr, path: &str) -> bool {
+        self.inner.read().storage.owner_file_exempt(ip, path)
+    }
+
     /// Install the eligibility mask consulted before any random fault damages
     /// a sector (see
     /// [`StorageEligibilityMask`](crate::storage::StorageEligibilityMask)).
@@ -547,8 +571,10 @@ impl SimWorld {
     }
 
     /// [`corrupt_process_file_bytes`](Self::corrupt_process_file_bytes),
-    /// asked of the shard gate first: damage that would cost a declared
-    /// shard its `durable` need is not placed (counted as
+    /// asked of the storage exemption and the shard gate first: damage to an
+    /// exempt file (see [`StorageExemption`](crate::storage::StorageExemption))
+    /// is not placed, nor damage that would cost a declared shard its
+    /// `durable` need (counted as
     /// [`Downgrade::DamageRefused`](crate::Downgrade::DamageRefused)).
     /// Returns whether the bytes changed. Draws no randomness.
     ///
@@ -567,6 +593,10 @@ impl SimWorld {
         bytes: std::ops::Range<u64>,
     ) -> Result<bool, StorageError> {
         let mut inner = self.inner.write();
+        if inner.storage.owner_file_exempt(ip, path) {
+            crate::assert_reachable!("storage exemption: scripted damage is refused");
+            return Ok(false);
+        }
         let allowed =
             crate::runner::shard::pure(|| inner.storage.shard_damage_allowed(ip, path, &bytes));
         if !allowed {

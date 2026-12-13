@@ -193,6 +193,16 @@ impl StorageEngine {
             if sim_random::<f64>() >= probability {
                 continue;
             }
+            // The coin is drawn first, so an exemption never shifts the
+            // stream. An entry that is exempt, or a directory that holds an
+            // exempt entry, is kept.
+            if unit
+                .iter()
+                .any(|(owner, path)| self.state.guards_exempt(*owner, path))
+            {
+                assert_reachable!("storage exemption: a directory-entry loss is refused");
+                continue;
+            }
             // The shard gate: a lost entry costs the copy its file holds, so
             // a loss that would break a shard's durable need is not made.
             let paths: Vec<&str> = unit.iter().map(|(_, path)| path.as_str()).collect();

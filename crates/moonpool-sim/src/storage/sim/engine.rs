@@ -256,8 +256,10 @@ impl StorageEngine {
             }
             let file_id = FileId(self.state.next_file_id);
             self.state.next_file_id += 1;
-            let garbage_fill =
-                sim_random::<f64>() < self.state.config_for(owner_ip).garbage_fill_probability;
+            // The coin is drawn first, so an exemption never shifts the stream.
+            let garbage_fill = sim_random::<f64>()
+                < self.state.config_for(owner_ip).garbage_fill_probability
+                && !self.state.exempt(&path);
             if garbage_fill {
                 assert_reachable!("disk: file fills never-written sectors with garbage");
             } else {
@@ -473,6 +475,12 @@ impl StorageEngine {
     /// a sector.
     pub(crate) fn set_eligibility_mask(&mut self, mask: Option<StorageEligibilityMask>) {
         self.state.eligibility.set(mask);
+    }
+
+    /// Install the paths no storage fault may touch (see
+    /// [`StorageExemption`](crate::storage::StorageExemption)).
+    pub(crate) fn set_exemption(&mut self, exemption: Option<crate::storage::StorageExemption>) {
+        self.state.eligibility.set_exemption(exemption);
     }
 
     /// Add one group's replicated fault pattern.
@@ -740,6 +748,14 @@ impl StorageEngine {
             .ok_or_else(|| not_found(path))
     }
 
+    /// Whether no storage fault may touch `owner`'s file at `path` (see
+    /// [`StorageExemption`](crate::storage::StorageExemption)). A missing
+    /// file is not exempt.
+    pub(crate) fn owner_file_exempt(&self, owner: IpAddr, path: &str) -> bool {
+        self.file_id_of(owner, path)
+            .is_ok_and(|file_id| self.file_exempt(file_id))
+    }
+
     /// A copy of the durable image of `owner`'s file at `path`. Reads no
     /// handle, schedules nothing and draws no randomness.
     pub(crate) fn durable_bytes(&self, owner: IpAddr, path: &str) -> Result<Vec<u8>, StorageError> {
@@ -836,7 +852,10 @@ impl StorageEngine {
             return (Err(error), actions);
         }
         let probability = self.state.config_for(owner_ip).sync_failure_probability;
-        if probability > 0.0 && sim_random::<f64>() < probability {
+        if probability > 0.0
+            && sim_random::<f64>() < probability
+            && !self.state.guards_exempt(owner_ip, &directory)
+        {
             assert_reachable!("disk: directory sync failed");
             self.record(&directory, StorageFaultKind::SyncFailure, None);
             actions.fault(SimFaultEvent::StorageSyncFault {
@@ -938,7 +957,8 @@ impl StorageEngine {
         self.ensure_readable(handle_id)?;
         let file_id = self.open_file_id(handle_id)?;
         let owner_ip = self.owner_ip(file_id)?;
-        let len = self.shorten_transfer(owner_ip, len);
+        let exempt = self.file_exempt(file_id);
+        let len = self.shorten_transfer(owner_ip, len, exempt);
         let pending = PendingStorageOp {
             handle_id,
             file_id,
@@ -950,7 +970,7 @@ impl StorageEngine {
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
         };
-        if let Some(actions) = self.roll_disk_failure(owner_ip) {
+        if let Some(actions) = self.roll_disk_failure(owner_ip, exempt) {
             return self.park_operation(pending, actions);
         }
         let queued = self.transfer_latency(owner_ip, len, false, now);
@@ -974,7 +994,8 @@ impl StorageEngine {
         self.ensure_writable(handle_id, "write")?;
         let file_id = self.open_file_id(handle_id)?;
         let owner_ip = self.owner_ip(file_id)?;
-        data.truncate(self.shorten_transfer(owner_ip, data.len()));
+        let exempt = self.file_exempt(file_id);
+        data.truncate(self.shorten_transfer(owner_ip, data.len(), exempt));
         let len = data.len();
         let pending = PendingStorageOp {
             handle_id,
@@ -987,7 +1008,7 @@ impl StorageEngine {
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
         };
-        if let Some(actions) = self.roll_disk_failure(owner_ip) {
+        if let Some(actions) = self.roll_disk_failure(owner_ip, exempt) {
             return self.park_operation(pending, actions);
         }
         let queued = self.transfer_latency(owner_ip, len, true, now);
@@ -1012,6 +1033,7 @@ impl StorageEngine {
         self.set_clock(now);
         let file_id = self.open_file_id(handle_id)?;
         let owner_ip = self.owner_ip(file_id)?;
+        let exempt = self.file_exempt(file_id);
         let (offset, len) = range.unwrap_or((0, 0));
         let pending = PendingStorageOp {
             handle_id,
@@ -1024,7 +1046,7 @@ impl StorageEngine {
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
         };
-        if let Some(actions) = self.roll_disk_failure(owner_ip) {
+        if let Some(actions) = self.roll_disk_failure(owner_ip, exempt) {
             return self.park_operation(pending, actions);
         }
         // A sync pays for the bytes it flushes: the disk is busy writing
@@ -1092,6 +1114,7 @@ impl StorageEngine {
         self.ensure_writable(handle_id, name)?;
         let file_id = self.open_file_id(handle_id)?;
         let owner_ip = self.owner_ip(file_id)?;
+        let exempt = self.file_exempt(file_id);
         let pending = PendingStorageOp {
             handle_id,
             file_id,
@@ -1103,7 +1126,7 @@ impl StorageEngine {
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
         };
-        if let Some(actions) = self.roll_disk_failure(owner_ip) {
+        if let Some(actions) = self.roll_disk_failure(owner_ip, exempt) {
             return self.park_operation(pending, actions);
         }
         let queued = self.transfer_latency(owner_ip, 0, true, now);
@@ -1180,13 +1203,29 @@ impl StorageEngine {
     /// so a configuration with the family off consumes no randomness. A
     /// one-byte transfer is left alone: the only shorter transfer is zero,
     /// which would mean EOF rather than a short read.
-    fn shorten_transfer(&self, owner_ip: IpAddr, len: usize) -> usize {
+    ///
+    /// On an exempt file the draws are made and the transfer stays whole.
+    fn shorten_transfer(&self, owner_ip: IpAddr, len: usize, exempt: bool) -> usize {
         let probability = self.state.config_for(owner_ip).short_transfer_probability;
         if probability <= 0.0 || len <= 1 || sim_random::<f64>() >= probability {
             return len;
         }
+        let shortened = sim_random_range(1..len);
+        if exempt {
+            assert_reachable!("storage exemption: a short transfer is refused");
+            return len;
+        }
         assert_reachable!("disk: transfer moved fewer bytes than requested");
-        sim_random_range(1..len)
+        shortened
+    }
+
+    /// Whether no storage fault may touch the file `file_id` (see
+    /// [`StorageExemption`](crate::storage::StorageExemption)).
+    pub(super) fn file_exempt(&self, file_id: FileId) -> bool {
+        self.state
+            .files
+            .get(&file_id)
+            .is_some_and(|file| self.state.exempt(&file.path))
     }
 
     /// Whether `owner_ip`'s disk is failed, drawing the failure coin first if
@@ -1196,8 +1235,15 @@ impl StorageEngine {
     ///
     /// The coin is drawn only while `disk_failure_probability` is positive, so
     /// a configuration with the family off consumes no randomness here.
-    fn roll_disk_failure(&mut self, owner_ip: IpAddr) -> Option<StorageActions> {
+    ///
+    /// An operation on an exempt file never parks: it is served on a failed
+    /// disk, and a coin it draws that would fail the disk is refused.
+    fn roll_disk_failure(&mut self, owner_ip: IpAddr, exempt: bool) -> Option<StorageActions> {
         if self.state.failed_disks.contains(&owner_ip) {
+            if exempt {
+                assert_reachable!("storage exemption: an operation is served on a failed disk");
+                return None;
+            }
             return Some(StorageActions::default());
         }
         // Floor: one failed disk at a time. The coin never takes a second
@@ -1208,6 +1254,10 @@ impl StorageEngine {
         }
         let probability = self.state.config_for(owner_ip).disk_failure_probability;
         if probability <= 0.0 || sim_random::<f64>() >= probability {
+            return None;
+        }
+        if exempt {
+            assert_reachable!("storage exemption: a disk failure is refused");
             return None;
         }
         // The shard gate: a disk failure that would cost a shard its data
@@ -1645,7 +1695,10 @@ impl StorageEngine {
                 .state
                 .config_for(pending.owner_ip)
                 .dropped_mutation_discard_probability;
-            if probability <= 0.0 || sim_random::<f64>() >= probability {
+            let file_id = pending.file_id;
+            // The coin is drawn first, so an exemption never shifts the stream.
+            if probability <= 0.0 || sim_random::<f64>() >= probability || self.file_exempt(file_id)
+            {
                 assert_reachable!("disk: a dropped mutation still lands");
                 if let Some(pending) = self.state.pending_ops.get_mut(&operation_id) {
                     pending.wait = Wait::Detached;
