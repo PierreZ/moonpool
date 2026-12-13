@@ -106,13 +106,29 @@ After a fault, every set of every shard on the target still keeps at least the c
 
 A fault that the code causes itself is recorded, not judged. A process that crashes itself (`SimContext::crash`, `SimContext::crash_self`) made that decision, so the engine counts it and never refuses it.
 
+## How the Engine Chooses
+
+Attrition does not draw a victim and ask. The engine lists what the rule allows and attrition draws from that list (see [Attrition](09-attrition.md)). For each candidate the engine answers an `Aim`:
+
+| Field | Meaning |
+|---|---|
+| `faulted` | A copy the machine holds is lost already. More faults there cost nothing. |
+| `moving` | The machine holds a copy of a shard in a move. |
+| `cost` | `Free` (no shard loses a copy), `Copy` (a shard loses one and keeps room), `Edge` (a shard loses its last spare copy). |
+
+These set the weights of the draw. Each seed draws how often it aims at the edge and how often it takes a quorum down by reboots (`Engine::quorums` lists the sets that reboots can take below their rule for a while). There is no setting: one seed lives near the limit, another far from it.
+
+A storage fault still rolls at the I/O it lands on, because it needs that I/O. The engine judges that roll, as below.
+
+The replicated fault patterns (`ReplicatedFaults`) still guard the published bytes that are in no shard, which the engine does not see. A wipe that would put such a pattern past its tolerance is left out of the list, like a wipe the rule refuses.
+
 ## What a Refusal Does
 
-A refusal changes the fault. It never stops the run:
+A refusal changes the fault. It never stops the run. Attrition meets few refusals, since it chooses from what the rule allows; scripted faults, hints and storage rolls meet them:
 
 | Fault | When the engine refuses |
 |---|---|
-| Attrition or scripted wipe | It becomes a crash. |
+| Scripted wipe | It becomes a crash. |
 | Crash | It becomes a kill that keeps the page cache: no crash physics, nothing unsynced is lost. |
 | Graceful reboot, kill that keeps the page cache | Never judged: they lose nothing. |
 | Hold-down (`FaultContext::crash`) | It becomes a restart in place. |

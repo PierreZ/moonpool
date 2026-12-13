@@ -300,6 +300,21 @@ impl SimWorld {
         self.inner.read().storage.admit_fault(fault)
     }
 
+    /// What `fault` would strike now, when the rule allows it; counts
+    /// nothing. Draws no randomness.
+    pub(crate) fn aim_fault(
+        &self,
+        fault: &crate::engine::Fault,
+    ) -> Result<crate::engine::Aim, crate::engine::Refusal> {
+        self.inner.read().storage.aim_fault(fault)
+    }
+
+    /// The sets of the shards that a group of reboots can take below their
+    /// rule for a while. Draws no randomness.
+    pub(crate) fn fault_quorums(&self) -> Vec<crate::engine::Quorum> {
+        self.inner.read().storage.fault_quorums()
+    }
+
     /// Whether the fault engine knows `ip` up. Draws no randomness.
     pub(crate) fn fault_machine_up(&self, ip: IpAddr) -> bool {
         self.inner.read().storage.fault_machine_up(ip)

@@ -84,19 +84,24 @@ The injector still makes its usual draws per reboot for kind, delay and victim. 
 
 ## Who May Go Down: the Fault Engine
 
-Attrition draws a victim and a kind. Then it asks the fault engine. The engine knows what each process group holds, because the harness set it with `.faults(..)` and the code declared it with `shard!`. It answers with one rule: after the fault, every shard still keeps the copies its `Keep` needs. [Shards and the Fault Engine](33-aimed-faults.md) has the full model.
+Attrition draws a kind, then the fault engine chooses the victim from what the rule allows. The engine knows what each process group holds, because the harness set it with `.faults(..)` and the code declared it with `shard!`. Its one rule: after the fault, every shard still keeps the copies its `Keep` needs. [Shards and the Fault Engine](33-aimed-faults.md) has the full model.
 
-A refusal does not skip the round. It makes the reboot milder:
+Each round of a `PerProcess` regime goes like this:
 
-- A wipe the engine refuses becomes a crash.
-- A crash the engine refuses becomes a kill that keeps the page cache. The process dies, but nothing unsynced is lost, so no copy tears.
-- A graceful reboot and a kill that keeps the page cache lose nothing. The engine is not asked.
+1. Draw a kind from the regime's weights.
+2. For each live process, find the strongest kind, from the drawn one down, that the rule allows there. A wipe falls back to a crash, a crash to a kill that keeps the page cache. A graceful reboot and a kill that keeps the page cache lose nothing, so they need only a group that takes reboots and a machine that is up.
+3. Draw one process by weight. A process that takes the drawn kind itself weighs four times more, so a wipe finds a target whenever one exists. A process that holds a shard in a move weighs more. A process that already has a lost copy weighs more: faults pile up there for free.
 
-A process whose group leaves out `Kind::Reboot` (`.only(&[..])`) takes no attrition reboot at all.
+So a round is never lost to a refusal. A process whose group leaves out `Kind::Reboot` (`.only(&[..])`) takes no attrition reboot at all.
 
-This is why the old dead-process budget is gone. A wiped process is dead only during its recovery delay. It then restarts, alive but empty, long before the system has rebuilt what it lost. A budget that counts dead processes lets two wipes a few seconds apart erase two of three replicas. A Paxos deployment with three matchmakers lost two of them that way, 6 s apart. The engine counts the empty copy as lost until the code lists that machine again in a `shard!` call, so the second wipe becomes a crash.
+Each seed also draws its own pressure, with no setting:
 
-The engine draws nothing. The kind is drawn as before, then judged, so a seed draws the same values whatever the verdict. A reboot hint from the code (see [hint!](29-hints.md)) goes to the seed's first regime and asks the engine the same way.
+- **Edge rounds.** A share of the rounds (0, 30, 60 or 90 percent) aims at the limit. Such a round takes the regime's strongest kind (a wipe, when the regime has wipes), and a fault that costs a shard a copy weighs more, most of all one that leaves a shard with no room. So some seeds spend much of the run at the limit, and some never go there.
+- **Quorum rounds.** A share of the rounds (0, 5, 15 or 30 percent) takes one shard's quorum down by reboots: it reboots all but `needs - 1` of the machines of one set that are up. A reboot is a pause, not a loss, so the rule allows it while no copy holds unsynced writes. A crash the rule refuses keeps the page cache.
+
+This is why the old dead-process budget is gone. A wiped process is dead only during its recovery delay. It then restarts, alive but empty, long before the system has rebuilt what it lost. A budget that counts dead processes lets two wipes a few seconds apart erase two of three replicas. A Paxos deployment with three matchmakers lost two of them that way, 6 s apart. The engine counts the empty copy as lost until the code lists that machine again in a `shard!` call, so it chooses the second wipe elsewhere, or a crash.
+
+The engine itself draws nothing: the regime gives the draws. A reboot hint from the code (see [hint!](29-hints.md)) goes to the seed's first regime, and the hinting process takes the strongest kind, from the drawn one down, that the rule allows there.
 
 ## One Regime per Entry
 
@@ -135,6 +140,6 @@ Flat IPs cannot express this, so moonpool uses FoundationDB's hierarchy: datacen
 }])
 ```
 
-`PerMachine` picks a machine and reboots **every process on it in the same instant**, as a host kernel panic would. `PerZone` does the same one level up, and `PerDatacenter` takes a region. The fault engine judges each process of the domain, one after the other, and applies each admitted fault before it judges the next. So a machine that holds two copies of one shard is judged as two losses. A process the engine refuses keeps its page cache, or keeps its disk if the refused fault was a wipe. A domain with no live process is never drawn.
+`PerMachine` picks a machine and reboots **every process on it in the same instant**, as a host kernel panic would. `PerZone` does the same one level up, and `PerDatacenter` takes a region. The fault engine judges each process of the domain, one after the other, and applies each admitted fault before it judges the next. So a machine that holds two copies of one shard is judged as two losses. A `PerMachine`, `PerZone` or `PerDatacenter` round still draws the domain first and judges each process: a process the engine refuses keeps its page cache, or keeps its disk if the refused fault was a wipe. A domain with no live process is never drawn.
 
 A machine reboot and a rack power loss look alike but differ in one way: attrition asks the engine, so the declared shards always keep their copies. A fault that takes a **whole group** at once is `Chaos::Outage`, in [Correlated Outages and Self-Crashes](30-outages.md). A scripted sequence ("crash node X, wait for the workload, bring X back") is a custom injector, in [Custom Fault Injectors](31-custom-faults.md).

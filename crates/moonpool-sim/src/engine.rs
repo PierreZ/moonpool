@@ -271,6 +271,44 @@ struct Exposure<'a> {
     breaks: Option<Broken>,
 }
 
+/// What a fault the rule allows would strike, for the weight of a
+/// choice ([`Engine::aim`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Aim {
+    /// The machine already has a fault: a copy of a shard it holds is
+    /// lost. More faults there cost that shard nothing.
+    pub faulted: bool,
+    /// The machine holds a copy of a shard in a move.
+    pub moving: bool,
+    /// What the fault costs the shards on the machine.
+    pub cost: Cost,
+}
+
+/// What a fault costs the shards on its machine ([`Aim::cost`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Cost {
+    /// No shard loses a copy it still had.
+    #[default]
+    Free,
+    /// Some shard loses a copy, and keeps room for more losses.
+    Copy,
+    /// Some shard loses the last copy it could lose: it is left with no
+    /// room.
+    Edge,
+}
+
+/// One set of a shard that a group of reboots can take below its rule
+/// for a while ([`Engine::quorums`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quorum {
+    /// The shard.
+    pub shard: String,
+    /// The machines of the set that are up, in order.
+    pub up: Vec<IpAddr>,
+    /// The copies the set must keep.
+    pub needs: usize,
+}
+
 /// The fault engine: see the [module](self) docs.
 #[derive(Debug, Clone, Default)]
 pub struct Engine {
@@ -559,6 +597,64 @@ impl Engine {
         Ok(())
     }
 
+    /// What `fault` would strike, when the rule allows it (see [`Aim`]).
+    ///
+    /// # Errors
+    ///
+    /// The [`Refusal`] of [`check`](Self::check).
+    pub fn aim(&self, fault: &Fault) -> Result<Aim, Refusal> {
+        let ip = fault.machine();
+        let exposure = self.exposure(ip);
+        self.check_with(fault, &exposure)?;
+        let live = self.live(ip);
+        let mut aim = Aim::default();
+        for exposed in &exposure {
+            aim.faulted |= exposed.lost_now;
+            aim.moving |= self
+                .shards
+                .get(exposed.name)
+                .is_some_and(|shard| shard.next.is_some());
+            let (live_after, copy_after) = effect(fault, exposed.name, live, exposed.copy);
+            if !exposed.lost_now && lost(live_after, copy_after) {
+                let cost = if self.slack(exposed.name) == Some(1) {
+                    Cost::Edge
+                } else {
+                    Cost::Copy
+                };
+                aim.cost = aim.cost.max(cost);
+            }
+        }
+        Ok(aim)
+    }
+
+    /// Every set of every shard that must keep at least one copy, with the
+    /// machines of the set that are up now. Rebooting all but
+    /// `needs - 1` of them takes the set below its rule for a while: a
+    /// reboot is a pause, not a loss, so the rule allows it while no copy
+    /// it strikes holds unsynced writes.
+    #[must_use]
+    pub fn quorums(&self) -> Vec<Quorum> {
+        let mut out = Vec::new();
+        for (name, shard) in &self.shards {
+            for (_, set) in shard.sets() {
+                let needs = shard.keep.needs(set.len());
+                let up: Vec<IpAddr> = set
+                    .iter()
+                    .copied()
+                    .filter(|ip| self.live(*ip) == Live::Up)
+                    .collect();
+                if needs > 0 && up.len() >= needs {
+                    out.push(Quorum {
+                        shard: name.clone(),
+                        up,
+                        needs,
+                    });
+                }
+            }
+        }
+        out
+    }
+
     /// Apply `fault` if the rule allows it.
     ///
     /// # Errors
@@ -716,6 +812,57 @@ mod tests {
 
     fn ip(last: u8) -> IpAddr {
         IpAddr::from([10, 0, 1, last])
+    }
+
+    #[test]
+    fn aim_names_the_edge_a_faulted_machine_and_a_move() {
+        let mut engine = engine(5);
+        engine
+            .declare(
+                "t",
+                Some(Keep::Majority),
+                [ip(1), ip(2), ip(3), ip(4), ip(5)],
+                None,
+            )
+            .expect("rule");
+        let first = engine.aim(&Fault::Wipe(ip(1))).expect("room for two");
+        assert_eq!(first.cost, Cost::Copy, "room 2 to 1 is not yet the edge");
+        engine.apply(&Fault::Wipe(ip(1))).expect("room");
+        let edge = engine.aim(&Fault::Wipe(ip(4))).expect("room for one more");
+        assert_eq!(edge.cost, Cost::Edge, "t goes to room 0");
+        assert!(!edge.faulted);
+        let piled = engine.aim(&Fault::Damage(ip(1), "t".into())).expect("free");
+        assert!(piled.faulted, "the copy on 1 is already lost");
+        assert_eq!(piled.cost, Cost::Free, "a lost copy costs nothing more");
+        engine
+            .declare(
+                "s",
+                Some(Keep::Majority),
+                [ip(2), ip(3)],
+                Some(vec![ip(2), ip(5)]),
+            )
+            .expect("move");
+        assert!(engine.aim(&Fault::Reboot(ip(5))).expect("reboot").moving);
+    }
+
+    #[test]
+    fn quorums_list_the_sets_with_their_machines_up() {
+        let mut engine = engine(3);
+        engine
+            .declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule");
+        engine.apply(&Fault::Reboot(ip(1))).expect("a pause");
+        let quorums = engine.quorums();
+        assert_eq!(
+            quorums,
+            vec![Quorum {
+                shard: "s".into(),
+                up: vec![ip(2), ip(3)],
+                needs: 2,
+            }]
+        );
+        engine.apply(&Fault::Reboot(ip(2))).expect("a pause too");
+        assert!(engine.quorums().is_empty(), "too few up to take down");
     }
 
     fn engine(machines: u8) -> Engine {

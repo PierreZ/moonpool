@@ -1,6 +1,6 @@
 //! The fault engine through the builder and the `shard!` macro: one run
 //! holds a group of each kind, and the attrition draws crashes and wipes
-//! for all of them.
+//! for all of them from what each rule allows.
 //!
 //! - `node` (`Dynamic`): three replicas of shard `orders`, which must keep a
 //!   majority. A replica that boots with no copy on its disk rebuilds it for
@@ -327,5 +327,8 @@ fn each_group_takes_the_faults_its_rule_allows() {
             "{group} took some wipe: {total:?}"
         );
     }
-    assert!(refused_wipes > 0, "the engine refused some wipe");
+    assert_eq!(
+        refused_wipes, 0,
+        "the engine chooses its wipes from what the rule allows: none is refused"
+    );
 }
