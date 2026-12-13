@@ -299,16 +299,18 @@ let focus = FaultFocus::new()
     });
 ```
 
-`Journal::publish_layout(Some(shard))` publishes the same regions to the
-simulator's shard book after every commit, and the batch in flight before
-its writes. `Journal::publish_layout_whole` drops the stripes, for a store
-whose replicas write different records at the same position. A new pair's
-header regions are published before the pair is written, at each roll.
-The simulator lets damage land on bytes no layout names, so a store in a
-shard opens with `Journal::open_published(.., LayoutShard::Whole(shard))`
-(or `LayoutShard::Striped`) and creates with `Journal::create_published`:
-the pair an open starts, and the first pair, are then known before their
-first write. A `publish_layout` after `open` comes too late for that pair.
+`Journal::open_published(.., layout)` and `Journal::create_published` publish
+the same regions to the simulator's shard book in `layout`: after every
+commit, the batch in flight before its writes, each new pair's header
+regions before the pair is created, and at creation the meta file before
+its first write. `LayoutShard::Striped(shard)` makes each position a stripe;
+`LayoutShard::Whole(shard)` drops the stripes, for a store whose replicas
+write different records at the same position. The simulator lets damage
+land on bytes no layout names, so a store in a shard always opens with
+`open_published`: `Journal::publish_layout(Some(..))` after a plain `open`
+comes too late for the pair that open started. Before its scan, an open is
+covered by the layout the previous instance published, which the simulator
+keeps across a crash.
 
 The crash loops in `tests/support/mod.rs` commit random batches, merge and
 scrub with random budgets, cut the writer off mid-commit, mid-merge or

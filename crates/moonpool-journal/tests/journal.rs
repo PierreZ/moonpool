@@ -1856,9 +1856,10 @@ fn damage_read_through_eio_is_seen_again_by_the_next_open() {
     });
 }
 
-/// The simulator's provider, watching that every file pair the journal
-/// creates already has its two header regions published: a simulator may
-/// rot both copies of a header it does not know.
+/// The simulator's provider, watching that every file the journal creates
+/// (the meta file, under its temporary name, and each pair file) already
+/// has its first block published: a simulator may rot both copies of a
+/// structure it does not know.
 #[derive(Clone)]
 struct Watched {
     inner: SimStorageProvider,
@@ -1877,10 +1878,8 @@ impl moonpool_core::LocalStorageProvider for Watched {
     type File = <SimStorageProvider as moonpool_core::LocalStorageProvider>::File;
 
     async fn open(&self, path: &str, options: OpenOptions) -> std::io::Result<Self::File> {
-        let pair_file = std::path::Path::new(path)
-            .extension()
-            .is_some_and(|extension| extension == "data" || extension == "hint");
-        if pair_file && !StorageProvider::exists(&self.inner, path).await? {
+        let journal_file = path.starts_with(&format!("{DIR}/"));
+        if journal_file && !StorageProvider::exists(&self.inner, path).await? {
             let mut seen = self.seen.lock().expect("Mutex poisoned");
             let known = seen
                 .0
@@ -1939,7 +1938,7 @@ async fn create_roll_reopen(sim: &mut SimWorld, watched: &Watched, late: bool) {
     let mut journal = run(sim, move |_| async move {
         let journal = if late {
             let mut journal = Journal::create(provider, DIR, JOURNAL, config(), b"born").await?;
-            journal.publish_layout_whole(Some("s".into()));
+            journal.publish_layout(Some(LayoutShard::Whole("s".into())));
             journal
         } else {
             Journal::create_published(
@@ -1987,7 +1986,7 @@ async fn create_roll_reopen(sim: &mut SimWorld, watched: &Watched, late: bool) {
         };
         let (mut journal, recovery) = opened.expect("a journal is there");
         if late {
-            journal.publish_layout_whole(Some("s".into()));
+            journal.publish_layout(Some(LayoutShard::Whole("s".into())));
         }
         Ok::<_, OpenError>((journal, recovery))
     })
@@ -2015,14 +2014,23 @@ fn every_new_pair_is_published_before_its_first_write() {
         let mut sim = self::sim(11);
         let late = watch(&sim);
         create_roll_reopen(&mut sim, &late, true).await;
+        // Published late: the meta file, the first pair and the pair of the
+        // open were written unknown; the rolls in between were published.
         let unpublished = late.unpublished();
-        assert!(
-            unpublished.iter().any(|path| path.ends_with("1.data")),
-            "a journal published after create wrote its first pair unknown: {unpublished:?}"
-        );
-        assert!(
-            unpublished.len() >= 4,
-            "and the pair of the open: {unpublished:?}"
+        let opened = unpublished
+            .last()
+            .and_then(|path| path.strip_prefix("wal/"))
+            .and_then(|name| name.split('.').next())
+            .expect("the open's pair is the last");
+        assert_eq!(
+            unpublished,
+            vec![
+                "wal/meta.tmp".to_string(),
+                "wal/00000000000000000001.data".to_string(),
+                "wal/00000000000000000001.hint".to_string(),
+                format!("wal/{opened}.data"),
+                format!("wal/{opened}.hint"),
+            ]
         );
     });
 }
