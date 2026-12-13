@@ -502,42 +502,51 @@ impl StorageEngine {
         // the sector is damaged durable bytes, and counts as such.
         //
         // The planted sector comes from the same roll, so a hit draws
-        // nothing more. A sector the page cache holds dirty is read from
-        // memory, never from the medium: it is not planted, and the read
-        // does not fail.
+        // nothing more. The error costs every read of the 4 KiB page that
+        // holds the sector ([`failure_unit`]): the page cache reads whole
+        // pages, and a direct read whole logical blocks, so no read the
+        // program can make reaches the bytes beside the bad sector. The
+        // whole page is unreadable and damaged, and weighed as such. A page
+        // the cache holds dirty is read from memory, never from the medium:
+        // it is not planted, and the read does not fail.
         let eio_roll = sim_random::<f64>();
-        let (targeted, latent) = self
-            .state
-            .files
-            .get(&file_id)
-            .map_or((false, false), |file| {
-                (
-                    file.image.read_fails(sectors.clone()),
-                    file.image.unreadable_in(sectors.clone()),
-                )
-            });
+        let (targeted, latent, file_sectors) =
+            self.state
+                .files
+                .get(&file_id)
+                .map_or((false, false, 0), |file| {
+                    (
+                        file.image.read_fails(sectors.clone()),
+                        file.image.unreadable_in(sectors.clone()),
+                        file.image.sectors(),
+                    )
+                });
         let threshold = if config.read_eio_probability > 0.0 {
+            let pages = failure_unit(sectors.start, file_sectors).start
+                ..failure_unit(sectors.end.saturating_sub(1), file_sectors).end;
             weighted(
                 config.read_eio_probability,
-                self.state.weight_range(owner_ip, path, sectors.clone()),
+                self.state.weight_range(owner_ip, path, pages),
             )
         } else {
             0.0
         };
         let planted = (eio_roll < threshold)
-            .then(|| planted_sector(&sectors, eio_roll / threshold))
-            .filter(|sector| {
+            .then(|| failure_unit(planted_sector(&sectors, eio_roll / threshold), file_sectors))
+            .filter(|page| {
                 self.state
                     .files
                     .get(&file_id)
-                    .is_some_and(|file| !file.image.is_dirty(*sector))
+                    .is_some_and(|file| !page.clone().any(|sector| file.image.is_dirty(sector)))
             });
         let random_hit = planted.is_some();
-        if let Some(sector) = planted {
+        if let Some(page) = planted {
             if let Some(file) = self.state.files.get_mut(&file_id) {
-                file.image.make_unreadable(sector);
+                for sector in page.clone() {
+                    file.image.make_unreadable(sector);
+                }
             }
-            self.mark_damaged(file_id, sector..sector + 1);
+            self.mark_damaged(file_id, page);
         }
         if latent && !targeted && !random_hit {
             assert_reachable!("disk fault: a latent sector error failed a read again");
@@ -699,9 +708,20 @@ impl StorageEngine {
     }
 }
 
-/// The sector of `sectors` that a hit plants unreadable, from where the hit
-/// fell under its threshold (`fraction`, in `0..1`): no extra draw, so an
-/// eligibility mask that blocks a hit never shifts the random stream.
+/// What one latent sector error costs a read: the sectors of the 4 KiB page
+/// that holds `sector`, within a file of `file_sectors` sectors. The page
+/// cache reads a file in whole pages and a direct read moves whole logical
+/// blocks (4 KiB on today's disks, and the sector of the `TigerBeetle` simulator), so no
+/// read a program makes gets the other sectors of the page either.
+fn failure_unit(sector: u64, file_sectors: u64) -> Range<u64> {
+    const PAGE_SECTORS: u64 = 4096 / SECTOR_SIZE as u64;
+    let start = sector / PAGE_SECTORS * PAGE_SECTORS;
+    start..(start + PAGE_SECTORS).min(file_sectors.max(sector + 1))
+}
+
+/// The sector of `sectors` whose page a hit plants unreadable, from where
+/// the hit fell under its threshold (`fraction`, in `0..1`): no extra draw,
+/// so an eligibility mask that blocks a hit never shifts the random stream.
 fn planted_sector(sectors: &Range<u64>, fraction: f64) -> u64 {
     let len = sectors.end - sectors.start;
     #[expect(

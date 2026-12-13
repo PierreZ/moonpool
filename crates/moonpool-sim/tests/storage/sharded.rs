@@ -773,3 +773,75 @@ fn damage_to_part_of_a_sector_spares_its_neighbour_region() {
     assert_eq!(book.clean_copies("s", 0).len(), 2);
     moonpool_sim::shard::clear_sink();
 }
+
+/// A latent read error costs the reads of its whole 4 KiB page: the page
+/// cache and a direct read move whole pages, so the bytes beside the bad
+/// sector are lost to every read the program can make. A read of a page's
+/// first sector, which no region names, takes the structure in its sixth
+/// sector with it: the gate weighs the whole page before it lets the error
+/// land, and counts the copy damaged after.
+#[test]
+fn a_latent_read_error_costs_its_whole_page() {
+    let nodes = ips(3);
+    let mut sim = SimWorld::new_with_seed(7);
+    let book = sim.install_shard_book(ShardFaults::default());
+    moonpool_sim::shard!(
+        "s",
+        current = Replication::tolerates(replicas(&nodes), 1, 1)
+    );
+    let regions = vec![LayoutRegion {
+        path: "registry".to_string(),
+        bytes: 5 * SECTOR..6 * SECTOR,
+        kind: "registry",
+        stripe: None,
+        shard: Some("s".to_string()),
+    }];
+    for ip in &nodes {
+        let regions = regions.clone();
+        local_runtime().block_on(async {
+            run_as(&mut sim, *ip, move |provider| async move {
+                provider.publish_layout(&regions).expect("publish");
+                let file = provider
+                    .open("registry", OpenOptions::create_write().read(true))
+                    .await
+                    .expect("open");
+                file.write_at(0, &vec![0x5A; 16 * SECTOR_SIZE])
+                    .await
+                    .expect("write");
+                file.sync_all().await.expect("sync");
+            })
+            .await;
+        });
+    }
+    let read = |sim: &mut SimWorld, ip: IpAddr, sector: u64| {
+        local_runtime().block_on(async {
+            run_as(sim, ip, move |provider| async move {
+                let file = provider
+                    .open("registry", OpenOptions::read_only())
+                    .await
+                    .expect("open");
+                let mut buf = vec![0; SECTOR_SIZE];
+                file.read_at(sector * SECTOR, &mut buf).await.is_ok()
+            })
+            .await
+        })
+    };
+    sim.set_storage_config(StorageConfiguration {
+        read_eio_probability: 1.0,
+        ..StorageConfiguration::fast_local()
+    });
+    assert!(!read(&mut sim, nodes[0], 0), "the first copy may be lost");
+    assert_eq!(
+        book.clean_copies("s", 0).len(),
+        2,
+        "the error took the structure in its page"
+    );
+    assert!(
+        read(&mut sim, nodes[1], 0),
+        "the second copy cannot be lost: its page is weighed whole"
+    );
+    sim.set_storage_config(StorageConfiguration::fast_local());
+    assert!(!read(&mut sim, nodes[0], 5), "the page stays unreadable");
+    assert!(read(&mut sim, nodes[0], 8), "the next page reads");
+    moonpool_sim::shard::clear_sink();
+}
