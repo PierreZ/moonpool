@@ -708,9 +708,6 @@ impl StorageEngine {
     }
 }
 
-/// The sector of `sectors` whose page a hit plants unreadable, from where the hit
-/// fell under its threshold (`fraction`, in `0..1`): no extra draw, so an
-/// eligibility mask that blocks a hit never shifts the random stream.
 /// What one latent sector error costs a read: the sectors of the 4 KiB page
 /// that holds `sector`, within a file of `file_sectors` sectors. The page
 /// cache reads a file in whole pages and a direct read moves whole logical
@@ -722,6 +719,9 @@ fn failure_unit(sector: u64, file_sectors: u64) -> Range<u64> {
     start..(start + PAGE_SECTORS).min(file_sectors.max(sector + 1))
 }
 
+/// The sector of `sectors` whose page a hit plants unreadable, from where
+/// the hit fell under its threshold (`fraction`, in `0..1`): no extra draw,
+/// so an eligibility mask that blocks a hit never shifts the random stream.
 fn planted_sector(sectors: &Range<u64>, fraction: f64) -> u64 {
     let len = sectors.end - sectors.start;
     #[expect(
