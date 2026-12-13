@@ -8,9 +8,11 @@
 //! seed's first attrition regime. That regime's reboot-kind weights and
 //! recovery delays apply, exactly as for its own timed reboots, so a seed
 //! whose swarm drew the never-reboot regime never reboots on a hint either.
-//! The fault engine judges the reboot as any other (see
-//! [`shard`](super::shard)). Every hint maps to a reboot for now: the one
-//! fault that tests a storage moment and a network moment alike.
+//! The hinting process takes the strongest kind, from the drawn one down,
+//! that the fault engine allows there (see [`shard`](super::shard)): a
+//! wipe, else a crash, else a kill that keeps the page cache. A hint maps
+//! to a reboot kind only: a storage fault needs an I/O to land on, and it
+//! rolls there.
 
 use moonpool_buggify::hint::{Sink, Strike};
 

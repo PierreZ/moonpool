@@ -897,21 +897,99 @@ pub trait FaultInjector: Send + Sync + 'static {
     }
 }
 
-/// Built-in fault injector that randomly reboots server processes.
+/// The pressure one seed puts on its shards, drawn once per run from the
+/// simulation stream: there is no setting.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Pressure {
+    /// How likely a round aims at a fault that leaves a shard no room:
+    /// how much of the run the shards spend at the limit.
+    edge: f64,
+    /// How likely a round takes a quorum of one shard down by reboots.
+    quorum: f64,
+}
+
+impl Pressure {
+    /// The chances a seed draws from: from no pressure to near the limit.
+    const EDGE: [f64; 4] = [0.0, 0.3, 0.6, 0.9];
+    const QUORUM: [f64; 4] = [0.0, 0.05, 0.15, 0.3];
+
+    /// Draw one seed's pressure.
+    fn draw() -> Self {
+        let edge = crate::sim::sim_random_range(0..Self::EDGE.len());
+        let quorum = crate::sim::sim_random_range(0..Self::QUORUM.len());
+        assert_sometimes_each!(
+            "attrition_pressure",
+            [
+                ("edge", i64::try_from(edge).unwrap_or(i64::MAX)),
+                ("quorum", i64::try_from(quorum).unwrap_or(i64::MAX))
+            ]
+        );
+        Self {
+            edge: Self::EDGE[edge],
+            quorum: Self::QUORUM[quorum],
+        }
+    }
+
+    /// Whether this round takes a chance of `probability`. Draws once.
+    fn roll(probability: f64) -> bool {
+        f64::from(crate::sim::sim_random_range(0..10000)) / 10000.0 < probability
+    }
+}
+
+/// The weight of a target the rule allows. In a round that aims at the
+/// edge, a fault that costs a shard a copy weighs more, and one that
+/// leaves a shard no room more still. In another round, a machine that
+/// already has a fault weighs more: faults pile up there for free. A
+/// machine that holds a shard in a move always weighs more.
+fn weight(aim: crate::engine::Aim, at_edge: bool) -> usize {
+    let moving = 2 * usize::from(aim.moving);
+    if at_edge {
+        1 + moving
+            + match aim.cost {
+                crate::engine::Cost::Free => 0,
+                crate::engine::Cost::Copy => 4,
+                crate::engine::Cost::Edge => 20,
+            }
+    } else {
+        1 + moving + 3 * usize::from(aim.faulted)
+    }
+}
+
+/// The weaker kind a reboot falls back to when no target takes `kind`: a
+/// wipe becomes a crash, a crash keeps the page cache. `None` after the
+/// kinds that lose nothing.
+fn weaker(kind: RebootKind) -> Option<RebootKind> {
+    match kind {
+        RebootKind::CrashAndWipe => Some(RebootKind::Crash),
+        RebootKind::Crash => Some(RebootKind::KillKeepCache),
+        RebootKind::Graceful | RebootKind::KillKeepCache => None,
+    }
+}
+
+/// Built-in fault injector that reboots server processes.
 ///
-/// Active only during the chaos phase. The reboot type is chosen by
+/// Active only during the chaos phase. Each round draws a reboot kind by
 /// weighted probability from the [`Attrition`](super::process::Attrition)
-/// config; the fault engine judges each reboot (see
-/// [`shard`](super::shard)): a wipe it refuses becomes a crash, and a crash
-/// it refuses keeps the page cache.
+/// config, then the fault engine (see [`shard`](super::shard)) lists the
+/// targets whose rule allows it, and the round draws one of them: a machine
+/// that already has a fault, holds a shard in a move, or (on a share of
+/// the rounds the seed draws) whose fault leaves a shard no room weighs
+/// more. When no target takes the kind, the round tries the weaker kind
+/// (a wipe becomes a crash, a crash keeps the page cache). On a share of
+/// the rounds the seed draws, the round instead reboots enough machines of
+/// one shard to take its quorum down for a while.
 pub(crate) struct AttritionInjector {
     config: super::process::Attrition,
+    pressure: Option<Pressure>,
 }
 
 impl AttritionInjector {
     /// Create a new attrition injector from the given configuration.
     pub(crate) fn new(config: super::process::Attrition) -> Self {
-        Self { config }
+        Self {
+            config,
+            pressure: None,
+        }
     }
 
     /// Whether this regime reboots at all: a regime whose reboot kinds all
@@ -945,7 +1023,8 @@ impl AttritionInjector {
 
     /// Reboot `ip` at its own [hint](moonpool_buggify::hint), under this
     /// regime: with a kind and delays drawn as for a timed reboot, except
-    /// that a graceful kind becomes [`RebootKind::Crash`]. Returns whether
+    /// that a graceful kind becomes [`RebootKind::Crash`], and the kind
+    /// falls back to a weaker one as far as the rule needs. Returns whether
     /// the reboot was scheduled. The hinting process alone is rebooted,
     /// whatever the regime's failure scope.
     pub(crate) fn reboot_on_hint(&self, ctx: &FaultContext, ip: &str) -> SimulationResult<bool> {
@@ -963,38 +1042,113 @@ impl AttritionInjector {
             }
             kind => kind,
         };
+        let Some(kind) = Self::strongest_allowed(ctx, ip, kind) else {
+            return Ok(false);
+        };
         Self::note_victim(ctx, ip);
         self.reboot(ctx, ip, kind)?;
         Ok(true)
     }
 
-    /// Reboot `ip` with this regime's delays.
-    ///
-    /// A drawn wipe that would put a replicated fault pattern past its
-    /// tolerance, because another domain of the victim's group already
-    /// holds damage, becomes a crash: the wipe would lose the last clean
-    /// copy of a damaged record. Draws nothing.
-    fn reboot(&self, ctx: &FaultContext, ip: &str, kind: RebootKind) -> SimulationResult<()> {
-        let kind = if kind == RebootKind::CrashAndWipe
-            && ip
-                .parse()
-                .is_ok_and(|victim| !ctx.sim.wipe_keeps_tolerance(victim))
+    /// The fault the engine judges for a reboot of `ip` of `kind`, if any:
+    /// a graceful reboot and a kill that keeps the page cache lose nothing
+    /// and are judged only on the group's kinds and the machine being up.
+    fn engine_fault(ip: std::net::IpAddr, kind: RebootKind) -> Option<Fault> {
+        match kind {
+            RebootKind::CrashAndWipe => Some(Fault::Wipe(ip)),
+            RebootKind::Crash => Some(Fault::Reboot(ip)),
+            RebootKind::Graceful | RebootKind::KillKeepCache => None,
+        }
+    }
+
+    /// What a reboot of `ip` of `kind` would strike, if the rule allows it
+    /// now: the group takes reboots, the engine knows the machine up, the
+    /// rule allows the fault, and a wipe keeps every replicated fault
+    /// pattern within its tolerance. Draws nothing, counts nothing.
+    fn aim(ctx: &FaultContext, ip: &str, kind: RebootKind) -> Option<crate::engine::Aim> {
+        let addr: std::net::IpAddr = ip.parse().ok()?;
+        if ctx.is_dead(ip)
+            || !ctx
+                .sim
+                .fault_kind_allowed(addr, crate::engine::Kind::Reboot)
+            || !ctx.sim.fault_machine_up(addr)
         {
-            assert_reachable!("attrition: damage elsewhere downgrades a wipe to a crash");
-            tracing::info!(
-                %ip,
-                "attrition: another domain holds damage, crashing instead of wiping"
-            );
-            RebootKind::Crash
-        } else {
-            kind
-        };
+            return None;
+        }
+        if kind == RebootKind::CrashAndWipe && !ctx.sim.wipe_keeps_tolerance(addr) {
+            return None;
+        }
+        match Self::engine_fault(addr, kind) {
+            Some(fault) => ctx.sim.aim_fault(&fault).ok(),
+            None => Some(crate::engine::Aim::default()),
+        }
+    }
+
+    /// The strongest kind, from `kind` down through the weaker ones, that
+    /// the rule allows on `ip`; `None` when none is.
+    fn strongest_allowed(ctx: &FaultContext, ip: &str, kind: RebootKind) -> Option<RebootKind> {
+        let mut kind = Some(kind);
+        while let Some(this) = kind {
+            if Self::aim(ctx, ip, this).is_some() {
+                return Some(this);
+            }
+            kind = weaker(this);
+        }
+        None
+    }
+
+    /// Reboot `ip` with this regime's delays. The engine judges the reboot
+    /// again and counts it. Draws only the delays.
+    fn reboot(&self, ctx: &FaultContext, ip: &str, kind: RebootKind) -> SimulationResult<()> {
         let (recovery_range, grace_range) = self.delay_ranges();
         ctx.reboot_with_delays(ip, kind, &recovery_range, &grace_range)
     }
 
-    /// Reboot a single random live process.
-    fn inject_process(&self, ctx: &FaultContext) -> SimulationResult<()> {
+    /// Choose a target among `live` for a reboot of `kind`. Each live
+    /// machine offers the strongest kind, from `kind` down through the
+    /// weaker ones, that the rule allows on it; a machine that takes `kind`
+    /// itself weighs four times more, so a wipe finds a target whenever one
+    /// exists, and a machine whose group takes only weaker kinds is still
+    /// reachable. Draws once to choose.
+    fn choose_target(
+        ctx: &FaultContext,
+        live: &[String],
+        kind: RebootKind,
+        at_edge: bool,
+    ) -> Option<(String, RebootKind, crate::engine::Aim)> {
+        let offers: Vec<(&String, RebootKind, crate::engine::Aim, usize)> = live
+            .iter()
+            .filter_map(|ip| {
+                let mut this = Some(kind);
+                while let Some(offer) = this {
+                    if let Some(aim) = Self::aim(ctx, ip, offer) {
+                        let full = if offer == kind { 4 } else { 1 };
+                        return Some((ip, offer, aim, full * weight(aim, at_edge)));
+                    }
+                    this = weaker(offer);
+                }
+                None
+            })
+            .collect();
+        let total: usize = offers.iter().map(|offer| offer.3).sum();
+        if total == 0 {
+            return None;
+        }
+        let mut at = crate::sim::sim_random_range(0..total);
+        for (ip, offer, aim, weight) in offers {
+            if at < weight {
+                if offer != kind {
+                    assert_sometimes_each!("attrition_weaker_kind", [("to", offer as i64)]);
+                }
+                return Some((ip.clone(), offer, aim));
+            }
+            at -= weight;
+        }
+        None
+    }
+
+    /// Reboot one allowed live process, chosen by the engine's weights.
+    fn inject_process(&self, ctx: &FaultContext, pressure: Pressure) -> SimulationResult<()> {
         // Only a live process can be killed: drawing a dead one would schedule
         // a second restart for it.
         let live: Vec<String> = ctx
@@ -1006,15 +1160,70 @@ impl AttritionInjector {
             assert_reachable!("attrition: no live victim");
             return Ok(());
         }
-        let kind = self.choose_kind();
-        let idx = crate::sim::sim_random_range(0..live.len());
-        let ip = &live[idx];
-        assert_sometimes_each!(
-            "attrition_process_targeted",
-            [("process_idx", i64::try_from(idx).unwrap_or(i64::MAX))]
-        );
-        Self::note_victim(ctx, ip);
-        self.reboot(ctx, ip, kind)
+        let at_edge = Pressure::roll(pressure.edge);
+        let mut kind = self.choose_kind();
+        // A round that aims at the edge takes the strongest kind the
+        // regime has: the one that costs a copy.
+        if at_edge && self.config.prob_wipe > 0.0 {
+            kind = RebootKind::CrashAndWipe;
+        }
+        let Some((ip, kind, aim)) = Self::choose_target(ctx, &live, kind, at_edge) else {
+            assert_reachable!("attrition: the rule allows no reboot now");
+            return Ok(());
+        };
+        if aim.faulted {
+            assert_reachable!("attrition: a fault piles up on a machine already faulted");
+        }
+        if aim.moving {
+            assert_reachable!("attrition: a fault strikes a shard in a move");
+        }
+        if at_edge && aim.cost == crate::engine::Cost::Edge {
+            assert_reachable!("attrition: a fault leaves a shard no room");
+        }
+        Self::note_victim(ctx, &ip);
+        self.reboot(ctx, &ip, kind)
+    }
+
+    /// Take one shard's quorum down for a while: reboot all but
+    /// `needs - 1` of the machines of one of its sets that are up. A reboot
+    /// is a pause, so the rule allows it while the copies it strikes hold
+    /// no unsynced writes, and a crash it refuses keeps the page cache.
+    /// Returns whether a quorum was taken. Draws to choose the set and the
+    /// machines.
+    fn take_quorum(&self, ctx: &FaultContext) -> SimulationResult<bool> {
+        let quorums: Vec<crate::engine::Quorum> = ctx
+            .sim
+            .fault_quorums()
+            .into_iter()
+            .map(|mut quorum| {
+                quorum.up.retain(|ip| {
+                    let ip = ip.to_string();
+                    !ctx.is_dead(&ip) && Self::aim(ctx, &ip, RebootKind::KillKeepCache).is_some()
+                });
+                quorum
+            })
+            .filter(|quorum| quorum.up.len() >= quorum.needs)
+            .collect();
+        if quorums.is_empty() {
+            return Ok(false);
+        }
+        let quorum = &quorums[crate::sim::sim_random_range(0..quorums.len())];
+        let mut up = quorum.up.clone();
+        let take = up.len() + 1 - quorum.needs;
+        for _ in 0..take {
+            let ip = up.swap_remove(crate::sim::sim_random_range(0..up.len()));
+            let ip = ip.to_string();
+            Self::note_victim(ctx, &ip);
+            // The regime's own kinds: a graceful-only regime takes its
+            // quorums down gracefully.
+            let drawn = self.choose_kind();
+            let kind =
+                Self::strongest_allowed(ctx, &ip, drawn).unwrap_or(RebootKind::KillKeepCache);
+            self.reboot(ctx, &ip, kind)?;
+        }
+        assert_reachable!("attrition: a quorum goes down by reboots");
+        tracing::info!(shard = %quorum.shard, take, "attrition: taking a quorum down by reboots");
+        Ok(true)
     }
 
     /// Reboot every live process in a random failure domain *together*. A
@@ -1052,6 +1261,11 @@ impl AttritionInjector {
         // One at a time: the engine applies each admitted fault before it
         // judges the next, so the group is judged all together.
         for ip in &ips {
+            // Each process at the strongest kind the rule allows there,
+            // as a process round does.
+            let Some(kind) = Self::strongest_allowed(ctx, ip, kind) else {
+                continue;
+            };
             Self::note_victim(ctx, ip);
             self.reboot(ctx, ip, kind)?;
         }
@@ -1073,6 +1287,7 @@ impl FaultInjector for AttritionInjector {
         if !self.reboots() {
             assert_reachable!("attrition: the never-reboot regime");
         }
+        let pressure = *self.pressure.get_or_insert_with(Pressure::draw);
         while !ctx.chaos_shutdown().is_cancelled() {
             // Random delay between reboot attempts (1-5 seconds).
             let delay = Duration::from_millis(
@@ -1088,8 +1303,16 @@ impl FaultInjector for AttritionInjector {
                 continue;
             }
 
+            // A quorum round reboots processes one by one: a regime with a
+            // correlated scope keeps its own rounds.
+            if self.config.scope == AttritionScope::PerProcess
+                && Pressure::roll(pressure.quorum)
+                && self.take_quorum(ctx)?
+            {
+                continue;
+            }
             match self.config.scope {
-                AttritionScope::PerProcess => self.inject_process(ctx)?,
+                AttritionScope::PerProcess => self.inject_process(ctx, pressure)?,
                 AttritionScope::PerMachine => {
                     let machines = ctx.machine_registry().all_machines();
                     self.inject_domain(ctx, DomainLevel::Machine, &machines)?;

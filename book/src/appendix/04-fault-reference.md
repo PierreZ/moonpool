@@ -114,7 +114,7 @@ A crash (any `RebootKind::Crash`, `CrashAndWipe`, `crash_self`, or a disk crash 
 
 The stripe key comes from `LayoutRegion::stripe` (the journal uses the entry position), so one pattern hits the same position on every replica.
 
-A wiped process that no `shard!` call lists again counts as damage in its domain for every record, so the patterns never damage a second copy while a wiped replica is still empty. An attrition wipe drawn while another domain of the group holds damage becomes a crash. A process still lost at shutdown is recorded as a `replica_still_lost` sim fault.
+A wiped process that no `shard!` call lists again counts as damage in its domain for every record, so the patterns never damage a second copy while a wiped replica is still empty. While another domain of the group holds damage, attrition leaves a wipe of the group out of the faults it chooses from. A process still lost at shutdown is recorded as a `replica_still_lost` sim fault.
 
 ## Process Faults
 

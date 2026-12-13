@@ -28,7 +28,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::state::StorageState;
-use crate::engine::{Fault, Refusal};
+use crate::engine::{Aim, Fault, Quorum, Refusal};
 
 /// For one file: whether damage may land on each shard of its regions.
 #[derive(Debug, Default)]
@@ -163,6 +163,26 @@ impl StorageState {
         if let Some(book) = &self.shards {
             book.refresh(names, &|ip| self.copy_marks(ip));
         }
+    }
+
+    /// What `fault` would strike on the disks as they are now, when the
+    /// rule allows it; counts nothing. With no shard book every fault is
+    /// allowed and strikes nothing the engine protects.
+    pub(crate) fn aim_fault(&self, fault: &Fault) -> Result<Aim, Refusal> {
+        let Some(book) = &self.shards else {
+            return Ok(Aim::default());
+        };
+        let names = book.shards_of(fault.machine());
+        self.refresh_shards(Some(&names));
+        book.aim(fault)
+    }
+
+    /// The sets a group of reboots can take below their rule for a while
+    /// (none with no shard book).
+    pub(crate) fn fault_quorums(&self) -> Vec<Quorum> {
+        self.shards
+            .as_ref()
+            .map_or_else(Vec::new, crate::runner::shard::ShardBook::quorums)
     }
 
     /// Judge `fault` on the disks as they are now, and apply it to the

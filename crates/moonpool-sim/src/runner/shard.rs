@@ -36,7 +36,7 @@ use std::time::Duration;
 use moonpool_buggify::shard::{Declaration, Keep, Replica, Sink};
 
 use crate::chaos::state_handle::StateHandle;
-use crate::engine::{Engine, Fault, Kind, Live, Refusal};
+use crate::engine::{Aim, Engine, Fault, Kind, Live, Quorum, Refusal};
 use crate::providers::ScriptedResolver;
 use crate::sim::WeakSimWorld;
 
@@ -456,6 +456,20 @@ impl ShardBook {
         self.judge(fault)?;
         self.lock().engine.record(fault);
         Ok(())
+    }
+
+    /// What `fault` would strike, when the rule allows it, with no count:
+    /// for the weight of a choice (see [`Engine::aim`]).
+    pub(crate) fn aim(&self, fault: &Fault) -> Result<Aim, Refusal> {
+        let book = self.lock();
+        pure(|| book.engine.aim(fault))
+    }
+
+    /// The sets a group of reboots can take below their rule for a while
+    /// (see [`Engine::quorums`]).
+    pub(crate) fn quorums(&self) -> Vec<Quorum> {
+        let book = self.lock();
+        pure(|| book.engine.quorums())
     }
 
     /// Record a fault the code caused itself: counted, never refused.

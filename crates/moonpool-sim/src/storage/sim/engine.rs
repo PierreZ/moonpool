@@ -528,6 +528,20 @@ impl StorageEngine {
         self.state.wipe_keeps_tolerance(victim)
     }
 
+    /// What `fault` would strike now, when the rule allows it (see
+    /// `StorageState::aim_fault`).
+    pub(crate) fn aim_fault(
+        &self,
+        fault: &crate::engine::Fault,
+    ) -> Result<crate::engine::Aim, crate::engine::Refusal> {
+        self.state.aim_fault(fault)
+    }
+
+    /// The sets a group of reboots can take below their rule for a while.
+    pub(crate) fn fault_quorums(&self) -> Vec<crate::engine::Quorum> {
+        self.state.fault_quorums()
+    }
+
     /// Judge `fault` on the disks as they are now, and apply it to the
     /// fault engine when the rule allows it (see `StorageState::admit_fault`).
     pub(crate) fn admit_fault(

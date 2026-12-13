@@ -182,9 +182,13 @@ and under the simulator in its own `#[test]`.
   reboot, hold-down, wipe and storage fault with one rule: every shard
   keeps the copies its `Keep` needs. Each process group says who gives its
   rule with `.faults(GroupFaults::Random | Static(keep) | Dynamic)`, and
-  `.only(&[Kind::Reboot])` limits the fault kinds it takes. A refused wipe
-  becomes a crash, a refused crash keeps the page cache, and a refused
-  storage fault does not land. Network faults are not judged.
+  `.only(&[Kind::Reboot])` limits the fault kinds it takes. Attrition
+  draws its victims from what the rule allows, with more weight on a
+  machine already faulted, a shard in a move and (on a share of rounds
+  each seed draws) a fault that leaves a shard no room; some rounds take a
+  quorum down by reboots. A refused scripted wipe becomes a crash, a
+  refused crash keeps the page cache, and a refused storage fault does not
+  land. Network faults are not judged.
 - `Chaos::Cpu` and `Chaos::GrayFailure`: a CPU model per process and slow
   but alive machines. Workloads read `SimContext::slowness`.
 - `Chaos::Clocks`: each process boot has its own `now()`, which starts
