@@ -516,8 +516,8 @@ pub struct StorageConfiguration {
     /// Disk Drives*, SIGMETRICS'07). One sector of the read is planted
     /// unreadable: every later read that touches it fails too, across
     /// retries, restarts and crashes, until a write lands on it (the drive
-    /// remaps it). The sector counts as damaged durable bytes, so the shard
-    /// gate and the replicated fault patterns weigh it like rot.
+    /// remaps it). The sector counts as damaged durable bytes, so the fault
+    /// engine prices it like rot.
     pub read_eio_probability: f64,
 
     /// Probability that a write fails outright with an I/O error (0.0 - 1.0).

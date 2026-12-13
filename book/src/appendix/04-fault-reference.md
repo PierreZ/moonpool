@@ -94,26 +94,10 @@ A crash (any `RebootKind::Crash`, `CrashAndWipe`, `crash_self`, or a disk crash 
 | `set_storage_immune(ips)` | `SimWorld` | Machines no storage fault may touch. The runner installs the machines of every group whose `.only(..)` leaves out `Kind::Damage`. |
 | `corrupt_process_file_bytes_gated(ip, path, bytes)` | `SimWorld` | Owner-scoped byte range corruption, asked of the fault engine first. Returns whether the bytes changed. |
 | `install_shard_book(&[IpAddr])` | `SimWorld` | A shard book and fault engine for a hand-driven world. |
-| `set_fault_focus(focus)`, `clear_fault_focus()`, `publish_layout(..)` | `SimWorld` | Weight the random families by byte range or `LayoutRegion`. |
-| `draw_replicated_faults(config, localities)` | `SimWorld` | Draw a `FaultPattern` for a replicated group. |
+| `set_fault_focus(focus)`, `clear_fault_focus()` | `SimWorld` | Weight the random families by byte range. |
 | `take_storage_fault_records()` | `SimWorld` | Drain `StorageFaultRecord { path, kind, .. }` entries. |
 
 `EioTarget` is `Read`, `Write` or `ReadWrite`.
-
-### Replicated fault patterns
-
-`replicated_storage_faults(ReplicatedFaults::new(DomainLevel::Machine).tolerance(1).group("acceptors"))` bounds damage so that a correct replication layer can always repair:
-
-| `FaultPattern` | Damage |
-|----------------|--------|
-| `Minority { domains }` | Only the listed domains, at most `tolerance`. |
-| `Striped { domains, local }` | Stripe `s` may be damaged in the `s mod n`-th domain; the `local` domains anywhere. |
-| `Rolling { domains }` | A window of `tolerance` domains at a time. The window moves once the damage is repaired. |
-| `Spared` | Fewer than two domains: nothing is damaged. |
-
-The stripe key comes from `LayoutRegion::stripe` (the journal uses the entry position), so one pattern hits the same position on every replica.
-
-A wiped process that no `shard!` call lists again counts as damage in its domain for every record, so the patterns never damage a second copy while a wiped replica is still empty. While another domain of the group holds damage, attrition leaves a wipe of the group out of the faults it chooses from. A process still lost at shutdown is recorded as a `replica_still_lost` sim fault.
 
 ## Process Faults
 
@@ -183,7 +167,6 @@ The engine records `SimFaultEvent`s. The runner merges them into the trace under
 | `random_close`, `black_hole`, `bit_flip` | connection faults |
 | `storage_read_fault`, `storage_write_fault`, `storage_sync_fault` | storage I/O faults |
 | `storage_disk_failure`, `storage_crash`, `storage_wipe` | disk and crash |
-| `replica_still_lost` | at shutdown, a wiped process a replicated fault pattern still counts as a lost copy |
 | `storage_crash_sectors` | the fate of each unsynced sector of one file at a crash (read-only) |
 | `chaos_families` | the network and storage families this seed has on, after swarm and masks (read-only, once per seed) |
 

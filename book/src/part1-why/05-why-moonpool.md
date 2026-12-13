@@ -50,7 +50,7 @@ Every feature below has a chapter. This is the map.
 
 **Storage faults.** One `StorageProvider`, one `StorageFile`, `OpenOptions::direct_io` for database-shaped needs and `BlockFile` for block arithmetic. Faults follow TigerBeetle and FoundationDB: corruption, torn and misdirected writes, phantom writes, sync failures, stalls, and the barrier-bounded crash model where every sector written since the last sync resolves on its own. A lost-synced-write oracle fails any run where a sector a sync called durable changes across a crash. See [Storage Faults](../part3-building/11-storage-faults.md).
 
-**Aimed storage faults.** Injection scoped to an owner and a byte range, `LayoutRegion` as a format-neutral map, and `ReplicatedFaults` patterns (`Minority`, `Striped`, `Rolling`) that damage replicas while a clean copy survives somewhere. See [Shards and the Fault Engine](../part3-building/33-aimed-faults.md).
+**Aimed storage faults.** Injection scoped to an owner and a byte range, weighed toward the structures a recovery must read, and judged by one fault engine so that a clean copy of every shard survives somewhere. See [Shards and the Fault Engine](../part3-building/33-aimed-faults.md).
 
 **CPU time and gray failures.** `Chaos::Cpu` charges every poll to the process's one core. `cpu_charge` lets shipped code declare a cost. `Chaos::GrayFailure` keeps a machine alive and slow, and `SimContext::slowness` tells a workload about it. `SystemProvider` exposes the counters your code reads to detect it. See [CPU Time and Gray Failures](../part3-building/26-cpu-and-gray-failure.md).
 

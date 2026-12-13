@@ -63,7 +63,6 @@ impl StorageEngine {
         if len == 0 {
             return Ok(StorageCompletion::Read(Vec::new()));
         }
-        self.state.settle_turns(owner_ip);
         let sectors = sector_range(pending.offset, len);
 
         if self.read_meets_eio((pending.file_id, owner_ip, &path), &config, sectors.clone()) {
@@ -293,9 +292,6 @@ impl StorageEngine {
                 )
             },
         );
-        if let Some(owner) = owner {
-            self.state.settle_turns(owner);
-        }
         let path = path.as_str();
         let weigh_range = |state: &StorageState, sectors: Range<u64>| match owner {
             Some(owner) => state.weight_range(owner, path, sectors),
@@ -410,7 +406,6 @@ impl StorageEngine {
         // A lying sync reports a sector durable while leaving it volatile;
         // the crash oracle later reports what that lie cost.
         self.state.barrier_violation_armed |= config.barrier_violation_probability > 0.0;
-        self.state.settle_turns(owner_ip);
         let weigh = self.state.weigher(owner_ip, &path);
         let Some(file) = self.state.files.get_mut(&pending.file_id) else {
             return Err(StorageError::InvalidFileHandle {
@@ -459,7 +454,6 @@ impl StorageEngine {
             });
         };
         file.image.set_len(new_len);
-        self.state.note_damage_changed();
         Ok(())
     }
 
@@ -490,7 +484,6 @@ impl StorageEngine {
         if let Some(file) = self.state.files.get_mut(&file_id) {
             file.image.allocate(len);
         }
-        self.state.note_damage_changed();
         Ok(())
     }
 
@@ -669,13 +662,7 @@ impl StorageEngine {
         // The fault engine: a failed writeback loses the unsynced bytes as
         // a crash does, a damage of every copy those bytes belong to. It
         // lands only when the rule allows it.
-        let flushable = file.image.flushable_sectors();
-        let size = SECTOR_SIZE as u64;
-        let span = flushable
-            .first()
-            .zip(flushable.last())
-            .map_or(0..0, |(first, last)| first * size..(last + 1) * size);
-        if !self.state.damage_allowed(owner_ip, path, &span) {
+        if !self.state.damage_allowed(owner_ip) {
             assert_reachable!("fault engine: a failed writeback is refused");
             return;
         }
@@ -716,9 +703,7 @@ impl StorageEngine {
         let Some(file) = self.state.files.get_mut(&file_id) else {
             return Err(StorageError::InvalidFileHandle { handle_id });
         };
-        if file.image.write(landed_at, data) {
-            self.state.note_damage_changed();
-        }
+        file.image.write(landed_at, data);
         if landed_at != offset {
             // Both the bytes it clobbered and the ones it missed.
             self.mark_damaged(file_id, sector_range(landed_at, data.len()));

@@ -119,8 +119,6 @@ More controls:
   harness cannot judge, without changing any random draw.
 - `swarm_operations` gives each seed a random subset of the workload's own
   operations (`swarm_op_enabled`).
-- `replicated_storage_faults` spreads disk damage over failure domains, so
-  no replicated record is damaged on every replica.
 - `fault_factory` adds a custom `FaultInjector` for scripted faults.
 - `SimContext::crash_self` lets a process crash itself at an exact point of
   its protocol.

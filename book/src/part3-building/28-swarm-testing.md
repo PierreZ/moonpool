@@ -82,7 +82,6 @@ A mask says which families may strike. A budget says how much damage may stand a
 | `Keep` | `.faults(GroupFaults::..)`, `shard!` | Copies each shard must keep. The fault engine judges every reboot, wipe and storage fault with it. |
 | `max_slow` | `GrayFailure` | Machines slow at the same time. |
 | `probability` | `Outage` | Whether a seed has an outage at all. One outage per run at most. |
-| `tolerance` | `ReplicatedFaults` | Failure domains holding damage to one replicated record at once. |
 
 Budgets keep chaos survivable. A system with replication factor 3 tolerates one lost copy, so its group takes `GroupFaults::Static(Keep::Majority)`. A system that moves data between machines declares each move with `shard!`, and the budget follows the data. The engine draws nothing, so a mask and a rule never fight over the random stream. [Shards and the Fault Engine](33-aimed-faults.md) has the model.
 

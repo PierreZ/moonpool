@@ -24,7 +24,6 @@ Every value on this page is read from the current source. The code wins when the
 | `storage_fault_mask(StorageFaultMask)` | `all()` | Remove storage fault families after the per-seed draw. |
 | `faults(GroupFaults)` | `Random` | Who gives the last group's rule: `Random`, `Static(Keep)` or `Dynamic` (the code, with `shard!`). Panics with no group before it. |
 | `only(&[Kind])` | every kind | The fault kinds (`Reboot`, `Stop`, `Wipe`, `Damage`) the fault engine may use on the last group. Without `Damage`, no storage fault of any family. Panics with no group before it. |
-| `replicated_storage_faults(ReplicatedFaults)` | none | Bound storage damage to a tolerated set of failure domains. |
 | `swarm_operations()` | off | Draw a per-seed subset of each workload's operation alphabet. |
 | `link_latency(LinkLatencyConfig)` | none | Locality-aware link latency. |
 | `tcp_send_window_bytes(usize)` | 64 KiB | Byte window per stream direction. |
@@ -66,7 +65,7 @@ Every random decision is a counted draw on the one simulation stream. The runner
 1. Network profile and storage profile, **before** the reset that starts the RNG count. A replay breakpoint can never land on them.
 2. The world reset.
 3. Swarm operation masks (when enabled).
-4. Attrition, outage, replicated faults, CPU model and gray-failure regimes.
+4. Attrition, outage, CPU model and gray-failure regimes.
 5. The run itself.
 
 Adding a draw anywhere shifts every later seed. That is intended. The same seed must still replay identically.
@@ -261,9 +260,7 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 
 | Type | API |
 |------|-----|
-| `FaultFocus` | `FaultFocus::new().background(w).spot(path, bytes, w).layout(regions, \|r\| w)`. `weight(path, sector)` is the heaviest spot or the background. `SimWorld::set_fault_focus`, `clear_fault_focus`, `SimStorageProvider::focus_faults`. |
-| `LayoutRegion` | `{ path, bytes: Range<u64>, kind: &'static str, stripe: Option<u64>, shard: Option<String> }` from `moonpool_core`. Published with `SimWorld::publish_layout`. A damaged byte in a region whose `shard` names a shard costs that copy. |
-| `ReplicatedFaults` | `ReplicatedFaults::new(DomainLevel).tolerance(n).group("name")`. The pattern per seed is a `FaultPattern`: `Minority { domains }`, `Striped { domains, local }`, `Rolling { .. }`, `Spared`. |
+| `FaultFocus` | `FaultFocus::new().background(w).spot(path, bytes, w)`. `weight(path, sector)` is the heaviest spot or the background. `SimWorld::set_fault_focus`, `clear_fault_focus`, `SimStorageProvider::focus_faults`. |
 
 ## ExplorationConfig
 

@@ -38,7 +38,7 @@ Terms are listed alphabetically. Cross-references are in **bold**. Type and macr
 
 **Fault engine** -- `moonpool_sim::engine::Engine`: the one rule that decides every reboot, hold-down, wipe and storage fault. Network faults are not judged. It knows the machines, the **shards** with their `Keep` rule (`Majority`, `AllBut(n)`, `All`, `AtLeast(n)`, applied to the current set and, during a move, to the next set), and the state of each copy: lost when its machine is stopped (down with no time to come back), has a wipe decided, is empty after a wipe (until a `shard!` call lists it again), is damaged on disk (until the repair), or has a crash decided while it holds unsynced writes. A fault is allowed when every set still keeps what its rule needs. A fault on a copy that is already lost costs nothing. Attrition chooses its victims from what the rule allows (`Engine::aim`), weighted toward a machine already faulted, a shard in a move and, on edge rounds a seed draws, a fault that leaves a shard no room. A refused wipe becomes a crash, a refused crash a kill that keeps the page cache, a refused hold-down a restart in place, and a refused storage fault does not land. A fault the code causes itself is recorded, not judged. It draws no random number. The harness sets each group with **GroupFaults** and `.only(&[Kind])`. `tests/fault_engine.rs` checks it against an oracle that tries every case.
 
-**Fault focus** -- `FaultFocus`: weights per byte range (`spot`) or per `LayoutRegion` (`layout`) plus a background weight that steer the random storage families toward one structure. Installed with `SimWorld::set_fault_focus`.
+**Fault focus** -- `FaultFocus`: weights per byte range (`spot`) plus a background weight that steer the random storage families toward one structure. Installed with `SimWorld::set_fault_focus`.
 
 **Fault injector** -- A custom chaos driver: `FaultInjector { name, inject(&FaultContext) }`, built fresh per run by `fault_factory`. `FaultContext` gives reboots, partitions, byte corruption, slowness and the shared **state handle**.
 
@@ -58,11 +58,10 @@ Terms are listed alphabetically. Cross-references are in **bold**. Type and macr
 
 **Iteration control** -- `IterationControl::FixedCount(n)` or `UntilCoverageStable { plateau_seeds, max_iterations }` (the default, 10 and 1000).
 
-**Journal** -- `moonpool-journal`: a CLSTORE write-ahead log over `StorageProvider`. Positions in any order, a crash told apart from corruption, damage named by position and `Id`, and `Journal::layout` / `Journal::regions` exposing `LayoutRegion`s for aimed faults.
+**Journal** -- `moonpool-journal`: a CLSTORE write-ahead log over `StorageProvider`. Positions in any order, a crash told apart from corruption, damage named by position and `Id`, and `Journal::layout` naming where a position's bytes live, to aim a fault in a test.
 
 **Keep** -- `moonpool_sim::Keep`, the rule of a **shard**: how many copies each set must keep. `Majority` (`n / 2 + 1`), `AllBut(k)`, `All`, `AtLeast(k)` (capped at the set size).
 
-**LayoutRegion** -- `moonpool_core::LayoutRegion { path, bytes, kind, stripe, shard }`: a named byte range of a file. Published with `SimWorld::publish_layout`, consumed by **fault focus** and **replicated fault patterns**.
 
 **Locality** -- The datacenter, zone and machine of a process (`LocalityInfo`), sampled from `LocalityConfig` by `SimulationBuilder::cluster`. Drives `LinkLatencyConfig`, partition strategies and attrition scopes.
 
@@ -82,7 +81,6 @@ Terms are listed alphabetically. Cross-references are in **bold**. Type and macr
 
 **Recovery mode** -- The state after the **chaos window**: `SimWorld::enter_recovery_mode` turns every configuration-driven fault family off and heals held partitions. `buggify_fault_with_prob!` and hints fall silent. The system must recover on its own.
 
-**Replicated fault pattern** -- `ReplicatedFaults::new(level).tolerance(n).group(name)` draws a `FaultPattern` (`Minority`, `Striped`, `Rolling`, `Spared`) that bounds storage damage to what a correct replication layer can repair.
 
 **Run time budget** -- `run_time_budget`, 1 simulated hour by default. A run past it is a stall.
 

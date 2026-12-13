@@ -110,7 +110,7 @@ pub(super) enum TimelineCapture {
 /// |----------|---------|
 /// | The system under test | [`processes`](Self::processes), [`cluster`](Self::cluster), [`tags`](Self::tags) |
 /// | The test driver | [`workload_factory`](Self::workload_factory), [`workloads`](Self::workloads), [`workload`](Self::workload) |
-/// | Chaos | [`enable_chaos`](Self::enable_chaos), [`chaos_duration`](Self::chaos_duration), [`fault_factory`](Self::fault_factory), [`network_fault_mask`](Self::network_fault_mask), [`storage_fault_mask`](Self::storage_fault_mask), [`faults`](Self::faults), [`only`](Self::only), [`replicated_storage_faults`](Self::replicated_storage_faults), [`swarm_operations`](Self::swarm_operations) |
+/// | Chaos | [`enable_chaos`](Self::enable_chaos), [`chaos_duration`](Self::chaos_duration), [`fault_factory`](Self::fault_factory), [`network_fault_mask`](Self::network_fault_mask), [`storage_fault_mask`](Self::storage_fault_mask), [`faults`](Self::faults), [`only`](Self::only), [`swarm_operations`](Self::swarm_operations) |
 /// | Deployment shape | [`link_latency`](Self::link_latency), [`tcp_send_window_bytes`](Self::tcp_send_window_bytes), [`accept_backlog_capacity`](Self::accept_backlog_capacity), [`max_spawns`](Self::max_spawns) |
 /// | Checks and observation | [`invariant`](Self::invariant), [`invariant_fn`](Self::invariant_fn), [`trace_level`](Self::trace_level), [`capture_timeline`](Self::capture_timeline), [`metrics_factory`](Self::metrics_factory), [`metric`](Self::metric), [`check_determinism`](Self::check_determinism) |
 /// | Seeds and stopping | [`until_coverage_stable`](Self::until_coverage_stable), [`set_iterations`](Self::set_iterations), [`set_debug_seeds`](Self::set_debug_seeds), [`replay_timeline`](Self::replay_timeline), [`run_time_budget`](Self::run_time_budget), [`wall_clock_budget`](Self::wall_clock_budget), [`corpus_file`](Self::corpus_file), `enable_exploration` (feature `exploration`) |
@@ -148,8 +148,6 @@ pub struct SimulationBuilder<P: ProviderBundle = SimProviders> {
     pub(super) base_seed: Option<u64>,
     pub(super) network_chaos: Option<ChaosMode>,
     pub(super) storage_chaos: Option<ChaosMode>,
-    /// Replicated storage fault patterns, drawn per seed over the topology.
-    pub(super) replicated_faults: Vec<crate::storage::ReplicatedFaults>,
     /// Deterministic allow-mask applied after each per-seed network profile.
     pub(super) network_fault_mask: crate::NetworkFaultMask,
     /// Storage fault families retained after the storage profile is sampled.
@@ -272,7 +270,6 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             base_seed: None,
             network_chaos: None,
             storage_chaos: None,
-            replicated_faults: Vec::new(),
             network_fault_mask: crate::NetworkFaultMask::all(),
             storage_fault_mask: crate::StorageFaultMask::all(),
             link_latency: None,
@@ -561,61 +558,6 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     pub fn accept_backlog_capacity(mut self, capacity: usize) -> Self {
         assert!(capacity > 0, "accept backlog capacity must be positive");
         self.accept_backlog_capacity = Some(capacity);
-        self
-    }
-
-    /// Spread random storage damage over a process group's failure domains
-    /// so no replicated record is ever damaged everywhere.
-    ///
-    /// Each seed draws a [`FaultPattern`](crate::FaultPattern) over the
-    /// domains at `config`'s level of the [`.cluster()`](Self::cluster)
-    /// topology, among the members of `config`'s
-    /// [group](crate::ReplicatedFaults::group) (every process without one):
-    /// a **minority** (only a few domains take damage), a **stripe
-    /// rotation** (every domain does, each replicated record only in the
-    /// domains its key rotates to), or a **rolling turn** (one domain at a
-    /// time takes damage anywhere, the turn moving on once its disks show
-    /// the damage repaired). Processes describe their disks with
-    /// [`SimStorageProvider::publish_layout`](crate::SimStorageProvider::publish_layout):
-    /// each region's `stripe` is the record's key, shared by every
-    /// replica's copy. A record holds damage in at most `tolerance` domains
-    /// at once, and so does node-local data, by construction.
-    ///
-    /// Call it once per replicated group: each call draws its own pattern
-    /// and runs its own turn. Processes outside every covered group keep
-    /// plain storage chaos.
-    ///
-    /// It shapes the families [`Chaos::Storage`] enables, the same ones a
-    /// [`FaultFocus`](crate::FaultFocus) weighs; it is inert without storage
-    /// chaos. Not covered: disk failure, wipes, and namespace faults (a lost
-    /// unsynced directory entry), which take a whole disk or only unsynced
-    /// state.
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// # use async_trait::async_trait;
-    /// # use moonpool_sim::{Process, SimContext, SimulationResult};
-    /// # struct MyNode;
-    /// # impl MyNode { fn new() -> Self { MyNode } }
-    /// # #[async_trait]
-    /// # impl Process for MyNode {
-    /// #     fn name(&self) -> &str { "node" }
-    /// #     async fn run(&mut self, _ctx: &SimContext) -> SimulationResult<()> { Ok(()) }
-    /// # }
-    /// use moonpool_sim::{
-    ///     Chaos, ChaosMode, DomainLevel, LocalityConfig, ReplicatedFaults, SimulationBuilder,
-    /// };
-    ///
-    /// // Three zones; at most one zone's copy of any record takes damage.
-    /// let _builder = SimulationBuilder::new()
-    ///     .cluster(LocalityConfig::new(1, 3, 1..=2, 1), || Box::new(MyNode::new()))
-    ///     .enable_chaos([Chaos::Storage(ChaosMode::Swarm)])
-    ///     .replicated_storage_faults(ReplicatedFaults::new(DomainLevel::Zone).group("node"));
-    /// ```
-    #[must_use]
-    pub fn replicated_storage_faults(mut self, config: crate::storage::ReplicatedFaults) -> Self {
-        self.replicated_faults.push(config);
         self
     }
 

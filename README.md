@@ -199,9 +199,10 @@ and under the simulator in its own `#[test]`.
 - `Chaos::BuggifyKnobs` moves network and storage knobs to extremes.
 - `SimContext::crash_self` and `SelfCrash`: a process crashes itself, as a
   power loss would.
-- Aimed storage faults: owner-scoped, byte-range targeting through
-  `LayoutRegion` and `FaultFocus`, and `replicated_storage_faults` with
-  minority, striped and rolling patterns that never hit every replica.
+- Aimed storage faults: owner-scoped, byte-range targeting, and
+  `FaultFocus` to weigh the random families toward byte ranges. Damage
+  on a machine costs every shard copy it holds, so the fault engine keeps
+  each shard's `Keep` rule.
 - Full disks: `set_disk_capacity` gives a disk a size (optionally
   amplified), so growth past it fails with `ENOSPC` and a delete or a
   truncate frees space. `SystemSample::space` reports the free bytes

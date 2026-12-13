@@ -1707,25 +1707,8 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
 }
 
 /// Trigger shutdown and let each simulation engine drain its own waiters.
-///
-/// The first trigger also records a `replica_still_lost` fault for each
-/// wiped process a replicated fault pattern still counts as a lost copy, so
-/// code that never declares its rebuilt copies sees that the pattern kept damage in
-/// that domain (or out of the group) since the wipe.
 fn trigger_shutdown<P: ProviderBundle>(sim: &mut SimWorld, env: &IterationEnv<'_, P>) {
     tracing::debug!("Triggering shutdown signal");
-    if !env.shutdown_signal.is_cancelled() {
-        for ip in sim.lost_in_replicated_groups() {
-            tracing::warn!(
-                %ip,
-                "replicated fault patterns: a wiped process is still unhealed at the run's end"
-            );
-            env.obs.record_sim_fault(
-                WorkloadOrchestrator::<P>::sim_now_ms(sim),
-                &SimFaultEvent::ReplicaStillLost { ip: ip.to_string() },
-            );
-        }
-    }
     env.shutdown_signal.cancel();
 
     sim.schedule_event(crate::sim::Event::Shutdown, Duration::from_nanos(1));

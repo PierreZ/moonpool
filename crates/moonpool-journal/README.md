@@ -51,7 +51,7 @@ journal.commit(batch).await?;
 | `JournalConfig` | The size at which a data file rolls (`max_file_size`, bitcask's knob); the step by which the active files grow ahead with zeros (`grow_step`); direct I/O |
 | `Id` / `JournalId` | The caller's 24-byte identity per entry; the journal's own identity |
 | `State` / `Recovery` | What a position holds (`Live`, `Corrupt`); what opening found and repaired |
-| `Journal::layout` / `Journal::regions` / `Layout` | Byte ranges of hint records, entries, metainfo and file headers, for aiming faults |
+| `Journal::layout` / `Layout` / `Region` | The file and byte range of a position's hint record and entry, for diagnostics and for aiming a fault in a test |
 | `Journal::pairs` | The numbers of the file pairs on disk |
 | `OpenError` / `CommitError` / `ReadError` / `Durable` | Operating errors versus evidence of damage (`OpenError::is_evidence`) |
 

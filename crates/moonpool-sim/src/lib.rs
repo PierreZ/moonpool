@@ -219,11 +219,8 @@
 //!   judge, without changing any draw.
 //!   [`swarm_operations`](SimulationBuilder::swarm_operations) does the same
 //!   for the workload's own operations ([`swarm_op_enabled`]).
-//! - **Aimed storage faults.** [`replicated_storage_faults`](SimulationBuilder::replicated_storage_faults)
-//!   spreads damage over failure domains ([`ReplicatedFaults`],
-//!   [`FaultPattern`]) so a replicated record is never damaged everywhere.
-//!   [`FaultFocus`] weighs damage toward byte ranges a process publishes as
-//!   [`LayoutRegion`]s.
+//! - **Aimed storage faults.** [`FaultFocus`] weighs damage toward byte
+//!   ranges of one disk.
 //! - **Custom fault injectors.** [`fault_factory`](SimulationBuilder::fault_factory)
 //!   registers a [`FaultInjector`]. Its [`FaultContext`] can partition, crash,
 //!   restart, corrupt bytes, read the [`durable_bytes`](FaultContext::durable_bytes)
@@ -339,9 +336,9 @@
 
 // Re-export core types for convenience
 pub use moonpool_core::{
-    Detach, DiskCounters, DiskSpace, LayoutRegion, NetworkProvider, OpenOptions, Providers,
-    RandomProvider, Resolver, SimulationError, SimulationResult, StorageFile, StorageProvider,
-    SystemProvider, SystemSample, TaskProvider, TcpListenerTrait, TimeError, TimeProvider,
+    Detach, DiskCounters, DiskSpace, NetworkProvider, OpenOptions, Providers, RandomProvider,
+    Resolver, SimulationError, SimulationResult, StorageFile, StorageProvider, SystemProvider,
+    SystemSample, TaskProvider, TcpListenerTrait, TimeError, TimeProvider,
 };
 // Local (non-`Send`) provider traits: the sim backends implement them too, so
 // code written for a thread-per-core runtime runs under simulation.
@@ -458,10 +455,9 @@ pub use network::{
 
 // Storage exports
 pub use storage::{
-    CrashOutcome, DiskCapacity, EioTarget, FaultFocus, FaultPattern, FileCrashReport, FileImage,
-    ReplicatedFaults, SECTOR_SIZE, SectorBitSet, SectorResolution, SimStorageProvider,
-    StorageConfiguration, StorageError, StorageFault, StorageFaultKind, StorageFaultMask,
-    StorageFaultRecord, WritebackErrorReporting,
+    CrashOutcome, DiskCapacity, EioTarget, FaultFocus, FileCrashReport, FileImage, SECTOR_SIZE,
+    SectorBitSet, SectorResolution, SimStorageProvider, StorageConfiguration, StorageError,
+    StorageFault, StorageFaultKind, StorageFaultMask, StorageFaultRecord, WritebackErrorReporting,
 };
 
 // Provider exports

@@ -1062,9 +1062,8 @@ impl AttritionInjector {
     }
 
     /// What a reboot of `ip` of `kind` would strike, if the rule allows it
-    /// now: the group takes reboots, the engine knows the machine up, the
-    /// rule allows the fault, and a wipe keeps every replicated fault
-    /// pattern within its tolerance. Draws nothing, counts nothing.
+    /// now: the group takes reboots, the engine knows the machine up, and
+    /// the rule allows the fault. Draws nothing, counts nothing.
     fn aim(ctx: &FaultContext, ip: &str, kind: RebootKind) -> Option<crate::engine::Aim> {
         let addr: std::net::IpAddr = ip.parse().ok()?;
         if ctx.is_dead(ip)
@@ -1073,9 +1072,6 @@ impl AttritionInjector {
                 .fault_kind_allowed(addr, crate::engine::Kind::Reboot)
             || !ctx.sim.fault_machine_up(addr)
         {
-            return None;
-        }
-        if kind == RebootKind::CrashAndWipe && !ctx.sim.wipe_keeps_tolerance(addr) {
             return None;
         }
         match Self::engine_fault(addr, kind) {

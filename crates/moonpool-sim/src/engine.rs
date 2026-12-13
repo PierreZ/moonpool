@@ -229,9 +229,6 @@ struct Machine {
     live: Live,
     /// The kinds the machine's group allows; `None` for every kind.
     kinds: Option<BTreeSet<Kind>>,
-    /// A wipe landed, and no declaration listed the machine since: its
-    /// disk holds nothing, whether or not it holds a copy of a shard.
-    wiped: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -241,6 +238,10 @@ struct Shard {
     next: Option<BTreeSet<IpAddr>>,
     /// The state of each copy the engine was told about.
     copies: BTreeMap<IpAddr, Copy>,
+    /// The machines the code listed that the disks were not read for
+    /// since: damage the first read finds there was on the disk before
+    /// the code listed the copy, so the code is its cause.
+    fresh: BTreeSet<IpAddr>,
 }
 
 impl Shard {
@@ -380,25 +381,30 @@ impl Engine {
                 });
             }
         };
-        let copies = self
-            .shards
-            .remove(name)
-            .map_or_else(BTreeMap::new, |shard| shard.copies);
+        let old = self.shards.remove(name);
+        let (copies, mut fresh) = old.as_ref().map_or_else(Default::default, |shard| {
+            (shard.copies.clone(), shard.fresh.clone())
+        });
         let mut shard = Shard {
             keep,
             members: members.into_iter().collect(),
             next: next.map(|next| next.into_iter().collect()),
             copies,
+            fresh: BTreeSet::new(),
         };
         let listed: Vec<IpAddr> = shard
             .sets()
             .flat_map(|(_, set)| set.iter().copied())
             .collect();
+        for ip in &listed {
+            if old.as_ref().is_none_or(|old| !old.holds(*ip)) {
+                fresh.insert(*ip);
+            }
+        }
+        fresh.retain(|ip| listed.contains(ip));
+        shard.fresh = fresh;
         for ip in listed {
             shard.copies.entry(ip).or_default().empty = false;
-            if let Some(machine) = self.machines.get_mut(&ip) {
-                machine.wiped = false;
-            }
         }
         self.shards.insert(name.to_string(), shard);
         Ok(())
@@ -413,6 +419,7 @@ impl Engine {
             && shard.members.insert(ip)
         {
             shard.copies.insert(ip, Copy::default());
+            shard.fresh.insert(ip);
         }
     }
 
@@ -451,18 +458,6 @@ impl Engine {
     #[must_use]
     pub fn holds(&self, ip: IpAddr, shard: &str) -> bool {
         self.shards.get(shard).is_some_and(|shard| shard.holds(ip))
-    }
-
-    /// Whether the machine lost what its disk held: a wipe is decided, or
-    /// a wipe landed and no declaration listed the machine since, or a
-    /// copy it holds is empty after a wipe.
-    #[must_use]
-    pub fn erased(&self, ip: IpAddr) -> bool {
-        self.live(ip) == Live::Wiping
-            || self.machines.get(&ip).is_some_and(|machine| machine.wiped)
-            || self.shards.values().any(|shard| {
-                shard.holds(ip) && shard.copies.get(&ip).is_some_and(|copy| copy.empty)
-            })
     }
 
     /// Whether the machine's copy of the shard is lost now.
@@ -782,7 +777,6 @@ impl Engine {
         self.version += 1;
         let machine = self.machines.entry(ip).or_default();
         let wiped = machine.live == Live::Wiping;
-        machine.wiped |= wiped;
         if machine.live != Live::Stopped {
             machine.live = Live::Down;
         }
@@ -802,9 +796,17 @@ impl Engine {
         self.machines.entry(ip).or_default().live = Live::Up;
     }
 
-    /// The disk shows damage in the machine's copy of the shard.
+    /// The disk shows damage in the machine's copy of the shard. On the
+    /// first read of a copy the code listed, the damage was there before:
+    /// the code listed a damaged copy, and the shard's breach is its own.
     pub fn damaged(&mut self, ip: IpAddr, shard: &str) {
-        if let Some(copy) = self.copy_mut(ip, shard)
+        let name = shard;
+        if let Some(shard) = self.shards.get_mut(name)
+            && shard.fresh.remove(&ip)
+        {
+            self.self_caused.insert(name.to_string());
+        }
+        if let Some(copy) = self.copy_mut(ip, name)
             && !copy.damaged
         {
             copy.damaged = true;
@@ -813,9 +815,13 @@ impl Engine {
     }
 
     /// The disk shows the damage repaired: the damaged sectors were
-    /// rewritten, truncated, deleted or no longer published.
+    /// rewritten, truncated or deleted.
     pub fn repaired(&mut self, ip: IpAddr, shard: &str) {
-        if let Some(copy) = self.copy_mut(ip, shard)
+        let name = shard;
+        if let Some(shard) = self.shards.get_mut(name) {
+            shard.fresh.remove(&ip);
+        }
+        if let Some(copy) = self.copy_mut(ip, name)
             && copy.damaged
         {
             copy.damaged = false;
@@ -952,6 +958,9 @@ mod tests {
         engine
             .declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
             .expect("rule");
+        for m in 1..=3 {
+            engine.repaired(ip(m), "s");
+        }
         engine.damaged(ip(1), "s");
         engine.damaged(ip(2), "s");
         assert_eq!(
@@ -998,21 +1007,6 @@ mod tests {
     }
 
     #[test]
-    fn a_wiped_machine_with_no_copy_stays_erased_until_listed() {
-        let mut e = engine(3);
-        e.apply(&Fault::Wipe(ip(1))).expect("no shard: free");
-        e.crash_landed(ip(1));
-        e.restarted(ip(1));
-        assert!(e.erased(ip(1)), "its disk holds nothing");
-        e.declare("s", Some(Keep::Majority), [ip(2), ip(3)], None)
-            .expect("rule given");
-        assert!(e.erased(ip(1)), "a declaration that does not list it");
-        e.declare("s", None, [ip(1), ip(2), ip(3)], None)
-            .expect("rule kept");
-        assert!(!e.erased(ip(1)), "listed: the code rebuilt it");
-    }
-
-    #[test]
     fn a_group_that_grows_keeps_its_erased_copies() {
         let mut e = engine(4);
         e.declare("g", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
@@ -1021,7 +1015,7 @@ mod tests {
         e.crash_landed(ip(1));
         e.restarted(ip(1));
         e.add_member("g", ip(4));
-        assert!(e.erased(ip(1)), "the wiped copy stays empty");
+        assert!(e.is_lost(ip(1), "g"), "the wiped copy stays empty");
         assert_eq!(e.slack("g"), Some(0), "3 of 4 whole, a majority needs 3");
     }
 
@@ -1169,6 +1163,32 @@ mod tests {
         assert_eq!(e.below_rule().len(), 1);
         e.restarted(ip(1));
         assert_eq!(e.below_rule(), Vec::new());
+    }
+
+    #[test]
+    fn damage_on_a_copy_before_the_code_lists_it_is_the_codes() {
+        let mut e = engine(3);
+        e.declare("s", Some(Keep::All), [ip(1), ip(2)], None)
+            .expect("rule given");
+        e.repaired(ip(1), "s");
+        e.repaired(ip(2), "s");
+        e.declare("s", None, [ip(1), ip(2), ip(3)], None)
+            .expect("rule kept");
+        e.damaged(ip(3), "s");
+        assert_eq!(e.below_rule().len(), 1, "the new copy holds old damage");
+        assert_eq!(
+            e.unexplained_breaches(),
+            Vec::new(),
+            "the code listed a damaged copy"
+        );
+        e.repaired(ip(3), "s");
+        assert_eq!(e.unexplained_breaches(), Vec::new(), "back within its rule");
+        e.damaged(ip(1), "s");
+        assert_eq!(
+            e.unexplained_breaches().len(),
+            1,
+            "damage on a copy read since it was listed is nobody's own"
+        );
     }
 
     #[test]

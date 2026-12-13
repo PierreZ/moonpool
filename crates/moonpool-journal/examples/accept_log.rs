@@ -31,8 +31,8 @@
 use std::error::Error;
 use std::os::unix::fs::FileExt;
 
-use moonpool_core::{LayoutRegion, TokioStorageProvider};
-use moonpool_journal::{Batch, ID_SIZE, Id, Journal, JournalConfig, JournalId, ReadError};
+use moonpool_core::TokioStorageProvider;
+use moonpool_journal::{Batch, ID_SIZE, Id, Journal, JournalConfig, JournalId, ReadError, Region};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -64,7 +64,7 @@ async fn open(dir: &str) -> Result<Journal<TokioStorageProvider>> {
 }
 
 /// Flip the last byte of `region` on disk, behind the journal's back.
-fn rot(region: &LayoutRegion) -> Result<()> {
+fn rot(region: &Region) -> Result<()> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

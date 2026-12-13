@@ -52,11 +52,6 @@
 //!   removes whole families.
 //! - [`FaultFocus`] (through [`SimStorageProvider::focus_faults`]) weighs
 //!   random faults toward byte ranges of one disk.
-//! - [`ReplicatedFaults`] (through
-//!   [`SimulationBuilder::replicated_storage_faults`](crate::SimulationBuilder::replicated_storage_faults))
-//!   spreads damage over failure domains, using the
-//!   [`LayoutRegion`](crate::LayoutRegion)s a process publishes with
-//!   [`SimStorageProvider::publish_layout`].
 //! - [`FaultContext`](crate::FaultContext) lets a custom injector corrupt
 //!   bytes, fail a file with `EIO`, read a file's durable bytes and give a
 //!   disk a [`DiskCapacity`], so it fills up and refuses growth with
@@ -91,9 +86,6 @@ pub mod image;
 /// Storage provider implementation
 pub mod provider;
 
-// Replicated fault patterns: damage spread over failure domains
-pub mod replication;
-
 /// Deterministic storage engine and targeted event types.
 pub mod sim;
 
@@ -127,8 +119,6 @@ pub use faults::{
     StorageFaultKind, StorageFaultRecord,
 };
 pub use image::{FileImage, SectorBitSet};
-
-pub use replication::{FaultPattern, ReplicatedFaults};
 
 // Re-export provider
 pub use provider::SimStorageProvider;

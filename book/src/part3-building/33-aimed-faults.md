@@ -42,7 +42,7 @@ SimulationBuilder::new()
 
 A `Dynamic` group is held with `Keep::All` until the first declaration that names one of its machines: it loses no copy, so no wipe, hold-down or failed disk lands there, while reboots still do. After that, a machine that no declaration names is a spare and takes any fault.
 
-The shard that a group makes has no layout: a machine's copy of it is its whole disk. This is true for a `Static` group's shard, and for the hold of a `Dynamic` group before its first declaration. The copy is damaged while any file on the disk holds a damaged sector, a crash lost a directory entry, or the disk failed. It is dirty while any file holds a write or a directory entry that is not synced. So a storage fault anywhere on that disk is a damage of the copy, and the engine judges it.
+A machine's copy of a shard is its whole disk. This is true for a shard the code declares, for a `Static` group's shard, and for the hold of a `Dynamic` group before its first declaration. The copy is damaged while any file on the disk holds a damaged sector, a crash lost a directory entry, or the disk failed. It is dirty while any file holds a write or a directory entry that is not synced. So a storage fault anywhere on that disk is a damage of the copy, and the engine judges it.
 
 A `Static` group has no code that says a wiped copy is whole again. A wiped machine of a `Static` group stays lost for the rest of the run. More faults on that same machine cost nothing, but the group has one copy less to lose.
 
@@ -93,12 +93,12 @@ A **copy** is what one machine holds for one shard. The engine counts a copy as 
 - its machine is **stopped**: down with no time to come back. A hold-down (`FaultContext::crash`), a self-crash with no restart delay and a retired machine are stops. The copy comes back with the restart.
 - its machine has a **wipe** that is decided and has not landed yet.
 - the copy is **empty**: a wipe landed. It stays lost until a `shard!` call lists the machine again.
-- the copy is **damaged**, as read off the disk. That is a damaged byte in a region the process published for the shard (a `LayoutRegion` whose `shard` names it), a failed disk, or a lost directory entry of a published file. The copy is clean again once the bytes are rewritten, truncated, deleted or no longer published.
-- its machine has a **crash** that is decided and the copy is **dirty**: a published byte of the shard, or the directory entry of a published file, is not synced. The crash may tear it.
+- the copy is **damaged**, as read off the disk: a damaged byte anywhere on the machine's disk, a failed disk, or a lost directory entry. The copy is clean again once the damaged bytes are rewritten, truncated or deleted.
+- its machine has a **crash** that is decided and the copy is **dirty**: a byte or a directory entry on its disk is not synced. The crash may tear it.
 
 A machine that is down with a time to come back keeps its copies. A reboot is a pause, not a loss.
 
-The engine judges whole copies. A `stripe` in a `LayoutRegion` does not make the judgement finer: damage to one record of a copy costs the whole copy. That is conservative, and it is simple to reason about.
+The engine judges whole copies. A copy is the machine's whole disk, so damage to any byte of it costs every shard the machine holds a copy of. That is conservative, and it is simple to reason about. It fails safe: a byte the simulator knows nothing about is never free to break.
 
 ## The Rule
 
@@ -120,8 +120,6 @@ These set the weights of the draw. Each seed draws how often it aims at the edge
 
 A storage fault still rolls at the I/O it lands on, because it needs that I/O. The engine judges that roll, as below.
 
-The replicated fault patterns (`ReplicatedFaults`) still guard the published bytes that are in no shard, which the engine does not see. A wipe that would put such a pattern past its tolerance is left out of the list, like a wipe the rule refuses.
-
 ## What a Refusal Does
 
 A refusal changes the fault. It never stops the run. Attrition meets few refusals, since it chooses from what the rule allows; scripted faults, hints and storage rolls meet them:
@@ -139,7 +137,7 @@ A refusal changes the fault. It never stops the run. Attrition meets few refusal
 
 A machine whose group leaves out `Reboot` takes none of the reboot forms, and a refused hold-down there does nothing. Its disk never fails either, because nothing would replace the disk. A machine the engine knows down (a stop, or a self-crash whose kill has not landed yet) takes no reboot of any form, so no restart brings a stopped machine back. A hold-down of a machine that is down with a time to come back is judged as a stop; a hold-down of a machine already stopped changes nothing.
 
-A wiped machine counts as erased for the replicated fault patterns until a `shard!` call lists it again. A machine of a `Random` group is never listed, so its wipe counts for the rest of the run. A refused storage fault still makes its random draw, so the stream of a seed does not depend on the verdict.
+A refused storage fault still makes its random draw, so the stream of a seed does not depend on the verdict.
 
 ## The Engine's Own Checks
 
@@ -181,45 +179,22 @@ async fn check(&mut self, ctx: &SimContext) -> SimulationResult<()> {
 
 A hand-driven test with no `SimulationBuilder` installs a book on its `SimWorld` with `sim.install_shard_book(&machines)`, where `machines` are the IPs the engine may fault. It returns the `Shards` view. Remove the sink with `moonpool_buggify::shard::clear_sink()` when done.
 
-## A Map the Format Draws
-
-The engine reads damage off the disk through the regions a process publishes. Moonpool keeps its fault coordinates simple: **a file plus a flat sector offset**. It does not know what a slot, a page or a header is. The format does, so the format draws the map.
-
-`LayoutRegion` in `moonpool-core` is plain data: one named byte range of one file.
-
-```rust
-pub struct LayoutRegion {
-    pub path: String,          // as the format opens it
-    pub bytes: Range<u64>,
-    pub kind: &'static str,    // the format's own label: "slot", "header"...
-    pub stripe: Option<u64>,   // the replicated record these bytes hold
-    pub shard: Option<String>, // the shard these bytes are a copy of
-}
-```
-
-`kind` lets a harness weigh kinds differently. `stripe` is the key every replica's copy of a record shares, for the replicated fault patterns below. `shard` ties the bytes to a `shard!` declaration, so a damaged byte there costs that copy. A process publishes with `ctx.storage().publish_layout(&regions)`. On a machine that holds no copy of a group's shard, bytes that no region names take damage freely.
-
-`moonpool-journal` is one such format. `Journal::regions()` returns every region a fault could hit, and `Journal::open_published(.., LayoutShard::Striped(shard))` and `Journal::create_published` publish them in a shard before each write. See [A Crash-Aware Journal](../part5-building-on-top/08-journal.md).
-
 ## Aiming Within the Rule
 
 The engine says whether a fault may land. Two more tools shape where random faults land, and one breaks a byte on purpose.
 
-**A fault focus** gives a weight to byte ranges of a process's files and a background weight to every other sector of that disk:
+**A fault focus** gives a weight to byte ranges of a process's files and a background weight to every other sector of that disk. Moonpool keeps its fault coordinates simple, **a file plus a flat sector offset**, so the format names the ranges it wants hit:
 
 ```rust
-// Inside a process: aim this disk's faults at the journal's live regions.
+// Inside a process: aim this disk's faults at the journal's newest record.
+let layout = journal.layout(position).expect("a live position");
 let focus = FaultFocus::new()
     .background(0.1) // the zeros, barely
-    .layout(&journal.regions(), |region| {
-        if region.kind == Layout::RECORD { 8.0 } else { 4.0 }
-    });
+    .spot(&layout.record.path, layout.record.bytes.clone(), 8.0);
 ctx.storage().focus_faults(focus)?;
 ```
 
 Every family rolled per sector or per operation has its probability multiplied by the weight of the sectors it would hit. A weight of 0 makes a sector immune: a dirty sector of weight 0 falls back to the always-legal old-or-new crash resolution. Coins are rolled before the weight is consulted, so a weight never shifts the random stream. A weight never revives a family the configuration leaves at zero. `spot(path, bytes, weight)` adds one range by hand, and `clear_fault_focus()` removes the focus. A focus survives its process's crash and is cleared by a wipe. A process has one focus: a new one replaces the old, so put a zero spot in the same focus as the other weights, and set it again after a wipe.
-
-**Replicated fault patterns** keep damage to one record inside `tolerance` failure domains at once. `.replicated_storage_faults(ReplicatedFaults::new(DomainLevel::Zone).group("node"))` draws one `FaultPattern` per group and seed: `Minority`, `Striped`, `Rolling` or `Spared` (fewer than two domains). A wiped copy that no `shard!` call lists again counts as damage in its domain for every record. A process still lost that way at the end of the run records a `replica_still_lost` sim fault. Failure domains come from the [`.cluster()`](27-process-groups.md) topology.
 
 **Targeted injection** breaks a byte now. `FaultContext::durable_bytes(ip, path)` reads one replica's durable image with no draw and no simulated time, and `FaultContext::corrupt_bytes(ip, path, bytes)` damages exactly those bytes:
 
@@ -242,7 +217,7 @@ The engine judges this damage too. It is not placed on a machine whose group lea
 | A store that takes no storage fault at all | `.only(&[Kind::Reboot])` on its group |
 | A run-wide family off | `storage_fault_mask` |
 | A sector that must never break | `FaultFocus::spot(path, bytes, 0.0)` |
-| Random faults where recovery has to look | `FaultFocus` with the format's `LayoutRegion`s |
+| Random faults where recovery has to look | `FaultFocus` with the format's byte ranges (`Journal::layout`) |
 | One record on one replica, broken now | `FaultContext::corrupt_bytes` after `durable_bytes` |
 
-All of them compose. The engine judges first, the pattern vetoes, the focus weighs what remains, and a deliberate `SimWorld` injection skips them because the test owns its outcome.
+All of them compose. The engine judges first, the focus weighs what remains, and a deliberate `SimWorld` injection skips them because the test owns its outcome.
