@@ -7,8 +7,8 @@ use std::net::IpAddr;
 
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_journal::{
-    Batch, COPY_FLIP, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, Layout,
-    LayoutShard, Merge, OpenError, ReadError, Recovery, Scrub, ScrubError, State,
+    Batch, COPY_FLIP, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, Merge,
+    OpenError, ReadError, Recovery, Scrub, ScrubError, State,
 };
 use moonpool_sim::{SimStorageProvider, SimWorld, StorageConfiguration, WritebackErrorReporting};
 
@@ -147,10 +147,6 @@ async fn names(sim: &mut SimWorld) -> Vec<String> {
 /// A byte of `position`'s hint record, and a byte of its payload.
 fn spots(journal: &J, position: u64) -> ((String, u64), (String, u64)) {
     let layout = journal.layout(position).expect("a live position");
-    // A double fault on a hint and its entry header costs the whole copy:
-    // the hint counts against it, the entry against its position.
-    assert_eq!(layout.record.stripe, None);
-    assert_eq!(layout.entry.stripe, Some(position));
     (
         (layout.record.path, layout.record.bytes.start + 30),
         (layout.entry.path, layout.entry.bytes.end - 1),
@@ -1852,303 +1848,44 @@ fn damage_read_through_eio_is_seen_again_by_the_next_open() {
     });
 }
 
-/// A journal file created, with the regions published at that time.
-type Created = (String, Vec<moonpool_core::LayoutRegion>);
-
-/// The simulator's provider, watching that every file the journal creates
-/// (the meta file, under its temporary name, and each pair file) already
-/// has its first block published: a simulator may rot both copies of a
-/// structure it does not know.
-#[derive(Clone)]
-struct Watched {
-    inner: SimStorageProvider,
-    /// The regions last published, and every pair file created before its
-    /// header region was among them.
-    seen: std::sync::Arc<std::sync::Mutex<(Vec<moonpool_core::LayoutRegion>, Vec<String>)>>,
-    /// Each journal file created, with the regions published at that time.
-    created: std::sync::Arc<std::sync::Mutex<Vec<Created>>>,
-}
-
-impl Watched {
-    fn new(sim: &SimWorld) -> Self {
-        Self {
-            inner: sim.storage_provider(ip()),
-            seen: std::sync::Arc::default(),
-            created: std::sync::Arc::default(),
-        }
-    }
-
-    fn unpublished(&self) -> Vec<String> {
-        self.seen.lock().expect("Mutex poisoned").1.clone()
-    }
-
-    /// The regions published when `path` was created.
-    fn published_at_creation(&self, path: &str) -> Vec<moonpool_core::LayoutRegion> {
-        self.created
-            .lock()
-            .expect("Mutex poisoned")
-            .iter()
-            .find(|(created, _)| created == path)
-            .map_or_else(Vec::new, |(_, regions)| regions.clone())
-    }
-}
-
-impl moonpool_core::LocalStorageProvider for Watched {
-    type File = <SimStorageProvider as moonpool_core::LocalStorageProvider>::File;
-
-    async fn open(&self, path: &str, options: OpenOptions) -> std::io::Result<Self::File> {
-        let journal_file = path.starts_with(&format!("{DIR}/"));
-        if journal_file && !StorageProvider::exists(&self.inner, path).await? {
-            let mut seen = self.seen.lock().expect("Mutex poisoned");
-            let known = seen
-                .0
-                .iter()
-                .any(|region| region.path == path && region.bytes.start == 0);
-            if !known {
-                seen.1.push(path.to_string());
-            }
-            let published = seen.0.clone();
-            self.created
-                .lock()
-                .expect("Mutex poisoned")
-                .push((path.to_string(), published));
-        }
-        StorageProvider::open(&self.inner, path, options).await
-    }
-
-    async fn exists(&self, path: &str) -> std::io::Result<bool> {
-        StorageProvider::exists(&self.inner, path).await
-    }
-
-    async fn delete(&self, path: &str) -> std::io::Result<()> {
-        StorageProvider::delete(&self.inner, path).await
-    }
-
-    async fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
-        StorageProvider::rename(&self.inner, from, to).await
-    }
-
-    async fn create_dir_all(&self, path: &str) -> std::io::Result<()> {
-        StorageProvider::create_dir_all(&self.inner, path).await
-    }
-
-    async fn list_dir(&self, path: &str) -> std::io::Result<Vec<String>> {
-        StorageProvider::list_dir(&self.inner, path).await
-    }
-
-    async fn sync_dir(&self, path: &str) -> std::io::Result<()> {
-        StorageProvider::sync_dir(&self.inner, path).await
-    }
-
-    fn publish_store_layout(
-        &self,
-        store: &str,
-        regions: impl FnOnce() -> Vec<moonpool_core::LayoutRegion>,
-    ) {
-        let regions = regions();
-        self.seen
-            .lock()
-            .expect("Mutex poisoned")
-            .0
-            .clone_from(&regions);
-        StorageProvider::publish_store_layout(&self.inner, store, || regions);
-    }
-}
-
-/// Create, roll and reopen a journal published from the start, on
-/// `watched`; or published after `create` and after the open when `late`.
-async fn create_roll_reopen(sim: &mut SimWorld, watched: &Watched, late: bool) {
-    let provider = watched.clone();
-    let mut journal = run(sim, move |_| async move {
-        let journal = if late {
-            let mut journal = Journal::create(provider, DIR, JOURNAL, config(), b"born").await?;
-            journal.publish_layout(Some(LayoutShard::Whole("s".into())));
-            journal
-        } else {
-            Journal::create_published(
-                provider,
-                DIR,
-                JOURNAL,
-                config(),
-                b"born",
-                LayoutShard::Whole("s".into()),
-            )
-            .await?
-        };
-        Ok::<_, OpenError>(journal)
-    })
-    .await
-    .expect("create");
-    for version in 1..=40 {
-        let mut batch = Batch::new();
-        batch.put(
-            version,
-            id(version, version),
-            payload(version, version, 3000),
-        );
-        journal = run(sim, move |_| async move {
-            journal.commit(batch).await.map(|()| journal)
-        })
-        .await
-        .expect("commit");
-    }
-    assert!(journal.pairs().len() > 1, "the log rolled");
-    drop(journal);
-    let provider = watched.clone();
-    let (journal, _) = run(sim, move |_| async move {
-        let opened = if late {
-            Journal::open(provider, DIR, JOURNAL, config()).await?
-        } else {
-            Journal::open_published(
-                provider,
-                DIR,
-                JOURNAL,
-                config(),
-                LayoutShard::Whole("s".into()),
-            )
-            .await?
-        };
-        let (mut journal, recovery) = opened.expect("a journal is there");
-        if late {
-            journal.publish_layout(Some(LayoutShard::Whole("s".into())));
-        }
-        Ok::<_, OpenError>((journal, recovery))
-    })
-    .await
-    .expect("reopen");
-    assert!(journal.pairs().len() > 2, "the open started a pair");
-}
-
-/// A journal published from its creation publishes the header regions of
-/// every pair before the pair is written: the first pair, each roll, and
-/// the pair each open starts. Published after `open`, the pair the open
-/// started was written while the simulator did not know its headers.
+/// A record no position names any more stays on disk, and the open still
+/// reads it: thirty puts on eight positions and three clears of 0..2
+/// overwrite or clear the first put at position 1. Damage to both its hint
+/// record and its entry header refuses the open, just as for a live
+/// record.
 #[test]
-fn every_new_pair_is_published_before_its_first_write() {
-    runtime().block_on(async {
-        let mut sim = sim(11);
-        let watched = Watched::new(&sim);
-        create_roll_reopen(&mut sim, &watched, false).await;
-        assert_eq!(watched.unpublished(), Vec::<String>::new());
-
-        let mut sim = self::sim(11);
-        let late = Watched::new(&sim);
-        create_roll_reopen(&mut sim, &late, true).await;
-        // Published late: the meta file, the first pair and the pair of the
-        // open were written unknown; the rolls in between were published.
-        let unpublished = late.unpublished();
-        let opened = unpublished
-            .last()
-            .and_then(|path| path.strip_prefix("wal/"))
-            .and_then(|name| name.split('.').next())
-            .expect("the open's pair is the last");
-        assert_eq!(
-            unpublished,
-            vec![
-                "wal/meta.tmp".to_string(),
-                "wal/00000000000000000001.data".to_string(),
-                "wal/00000000000000000001.hint".to_string(),
-                format!("wal/{opened}.data"),
-                format!("wal/{opened}.hint"),
-            ]
-        );
-    });
-}
-
-/// While an open starts its pair, the last pair is not fenced yet: an open
-/// after a crash there reads its hint file to the end and refuses an
-/// unreadable sector past the last record. That tail stays published
-/// until the new pair's fence lands.
-#[test]
-fn the_unfenced_tail_stays_published_while_the_open_starts_its_pair() {
-    runtime().block_on(async {
-        let mut sim = sim(11);
-        let watched = Watched::new(&sim);
-        create_roll_reopen(&mut sim, &watched, false).await;
-        let mut created = watched
-            .created
-            .lock()
-            .expect("Mutex poisoned")
-            .iter()
-            .map(|(path, _)| path.clone())
-            .filter(|path| {
-                std::path::Path::new(path)
-                    .extension()
-                    .is_some_and(|ext| ext == "hint")
-            })
-            .collect::<Vec<_>>();
-        let opened = created.pop().expect("the open's pair");
-        let last = created.pop().expect("the pair before the open");
-        let published = watched.published_at_creation(&opened);
-        let tail = published
-            .iter()
-            .find(|region| region.path == last && region.kind == Layout::DEAD)
-            .unwrap_or_else(|| panic!("no tail of {last} when {opened} was created"));
-        assert!(tail.bytes.start < tail.bytes.end, "{tail:?}");
-    });
-}
-
-/// Every record no position names any more is published: its hint record
-/// and its entry header, as `Layout::DEAD` with no stripe. Thirty puts on
-/// eight positions and three clears of 0..2 leave six live positions, 24
-/// overwritten or cleared puts and three clear records. A simulator lets
-/// damage land on bytes no region names, and the open refuses a dead
-/// record damaged in both places just as a live one.
-#[test]
-fn every_dead_record_is_published_and_its_double_fault_refuses_the_open() {
+fn a_dead_record_damaged_twice_refuses_the_open() {
     runtime().block_on(async {
         let mut sim = sim(13);
         let mut journal = create(&mut sim).await;
+        let mut first = None;
         for version in 1..=30 {
             journal = put(&mut sim, journal, &[(version % 8, version, 3000)]).await;
+            if version == 1 {
+                first = journal.layout(1);
+            }
             if version % 10 == 0 {
                 let mut batch = Batch::new();
                 batch.clear(0..2);
                 journal = commit(&mut sim, journal, batch).await.expect("clear");
             }
         }
-        drop(journal);
-        let (journal, _) = run(&mut sim, move |provider| async move {
-            Journal::open_published(
-                provider,
-                DIR,
-                JOURNAL,
-                config(),
-                LayoutShard::Whole("s".into()),
-            )
-            .await
-        })
-        .await
-        .expect("reopen")
-        .expect("a journal is there");
-        assert!(journal.pairs().len() > 2, "the log rolled");
+        assert!(journal.pairs().len() > 1, "the log rolled");
         assert_eq!(journal.positions().count(), 6);
-        let dead = journal
-            .regions()
-            .into_iter()
-            .filter(|region| region.kind == Layout::DEAD)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            dead.len(),
-            2 * 27,
-            "a hint record and an entry header each: {dead:?}"
-        );
-        assert!(dead.iter().all(|region| region.stripe.is_none()));
-        // The first dead record: damage both its hint and its entry header.
-        let (hint, entry) = (&dead[0], &dead[1]);
-        let ext = |path: &str| {
-            std::path::Path::new(path)
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map(str::to_owned)
-        };
-        assert_eq!(
-            (ext(&hint.path), ext(&entry.path)),
-            (Some("hint".into()), Some("data".into()))
-        );
         drop(journal);
-        flip(&mut sim, hint.path.clone(), hint.bytes.start + 8).await;
-        flip(&mut sim, entry.path.clone(), entry.bytes.start + 8).await;
+        let first = first.expect("the first put is live after its commit");
+        flip(
+            &mut sim,
+            first.record.path.clone(),
+            first.record.bytes.start + 8,
+        )
+        .await;
+        flip(
+            &mut sim,
+            first.entry.path.clone(),
+            first.entry.bytes.start + 8,
+        )
+        .await;
         let opened = reopen(&mut sim).await;
         assert!(
             matches!(opened, Err(OpenError::DoubleFault { .. })),
@@ -2173,130 +1910,4 @@ where
         tokio::task::yield_now().await;
     }
     handle.await.expect("task panicked")
-}
-
-/// Three replicas of shard `s`, each a journal published `Striped` with
-/// positions 0..4, in a shard that must keep a majority of copies: the world, the replicas and each replica's layouts.
-async fn three_striped_replicas() -> (SimWorld, Vec<IpAddr>, Vec<Vec<Layout>>) {
-    let nodes: Vec<IpAddr> = (1..=3)
-        .map(|at| format!("10.0.1.{at}").parse().expect("ip"))
-        .collect();
-    let mut sim = sim(17);
-    drop(sim.install_shard_book(&nodes));
-    moonpool_sim::shard!(
-        "s",
-        keep = moonpool_sim::Keep::Majority,
-        members = nodes.iter().copied()
-    );
-    let mut layouts = Vec::new();
-    for &node in &nodes {
-        let layout = run_on(&mut sim, node, |provider| async move {
-            let mut journal = Journal::create_published(
-                provider,
-                DIR,
-                JOURNAL,
-                config(),
-                b"born",
-                LayoutShard::Striped("s".into()),
-            )
-            .await
-            .expect("create");
-            let mut batch = Batch::new();
-            for position in 0..4 {
-                batch.put(position, id(position, 1), payload(position, 1, 100));
-            }
-            journal.commit(batch).await?;
-            let layouts = (0..4)
-                .map(|position| journal.layout(position).expect("live"))
-                .collect::<Vec<_>>();
-            Ok::<_, CommitError>(layouts)
-        })
-        .await
-        .expect("create and commit");
-        layouts.push(layout);
-    }
-    (sim, nodes, layouts)
-}
-
-/// One byte at the start of `region`, past its first eight.
-fn byte_of(region: &moonpool_core::LayoutRegion) -> std::ops::Range<u64> {
-    region.bytes.start + 8..region.bytes.start + 9
-}
-
-/// A journal published `Striped` costs its whole copy when one record's
-/// hint and entry header are both damaged: the open refuses it. Three
-/// replicas keep a shard that needs two clean copies of each position.
-/// Once one replica holds that double fault, damage to another position
-/// on a second replica would leave that position one clean copy: the
-/// simulator must refuse it. With the hint striped by its position, the
-/// simulator counted the double fault against that one position and let
-/// the second damage land.
-#[test]
-fn a_double_fault_on_a_striped_record_costs_the_whole_copy() {
-    runtime().block_on(async {
-        let (mut sim, nodes, layouts) = three_striped_replicas().await;
-        let first = sim.storage_provider(nodes[0]);
-        let second = sim.storage_provider(nodes[1]);
-        let zero = &layouts[0][0];
-        assert!(
-            first
-                .corrupt_bytes(&zero.record.path, byte_of(&zero.record))
-                .expect("corrupt")
-        );
-        assert!(
-            first
-                .corrupt_bytes(&zero.entry.path, byte_of(&zero.entry))
-                .expect("corrupt")
-        );
-        let one = &layouts[1][1];
-        assert!(
-            !second
-                .corrupt_bytes(&one.entry.path, byte_of(&one.entry))
-                .expect("corrupt"),
-            "the first copy is lost whole: position 1 has two clean copies left and cannot lose one"
-        );
-        let opened = run_on(&mut sim, nodes[0], |provider| async move {
-            Journal::open(provider, DIR, JOURNAL, config()).await
-        })
-        .await;
-        assert!(
-            matches!(opened, Err(OpenError::DoubleFault { .. })),
-            "the first copy is refused whole: {:?}",
-            opened.map(|found| found.map(|(_, recovery)| recovery))
-        );
-        moonpool_sim::shard::clear_sink();
-    });
-}
-
-/// The same faults in the other order: damage to position 1 on the second
-/// replica first. The simulator judges whole copies, so the second copy
-/// is lost already and the first copy can take no damage at all, at any
-/// position: the shard must keep a majority.
-#[test]
-fn damage_on_a_second_copy_is_refused_when_one_copy_is_lost() {
-    runtime().block_on(async {
-        let (sim, nodes, layouts) = three_striped_replicas().await;
-        let first = sim.storage_provider(nodes[0]);
-        let second = sim.storage_provider(nodes[1]);
-        let one = &layouts[1][1];
-        assert!(
-            second
-                .corrupt_bytes(&one.entry.path, byte_of(&one.entry))
-                .expect("corrupt")
-        );
-        let zero = &layouts[0][0];
-        assert!(
-            !first
-                .corrupt_bytes(&zero.entry.path, byte_of(&zero.entry))
-                .expect("corrupt"),
-            "the second copy is lost: the first must stay whole"
-        );
-        assert!(
-            !first
-                .corrupt_bytes(&zero.record.path, byte_of(&zero.record))
-                .expect("corrupt"),
-            "the second copy is lost: the first must stay whole"
-        );
-        moonpool_sim::shard::clear_sink();
-    });
 }

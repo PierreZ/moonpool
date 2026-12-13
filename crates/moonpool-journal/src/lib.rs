@@ -89,13 +89,9 @@
 //!   the evidence variants of [`OpenError`] ([`OpenError::is_evidence`])
 //!   report damage with the identity of the lost entry. [`Recovery`] lists
 //!   what opening found and repaired.
-//! - **Fault aiming.** [`Journal::layout`] and [`Journal::regions`] return
-//!   the byte ranges of each hint record, entry, metainfo copy and file
-//!   header as [`LayoutRegion`](moonpool_core::LayoutRegion) values. A
-//!   simulation uses them to aim storage faults at one structure. An
-//!   entry's stripe key is its position, so the simulator counts damage to
-//!   it against that position on each replica; hint records, headers and
-//!   metainfo have none, because damage there can cost the whole copy.
+//! - **Fault aiming.** [`Journal::layout`] gives the file and the byte
+//!   range of a position's hint record and entry. A test uses them to aim
+//!   a storage fault at one structure.
 //! - **Durable writes, no copy.** Each file is written with one
 //!   [`write_at_durable`](moonpool_core::StorageFile::write_at_durable)
 //!   (`pwritev2(RWF_DSYNC)` on Linux), from block-aligned
@@ -285,6 +281,6 @@ pub use batch::Batch;
 pub use error::{CommitError, Durable, OpenError, ReadError};
 pub use format::{BLOCK, ID_SIZE, Id, MAX_BATCH_RECORDS, META_MAX, RECORD_SIZE};
 pub use journal::{
-    COPY_FLIP, Entry, Journal, JournalConfig, JournalId, Layout, LayoutShard, Merge, Recovery,
-    Scrub, ScrubError, State,
+    COPY_FLIP, Entry, Journal, JournalConfig, JournalId, Layout, Merge, Recovery, Region, Scrub,
+    ScrubError, State,
 };

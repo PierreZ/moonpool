@@ -44,7 +44,7 @@ use std::time::Instant;
 use clap::Parser;
 use hdrhistogram::Histogram;
 use moonpool_core::{
-    AlignedBuf, IoConstraints, LayoutRegion, LocalStorageFile, LocalStorageProvider, OpenOptions,
+    AlignedBuf, IoConstraints, LocalStorageFile, LocalStorageProvider, OpenOptions,
     TokioStorageProvider,
 };
 use moonpool_journal::{Batch, ID_SIZE, Journal, JournalConfig, JournalId};
@@ -211,10 +211,6 @@ impl LocalStorageProvider for Counted {
     async fn sync_dir(&self, path: &str) -> io::Result<()> {
         self.counter.add(|c| c.dir_syncs += 1);
         self.inner.sync_dir(path).await
-    }
-
-    fn publish_store_layout(&self, store: &str, regions: impl FnOnce() -> Vec<LayoutRegion>) {
-        self.inner.publish_store_layout(store, regions);
     }
 }
 

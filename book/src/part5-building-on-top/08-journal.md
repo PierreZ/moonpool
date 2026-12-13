@@ -286,41 +286,23 @@ poisons the journal, as a failed commit does.
 
 The integration tests in `tests/journal.rs` run on `SimWorld` storage with
 `StorageConfiguration::fast_local()`. One test per row of the recovery table
-aims a bit flip with `Journal::layout(position)`, which returns the hint
-record and the entry as two `LayoutRegion`s. The entry carries the position
-as its `stripe`; the hint record carries none, because the open refuses a
-record whose hint and entry header are both damaged, which costs the whole
-copy. `Journal::regions()` lists every region a fault could hit, so a
-harness aims faults by kind without knowing the format:
+aims a bit flip with `Journal::layout(position)`, which returns the file and
+the byte range of the position's hint record and of its entry, as two
+`Region`s (`path`, `bytes`). A harness can also weight random storage faults
+toward one structure with a `FaultFocus` spot:
 
 ```rust,ignore
+let layout = journal.layout(position).expect("a live position");
 let focus = FaultFocus::new()
     .background(0.1)
-    .layout(&journal.regions(), |region| {
-        if region.kind == Layout::RECORD { 8.0 } else { 4.0 }
-    });
+    .spot(&layout.record.path, layout.record.bytes.clone(), 8.0)
+    .spot(&layout.entry.path, layout.entry.bytes.clone(), 4.0);
 ```
 
-`Journal::open_published(.., layout)` and `Journal::create_published` publish
-the same regions to the simulator's shard book in `layout`: after every
-commit, the batch in flight before its writes, each new pair's header
-regions before the pair is created, and at creation the meta file before
-its first write. `LayoutShard::Striped(shard)` makes each position's entry a stripe;
-`LayoutShard::Whole(shard)` drops the stripes, for a store whose replicas
-write different records at the same position. The simulator lets damage
-land on bytes no layout names, so a store in a shard always opens with
-`open_published`: `Journal::publish_layout(Some(..))` after a plain `open`
-comes too late for the pair that open started. Before its scan, an open is
-covered by the layout the previous instance published, which the simulator
-keeps across a crash. What the open reads besides the live positions is
-published as `Layout::DEAD` with no stripe: the hint record and entry header
-of each record no position names any more (an overwritten put, a clear, a
-put below the floor), kept until merge deletes its pair, and the active hint
-file past its last record (during an open, the last pair's, until the new
-pair fences it). Only a journal that publishes its layout keeps the dead
-records in memory. The open refuses a record whose hint and entry
-header are both damaged, live or not. A batch that a failed commit may have
-left durable stays published until the next open.
+The open refuses a record whose hint and entry header are both damaged,
+live or not: a record that no position names any more (an overwritten put,
+a clear, a put below the floor) stays on disk until merge deletes its pair,
+and the open still reads it.
 
 The crash loops in `tests/support/mod.rs` commit random batches, merge and
 scrub with random budgets, cut the writer off mid-commit, mid-merge or
