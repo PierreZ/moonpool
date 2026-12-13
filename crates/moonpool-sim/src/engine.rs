@@ -229,9 +229,6 @@ struct Machine {
     live: Live,
     /// The kinds the machine's group allows; `None` for every kind.
     kinds: Option<BTreeSet<Kind>>,
-    /// A wipe landed, and no declaration listed the machine since: its
-    /// disk holds nothing, whether or not it holds a copy of a shard.
-    wiped: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -408,9 +405,6 @@ impl Engine {
         shard.fresh = fresh;
         for ip in listed {
             shard.copies.entry(ip).or_default().empty = false;
-            if let Some(machine) = self.machines.get_mut(&ip) {
-                machine.wiped = false;
-            }
         }
         self.shards.insert(name.to_string(), shard);
         Ok(())
@@ -464,18 +458,6 @@ impl Engine {
     #[must_use]
     pub fn holds(&self, ip: IpAddr, shard: &str) -> bool {
         self.shards.get(shard).is_some_and(|shard| shard.holds(ip))
-    }
-
-    /// Whether the machine lost what its disk held: a wipe is decided, or
-    /// a wipe landed and no declaration listed the machine since, or a
-    /// copy it holds is empty after a wipe.
-    #[must_use]
-    pub fn erased(&self, ip: IpAddr) -> bool {
-        self.live(ip) == Live::Wiping
-            || self.machines.get(&ip).is_some_and(|machine| machine.wiped)
-            || self.shards.values().any(|shard| {
-                shard.holds(ip) && shard.copies.get(&ip).is_some_and(|copy| copy.empty)
-            })
     }
 
     /// Whether the machine's copy of the shard is lost now.
@@ -795,7 +777,6 @@ impl Engine {
         self.version += 1;
         let machine = self.machines.entry(ip).or_default();
         let wiped = machine.live == Live::Wiping;
-        machine.wiped |= wiped;
         if machine.live != Live::Stopped {
             machine.live = Live::Down;
         }
@@ -1026,21 +1007,6 @@ mod tests {
     }
 
     #[test]
-    fn a_wiped_machine_with_no_copy_stays_erased_until_listed() {
-        let mut e = engine(3);
-        e.apply(&Fault::Wipe(ip(1))).expect("no shard: free");
-        e.crash_landed(ip(1));
-        e.restarted(ip(1));
-        assert!(e.erased(ip(1)), "its disk holds nothing");
-        e.declare("s", Some(Keep::Majority), [ip(2), ip(3)], None)
-            .expect("rule given");
-        assert!(e.erased(ip(1)), "a declaration that does not list it");
-        e.declare("s", None, [ip(1), ip(2), ip(3)], None)
-            .expect("rule kept");
-        assert!(!e.erased(ip(1)), "listed: the code rebuilt it");
-    }
-
-    #[test]
     fn a_group_that_grows_keeps_its_erased_copies() {
         let mut e = engine(4);
         e.declare("g", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
@@ -1049,7 +1015,7 @@ mod tests {
         e.crash_landed(ip(1));
         e.restarted(ip(1));
         e.add_member("g", ip(4));
-        assert!(e.erased(ip(1)), "the wiped copy stays empty");
+        assert!(e.is_lost(ip(1), "g"), "the wiped copy stays empty");
         assert_eq!(e.slack("g"), Some(0), "3 of 4 whole, a majority needs 3");
     }
 
