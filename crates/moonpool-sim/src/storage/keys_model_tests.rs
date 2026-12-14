@@ -280,29 +280,50 @@ fn run(seed: u64) {
     }
 }
 
-/// Four tests of eight seeds each, so they run side by side.
+/// Eight tests of four seeds each, so they run side by side and each one
+/// stays well inside the test time limit on a slow runner.
 fn run_seeds(first: u64) {
-    for seed in first..first + 8 {
+    for seed in first..first + 4 {
         run(seed);
     }
 }
 
 #[test]
-fn the_keys_follow_the_bytes_seeds_0_to_7() {
+fn the_keys_follow_the_bytes_seeds_0_to_3() {
     run_seeds(0);
 }
 
 #[test]
-fn the_keys_follow_the_bytes_seeds_8_to_15() {
+fn the_keys_follow_the_bytes_seeds_4_to_7() {
+    run_seeds(4);
+}
+
+#[test]
+fn the_keys_follow_the_bytes_seeds_8_to_11() {
     run_seeds(8);
 }
 
 #[test]
-fn the_keys_follow_the_bytes_seeds_16_to_23() {
+fn the_keys_follow_the_bytes_seeds_12_to_15() {
+    run_seeds(12);
+}
+
+#[test]
+fn the_keys_follow_the_bytes_seeds_16_to_19() {
     run_seeds(16);
 }
 
 #[test]
-fn the_keys_follow_the_bytes_seeds_24_to_31() {
+fn the_keys_follow_the_bytes_seeds_20_to_23() {
+    run_seeds(20);
+}
+
+#[test]
+fn the_keys_follow_the_bytes_seeds_24_to_27() {
     run_seeds(24);
+}
+
+#[test]
+fn the_keys_follow_the_bytes_seeds_28_to_31() {
+    run_seeds(28);
 }
