@@ -296,9 +296,11 @@ and under the simulator in its own `#[test]`.
   owned `AlignedBuf` to the kernel and back, where the borrowed form copies
   through a bounce buffer. `BlockFile` adds block addressing, and `FileCursor`
   adds sequential reads and writes: a file has no stream I/O of its own.
-- `moonpool-journal`: a position-keyed CLSTORE journal laid out like
-  bitcask (data and hint file pairs, a keydir in memory) that tells a crash
-  from corruption and names the damaged entry. Positions in any order, a
+- `moonpool-journal`: a CLSTORE journal laid out like bitcask (data and
+  hint file pairs, a keydir in memory) that tells a crash from corruption
+  and names the damaged entry. Keyed by `u64` positions or by bytes (a
+  key-value store, keys up to 4 KiB), with a caller-given `u64` stamp on
+  every write (a time, a logical clock, a versionstamp). Keys in any order, a
   batch whole or absent after a crash, two durable writes per commit
   (entries, then hint records), `Journal::peek_meta`, two faults on a
   witnessed batch or a metainfo that lost an update refused as evidence,
@@ -364,7 +366,7 @@ specification.
 | `moonpool-rpc` | Typed dynamic-endpoint RPC | yes |
 | `moonpool-rpc-derive` | `#[service]` interface generation | yes |
 | `moonpool-rpc-sim` | RPC simulation campaigns and oracles | no |
-| `moonpool-journal` | CLSTORE journal: crash vs. corruption | yes |
+| `moonpool-journal` | CLSTORE journal and key-value store: crash vs. corruption | yes |
 | `moonpool-walk` | Seeded random walk over sans-I/O state machines; no simulator | yes |
 
 ## Using in production

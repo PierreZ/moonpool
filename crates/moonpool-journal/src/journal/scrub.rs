@@ -9,7 +9,8 @@
 //! - a metainfo copy and the other copy (both rewritten from the value the
 //!   open holds, so even two damaged copies are repaired);
 //! - a file header copy, in the data file and in the hint file;
-//! - a hint record and its entry's header, which repeats its identity.
+//! - a hint record and its entry's header, which repeats its identity;
+//! - a key in the key area and the key after its entry's header.
 //!
 //! An entry has no twin on this node: a damaged live entry is reported, for
 //! the caller to fetch from a peer.
@@ -19,13 +20,19 @@
 
 use moonpool_core::{BlockFile, LocalStorageFile, LocalStorageProvider};
 
+use std::collections::BTreeSet;
+
 use super::Journal;
 use crate::format::{
-    BLOCK, BLOCK_U64, FileHeader, Id, Kind, RECORDS_PER_BLOCK, align_up, entry_footprint, usize_of,
+    BLOCK, BLOCK_U64, FileHeader, Id, Kind, RECORDS_PER_BLOCK, align_up, key_area_len, slot_blocks,
+    usize_of,
 };
-use crate::io::{block_buf, read_bytes, read_from_device, write_blocks_durable};
+use crate::io::{block_buf, blocks_held, read_bytes, read_from_device, write_blocks_durable};
+use crate::key::Key;
 use crate::pair::{DATA_COPY, HINT_COPY};
-use crate::recover::{Context, Hints, Resolved, Slots, batch_size, encode_hints, hint_at, resolve};
+use crate::recover::{
+    Context, Files, Hints, Resolved, Slots, batch_size, encode_hints, hint_at, resolve,
+};
 use crate::runs::{Want, plan, read_run};
 
 /// Where the scrub goes on: the next batch to check, and where it starts.
@@ -38,28 +45,30 @@ pub(super) struct Cursor {
 }
 
 /// What one [`Journal::scrub`] call did.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Scrub {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scrub<K = u64> {
     /// Batches checked: every hint record and every entry of each, live or
     /// not.
     pub batches: u64,
     /// Bytes read from the data and hint files.
     pub bytes_read: u64,
-    /// Live positions whose entry this call found damaged, with the
+    /// Live keys whose entry this call found damaged, with the
     /// identity that survived. They now read as
     /// [`State::Corrupt`](crate::State::Corrupt). As for a
     /// [`read`](Journal::read) that returned
     /// [`ReadError::Damaged`](crate::ReadError::Damaged), fetch each from a
-    /// peer and write it again. A position already known damaged is not
+    /// peer and write it again. A key already known damaged is not
     /// reported again.
-    pub damaged: Vec<(u64, Id)>,
-    /// Hint records rewritten from their intact entries.
+    pub damaged: Vec<(K, Id)>,
+    /// Hint records (or key area copies of keys) rewritten from their
+    /// intact entries.
     pub hints_repaired: u32,
-    /// Damaged hint records left as they are: another entry of their block
-    /// is damaged too, so a torn rewrite of the block could lose the only
-    /// identity of that entry; or they belong to the last batch while
-    /// nothing else witnesses it, where a torn rewrite would leave the
-    /// batch no valid hint. The next open rebuilds them from their entries.
+    /// Damaged hint records (or key area copies) left as they are: another
+    /// entry their block names is damaged too, so a torn rewrite of the
+    /// block could lose the only identity of that entry; or they belong to
+    /// the last batch while nothing else witnesses it, where a torn rewrite
+    /// would leave the batch no valid hint. The next open rebuilds them
+    /// from their entries.
     pub hints_unrepaired: u32,
     /// Metainfo copies rewritten from the value this open holds.
     pub meta_repaired: u32,
@@ -68,6 +77,21 @@ pub struct Scrub {
     /// This call ended a pass over every batch of every pair. The next call
     /// starts a new pass, with the metainfo and the file headers.
     pub pass_done: bool,
+}
+
+impl<K> Default for Scrub<K> {
+    fn default() -> Self {
+        Self {
+            batches: 0,
+            bytes_read: 0,
+            damaged: Vec::new(),
+            hints_repaired: 0,
+            hints_unrepaired: 0,
+            meta_repaired: 0,
+            headers_repaired: 0,
+            pass_done: false,
+        }
+    }
 }
 
 /// Why a scrub stopped.
@@ -94,7 +118,7 @@ pub enum ScrubError {
     },
 }
 
-impl<P: LocalStorageProvider> Journal<P> {
+impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// Check the journal against the device, about `budget` bytes per call,
     /// and repair what one fault damaged while its twin still holds.
     ///
@@ -130,7 +154,7 @@ impl<P: LocalStorageProvider> Journal<P> {
     /// then poisoned: a rewrite may have been in flight);
     /// [`ScrubError::Poisoned`] after an earlier failure. A scrub future
     /// dropped while it rewrites a copy leaves the journal poisoned too.
-    pub async fn scrub(&mut self, budget: u64) -> Result<Scrub, ScrubError> {
+    pub async fn scrub(&mut self, budget: u64) -> Result<Scrub<K>, ScrubError> {
         if self.poisoned {
             return Err(ScrubError::Poisoned);
         }
@@ -141,7 +165,7 @@ impl<P: LocalStorageProvider> Journal<P> {
         result
     }
 
-    async fn scrub_inner(&mut self, budget: u64) -> Result<Scrub, ScrubError> {
+    async fn scrub_inner(&mut self, budget: u64) -> Result<Scrub<K>, ScrubError> {
         let mut out = Scrub::default();
         let mut cursor = if let Some(cursor) = self.scrub_at {
             cursor
@@ -181,7 +205,7 @@ impl<P: LocalStorageProvider> Journal<P> {
 
     /// Rewrite each metainfo copy and file header copy that is not the
     /// value this open holds.
-    async fn scrub_copies(&mut self, out: &mut Scrub) -> Result<(), ScrubError> {
+    async fn scrub_copies(&mut self, out: &mut Scrub<K>) -> Result<(), ScrubError> {
         // A copy rewrite may be in flight from here on (the meta file's
         // scrub reads and writes in one call).
         self.poisoned = true;
@@ -224,9 +248,13 @@ impl<P: LocalStorageProvider> Journal<P> {
             .map_or(self.last_batch, |(_, next)| next.header.prev_last_batch)
     }
 
-    /// Check the batch at `cursor` and repair its hint records; return where
-    /// the next batch starts.
-    async fn scrub_batch(&mut self, cursor: Cursor, out: &mut Scrub) -> Result<Cursor, ScrubError> {
+    /// Check the batch at `cursor` and repair its hint records and key area;
+    /// return where the next batch starts.
+    async fn scrub_batch(
+        &mut self,
+        cursor: Cursor,
+        out: &mut Scrub<K>,
+    ) -> Result<Cursor, ScrubError> {
         let Cursor {
             pair: number,
             batch,
@@ -236,42 +264,38 @@ impl<P: LocalStorageProvider> Journal<P> {
         let context = Context {
             tag: self.tag,
             high_water: self.meta.high_water,
-            stamp: self.meta.stamp(),
+            seq_stamp: self.meta.seq_stamp(),
         };
         let pair = &self.pairs[&number];
-        let data_len = pair.data.size_in_blocks().await? * BLOCK_U64;
-        let first = read_bytes(&pair.hint, hint_off, BLOCK).await?.to_vec();
-        let hints = Hints::window(hint_off, first, self.tag);
-        let (count, first_entry) = batch_size(
-            &pair.data,
+        let data_len = blocks_held(&pair.data).await? * BLOCK_U64;
+        let files = Files {
+            data: &pair.data,
             data_len,
-            &hints,
-            (batch, hint_off, data_off),
-            &context,
-        )
-        .await
-        .map_err(evidence)?;
+            hint: &pair.hint,
+        };
+        let first = read_bytes(&pair.hint, hint_off, BLOCK).await?;
+        let hints =
+            Hints::window(hint_off, first.to_vec(), self.tag).with_unreadable(first.unreadable());
+        let (count, first_entry) = batch_size(files, &hints, (batch, hint_off, data_off), &context)
+            .await
+            .map_err(evidence)?;
         let Some(count) = count else {
             return Err(ScrubError::DoubleFault { batch, index: 0 });
         };
-        let hint_blocks = u64::from(count).div_ceil(RECORDS_PER_BLOCK);
+        let hint_blocks = slot_blocks(count);
         let hints = if hint_blocks > 1 {
-            let bytes = read_bytes(&pair.hint, hint_off, usize_of(hint_blocks * BLOCK_U64))
-                .await?
-                .to_vec();
-            Hints::window(hint_off, bytes, self.tag)
+            let bytes = read_bytes(&pair.hint, hint_off, usize_of(hint_blocks * BLOCK_U64)).await?;
+            Hints::window(hint_off, bytes.to_vec(), self.tag).with_unreadable(bytes.unreadable())
         } else {
             hints
         };
-        out.bytes_read += hint_blocks * BLOCK_U64;
         let Slots {
             writes,
             offset,
             both_damaged,
             ..
         } = resolve(
-            &pair.data,
-            data_len,
+            files,
             &hints,
             (batch, count, hint_off, data_off),
             first_entry,
@@ -282,10 +306,12 @@ impl<P: LocalStorageProvider> Journal<P> {
         if let Some(index) = both_damaged {
             return Err(ScrubError::DoubleFault { batch, index });
         }
+        let region = hint_blocks * BLOCK_U64 + key_area_len(writes.iter().map(|w| &w.ident));
+        out.bytes_read += region;
 
-        // Every hint record, and every entry read whole: the open reads only
-        // those it must.
-        let hint_damaged: Vec<bool> = writes
+        // Every hint record, every key and every entry read whole: the open
+        // reads only those it must.
+        let slot_bad: Vec<bool> = writes
             .iter()
             .enumerate()
             .map(|(index, write)| {
@@ -303,33 +329,35 @@ impl<P: LocalStorageProvider> Journal<P> {
         let entry_intact = entries_intact(&pair.data, data_len, &writes, self.tag).await?;
         out.bytes_read += writes
             .iter()
-            .map(|write| entry_footprint(write.ident.len))
+            .map(|write| write.ident.footprint())
             .sum::<u64>();
         // The last batch, when nothing but its own hints witnesses it: a
         // torn rewrite would leave it no valid hint, and one more fault on
         // an entry would then drop it as torn where it is now reported. The
         // next open writes its hints back.
         let unwitnessed = batch == self.last_batch && batch > self.meta.high_water;
-        let hint_damaged: Vec<bool> = if unwitnessed {
-            out.hints_unrepaired +=
-                u32::try_from(hint_damaged.iter().filter(|d| **d).count()).unwrap_or(u32::MAX);
-            vec![false; hint_damaged.len()]
+        if unwitnessed {
+            let damaged = writes
+                .iter()
+                .zip(&slot_bad)
+                .filter(|(write, bad)| **bad || write.key_rebuilt)
+                .count();
+            out.hints_unrepaired += u32::try_from(damaged).unwrap_or(u32::MAX);
         } else {
-            hint_damaged
-        };
-        self.repair_hints(
-            (number, hint_off, hint_blocks),
-            &writes,
-            (&hint_damaged, &entry_intact),
-            out,
-        )
-        .await?;
+            self.repair_hints(
+                (number, hint_off, region),
+                &writes,
+                (&slot_bad, &entry_intact),
+                out,
+            )
+            .await?;
+        }
 
         self.mark_corrupt(number, &writes, &entry_intact, out);
         Ok(Cursor {
             pair: number,
             batch: batch + 1,
-            hint_off: hint_off + hint_blocks * BLOCK_U64,
+            hint_off: hint_off + region,
             data_off: align_up(offset, BLOCK_U64),
         })
     }
@@ -341,53 +369,98 @@ impl<P: LocalStorageProvider> Journal<P> {
         number: u64,
         writes: &[Resolved],
         entry_intact: &[bool],
-        out: &mut Scrub,
+        out: &mut Scrub<K>,
     ) {
         for (write, intact) in writes.iter().zip(entry_intact) {
             if *intact || write.ident.kind != Kind::Put {
                 continue;
             }
-            if let Some(at) = self.keydir.slots.get_mut(&write.ident.position)
+            let Some(key) = K::from_bytes(&write.key) else {
+                continue;
+            };
+            if let Some(at) = self.keydir.slots.get_mut(&key)
                 && at.file == number
                 && at.offset == write.offset
                 && !at.damaged
             {
                 at.damaged = true;
-                out.damaged.push((write.ident.position, write.ident.id));
+                out.damaged.push((key, write.ident.id));
             }
         }
     }
 
-    /// Rewrite each hint block of a batch that holds a damaged record, when
-    /// every entry the block names is intact, so a torn rewrite loses
-    /// nothing an open cannot rebuild.
+    /// Rewrite each block of a batch's hint region (`region` bytes from
+    /// `hint_off`) that holds a damaged record or a damaged key, when every
+    /// entry the block names is intact, so a torn rewrite loses nothing an
+    /// open cannot rebuild. A hint block names the writes of its records; a
+    /// key area block names the writes whose keys touch it.
     async fn repair_hints(
         &mut self,
-        (number, hint_off, hint_blocks): (u64, u64, u64),
+        (number, hint_off, region): (u64, u64, u64),
         writes: &[Resolved],
-        (hint_damaged, entry_intact): (&[bool], &[bool]),
-        out: &mut Scrub,
+        (slot_bad, entry_intact): (&[bool], &[bool]),
+        out: &mut Scrub<K>,
     ) -> std::io::Result<()> {
-        for block in 0..usize_of(hint_blocks) {
-            let per_block = usize_of(RECORDS_PER_BLOCK);
-            let range = block * per_block..writes.len().min((block + 1) * per_block);
-            let damaged = hint_damaged[range.clone()].iter().filter(|d| **d).count();
-            if damaged == 0 {
+        let bytes = encode_hints(writes, self.tag);
+        let count = u16::try_from(writes.len()).expect("bounded by count");
+        let slots_end = hint_off + slot_blocks(count) * BLOCK_U64;
+        let mut slots_fixed = BTreeSet::new();
+        let mut keys_fixed = BTreeSet::new();
+        for block in 0..region / BLOCK_U64 {
+            let first = hint_off + block * BLOCK_U64;
+            let span = first..first + BLOCK_U64;
+            // The writes this block names, and whether each is damaged here.
+            let in_slots = first < slots_end;
+            let named: Vec<(usize, bool)> = if in_slots {
+                let per_block = usize_of(RECORDS_PER_BLOCK);
+                let start = usize_of(block) * per_block;
+                (start..writes.len().min(start + per_block))
+                    .map(|index| (index, slot_bad[index]))
+                    .collect()
+            } else {
+                writes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, write)| {
+                        write
+                            .key_area()
+                            .is_some_and(|area| area.start < span.end && span.start < area.end)
+                    })
+                    .map(|(index, write)| (index, write.key_rebuilt))
+                    .collect()
+            };
+            if !named.iter().any(|(_, damaged)| *damaged)
+                || !named.iter().all(|(index, _)| entry_intact[*index])
+            {
                 continue;
             }
-            let damaged = u32::try_from(damaged).expect("64 records to a block");
-            if entry_intact[range.clone()].iter().all(|intact| *intact) {
-                let first = hint_off + crate::format::u64_of(block) * BLOCK_U64;
-                self.declare_rewrite(number, &writes[range.clone()], first + BLOCK_U64);
-                let bytes = encode_hints(&writes[range], 1, self.tag);
-                let mut buf = block_buf(BLOCK);
-                buf.as_mut_slice().copy_from_slice(&bytes);
-                self.poisoned = true;
-                write_blocks_durable(&self.pairs[&number].hint, first / BLOCK_U64, buf).await?;
-                self.poisoned = false;
-                out.hints_repaired += damaged;
+            self.declare_rewrite(number, writes, hint_off, Some(&span));
+            let from = usize_of(first - hint_off);
+            let mut buf = block_buf(BLOCK);
+            buf.as_mut_slice()
+                .copy_from_slice(&bytes[from..from + BLOCK]);
+            self.poisoned = true;
+            write_blocks_durable(&self.pairs[&number].hint, first / BLOCK_U64, buf).await?;
+            self.poisoned = false;
+            let fixed = if in_slots {
+                &mut slots_fixed
             } else {
-                out.hints_unrepaired += damaged;
+                &mut keys_fixed
+            };
+            fixed.extend(named.iter().filter(|(_, d)| *d).map(|(index, _)| *index));
+        }
+        for (index, write) in writes.iter().enumerate() {
+            if !slot_bad[index] && !write.key_rebuilt {
+                continue;
+            }
+            // A write counts as repaired when every copy of it that was
+            // damaged was written again.
+            let whole = (!slot_bad[index] || slots_fixed.contains(&index))
+                && (!write.key_rebuilt || keys_fixed.contains(&index));
+            if whole {
+                out.hints_repaired += 1;
+            } else {
+                out.hints_unrepaired += 1;
             }
         }
         Ok(())

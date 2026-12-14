@@ -294,7 +294,7 @@ fn declare(provider: &SimStorageProvider, cluster: &Cluster, me: &str, whole: bo
 async fn open(ctx: &SimContext, cluster: &Cluster) -> Result<Journal<SimStorageProvider>, Ended> {
     let me = ctx.my_ip().to_string();
     let provider = ctx.storage().clone();
-    match Journal::open(provider.clone(), DIR, ID, config()).await {
+    match Journal::<_>::open(provider.clone(), DIR, ID, config()).await {
         Ok(Some((journal, recovery))) => {
             let corrupt: Vec<u64> = recovery.corrupt.iter().map(|(p, _)| *p).collect();
             cluster.with(|state| {
@@ -344,13 +344,14 @@ async fn rebuild(
             provider.delete(&format!("{DIR}/{name}")).await?;
         }
     }
-    let mut journal = Journal::create(provider.clone(), DIR, ID, config(), b"").await?;
+    let mut journal = Journal::<_>::create(provider.clone(), DIR, ID, config(), b"").await?;
     let truth = cluster.with(|state| state.truth.clone());
     let mut batch = Batch::new();
     for position in 0..POSITIONS {
         let version = truth.get(&position).copied().unwrap_or(0);
         batch.put(
             position,
+            version,
             id_of(position, version),
             payload_of(position, version),
         );
@@ -404,7 +405,12 @@ async fn turn(
     for position in 0..POSITIONS {
         let want = truth.get(&position).copied().unwrap_or(0);
         if held.get(&position) != Some(&want) {
-            batch.put(position, id_of(position, want), payload_of(position, want));
+            batch.put(
+                position,
+                want,
+                id_of(position, want),
+                payload_of(position, want),
+            );
             puts.push((position, want));
         }
     }

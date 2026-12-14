@@ -88,6 +88,17 @@ pub enum OpenError {
         /// The identity found on disk.
         found: u128,
     },
+
+    /// An intact record holds a key this journal's key type has no value
+    /// for (a byte key of another length than 8 in a `u64` journal): the
+    /// directory was written by a journal of another key type.
+    #[error("batch {batch} holds a key of {len} bytes that this key type cannot read")]
+    WrongKeyType {
+        /// The batch of the record.
+        batch: u64,
+        /// The length of its key.
+        len: usize,
+    },
 }
 
 impl OpenError {
@@ -122,14 +133,21 @@ pub enum Durable {
 /// ([`Io`](Self::Io)) poisons the journal; the others are refused before
 /// anything is written.
 #[derive(Debug, thiserror::Error)]
-pub enum CommitError {
-    /// A position below the floor (after this batch's own truncation).
-    #[error("position {position} is below the floor {floor}")]
+pub enum CommitError<K: std::fmt::Debug = u64> {
+    /// A key below the floor (after this batch's own truncation).
+    #[error("key {key:?} is below the floor {floor:?}")]
     BelowFloor {
-        /// The position asked for.
-        position: u64,
+        /// The key asked for.
+        key: K,
         /// The floor it is below.
-        floor: u64,
+        floor: K,
+    },
+    /// A key, or a bound of a clear, is longer than
+    /// [`JournalConfig::max_key_len`](crate::JournalConfig::max_key_len).
+    #[error("a key of {len} bytes exceeds the limit")]
+    KeyTooLarge {
+        /// Its length.
+        len: usize,
     },
     /// The caller's metainfo exceeds [`META_MAX`](crate::META_MAX).
     #[error("metainfo of {len} bytes exceeds the limit")]
@@ -155,10 +173,10 @@ pub enum CommitError {
     /// the batch was written (a roll before it may have started a new,
     /// empty pair), the originals stay live and the journal is not
     /// poisoned: merge again. Memory that flips bits is worth a look.
-    #[error("the merge copy of position {position} changed in memory; the batch was not written")]
+    #[error("the merge copy of key {key:?} changed in memory; the batch was not written")]
     CopyChanged {
-        /// The position of the copy.
-        position: u64,
+        /// The key of the copy.
+        key: K,
     },
     /// An earlier commit failed or was dropped: memory no longer matches the
     /// disk. Reopen.
@@ -168,24 +186,26 @@ pub enum CommitError {
 
 /// Why a read returned no bytes.
 #[derive(Debug, thiserror::Error)]
-pub enum ReadError {
+pub enum ReadError<K: std::fmt::Debug = u64> {
     /// The storage provider failed in a way that is not the medium (a
     /// medium error reads as damage, CLSTORE's treatment of EIO).
     #[error("journal read failed: {0}")]
     Io(#[from] io::Error),
-    /// Nothing live at this position.
-    #[error("nothing live at position {position}")]
+    /// Nothing live under this key.
+    #[error("nothing live at key {key:?}")]
     Empty {
-        /// The position asked for.
-        position: u64,
+        /// The key asked for.
+        key: K,
     },
     /// The entry's bytes are damaged; its identity survived in its hint
     /// record or its entry header.
-    #[error("the entry at position {position} is damaged")]
+    #[error("the entry at key {key:?} is damaged")]
     Damaged {
-        /// The position.
-        position: u64,
+        /// The key.
+        key: K,
         /// The identity that survived.
         id: crate::Id,
+        /// The stamp that survived.
+        stamp: u64,
     },
 }

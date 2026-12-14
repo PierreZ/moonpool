@@ -78,7 +78,7 @@ async fn read_blocks_marked<F: LocalStorageFile>(
     let len = buf.len();
     match file.read_blocks_aligned(first_block, buf).await {
         Ok(buf) => return Ok((buf, Vec::new())),
-        Err(error) if !is_media_error(&error) => return Err(error),
+        Err(error) if !is_media_error(&error) && !is_end(&error) => return Err(error),
         Err(_) => {}
     }
     // The failed read took the buffer: the block-by-block retry, the rare
@@ -86,7 +86,12 @@ async fn read_blocks_marked<F: LocalStorageFile>(
     let mut buf = file.buffer(len / BLOCK)?;
     let mut unreadable = Vec::new();
     for (at, chunk) in buf.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
-        match file.read_blocks(first_block + u64_of(at), chunk).await {
+        let block = first_block + u64_of(at);
+        let read = match file.read_blocks(block, chunk).await {
+            Err(error) if is_end(&error) => read_to_end(file, block, chunk).await,
+            read => read,
+        };
+        match read {
             Ok(()) => {}
             Err(error) if is_media_error(&error) => {
                 chunk.fill(0);
@@ -96,6 +101,46 @@ async fn read_blocks_marked<F: LocalStorageFile>(
         }
     }
     Ok((buf, unreadable))
+}
+
+/// Whether a read error is the file ending inside the blocks asked for.
+fn is_end(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::UnexpectedEof
+}
+
+/// Read block `block` of a file that ends inside it, or before it: the
+/// bytes up to the end, then zeros, as if the file went on in zeros.
+async fn read_to_end<F: LocalStorageFile>(
+    file: &BlockFile<F>,
+    block: u64,
+    chunk: &mut [u8],
+) -> io::Result<()> {
+    let start = block * BLOCK_U64;
+    let mut filled = 0;
+    while filled < chunk.len() {
+        let read = file
+            .get_ref()
+            .read_at(start + u64_of(filled), &mut chunk[filled..])
+            .await?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    chunk[filled..].fill(0);
+    Ok(())
+}
+
+/// The blocks of `file` a read reaches, a partial last block counted.
+///
+/// The journal writes whole blocks, but a crash in an unsynced growth can
+/// leave a file that ends inside one: the file system kept the growth up
+/// to a sector (the simulator's "unsynced growth survived in part"). The
+/// sectors before that end hold what was written, a hint record of the
+/// last batch among them, so the open reads them, and zeros past the end,
+/// rather than dropping the block.
+pub(crate) async fn blocks_held<F: LocalStorageFile>(file: &BlockFile<F>) -> io::Result<u64> {
+    Ok(file.get_ref().size().await?.div_ceil(BLOCK_U64))
 }
 
 /// Bytes read through whole blocks: the blocks' buffer and the range of it

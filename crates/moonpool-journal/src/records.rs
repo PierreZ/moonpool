@@ -2,15 +2,19 @@
 //! simulator with [`moonpool_buggify::record!`] just before the write.
 //!
 //! A journal that names its shard ([`JournalConfig::shard`](crate::JournalConfig::shard))
-//! declares each position it writes as a record of that shard, with the
-//! position as the record's identifier: its hint record in the hint file
-//! and its entry in the data file. Damage to one entry then costs that
-//! position on that machine, not the whole copy. Everything else the
+//! declares each key it writes as a record of that shard, with
+//! [`Key::record_id`] as the record's identifier (a position itself, or a
+//! hash of a byte key): its hint record and, for a long key, its key in the
+//! batch's key area in the hint file, and its entry in the data file.
+//! Damage to one entry then costs that key on that machine, not the whole
+//! copy. Everything else the
 //! journal writes (file headers, the meta file, the zeros of a grow, clear
 //! records) has no key, and damage there costs the whole copy.
 //!
 //! The padding of a batch (the rest of its last hint block and of its
-//! last data block) belongs to the last write when that write is a put.
+//! last data block) belongs to the last write when that write is a put,
+//! and the padding of its key area to the last write with a long key, when
+//! that write is a put.
 //! A rewrite of hint blocks (the open's rebuilt tail, a scrub repair)
 //! declares each record again, hint record and entry: the simulator
 //! gives the new declaration the bytes that the commit's declaration
@@ -18,7 +22,7 @@
 //! its new declaration. The old hint record is overwritten and the old
 //! declaration is gone by the journal's own act, not damaged.
 //! A rewrite declares only the records that are still live there: the
-//! simulator takes the last declaration of a position as its copy, so a
+//! simulator takes the last declaration of a key as its copy, so a
 //! dead hint declared again would hide the live copy (in a later pair,
 //! after a merge) from the price of a fault. A dead record's rewritten
 //! hint has no key, and damage to it costs the whole copy.
@@ -28,50 +32,112 @@
 
 use std::ops::Range;
 
-use crate::format::{Kind, RECORD_U64, entry_footprint};
+use crate::format::Kind;
+use crate::key::Key;
 use crate::recover::Resolved;
 
-/// Declare `position` of `shard` at `locations`, written next.
-pub(crate) fn declare(shard: &str, position: u64, locations: &[(&str, Range<u64>)]) {
+/// Declare the record `id` of `shard` at `locations`, written next.
+pub(crate) fn declare(shard: &str, id: u64, locations: &[(&str, Range<u64>)]) {
     moonpool_buggify::record!(
         shard,
-        position,
+        id,
         locations.iter().map(|(path, bytes)| (*path, bytes.clone()))
     );
 }
 
-/// Declare the records of `writes`, whose hint records are written next
-/// to `path` as hint blocks that end at `end` and whose entries stay in
-/// `data`: each live put's hint record (the last one with the rest of the
-/// blocks when it is the last write) and its entry. `live` says whether a
-/// write is the copy of its position the journal reads.
-pub(crate) fn declare_rewrite(
+/// Where one put of a batch lives: its hint record, its key in the key
+/// area (a long key), its entry.
+pub(crate) struct Put {
+    pub id: u64,
+    pub hint_at: u64,
+    pub key_area: Option<Range<u64>>,
+    pub entry: Range<u64>,
+}
+
+/// Declare `puts`, the puts of one batch in write order, whose hint region
+/// ends at `hint_end` (its hint blocks end at `slots_end`) and whose
+/// entries end at `data_end` (`None`: the entries are not written again,
+/// and keep the padding the commit declared). `last` is whether the batch's last write is
+/// the last put; `last_long` whether its last write with a long key is the
+/// last put with one. Each put gets its hint record, its key and its
+/// entry, and the paddings that follow them when it owns them.
+pub(crate) fn declare_puts(
+    shard: &str,
+    (hint, data): (&str, &str),
+    puts: &[Put],
+    (slots_end, hint_end, data_end): (u64, u64, Option<u64>),
+    (last, last_long): (bool, bool),
+) {
+    let final_put = puts.len().checked_sub(1);
+    let final_long = puts.iter().rposition(|put| put.key_area.is_some());
+    for (index, put) in puts.iter().enumerate() {
+        let owns_tail = last && Some(index) == final_put;
+        let hint_stop = if owns_tail {
+            slots_end
+        } else {
+            put.hint_at + crate::format::RECORD_U64
+        };
+        let entry = match data_end {
+            Some(end) if owns_tail => put.entry.start..end,
+            _ => put.entry.clone(),
+        };
+        let mut locations = vec![(hint, put.hint_at..hint_stop)];
+        if let Some(area) = &put.key_area {
+            let stop = if last_long && Some(index) == final_long {
+                hint_end
+            } else {
+                area.end
+            };
+            locations.push((hint, area.start..stop));
+        }
+        locations.push((data, entry));
+        declare(shard, put.id, &locations);
+    }
+}
+
+/// Declare the records of `writes`, all the writes of one batch, whose
+/// hint region (hint blocks ending at `slots_end`, key area ending at
+/// `end`) is written again in `path`, while the entries stay in `data`.
+/// `declared` picks the writes whose bytes the rewrite holds and that are
+/// the copy of their key the journal reads: each gets its hint record, its
+/// key and its entry, and the paddings it owns. A damaged entry's write is
+/// never declared: nothing new holds it.
+pub(crate) fn declare_rewrite<K: Key>(
     shard: &str,
     (path, data): (&str, &str),
     writes: &[Resolved],
-    end: u64,
-    live: impl Fn(&Resolved) -> bool,
+    (slots_end, end): (u64, u64),
+    declared: impl Fn(&Resolved) -> bool,
 ) {
     if !moonpool_buggify::record::is_active() {
         return;
     }
-    let last = writes.len().saturating_sub(1);
-    for (index, write) in writes.iter().enumerate() {
-        // A damaged write keeps the hint record it had: nothing new holds
-        // it.
-        if write.ident.kind != Kind::Put || write.damaged || !live(write) {
-            continue;
-        }
-        let stop = if index == last {
-            end
-        } else {
-            write.hint_at + RECORD_U64
-        };
-        let entry = write.offset..write.offset + entry_footprint(write.ident.len);
-        declare(
-            shard,
-            write.ident.position,
-            &[(path, write.hint_at..stop), (data, entry)],
-        );
-    }
+    let chosen =
+        |write: &Resolved| write.ident.kind == Kind::Put && !write.damaged && declared(write);
+    let puts: Vec<Put> = writes
+        .iter()
+        .filter(|write| chosen(write))
+        .filter_map(|write| {
+            Some(Put {
+                id: K::from_bytes(&write.key)?.record_id(),
+                hint_at: write.hint_at,
+                key_area: write.key_area(),
+                entry: write.offset..write.offset + write.ident.footprint(),
+            })
+        })
+        .collect();
+    // The last write and the last long key own their paddings only when
+    // they are among the puts declared.
+    let last = writes.last().is_some_and(chosen);
+    let last_long = writes
+        .iter()
+        .rfind(|write| write.key_at.is_some())
+        .is_some_and(chosen);
+    declare_puts(
+        shard,
+        (path, data),
+        &puts,
+        (slots_end, end, None),
+        (last, last_long),
+    );
 }

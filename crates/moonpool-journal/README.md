@@ -30,38 +30,51 @@ use moonpool_journal::{Batch, ID_SIZE, Journal, JournalConfig, JournalId};
 
 let provider = TokioStorageProvider::new();
 let config = JournalConfig::default();
-let mut journal = match Journal::open(provider.clone(), "wal", JournalId(7), config).await? {
+let mut journal = match Journal::<_>::open(provider.clone(), "wal", JournalId(7), config).await? {
     Some((journal, _recovery)) => journal,
-    None => Journal::create(provider, "wal", JournalId(7), config, b"vote=none").await?,
+    None => Journal::<_>::create(provider, "wal", JournalId(7), config, b"vote=none").await?,
 };
 
-// Positions go in any order; the metainfo lands after the entries.
+// Positions go in any order; each put is (key, stamp, id, payload). The
+// metainfo lands after the entries.
 let mut batch = Batch::new();
-batch.put(9, [3; ID_SIZE], "set y=9").put(4, [3; ID_SIZE], "set x=4").set_meta("vote=3");
+batch.put(9, 1, [3; ID_SIZE], "set y=9").put(4, 2, [3; ID_SIZE], "set x=4").set_meta("vote=3");
 journal.commit(batch).await?;
+
+// Byte keys: a key-value store, same calls.
+let mut kv = Journal::<_, Vec<u8>>::create(provider, "kv", JournalId(8), config, b"").await?;
+let mut batch = Batch::new();
+batch.put(b"user/42".to_vec(), clock.now(), [0; ID_SIZE], "{..}");
+batch.clear(b"tmp/".to_vec().., clock.now());
+kv.commit(batch).await?;
 ```
 
 ## Features
 
 | Type or method | Role |
 |---|---|
-| `Journal<P>` | `create`, `open` (recover), `commit`, `read`, `replay`, over any `LocalStorageProvider`; `Send` when `P` is |
-| `Journal::peek_meta` | Read a closed journal's metainfo without recovery, repair or sync |
+| `Journal<P, K = u64>` | `create`, `open` (recover), `commit`, `read`, `replay`, `keys`, over any `LocalStorageProvider`; `Send` when `P` is. `K` is `u64` (positions) or `Vec<u8>` (byte keys up to `MAX_KEY`, 4 KiB) |
+| `Key` | The sealed trait of the two key types: bytes on disk, compared as bytes |
+| `Journal::peek_meta` | Read a closed journal's metainfo without recovery, repair or sync (`u64` keys) |
 | `Batch` | What one commit makes durable, whole or not at all: `put`, `clear`, `truncate_prefix`, `set_meta` |
-| `JournalConfig` | The size at which a data file rolls (`max_file_size`, bitcask's knob); the step by which the active files grow ahead with zeros (`grow_step`); direct I/O; the shard the journal is one copy of (`shard`): each put is then declared to the simulator with `record!`, its position the identifier, so damage costs one position, not the whole copy |
+| `JournalConfig` | The size at which a data file rolls (`max_file_size`, bitcask's knob); the step by which the active files grow ahead with zeros (`grow_step`); the longest key (`max_key_len`); direct I/O; the shard the journal is one copy of (`shard`): each put is then declared to the simulator with `record!`, its key's record id the identifier (the position, or a 64-bit hash of a byte key), so damage costs one key, not the whole copy |
 | `Id` / `JournalId` | The caller's 24-byte identity per entry; the journal's own identity |
-| `State` / `Recovery` | What a position holds (`Live`, `Corrupt`); what opening found and repaired |
-| `Journal::layout` / `Layout` / `Region` | The file and byte range of a position's hint record and entry, for diagnostics |
+| `State` / `Entry` / `Recovery` | What a key holds (`Live`, `Corrupt`, each with its stamp); an entry read back (key, stamp, id, payload); what opening found and repaired |
+| `Journal::layout` / `Layout` / `Region` | The file and byte range of a key's hint record, its copy in the key area (long keys), and its entry, for diagnostics |
 | `Journal::pairs` | The numbers of the file pairs on disk |
 | `OpenError` / `CommitError` / `ReadError` / `Durable` | Operating errors versus evidence of damage (`OpenError::is_evidence`) |
 
-- **Positions in any order.** An entry is a `u64` position and an opaque
-  `Id`, written in any order, with gaps and overwrites. Entries are appended
-  in arrival order, and the keydir in memory maps each position to its
-  latest entry, as in bitcask.
+- **Keys in any order.** An entry is a key, a stamp and an opaque `Id`,
+  written in any order, with gaps and overwrites. Entries are appended in
+  arrival order, and the keydir in memory maps each key to its latest
+  entry, as in bitcask. Keys compare as their bytes on disk; a `u64` key is
+  8 bytes big-endian, so byte order is numeric order.
+- **A stamp on every write.** `put` and `clear` take a `u64` stamp, the
+  caller's (a time, a logical clock, a versionstamp), as bitcask keeps a
+  timestamp. Reads, states and damage reports return it; a merge keeps it.
 - **A batch is whole or absent** after a crash.
-- **Tombstones and a floor.** `clear` removes any range of positions,
-  `u64::MAX` included. `truncate_prefix` raises the floor and deletes
+- **Tombstones and a floor.** `clear` removes any range of keys, with any
+  bounds, an unbounded end too. `truncate_prefix` raises the floor and deletes
   from the front the file pairs that hold nothing live.
 - **Metainfo.** The caller's node-unique state (a promise, a vote) is up to
   4 KiB, in two copies in its own file. A crash can leave a batch durable
@@ -98,9 +111,9 @@ journal.commit(batch).await?;
 ## On disk
 
 ```text
-<dir>/meta                   metainfo copy A (block 0) and copy B (block 16)
-<dir>/<N, 20 digits>.data    the entries of pair N, appended
-<dir>/<N, 20 digits>.hint    their 64-byte hint records, appended
+<dir>/meta                   metainfo copy A (blocks 0-1) and copy B (blocks 16-17)
+<dir>/<N, 20 digits>.data    the entries of pair N (72-byte header, key, payload), appended
+<dir>/<N, 20 digits>.hint    their 128-byte hint records, then each batch's key area, appended
 ```
 
 As in bitcask, each open starts a new pair, and a pair rolls once its data
@@ -111,7 +124,10 @@ commit never writes a sector that holds acknowledged data. The active
 pair's files grow ahead of the batches by steps of zeros (up to
 `grow_step`), written durable, so a commit's durable write syncs its own blocks and not the
 file's size and block allocation; the zeros read as nothing at open. Every
-CRC is seeded with the journal's id. The format is version 7.
+CRC is seeded with the journal's id. A hint record holds a key of up to 56
+bytes; a longer key goes to its batch's key area, after the batch's hint
+records. Every key is also in its entry, so either copy rebuilds the other.
+The format is version 9.
 
 ## Feature flags
 
@@ -143,6 +159,16 @@ filesystem.
 
 `JOURNAL_CRASH_SEEDS` raises the seed count. `JOURNAL_CRASH_SEED` replays one
 seed.
+
+`tests/byte_keys.rs` runs a journal of byte keys: keys of every length the
+format cares about (empty, prefixes of each other, 56 and 57 bytes, 4 KiB),
+clears with every kind of bound, a floor between prefix keys, the stamp
+kept through reopen, merge and scrub, a key area rotted and rebuilt, a long
+key lost in both copies, and a journal opened under the other key type.
+
+The simulation (`moonpool-sim-examples`, `sim-journal`) draws per seed
+whether the journal is keyed by `u64` or by bytes, maps each position to a
+byte key that keeps their order, and checks every stamp it reads back.
 
 ## Examples
 

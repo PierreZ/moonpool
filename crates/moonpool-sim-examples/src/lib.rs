@@ -89,6 +89,7 @@ pub mod helix;
 pub mod journal;
 pub mod journal_chain;
 pub mod journal_edges;
+pub mod journal_store;
 pub mod maze;
 pub mod metrics_service;
 pub mod operator;

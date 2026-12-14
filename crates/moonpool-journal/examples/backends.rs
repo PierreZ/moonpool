@@ -283,7 +283,7 @@ async fn tokio_appends(case: Case, dirs: Vec<String>) -> Result<Outcome> {
     let mut journals = Vec::with_capacity(dirs.len());
     for (index, dir) in dirs.iter().enumerate() {
         let id = JournalId(u128::try_from(index)? + 1);
-        match Journal::create(
+        match Journal::<_>::create(
             TokioStorageProvider::new(),
             dir,
             id,
@@ -316,7 +316,7 @@ async fn compio_appends(case: Case, dirs: Vec<String>) -> Result<Outcome> {
     let mut journals = Vec::with_capacity(dirs.len());
     for (index, dir) in dirs.iter().enumerate() {
         let id = JournalId(u128::try_from(index)? + 1);
-        match Journal::create(
+        match Journal::<_>::create(
             CompioStorageProvider::new(),
             dir,
             id,
@@ -363,7 +363,7 @@ fn unavailable(case: Case, error: &OpenError) -> Result<Outcome> {
 async fn warm_up<P: LocalStorageProvider>(journal: &mut Journal<P>) -> Result<()> {
     let mut batch = Batch::new();
     // The run's first commit overwrites it.
-    batch.put(0, [0; ID_SIZE], vec![0; 1]);
+    batch.put(0, 0, [0; ID_SIZE], vec![0; 1]);
     journal.commit(batch).await?;
     Ok(())
 }
@@ -379,7 +379,7 @@ async fn writer<P: LocalStorageProvider>(
     let mut position = 0_u64;
     while Instant::now() < deadline {
         let mut batch = Batch::new();
-        batch.put(position, [0; ID_SIZE], payload.clone());
+        batch.put(position, position, [0; ID_SIZE], payload.clone());
         position += 1;
         let committing = Instant::now();
         journal.commit(batch).await?;
@@ -546,7 +546,7 @@ fn recovery(args: &Args, report: &mut String) -> Result<()> {
 
 /// Write `mib` MiB of records into a fresh journal, with Tokio.
 async fn build(dir: String, config: JournalConfig, mib: usize) -> Result<()> {
-    let mut journal = Journal::create(
+    let mut journal = Journal::<_>::create(
         TokioStorageProvider::new(),
         &dir,
         JournalId(7),
@@ -561,7 +561,12 @@ async fn build(dir: String, config: JournalConfig, mib: usize) -> Result<()> {
     while position < records {
         let mut batch = Batch::new();
         for offset in 0..batch_len.min(records - position) {
-            batch.put(position + offset, [1; ID_SIZE], payload.clone());
+            batch.put(
+                position + offset,
+                position + offset,
+                [1; ID_SIZE],
+                payload.clone(),
+            );
         }
         position += batch_len;
         journal.commit(batch).await?;
@@ -577,7 +582,7 @@ async fn reopen<P: LocalStorageProvider>(
     config: JournalConfig,
 ) -> Result<(Duration, Duration, usize)> {
     let opening = Instant::now();
-    let (journal, recovery) = Journal::open(provider, &dir, JournalId(7), config)
+    let (journal, recovery) = Journal::<_>::open(provider, &dir, JournalId(7), config)
         .await?
         .ok_or("the recovery journal is gone")?;
     let open = opening.elapsed();

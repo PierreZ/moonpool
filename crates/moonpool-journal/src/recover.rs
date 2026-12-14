@@ -17,17 +17,22 @@
 //!   batch is the torn tail of the last file: nothing proves it durable.
 //!
 //! A batch starts on a fresh block in both files, so the walk always knows
-//! where the next batch starts: the hint blocks of `count` records, and the
+//! where the next batch starts: the hint blocks of `count` records and the
+//! batch's key area (the keys longer than a hint record holds), and the
 //! entries, padded to a block.
+//!
+//! A key has two copies too: in the hint record (or the key area) and after
+//! the entry header. A damaged one is rebuilt from the other; both damaged
+//! is a double fault, as for the rest of the identity.
 
 use moonpool_core::{BlockFile, LocalStorageFile};
 
 use crate::OpenError;
 use crate::format::{
     BLOCK_U64, ENTRY_HEADER, EntryHeader, Hint, Ident, RECORD_SIZE, RECORD_U64, RECORDS_PER_BLOCK,
-    Slot, align_up, crc, entry_footprint, stamp_is_later, u64_of, usize_of,
+    Slot, align_up, crc, key_area_len, slot_blocks, stamp_is_later, u64_of, usize_of,
 };
-use crate::io::read_bytes;
+use crate::io::{blocks_held, read_bytes};
 use crate::runs::{Want, plan, read_run};
 
 /// Where the file before a pair ends, from the pair's header.
@@ -38,18 +43,41 @@ pub(crate) struct Fence {
     pub hint_end: u64,
 }
 
+/// The two files of a pair a walk reads.
+pub(crate) struct Files<'a, F> {
+    pub data: &'a BlockFile<F>,
+    /// The data file's length.
+    pub data_len: u64,
+    pub hint: &'a BlockFile<F>,
+}
+
+impl<F> Clone for Files<'_, F> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<F> Copy for Files<'_, F> {}
+
 /// One write of a batch, as the scan resolved it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Resolved {
     pub ident: Ident,
+    /// Its key bytes.
+    pub key: Vec<u8>,
     /// Where its entry starts in the data file.
     pub offset: u64,
     /// The CRC its entry header holds.
     pub entry_crc: u32,
     /// Where its hint record is in the hint file.
     pub hint_at: u64,
+    /// Where its key is in the hint file's key area, for a long key.
+    pub key_at: Option<u64>,
     /// The entry is damaged and its identity survived: corrupt.
     pub damaged: bool,
+    /// The copy of its key in the key area is damaged; the key came from
+    /// the entry.
+    pub key_rebuilt: bool,
 }
 
 impl Resolved {
@@ -60,6 +88,11 @@ impl Resolved {
             ident: self.ident,
             entry_crc: self.entry_crc,
         }
+    }
+
+    /// Where its key ends in the key area, for a long key.
+    pub(crate) fn key_area(&self) -> Option<std::ops::Range<u64>> {
+        self.key_at.map(|at| at..at + u64::from(self.ident.key_len))
     }
 }
 
@@ -73,10 +106,11 @@ pub(crate) struct FileScan {
     pub hint_end: u64,
     /// The tail batch was torn by a crash and dropped.
     pub torn: bool,
-    /// Hint records rebuilt from their entries.
+    /// Hint records (and key area copies of keys) rebuilt from their
+    /// entries.
     pub rebuilt: u32,
-    /// The hint blocks of each tail batch whose hints were rebuilt, whole:
-    /// the open writes them back before it fences the pair.
+    /// The hint blocks and key area of each tail batch whose hints were
+    /// rebuilt, whole: the open writes them back before it fences the pair.
     pub rewrite: Vec<(u64, Vec<u8>, Vec<Resolved>)>,
 }
 
@@ -87,26 +121,36 @@ pub(crate) struct Context {
     /// The metainfo's high-water mark: a batch at or below it is durable.
     pub high_water: u64,
     /// The metainfo's stamp: no entry is stamped later.
-    pub stamp: u32,
+    pub seq_stamp: u32,
 }
 
 /// An entry read whole.
 pub(crate) enum EntryRead {
-    /// Header and payload intact.
-    Intact(EntryHeader),
-    /// The header is intact and the payload is not.
-    HeaderOnly(EntryHeader),
-    /// No intact header.
+    /// Header, key and payload intact.
+    Intact(EntryHeader, Vec<u8>),
+    /// The header and the key are intact and the payload is not.
+    HeaderOnly(EntryHeader, Vec<u8>),
+    /// No intact header, or no intact key.
     Damaged,
 }
 
 impl EntryRead {
     pub(crate) fn header(&self) -> Option<&EntryHeader> {
         match self {
-            Self::Intact(header) | Self::HeaderOnly(header) => Some(header),
+            Self::Intact(header, _) | Self::HeaderOnly(header, _) => Some(header),
             Self::Damaged => None,
         }
     }
+}
+
+/// The bytes of a range of the hint file, as a window holds them.
+pub(crate) enum Held<'a> {
+    /// Read, and readable.
+    Bytes(&'a [u8]),
+    /// Read, and the medium failed some of them.
+    Unreadable,
+    /// Not in the window.
+    Outside,
 }
 
 /// The hint file's slots from `base` on, and the highest valid batch at or
@@ -151,7 +195,7 @@ impl Hints {
 
     /// Mark `ranges` (offsets in `bytes`) as bytes the medium failed to
     /// read: their slots are [`Slot::Unreadable`], never "never written".
-    fn with_unreadable(mut self, ranges: &[std::ops::Range<usize>]) -> Self {
+    pub(crate) fn with_unreadable(mut self, ranges: &[std::ops::Range<usize>]) -> Self {
         self.unreadable = ranges
             .iter()
             .map(|range| self.base + u64_of(range.start)..self.base + u64_of(range.end))
@@ -192,6 +236,19 @@ impl Hints {
         Hint::decode(&self.bytes[at..at + RECORD_SIZE], self.tag)
     }
 
+    /// The bytes of `range` of the hint file.
+    pub(crate) fn held(&self, range: std::ops::Range<u64>) -> Held<'_> {
+        if range.start < self.base || range.end > self.end() {
+            return Held::Outside;
+        }
+        if self.unreadable_in(range.clone()) {
+            return Held::Unreadable;
+        }
+        let start = usize_of(range.start - self.base);
+        let end = usize_of(range.end - self.base);
+        Held::Bytes(&self.bytes[start..end])
+    }
+
     /// Whether a valid record of a batch after `batch` is at `from` or
     /// later: a later batch exists, so `batch` is not the tail.
     fn later_than(&self, from: u64, batch: u64) -> bool {
@@ -207,27 +264,29 @@ pub(crate) async fn read_entry<F: LocalStorageFile>(
     offset: u64,
     tag: u32,
 ) -> std::io::Result<EntryRead> {
-    if offset + u64_of(ENTRY_HEADER) > data_len {
+    let body = offset + u64_of(ENTRY_HEADER);
+    if body > data_len {
         return Ok(EntryRead::Damaged);
     }
     let head = read_bytes(data, offset, ENTRY_HEADER).await?;
     let Some(header) = EntryHeader::decode(&head, tag) else {
         return Ok(EntryRead::Damaged);
     };
-    let len = header.ident.len;
-    if offset + u64_of(ENTRY_HEADER) + u64::from(len) > data_len {
-        return Ok(EntryRead::HeaderOnly(header));
+    let key_len = u64::from(header.ident.key_len);
+    if body + key_len > data_len {
+        return Ok(EntryRead::Damaged);
     }
-    let payload = read_bytes(
-        data,
-        offset + u64_of(ENTRY_HEADER),
-        usize_of(u64::from(len)),
-    )
-    .await?;
-    if crc(&payload) == header.payload_crc {
-        Ok(EntryRead::Intact(header))
+    let end = (body + key_len + u64::from(header.ident.len)).min(data_len);
+    let bytes = read_bytes(data, body, usize_of(end - body)).await?;
+    let (key, payload) = bytes.split_at(usize_of(key_len));
+    if crc(key) != header.ident.key_crc {
+        return Ok(EntryRead::Damaged);
+    }
+    let key = key.to_vec();
+    if u64_of(payload.len()) == u64::from(header.ident.len) && crc(payload) == header.payload_crc {
+        Ok(EntryRead::Intact(header, key))
     } else {
-        Ok(EntryRead::HeaderOnly(header))
+        Ok(EntryRead::HeaderOnly(header, key))
     }
 }
 
@@ -269,8 +328,7 @@ pub(crate) fn hint_at(
 /// found here, and the scan refuses it as a double fault instead of taking
 /// it for the end of the log.
 pub(crate) async fn batch_size<F: LocalStorageFile>(
-    data: &BlockFile<F>,
-    data_len: u64,
+    files: Files<'_, F>,
     hints: &Hints,
     (batch, hint_off, data_off): (u64, u64, u64),
     context: &Context,
@@ -284,11 +342,11 @@ pub(crate) async fn batch_size<F: LocalStorageFile>(
                 hint_at(hints.slot(at), batch, index, None, offset).map(|hint| hint.ident.count)
             })
     };
-    let first_block = u16::try_from(RECORDS_PER_BLOCK).expect("64 records to a block");
+    let first_block = u16::try_from(RECORDS_PER_BLOCK).expect("32 records to a block");
     if let Some(count) = count_at(0..first_block) {
         return Ok((Some(count), None));
     }
-    let entry = read_entry(data, data_len, data_off, context.tag).await?;
+    let entry = read_entry(files.data, files.data_len, data_off, context.tag).await?;
     if let Some(header) = entry.header()
         && header.ident.batch == batch
         && header.ident.index == 0
@@ -304,19 +362,42 @@ pub(crate) struct Slots {
     pub writes: Vec<Resolved>,
     /// The data offset past the last slot resolved.
     pub offset: u64,
-    /// The first slot whose hint and entry are both damaged.
+    /// The first slot whose identity survived nowhere: its hint record and
+    /// its entry are both damaged, or both copies of its key are.
     pub both_damaged: Option<u16>,
     /// Some slot's entry has an intact header over a damaged payload.
     pub header_only: bool,
-    /// Hint records rebuilt from intact entries.
+    /// Hint records and key area copies rebuilt from intact entries.
     pub rebuilt: u32,
 }
 
+/// The long key at `range` of the key area, read from the window when it
+/// holds it and from the file otherwise, if it matches `key_crc`.
+async fn key_from_area<F: LocalStorageFile>(
+    hint: &BlockFile<F>,
+    hints: &Hints,
+    range: std::ops::Range<u64>,
+    key_crc: u32,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let key = match hints.held(range.clone()) {
+        Held::Bytes(bytes) => bytes.to_vec(),
+        Held::Unreadable => return Ok(None),
+        Held::Outside => {
+            let read = read_bytes(hint, range.start, usize_of(range.end - range.start)).await?;
+            if !read.unreadable().is_empty() {
+                return Ok(None);
+            }
+            read.to_vec()
+        }
+    };
+    Ok((crc(&key) == key_crc).then_some(key))
+}
+
 /// Resolve each slot of a batch of `count` from its hint record, or from its
-/// entry where the record is damaged; stop at the first slot where both are.
+/// entry where the record is damaged; stop at the first slot whose identity
+/// survived nowhere.
 pub(crate) async fn resolve<F: LocalStorageFile>(
-    data: &BlockFile<F>,
-    data_len: u64,
+    files: Files<'_, F>,
     hints: &Hints,
     (batch, count, hint_off, data_off): (u64, u16, u64, u64),
     mut first_entry: Option<EntryRead>,
@@ -329,40 +410,67 @@ pub(crate) async fn resolve<F: LocalStorageFile>(
         header_only: false,
         rebuilt: 0,
     };
+    // Where the next long key sits in the batch's key area.
+    let mut key_at = hint_off + slot_blocks(count) * BLOCK_U64;
     for index in 0..count {
         let at = hint_off + u64::from(index) * RECORD_U64;
         let offset = out.offset;
-        if let Some(hint) = hint_at(hints.slot(at), batch, index, Some(count), Some(offset)) {
-            out.writes.push(Resolved {
-                ident: hint.ident,
-                offset,
-                entry_crc: hint.entry_crc,
-                hint_at: at,
-                damaged: false,
-            });
-            out.offset += entry_footprint(hint.ident.len);
-            continue;
+        let hint = hint_at(hints.slot(at), batch, index, Some(count), Some(offset));
+        if let Some(hint) = hint {
+            let long_at = hint.ident.long_key().then_some(key_at);
+            let key = match (hint.inline_key(), long_at) {
+                (Some(key), _) => Some(key.to_vec()),
+                (None, Some(start)) => {
+                    let range = start..start + u64::from(hint.ident.key_len);
+                    key_from_area(files.hint, hints, range, hint.ident.key_crc).await?
+                }
+                (None, None) => None,
+            };
+            if let Some(key) = key {
+                key_at += u64::from(hint.ident.key_len) * u64::from(long_at.is_some());
+                out.writes.push(Resolved {
+                    ident: hint.ident,
+                    key,
+                    offset,
+                    entry_crc: hint.entry_crc,
+                    hint_at: at,
+                    key_at: long_at,
+                    damaged: false,
+                    key_rebuilt: false,
+                });
+                out.offset += hint.ident.footprint();
+                continue;
+            }
         }
         let entry = match first_entry.take() {
             Some(entry) if index == 0 => entry,
-            _ => read_entry(data, data_len, offset, context.tag).await?,
+            _ => read_entry(files.data, files.data_len, offset, context.tag).await?,
         };
         match entry {
-            EntryRead::Intact(header) | EntryRead::HeaderOnly(header)
-                if is_slot(&header, batch, index, count) =>
+            EntryRead::Intact(header, ref key) | EntryRead::HeaderOnly(header, ref key)
+                if is_slot(&header, batch, index, count)
+                    && hint.is_none_or(|hint| hint.entry_crc == header.crc) =>
             {
                 check_stamp(&header, context)?;
-                let damaged = matches!(entry, EntryRead::HeaderOnly(_));
+                let damaged = matches!(entry, EntryRead::HeaderOnly(..));
+                let key = key.clone();
+                let long_at = header.ident.long_key().then_some(key_at);
+                key_at += u64::from(header.ident.key_len) * u64::from(long_at.is_some());
                 out.header_only |= damaged;
-                out.rebuilt += u32::from(!damaged);
+                // A valid record whose key area copy failed keeps its
+                // record: only the key area is rebuilt.
+                out.rebuilt += u32::from(!damaged || hint.is_some());
                 out.writes.push(Resolved {
                     ident: header.ident,
+                    key,
                     offset,
                     entry_crc: header.crc,
                     hint_at: at,
+                    key_at: long_at,
                     damaged,
+                    key_rebuilt: hint.is_some(),
                 });
-                out.offset += entry_footprint(header.ident.len);
+                out.offset += header.ident.footprint();
             }
             _ => {
                 out.both_damaged = Some(index);
@@ -383,13 +491,18 @@ pub(crate) async fn scan<F: LocalStorageFile>(
     fence: Option<Fence>,
     context: &Context,
 ) -> Result<FileScan, OpenError> {
-    let data_len = data.size_in_blocks().await? * BLOCK_U64;
+    let data_len = blocks_held(data).await? * BLOCK_U64;
     let hint_len = match fence {
-        Some(fence) => fence.hint_end.min(hint.size_in_blocks().await? * BLOCK_U64),
-        None => hint.size_in_blocks().await? * BLOCK_U64,
+        Some(fence) => fence.hint_end.min(blocks_held(hint).await? * BLOCK_U64),
+        None => blocks_held(hint).await? * BLOCK_U64,
     };
     let read = read_bytes(hint, 0, usize_of(hint_len)).await?;
     let hints = Hints::new(read.to_vec(), context.tag).with_unreadable(read.unreadable());
+    let files = Files {
+        data,
+        data_len,
+        hint,
+    };
 
     let mut out = FileScan::default();
     let mut batch = first_batch;
@@ -405,7 +518,7 @@ pub(crate) async fn scan<F: LocalStorageFile>(
             break;
         }
         let (count, first_entry) =
-            batch_size(data, data_len, &hints, (batch, hint_off, data_off), context).await?;
+            batch_size(files, &hints, (batch, hint_off, data_off), context).await?;
         let Some(count) = count else {
             // Nothing names this batch: the end of the log, unless something
             // proves it was written.
@@ -425,15 +538,14 @@ pub(crate) async fn scan<F: LocalStorageFile>(
             }
             break;
         };
-        let hint_blocks = u64::from(count).div_ceil(RECORDS_PER_BLOCK);
-        let next_hint_off = hint_off + hint_blocks * BLOCK_U64;
+        let slots_end = hint_off + slot_blocks(count) * BLOCK_U64;
         // A valid hint record of this batch proves its entries were durable
         // before it was written.
         let proven = (0..u64::from(count)).any(|index| {
             matches!(hints.slot(hint_off + index * RECORD_U64),
                 Slot::Valid(hint) if hint.ident.batch == batch)
         });
-        let tail = fence.is_none() && !hints.later_than(next_hint_off, batch);
+        let tail = fence.is_none() && !hints.later_than(slots_end, batch);
         // A hint the medium failed to read may have been written: only a
         // record a crash can explain lets the scan drop the tail batch.
         let hidden = hints.unreadable_from(hint_off);
@@ -446,8 +558,7 @@ pub(crate) async fn scan<F: LocalStorageFile>(
             header_only,
             rebuilt,
         } = resolve(
-            data,
-            data_len,
+            files,
             &hints,
             (batch, count, hint_off, data_off),
             first_entry,
@@ -471,6 +582,7 @@ pub(crate) async fn scan<F: LocalStorageFile>(
         if tail {
             check_tail(data, data_len, &mut writes, context).await?;
         }
+        let region = slots_end - hint_off + key_area_len(writes.iter().map(|w| &w.ident));
         // The rebuilt hints of a tail batch go back to the hint file, also
         // when an entry of the batch is damaged: a merge walks the hint file
         // to find what is live. Several batches in turn can be the tail: a
@@ -479,22 +591,15 @@ pub(crate) async fn scan<F: LocalStorageFile>(
         // empty or damaged one makes the next open read the entry again and
         // find it damaged.
         if tail && rebuilt > 0 {
-            let mut bytes = encode_hints(&writes, hint_blocks, context.tag);
-            for (index, write) in writes.iter().enumerate() {
-                let at = usize_of(write.hint_at);
-                if write.damaged
-                    && let Some(was) = read.get(at..at + RECORD_SIZE)
-                {
-                    bytes[index * RECORD_SIZE..][..RECORD_SIZE].copy_from_slice(was);
-                }
-            }
+            let bytes = rewrite_of(&writes, &read, context.tag);
+            debug_assert_eq!(u64_of(bytes.len()), region, "the batch's hint region");
             out.rewrite.push((hint_off, bytes, writes.clone()));
         }
         out.rebuilt += rebuilt;
         out.batches.push(writes);
         out.last_batch = batch;
         batch += 1;
-        hint_off = next_hint_off;
+        hint_off += region;
         data_off = align_up(offset, BLOCK_U64);
     }
     if out.batches.is_empty() {
@@ -503,6 +608,22 @@ pub(crate) async fn scan<F: LocalStorageFile>(
     out.data_end = data_off;
     out.hint_end = hint_off;
     Ok(out)
+}
+
+/// The hint region of a tail batch with rebuilt hints, to write back: each
+/// write's record and key encoded again, but a damaged entry keeps the
+/// hint record that `read` (the hint file from offset 0) holds.
+fn rewrite_of(writes: &[Resolved], read: &[u8], tag: u32) -> Vec<u8> {
+    let mut bytes = encode_hints(writes, tag);
+    for (index, write) in writes.iter().enumerate() {
+        let at = usize_of(write.hint_at);
+        if write.damaged
+            && let Some(was) = read.get(at..at + RECORD_SIZE)
+        {
+            bytes[index * RECORD_SIZE..][..RECORD_SIZE].copy_from_slice(was);
+        }
+    }
+    bytes
 }
 
 /// The tail batch of the last pair: read each entry whose hint record is
@@ -521,7 +642,7 @@ async fn check_tail<F: LocalStorageFile>(
         let run = read_run(data, data_len, &wants[range.clone()]).await?;
         for (write, want) in writes[range.clone()].iter_mut().zip(&wants[range]) {
             match run.checked(want, context.tag) {
-                Some((header, _)) => check_stamp(&header, context)?,
+                Some(entry) => check_stamp(&entry.header, context)?,
                 None => write.damaged = true,
             }
         }
@@ -532,26 +653,30 @@ async fn check_tail<F: LocalStorageFile>(
 /// An entry stamped with a later metainfo than the one that reads back
 /// proves the metainfo lost an update.
 fn check_stamp(header: &EntryHeader, context: &Context) -> Result<(), OpenError> {
-    if stamp_is_later(header.stamp, context.stamp) {
+    if stamp_is_later(header.seq_stamp, context.seq_stamp) {
         return Err(OpenError::MetaUpdateLost {
-            seq: context.stamp,
-            stamp: header.stamp,
+            seq: context.seq_stamp,
+            stamp: header.seq_stamp,
             batch: header.ident.batch,
         });
     }
     Ok(())
 }
 
-/// The hint blocks of a batch, encoded.
-pub(crate) fn encode_hints(writes: &[Resolved], blocks: u64, tag: u32) -> Vec<u8> {
-    let mut bytes = vec![0; usize_of(blocks * BLOCK_U64)];
+/// The hint region of a batch, encoded: its hint blocks, then its key area.
+pub(crate) fn encode_hints(writes: &[Resolved], tag: u32) -> Vec<u8> {
+    let count = u16::try_from(writes.len()).expect("bounded by MAX_BATCH_RECORDS");
+    let slots = usize_of(slot_blocks(count) * BLOCK_U64);
+    let area = usize_of(key_area_len(writes.iter().map(|w| &w.ident)));
+    let mut bytes = vec![0; slots + area];
+    let mut key_at = slots;
     for (index, write) in writes.iter().enumerate() {
-        Hint {
-            ident: write.ident,
-            offset: write.offset,
-            entry_crc: write.entry_crc,
+        Hint::new(write.ident, write.offset, write.entry_crc, &write.key)
+            .encode(tag, &mut bytes[index * RECORD_SIZE..][..RECORD_SIZE]);
+        if write.ident.long_key() {
+            bytes[key_at..key_at + write.key.len()].copy_from_slice(&write.key);
+            key_at += write.key.len();
         }
-        .encode(tag, &mut bytes[index * RECORD_SIZE..][..RECORD_SIZE]);
     }
     bytes
 }

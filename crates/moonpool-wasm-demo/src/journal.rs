@@ -289,7 +289,7 @@ fn range(r: &std::ops::Range<u64>) -> [u64; 2] {
 fn located(journal: &J, position: u64) -> Option<Write> {
     let layout: Layout = journal.layout(position)?;
     let version = match journal.state(position) {
-        State::Live { id, .. } | State::Corrupt { id } => version_of(&id),
+        State::Live { id, .. } | State::Corrupt { id, .. } => version_of(&id),
         State::Empty => return None,
     };
     Some(Write {
@@ -505,6 +505,7 @@ impl Scenario {
                 let len = self.draw_len(300, 1500);
                 batch.put(
                     position,
+                    version,
                     id(position, version),
                     payload(position, version, len),
                 );
@@ -572,6 +573,7 @@ impl Scenario {
         for &position in &positions {
             batch.put(
                 position,
+                version,
                 id(position, version),
                 payload(position, version, 3000),
             );
@@ -654,7 +656,7 @@ impl Scenario {
         });
         let (read, named) = match &read {
             Ok(_) => ("the read returned the entry".to_owned(), false),
-            Err(error @ ReadError::Damaged { position: at, id }) => (
+            Err(error @ ReadError::Damaged { key: at, id, .. }) => (
                 error.to_string(),
                 *at == position && version_of(id) == victim.version,
             ),
@@ -678,6 +680,7 @@ impl Scenario {
         let mut again = Batch::new();
         again.put(
             position,
+            victim.version,
             id(position, victim.version),
             payload(position, victim.version, 500),
         );
