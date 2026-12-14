@@ -614,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wiped_copy_keeps_until_a_declaration_lists_it() {
+    fn a_wiped_copy_keeps_until_a_declaration_adds_it_back() {
         let (mut sim, book) = world();
         dirty_copy(&mut sim, A, "copy");
         assert!(sim.admit_fault(&Fault::Wipe(ip(B))).is_ok());
@@ -626,6 +626,7 @@ mod tests {
             is_rule(&sim.admit_fault(&Fault::Reboot(ip(A)))),
             "B holds no copy: a dirty crash of A would leave one"
         );
+        // Restating the set refills nothing: B's copy is still empty.
         book.declare(
             Some(ip(A)),
             Duration::from_secs(1),
@@ -638,8 +639,35 @@ mod tests {
             },
         );
         assert!(
+            is_rule(&sim.admit_fault(&Fault::Reboot(ip(A)))),
+            "a restated set keeps B empty"
+        );
+        // The code drops B, then adds it back once it rebuilt its copy.
+        book.declare(
+            Some(ip(A)),
+            Duration::from_secs(1),
+            Declaration {
+                name: "s".to_string(),
+                keep: None,
+                members: Some(replicas([A, C])),
+                next: None,
+                site: "test:3",
+            },
+        );
+        book.declare(
+            Some(ip(A)),
+            Duration::from_secs(1),
+            Declaration {
+                name: "s".to_string(),
+                keep: None,
+                members: Some(replicas([A, B, C])),
+                next: None,
+                site: "test:4",
+            },
+        );
+        assert!(
             sim.admit_fault(&Fault::Reboot(ip(A))).is_ok(),
-            "the code lists B's rebuilt copy again"
+            "the code adds B's rebuilt copy back"
         );
         sim.simulate_crash_for_process(ip(A), true);
         let reports = sim.take_storage_crash_reports();

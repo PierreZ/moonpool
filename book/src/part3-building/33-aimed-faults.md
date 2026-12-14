@@ -92,7 +92,7 @@ A **copy** is what one machine holds for one shard. The engine counts a copy as 
 
 - its machine is **stopped**: down with no time to come back. A hold-down (`FaultContext::crash`), a self-crash with no restart delay and a retired machine are stops. The copy comes back with the restart.
 - its machine has a **wipe** that is decided and has not landed yet.
-- the copy is **empty**: a wipe landed. It stays lost until a `shard!` call lists the machine again.
+- the copy is **empty**: a wipe landed. It stays lost until a `shard!` call adds the machine back: the code drops it, rebuilds the copy, and lists it again. A call that names it as the last call did refills nothing, so a set restated while a member is gone (a move away from it, a renewal) keeps that copy lost.
 - the copy is **damaged**, as read off the disk: a damaged byte that no record names (see [Records](#records-a-copy-finer-than-a-disk)), a failed disk, or a lost directory entry. The copy is clean again once the damaged bytes are rewritten, truncated or deleted.
 - its machine has a **crash** that is decided and the copy is **dirty**: a crash could tear a byte or a directory entry that is not synced, and that tear would damage the copy.
 
