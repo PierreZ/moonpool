@@ -272,9 +272,28 @@ impl World {
                 if after < before && after < oracle_needs(shard.keep, set.len()) {
                     return false;
                 }
+                // A wipe erases what damage leaves: a damaged copy can heal,
+                // a wiped one cannot. A wipe of a copy that can heal keeps
+                // the copies that can heal at what the rule needs.
+                if matches!(fault, OFault::Wipe(_)) && self.can_heal(m, s) {
+                    let others = set
+                        .iter()
+                        .filter(|other| **other != m && self.can_heal(**other, s))
+                        .count();
+                    if others < oracle_needs(shard.keep, set.len()) {
+                        return false;
+                    }
+                }
             }
         }
         true
+    }
+
+    /// Whether copy `(m, s)` holds what it held, damaged or not: its
+    /// machine is not stopped, no wipe of it is decided, and no wipe
+    /// erased it.
+    fn can_heal(&self, m: usize, s: usize) -> bool {
+        !matches!(self.run[m], Run::Stopped | Run::WipeDecided) && !self.erased(m, s)
     }
 
     /// Every fault allowed now, by trying them all.

@@ -704,7 +704,60 @@ impl Engine {
                 });
             }
         }
+        if let Fault::Wipe(_) = fault
+            && let Some(broken) = self.wipe_breaks_healable(ip)
+        {
+            return Err(Refusal::Rule {
+                fault: fault.clone(),
+                shard: broken.0,
+                next: broken.1.next,
+                keeps: broken.1.keeps,
+                of: broken.1.of,
+                needs: broken.1.needs,
+            });
+        }
         Ok(())
+    }
+
+    /// A wipe of `ip` judged on the copies that can still heal: a copy
+    /// lost only to damage (a torn or rotten byte, a crash that tears it)
+    /// comes back when the code repairs it, but a wiped copy never does.
+    /// So a wipe that erases a copy that can heal is refused when its set
+    /// would keep fewer copies that can heal than its rule needs, also when
+    /// the set is already below its rule: faults pile on a lost copy, but
+    /// no wipe turns damage the code can repair into a loss it cannot.
+    fn wipe_breaks_healable(&self, ip: IpAddr) -> Option<(String, Broken)> {
+        let can_heal = |shard: &Shard, at: IpAddr| {
+            !matches!(self.live(at), Live::Stopped | Live::Wiping)
+                && !shard.copies.get(&at).is_some_and(|copy| copy.empty)
+        };
+        for (name, shard) in &self.shards {
+            if !shard.holds(ip) || !can_heal(shard, ip) {
+                continue;
+            }
+            for (next, set) in shard.sets() {
+                if !set.contains(&ip) {
+                    continue;
+                }
+                let keeps = set
+                    .iter()
+                    .filter(|at| **at != ip && can_heal(shard, **at))
+                    .count();
+                let needs = shard.keep.needs(set.len());
+                if keeps < needs {
+                    return Some((
+                        name.clone(),
+                        Broken {
+                            next,
+                            keeps,
+                            of: set.len(),
+                            needs,
+                        },
+                    ));
+                }
+            }
+        }
+        None
     }
 
     /// What `fault` would strike, when the rule allows it (see [`Aim`]).
@@ -1418,6 +1471,41 @@ mod tests {
             "an added machine holds a whole copy"
         );
         assert_eq!(e.slack("s"), Some(1));
+    }
+
+    #[test]
+    fn no_wipe_erases_a_damaged_copy_the_rule_still_needs() {
+        let mut e = engine(3);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        // The code's own crashes tear two copies: the set is below its
+        // rule, and both copies can still heal.
+        e.damaged(ip(1), "s");
+        e.damaged(ip(2), "s");
+        assert_eq!(e.slack("s"), Some(0));
+        assert!(
+            e.check(&Fault::Reboot(ip(1))).is_ok(),
+            "a reboot piles on a lost copy"
+        );
+        e.apply(&Fault::Wipe(ip(1)))
+            .expect("2 and 3 can heal, and the rule needs 2");
+        e.crash_landed(ip(1));
+        assert!(
+            e.check(&Fault::Wipe(ip(2))).is_err(),
+            "a wipe would leave one copy that can heal, and the rule needs 2"
+        );
+        assert!(
+            e.check(&Fault::Wipe(ip(3))).is_err(),
+            "nor a wipe of the whole copy"
+        );
+        // Machine 2 heals: the set is back within its rule, and a wipe of
+        // it would take it below again.
+        e.repaired(ip(2), "s");
+        assert!(e.check(&Fault::Wipe(ip(2))).is_err());
+        assert!(
+            e.check(&Fault::Reboot(ip(2))).is_ok(),
+            "a reboot is a pause"
+        );
     }
 
     #[test]

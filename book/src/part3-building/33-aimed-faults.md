@@ -144,7 +144,7 @@ Outside a simulation `record!` does nothing, like `shard!`. In a simulation, a r
 
 ## The Rule
 
-After a fault, every set of every shard on the target still keeps at least the copies its `Keep` needs, for the whole copies and for each record some copy lost on its own. A fault that does not lower the count of a set costs that set nothing. So faults pile up for free on a copy that is already lost, and the engine waits for a repair before it takes another copy.
+After a fault, every set of every shard on the target still keeps at least the copies its `Keep` needs, for the whole copies and for each record some copy lost on its own. A fault that does not lower the count of a set costs that set nothing. So faults pile up for free on a copy that is already lost, and the engine waits for a repair before it takes another copy. A wipe is the one exception. Damage can heal (the code repairs the bytes), but a wipe erases the copy for good. So for a wipe, a copy that is lost only to damage still counts: a wipe of a copy that can heal must leave every set of its shards with the copies that can heal that its `Keep` needs, also when the set is already below its rule.
 
 A fault that the code causes itself is recorded, not judged. A process that crashes itself (`SimContext::crash`, `SimContext::crash_self`) made that decision, so the engine counts it and never refuses it.
 
