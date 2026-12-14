@@ -233,8 +233,9 @@ impl Drop for Forget {
         self.cluster.with(|state| {
             state.bad.remove(&self.me);
             // Nor does the node hold a known copy until it opens again: a
-            // wipe may take it, and another node that lists it as whole
-            // would tell the engine the copy is back.
+            // wipe may take it, and another node that adds it back as
+            // whole, after a declaration without it, would tell the engine
+            // the copy is back.
             state.whole.remove(&self.me);
             state.listed.remove(&self.me);
             state.seen.remove(&self.me);

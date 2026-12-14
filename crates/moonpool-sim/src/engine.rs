@@ -17,8 +17,9 @@
 //!
 //! - its machine is down with no time to come back ([`Fault::Stop`]), until
 //!   an explicit restart;
-//! - it is empty after a wipe, until a later declaration lists the machine
-//!   again (a declaration lists only whole copies);
+//! - it is empty after a wipe, until a later declaration adds the machine
+//!   back (one that follows a declaration without it); a declaration that
+//!   lists it again, as the last one did, refills nothing;
 //! - it is damaged, until the disk shows the repair ([`Engine::repaired`]);
 //! - its machine has a wipe that is decided and has not landed yet;
 //! - its machine has a crash that is decided and has not landed yet, and
@@ -224,7 +225,7 @@ pub enum Live {
 /// One copy, as the engine counts it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Copy {
-    /// Erased by a wipe, and not listed by a declaration since.
+    /// Erased by a wipe, and not added back by a declaration since.
     pub empty: bool,
     /// Damaged on the disk, and not repaired since.
     pub damaged: bool,
@@ -400,8 +401,11 @@ impl Engine {
 
     /// Declare a shard: the whole truth for `name`, which overwrites the
     /// last declaration. `keep` changes the rule; without it the shard keeps
-    /// the rule it has. Every listed machine holds a whole copy, so a copy
-    /// that a wipe emptied counts again.
+    /// the rule it has. A machine that this call adds (the last call did
+    /// not list it) holds a whole copy, so a copy that a wipe emptied counts
+    /// again once the code drops the machine and adds it back. A machine
+    /// that both calls list keeps the state of its copy: listing a wiped
+    /// machine again does not refill it.
     ///
     /// # Errors
     ///
@@ -444,14 +448,19 @@ impl Engine {
             .sets()
             .flat_map(|(_, set)| set.iter().copied())
             .collect();
-        for ip in &listed {
-            if old.as_ref().is_none_or(|old| !old.holds(*ip)) {
-                fresh.insert(*ip);
-            }
-        }
+        let added: Vec<IpAddr> = listed
+            .iter()
+            .copied()
+            .filter(|ip| old.as_ref().is_none_or(|old| !old.holds(*ip)))
+            .collect();
+        fresh.extend(added.iter().copied());
         fresh.retain(|ip| listed.contains(ip));
         shard.fresh = fresh;
-        for ip in listed {
+        // Only a machine that this call adds holds a whole copy again: the
+        // code put a new copy there. A machine that the last call listed
+        // too keeps the copy it has, so a call that restates a set never
+        // refills a wiped copy.
+        for ip in added {
             shard.copies.entry(ip).or_default().empty = false;
         }
         self.shards.insert(name.to_string(), shard);
@@ -1336,6 +1345,73 @@ mod tests {
         e.apply(&Fault::Reboot(ip(2))).expect("fits");
         e.crash_landed(ip(2));
         assert_eq!(e.slack("s"), Some(0), "a down machine keeps its copy");
+    }
+
+    #[test]
+    fn only_an_added_machine_holds_a_whole_copy_again() {
+        let mut e = engine(4);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        e.apply(&Fault::Wipe(ip(1))).expect("one loss fits");
+        e.crash_landed(ip(1));
+        e.restarted(ip(1));
+        assert!(e.copy(ip(1), "s").empty, "the wipe landed");
+        // A move that lists the wiped machine again, in the old set: it
+        // stays empty, so the engine keeps the other two.
+        e.declare(
+            "s",
+            None,
+            [ip(1), ip(2), ip(3)],
+            Some(vec![ip(2), ip(3), ip(4)]),
+        )
+        .expect("rule kept");
+        assert!(
+            e.copy(ip(1), "s").empty,
+            "a restated machine refills nothing"
+        );
+        assert!(
+            e.check(&Fault::Wipe(ip(2))).is_err(),
+            "the old set keeps 2 of 3 only with machine 2"
+        );
+        // The code drops the machine, then adds it back: a new copy.
+        e.declare("s", None, [ip(2), ip(3)], None)
+            .expect("rule kept");
+        e.declare("s", None, [ip(1), ip(2), ip(3)], None)
+            .expect("rule kept");
+        assert!(
+            !e.copy(ip(1), "s").empty,
+            "an added machine holds a whole copy"
+        );
+        assert_eq!(e.slack("s"), Some(1));
+    }
+
+    #[test]
+    fn a_wiped_machine_that_moves_between_sets_stays_empty() {
+        let mut e = engine(4);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        e.declare(
+            "s",
+            None,
+            [ip(1), ip(2), ip(3)],
+            Some(vec![ip(2), ip(3), ip(4)]),
+        )
+        .expect("rule kept");
+        e.apply(&Fault::Wipe(ip(4))).expect("one loss in next fits");
+        e.crash_landed(ip(4));
+        e.restarted(ip(4));
+        // The move ends: machine 4 goes from `next` to `members`, listed by
+        // both calls, so it stays empty.
+        e.declare("s", None, [ip(2), ip(3), ip(4)], None)
+            .expect("rule kept");
+        assert!(
+            e.copy(ip(4), "s").empty,
+            "a machine both calls list keeps its copy"
+        );
+        assert!(
+            e.check(&Fault::Wipe(ip(2))).is_err(),
+            "the set keeps 2 of 3 only with machine 2"
+        );
     }
 
     #[test]

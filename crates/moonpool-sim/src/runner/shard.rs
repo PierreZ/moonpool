@@ -16,8 +16,8 @@
 //! allowed when every set of every shard on the target still keeps the
 //! copies that its rule needs. The engine counts a copy as lost when its
 //! machine is down with no time to come back, when its machine has a wipe
-//! decided, when it is empty after a wipe (until a later declaration lists
-//! the machine), when its disk shows damage in the bytes the shard
+//! decided, when it is empty after a wipe (until a later declaration adds
+//! the machine back: a restated set refills nothing), when its disk shows damage in the bytes the shard
 //! publishes (until the bytes are rewritten, truncated, deleted or no
 //! longer published), or when a crash is decided on its machine and those
 //! bytes hold writes not synced yet. A machine down with a time to come

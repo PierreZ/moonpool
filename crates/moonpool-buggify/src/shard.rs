@@ -26,8 +26,10 @@
 //!    without it keeps the rule, and a call with it changes the rule. The
 //!    first call for a name must give `keep`: a call without it is an error
 //!    the run reports.
-//! 3. **A call lists only whole copies.** A machine wiped earlier counts as
-//!    a copy again once a later call lists it.
+//! 3. **A call that adds a machine says it holds a whole copy.** A machine
+//!    wiped earlier counts as a copy again once a call adds it back (a call
+//!    after one that did not list it). A call that lists it as the last call
+//!    did refills nothing: restating a set is no repair.
 //! 4. **`members` are addresses the simulator knows**: a process IP
 //!    (`"10.0.1.1"`) or an IP and a port (`"10.0.1.1:4500"`).
 //!

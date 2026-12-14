@@ -68,7 +68,7 @@ Four rules hold:
 
 1. **Each call is the whole truth for that name.** The last call wins and overwrites the topology, from any caller. Call `shard!` from the place that decides the members, so that a late call does not bring back an old set.
 2. **The shard remembers its rule.** The first call gives `keep`. A later call without `keep` keeps the rule, and a call with it changes the rule. A first call with no rule is an error of the code under test: the run reports it as an `assert_always!` violation.
-3. **A call lists only whole copies.** A machine that is still catching up is not a member yet. A machine wiped earlier counts as a copy again once a later call lists it.
+3. **A call that adds a machine says it holds a whole copy.** A machine that is still catching up is not a member yet. A machine wiped earlier counts as a copy again once a call adds it back (a call after one that did not list it). A call that lists it as the last call did refills nothing.
 4. **Members are addresses the simulator knows.** `members` and `next` take any iterator of items that convert into `Replica`: `&str`, `String`, `IpAddr` or `SocketAddr`. A plain IP (`"10.0.1.1"`) or an IP and a port (`"10.0.1.1:4500"`) both name the process at that IP.
 
 With `next`, the shard is moving. Until a later call without `next`, the set `members` and the set `next` must both keep their copies.
@@ -92,7 +92,7 @@ A **copy** is what one machine holds for one shard. The engine counts a copy as 
 
 - its machine is **stopped**: down with no time to come back. A hold-down (`FaultContext::crash`), a self-crash with no restart delay and a retired machine are stops. The copy comes back with the restart.
 - its machine has a **wipe** that is decided and has not landed yet.
-- the copy is **empty**: a wipe landed. It stays lost until a `shard!` call lists the machine again.
+- the copy is **empty**: a wipe landed. It stays lost until a `shard!` call adds the machine back: the code drops it, rebuilds the copy, and lists it again. A call that names it as the last call did refills nothing, so a set restated while a member is gone (a move away from it, a renewal) keeps that copy lost.
 - the copy is **damaged**, as read off the disk: a damaged byte that no record names (see [Records](#records-a-copy-finer-than-a-disk)), a failed disk, or a lost directory entry. The copy is clean again once the damaged bytes are rewritten, truncated or deleted.
 - its machine has a **crash** that is decided and the copy is **dirty**: a crash could tear a byte or a directory entry that is not synced, and that tear would damage the copy.
 

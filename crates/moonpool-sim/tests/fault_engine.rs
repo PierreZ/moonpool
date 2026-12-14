@@ -363,8 +363,11 @@ impl World {
         if let Some(keep) = keep {
             shard.keep = keep;
         }
+        // Only a machine that the call adds holds a whole copy again.
         for m in members.iter().chain(next.iter().flatten()) {
-            shard.listed_at[*m] = Some(now);
+            if !shard.holds(*m) {
+                shard.listed_at[*m] = Some(now);
+            }
         }
         shard.members = members;
         shard.next = next;
@@ -385,8 +388,9 @@ enum Due {
     RestartStopped(usize),
     /// The store rewrites the damaged copy.
     Repair(usize, usize),
-    /// The program lists the wiped copy again, if no later wipe started a
-    /// new repair (the generation).
+    /// The program drops the wiped copy and adds it back once it holds a
+    /// whole copy again, if no later wipe started a new repair (the
+    /// generation): restating a set refills nothing.
     Relist(usize, usize, u64),
 }
 
@@ -537,6 +541,13 @@ impl Program {
                 let current = self.generation.get(&(m, s)).copied();
                 if current == Some(generation) && self.world.erased(m, s) {
                     let shard = self.world.shards[s].clone();
+                    let without = |set: &[usize]| set.iter().copied().filter(|x| *x != m).collect();
+                    self.declare(
+                        s,
+                        None,
+                        without(&shard.members),
+                        shard.next.as_deref().map(without),
+                    );
                     self.declare(s, None, shard.members, shard.next);
                 }
             }
@@ -825,7 +836,7 @@ fn the_engine_finds_every_allowed_fault_and_only_those_4() {
 
 /// A wipe in the middle of a repair is allowed, and the repair starts again:
 /// the copy counts only once a declaration made after the second wipe
-/// lists it.
+/// adds it back (a drop, then an add); restating the set is no repair.
 #[test]
 fn a_wipe_in_the_middle_of_a_repair_is_allowed() {
     let mut world = World::new();
@@ -864,7 +875,23 @@ fn a_wipe_in_the_middle_of_a_repair_is_allowed() {
         Some(0),
         "still waiting for the repair"
     );
-    // The repair that started again ends: the program lists the copy.
+    // Listing the set again refills nothing: the copy stays lost.
+    engine
+        .declare(&name(0), None, ips(&members), None)
+        .expect("rule kept");
+    world.declare(0, None, members.clone(), None);
+    check(&engine, &world);
+    assert_eq!(
+        engine.slack(&name(0)),
+        Some(0),
+        "a restated set is no repair"
+    );
+    // The repair that started again ends: the program drops the copy and
+    // adds it back.
+    engine
+        .declare(&name(0), None, ips(&[1, 2]), None)
+        .expect("rule kept");
+    world.declare(0, None, vec![1, 2], None);
     engine
         .declare(&name(0), None, ips(&members), None)
         .expect("rule kept");
