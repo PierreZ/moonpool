@@ -523,7 +523,7 @@ async fn scan_pairs<F: LocalStorageFile, K: Key>(
 
 /// Hint blocks to write back: the pair, and per batch the offset in its
 /// hint file, the bytes and the writes they name.
-type Rewrite = (u64, Vec<(u64, Vec<u8>, Vec<Resolved>)>);
+type Rewrite = (u64, Vec<(u64, Vec<u8>, Vec<Resolved>, bool)>);
 
 /// After the scan: the last batch, the header of the new pair that fences
 /// the last one, and the rebuilt hints of its tail batches to write back.
@@ -912,12 +912,12 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         // The tail batches kept with rebuilt hints: write them back before
         // the fence makes them part of a sealed pair.
         if let Some((number, batches)) = rewrite {
-            for (at, bytes, writes) in batches {
+            for (at, bytes, writes, rebuilt) in batches {
                 journal.declare_rewrite(number, &writes, at, None);
                 let mut buf = block_buf(bytes.len());
                 buf.as_mut_slice().copy_from_slice(&bytes);
                 write_blocks_durable(&journal.pairs[&number].hint, at / BLOCK_U64, buf).await?;
-                recovery.hints_rewritten = true;
+                recovery.hints_rewritten |= rebuilt;
             }
         }
 
@@ -1468,7 +1468,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// Whether a scrub found damage that only a merge removes: an entry
     /// that no key points at any more, in a pair that is still here. Call
     /// [`merge`](Self::merge) until this is false, whatever the count of
-    /// pairs: the merge closes the active pair first when it is the one.
+    /// pairs: the merge closes the active pair first when it is the one. A
+    /// merge stops at a live damaged entry ([`Merge::damaged`]): write that
+    /// key again or clear it first, or this stays true.
     #[must_use]
     pub fn holds_stale_damage(&self) -> bool {
         self.stale

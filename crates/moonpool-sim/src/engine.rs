@@ -17,9 +17,12 @@
 //!
 //! - its machine is down with no time to come back ([`Fault::Stop`]), until
 //!   an explicit restart;
-//! - it is empty after a wipe, until a later declaration adds the machine
-//!   back (one that follows a declaration without it); a declaration that
-//!   lists it again, as the last one did, refills nothing;
+//! - it is empty after a wipe: for a shard whose records the code names
+//!   (`record!`, `record::claim`), until a keyed byte or a claimed file of
+//!   the shard is on its disk again ([`Engine::keyed`]); for another shard,
+//!   until a later declaration adds the machine back (one that follows a
+//!   declaration without it), and a declaration that lists it again, as
+//!   the last one did, refills nothing;
 //! - it is damaged, until the disk shows the repair ([`Engine::repaired`]);
 //! - its machine has a wipe that is decided and has not landed yet;
 //! - its machine has a crash that is decided and has not landed yet, and

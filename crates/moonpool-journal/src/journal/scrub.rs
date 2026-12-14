@@ -348,8 +348,13 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 out,
             )
             .await?;
-            self.repair_padding((number, hint_off, offset), &writes, &entry_intact, out)
-                .await?;
+            self.repair_padding(
+                (number, hint_off, offset),
+                &writes,
+                (&slot_bad, &entry_intact),
+                out,
+            )
+            .await?;
         }
 
         self.mark_corrupt(number, &writes, &entry_intact, out);
@@ -368,12 +373,15 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// The block is written whole, with the bytes of the entries in it as
     /// they read: every entry in it must be intact, and its last write the
     /// copy of its key the journal reads; else the pair holds stale damage
-    /// and waits for a merge.
+    /// and waits for a merge. It waits while an entry of the block has an
+    /// unsound hint record or key copy (a torn rewrite would leave it
+    /// nothing to come back from) or a damaged live entry (the caller
+    /// writes it again).
     async fn repair_padding(
         &mut self,
         (number, hint_off, entries_end): (u64, u64, u64),
         writes: &[Resolved],
-        entry_intact: &[bool],
+        (slot_bad, entry_intact): (&[bool], &[bool]),
         out: &mut Scrub<K>,
     ) -> std::io::Result<()> {
         let pad_end = align_up(entries_end, BLOCK_U64);
@@ -389,6 +397,25 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             return Ok(());
         }
         let in_block = |write: &Resolved| write.offset + write.ident.footprint() > first;
+        // A torn rewrite of the block tears its entries: each must have a
+        // sound hint record (and key copy) to come back from at the next
+        // open. A hint the scrub just repaired reads sound at the next pass.
+        let twins = writes
+            .iter()
+            .zip(slot_bad)
+            .all(|(write, bad)| !in_block(write) || (!*bad && !write.key_rebuilt));
+        if !twins {
+            return Ok(());
+        }
+        // A damaged live entry in the block is corrupt: the caller writes
+        // it again, and the next pass sees the block once more.
+        let damaged_live = writes
+            .iter()
+            .zip(entry_intact)
+            .any(|(write, intact)| !*intact && in_block(write) && self.is_live(number, write));
+        if damaged_live {
+            return Ok(());
+        }
         let whole = writes
             .iter()
             .zip(entry_intact)
@@ -506,6 +533,15 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 continue;
             }
             if !named.iter().all(|(index, _)| entry_intact[*index]) {
+                // A damaged entry the block names that is still live is
+                // corrupt, and the caller writes it again; once none is,
+                // the block waits for a merge.
+                let live = named.iter().any(|(index, _)| {
+                    !entry_intact[*index] && self.is_live(number, &writes[*index])
+                });
+                if !live && (damaged || padding_bad) {
+                    self.note_stale(number, out);
+                }
                 continue;
             }
             if !damaged && !writes.last().is_some_and(|last| self.is_live(number, last)) {
@@ -513,7 +549,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 self.note_stale(number, out);
                 continue;
             }
-            if padding_bad {
+            // A damaged record makes the block differ too: the rewrite
+            // counts as a hint repair then.
+            if padding_bad && !damaged {
                 out.padding_repaired += 1;
             }
             self.declare_rewrite(number, writes, hint_off, Some(&span));

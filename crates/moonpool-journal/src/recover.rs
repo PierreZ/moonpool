@@ -109,9 +109,11 @@ pub(crate) struct FileScan {
     /// Hint records (and key area copies of keys) rebuilt from their
     /// entries.
     pub rebuilt: u32,
-    /// The hint blocks and key area of each tail batch, whole, its rebuilt
-    /// hints included: the open writes them back before it fences the pair.
-    pub rewrite: Vec<(u64, Vec<u8>, Vec<Resolved>)>,
+    /// The hint blocks and key area of each tail batch whose hints were
+    /// rebuilt or whose rest was torn, whole: the open writes them back
+    /// before it fences the pair.
+    /// The last item says whether the open rebuilt a hint record of it.
+    pub rewrite: Vec<(u64, Vec<u8>, Vec<Resolved>, bool)>,
 }
 
 /// The facts of the open the scan judges against.
@@ -605,21 +607,11 @@ pub(crate) async fn scan<F: LocalStorageFile>(
             check_tail(data, data_len, &mut writes, context).await?;
         }
         let region = slots_end - hint_off + key_area_len(writes.iter().map(|w| &w.ident));
-        // The hint region of a tail batch goes back to the hint file whole,
-        // its rebuilt hints included, also when an entry of the batch is
-        // damaged: a merge walks the hint file to find what is live. A
-        // crash may have torn the region while its hint records survived
-        // (the rest of the last hint block, which no read checks), so the
-        // region is written again even when nothing was rebuilt: the open
-        // leaves no byte of the tail that the crash tore. Several batches
-        // in turn can be the tail: a crash lost the hints of each. A
-        // damaged entry keeps the hint record that was there: a valid
-        // record is not taken away, and an empty or damaged one makes the
-        // next open read the entry again and find it damaged.
-        if tail {
-            let bytes = rewrite_of(&writes, &read, context.tag);
-            debug_assert_eq!(u64_of(bytes.len()), region, "the batch's hint region");
-            out.rewrite.push((hint_off, bytes, writes.clone()));
+        if tail
+            && let Some(rewrite) =
+                tail_rewrite(&writes, &read, (hint_off, region), rebuilt, context.tag)
+        {
+            out.rewrite.push(rewrite);
         }
         out.rebuilt += rebuilt;
         out.batches.push(writes);
@@ -705,4 +697,30 @@ pub(crate) fn encode_hints(writes: &[Resolved], tag: u32) -> Vec<u8> {
         }
     }
     bytes
+}
+
+/// The hint region of a tail batch at `hint_off` that the open writes back,
+/// if any. The rebuilt hints of a tail batch go back to the hint file, also
+/// when an entry of the batch is damaged: a merge walks the hint file to
+/// find what is live. Several batches in turn can be the tail: a crash lost
+/// the hints of each. A damaged entry keeps the hint record that was there:
+/// a valid record is not taken away, and an empty or damaged one makes the
+/// next open read the entry again and find it damaged. When nothing was
+/// rebuilt, the region goes back still when every entry of the batch is
+/// intact: a crash may have torn the rest of the last hint block while every
+/// hint record survived, and no read checks those bytes (a torn sector can
+/// even read as the zeros it held). Next to a damaged entry it does not: a
+/// crash of this write could tear the records of the intact entries, and the
+/// next open would then drop the batch or refuse it.
+fn tail_rewrite(
+    writes: &[Resolved],
+    read: &[u8],
+    (hint_off, region): (u64, u64),
+    rebuilt: u32,
+    tag: u32,
+) -> Option<(u64, Vec<u8>, Vec<Resolved>, bool)> {
+    let bytes = rewrite_of(writes, read, tag);
+    debug_assert_eq!(u64_of(bytes.len()), region, "the batch's hint region");
+    let intact = writes.iter().all(|write| !write.damaged);
+    (rebuilt > 0 || intact).then(|| (hint_off, bytes, writes.to_vec(), rebuilt > 0))
 }

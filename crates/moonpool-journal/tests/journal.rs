@@ -1704,7 +1704,10 @@ fn an_open_writes_the_tail_hint_region_again_when_nothing_was_rebuilt() {
         flip(&mut sim, hint.clone(), padding).await;
         let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
         assert_eq!(recovery.rebuilt, 0, "{recovery:?}");
-        assert!(recovery.hints_rewritten, "{recovery:?}");
+        assert!(
+            !recovery.hints_rewritten,
+            "no hint was rebuilt: {recovery:?}"
+        );
         drop(journal);
         let byte = run(&mut sim, move |provider| async move {
             let file = provider.open(&hint, OpenOptions::read_write()).await?;
@@ -2221,5 +2224,57 @@ fn a_merge_deletes_a_pair_whose_dead_entry_rotted() {
         assert_eq!(one.expect("read 1").len(), 100);
         let (_, two) = read(&mut sim, journal, 2).await;
         assert_eq!(two.expect("read 2").len(), 100);
+    });
+}
+
+/// The open writes back a torn hint padding of the tail batch only when
+/// every entry of the batch is intact: a crash of that write could tear
+/// the hint of the intact entries too, and next to a damaged entry the
+/// next open would then drop the batch or refuse.
+#[test]
+fn an_open_leaves_the_hint_padding_of_a_tail_batch_with_a_damaged_entry() {
+    runtime().block_on(async {
+        let mut sim = sim(78);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100)]).await;
+        let ((hint, at), _) = spots(&journal, 1);
+        let entry = header_spot(&journal, 2);
+        drop(journal);
+        let padding = at + 300;
+        flip(&mut sim, hint.clone(), padding).await;
+        flip(&mut sim, entry.0, entry.1).await;
+        let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(recovery.corrupt, vec![(2, id_of(2))]);
+        assert!(!recovery.hints_rewritten, "{recovery:?}");
+        drop(journal);
+        assert_ne!(
+            byte_at(&mut sim, hint, padding).await,
+            0,
+            "the open left it"
+        );
+    });
+}
+
+/// A torn rewrite of a data block tears its entries, so the scrub rewrites
+/// the padding of a block only once each entry in it has a sound hint
+/// record: here the next pass, after this one repaired the hint.
+#[test]
+fn a_scrub_repairs_the_padding_of_a_block_once_its_hints_are_sound() {
+    runtime().block_on(async {
+        let mut sim = sim(79);
+        let journal = five(&mut sim).await;
+        let layout = journal.layout(3).expect("live");
+        let data = (layout.entry.path.clone(), layout.entry.bytes.end + 10);
+        let ((hint, at), _) = spots(&journal, 3);
+        flip(&mut sim, hint, at).await;
+        flip(&mut sim, data.0.clone(), data.1).await;
+        let (journal, first) = scrub_pass(&mut sim, journal, 0).await;
+        assert_eq!(first.hints_repaired, 1, "{first:?}");
+        assert_eq!(first.padding_repaired, 0, "{first:?}");
+        assert_ne!(byte_at(&mut sim, data.0.clone(), data.1).await, 0);
+        let (journal, second) = scrub_pass(&mut sim, journal, 0).await;
+        assert_eq!(second.padding_repaired, 1, "{second:?}");
+        assert_eq!(byte_at(&mut sim, data.0, data.1).await, 0);
+        drop(journal);
     });
 }
