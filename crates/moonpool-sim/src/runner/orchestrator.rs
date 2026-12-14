@@ -472,6 +472,9 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         )
         .await
         .map_err(|()| env.deadlock())?;
+        // The quiet tail ran in `check()`, on the live processes: every
+        // shard must be able to advance again.
+        sim.check_shards_settled();
         results.extend(check_results);
         trigger_shutdown(sim, env);
         results.extend(Self::stop_injectors(injectors).await);
@@ -656,6 +659,9 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         Self::pump_observability(sim, env.obs);
 
         // === 7. CHECK PHASE (executor spawn + cooperative stepping) ===
+        // The quiet tail ended with the run phase: every shard must be able
+        // to advance again.
+        sim.check_shards_settled();
         let (final_workloads, check_results) =
             Self::do_check_phase(sim, (returned_workloads, check_contexts), env, None)
                 .await
@@ -691,9 +697,6 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         env: &IterationEnv<'_, P>,
         process_manager: Option<&mut ProcessManager<'_, P>>,
     ) -> Result<CompletedWorkloads<P>, ()> {
-        // The faults stopped and the workloads are done: every shard must
-        // be able to advance again.
-        sim.check_shards_settled();
         let (check_handles, check_ips) = Self::spawn_workload_tasks(
             "check",
             workloads,

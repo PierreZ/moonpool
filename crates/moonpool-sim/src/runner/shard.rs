@@ -227,6 +227,8 @@ pub(crate) struct CopyMarks {
     pub(crate) dirty: BTreeSet<String>,
     /// For the other shards, the records lost on their own.
     pub(crate) records: BTreeMap<String, crate::engine::Records>,
+    /// The shards that some byte of the disk carries a `record!` key of.
+    pub(crate) keyed: BTreeSet<String>,
 }
 
 #[derive(Debug, Default)]
@@ -620,6 +622,9 @@ impl ShardBook {
                 }
                 book.engine
                     .set_dirty(ip, &name, marks.dirty.contains(&name));
+                if marks.keyed.contains(&name) {
+                    book.engine.keyed(ip, &name);
+                }
             }
         }
     }

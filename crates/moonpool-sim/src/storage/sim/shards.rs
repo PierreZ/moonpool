@@ -38,6 +38,15 @@ impl StorageState {
         if machine.is_empty() {
             return marks;
         }
+        marks.keyed = self
+            .path_to_file
+            .range((ip, String::new())..)
+            .take_while(|((owner, _), _)| *owner == ip)
+            .filter_map(|(_, file_id)| self.files.get(file_id))
+            .flat_map(|file| self.records.shards_keyed_in(&file.image))
+            .map(|shard| shard.to_string())
+            .filter(|shard| machine.contains(shard))
+            .collect();
         let now = self.disk_now(ip);
         let view = self.record_view(ip, &now);
         if self.failed_disks.contains(&ip) {

@@ -4,7 +4,10 @@
 //!   below its rule, and the step check fails the run;
 //! - **it settles**: the code stops two of three copies of a shard itself
 //!   (the engine records that, and does not judge it), nobody restarts
-//!   them, and the check at the end of the faults fails the run.
+//!   them, and the check at the end of the faults fails the run;
+//! - **it settles in the quiet tail**: in a run whose `check()` runs on
+//!   the live processes, the code heals a shard during `check()`, and the
+//!   check judges once `check()` returned.
 //!
 //! The same run with nothing planted stays green.
 
@@ -14,7 +17,7 @@ use async_trait::async_trait;
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_sim::{
     GroupFaults, Keep, Process, RebootKind, SimContext, SimulationBuilder, SimulationReport,
-    SimulationResult, TimeProvider, Workload,
+    SimulationResult, TimeProvider, Workload, record, shard,
 };
 
 /// What a replica does once its copy is durable.
@@ -59,7 +62,7 @@ impl Process for Replica {
     }
 }
 
-/// Keeps the run going for five seconds.
+/// Keeps the run going for five seconds, and its `check()` for three.
 struct Wait;
 
 #[async_trait]
@@ -70,6 +73,59 @@ impl Workload for Wait {
 
     async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
         let _ = ctx.time().sleep(Duration::from_secs(5)).await;
+        Ok(())
+    }
+
+    async fn check(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        let _ = ctx.time().sleep(Duration::from_secs(3)).await;
+        Ok(())
+    }
+}
+
+/// One of three replicas of the shard `s`, whose records the code names.
+/// The first replica writes its record and holds `s` alone. Near the end
+/// of the run it lists all three: the two others hold no record yet, so
+/// `s` is below its rule, by the code's own call. They write their record
+/// one second into `check()`.
+struct Late;
+
+/// Write the record of replica `id` of `s`, durable.
+async fn write_record(ctx: &SimContext, id: u64) -> SimulationResult<()> {
+    let file = ctx
+        .storage()
+        .open("data", OpenOptions::create_write())
+        .await?;
+    record!("s", id, [("data", 0..512)]);
+    file.write_at(0, &[7; 512]).await?;
+    file.sync_all().await?;
+    ctx.storage().sync_dir(".").await?;
+    Ok(())
+}
+
+#[async_trait]
+impl Process for Late {
+    fn name(&self) -> &'static str {
+        "late"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        let me = ctx.my_ip().to_string();
+        let ip = |last: u8| format!("10.0.1.{last}");
+        if me == ip(1) {
+            shard!("s", keep = Keep::AtLeast(1), members = vec![me.clone()]);
+            write_record(ctx, 1).await?;
+            if ctx.time().sleep(Duration::from_millis(4500)).await.is_ok() {
+                shard!(
+                    "s",
+                    keep = Keep::Majority,
+                    members = vec![ip(1), ip(2), ip(3)]
+                );
+            }
+        } else if ctx.time().sleep(Duration::from_secs(6)).await.is_ok() {
+            let id = if me == ip(2) { 2 } else { 3 };
+            write_record(ctx, id).await?;
+        }
+        ctx.shutdown().cancelled().await;
         Ok(())
     }
 }
@@ -91,6 +147,21 @@ fn names(report: &SimulationReport, message: &str) -> bool {
         .assertion_violations
         .iter()
         .any(|violation| violation.contains(message))
+}
+
+#[test]
+fn a_shard_the_code_heals_during_a_live_check_settles() {
+    let report = SimulationBuilder::new()
+        .processes(3, || Box::new(Late))
+        .faults(GroupFaults::Dynamic)
+        .workload(Wait)
+        .chaos_duration(Duration::from_mins(10))
+        .chaos_until_run_ends()
+        .set_iterations(1)
+        .set_debug_seeds(vec![5])
+        .run()
+        .expect("simulation configuration is valid");
+    assert_eq!(report.failed_runs, 0, "{:?}", report.assertion_violations);
 }
 
 #[test]
