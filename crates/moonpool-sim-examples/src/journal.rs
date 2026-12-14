@@ -243,11 +243,12 @@ struct LastBatch {
 
 impl LastBatch {
     /// This batch as the oracle of `disk` judges it. Only two faults on the
-    /// last batch look like a crash in its commit, and an honest disk makes
-    /// none: there, nothing is voided.
-    fn on(&self, disk: Disk) -> Self {
+    /// last batch look like a crash in its commit: an honest disk makes
+    /// none, and on the keyed disk two faults on one record cost the whole
+    /// copy. Where the disk shows no such damage, nothing is voided.
+    fn on(&self, disk: Disk, allowed: &Allowed) -> Self {
         Self {
-            witnessed: self.witnessed || disk == Disk::Honest,
+            witnessed: self.witnessed || !disk.may_refuse(allowed),
             before: self.before.clone(),
         }
     }
@@ -458,6 +459,20 @@ impl Ledger {
             .0
             .lock()
             .expect("ledger lock poisoned: prior task panicked"))
+    }
+
+    /// On the keyed disk, once a reconcile made the ledger hold what the
+    /// disk holds (the damage an earlier open saw is adopted or repaired):
+    /// only what the disk still shows may cost anything from here, so a
+    /// strike that once cost the whole copy does not excuse every later
+    /// loss.
+    fn adopt_damage(&self, ctx: &SimContext) {
+        if let Ok(damage) = ctx.storage().record_damage() {
+            self.with(|state| {
+                state.allowed = Allowed::default();
+                state.allowed.add(&damage);
+            });
+        }
     }
 
     /// What the keyed disk may show as damage now.
@@ -1052,7 +1067,7 @@ async fn reconcile(
             state.floor,
             state.meta.clone(),
             state.pending.clone().unwrap_or_default(),
-            state.last.on(disk),
+            state.last.on(disk, &state.allowed),
             state.allowed.clone(),
         )
     });
@@ -1138,6 +1153,9 @@ async fn reconcile(
     });
     if !rewrite.is_empty() || !cleared.is_empty() {
         repair(ctx, journal, ledger, (rewrite, cleared)).await?;
+    }
+    if disk == Disk::Keyed {
+        ledger.adopt_damage(ctx);
     }
     Ok(())
 }
@@ -1587,16 +1605,28 @@ async fn step(
     // Where the batch's puts live, as the journal declared them: no
     // knowledge of the format here.
     let held = copies(ctx);
+    let puts: Vec<Put> = pending
+        .puts
+        .iter()
+        .filter_map(|(position, _)| held.get(position).and_then(Put::of))
+        .collect();
+    // The batch's hint records, one after another in one file. A phantom
+    // write on the faulty disk can keep this batch's hints off the disk;
+    // its positions then show their older copies, and the strikes that
+    // need that order skip the batch.
+    let consecutive = puts.len() == pending.puts.len()
+        && puts.iter().enumerate().all(|(index, put)| {
+            put.record.path == puts[0].record.path
+                && put.record.bytes.start
+                    == puts[0].record.bytes.start + u64_of(index * RECORD_SIZE)
+        });
     let target = Target {
-        puts: pending
-            .puts
-            .iter()
-            .filter_map(|(position, _)| held.get(position).and_then(Put::of))
-            .collect(),
+        puts,
         // Two puts at one position share one layout, so the hint records no
         // longer follow the puts one for one: the strikes that need that
         // order skip such a batch.
-        puts_only: pending.clears.is_empty()
+        puts_only: consecutive
+            && pending.clears.is_empty()
             && pending
                 .puts
                 .iter()
@@ -1710,13 +1740,7 @@ impl FaultInjector for JournalStrike {
             if first_block {
                 // Every record of the first hint block and the first entry's
                 // header: the records past that block still witness the batch.
-                for (index, layout) in target.puts.iter().take(RECORDS_PER_BLOCK).enumerate() {
-                    assert_always!(
-                        layout.record.bytes.start
-                            == first.record.bytes.start + u64_of(index * RECORD_SIZE),
-                        "a batch's hint records follow its puts, one block after another",
-                        { "index" => index }
-                    );
+                for layout in target.puts.iter().take(RECORDS_PER_BLOCK) {
                     spots.push((&layout.record.path, layout.record.bytes.start + 20));
                 }
                 spots.push((&first.entry.path, first.entry.bytes.start + 20));
@@ -1724,14 +1748,14 @@ impl FaultInjector for JournalStrike {
                 for layout in &target.puts {
                     spots.push((&layout.record.path, layout.record.bytes.start + 20));
                 }
-                let at = ctx.random().random_range(first.entry.bytes.clone());
-                spots.push((&first.entry.path, at));
+                // The entry's header: its declared location runs on through
+                // the padding, which no open reads.
+                spots.push((&first.entry.path, first.entry.bytes.start + 20));
             } else {
                 let at = ctx.random().random_range(0..target.puts.len());
                 let layout = &target.puts[at];
                 spots.push((&layout.record.path, layout.record.bytes.start + 20));
-                let at = ctx.random().random_range(layout.entry.bytes.clone());
-                spots.push((&layout.entry.path, at));
+                spots.push((&layout.entry.path, layout.entry.bytes.start + 20));
             }
             // A phantom write on this disk may have kept an acknowledged
             // batch off the durable image: then there is nothing to rot.
@@ -1805,6 +1829,11 @@ impl FaultInjector for KeyStrike {
                 let at = ctx.random().random_range(0..copy.locations.len());
                 vec![pick(&copy.locations[at])]
             } else if draw < 8 {
+                if copy.locations.len() < 2 {
+                    // A hint rewritten by an open or a scrub declares its
+                    // record alone: there is no second location to rot.
+                    continue;
+                }
                 copy.locations.iter().take(2).map(pick).collect()
             } else {
                 // A byte anywhere in a file that holds a location of it, up

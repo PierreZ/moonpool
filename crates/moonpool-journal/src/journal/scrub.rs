@@ -24,7 +24,7 @@ use crate::format::{
     BLOCK, BLOCK_U64, FileHeader, Id, Kind, RECORDS_PER_BLOCK, align_up, entry_footprint, usize_of,
 };
 use crate::io::{block_buf, read_bytes, read_from_device, write_blocks_durable};
-use crate::pair::{DATA_COPY, HINT_COPY, hint_name};
+use crate::pair::{DATA_COPY, HINT_COPY};
 use crate::recover::{Context, Hints, Resolved, Slots, batch_size, encode_hints, hint_at, resolve};
 use crate::runs::{Want, plan, read_run};
 
@@ -378,13 +378,7 @@ impl<P: LocalStorageProvider> Journal<P> {
             let damaged = u32::try_from(damaged).expect("64 records to a block");
             if entry_intact[range.clone()].iter().all(|intact| *intact) {
                 let first = hint_off + crate::format::u64_of(block) * BLOCK_U64;
-                if let Some(shard) = &self.config.shard {
-                    let path = format!("{}/{}", self.dir, hint_name(number));
-                    let end = first + BLOCK_U64;
-                    crate::records::declare_hints(shard, &path, &writes[range.clone()], end, |w| {
-                        self.is_live(number, w)
-                    });
-                }
+                self.declare_rewrite(number, &writes[range.clone()], first + BLOCK_U64);
                 let bytes = encode_hints(&writes[range], 1, self.tag);
                 let mut buf = block_buf(BLOCK);
                 buf.as_mut_slice().copy_from_slice(&bytes);

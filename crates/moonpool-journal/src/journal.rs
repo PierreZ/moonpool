@@ -743,12 +743,7 @@ impl<P: LocalStorageProvider> Journal<P> {
         // The last batch kept with rebuilt hints: write them back before
         // the fence makes the batch part of a sealed pair.
         if let Some((number, (at, bytes, writes))) = rewrite {
-            if let Some(shard) = &journal.config.shard {
-                let path = format!("{}/{}", journal.dir, hint_name(number));
-                records::declare_hints(shard, &path, &writes, at + u64_of(bytes.len()), |w| {
-                    journal.is_live(number, w)
-                });
-            }
+            journal.declare_rewrite(number, &writes, at + u64_of(bytes.len()));
             let mut buf = block_buf(bytes.len());
             buf.as_mut_slice().copy_from_slice(&bytes);
             write_blocks_durable(&journal.pairs[&number].hint, at / BLOCK_U64, buf).await?;
@@ -958,6 +953,17 @@ impl<P: LocalStorageProvider> Journal<P> {
             .slots
             .iter()
             .map(|(&position, at)| (position, state_of(at)))
+    }
+
+    /// Declare the live hint records of `writes`, rewritten in pair
+    /// `file`'s hint file up to `end` (see [`records::declare_hints`]).
+    fn declare_rewrite(&self, file: u64, writes: &[Resolved], end: u64) {
+        if let Some(shard) = &self.config.shard
+            && moonpool_buggify::record::is_active()
+        {
+            let path = format!("{}/{}", self.dir, hint_name(file));
+            records::declare_hints(shard, &path, writes, end, |w| self.is_live(file, w));
+        }
     }
 
     /// Whether `write`, read from pair `file`, is the copy of its position
