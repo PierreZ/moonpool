@@ -132,7 +132,6 @@ impl KeyMap {
     }
 
     /// The key of the byte at `offset`, if it has one.
-    #[cfg(test)]
     pub(crate) fn key_at(&self, offset: u64) -> Option<Key> {
         self.overlapping(offset..offset + 1)
             .next()

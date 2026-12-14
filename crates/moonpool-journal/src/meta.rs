@@ -186,6 +186,11 @@ impl<F: LocalStorageFile> MetaFile<F> {
     /// `held`, the value this open holds, one copy at a time. Returns how
     /// many copies were rewritten. Both copies damaged is no loss here: the
     /// open holds the value, so both are written again.
+    ///
+    /// The blocks between the copies hold nothing and nothing reads them:
+    /// they are written again, zeros, on each pass. Damage there is lost
+    /// on nobody, but a simulator that counts it (a byte with no key costs
+    /// the whole copy, see `moonpool_buggify::record!`) sees it go.
     pub async fn scrub(&self, held: &Meta) -> std::io::Result<u32> {
         read_from_device(&self.file).await?;
         let mut repaired = 0;
@@ -195,6 +200,13 @@ impl<F: LocalStorageFile> MetaFile<F> {
                 repaired += 1;
             }
         }
+        let between = Copy::B.block() - 1;
+        write_blocks_durable(
+            &self.file,
+            1,
+            block_buf(crate::format::usize_of(between * BLOCK_U64)),
+        )
+        .await?;
         Ok(repaired)
     }
 

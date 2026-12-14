@@ -36,7 +36,7 @@ fn the_futures_of_a_journal_over_tokio_are_send() {
         provider.clone(),
         "dir",
         JournalId(1),
-        config,
+        config.clone(),
         b"",
     ));
     is_send(&Plain::open(provider.clone(), "dir", JournalId(1), config));

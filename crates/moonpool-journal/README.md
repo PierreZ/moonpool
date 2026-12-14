@@ -48,10 +48,10 @@ journal.commit(batch).await?;
 | `Journal<P>` | `create`, `open` (recover), `commit`, `read`, `replay`, over any `LocalStorageProvider`; `Send` when `P` is |
 | `Journal::peek_meta` | Read a closed journal's metainfo without recovery, repair or sync |
 | `Batch` | What one commit makes durable, whole or not at all: `put`, `clear`, `truncate_prefix`, `set_meta` |
-| `JournalConfig` | The size at which a data file rolls (`max_file_size`, bitcask's knob); the step by which the active files grow ahead with zeros (`grow_step`); direct I/O |
+| `JournalConfig` | The size at which a data file rolls (`max_file_size`, bitcask's knob); the step by which the active files grow ahead with zeros (`grow_step`); direct I/O; the shard the journal is one copy of (`shard`): each put is then declared to the simulator with `record!`, its position the identifier, so damage costs one position, not the whole copy |
 | `Id` / `JournalId` | The caller's 24-byte identity per entry; the journal's own identity |
 | `State` / `Recovery` | What a position holds (`Live`, `Corrupt`); what opening found and repaired |
-| `Journal::layout` / `Layout` / `Region` | The file and byte range of a position's hint record and entry, for diagnostics and for aiming a fault in a test |
+| `Journal::layout` / `Layout` / `Region` | The file and byte range of a position's hint record and entry, for diagnostics |
 | `Journal::pairs` | The numbers of the file pairs on disk |
 | `OpenError` / `CommitError` / `ReadError` / `Durable` | Operating errors versus evidence of damage (`OpenError::is_evidence`) |
 

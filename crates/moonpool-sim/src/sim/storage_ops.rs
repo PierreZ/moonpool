@@ -620,6 +620,56 @@ impl SimWorld {
         self.inner.read().storage.durable_bytes(ip, path)
     }
 
+    /// The copy of each record on `ip`'s disk: per shard, store and
+    /// identifier, the last [`record!`](crate::record!) declaration whose
+    /// locations all landed. For a test that aims damage at one record.
+    /// Takes no simulated time and draws no randomness.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the simulation lock is poisoned by a prior task panic.
+    #[must_use]
+    pub fn record_copies(&self, ip: IpAddr) -> Vec<crate::storage::RecordCopy> {
+        self.inner.read().storage.record_copies(ip)
+    }
+
+    /// The record whose key is on the byte at `offset` of `ip`'s file at
+    /// `path`: the shard and identifier of the last
+    /// [`record!`](crate::record!) declaration whose write put it there,
+    /// or `None` for a byte with no key. For a test that checks that a
+    /// program declares the bytes it reads. Takes no simulated time and
+    /// draws no randomness.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::NotFound`] if `ip` has no file at `path`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the simulation lock is poisoned by a prior task panic.
+    pub fn record_at(
+        &self,
+        ip: IpAddr,
+        path: &str,
+        offset: u64,
+    ) -> Result<Option<(String, u64)>, StorageError> {
+        self.inner.read().storage.record_at(ip, path, offset)
+    }
+
+    /// The damage `ip`'s disk shows now, counted in records: for a test
+    /// that checks that the [`record!`](crate::record!) declarations of a
+    /// program are true (when no whole copy is lost, the program loses at
+    /// most the damaged records). Takes no simulated time and draws no
+    /// randomness.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the simulation lock is poisoned by a prior task panic.
+    #[must_use]
+    pub fn record_damage(&self, ip: IpAddr) -> crate::storage::RecordDamage {
+        self.inner.read().storage.record_damage(ip)
+    }
+
     /// [`fail_file_with_eio`](Self::fail_file_with_eio) on `ip`'s file at
     /// `path` alone.
     ///

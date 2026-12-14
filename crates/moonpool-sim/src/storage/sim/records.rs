@@ -418,7 +418,78 @@ impl RecordBook {
     }
 }
 
+impl RecordBook {
+    /// The copy of each record that `images` hold: per shard, store and
+    /// identifier, the last declaration whose locations all carry its key.
+    pub(crate) fn copies<'a>(
+        &self,
+        images: impl IntoIterator<Item = &'a FileImage>,
+    ) -> Vec<crate::storage::RecordCopy> {
+        let mut carried: BTreeMap<u64, BTreeMap<u16, u64>> = BTreeMap::new();
+        for image in images {
+            for (bytes, key) in image.keys().runs() {
+                let (number, index) = split_key(key);
+                *carried.entry(number).or_default().entry(index).or_default() +=
+                    bytes.end - bytes.start;
+            }
+        }
+        let mut last: BTreeMap<(&str, &str, u64), &Declaration> = BTreeMap::new();
+        for (number, locations) in &carried {
+            let Some(declaration) = self.declarations.get(number) else {
+                continue;
+            };
+            let complete = declaration.locations.iter().enumerate().all(|(index, at)| {
+                let index = u16::try_from(index).unwrap_or(u16::MAX);
+                locations.get(&index).copied().unwrap_or_default() == at.bytes.end - at.bytes.start
+            });
+            if complete {
+                // In the order of the numbers: a later one replaces it.
+                last.insert(
+                    (&declaration.shard, &declaration.store, declaration.id),
+                    declaration,
+                );
+            }
+        }
+        last.into_values()
+            .map(|declaration| crate::storage::RecordCopy {
+                shard: declaration.shard.to_string(),
+                id: declaration.id,
+                locations: declaration
+                    .locations
+                    .iter()
+                    .map(|at| (at.path.to_string(), at.bytes.clone()))
+                    .collect(),
+            })
+            .collect()
+    }
+}
+
+impl RecordView {
+    /// The view, for a test.
+    pub(crate) fn report(&self) -> crate::storage::RecordDamage {
+        crate::storage::RecordDamage {
+            damaged: self
+                .damaged
+                .iter()
+                .map(|(shard, id)| (shard.to_string(), *id))
+                .collect(),
+            whole: self.whole.iter().map(ToString::to_string).collect(),
+            machine: self.machine,
+        }
+    }
+}
+
 impl super::state::StorageState {
+    /// The copy of each record on `ip`'s disk ([`RecordBook::copies`]).
+    pub(crate) fn record_copies(&self, ip: IpAddr) -> Vec<crate::storage::RecordCopy> {
+        let files = self
+            .path_to_file
+            .range((ip, String::new())..)
+            .take_while(|((owner, _), _)| *owner == ip)
+            .filter_map(|(_, file_id)| self.files.get(file_id).map(|file| &file.image));
+        self.records.copies(files)
+    }
+
     /// What the disk of `ip` shows for the records of its shards, changed
     /// as `fault` says. Only the files that have a name count: an unlinked
     /// file is gone from the disk for every later open.
@@ -597,6 +668,41 @@ impl RecordView {
 }
 
 impl StorageEngine {
+    /// The record whose key is on the byte at `offset` of `ip`'s file at
+    /// `path`, as it reads now: its shard and identifier.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::NotFound`](crate::storage::StorageError::NotFound)
+    /// if `ip` has no file at `path`.
+    pub(crate) fn record_at(
+        &self,
+        ip: IpAddr,
+        path: &str,
+        offset: u64,
+    ) -> Result<Option<(String, u64)>, crate::storage::StorageError> {
+        let file_id = self.file_id_of(ip, path)?;
+        let key = self
+            .state
+            .files
+            .get(&file_id)
+            .and_then(|file| file.image.keys().key_at(offset));
+        Ok(key.and_then(|key| {
+            let declaration = self.state.records.declarations.get(&split_key(key).0)?;
+            Some((declaration.shard.to_string(), declaration.id))
+        }))
+    }
+
+    /// The copy of each record on `ip`'s disk.
+    pub(crate) fn record_copies(&self, ip: IpAddr) -> Vec<crate::storage::RecordCopy> {
+        self.state.record_copies(ip)
+    }
+
+    /// The damage `ip`'s disk shows, in records.
+    pub(crate) fn record_damage(&self, ip: IpAddr) -> crate::storage::RecordDamage {
+        self.state.record_view(ip, &Hypothesis::default()).report()
+    }
+
     /// Keep a `record!` call of a task of `owner`.
     pub(crate) fn declare_record(&mut self, owner: Option<IpAddr>, record: Record) {
         self.state.records.declare(owner, record);

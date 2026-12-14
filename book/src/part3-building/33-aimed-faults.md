@@ -128,6 +128,16 @@ A **record** is one identifier of a shard, the same on every member (a Paxos slo
 
 The **price** of a storage fault is what it changes in that view of the disk: the records it damages, and the whole copies it costs. The engine judges each record it damages as `Fault::Record(ip, shard, id)` and each whole copy as `Fault::Damage(ip, shard)`, and the fault lands only when every one is allowed. Rot, a torn or misdirected write, a phantom write, an unreadable page, a failed writeback and a lost directory entry are all priced this way; a crash is priced by its dirty bytes before the engine admits it. The random families roll their coins first and ask the engine only when a coin hits, so a verdict never moves the stream.
 
+`moonpool-journal` declares its puts this way when it names its shard (`JournalConfig::shard`). Three read-only calls let a test check that a program's declarations are true, on `SimWorld` (by machine), on `SimStorageProvider` (its own disk) and, for the first, on `FaultContext`:
+
+| Method | Returns |
+|---|---|
+| `record_copies(ip)` | The copy of each record on the disk: per shard, store and identifier, the last declaration whose locations all landed (`RecordCopy`: `shard`, `id`, `locations`). A test aims damage at one record with it. |
+| `record_damage(ip)` | What the disk shows, counted in records (`RecordDamage`): the damaged records, the shards whose whole copy is lost, and damage that costs the machine. `costs_copy_of(shard)` says when the program may refuse its copy. |
+| `record_at(ip, path, offset)` | The shard and identifier whose key is on one byte, or `None`. |
+
+None of them takes simulated time or draws randomness.
+
 Outside a simulation `record!` does nothing, like `shard!`. In a simulation, a record costs a few hundred bytes of memory while a key of it is on a disk (473 bytes for a record of two locations over 4 KiB, measured by `tests/record_memory.rs`).
 
 ## The Rule

@@ -377,16 +377,13 @@ impl<P: LocalStorageProvider> Journal<P> {
             }
             let damaged = u32::try_from(damaged).expect("64 records to a block");
             if entry_intact[range.clone()].iter().all(|intact| *intact) {
+                let first = hint_off + crate::format::u64_of(block) * BLOCK_U64;
+                self.declare_rewrite(number, &writes[range.clone()], first + BLOCK_U64);
                 let bytes = encode_hints(&writes[range], 1, self.tag);
                 let mut buf = block_buf(BLOCK);
                 buf.as_mut_slice().copy_from_slice(&bytes);
                 self.poisoned = true;
-                write_blocks_durable(
-                    &self.pairs[&number].hint,
-                    hint_off / BLOCK_U64 + crate::format::u64_of(block),
-                    buf,
-                )
-                .await?;
+                write_blocks_durable(&self.pairs[&number].hint, first / BLOCK_U64, buf).await?;
                 self.poisoned = false;
                 out.hints_repaired += damaged;
             } else {

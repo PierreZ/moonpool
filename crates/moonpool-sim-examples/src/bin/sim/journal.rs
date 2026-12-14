@@ -1,7 +1,7 @@
 //! Binary target for the journal simulation.
 //!
 //! One node owns a `moonpool-journal` CLSTORE journal and is crashed over and
-//! over by attrition, on two disks in turn (`Disk`):
+//! over by attrition, on three disks in turn (`Disk`):
 //!
 //! - a faulty disk: `Chaos::Storage(Random)` with every family but a failed
 //!   disk, plus aimed double faults. Every boot checks that the journal
@@ -23,15 +23,17 @@
 //!
 //! `JOURNAL_SIM_SEEDS` sets another seed count for each disk (the nightly
 //! workflow raises it). `JOURNAL_SIM_SEED` replays one seed on every run.
-//! `JOURNAL_SIM_RUN` (`faulty`, `honest`, `chain-faulty`, `chain-honest`)
-//! runs one of the four alone.
+//! `JOURNAL_SIM_RUN` (`faulty`, `honest`, `keyed`, `chain-faulty`, `chain-honest`)
+//! runs one of the five alone.
 
 use std::time::Duration;
 
 use moonpool_sim::{
     Attrition, AttritionScope, Chaos, ChaosMode, SimulationBuilder, SimulationReport,
 };
-use moonpool_sim_examples::journal::{Disk, JournalNode, JournalStrike, JournalWorkload};
+use moonpool_sim_examples::journal::{
+    Disk, JournalNode, JournalStrike, JournalWorkload, KeyStrike,
+};
 use moonpool_sim_examples::journal_chain::ChainNode;
 use moonpool_sim_examples::journal_edges;
 use moonpool_sim_examples::support::{finish_or_exit_on_failure, finish_or_exit_unless_reached};
@@ -113,6 +115,9 @@ fn run(disk: Disk, writer: Writer, iterations: usize) -> SimulationReport {
         // the node checks that the journal reports that damage.
         Disk::Faulty => builder.fault_factory(|| Box::new(JournalStrike)),
         Disk::Honest => builder,
+        // Damage aimed by the records the journal declared: the node holds
+        // the journal to what the simulator counts.
+        Disk::Keyed => builder.fault_factory(|| Box::new(KeyStrike)),
     };
     let builder = match env::<u64>("JOURNAL_SIM_SEED") {
         Some(seed) => builder.set_debug_seeds(vec![seed]).set_iterations(1),
@@ -126,6 +131,18 @@ const MUST_REACH: [&str; 3] = [
     "a merge deleted a pair",
     "a scrub finished a pass",
     "a merge refused a copy that changed in memory",
+];
+
+/// What the keyed run must reach: each kind of key strike, an open that
+/// kept the copy past a lost record, and each rewrite of hint records that
+/// declares them (the open's and the scrub's).
+const KEYED_MUST_REACH: [&str; 6] = [
+    "a key strike rotted one location of a record",
+    "an open on the keyed disk kept the copy past a lost record",
+    "a key strike rotted two locations of a record",
+    "a key strike rotted a byte of a file",
+    "recovery wrote back the hints of the last batch",
+    "a scrub rewrote a hint record from its entry",
 ];
 
 /// Fail unless `report` reached each of [`MUST_REACH`], and, for the
@@ -166,6 +183,17 @@ fn main() {
         finish(&honest, Writer::Random);
         if env::<u64>("JOURNAL_SIM_SEED").is_none() {
             finish_or_exit_unless_reached(&honest, STRANDED_KEPT);
+        }
+    }
+    // Damage aimed by the journal's own declarations: the keys are true.
+    if wanted("keyed") {
+        eprintln!("=== journal on a keyed disk ===");
+        let keyed = run(Disk::Keyed, Writer::Random, seeds(200));
+        finish(&keyed, Writer::Random);
+        if env::<u64>("JOURNAL_SIM_SEED").is_none() {
+            for msg in KEYED_MUST_REACH {
+                finish_or_exit_unless_reached(&keyed, msg);
+            }
         }
     }
     if wanted("chain-faulty") {

@@ -75,9 +75,9 @@ pub(crate) struct FileScan {
     pub torn: bool,
     /// Hint records rebuilt from their entries.
     pub rebuilt: u32,
-    /// The hint blocks of the tail batch, rebuilt whole: the open writes
-    /// them back before it fences the pair.
-    pub rewrite: Option<(u64, Vec<u8>)>,
+    /// The hint blocks of each tail batch whose hints were rebuilt, whole:
+    /// the open writes them back before it fences the pair.
+    pub rewrite: Vec<(u64, Vec<u8>, Vec<Resolved>)>,
 }
 
 /// The facts of the open the scan judges against.
@@ -470,9 +470,25 @@ pub(crate) async fn scan<F: LocalStorageFile>(
         }
         if tail {
             check_tail(data, data_len, &mut writes, context).await?;
-            if rebuilt > 0 && writes.iter().all(|write| !write.damaged) {
-                out.rewrite = Some((hint_off, encode_hints(&writes, hint_blocks, context.tag)));
+        }
+        // The rebuilt hints of a tail batch go back to the hint file, also
+        // when an entry of the batch is damaged: a merge walks the hint file
+        // to find what is live. Several batches in turn can be the tail: a
+        // crash lost the hints of each. A damaged entry keeps the hint
+        // record that was there: a valid record is not taken away, and an
+        // empty or damaged one makes the next open read the entry again and
+        // find it damaged.
+        if tail && rebuilt > 0 {
+            let mut bytes = encode_hints(&writes, hint_blocks, context.tag);
+            for (index, write) in writes.iter().enumerate() {
+                let at = usize_of(write.hint_at);
+                if write.damaged
+                    && let Some(was) = read.get(at..at + RECORD_SIZE)
+                {
+                    bytes[index * RECORD_SIZE..][..RECORD_SIZE].copy_from_slice(was);
+                }
             }
+            out.rewrite.push((hint_off, bytes, writes.clone()));
         }
         out.rebuilt += rebuilt;
         out.batches.push(writes);

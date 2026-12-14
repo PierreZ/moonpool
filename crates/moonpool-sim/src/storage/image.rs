@@ -678,12 +678,22 @@ impl FileImage {
             self.stranded.clear(as_index(sector));
             // Whole on the device: nothing left to resolve. A tail past the
             // durable end stays dirty, its length still volatile.
+            // The sector reads its durable bytes again, so it takes their
+            // marks back: a rot the dropped write had healed is there again.
+            self.restore_marks(as_index(sector));
             if shared == self.visible_bounds(sector) {
-                self.commit_marks(as_index(sector));
                 self.dirty.clear(as_index(sector));
             }
         }
         dropped
+    }
+
+    /// Give one sector its durable marks again, when it reads its durable
+    /// bytes: a sector's marks always describe the bytes it reads.
+    fn restore_marks(&mut self, index: usize) {
+        copy_bit(&self.durable_faults, &mut self.faults, index);
+        copy_bit(&self.durable_unreadable, &mut self.unreadable, index);
+        copy_bit(&self.durable_damaged, &mut self.damaged, index);
     }
 
     /// Resolve a crash: every sector dirty at this instant lands old, new,
@@ -2107,6 +2117,27 @@ mod tests {
             image.read(0, &mut buf).expect("read failed");
             assert_eq!(buf, fill, "seed {seed}: a rolled-back lie reads the fill");
         }
+    }
+
+    /// A repair over a rotted sector that a failed writeback stranded, then
+    /// a dropped cache: the rotted durable bytes read again, and so does
+    /// their damage mark.
+    #[test]
+    fn dropping_a_stranded_repair_brings_back_the_damage_mark() {
+        seeded(1);
+        let config = StorageConfiguration::fast_local();
+        let mut image = image(0);
+        image.write(0, &[1; SECTOR_SIZE]);
+        image.sync(&config, &always_eligible);
+        assert!(image.corrupt_bytes(46..47));
+        image.mark_damaged_bytes(46..47);
+        image.write(0, &[1; SECTOR_SIZE]);
+        assert_eq!(image.fail_writeback(false), vec![0]);
+        assert_eq!(image.drop_cache(), vec![0]);
+        let mut buf = [0u8; SECTOR_SIZE];
+        image.read(0, &mut buf).expect("read");
+        assert_ne!(buf, [1; SECTOR_SIZE], "the rotted durable bytes come back");
+        assert!(image.damage_overlaps(46..47), "so must their damage mark");
     }
 
     /// The damage of a latent fault is a property of the sector, not of the

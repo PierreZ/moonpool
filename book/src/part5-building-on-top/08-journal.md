@@ -275,12 +275,51 @@ Bitcask has no scrub; each structure here has a twin, and the scrub uses it:
   rewrite loses nothing an open cannot rebuild (`Scrub::hints_repaired`;
   otherwise `Scrub::hints_unrepaired`).
 
+The meta file's blocks between its two copies hold nothing and nothing
+reads them: the scrub writes them again, zeros, once per pass, so damage
+there does not stay for good.
+
 Each call goes on where the last one stopped, checks at least one batch, and
 sets `Scrub::pass_done` at the end of a pass. Each file is synced and its
 cached pages dropped before it is read, so the scrub sees the device. A hint
 record and its entry both damaged is `ScrubError::DoubleFault`: the next open
 would refuse too, and the caller rebuilds from its peers. A failed rewrite
 poisons the journal, as a failed commit does.
+
+## Records: Each Position on Its Own
+
+A journal that is one copy of a replicated log names its shard in
+`JournalConfig::shard` (the name the program gives to `shard!`). Each put
+is then declared with `record!` as a record of that shard, its position
+the identifier: two locations, its hint record and its entry. The
+simulator can then damage position 7 on one replica and position 8 on
+another, and count each loss against its own position, where a disk with
+no declaration costs the whole copy at the first fault (see
+[Aimed Faults](../part3-building/33-aimed-faults.md)).
+
+```rust
+use moonpool_journal::JournalConfig;
+
+let config = JournalConfig {
+    shard: Some("orders".to_string()),
+    ..JournalConfig::default()
+};
+```
+
+Three places write a record, and each declares what it writes: a commit
+(after it grows the files, so the grow's zeros do not take the keys; a
+merge's copies pass here), the open that writes back the rebuilt hints of
+the last batch, and a scrub that repairs a hint block. The padding of a
+batch, the rest of its last block in each file, goes to its last write
+when that write is a put. A rewrite of hint records declares the hint
+records alone: the entry keeps the key of its commit, so damage to that
+entry then costs the whole copy. That price is too high, never too low.
+File headers, the meta file, the grow's zeros and clear records carry no
+key, and damage there costs the whole copy.
+
+Without a shard (the default) the journal declares nothing: a store whose
+positions are not the same record on every replica. Outside a simulation
+nothing is declared and the arguments are never built.
 
 ## Testing It Under Chaos::Storage
 
@@ -327,13 +366,13 @@ The full simulation is `journal.rs` in `moonpool-sim-examples`
 (`cargo xtask sim run journal`). One process owns the journal.
 `Chaos::Attrition` crashes it over and over with `prob_wipe: 0.0`, since a
 wiped disk is data loss no local journal can recover from. The node runs on
-two disks in turn. On the **faulty disk**,
+three disks in turn. On the **faulty disk**,
 `Chaos::Storage(ChaosMode::Random)` runs every fault family but a failed
 disk. Rot, EIO, misdirected and phantom writes are on, and a `JournalStrike`
 fault injector adds the double faults the random families almost never
-reach: it reads the `Journal::layout` of the last acknowledged batch, rots
-one byte of a hint and one of its entry (or of every hint and the first
-entry), then crashes the node. One batch in sixteen is wider than a hint
+reach: it reads where the last acknowledged batch lives from the records
+the journal declared (`record_copies`), rots one byte of a hint and one of
+its entry (or of every hint and the first entry), then crashes the node. One batch in sixteen is wider than a hint
 block (65 to 96 puts); on such a batch the strike may instead rot every
 record of the first hint block and the first entry's header. The records
 past that block still witness the batch: random faults spare the hint files
@@ -435,9 +474,27 @@ a block makes the writer link to the wrong place. After every open the chain
 on disk is judged from the disk alone: no hole from the floor to the last
 block, each block at its own position, each block linked to the one before.
 
+A third disk checks that the declarations are true. The **keyed disk**
+has the honest disk's families, and its strikes (`KeyStrike`) aim by the
+records the journal declared, never by its format: they ask the simulator
+for the copy of each record on the disk (`record_copies`), then rot one
+byte of one location of a record, one byte of each of two locations, or
+one byte anywhere in a file that holds records, and crash the node. Before
+each open the node asks the simulator what the disk shows, counted in
+records (`record_damage`). When no whole copy is lost, the open must not
+refuse, and the journal may report damage only on the positions whose
+record the disk shows damaged. When a whole copy is lost, the reporting
+oracle of the faulty disk applies. After each commit, on the honest and
+keyed disks, the first byte of each put's hint record and of its entry
+must carry the key of its position (`record_at`). The run must reach each
+kind of strike, an open that keeps the copy past a lost record, the open's
+rewrite of hints and a scrub's repair. With the commit's declaration
+removed, every seed fails; the open's and the scrub's declarations each
+have a test in `tests/journal.rs` that fails without them.
+
 `JOURNAL_SIM_SEEDS` raises the seed count of each run, `JOURNAL_SIM_SEED`
-replays one seed, and `JOURNAL_SIM_RUN` (`faulty`, `honest`, `chain-faulty`,
-`chain-honest`) runs one run alone.
+replays one seed, and `JOURNAL_SIM_RUN` (`faulty`, `honest`, `keyed`,
+`chain-faulty`, `chain-honest`) runs one run alone.
 
 ## On a Real Disk
 

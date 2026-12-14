@@ -455,9 +455,10 @@ pub use network::{
 
 // Storage exports
 pub use storage::{
-    CrashOutcome, DiskCapacity, EioTarget, FaultFocus, FileCrashReport, FileImage, SECTOR_SIZE,
-    SectorBitSet, SectorResolution, SimStorageProvider, StorageConfiguration, StorageError,
-    StorageFault, StorageFaultKind, StorageFaultMask, StorageFaultRecord, WritebackErrorReporting,
+    CrashOutcome, DiskCapacity, EioTarget, FaultFocus, FileCrashReport, FileImage, RecordCopy,
+    RecordDamage, SECTOR_SIZE, SectorBitSet, SectorResolution, SimStorageProvider,
+    StorageConfiguration, StorageError, StorageFault, StorageFaultKind, StorageFaultMask,
+    StorageFaultRecord, WritebackErrorReporting,
 };
 
 // Provider exports

@@ -274,6 +274,7 @@ mod io;
 mod journal;
 mod meta;
 mod pair;
+mod records;
 mod recover;
 mod runs;
 

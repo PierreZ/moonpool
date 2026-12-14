@@ -55,7 +55,7 @@ async fn committed_bytes_read_back_after_a_reopen() -> Result<(), Box<dyn std::e
             ..JournalConfig::small()
         };
         let id = JournalId(11);
-        let mut journal = Journal::create(provider.clone(), dir, id, config, b"m0").await?;
+        let mut journal = Journal::create(provider.clone(), dir, id, config.clone(), b"m0").await?;
         // Lengths around and across block boundaries; enough commits that
         // the small configuration rolls onto new pairs.
         let lens = [1, 4095, 4096, 4097, 12_000, 30_000];
