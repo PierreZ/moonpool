@@ -574,6 +574,12 @@ impl ShardBook {
         self.lock().engine.restarted(ip);
     }
 
+    /// Whether the engine already holds `ip`'s copy of `shard` damaged.
+    pub(crate) fn knows_damaged(&self, ip: IpAddr, shard: &str) -> bool {
+        let book = self.lock();
+        book.engine.holds(ip, shard) && book.engine.copy(ip, shard).damaged
+    }
+
     /// Set what the disks show for every copy of the shards `names`
     /// (every shard for `None`): `read(ip)` answers the shards whose copy
     /// on `ip` shows damage, and those whose copy holds writes not synced.
@@ -582,7 +588,11 @@ impl ShardBook {
     /// whose crash is decided counts as lost at once, as the crash will
     /// tear it. The simulator stops a machine from writing once its crash
     /// is decided (the kill lands one tick later), so this stays rare.
-    pub(crate) fn refresh(&self, names: Option<&[String]>, read: &dyn Fn(IpAddr) -> CopyMarks) {
+    pub(crate) fn refresh(
+        &self,
+        (names, only): (Option<&[String]>, Option<IpAddr>),
+        read: &dyn Fn(IpAddr) -> CopyMarks,
+    ) {
         // Which copies to read, under the lock; the disks are read with
         // the lock released, since `read` asks the book which shards a
         // disk holds whole.
@@ -594,6 +604,7 @@ impl ShardBook {
             );
             book.engine
                 .machines()
+                .filter(|ip| only.is_none_or(|only| only == *ip))
                 .map(|ip| {
                     let held: Vec<String> = names
                         .iter()
@@ -642,18 +653,6 @@ impl ShardBook {
     /// The copies `name` can still lose.
     pub(crate) fn slack(&self, name: &str) -> Option<usize> {
         self.lock().engine.slack(name)
-    }
-
-    /// The shards whose copy on `ip` the disk shows damaged whole: a fault
-    /// that damages more of it costs nothing new, but can leave the copy
-    /// nothing to heal from (see [`Engine::check`](crate::engine::Engine::check)).
-    pub(crate) fn damaged_on(&self, ip: IpAddr) -> Vec<String> {
-        let book = self.lock();
-        book.engine
-            .shards()
-            .filter(|name| book.engine.holds(ip, name) && book.engine.copy(ip, name).damaged)
-            .map(str::to_string)
-            .collect()
     }
 
     /// The shards that `ip` holds a copy of.

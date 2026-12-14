@@ -193,8 +193,8 @@ impl StorageState {
         }
     }
 
-    /// What `fault` costs on `ip`'s disk now.
-    fn price(&self, ip: IpAddr, fault: &Hypothesis) -> RecordView {
+    /// What `fault` costs on `ip`'s disk now, and what the disk shows now.
+    fn price(&self, ip: IpAddr, fault: &Hypothesis) -> (RecordView, RecordView) {
         let now = self.disk_now(ip);
         let mut after = now.clone();
         after.damage.extend(fault.damage.iter().cloned());
@@ -202,8 +202,8 @@ impl StorageState {
         after.rekey.clone_from(&fault.rekey);
         after.durable = fault.durable;
         after.crash = fault.crash;
-        self.record_view(ip, &after)
-            .beyond(&self.record_view(ip, &now))
+        let before = self.record_view(ip, &now);
+        (self.record_view(ip, &after).beyond(&before), before)
     }
 
     /// Whether the rule allows `fault` on `ip`'s disk. `count` counts the
@@ -217,26 +217,48 @@ impl StorageState {
         if machine.is_empty() || fault.is_empty() {
             return true;
         }
-        let price = self.price(ip, fault);
-        let (mut whole, records) = costs(&price, &machine);
-        // Damage on a copy that is damaged whole costs it nothing new, so
-        // the price leaves it out. It can still leave the copy nothing to
-        // heal from (rot on the twin of a torn header): the engine judges
-        // it on the copies that can heal.
-        self.refresh_shards(Some(&machine));
-        if let Some(book) = &self.shards {
-            whole.extend(book.damaged_on(ip));
-        }
-        let wholes = whole.into_iter().map(|shard| Fault::Damage(ip, shard));
+        let (price, before) = self.price(ip, fault);
+        let (whole, records) = costs(&price, &machine);
+        let wholes = whole.iter().map(|shard| Fault::Damage(ip, shard.clone()));
         let records = records.into_iter().flat_map(|(shard, ids)| {
             ids.into_iter()
                 .map(move |id| Fault::Record(ip, shard.clone(), id))
         });
-        wholes
+        if !wholes
             .chain(records)
             .collect::<Vec<_>>()
             .iter()
             .all(|fault| self.fault_ok(fault, count))
+        {
+            return false;
+        }
+        // Damage on a copy that is damaged whole costs it nothing new, so
+        // the price leaves it out. It can still leave the copy nothing to
+        // heal from (rot on the twin of a torn header): the engine judges
+        // it on the copies that can heal. That judgement reads only this
+        // copy off the disk: the other copies count by whether they can
+        // heal (not stopped, not wiped), and a copy the engine has not yet
+        // read back after a wipe counts as one that cannot, the stricter
+        // side.
+        let (damaged, _) = costs(&before, &machine);
+        let piled: Vec<String> = damaged.difference(&whole).cloned().collect();
+        let Some(book) = &self.shards else {
+            return true;
+        };
+        if piled.is_empty() {
+            return true;
+        }
+        if piled.iter().any(|shard| !book.knows_damaged(ip, shard)) {
+            self.refresh_machine(ip, &piled);
+        }
+        piled.into_iter().all(|shard| {
+            let fault = Fault::Damage(ip, shard);
+            if count {
+                book.judge(&fault).is_ok()
+            } else {
+                book.check(&fault).is_ok()
+            }
+        })
     }
 
     /// The sectors of `path` on `owner`'s disk, among `sectors`, that a
@@ -314,7 +336,14 @@ impl StorageState {
     /// the disks into the engine.
     pub(crate) fn refresh_shards(&self, names: Option<&[String]>) {
         if let Some(book) = &self.shards {
-            book.refresh(names, &|ip| self.copy_marks(ip));
+            book.refresh((names, None), &|ip| self.copy_marks(ip));
+        }
+    }
+
+    /// Read `ip`'s copies of `names` off its disk, and no other machine's.
+    fn refresh_machine(&self, ip: IpAddr, names: &[String]) {
+        if let Some(book) = &self.shards {
+            book.refresh((Some(names), Some(ip)), &|ip| self.copy_marks(ip));
         }
     }
 
