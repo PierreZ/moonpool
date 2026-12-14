@@ -704,9 +704,7 @@ impl Engine {
                 });
             }
         }
-        if let Fault::Wipe(_) = fault
-            && let Some(broken) = self.wipe_breaks_healable(ip)
-        {
+        if let Some(broken) = self.breaks_healable(fault) {
             return Err(Refusal::Rule {
                 fault: fault.clone(),
                 shard: broken.0,
@@ -719,20 +717,36 @@ impl Engine {
         Ok(())
     }
 
-    /// A wipe of `ip` judged on the copies that can still heal: a copy
-    /// lost only to damage (a torn or rotten byte, a crash that tears it)
-    /// comes back when the code repairs it, but a wiped copy never does.
-    /// So a wipe that erases a copy that can heal is refused when its set
-    /// would keep fewer copies that can heal than its rule needs, also when
-    /// the set is already below its rule: faults pile on a lost copy, but
-    /// no wipe turns damage the code can repair into a loss it cannot.
-    fn wipe_breaks_healable(&self, ip: IpAddr) -> Option<(String, Broken)> {
+    /// `fault` judged on the copies that can still heal. A copy lost only
+    /// to damage (a torn or rotten byte, a crash that tears it) comes back
+    /// when the code repairs it from the rest of the copy, but two faults
+    /// on one copy can leave nothing to repair it from (a crash tears one
+    /// of two twin headers, and rot takes the other), and a wiped copy
+    /// never comes back. So these faults count a copy that can heal as a
+    /// copy: a wipe, on every shard of the machine; damage, on its shard,
+    /// when the copy there is damaged already; and a reboot, on each shard
+    /// whose copy there is damaged and holds writes a crash may tear. Such
+    /// a fault is refused when a set of the shard would keep fewer copies
+    /// that can heal than its rule needs, also when the set is already
+    /// below its rule: faults pile on a lost copy, but none turns damage
+    /// the code can repair into a loss it cannot.
+    fn breaks_healable(&self, fault: &Fault) -> Option<(String, Broken)> {
+        let ip = fault.machine();
         let can_heal = |shard: &Shard, at: IpAddr| {
             !matches!(self.live(at), Live::Stopped | Live::Wiping)
                 && !shard.copies.get(&at).is_some_and(|copy| copy.empty)
         };
+        let copy = |shard: &Shard| shard.copies.get(&ip).copied().unwrap_or_default();
+        let strikes = |name: &str, shard: &Shard| match fault {
+            Fault::Wipe(_) => true,
+            Fault::Damage(_, target) | Fault::Record(_, target, _) => {
+                target == name && copy(shard).damaged
+            }
+            Fault::Reboot(_) => copy(shard).damaged && copy(shard).dirty,
+            Fault::Stop(_) => false,
+        };
         for (name, shard) in &self.shards {
-            if !shard.holds(ip) || !can_heal(shard, ip) {
+            if !shard.holds(ip) || !can_heal(shard, ip) || !strikes(name, shard) {
                 continue;
             }
             for (next, set) in shard.sets() {
@@ -1506,6 +1520,48 @@ mod tests {
             e.check(&Fault::Reboot(ip(2))).is_ok(),
             "a reboot is a pause"
         );
+    }
+
+    #[test]
+    fn no_fault_on_a_damaged_copy_leaves_nothing_to_heal_it_from() {
+        let mut e = engine(3);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        // Crashes tore one header of machines 1 and 2: their copies are
+        // lost, and the code repairs each from its twin header.
+        e.damaged(ip(1), "s");
+        e.damaged(ip(2), "s");
+        assert!(
+            e.check(&Fault::Damage(ip(1), "s".into())).is_ok(),
+            "2 and 3 can heal: more damage piles on the lost copy"
+        );
+        e.apply(&Fault::Wipe(ip(2)))
+            .expect("1 and 3 can heal, and the rule needs 2");
+        e.crash_landed(ip(2));
+        assert!(
+            e.check(&Fault::Damage(ip(1), "s".into())).is_err(),
+            "rot on the twin would leave only 3 to heal from"
+        );
+        assert!(
+            e.check(&Fault::Record(ip(1), "s".into(), 7)).is_err(),
+            "nor rot on one record of it"
+        );
+        assert!(
+            e.check(&Fault::Reboot(ip(1))).is_ok(),
+            "a reboot of a copy with nothing to tear is a pause"
+        );
+        e.set_dirty(ip(1), "s", true);
+        assert!(
+            e.check(&Fault::Reboot(ip(1))).is_err(),
+            "a crash could tear the twin"
+        );
+        assert!(e.check(&Fault::Stop(ip(1))).is_ok(), "a stop tears nothing");
+        // Machine 1 heals: its copy is whole, and damage is judged as on
+        // any whole copy, which 3 alone cannot spare.
+        e.repaired(ip(1), "s");
+        e.set_dirty(ip(1), "s", false);
+        assert!(e.check(&Fault::Damage(ip(1), "s".into())).is_err());
+        assert!(e.check(&Fault::Reboot(ip(1))).is_ok());
     }
 
     #[test]

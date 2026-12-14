@@ -44,6 +44,7 @@ impl StorageState {
             .take_while(|((owner, _), _)| *owner == ip)
             .filter_map(|(_, file_id)| self.files.get(file_id))
             .flat_map(|file| self.records.shards_keyed_in(&file.image))
+            .chain(self.claimed_on(ip))
             .map(|shard| shard.to_string())
             .filter(|shard| machine.contains(shard))
             .collect();
@@ -217,7 +218,15 @@ impl StorageState {
             return true;
         }
         let price = self.price(ip, fault);
-        let (whole, records) = costs(&price, &machine);
+        let (mut whole, records) = costs(&price, &machine);
+        // Damage on a copy that is damaged whole costs it nothing new, so
+        // the price leaves it out. It can still leave the copy nothing to
+        // heal from (rot on the twin of a torn header): the engine judges
+        // it on the copies that can heal.
+        self.refresh_shards(Some(&machine));
+        if let Some(book) = &self.shards {
+            whole.extend(book.damaged_on(ip));
+        }
         let wholes = whole.into_iter().map(|shard| Fault::Damage(ip, shard));
         let records = records.into_iter().flat_map(|(shard, ids)| {
             ids.into_iter()
@@ -277,6 +286,19 @@ impl StorageState {
     }
 
     /// The shards with a copy on `ip`: each one is the whole disk.
+    /// The shards whose claimed files (`record::claim`) `ip`'s disk holds.
+    fn claimed_on(&self, ip: IpAddr) -> Vec<std::sync::Arc<str>> {
+        let Some(claims) = self.claims.get(&ip) else {
+            return Vec::new();
+        };
+        self.path_to_file
+            .range((ip, String::new())..)
+            .take_while(|((owner, _), _)| *owner == ip)
+            .filter_map(|((_, path), _)| claims.get(&crate::storage::faults::normalize_path(path)))
+            .cloned()
+            .collect()
+    }
+
     fn machine_shards(&self, ip: IpAddr) -> Vec<String> {
         self.shards
             .as_ref()
@@ -653,6 +675,40 @@ mod tests {
         );
     }
 
+    /// Damage on a copy that is damaged already costs it nothing new, and
+    /// still the engine judges it: the copy heals from its other bytes
+    /// (the twin of a torn header), and rot there would leave it nothing
+    /// to heal from.
+    #[test]
+    fn damage_on_a_damaged_copy_keeps_the_copies_that_can_heal() {
+        let (mut sim, _book) = world();
+        for machine in [A, B, C] {
+            dirty_copy(&mut sim, machine, "copy");
+            sync(&mut sim, machine, "copy");
+        }
+        sim.corrupt_process_file_bytes(ip(A), "copy", 0..512)
+            .expect("corrupt");
+        sim.corrupt_process_file_bytes(ip(B), "copy", 0..512)
+            .expect("corrupt");
+        let more = super::super::records::Hypothesis::damage("copy", 1024..1536);
+        let allowed = |sim: &SimWorld| {
+            sim.inner
+                .read()
+                .storage
+                .state
+                .fault_allowed(ip(A), &more, false)
+        };
+        assert!(allowed(&sim), "A, B and C can heal: damage piles on A");
+        assert!(
+            sim.admit_fault(&Fault::Wipe(ip(B))).is_ok(),
+            "A and C can heal, and the rule needs two"
+        );
+        assert!(
+            !allowed(&sim),
+            "more damage on A would leave only C to heal from"
+        );
+    }
+
     #[test]
     fn a_wiped_copy_keeps_until_a_declaration_adds_it_back() {
         let (mut sim, book) = world();
@@ -721,6 +777,86 @@ mod tests {
                 .iter()
                 .any(|resolution| resolution.outcome == crate::CrashOutcome::Lost),
             "the unrelated file's unsynced sector rolled back: {unrelated:?}"
+        );
+    }
+
+    /// A shard with no record yet still has copies: a file its code claims
+    /// holds one. A wiped machine that a declaration adds back holds
+    /// nothing until its code claims a file again.
+    #[test]
+    fn a_wiped_copy_of_a_claimed_shard_is_empty_until_its_code_claims_again() {
+        let (mut sim, book) = world();
+        let claim = |sim: &SimWorld, owner: &str| {
+            sim.inner.write().storage.claim_file(ip(owner), "s", "meta");
+        };
+        for machine in [A, B, C] {
+            write_unsynced(&mut sim, machine, "meta");
+            sync(&mut sim, machine, "meta");
+            claim(&sim, machine);
+        }
+        assert!(sim.admit_fault(&Fault::Wipe(ip(B))).is_ok());
+        sim.simulate_crash_for_process(ip(B), false);
+        sim.wipe_storage_for_process(ip(B));
+        book.crash_landed(ip(B));
+        book.restarted(ip(B));
+        let declare = |members: [&str; 3], n: u32| {
+            book.declare(
+                Some(ip(A)),
+                Duration::from_secs(u64::from(n)),
+                Declaration {
+                    name: "s".to_string(),
+                    keep: None,
+                    members: Some(replicas(members)),
+                    next: None,
+                    site: "test:claim",
+                },
+            );
+        };
+        // The disks are read before a declaration is judged.
+        sim.inner.read().storage.state.refresh_shards(None);
+        declare([A, C, C], 1);
+        declare([A, B, C], 2);
+        write_unsynced(&mut sim, A, "unrelated");
+        assert!(
+            is_rule(&sim.admit_fault(&Fault::Reboot(ip(A)))),
+            "B's code claimed nothing since its wipe: a dirty crash of A leaves C alone"
+        );
+        write_unsynced(&mut sim, B, "meta");
+        sync(&mut sim, B, "meta");
+        claim(&sim, B);
+        assert!(
+            sim.admit_fault(&Fault::Reboot(ip(A))).is_ok(),
+            "B's store is there again: B and C keep the rule"
+        );
+    }
+
+    /// A crash that loses an unsynced directory costs the copy until a
+    /// directory is there again, as a lost file does until a file is.
+    #[test]
+    fn a_lost_directory_costs_the_copy_until_it_is_there_again() {
+        let (mut sim, _book) = world();
+        sim.set_storage_config(StorageConfiguration {
+            unsynced_dir_entry_loss_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        });
+        let make_dir = |sim: &mut SimWorld| {
+            let provider = sim.storage_provider(ip(A));
+            crate::executor::Executor::new(0).block_on(sim.drive(async move {
+                provider.create_dir_all("store").await.expect("create dir");
+            }));
+        };
+        let damaged = |sim: &SimWorld| sim.inner.read().storage.state.copy_marks(ip(A)).damaged;
+        make_dir(&mut sim);
+        sim.simulate_crash_for_process(ip(A), false);
+        assert!(
+            damaged(&sim).contains("s"),
+            "the crash lost the unsynced directory, and the copy with it"
+        );
+        make_dir(&mut sim);
+        assert!(
+            damaged(&sim).is_empty(),
+            "the directory is there again: {:?}",
+            damaged(&sim)
         );
     }
 

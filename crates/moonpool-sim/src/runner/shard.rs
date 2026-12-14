@@ -644,6 +644,18 @@ impl ShardBook {
         self.lock().engine.slack(name)
     }
 
+    /// The shards whose copy on `ip` the disk shows damaged whole: a fault
+    /// that damages more of it costs nothing new, but can leave the copy
+    /// nothing to heal from (see [`Engine::check`](crate::engine::Engine::check)).
+    pub(crate) fn damaged_on(&self, ip: IpAddr) -> Vec<String> {
+        let book = self.lock();
+        book.engine
+            .shards()
+            .filter(|name| book.engine.holds(ip, name) && book.engine.copy(ip, name).damaged)
+            .map(str::to_string)
+            .collect()
+    }
+
     /// The shards that `ip` holds a copy of.
     pub(crate) fn shards_of(&self, ip: IpAddr) -> Vec<String> {
         let book = self.lock();

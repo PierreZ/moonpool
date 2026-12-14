@@ -272,10 +272,18 @@ impl World {
                 if after < before && after < oracle_needs(shard.keep, set.len()) {
                     return false;
                 }
-                // A wipe erases what damage leaves: a damaged copy can heal,
-                // a wiped one cannot. A wipe of a copy that can heal keeps
+                // A damaged copy can heal, a wiped one cannot, and a second
+                // fault on a damaged copy can leave it nothing to heal from.
+                // A wipe of a copy that can heal, damage on a damaged copy,
+                // and a crash of a damaged copy with unsynced writes keep
                 // the copies that can heal at what the rule needs.
-                if matches!(fault, OFault::Wipe(_)) && self.can_heal(m, s) {
+                let strikes = match fault {
+                    OFault::Wipe(_) => true,
+                    OFault::Damage(_, target) => target == s && shard.damaged[m],
+                    OFault::Reboot(_) => shard.damaged[m] && shard.unsynced[m],
+                    OFault::Stop(_) => false,
+                };
+                if strikes && self.can_heal(m, s) {
                     let others = set
                         .iter()
                         .filter(|other| **other != m && self.can_heal(**other, s))

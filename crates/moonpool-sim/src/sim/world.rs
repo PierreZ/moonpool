@@ -956,6 +956,14 @@ impl moonpool_buggify::record::Sink for RecordSink {
                 .declare_record(crate::executor::current_owner(), record);
         }
     }
+
+    fn claim(&self, shard: &str, path: &str) {
+        if let Some(inner) = self.0.upgrade()
+            && let Some(owner) = crate::executor::current_owner()
+        {
+            inner.write().storage.claim_file(owner, shard, path);
+        }
+    }
 }
 
 /// Non-owning handle to a simulation world.
