@@ -74,6 +74,15 @@ pub struct Scrub<K = u64> {
     pub meta_repaired: u32,
     /// File header copies rewritten from the header the pair holds.
     pub headers_repaired: u32,
+    /// Damaged entries that no key points at any more: nothing reads them
+    /// and nothing can repair them, but the open still reads their batch.
+    /// The journal then [holds stale damage](Journal::holds_stale_damage)
+    /// until a merge removes their pair. A damaged padding that only a dead
+    /// record owns counts here too.
+    pub stale: u32,
+    /// Paddings (the zeros after a batch's last hint record or last entry)
+    /// that did not read as zeros and were written again.
+    pub padding_repaired: u32,
     /// This call ended a pass over every batch of every pair. The next call
     /// starts a new pass, with the metainfo and the file headers.
     pub pass_done: bool,
@@ -89,6 +98,8 @@ impl<K> Default for Scrub<K> {
             hints_unrepaired: 0,
             meta_repaired: 0,
             headers_repaired: 0,
+            stale: 0,
+            padding_repaired: 0,
             pass_done: false,
         }
     }
@@ -311,21 +322,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
 
         // Every hint record, every key and every entry read whole: the open
         // reads only those it must.
-        let slot_bad: Vec<bool> = writes
-            .iter()
-            .enumerate()
-            .map(|(index, write)| {
-                let index = u16::try_from(index).expect("bounded by count");
-                hint_at(
-                    hints.slot(write.hint_at),
-                    batch,
-                    index,
-                    Some(count),
-                    Some(write.offset),
-                )
-                .is_none()
-            })
-            .collect();
+        let slot_bad = bad_slots(&hints, &writes, batch, count);
         let entry_intact = entries_intact(&pair.data, data_len, &writes, self.tag).await?;
         out.bytes_read += writes
             .iter()
@@ -346,11 +343,13 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         } else {
             self.repair_hints(
                 (number, hint_off, region),
-                &writes,
+                (&writes, &hints),
                 (&slot_bad, &entry_intact),
                 out,
             )
             .await?;
+            self.repair_padding((number, hint_off, offset), &writes, &entry_intact, out)
+                .await?;
         }
 
         self.mark_corrupt(number, &writes, &entry_intact, out);
@@ -362,8 +361,64 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         })
     }
 
+    /// Write the last data block of a batch again when its padding (the
+    /// zeros after the batch's last entry, up to `entries_end` aligned up)
+    /// does not read as zeros: nothing reads it, so nothing else would
+    /// repair it, and the simulator counts it to the batch's last record.
+    /// The block is written whole, with the bytes of the entries in it as
+    /// they read: every entry in it must be intact, and its last write the
+    /// copy of its key the journal reads; else the pair holds stale damage
+    /// and waits for a merge.
+    async fn repair_padding(
+        &mut self,
+        (number, hint_off, entries_end): (u64, u64, u64),
+        writes: &[Resolved],
+        entry_intact: &[bool],
+        out: &mut Scrub<K>,
+    ) -> std::io::Result<()> {
+        let pad_end = align_up(entries_end, BLOCK_U64);
+        if pad_end == entries_end {
+            return Ok(());
+        }
+        let first = pad_end - BLOCK_U64;
+        let data = &self.pairs[&number].data;
+        let block = read_bytes(data, first, BLOCK).await?;
+        let pad = usize_of(entries_end - first)..BLOCK;
+        // An unreadable block holds an entry too: the entry check reports it.
+        if !block.unreadable().is_empty() || block[pad.clone()].iter().all(|byte| *byte == 0) {
+            return Ok(());
+        }
+        let in_block = |write: &Resolved| write.offset + write.ident.footprint() > first;
+        let whole = writes
+            .iter()
+            .zip(entry_intact)
+            .all(|(write, intact)| *intact || !in_block(write));
+        let owner_live = writes
+            .last()
+            .is_some_and(|last| last.ident.kind == Kind::Put && self.is_live(number, last));
+        if !whole || !owner_live {
+            self.note_stale(number, out);
+            return Ok(());
+        }
+        let mut buf = block_buf(BLOCK);
+        buf.as_mut_slice()[..pad.start].copy_from_slice(&block[..pad.start]);
+        self.declare_rewrite_to(number, writes, hint_off, None, Some(pad_end));
+        self.poisoned = true;
+        write_blocks_durable(&self.pairs[&number].data, first / BLOCK_U64, buf).await?;
+        self.poisoned = false;
+        out.padding_repaired += 1;
+        Ok(())
+    }
+
+    /// Pair `number` holds damage that only a merge removes.
+    fn note_stale(&mut self, number: u64, out: &mut Scrub<K>) {
+        out.stale += 1;
+        self.stale = Some(self.stale.map_or(number, |pair| pair.max(number)));
+    }
+
     /// Mark each damaged entry the keydir still points at, in pair
-    /// `number`: it is live, so it is corrupt.
+    /// `number`: it is live, so it is corrupt. A damaged entry it does not
+    /// point at is stale: the pair waits for a merge.
     fn mark_corrupt(
         &mut self,
         number: u64,
@@ -372,19 +427,24 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         out: &mut Scrub<K>,
     ) {
         for (write, intact) in writes.iter().zip(entry_intact) {
-            if *intact || write.ident.kind != Kind::Put {
+            if *intact {
                 continue;
             }
-            let Some(key) = K::from_bytes(&write.key) else {
-                continue;
-            };
-            if let Some(at) = self.keydir.slots.get_mut(&key)
-                && at.file == number
-                && at.offset == write.offset
-                && !at.damaged
-            {
-                at.damaged = true;
-                out.damaged.push((key, write.ident.id));
+            let live = (write.ident.kind == Kind::Put)
+                .then(|| K::from_bytes(&write.key))
+                .flatten()
+                .and_then(|key| {
+                    let at = self.keydir.slots.get_mut(&key)?;
+                    (at.file == number && at.offset == write.offset).then_some((key, at))
+                });
+            match live {
+                Some((key, at)) => {
+                    if !at.damaged {
+                        at.damaged = true;
+                        out.damaged.push((key, write.ident.id));
+                    }
+                }
+                None => self.note_stale(number, out),
             }
         }
     }
@@ -394,10 +454,16 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// entry the block names is intact, so a torn rewrite loses nothing an
     /// open cannot rebuild. A hint block names the writes of its records; a
     /// key area block names the writes whose keys touch it.
+    ///
+    /// A hint block whose padding (the zeros after its last record) does not
+    /// read as zeros is written again too: nothing reads the padding, so
+    /// nothing else would ever repair it, and the simulator counts it to
+    /// the last record of the batch. When that record is no longer the
+    /// copy of its key, the pair holds stale damage instead.
     async fn repair_hints(
         &mut self,
         (number, hint_off, region): (u64, u64, u64),
-        writes: &[Resolved],
+        (writes, read): (&[Resolved], &Hints),
         (slot_bad, entry_intact): (&[bool], &[bool]),
         out: &mut Scrub<K>,
     ) -> std::io::Result<()> {
@@ -429,13 +495,28 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                     .map(|(index, write)| (index, write.key_rebuilt))
                     .collect()
             };
-            if !named.iter().any(|(_, damaged)| *damaged)
-                || !named.iter().all(|(index, _)| entry_intact[*index])
-            {
+            let from = usize_of(first - hint_off);
+            // Only the padding can differ here once no record is damaged.
+            let padding_bad = in_slots
+                && read
+                    .bytes_at(span.clone())
+                    .is_some_and(|held| held != &bytes[from..from + BLOCK]);
+            let damaged = named.iter().any(|(_, damaged)| *damaged);
+            if !damaged && !padding_bad {
                 continue;
             }
+            if !named.iter().all(|(index, _)| entry_intact[*index]) {
+                continue;
+            }
+            if !damaged && !writes.last().is_some_and(|last| self.is_live(number, last)) {
+                // Only a dead record owns this padding: a merge removes it.
+                self.note_stale(number, out);
+                continue;
+            }
+            if padding_bad {
+                out.padding_repaired += 1;
+            }
             self.declare_rewrite(number, writes, hint_off, Some(&span));
-            let from = usize_of(first - hint_off);
             let mut buf = block_buf(BLOCK);
             buf.as_mut_slice()
                 .copy_from_slice(&bytes[from..from + BLOCK]);
@@ -509,4 +590,24 @@ fn evidence(error: crate::OpenError) -> ScrubError {
         crate::OpenError::DoubleFault { batch, index } => ScrubError::DoubleFault { batch, index },
         other => ScrubError::Io(std::io::Error::other(other.to_string())),
     }
+}
+
+/// Whether each hint record of a batch of `count` writes fails to read
+/// back as the record of its write.
+fn bad_slots(hints: &Hints, writes: &[Resolved], batch: u64, count: u16) -> Vec<bool> {
+    writes
+        .iter()
+        .enumerate()
+        .map(|(index, write)| {
+            let index = u16::try_from(index).expect("bounded by count");
+            hint_at(
+                hints.slot(write.hint_at),
+                batch,
+                index,
+                Some(count),
+                Some(write.offset),
+            )
+            .is_none()
+        })
+        .collect()
 }

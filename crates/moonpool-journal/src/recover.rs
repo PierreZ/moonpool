@@ -109,8 +109,8 @@ pub(crate) struct FileScan {
     /// Hint records (and key area copies of keys) rebuilt from their
     /// entries.
     pub rebuilt: u32,
-    /// The hint blocks and key area of each tail batch whose hints were
-    /// rebuilt, whole: the open writes them back before it fences the pair.
+    /// The hint blocks and key area of each tail batch, whole, its rebuilt
+    /// hints included: the open writes them back before it fences the pair.
     pub rewrite: Vec<(u64, Vec<u8>, Vec<Resolved>)>,
 }
 
@@ -214,6 +214,17 @@ impl Hints {
         self.unreadable
             .iter()
             .any(|bad| bad.start < range.end && range.start < bad.end)
+    }
+
+    /// The bytes read at `range` of the hint file, when the window holds
+    /// them all and the medium read them.
+    pub(crate) fn bytes_at(&self, range: std::ops::Range<u64>) -> Option<&[u8]> {
+        if self.unreadable_in(range.clone()) {
+            return None;
+        }
+        let start = usize_of(range.start.checked_sub(self.base)?);
+        self.bytes
+            .get(start..start + usize_of(range.end - range.start))
     }
 
     /// The offset in the hint file past the last slot held.
@@ -594,14 +605,18 @@ pub(crate) async fn scan<F: LocalStorageFile>(
             check_tail(data, data_len, &mut writes, context).await?;
         }
         let region = slots_end - hint_off + key_area_len(writes.iter().map(|w| &w.ident));
-        // The rebuilt hints of a tail batch go back to the hint file, also
-        // when an entry of the batch is damaged: a merge walks the hint file
-        // to find what is live. Several batches in turn can be the tail: a
-        // crash lost the hints of each. A damaged entry keeps the hint
-        // record that was there: a valid record is not taken away, and an
-        // empty or damaged one makes the next open read the entry again and
-        // find it damaged.
-        if tail && rebuilt > 0 {
+        // The hint region of a tail batch goes back to the hint file whole,
+        // its rebuilt hints included, also when an entry of the batch is
+        // damaged: a merge walks the hint file to find what is live. A
+        // crash may have torn the region while its hint records survived
+        // (the rest of the last hint block, which no read checks), so the
+        // region is written again even when nothing was rebuilt: the open
+        // leaves no byte of the tail that the crash tore. Several batches
+        // in turn can be the tail: a crash lost the hints of each. A
+        // damaged entry keeps the hint record that was there: a valid
+        // record is not taken away, and an empty or damaged one makes the
+        // next open read the entry again and find it damaged.
+        if tail {
             let bytes = rewrite_of(&writes, &read, context.tag);
             debug_assert_eq!(u64_of(bytes.len()), region, "the batch's hint region");
             out.rewrite.push((hint_off, bytes, writes.clone()));

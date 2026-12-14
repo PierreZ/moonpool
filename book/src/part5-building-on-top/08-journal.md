@@ -317,6 +317,17 @@ Bitcask has no scrub; each structure here has a twin, and the scrub uses it:
   rewrite loses nothing an open cannot rebuild (`Scrub::hints_repaired`;
   otherwise `Scrub::hints_unrepaired`). A block of a key area is rewritten
   the same way, from the keys in the entries it holds.
+- the **padding of a batch**, the rest of its last hint block and of its
+  last data block, is read by nothing else. When it does not read as the
+  zeros a commit wrote, the scrub writes the block again
+  (`Scrub::padding_repaired`), when every entry the block holds is intact
+  and its last write is a live put.
+- damage that nothing repairs, an entry that no key points at any more or
+  padding that only such an entry owns, is **stale**: the pair is noted
+  (`Scrub::stale`, `Journal::holds_stale_damage`). The open still reads
+  those bytes, so one more fault there makes it refuse: the caller merges
+  until `holds_stale_damage` is false, and the merge closes the active pair
+  first when it is the one that holds it.
 
 The meta file's blocks between its two copies hold nothing and nothing
 reads them: the scrub writes them again, zeros, once per pass, so damage
@@ -328,6 +339,10 @@ cached pages dropped before it is read, so the scrub sees the device. A hint
 record and its entry both damaged is `ScrubError::DoubleFault`: the next open
 would refuse too, and the caller rebuilds from its peers. A failed rewrite
 poisons the journal, as a failed commit does.
+
+An open writes the hint region of each tail batch back whole, also when it
+rebuilt nothing: a crash can tear the rest of the last hint block while the
+hint records survive, and no read checks those bytes.
 
 ## Records: Each Key on Its Own
 

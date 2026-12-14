@@ -1174,6 +1174,8 @@ async fn scrub_pass(sim: &mut SimWorld, mut journal: J, budget: u64) -> (J, Scru
         total.hints_unrepaired += found.hints_unrepaired;
         total.meta_repaired += found.meta_repaired;
         total.headers_repaired += found.headers_repaired;
+        total.stale += found.stale;
+        total.padding_repaired += found.padding_repaired;
         if found.pass_done {
             total.pass_done = true;
             return (journal, total);
@@ -1687,6 +1689,35 @@ fn an_open_writes_back_rebuilt_hints_next_to_a_damaged_entry() {
     });
 }
 
+/// A crash can tear the rest of the last hint block of the tail batch while
+/// its hint records survive: no read checks those bytes. The open writes
+/// the tail's hint region again, so no byte the crash tore stays.
+#[test]
+fn an_open_writes_the_tail_hint_region_again_when_nothing_was_rebuilt() {
+    runtime().block_on(async {
+        let mut sim = sim(75);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+        let ((hint, at), _) = spots(&journal, 1);
+        drop(journal);
+        let padding = at + 200;
+        flip(&mut sim, hint.clone(), padding).await;
+        let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(recovery.rebuilt, 0, "{recovery:?}");
+        assert!(recovery.hints_rewritten, "{recovery:?}");
+        drop(journal);
+        let byte = run(&mut sim, move |provider| async move {
+            let file = provider.open(&hint, OpenOptions::read_write()).await?;
+            let mut byte = [0u8; 1];
+            file.read_at(padding, &mut byte).await?;
+            Ok::<u8, std::io::Error>(byte[0])
+        })
+        .await
+        .expect("read the padding");
+        assert_eq!(byte, 0, "the padding is written again");
+    });
+}
+
 #[test]
 fn a_scrub_leaves_the_hints_of_an_unwitnessed_last_batch_to_the_next_open() {
     runtime().block_on(async {
@@ -2122,5 +2153,73 @@ fn a_hint_file_that_ends_inside_a_block_keeps_the_records_before_its_end() {
         assert_eq!(recovery.corrupt, vec![(35, id(35, 1))]);
         let (_, bytes) = read(&mut sim, journal, 34).await;
         assert_eq!(bytes.expect("intact"), payload(34, 1, 100));
+    });
+}
+
+async fn byte_at(sim: &mut SimWorld, path: String, offset: u64) -> u8 {
+    run(sim, move |provider| async move {
+        let file = provider.open(&path, OpenOptions::read_write()).await?;
+        let mut byte = [0u8; 1];
+        file.read_at(offset, &mut byte).await?;
+        Ok::<u8, std::io::Error>(byte[0])
+    })
+    .await
+    .expect("read one byte")
+}
+
+/// No read checks the padding of a batch, so rot there stays until a
+/// scrub writes the block again with the bytes a commit writes.
+#[test]
+fn a_scrub_writes_again_the_padding_of_a_batch_that_rotted() {
+    runtime().block_on(async {
+        let mut sim = sim(76);
+        let journal = five(&mut sim).await;
+        let layout = journal.layout(3).expect("live");
+        let data = (layout.entry.path.clone(), layout.entry.bytes.end + 10);
+        let hint = (layout.record.path.clone(), layout.record.bytes.start + 200);
+        flip(&mut sim, data.0.clone(), data.1).await;
+        flip(&mut sim, hint.0.clone(), hint.1).await;
+        let (journal, found) = scrub_pass(&mut sim, journal, 0).await;
+        assert!(found.padding_repaired >= 1, "{found:?}");
+        assert_eq!(found.damaged, Vec::new());
+        assert_eq!(found.stale, 0, "{found:?}");
+        assert_eq!(byte_at(&mut sim, data.0, data.1).await, 0);
+        assert_eq!(byte_at(&mut sim, hint.0, hint.1).await, 0);
+        let (journal, again) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert_eq!(again.padding_repaired, 0, "{again:?}");
+        assert_eq!(again.hints_repaired, 0, "{again:?}");
+        let (_, bytes) = read(&mut sim, journal, 3).await;
+        assert_eq!(bytes.expect("read").len(), 100);
+    });
+}
+
+/// Damage on an entry that no key points at any more cannot be repaired
+/// from it: the scrub notes the pair, and the next merge copies its live
+/// entries out and deletes it, the active pair too.
+#[test]
+fn a_merge_deletes_a_pair_whose_dead_entry_rotted() {
+    runtime().block_on(async {
+        let mut sim = sim(77);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+        let dead = header_spot(&journal, 1);
+        let journal = put(&mut sim, journal, &[(2, 1, 100)]).await;
+        let journal = put(&mut sim, journal, &[(1, 2, 100)]).await;
+        flip(&mut sim, dead.0, dead.1).await;
+        let (journal, found) = scrub_pass(&mut sim, journal, 0).await;
+        assert!(found.stale >= 1, "{found:?}");
+        assert_eq!(found.damaged, Vec::new());
+        assert!(journal.holds_stale_damage());
+        let (journal, merged) = merge(&mut sim, journal, u64::MAX).await;
+        assert!(merged.pairs_removed >= 1, "{merged:?}");
+        assert!(!journal.holds_stale_damage());
+        let (journal, again) = scrub_pass(&mut sim, journal, 0).await;
+        assert_eq!(again.stale, 0, "{again:?}");
+        drop(journal);
+        let (journal, _) = reopen(&mut sim).await.expect("reopen");
+        let (journal, one) = read(&mut sim, journal, 1).await;
+        assert_eq!(one.expect("read 1").len(), 100);
+        let (_, two) = read(&mut sim, journal, 2).await;
+        assert_eq!(two.expect("read 2").len(), 100);
     });
 }

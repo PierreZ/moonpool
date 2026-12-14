@@ -280,6 +280,16 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         if self.poisoned {
             return Err(CommitError::Poisoned);
         }
+        if self.stale.is_some_and(|pair| pair == self.active_pair()) {
+            // Stale damage in the active pair: close it, so that it is an
+            // input like the others.
+            self.poisoned = true;
+            self.roll().await.map_err(|error| CommitError::Io {
+                error,
+                durable: Durable::Unknown,
+            })?;
+            self.poisoned = false;
+        }
         let mut copies = Copies {
             out: Merge::default(),
             batch: Batch::new(),
@@ -335,6 +345,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             .count();
         out.pairs_removed = u32::try_from(removed).unwrap_or(u32::MAX);
         out.done = self.pairs.len() == 1;
+        if !self.holds_stale_damage() {
+            self.stale = None;
+        }
         Ok(out)
     }
 
