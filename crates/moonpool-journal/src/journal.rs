@@ -980,8 +980,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             // empty pair.
             let torn_creation = is_newest
                 && header.is_none()
-                && data.size_in_blocks().await? <= 1
-                && hint.size_in_blocks().await? <= 1;
+                && blocks_held(&data).await? <= 1
+                && blocks_held(&hint).await? <= 1;
             if torn_creation {
                 drop((data, hint));
                 delete_pair(provider, dir, number).await?;
@@ -1182,13 +1182,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         let pair = self.pairs.get(&at.file).ok_or_else(empty)?;
         let want = at.want();
         let len = usize::from(at.ident.key_len) + usize_of(u64::from(at.ident.len));
-        let bytes = match read_bytes(&pair.data, at.offset, ENTRY_HEADER + len).await {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Err(damaged());
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let bytes = read_bytes(&pair.data, at.offset, ENTRY_HEADER + len).await?;
         let run = Run::new(at.offset, bytes);
         let entry = run.checked(&want, self.tag).ok_or_else(damaged)?;
         Ok(Entry {

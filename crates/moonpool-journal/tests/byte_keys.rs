@@ -341,6 +341,53 @@ fn a_damaged_key_area_is_rebuilt_from_the_entry_and_repaired_by_scrub() {
 }
 
 #[test]
+fn a_scrub_repairs_both_the_hint_and_the_key_area_of_a_long_key() {
+    runtime().block_on(async {
+        let mut sim = sim(9);
+        let long = key(b'q', 300);
+        let mut journal = create(&mut sim).await;
+        journal = put(&mut sim, journal, &[long.clone(), b"s".to_vec()], 1).await;
+        journal = put(&mut sim, journal, &[b"t".to_vec()], 1).await;
+        let layout = journal.layout(long.clone()).expect("live");
+        let area = layout.key.expect("long");
+        drop(journal);
+        // The hint record and the key area copy: only the entry holds the
+        // key now.
+        flip(
+            &mut sim,
+            layout.record.path.clone(),
+            layout.record.bytes.start + 3,
+        )
+        .await;
+        flip(&mut sim, area.path.clone(), area.bytes.start + 7).await;
+        let (journal, recovery) = reopen(&mut sim).await.expect("the entry holds the key");
+        assert_eq!(recovery.rebuilt, 1);
+        let journal = check(&mut sim, journal, std::slice::from_ref(&long), 1).await;
+        let journal = run(&mut sim, move |_| async move {
+            let mut journal = journal;
+            let (mut repaired, mut unrepaired) = (0, 0);
+            loop {
+                let scrub = journal.scrub(1 << 20).await.expect("scrub");
+                repaired += scrub.hints_repaired;
+                unrepaired += scrub.hints_unrepaired;
+                if scrub.pass_done {
+                    assert_eq!((repaired, unrepaired), (1, 0));
+                    return journal;
+                }
+            }
+        })
+        .await;
+        drop(journal);
+        let (journal, recovery) = reopen(&mut sim).await.expect("open");
+        assert_eq!(
+            recovery.rebuilt, 0,
+            "one pass wrote the hint and the key area again"
+        );
+        check(&mut sim, journal, &[long], 1).await;
+    });
+}
+
+#[test]
 fn a_long_key_lost_in_both_copies_refuses_to_open() {
     runtime().block_on(async {
         let mut sim = sim(5);

@@ -1876,7 +1876,12 @@ impl FaultInjector for KeyStrike {
                     // location to rot.
                     continue;
                 }
-                copy.locations.iter().take(2).map(pick).collect()
+                // Two of its locations, any pair: a long key has three
+                // (hint record, key area, entry).
+                let n = copy.locations.len();
+                let first = ctx.random().random_range(0..n);
+                let second = (first + ctx.random().random_range(1..n)) % n;
+                vec![pick(&copy.locations[first]), pick(&copy.locations[second])]
             } else {
                 // A byte anywhere in a file that holds a location of it, up
                 // to the last record there: keyed or not, the simulator

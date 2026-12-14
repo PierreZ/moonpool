@@ -41,8 +41,9 @@ pub trait Key: sealed::Sealed + Clone + Ord + Debug + Send + Sync + 'static {
     /// The identifier of the key's record in a simulation
     /// (`moonpool_buggify::record!`): the position itself, or a 64-bit
     /// FNV-1a hash of the bytes. Two keys with one hash count as one record
-    /// there, so a collision makes the simulator stricter, never more
-    /// lenient.
+    /// there: damage to one is charged to both, and a check that matches
+    /// damage by record id would also excuse the other. With 64 bits and a
+    /// simulation's few thousand keys, that is negligible.
     fn record_id(&self) -> u64;
 
     /// The key's bytes on disk.

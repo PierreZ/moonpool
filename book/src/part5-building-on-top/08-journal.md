@@ -336,7 +336,7 @@ A journal that is one copy of a replicated log names its shard in
 is then declared with `record!` as a record of that shard, its key's
 `Key::record_id` the identifier (the position itself, or a 64-bit FNV-1a
 hash of a byte key: two keys with one hash count as one record, which
-makes the simulator stricter, never more lenient): its hint record, its
+makes the fault engine stricter, never more lenient): its hint record, its
 copy in the key area when the key is long, and its entry. The
 simulator can then damage position 7 on one replica and position 8 on
 another, and count each loss against its own position, where a disk with

@@ -116,11 +116,17 @@ async fn read_to_end<F: LocalStorageFile>(
     chunk: &mut [u8],
 ) -> io::Result<()> {
     let start = block * BLOCK_U64;
+    // Stop at the file's end rather than at a read of zero bytes: under
+    // direct I/O a second read from the unaligned end would fail.
+    let size = file.get_ref().size().await?;
+    let end = usize::try_from(size.saturating_sub(start))
+        .unwrap_or(usize::MAX)
+        .min(chunk.len());
     let mut filled = 0;
-    while filled < chunk.len() {
+    while filled < end {
         let read = file
             .get_ref()
-            .read_at(start + u64_of(filled), &mut chunk[filled..])
+            .read_at(start + u64_of(filled), &mut chunk[filled..end])
             .await?;
         if read == 0 {
             break;

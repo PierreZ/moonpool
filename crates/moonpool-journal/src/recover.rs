@@ -455,6 +455,17 @@ pub(crate) async fn resolve<F: LocalStorageFile>(
                 let damaged = matches!(entry, EntryRead::HeaderOnly(..));
                 let key = key.clone();
                 let long_at = header.ident.long_key().then_some(key_at);
+                // With the hint record damaged, the key area copy of a long
+                // key is checked too, so a scrub rewrites both.
+                let area_bad = match long_at {
+                    Some(start) if hint.is_none() => {
+                        let range = start..start + u64::from(header.ident.key_len);
+                        key_from_area(files.hint, hints, range, header.ident.key_crc)
+                            .await?
+                            .is_none()
+                    }
+                    _ => false,
+                };
                 key_at += u64::from(header.ident.key_len) * u64::from(long_at.is_some());
                 out.header_only |= damaged;
                 // A valid record whose key area copy failed keeps its
@@ -468,7 +479,7 @@ pub(crate) async fn resolve<F: LocalStorageFile>(
                     hint_at: at,
                     key_at: long_at,
                     damaged,
-                    key_rebuilt: hint.is_some(),
+                    key_rebuilt: hint.is_some() || area_bad,
                 });
                 out.offset += header.ident.footprint();
             }
