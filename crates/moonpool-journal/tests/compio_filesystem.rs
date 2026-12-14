@@ -45,7 +45,7 @@ async fn write(
             batch.truncate_prefix(floor);
         }
         for &len in lens(round) {
-            batch.put(position, [round; ID_SIZE], payload(position, len));
+            batch.put(position, position, [round; ID_SIZE], payload(position, len));
             written.push((position, len));
             position += 1;
         }
@@ -71,7 +71,7 @@ async fn check(
     assert_eq!(replayed.len(), written.len(), "{name}");
     for ((at, entry), &(position, _)) in replayed.into_iter().zip(written) {
         assert_eq!(at, position, "{name}");
-        assert_eq!(entry?.position, at, "{name}");
+        assert_eq!(entry?.key, at, "{name}");
     }
     Ok(())
 }
@@ -79,10 +79,10 @@ async fn check(
 async fn run(dir: &str, config: JournalConfig) -> Result<(), Box<dyn std::error::Error>> {
     let provider = CompioStorageProvider::new();
     let id = JournalId(11);
-    let mut journal = Journal::create(provider, dir, id, config.clone(), b"m0").await?;
+    let mut journal = Journal::<_>::create(provider, dir, id, config.clone(), b"m0").await?;
     let first = write(&mut journal, 0, 0).await?;
     assert!(journal.pairs().len() > 1, "{dir}: no roll: {journal:?}");
-    let (journal, recovery) = Journal::open(provider, dir, id, config.clone())
+    let (journal, recovery) = Journal::<_>::open(provider, dir, id, config.clone())
         .await?
         .ok_or("the journal is gone")?;
     assert!(recovery.corrupt.is_empty(), "{dir}: {recovery:?}");
@@ -97,7 +97,7 @@ async fn run(dir: &str, config: JournalConfig) -> Result<(), Box<dyn std::error:
         "{dir}: no pair was freed: {journal:?}"
     );
     drop(journal);
-    let (journal, recovery) = Journal::open(provider, dir, id, config)
+    let (journal, recovery) = Journal::<_>::open(provider, dir, id, config)
         .await?
         .ok_or("the journal is gone")?;
     assert!(recovery.corrupt.is_empty(), "{dir}: {recovery:?}");

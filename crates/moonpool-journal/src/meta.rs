@@ -15,7 +15,7 @@
 
 use moonpool_core::{BlockFile, LocalStorageFile, LocalStorageProvider, OpenOptions};
 
-use crate::format::{BLOCK, BLOCK_U64, META_COPY_B_AT, META_FILE_BLOCKS, Meta, VERSION};
+use crate::format::{BLOCK, BLOCK_U64, META_COPY, META_COPY_B_AT, META_FILE_BLOCKS, Meta, VERSION};
 use crate::io::{block_buf, read_blocks, read_from_device, write_blocks, write_blocks_durable};
 use crate::{JournalId, OpenError};
 
@@ -61,9 +61,9 @@ impl<F: LocalStorageFile> MetaFile<F> {
             .await?;
         let file = BlockFile::new(file, BLOCK)?;
         let mut image = block_buf(crate::format::usize_of(META_FILE_BLOCKS * BLOCK_U64));
-        meta.encode(Copy::A as u8, &mut image[..BLOCK]);
+        meta.encode(Copy::A as u8, &mut image[..META_COPY]);
         let b_at = crate::format::usize_of(META_COPY_B_AT);
-        meta.encode(Copy::B as u8, &mut image[b_at..b_at + BLOCK]);
+        meta.encode(Copy::B as u8, &mut image[b_at..b_at + META_COPY]);
         write_blocks(&file, 0, image).await?;
         file.sync().await?;
         drop(file);
@@ -168,15 +168,20 @@ impl<F: LocalStorageFile> MetaFile<F> {
     /// One copy: `Ok` when it is valid, else `Err` with the version of an
     /// intact copy of another version (`None`: damaged).
     async fn read(&self, copy: Copy) -> std::io::Result<Result<Meta, Option<u16>>> {
-        let buf = read_blocks(&self.file, copy.block(), self.file.buffer(1)?).await?;
+        let buf = read_blocks(
+            &self.file,
+            copy.block(),
+            self.file.buffer(META_COPY / BLOCK)?,
+        )
+        .await?;
         let block = buf.as_slice();
         Ok(Meta::decode(block, copy as u8).ok_or_else(|| Meta::other_version(block)))
     }
 
-    /// Write one copy, durable on return. Only that block: the file must
+    /// Write one copy, durable on return. Only its blocks: the file must
     /// hold no other unsynced write.
     async fn write_durable(&self, copy: Copy, meta: &Meta) -> std::io::Result<()> {
-        let mut block = block_buf(BLOCK);
+        let mut block = block_buf(META_COPY);
         meta.encode(copy as u8, block.as_mut_slice());
         write_blocks_durable(&self.file, copy.block(), block).await?;
         Ok(())
@@ -200,10 +205,11 @@ impl<F: LocalStorageFile> MetaFile<F> {
                 repaired += 1;
             }
         }
-        let between = Copy::B.block() - 1;
+        let copy_blocks = u64::try_from(META_COPY / BLOCK).expect("two blocks");
+        let between = Copy::B.block() - copy_blocks;
         write_blocks_durable(
             &self.file,
-            1,
+            copy_blocks,
             block_buf(crate::format::usize_of(between * BLOCK_U64)),
         )
         .await?;

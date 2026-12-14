@@ -375,7 +375,7 @@ impl Bench {
         config: JournalConfig,
     ) -> Result<(Journal<Counted>, String, JournalId)> {
         let (dir, id) = self.fresh(name)?;
-        let journal = Journal::create(self.provider(), &dir, id, config, b"meta=0").await?;
+        let journal = Journal::<_>::create(self.provider(), &dir, id, config, b"meta=0").await?;
         Ok((journal, dir, id))
     }
 }
@@ -401,6 +401,7 @@ async fn main() -> Result<()> {
     merges(&mut out, &mut bench, &plan).await?;
     merge_calls(&mut out, &mut bench, &plan).await?;
     opens(&mut out, &mut bench, &plan).await?;
+    byte_keys(&mut out, &mut bench, &plan).await?;
     replays(&mut out, &mut bench, &plan).await?;
     print!("{out}");
     remove_if_present(&args.path)?;
@@ -500,6 +501,7 @@ async fn commits(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()>
             for record in 0..shape.records {
                 batch.put(
                     commit * shape.records + record,
+                    commit,
                     [0; ID_SIZE],
                     payload.clone(),
                 );
@@ -554,13 +556,13 @@ async fn fragmented(
     for first in (0..records).step_by(usize::try_from(MERGE_BATCH)?) {
         let mut batch = Batch::new();
         for position in first..first + MERGE_BATCH {
-            batch.put(position, [0; ID_SIZE], payload.clone());
+            batch.put(position, position, [0; ID_SIZE], payload.clone());
         }
         journal.commit(batch).await?;
     }
     let mut batch = Batch::new();
     for base in (0..records).step_by(10) {
-        batch.clear(base..base + dead_tenths);
+        batch.clear(base..base + dead_tenths, 1);
     }
     journal.commit(batch).await?;
     Ok((journal, dir))
@@ -673,7 +675,7 @@ async fn merge_calls(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result
         for first in (0..keys).step_by(usize::try_from(BATCH)?) {
             let mut batch = Batch::new();
             for position in first..(first + BATCH).min(keys) {
-                batch.put(position, [0; ID_SIZE], payload.clone());
+                batch.put(position, position, [0; ID_SIZE], payload.clone());
             }
             journal.commit(batch).await?;
         }
@@ -738,7 +740,7 @@ async fn opens(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> {
         for first in (0..keys).step_by(usize::try_from(BATCH)?) {
             let mut batch = Batch::new();
             for position in first..(first + BATCH).min(keys) {
-                batch.put(position, [0; ID_SIZE], payload.clone());
+                batch.put(position, position, [0; ID_SIZE], payload.clone());
             }
             journal.commit(batch).await?;
         }
@@ -749,7 +751,7 @@ async fn opens(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> {
         let before = bench.counter.get();
         let started = Instant::now();
         let (journal, _recovery) =
-            Journal::open(bench.provider(), &dir, id, JournalConfig::default())
+            Journal::<_>::open(bench.provider(), &dir, id, JournalConfig::default())
                 .await?
                 .ok_or("the journal is gone")?;
         let elapsed = started.elapsed();
@@ -783,6 +785,90 @@ async fn opens(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
+/// The byte key of `position`, `len` bytes: the position in decimal, zero
+/// padded to `len`, so byte order is the order of the positions.
+fn byte_key(position: u64, len: usize) -> Vec<u8> {
+    format!("{position:0len$}").into_bytes()
+}
+
+/// Open time and keydir memory for a journal of byte keys, as [`opens`]
+/// measures them for `u64` keys: keys of 16 bytes (inline in the hint
+/// record) and of 64 bytes (in the batch's key area).
+async fn byte_keys(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> {
+    const RECORD: usize = 64;
+    const BATCH: u64 = 1024;
+    let keys = *plan.open_keys.iter().max().ok_or("no key count")?;
+    writeln!(
+        out,
+        "## Byte keys
+"
+    )?;
+    writeln!(
+        out,
+        "The open table for a journal of {keys} byte keys of {RECORD} B records, \
+         {BATCH} per commit: keys of 16 bytes fit in the hint record, keys of \
+         64 bytes go to the batch's key area. Heap is measured as for the \
+         keydir above.
+"
+    )?;
+    writeln!(
+        out,
+        "| key bytes | data + hint files | open ms | bytes read | heap held | bytes per key |"
+    )?;
+    writeln!(out, "|---|---|---|---|---|---|")?;
+    let payload = vec![0x3C_u8; RECORD];
+    for len in [16_usize, 64] {
+        let (dir, id) = bench.fresh("bytes")?;
+        let mut journal = Journal::<_, Vec<u8>>::create(
+            bench.provider(),
+            &dir,
+            id,
+            JournalConfig::default(),
+            b"",
+        )
+        .await?;
+        for first in (0..keys).step_by(usize::try_from(BATCH)?) {
+            let mut batch = Batch::new();
+            for position in first..(first + BATCH).min(keys) {
+                batch.put(
+                    byte_key(position, len),
+                    position,
+                    [0; ID_SIZE],
+                    payload.clone(),
+                );
+            }
+            journal.commit(batch).await?;
+        }
+        drop(journal);
+        let disk = dir_bytes(Path::new(&dir))?;
+        let heap_before = live_heap();
+        let before = bench.counter.get();
+        let started = Instant::now();
+        let (journal, _recovery) =
+            Journal::<_, Vec<u8>>::open(bench.provider(), &dir, id, JournalConfig::default())
+                .await?
+                .ok_or("the journal is gone")?;
+        let elapsed = started.elapsed();
+        let counts = bench.counter.get().since(before);
+        let held = live_heap().saturating_sub(heap_before);
+        if journal.keys().count() as u64 != keys {
+            return Err("the open lost keys".into());
+        }
+        writeln!(
+            out,
+            "| {len} | {} | {} | {} | {} | {} |",
+            mebibytes(disk),
+            elapsed.as_millis(),
+            mebibytes(counts.bytes_read),
+            mebibytes(held),
+            ratio(held, keys),
+        )?;
+        drop(journal);
+    }
+    writeln!(out)?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // 5. Replay and scrub.
 
@@ -809,13 +895,13 @@ async fn replays(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()>
         for first in (0..keys).step_by(usize::try_from(BATCH)?) {
             let mut batch = Batch::new();
             for position in first..(first + BATCH).min(keys) {
-                batch.put(position, [0; ID_SIZE], payload.clone());
+                batch.put(position, position, [0; ID_SIZE], payload.clone());
             }
             journal.commit(batch).await?;
         }
         drop(journal);
         let (mut journal, _recovery) =
-            Journal::open(bench.provider(), &dir, id, JournalConfig::default())
+            Journal::<_>::open(bench.provider(), &dir, id, JournalConfig::default())
                 .await?
                 .ok_or("the journal is gone")?;
 

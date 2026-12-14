@@ -21,9 +21,14 @@
 //! `TokioStorageProvider` in production, over `CompioStorageProvider` on a
 //! thread-per-core runtime, and over the simulator's `SimStorageProvider` in
 //! tests. Over a `Send` provider the journal and its futures are `Send`. It
-//! knows no protocol: an entry is a `u64` **position** and an opaque [`Id`]
-//! that the caller chooses. A Paxos acceptor stores its ballot in the
-//! [`Id`], a Raft log stores its term.
+//! knows no protocol: an entry is a **key**, a **stamp** and an opaque
+//! [`Id`], all three chosen by the caller. The key is a `u64` position
+//! (`Journal<P>`, the default) or bytes (`Journal<P, Vec<u8>>`, up to
+//! [`MAX_KEY`]): a log or a key-value store. The stamp is a `u64` the
+//! caller gives with every write, as bitcask keeps a timestamp: a time, a
+//! logical clock, a versionstamp. The journal stores it and returns it, and
+//! never makes one up or compares two. A Paxos acceptor stores its ballot
+//! in the [`Id`], a Raft log stores its term.
 //!
 //! # Quick example
 //!
@@ -44,24 +49,26 @@
 //!     // `create` writes the first metainfo; `open` returns `None` when
 //!     // there is no journal in the directory.
 //!     let mut journal =
-//!         Journal::create(provider.clone(), dir, journal_id, JournalConfig::default(), b"vote=none")
+//!         Journal::<_>::create(provider.clone(), dir, journal_id, JournalConfig::default(), b"vote=none")
 //!             .await?;
 //!
-//!     // Positions go in any order. The metainfo lands after the entries.
+//!     // Positions go in any order; each put is (key, stamp, id, payload).
+//!     // The metainfo lands after the entries.
 //!     let ballot = [3_u8; ID_SIZE];
 //!     let mut batch = Batch::new();
-//!     batch.put(9, ballot, "set y=9").put(4, ballot, "set x=4").set_meta("vote=3");
+//!     batch.put(9, 1, ballot, "set y=9").put(4, 2, ballot, "set x=4").set_meta("vote=3");
 //!     journal.commit(batch).await?;
 //!     drop(journal);
 //!
 //!     // Opening runs recovery and reports what it found and repaired.
-//!     let (journal, recovery) = Journal::open(provider, dir, journal_id, JournalConfig::default())
+//!     let (journal, recovery) = Journal::<_>::open(provider, dir, journal_id, JournalConfig::default())
 //!         .await?
 //!         .ok_or("the journal is gone")?;
 //!     assert!(recovery.corrupt.is_empty());
 //!     assert_eq!(journal.meta(), b"vote=3");
 //!     assert!(matches!(journal.state(4), State::Live { .. }));
-//!     assert_eq!(journal.read(9).await?.payload, b"set y=9");
+//!     let entry = journal.read(9).await?;
+//!     assert_eq!((entry.stamp, entry.payload.as_slice()), (1, &b"set y=9"[..]));
 //!
 //!     std::fs::remove_dir_all(&root)?;
 //!     Ok(())
@@ -70,15 +77,22 @@
 //!
 //! # Features
 //!
-//! - **Positions in any order.** [`Batch::put`] writes any position at or
-//!   above the floor, in any order, with gaps and overwrites. A lagging
-//!   replica fills old positions while new ones arrive. Entries are
-//!   appended in arrival order, so the writes stay sequential, and the
-//!   **keydir** in memory maps each position to its latest entry.
+//! - **Keys in any order.** [`Batch::put`] writes any key at or above the
+//!   floor, in any order, with gaps and overwrites. A lagging replica fills
+//!   old positions while new ones arrive. Entries are appended in arrival
+//!   order, so the writes stay sequential, and the **keydir** in memory
+//!   maps each key to its latest entry. Keys compare as their bytes on
+//!   disk, as in bitcask: a `u64` is its 8 bytes big-endian, so byte order
+//!   is numeric order, and a journal of positions pays nothing in memory
+//!   for keys it does not use ([`Key`]).
+//! - **A stamp on every write.** [`Batch::put`] and [`Batch::clear`] take a
+//!   `u64` stamp, which [`Entry`], [`State`] and [`ReadError::Damaged`]
+//!   return. A merge keeps it; a damaged entry still reports it.
 //! - **A batch is whole or absent.** After a crash, an open finds every
 //!   write of a committed batch or none of them.
 //! - **Tombstones and a floor.** [`Batch::clear`] removes any range of
-//!   positions, up to and with `u64::MAX` (a Raft suffix truncation). [`Batch::truncate_prefix`] raises the floor, and
+//!   keys, with any bounds, unbounded at the end too (a Raft suffix
+//!   truncation). [`Batch::truncate_prefix`] raises the floor, a key, and
 //!   the journal deletes from the front the file pairs that hold nothing
 //!   live.
 //! - **Metainfo.** The caller's node-unique state (a promise, a vote, a
@@ -90,7 +104,8 @@
 //!   report damage with the identity of the lost entry. [`Recovery`] lists
 //!   what opening found and repaired.
 //! - **Fault aiming.** [`Journal::layout`] gives the file and the byte
-//!   range of a position's hint record and entry. A test uses them to aim
+//!   range of a key's hint record, its copy in the key area if it is long,
+//!   and its entry. A test uses them to aim
 //!   a storage fault at one structure.
 //! - **Durable writes, no copy.** Each file is written with one
 //!   [`write_at_durable`](moonpool_core::StorageFile::write_at_durable)
@@ -140,9 +155,9 @@
 //! # Files
 //!
 //! ```text
-//! <dir>/meta                       metainfo copy A (block 0) and copy B (block 16)
+//! <dir>/meta                       metainfo copy A (blocks 0-1) and copy B (blocks 16-17)
 //! <dir>/<N, 20 digits>.data        the entries of pair N, appended
-//! <dir>/<N, 20 digits>.hint        their hint records, appended
+//! <dir>/<N, 20 digits>.hint        their hint records and key areas, appended
 //! ```
 //!
 //! As in bitcask, every open starts a new pair and a pair rolls to the next
@@ -153,16 +168,25 @@
 //! therefore ends where the next header says, and a pair that is missing
 //! from the middle is found.
 //!
-//! - A **hint record** is [`RECORD_SIZE`] bytes: kind, position, batch,
-//!   index and count in the batch, the [`Id`], the entry's offset and
-//!   length, the entry's CRC, and a CRC of its own.
-//! - An **entry** is a 64-byte header that repeats the hint's identity, then
-//!   the payload. The header has its own CRC, and holds the payload's CRC
-//!   and a **stamp**: the low 32 bits of the metainfo `seq` it was written
-//!   under.
-//! - The **metainfo** holds the caller's bytes, the floor, the **high-water
-//!   mark** (the last batch the metainfo proves durable) and the first pair
-//!   that is kept.
+//! - A **hint record** is [`RECORD_SIZE`] (128) bytes: kind, range bounds,
+//!   batch, index and count in the batch, the key's length and CRC, the
+//!   payload length, the caller's stamp, the [`Id`], the entry's offset and
+//!   CRC, the key itself when it is at most [`INLINE_KEY`] (56) bytes, and a
+//!   CRC of its own. A batch's hint records fill whole blocks (32 to a
+//!   block); a longer key goes to the batch's **key area** right after
+//!   them, in write order.
+//! - An **entry** is a 72-byte header that repeats the hint's identity,
+//!   then the key, then the payload. The header has its own CRC, and holds
+//!   the payload's CRC and the journal's **sequence stamp**: the low 32
+//!   bits of the metainfo `seq` it was written under. So every key is
+//!   stored twice, as every identity is: a damaged copy in the key area is
+//!   rebuilt from the entry, and the scrub writes it back.
+//! - A **tombstone** is a hint record and an entry whose key bytes are the
+//!   range's start then its end, with a flag per bound (excluded,
+//!   unbounded).
+//! - The **metainfo** holds the caller's bytes, the floor as key bytes, the
+//!   **high-water mark** (the last batch the metainfo proves durable) and
+//!   the first pair that is kept. Each copy is two blocks.
 //!
 //! Every CRC is seeded with the journal's id, so the bytes of another
 //! journal never read as valid. Every batch starts on a fresh [`BLOCK`] in
@@ -196,7 +220,9 @@
 //! write its pages back (fsyncgate) leaves them marked clean in the page
 //! cache, where a restart without a power loss would otherwise read them as
 //! written. Then it reads the hint files, pair by pair, and rebuilds the
-//! keydir. It reads an entry only where its hint is damaged, and every entry
+//! keydir. A file that a crash left ending inside a block (an unsynced
+//! growth the file system kept up to a sector) is read to its end, then as
+//! zeros: the records before that end were written. It reads an entry only where its hint is damaged, and every entry
 //! of the last pair's last batch (a batch an earlier open already fenced was
 //! checked then).
 //!
@@ -235,14 +261,19 @@
 //! | bitcask (`basho/bitcask`, Erlang) | here |
 //! |---|---|
 //! | `N.bitcask.data`, `N.bitcask.hint` | `N.data`, `N.hint`: same split, one record per entry in each |
-//! | keydir | the keydir, a `BTreeMap` from position to its entry |
+//! | keydir | the keydir, a `BTreeMap` from key to its entry |
+//! | keys are bytes, compared as bytes | the same; a `u64` key is 8 bytes big-endian, kept as a `u64` in memory |
+//! | a 32-bit timestamp in each entry and hint, set by bitcask | a `u64` stamp in each entry and hint, set by the caller: a time, a logical clock, a versionstamp |
+//! | the key in the hint record, any length | keys up to 56 bytes in the hint record, longer ones in the batch's key area; every key also in its entry |
+//! | `delete` writes a tombstone for one key | [`Batch::clear`] writes one tombstone for a range of keys |
 //! | `wrap_write_file` at `max_file_size` | a roll at [`JournalConfig::max_file_size`] |
 //! | a new write file at each open | the same, and its header fences the last pair |
 //! | hint file CRC over the whole file | a CRC per hint record: one damaged hint names one entry |
 //! | `fold_keys` falls back to the data file | the same, per hint record |
 //! | CRC errors skipped (up to 20) | never skipped: a damaged entry is reported or refuses the open |
 //! | tombstone dropped once no older file is left | a pair is deleted only after every older one |
-//! | `merge/3`: fold the input files, copy what the keydir points at | [`Journal::merge`]: walk the oldest pair's hint records from a cursor kept between calls, copy what the keydir points at into the active pair as one batch; walk the keydir for a pair whose hints hide a live entry |
+//! | `merge/3`: fold the input files, copy what the keydir points at | [`Journal::merge`]: walk the oldest pair's hint records from a cursor kept between calls, copy what the keydir points at into the active pair as one batch; walk the keydir for a pair whose hints hide a live entry, or hold long keys |
+//! | a merge copy keeps the timestamp | the copy keeps the caller's stamp |
 //! | merge files written beside the writer | one owner: the copies are a batch, whole or absent |
 //! | `prefix` merge drops tombstones | always the oldest pairs: tombstones are dropped |
 //! | a merge write computes a new CRC over the copy | the copy keeps its original payload CRC, checked against the bytes written |
@@ -272,6 +303,7 @@ mod error;
 mod format;
 mod io;
 mod journal;
+mod key;
 mod meta;
 mod pair;
 mod records;
@@ -280,8 +312,9 @@ mod runs;
 
 pub use batch::Batch;
 pub use error::{CommitError, Durable, OpenError, ReadError};
-pub use format::{BLOCK, ID_SIZE, Id, MAX_BATCH_RECORDS, META_MAX, RECORD_SIZE};
+pub use format::{BLOCK, ID_SIZE, INLINE_KEY, Id, MAX_BATCH_RECORDS, META_MAX, RECORD_SIZE};
 pub use journal::{
     COPY_FLIP, Entry, Journal, JournalConfig, JournalId, Layout, Merge, Recovery, Region, Scrub,
     ScrubError, State,
 };
+pub use key::{Key, MAX_KEY};

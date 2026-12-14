@@ -20,13 +20,14 @@
 //! breaks the walk there, and the walk starts again after it.
 
 use async_trait::async_trait;
-use moonpool_journal::{Entry, Journal, ReadError};
+use moonpool_journal::{Entry, ReadError};
 use moonpool_sim::{
-    Process, RandomProvider, SimContext, SimStorageProvider, SimulationResult, assert_always,
-    assert_reachable, assert_sometimes,
+    Process, RandomProvider, SimContext, SimulationResult, assert_always, assert_reachable,
+    assert_sometimes,
 };
 
 use crate::journal::{Disk, Ledger, Pending, Writer, id_of, live, react};
+use crate::journal_store::Store;
 use crate::support::unless_shutdown;
 
 /// The bytes before a block's padding: `n`, the hash before it, the nonce.
@@ -100,13 +101,9 @@ fn encode(ctx: &SimContext, position: u64, before: u64) -> Vec<u8> {
 /// The next batch of the chain, built on the last block the journal holds.
 /// `None` when that block reads as damaged: the writer cannot link to it,
 /// and waits for the next open to repair it.
-pub(crate) async fn draw(
-    ctx: &SimContext,
-    journal: &Journal<SimStorageProvider>,
-    version: u64,
-) -> Option<Pending> {
+pub(crate) async fn draw(ctx: &SimContext, journal: &Store, version: u64) -> Option<Pending> {
     let floor = journal.floor();
-    let positions: Vec<u64> = journal.positions().map(|(p, _)| p).collect();
+    let positions: Vec<u64> = journal.positions().into_iter().map(|(p, _)| p).collect();
     let (next, mut before) = match positions.last() {
         None => (floor, 0),
         Some(&last) => {

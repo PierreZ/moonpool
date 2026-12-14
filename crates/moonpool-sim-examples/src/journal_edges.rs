@@ -41,11 +41,12 @@
 use std::ops::Bound;
 
 use moonpool_journal::{
-    Batch, CommitError, JournalId, MAX_BATCH_RECORDS, META_MAX, OpenError, ReadError,
+    CommitError, JournalId, MAX_BATCH_RECORDS, MAX_KEY, META_MAX, OpenError, ReadError,
 };
 use moonpool_sim::{RandomProvider, SimContext, StorageProvider, assert_always, assert_reachable};
 
-use crate::journal::{Ledger, Pending, Value, id_of};
+use crate::journal::{Ledger, Pending, Value, check_stamp, id_of};
+use crate::journal_store::{Keys, Ops, Store};
 
 /// The [`StateHandle`](moonpool_sim::StateHandle) key of the seed's edges.
 const EDGES: &str = "journal_edges";
@@ -87,6 +88,9 @@ pub(crate) enum Edge {
     MetaTooLarge,
     /// [`MAX_BATCH_RECORDS`] + 1 writes: `BatchTooLarge`.
     TooManyWrites,
+    /// A put under a key of [`MAX_KEY`] + 1 bytes: `KeyTooLarge`, on a
+    /// journal of byte keys.
+    KeyTooLarge,
     /// A batch with nothing in it.
     EmptyBatch,
     /// A read of a position above the floor that holds nothing.
@@ -111,7 +115,7 @@ pub(crate) enum Edge {
 
 impl Edge {
     /// Every edge.
-    pub(crate) const ALL: [Self; 25] = [
+    pub(crate) const ALL: [Self; 26] = [
         Self::DuplicatePut,
         Self::EmptyClear,
         Self::ClearBelowFloor,
@@ -127,6 +131,7 @@ impl Edge {
         Self::BelowOwnFloor,
         Self::MetaTooLarge,
         Self::TooManyWrites,
+        Self::KeyTooLarge,
         Self::EmptyBatch,
         Self::ReadEmpty,
         Self::ReadBelowFloor,
@@ -167,6 +172,7 @@ impl Edge {
                 | Self::BelowOwnFloor
                 | Self::MetaTooLarge
                 | Self::TooManyWrites
+                | Self::KeyTooLarge
                 | Self::EmptyBatch
         )
     }
@@ -362,12 +368,12 @@ impl Edges {
 /// An I/O error of the provider, which ends the opening.
 pub(crate) async fn call(
     ctx: &SimContext,
-    journal: &mut moonpool_journal::Journal<moonpool_sim::SimStorageProvider>,
+    journal: &mut Store,
     ledger: &Ledger,
     edge: Edge,
 ) -> Result<(), std::io::Error> {
     if edge.is_refusal() {
-        refuse(journal, ledger, edge).await;
+        refuse(journal, ledger, (edge, Keys::shared(ctx))).await;
         Ok(())
     } else {
         read(ctx, journal, ledger, edge).await
@@ -376,22 +382,18 @@ pub(crate) async fn call(
 
 /// A batch that the journal refuses before it writes anything, with its
 /// exact error. Then the journal is not poisoned and nothing changed.
-async fn refuse(
-    journal: &mut moonpool_journal::Journal<moonpool_sim::SimStorageProvider>,
-    ledger: &Ledger,
-    edge: Edge,
-) {
+async fn refuse(journal: &mut Store, ledger: &Ledger, (edge, keys): (Edge, Keys)) {
     let floor = journal.floor();
-    let mut batch = Batch::new();
+    let mut batch = Ops::new();
     let answer = match edge {
         Edge::BelowFloor => {
             if floor == 0 {
                 return;
             }
             batch.put(floor - 1, [7; moonpool_journal::ID_SIZE], b"below".to_vec());
-            let answer = journal.commit(batch).await;
+            let answer = journal.commit(&batch).await;
             assert_always!(
-                matches!(answer, Err(CommitError::BelowFloor { position, floor: f })
+                matches!(answer, Err(CommitError::BelowFloor { key: position, floor: f })
                     if position == floor - 1 && f == floor),
                 "a put below the floor is refused as BelowFloor",
                 { "answer" => format!("{answer:?}") }
@@ -407,9 +409,9 @@ async fn refuse(
                 [7; moonpool_journal::ID_SIZE],
                 b"below".to_vec(),
             );
-            let answer = journal.commit(batch).await;
+            let answer = journal.commit(&batch).await;
             assert_always!(
-                matches!(answer, Err(CommitError::BelowFloor { position, floor: f })
+                matches!(answer, Err(CommitError::BelowFloor { key: position, floor: f })
                     if position == raised - 1 && f == raised),
                 "a put below the floor its own batch raises is refused as BelowFloor",
                 { "answer" => format!("{answer:?}") }
@@ -419,7 +421,7 @@ async fn refuse(
         }
         Edge::MetaTooLarge => {
             batch.set_meta(vec![b'm'; META_MAX + 1]);
-            let answer = journal.commit(batch).await;
+            let answer = journal.commit(&batch).await;
             assert_always!(
                 matches!(answer, Err(CommitError::MetaTooLarge { len }) if len == META_MAX + 1),
                 "metainfo above META_MAX is refused as MetaTooLarge",
@@ -431,9 +433,9 @@ async fn refuse(
         Edge::TooManyWrites => {
             let start = floor + 1000;
             for position in start..=start + crate::journal::u64_of(MAX_BATCH_RECORDS) {
-                batch.clear(position..=position);
+                batch.clear(position..=position, position);
             }
-            let answer = journal.commit(batch).await;
+            let answer = journal.commit(&batch).await;
             assert_always!(
                 matches!(answer, Err(CommitError::BatchTooLarge)),
                 "a batch of more than MAX_BATCH_RECORDS writes is refused as BatchTooLarge",
@@ -442,12 +444,18 @@ async fn refuse(
             assert_reachable!("journal edge: a batch of MAX_BATCH_RECORDS + 1 writes");
             answer
         }
+        Edge::KeyTooLarge => {
+            if keys != Keys::Bytes {
+                return;
+            }
+            key_too_large(journal).await
+        }
         _ => Ok(()),
     };
     // The refused batch wrote nothing and left the journal usable: an
     // empty batch commits (it writes nothing either), and the floor, the
     // metainfo and the positions are the acknowledged ones.
-    let empty = journal.commit(Batch::new()).await;
+    let empty = journal.commit(&Ops::new()).await;
     assert_always!(
         empty.is_ok(),
         "an empty batch commits, after a refusal too",
@@ -464,10 +472,26 @@ async fn refuse(
     assert_always!(
         journal
             .positions()
+            .into_iter()
             .map(|(p, _)| p)
             .eq(acked.keys().copied()),
         "a refused batch changes no position"
     );
+}
+
+/// A put under a key of `MAX_KEY` + 1 bytes, to a journal of byte keys:
+/// refused as `KeyTooLarge` before anything is written.
+async fn key_too_large(journal: &mut Store) -> Result<(), CommitError> {
+    let mut batch = Ops::new();
+    batch.put_long_key(MAX_KEY + 1);
+    let answer = journal.commit(&batch).await;
+    assert_always!(
+        matches!(answer, Err(CommitError::KeyTooLarge { len }) if len == MAX_KEY + 1),
+        "a key above the limit is refused as KeyTooLarge",
+        { "answer" => format!("{answer:?}") }
+    );
+    assert_reachable!("journal edge: a key of MAX_KEY + 1 bytes");
+    answer
 }
 
 /// A read or a replay that the oracle knows the answer to: positions that
@@ -475,7 +499,7 @@ async fn refuse(
 /// acknowledged positions in its range.
 async fn read(
     ctx: &SimContext,
-    journal: &moonpool_journal::Journal<moonpool_sim::SimStorageProvider>,
+    journal: &Store,
     ledger: &Ledger,
     edge: Edge,
 ) -> Result<(), std::io::Error> {
@@ -499,7 +523,7 @@ async fn read(
             };
             let answer = journal.read(position).await;
             assert_always!(
-                matches!(answer, Err(ReadError::Empty { position: p }) if p == position),
+                matches!(answer, Err(ReadError::Empty { key: p }) if p == position),
                 "a position that holds nothing reads as Empty",
                 { "position" => position, "answer" => format!("{answer:?}") }
             );
@@ -539,6 +563,7 @@ async fn read(
     );
     for (position, answer) in replay {
         if let Ok(entry) = answer {
+            check_stamp(position, &entry.id, entry.stamp);
             assert_always!(
                 acked.get(&position) == Some(&(entry.id, entry.payload)),
                 "a replay of a part reads each position's acknowledged value",
@@ -564,8 +589,12 @@ pub(crate) async fn at_boot(ctx: &SimContext, edges: &Edges, dir: &str, id: Jour
     if edges.has(Edge::OpenOtherId) && ctx.random().random_bool(0.3) {
         let held = provider.exists(&meta).await.unwrap_or(false);
         let other = JournalId(id.0 ^ 1);
-        let answer =
-            moonpool_journal::Journal::open(provider.clone(), dir, other, config.clone()).await;
+        let answer = Store::open(
+            provider.clone(),
+            (dir, other, config.clone()),
+            Keys::shared(ctx),
+        )
+        .await;
         assert_always!(
             !matches!(answer, Ok(Some(_))),
             "an open under another journal's id never opens its files"
@@ -588,7 +617,7 @@ pub(crate) async fn at_boot(ctx: &SimContext, edges: &Edges, dir: &str, id: Jour
         // Only over a journal: in an empty directory a create succeeds,
         // which is the node's own path.
         if provider.exists(&meta).await.unwrap_or(false) {
-            let answer = moonpool_journal::Journal::create(provider, dir, id, config, b"").await;
+            let answer = Store::create(provider, (dir, id, config), Keys::shared(ctx), b"").await;
             assert_always!(
                 matches!(answer, Err(OpenError::AlreadyExists | OpenError::Io(_))),
                 "a create over a journal is refused as AlreadyExists",
@@ -602,7 +631,7 @@ pub(crate) async fn at_boot(ctx: &SimContext, edges: &Edges, dir: &str, id: Jour
 }
 
 /// What a run on either disk must reach, besides the example's own marks.
-pub const MUST_REACH: [&str; 27] = [
+pub const MUST_REACH: [&str; 28] = [
     "journal edge: a commit after a failed one",
     "journal edge: two puts at one position",
     "journal edge: a clear of an empty range",
@@ -620,6 +649,7 @@ pub const MUST_REACH: [&str; 27] = [
     "journal edge: a put below the floor its batch raises",
     "journal edge: metainfo of META_MAX + 1 bytes",
     "journal edge: a batch of MAX_BATCH_RECORDS + 1 writes",
+    "journal edge: a key of MAX_KEY + 1 bytes",
     "journal edge: an empty batch",
     "journal edge: a read of a position that holds nothing",
     "journal edge: a read below the floor",

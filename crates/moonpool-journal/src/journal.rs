@@ -3,20 +3,22 @@
 //! Bitcask's `bitcask.erl` in one owner: `open/2` and `init_keydir/4` (each
 //! open starts a fresh write file), `do_put/5` and `wrap_write_file/1` (a
 //! roll at the size limit), `get/3`. Here a put is a batch, and the keydir
-//! is sorted by position.
+//! is sorted by key.
 
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
-use std::ops::{Range, RangeBounds};
+use std::ops::{Bound, Range, RangeBounds};
 
 use moonpool_core::{BlockFile, DirectIo, LocalStorageFile, LocalStorageProvider};
 
-use crate::batch::{Batch, Write};
+use crate::batch::{Batch, Write, holds_nothing};
 use crate::format::{
-    BLOCK, BLOCK_U64, ENTRY_HEADER, ENTRY_HEADER_U64, EntryHeader, FileHeader, Hint, Id, Ident,
-    Kind, MAX_BATCH_RECORDS, MAX_OFFSET, META_MAX, Meta, RECORD_SIZE, RECORD_U64,
-    RECORDS_PER_BLOCK, align_up, crc, entry_footprint, journal_tag, u64_of, usize_of,
+    BLOCK, BLOCK_U64, ByteRange, ENTRY_HEADER, ENTRY_HEADER_U64, EntryHeader, FileHeader, Hint, Id,
+    Ident, Kind, MAX_BATCH_RECORDS, MAX_OFFSET, META_MAX, Meta, RECORD_SIZE, RECORD_U64, align_up,
+    crc, encode_range, entry_footprint, journal_tag, key_area_len, slot_blocks, u64_of, usize_of,
 };
-use crate::io::{block_buf, read_bytes, read_from_device, write_blocks_durable};
+use crate::io::{block_buf, blocks_held, read_bytes, read_from_device, write_blocks_durable};
+use crate::key::{Key, MAX_KEY};
 use crate::meta::{META_NAME, MetaFile, remove_leftover};
 use crate::pair::{
     self, DATA_COPY, HINT_COPY, HINT_PROB, Pair, data_name, hint_name, open_file, parse_name,
@@ -59,12 +61,16 @@ pub struct JournalConfig {
     pub grow_step: u64,
     /// The shard the journal is one copy of, as the program names it with
     /// `moonpool_buggify::shard!`: each put is then declared as a record of
-    /// that shard, its position the record's identifier (see
-    /// `moonpool_buggify::record!`), so the simulator may damage one
-    /// position on one machine and the same position nowhere else. `None`
-    /// (the default) declares nothing: damage anywhere in the journal
-    /// costs the whole copy. Inert outside a simulation.
+    /// that shard, its key's [`Key::record_id`] the record's identifier
+    /// (see `moonpool_buggify::record!`), so the simulator may damage one
+    /// key on one machine and the same key nowhere else. `None` (the
+    /// default) declares nothing: damage anywhere in the journal costs the
+    /// whole copy. Inert outside a simulation.
     pub shard: Option<String>,
+    /// The longest key a commit takes, in bytes, at most [`MAX_KEY`]: a
+    /// longer key, or a clear bound, is refused
+    /// ([`CommitError::KeyTooLarge`]). Default: [`MAX_KEY`].
+    pub max_key_len: usize,
 }
 
 impl JournalConfig {
@@ -91,46 +97,73 @@ impl Default for JournalConfig {
             direct_io: DirectIo::Disabled,
             grow_step: 256 << 10,
             shard: None,
+            max_key_len: MAX_KEY,
         }
     }
 }
 
 /// The identity of the write at `index` of batch `number` of `count`
-/// writes, its payload, and the CRC a merge carries over.
-fn identify(write: &Write, index: usize, count: u16, number: u64) -> (Ident, &[u8], Option<u32>) {
-    let index_u16 = u16::try_from(index).expect("bounded");
+/// writes, its key bytes, its payload, and the CRC a merge carries over.
+fn identify<K: Key>(
+    write: &Write<K>,
+    index: usize,
+    count: u16,
+    number: u64,
+) -> (Ident, Vec<u8>, &[u8], Option<u32>) {
+    let index = u16::try_from(index).expect("bounded");
+    let key_len = |bytes: &[u8]| u16::try_from(bytes.len()).expect("checked against MAX_KEY");
     match write {
         Write::Put {
-            position,
+            key,
+            stamp,
             id,
             payload,
             carried_crc,
-        } => (
-            Ident {
-                kind: Kind::Put,
-                index: index_u16,
-                count,
-                len: u32::try_from(payload.len()).expect("checked"),
-                batch: number,
-                position: *position,
-                id: *id,
-            },
-            payload.as_slice(),
-            *carried_crc,
-        ),
-        Write::Clear { start, last } => (
-            Ident {
-                kind: Kind::Clear,
-                index: index_u16,
-                count,
-                len: 0,
-                batch: number,
-                position: *start,
-                id: Ident::clear_id(*last),
-            },
-            &[][..],
-            None,
-        ),
+        } => {
+            let bytes = key.to_bytes();
+            (
+                Ident {
+                    kind: Kind::Put,
+                    bounds: 0,
+                    index,
+                    count,
+                    key_len: key_len(&bytes),
+                    split: key_len(&bytes),
+                    len: u32::try_from(payload.len()).expect("checked"),
+                    batch: number,
+                    stamp: *stamp,
+                    id: *id,
+                    key_crc: crc(&bytes),
+                },
+                bytes,
+                payload.as_slice(),
+                *carried_crc,
+            )
+        }
+        Write::Clear { start, end, stamp } => {
+            let (bounds, bytes, split) = encode_range(&(
+                start.as_ref().map(Key::to_bytes),
+                end.as_ref().map(Key::to_bytes),
+            ));
+            (
+                Ident {
+                    kind: Kind::Clear,
+                    bounds,
+                    index,
+                    count,
+                    key_len: key_len(&bytes),
+                    split,
+                    len: 0,
+                    batch: number,
+                    stamp: *stamp,
+                    id: [0; crate::ID_SIZE],
+                    key_crc: crc(&bytes),
+                },
+                bytes,
+                &[][..],
+                None,
+            )
+        }
     }
 }
 
@@ -148,10 +181,13 @@ fn check_config(config: &JournalConfig) -> Result<(), OpenError> {
             "grow_step is not a multiple of BLOCK in 4 * BLOCK..=MAX_FILE_SIZE",
         ));
     }
+    if config.max_key_len > MAX_KEY {
+        return Err(OpenError::InvalidConfig("max_key_len is above MAX_KEY"));
+    }
     Ok(())
 }
 
-/// What a position holds, as the journal knows it without reading.
+/// What a key holds, as the journal knows it without reading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     /// Nothing: never written, cleared, or below the floor.
@@ -162,34 +198,40 @@ pub enum State {
         id: Id,
         /// Its payload length.
         len: u32,
+        /// The caller's stamp.
+        stamp: u64,
     },
     /// The entry's bytes are damaged and its hint record or its entry
     /// header proves it was written: corruption. Fetch it again from a peer.
     Corrupt {
         /// Its identity.
         id: Id,
+        /// The caller's stamp.
+        stamp: u64,
     },
 }
 
 /// An entry read back.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Entry {
-    /// Its position.
-    pub position: u64,
+pub struct Entry<K = u64> {
+    /// Its key.
+    pub key: K,
     /// Its identity.
     pub id: Id,
+    /// The caller's stamp, as the put gave it.
+    pub stamp: u64,
     /// The caller's bytes.
     pub payload: Vec<u8>,
 }
 
 /// What opening found and did.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Recovery {
-    /// Live positions whose entry is damaged while its identity survived:
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recovery<K = u64> {
+    /// Live keys whose entry is damaged while its identity survived:
     /// in the last batch (whose entries opening reads), or found when a
     /// damaged hint record sent opening to the entry. The rest of the log
     /// is checked when read.
-    pub corrupt: Vec<(u64, Id)>,
+    pub corrupt: Vec<(K, Id)>,
     /// The last batch was torn by a crash in the middle of its commit, and
     /// dropped whole.
     pub torn: bool,
@@ -208,14 +250,32 @@ pub struct Recovery {
     pub last_batch: u64,
 }
 
-/// Where a position's hint record and entry live on disk: for diagnostics,
+impl<K> Default for Recovery<K> {
+    fn default() -> Self {
+        Self {
+            corrupt: Vec::new(),
+            torn: false,
+            rebuilt: 0,
+            hints_rewritten: false,
+            meta_repaired: false,
+            files_removed: 0,
+            headers_damaged: 0,
+            last_batch: 0,
+        }
+    }
+}
+
+/// Where a key's hint record and entry live on disk: for diagnostics,
 /// and to aim a storage fault at one structure in a test.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
     /// The hint record. When it and the entry header are both damaged, the
     /// open refuses the journal.
     pub record: Region,
-    /// The entry: header and payload.
+    /// The key's copy in the batch's key area, for a key longer than a
+    /// hint record holds ([`INLINE_KEY`](crate::INLINE_KEY)).
+    pub key: Option<Region>,
+    /// The entry: header, key and payload.
     pub entry: Region,
 }
 
@@ -228,7 +288,7 @@ pub struct Region {
     pub bytes: Range<u64>,
 }
 
-/// Where one write lives.
+/// Where one write lives. Its key is the keydir's: not kept twice.
 #[derive(Clone, Copy, Debug)]
 struct Located {
     file: u64,
@@ -236,6 +296,8 @@ struct Located {
     offset: u64,
     entry_crc: u32,
     hint_at: u64,
+    /// Where its key is in the key area, for a long key.
+    key_at: Option<u64>,
     damaged: bool,
 }
 
@@ -255,40 +317,62 @@ impl Located {
     }
 }
 
-impl From<(u64, Resolved)> for Located {
-    fn from((file, write): (u64, Resolved)) -> Self {
+impl From<(u64, &Resolved)> for Located {
+    fn from((file, write): (u64, &Resolved)) -> Self {
         Self {
             file,
             ident: write.ident,
             offset: write.offset,
             entry_crc: write.entry_crc,
             hint_at: write.hint_at,
+            key_at: write.key_at,
             damaged: write.damaged,
         }
     }
 }
 
-/// The keydir: what each position holds, and how many positions point into
-/// each pair. Bitcask's in-memory hash map (`bitcask_nifs` keydir), sorted.
-#[derive(Default)]
-struct Keydir {
-    slots: BTreeMap<u64, Located>,
+/// The keys of a tombstone's bounds, in the key type.
+type KeyRange<K> = (Bound<K>, Bound<K>);
+
+/// The bounds `range` holds as keys, if the key type reads both.
+fn decode_range<K: Key>(range: ByteRange<'_>) -> Option<KeyRange<K>> {
+    let decode = |bound: Bound<&[u8]>| match bound {
+        Bound::Included(bytes) => K::from_bytes(bytes).map(Bound::Included),
+        Bound::Excluded(bytes) => K::from_bytes(bytes).map(Bound::Excluded),
+        Bound::Unbounded => Some(Bound::Unbounded),
+    };
+    Some((decode(range.0)?, decode(range.1)?))
+}
+
+/// The keydir: what each key holds, and how many keys point into each
+/// pair. Bitcask's in-memory hash map (`bitcask_nifs` keydir), sorted.
+struct Keydir<K> {
+    slots: BTreeMap<K, Located>,
     refs: BTreeMap<u64, usize>,
 }
 
-impl Keydir {
-    /// The positions whose entry is known damaged.
-    fn damaged(&self) -> Vec<(u64, Id)> {
+impl<K> Default for Keydir<K> {
+    fn default() -> Self {
+        Self {
+            slots: BTreeMap::new(),
+            refs: BTreeMap::new(),
+        }
+    }
+}
+
+impl<K: Key> Keydir<K> {
+    /// The keys whose entry is known damaged.
+    fn damaged(&self) -> Vec<(K, Id)> {
         self.slots
             .iter()
             .filter(|(_, at)| at.damaged)
-            .map(|(p, at)| (*p, at.ident.id))
+            .map(|(key, at)| (key.clone(), at.ident.id))
             .collect()
     }
 
-    fn insert(&mut self, position: u64, at: Located) {
+    fn insert(&mut self, key: K, at: Located) {
         *self.refs.entry(at.file).or_default() += 1;
-        if let Some(old) = self.slots.insert(position, at) {
+        if let Some(old) = self.slots.insert(key, at) {
             self.unref(old.file);
         }
     }
@@ -302,21 +386,45 @@ impl Keydir {
         }
     }
 
-    fn remove_range(&mut self, range: impl RangeBounds<u64>) {
-        let gone: Vec<u64> = self.slots.range(range).map(|(p, _)| *p).collect();
-        for position in gone {
-            if let Some(old) = self.slots.remove(&position) {
+    fn remove_range(&mut self, range: (Bound<&K>, Bound<&K>)) {
+        if holds_nothing(&range) {
+            return;
+        }
+        let gone: Vec<K> = self
+            .slots
+            .range(range)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in gone {
+            if let Some(old) = self.slots.remove(&key) {
                 self.unref(old.file);
             }
         }
     }
 
-    /// Apply one write.
-    fn apply(&mut self, at: Located) {
+    /// Drop every key below `floor`.
+    fn remove_below(&mut self, floor: &K) {
+        self.remove_range((Bound::Unbounded, Bound::Excluded(floor)));
+    }
+
+    /// Apply one write whose key bytes are `key`.
+    ///
+    /// # Errors
+    /// [`OpenError::WrongKeyType`] when the key type has no value for the
+    /// bytes.
+    fn apply(&mut self, at: Located, key: &[u8]) -> Result<(), OpenError> {
+        let wrong = || OpenError::WrongKeyType {
+            batch: at.ident.batch,
+            len: key.len(),
+        };
         match at.ident.kind {
-            Kind::Put => self.insert(at.ident.position, at),
-            Kind::Clear => self.remove_range(at.ident.position..=at.ident.clear_last()),
+            Kind::Put => self.insert(K::from_bytes(key).ok_or_else(wrong)?, at),
+            Kind::Clear => {
+                let (start, end) = decode_range::<K>(at.ident.range(key)).ok_or_else(wrong)?;
+                self.remove_range((start.as_ref(), end.as_ref()));
+            }
         }
+        Ok(())
     }
 }
 
@@ -326,7 +434,7 @@ impl Keydir {
 /// simulator) the journal and the futures of its methods are `Send`, so it
 /// runs inside `tokio::spawn`; over a thread-per-core provider (compio) they
 /// are not, and it runs on that runtime's thread.
-pub struct Journal<P: LocalStorageProvider> {
+pub struct Journal<P: LocalStorageProvider, K: Key = u64> {
     provider: P,
     dir: String,
     id: JournalId,
@@ -334,6 +442,8 @@ pub struct Journal<P: LocalStorageProvider> {
     config: JournalConfig,
     meta_file: MetaFile<P::File>,
     meta: Meta,
+    /// The metainfo's floor, as a key.
+    floor: K,
     /// Every pair, by number; the last is the active one.
     pairs: BTreeMap<u64, Pair<P::File>>,
     /// Where the next batch goes in the active pair.
@@ -345,7 +455,7 @@ pub struct Journal<P: LocalStorageProvider> {
     data_grown: u64,
     hint_grown: u64,
     last_batch: u64,
-    keydir: Keydir,
+    keydir: Keydir<K>,
     /// A commit failed, or was dropped while it wrote: memory may not match
     /// the disk.
     poisoned: bool,
@@ -353,17 +463,17 @@ pub struct Journal<P: LocalStorageProvider> {
     scrub_at: Option<scrub::Cursor>,
     /// Where the next [`Journal::merge`] goes on in the oldest pair's hint
     /// file; `None` starts at the oldest pair's first record.
-    merge_at: Option<merge::Cursor>,
+    merge_at: Option<merge::Cursor<K>>,
 }
 
-impl<P: LocalStorageProvider> std::fmt::Debug for Journal<P> {
+impl<P: LocalStorageProvider, K: Key> std::fmt::Debug for Journal<P, K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Journal")
             .field("dir", &self.dir)
             .field("pairs", &self.pairs.keys().collect::<Vec<_>>())
             .field("last_batch", &self.last_batch)
-            .field("floor", &self.meta.floor)
-            .field("positions", &self.keydir.slots.len())
+            .field("floor", &self.floor)
+            .field("keys", &self.keydir.slots.len())
             .field("poisoned", &self.poisoned)
             .finish_non_exhaustive()
     }
@@ -371,12 +481,12 @@ impl<P: LocalStorageProvider> std::fmt::Debug for Journal<P> {
 
 /// Scan every pair in order, each fenced by the header of the next, into a
 /// keydir; the scan of the last pair comes back with its number.
-async fn scan_pairs<F: LocalStorageFile>(
+async fn scan_pairs<F: LocalStorageFile, K: Key>(
     pairs: &BTreeMap<u64, Pair<F>>,
     headers: &[FileHeader],
     context: &Context,
-    recovery: &mut Recovery,
-) -> Result<(Keydir, Option<(u64, FileScan)>), OpenError> {
+    recovery: &mut Recovery<K>,
+) -> Result<(Keydir<K>, Option<(u64, FileScan)>), OpenError> {
     let mut keydir = Keydir::default();
     let mut last = None;
     for (at, (number, pair)) in pairs.iter().enumerate() {
@@ -397,7 +507,7 @@ async fn scan_pairs<F: LocalStorageFile>(
         recovery.torn |= found.torn;
         for batch in &found.batches {
             for write in batch {
-                keydir.apply(Located::from((*number, *write)));
+                keydir.apply(Located::from((*number, write)), &write.key)?;
             }
         }
         last = Some((*number, found));
@@ -508,6 +618,23 @@ async fn delete_pair<P: LocalStorageProvider>(
     Ok(())
 }
 
+/// Delete the pairs of `listed` below `first`, the metainfo's first held
+/// pair: they held nothing live when it was written, and a deletion left
+/// them. Returns the pairs kept and how many were deleted.
+async fn drop_below<P: LocalStorageProvider>(
+    provider: &P,
+    dir: &str,
+    mut listed: BTreeMap<u64, (bool, bool)>,
+    first: u64,
+) -> std::io::Result<(BTreeMap<u64, (bool, bool)>, u32)> {
+    let alive = listed.split_off(&first);
+    for &number in listed.keys() {
+        delete_pair(provider, dir, number).await?;
+    }
+    let removed = u32::try_from(listed.len()).unwrap_or(u32::MAX);
+    Ok((alive, removed))
+}
+
 /// The header of an open pair: the copy of either file that checks out.
 /// Returns it and how many copies were damaged.
 async fn read_header<F: LocalStorageFile>(
@@ -541,7 +668,31 @@ async fn read_header<F: LocalStorageFile>(
     Ok((found, damaged))
 }
 
-impl<P: LocalStorageProvider> Journal<P> {
+impl<P: LocalStorageProvider> Journal<P, u64> {
+    /// The metainfo of a closed journal, of any key type, read only: no
+    /// sync, no repair, nothing created. `Ok(None)` where there is no meta file.
+    ///
+    /// # Errors
+    /// [`OpenError::MetaLost`] when both copies are damaged; any I/O error.
+    pub async fn peek_meta(
+        provider: &P,
+        dir: &str,
+        id: JournalId,
+    ) -> Result<Option<Vec<u8>>, OpenError> {
+        match MetaFile::<P::File>::peek(provider, dir, id).await? {
+            Some(meta) => Ok(Some(meta.bytes)),
+            None => Ok(None),
+        }
+    }
+
+    /// Every position that holds something, in order: [`keys`](Self::keys)
+    /// of a journal of positions.
+    pub fn positions(&self) -> impl Iterator<Item = (u64, State)> + '_ {
+        self.keys().map(|(position, state)| (*position, state))
+    }
+}
+
+impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// Create a journal in `dir`, holding the metainfo `meta` and nothing
     /// else, durable on return.
     ///
@@ -582,7 +733,7 @@ impl<P: LocalStorageProvider> Journal<P> {
         let first = Meta {
             seq: 1,
             journal: id,
-            floor: 0,
+            floor: K::min_key().to_bytes(),
             high_water: 0,
             first_file: 1,
             bytes: meta.to_vec(),
@@ -604,6 +755,7 @@ impl<P: LocalStorageProvider> Journal<P> {
             config,
             meta_file,
             meta: first,
+            floor: K::min_key(),
             pairs: BTreeMap::new(),
             data_end: BLOCK_U64,
             hint_end: BLOCK_U64,
@@ -644,7 +796,7 @@ impl<P: LocalStorageProvider> Journal<P> {
         dir: &str,
         id: JournalId,
         config: JournalConfig,
-    ) -> Result<Option<(Self, Recovery)>, OpenError> {
+    ) -> Result<Option<(Self, Recovery<K>)>, OpenError> {
         Self::open_in(provider, dir, id, config).await
     }
 
@@ -653,7 +805,7 @@ impl<P: LocalStorageProvider> Journal<P> {
         dir: &str,
         id: JournalId,
         config: JournalConfig,
-    ) -> Result<Option<(Self, Recovery)>, OpenError> {
+    ) -> Result<Option<(Self, Recovery<K>)>, OpenError> {
         check_config(&config)?;
         if provider.exists(dir).await? {
             sync_names(&provider, dir).await?;
@@ -668,20 +820,14 @@ impl<P: LocalStorageProvider> Journal<P> {
         };
         remove_leftover(&provider, dir).await?;
         let tag = journal_tag(id);
-        let mut recovery = Recovery {
+        let mut recovery = Recovery::<K> {
             meta_repaired,
             ..Recovery::default()
         };
 
-        // Pairs below the metainfo's first held nothing live when it was
-        // written: what a deletion left.
-        let mut listed = listed;
-        let alive = listed.split_off(&meta.first_file);
-        for &number in listed.keys() {
-            delete_pair(&provider, dir, number).await?;
-            recovery.files_removed += 1;
-        }
-        let listed = alive;
+        let listed = drop_below(&provider, dir, listed, meta.first_file).await?;
+        recovery.files_removed += listed.1;
+        let listed = listed.0;
 
         let (pairs, headers) = Self::open_pairs(
             &provider,
@@ -693,10 +839,14 @@ impl<P: LocalStorageProvider> Journal<P> {
         )
         .await?;
 
+        let floor = K::from_bytes(&meta.floor).ok_or(OpenError::WrongKeyType {
+            batch: 0,
+            len: meta.floor.len(),
+        })?;
         let context = Context {
             tag,
             high_water: meta.high_water,
-            stamp: meta.stamp(),
+            seq_stamp: meta.seq_stamp(),
         };
         let (mut keydir, last) = scan_pairs(&pairs, &headers, &context, &mut recovery).await?;
 
@@ -706,7 +856,7 @@ impl<P: LocalStorageProvider> Journal<P> {
         let (hint_end, hint_grown) = match &last {
             Some((number, found)) => (
                 found.hint_end,
-                pairs[number].hint.size_in_blocks().await? * BLOCK_U64,
+                blocks_held(&pairs[number].hint).await? * BLOCK_U64,
             ),
             None => (BLOCK_U64, BLOCK_U64),
         };
@@ -716,7 +866,7 @@ impl<P: LocalStorageProvider> Journal<P> {
                 batch: last_batch + 1,
             });
         }
-        keydir.remove_range(..meta.floor);
+        keydir.remove_below(&floor);
         recovery.corrupt = keydir.damaged();
         recovery.last_batch = last_batch;
 
@@ -728,6 +878,7 @@ impl<P: LocalStorageProvider> Journal<P> {
             config,
             meta_file,
             meta,
+            floor,
             pairs,
             data_end: BLOCK_U64,
             hint_end,
@@ -744,7 +895,7 @@ impl<P: LocalStorageProvider> Journal<P> {
         // the fence makes them part of a sealed pair.
         if let Some((number, batches)) = rewrite {
             for (at, bytes, writes) in batches {
-                journal.declare_rewrite(number, &writes, at + u64_of(bytes.len()));
+                journal.declare_rewrite(number, &writes, at, None);
                 let mut buf = block_buf(bytes.len());
                 buf.as_mut_slice().copy_from_slice(&bytes);
                 write_blocks_durable(&journal.pairs[&number].hint, at / BLOCK_U64, buf).await?;
@@ -786,7 +937,7 @@ impl<P: LocalStorageProvider> Journal<P> {
         id: JournalId,
         listed: &BTreeMap<u64, (bool, bool)>,
         (config, first_file): (&JournalConfig, u64),
-        recovery: &mut Recovery,
+        recovery: &mut Recovery<K>,
     ) -> Result<(BTreeMap<u64, Pair<P::File>>, Vec<FileHeader>), OpenError> {
         let newest = listed.keys().next_back().copied();
         let mut pairs = BTreeMap::new();
@@ -829,8 +980,8 @@ impl<P: LocalStorageProvider> Journal<P> {
             // empty pair.
             let torn_creation = is_newest
                 && header.is_none()
-                && data.size_in_blocks().await? <= 1
-                && hint.size_in_blocks().await? <= 1;
+                && blocks_held(&data).await? <= 1
+                && blocks_held(&hint).await? <= 1;
             if torn_creation {
                 drop((data, hint));
                 delete_pair(provider, dir, number).await?;
@@ -893,32 +1044,16 @@ impl<P: LocalStorageProvider> Journal<P> {
         Ok(true)
     }
 
-    /// The metainfo of a closed journal, read only: no sync, no repair,
-    /// nothing created. `Ok(None)` where there is no meta file.
-    ///
-    /// # Errors
-    /// [`OpenError::MetaLost`] when both copies are damaged; any I/O error.
-    pub async fn peek_meta(
-        provider: &P,
-        dir: &str,
-        id: JournalId,
-    ) -> Result<Option<Vec<u8>>, OpenError> {
-        match MetaFile::<P::File>::peek(provider, dir, id).await? {
-            Some(meta) => Ok(Some(meta.bytes)),
-            None => Ok(None),
-        }
-    }
-
     /// The caller's metainfo.
     #[must_use]
     pub fn meta(&self) -> &[u8] {
         &self.meta.bytes
     }
 
-    /// Positions below this are gone.
+    /// Keys below this are gone.
     #[must_use]
-    pub fn floor(&self) -> u64 {
-        self.meta.floor
+    pub fn floor(&self) -> &K {
+        &self.floor
     }
 
     /// The number of the last batch in the log (0 before the first).
@@ -940,104 +1075,125 @@ impl<P: LocalStorageProvider> Journal<P> {
         self.pairs.keys().copied().collect()
     }
 
-    /// What `position` holds, without reading it.
+    /// What `key` holds, without reading it.
     #[must_use]
-    pub fn state(&self, position: u64) -> State {
+    pub fn state(&self, key: impl Borrow<K>) -> State {
         self.keydir
             .slots
-            .get(&position)
+            .get(key.borrow())
             .map_or(State::Empty, state_of)
     }
 
-    /// Every position that holds something, in order.
-    pub fn positions(&self) -> impl Iterator<Item = (u64, State)> + '_ {
+    /// Every key that holds something, in order.
+    pub fn keys(&self) -> impl Iterator<Item = (&K, State)> + '_ {
         self.keydir
             .slots
             .iter()
-            .map(|(&position, at)| (position, state_of(at)))
+            .map(|(key, at)| (key, state_of(at)))
     }
 
-    /// Declare the live records of `writes`, whose hint records are
-    /// rewritten in pair `file`'s hint file up to `end` (see
-    /// [`records::declare_rewrite`]).
-    fn declare_rewrite(&self, file: u64, writes: &[Resolved], end: u64) {
+    /// Declare the live records of `writes`, all the writes of the batch
+    /// whose hint region starts at `hint_off` in pair `file`'s hint file,
+    /// as it is written again: the whole region, or only the bytes of
+    /// `block` (see [`records::declare_rewrite`]).
+    fn declare_rewrite(
+        &self,
+        file: u64,
+        writes: &[Resolved],
+        hint_off: u64,
+        block: Option<&Range<u64>>,
+    ) {
         if let Some(shard) = &self.config.shard
             && moonpool_buggify::record::is_active()
         {
             let hint = format!("{}/{}", self.dir, hint_name(file));
             let data = format!("{}/{}", self.dir, data_name(file));
-            records::declare_rewrite(shard, (&hint, &data), writes, end, |w| {
-                self.is_live(file, w)
+            let count = u16::try_from(writes.len()).expect("bounded by MAX_BATCH_RECORDS");
+            let slots_end = hint_off + slot_blocks(count) * BLOCK_U64;
+            let end = slots_end + key_area_len(writes.iter().map(|w| &w.ident));
+            let touches = |write: &Resolved| {
+                block.is_none_or(|block| {
+                    let slot = write.hint_at..write.hint_at + RECORD_U64;
+                    let meets = |r: &Range<u64>| r.start < block.end && block.start < r.end;
+                    meets(&slot) || write.key_area().is_some_and(|area| meets(&area))
+                })
+            };
+            records::declare_rewrite::<K>(shard, (&hint, &data), writes, (slots_end, end), |w| {
+                touches(w) && self.is_live(file, w)
             });
         }
     }
 
-    /// Whether `write`, read from pair `file`, is the copy of its position
-    /// the journal reads.
+    /// Whether `write`, read from pair `file`, is the copy of its key the
+    /// journal reads.
     fn is_live(&self, file: u64, write: &Resolved) -> bool {
-        self.keydir
-            .slots
-            .get(&write.ident.position)
-            .is_some_and(|at| at.holds(file, write))
+        K::from_bytes(&write.key).is_some_and(|key| {
+            self.keydir
+                .slots
+                .get(&key)
+                .is_some_and(|at| at.holds(file, write))
+        })
     }
 
-    /// Where `position`'s hint record and entry live: for diagnostics, and
+    /// Where `key`'s hint record and entry live: for diagnostics, and
     /// to aim a storage fault in a test. `None` when nothing is live there.
     #[must_use]
-    pub fn layout(&self, position: u64) -> Option<Layout> {
-        let at = self.keydir.slots.get(&position)?;
+    pub fn layout(&self, key: impl Borrow<K>) -> Option<Layout> {
+        let at = self.keydir.slots.get(key.borrow())?;
+        let hint = format!("{}/{}", self.dir, hint_name(at.file));
         Some(Layout {
             record: Region {
-                path: format!("{}/{}", self.dir, hint_name(at.file)),
+                path: hint.clone(),
                 bytes: at.hint_at..at.hint_at + RECORD_U64,
             },
+            key: at.key_at.map(|key_at| Region {
+                path: hint,
+                bytes: key_at..key_at + u64::from(at.ident.key_len),
+            }),
             entry: Region {
                 path: format!("{}/{}", self.dir, data_name(at.file)),
-                bytes: at.offset..at.offset + ENTRY_HEADER_U64 + u64::from(at.ident.len),
+                bytes: at.offset
+                    ..at.offset
+                        + ENTRY_HEADER_U64
+                        + u64::from(at.ident.key_len)
+                        + u64::from(at.ident.len),
             },
         })
     }
 
-    /// Read the entry at `position` and check it against its identity.
+    /// Read the entry under `key` and check it against its identity.
     ///
     /// # Errors
     /// [`ReadError::Empty`] when nothing is live there;
     /// [`ReadError::Damaged`] when the bytes are damaged (a medium error
     /// counts); [`ReadError::Io`] when the provider fails otherwise.
-    pub async fn read(&self, position: u64) -> Result<Entry, ReadError> {
-        let at = self
-            .keydir
-            .slots
-            .get(&position)
-            .ok_or(ReadError::Empty { position })?;
-        let damaged = ReadError::Damaged {
-            position,
+    pub async fn read(&self, key: impl Borrow<K>) -> Result<Entry<K>, ReadError<K>> {
+        let key = key.borrow();
+        let empty = || ReadError::Empty { key: key.clone() };
+        let at = self.keydir.slots.get(key).ok_or_else(empty)?;
+        let damaged = || ReadError::Damaged {
+            key: key.clone(),
             id: at.ident.id,
+            stamp: at.ident.stamp,
         };
         if at.damaged {
-            return Err(damaged);
+            return Err(damaged());
         }
-        let pair = self
-            .pairs
-            .get(&at.file)
-            .ok_or(ReadError::Empty { position })?;
+        let pair = self.pairs.get(&at.file).ok_or_else(empty)?;
         let want = at.want();
-        let len = usize_of(u64::from(at.ident.len));
-        let bytes = match read_bytes(&pair.data, at.offset, ENTRY_HEADER + len).await {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Err(damaged),
-            Err(error) => return Err(error.into()),
-        };
+        let len = usize::from(at.ident.key_len) + usize_of(u64::from(at.ident.len));
+        let bytes = read_bytes(&pair.data, at.offset, ENTRY_HEADER + len).await?;
         let run = Run::new(at.offset, bytes);
-        let (_, payload) = run.checked(&want, self.tag).ok_or(damaged)?;
+        let entry = run.checked(&want, self.tag).ok_or_else(damaged)?;
         Ok(Entry {
-            position,
+            key: key.clone(),
             id: at.ident.id,
-            payload: payload.to_vec(),
+            stamp: at.ident.stamp,
+            payload: entry.payload.to_vec(),
         })
     }
 
-    /// Read every position in `range`, in order: what each
+    /// Read every key in `range`, in order: what each
     /// [`read`](Self::read) answers.
     ///
     /// The entries are read pair by pair in file order, in runs
@@ -1051,33 +1207,35 @@ impl<P: LocalStorageProvider> Journal<P> {
     /// An I/O error that is not the medium's.
     pub async fn replay(
         &self,
-        range: impl RangeBounds<u64>,
-    ) -> Result<Vec<(u64, Result<Entry, ReadError>)>, std::io::Error> {
-        if holds_nothing(&range) {
+        range: impl RangeBounds<K>,
+    ) -> Result<Vec<(K, Result<Entry<K>, ReadError<K>>)>, std::io::Error> {
+        let bounds = (range.start_bound(), range.end_bound());
+        if holds_nothing(&bounds) {
             return Ok(Vec::new());
         }
-        let located: Vec<(u64, Located)> = self
+        let located: Vec<(&K, Located)> = self
             .keydir
             .slots
-            .range(range)
-            .map(|(p, at)| (*p, *at))
+            .range(bounds)
+            .map(|(key, at)| (key, *at))
             .collect();
-        // A position whose pair is gone reads as empty, as for `read`.
-        let mut answers: Vec<Result<Entry, ReadError>> = located
+        // A key whose pair is gone reads as empty, as for `read`.
+        let mut answers: Vec<Result<Entry<K>, ReadError<K>>> = located
             .iter()
-            .map(|(position, _)| {
+            .map(|(key, _)| {
                 Err(ReadError::Empty {
-                    position: *position,
+                    key: (*key).clone(),
                 })
             })
             .collect();
         // The live entries of each pair, as indexes into `located`.
         let mut by_pair: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        for (index, (position, at)) in located.iter().enumerate() {
+        for (index, (key, at)) in located.iter().enumerate() {
             if at.damaged {
                 answers[index] = Err(ReadError::Damaged {
-                    position: *position,
+                    key: (*key).clone(),
                     id: at.ident.id,
+                    stamp: at.ident.stamp,
                 });
             } else if self.pairs.contains_key(&at.file) {
                 by_pair.entry(at.file).or_default().push(index);
@@ -1087,64 +1245,86 @@ impl<P: LocalStorageProvider> Journal<P> {
             let data = &self.pairs[&number].data;
             indexes.sort_unstable_by_key(|index| located[*index].1.offset);
             let wants: Vec<Want> = indexes.iter().map(|i| located[*i].1.want()).collect();
-            let data_len = data.size_in_blocks().await? * BLOCK_U64;
+            let data_len = blocks_held(data).await? * BLOCK_U64;
             for run_range in plan(&wants) {
                 let run = read_run(data, data_len, &wants[run_range.clone()]).await?;
                 for (index, want) in indexes[run_range.clone()].iter().zip(&wants[run_range]) {
-                    let (position, at) = &located[*index];
+                    let (key, at) = &located[*index];
                     answers[*index] = match run.checked(want, self.tag) {
-                        Some((_, payload)) => Ok(Entry {
-                            position: *position,
+                        Some(entry) => Ok(Entry {
+                            key: (*key).clone(),
                             id: at.ident.id,
-                            payload: payload.to_vec(),
+                            stamp: at.ident.stamp,
+                            payload: entry.payload.to_vec(),
                         }),
                         None => Err(ReadError::Damaged {
-                            position: *position,
+                            key: (*key).clone(),
                             id: at.ident.id,
+                            stamp: at.ident.stamp,
                         }),
                     };
                 }
             }
         }
         Ok(located
-            .iter()
+            .into_iter()
             .zip(answers)
-            .map(|((position, _), answer)| (*position, answer))
+            .map(|((key, _), answer)| (key.clone(), answer))
             .collect())
     }
 
     /// Make `batch` durable: whole, or absent after a crash.
     ///
     /// The entries go to the active data file on a fresh block, durable;
-    /// then their hint records to the hint file on a fresh block, durable;
-    /// then, when the batch changes the metainfo or the floor, the two
-    /// metainfo copies one after the other. A hint record is written only
-    /// once every entry of its batch is durable, so an intact hint proves
-    /// its entry was written.
+    /// then their hint records (and the batch's key area) to the hint file
+    /// on a fresh block, durable; then, when the batch changes the metainfo
+    /// or the floor, the two metainfo copies one after the other. A hint
+    /// record is written only once every entry of its batch is durable, so
+    /// an intact hint proves its entry was written.
     ///
     /// # Errors
-    /// [`CommitError::BelowFloor`], [`CommitError::MetaTooLarge`] and
-    /// [`CommitError::BatchTooLarge`] before anything is written;
-    /// [`CommitError::Io`] (the journal is then poisoned: reopen);
-    /// [`CommitError::Poisoned`] after an earlier failure.
-    pub async fn commit(&mut self, batch: Batch) -> Result<(), CommitError> {
+    /// [`CommitError::BelowFloor`], [`CommitError::KeyTooLarge`],
+    /// [`CommitError::MetaTooLarge`] and [`CommitError::BatchTooLarge`]
+    /// before anything is written; [`CommitError::Io`] (the journal is then
+    /// poisoned: reopen); [`CommitError::Poisoned`] after an earlier
+    /// failure.
+    pub async fn commit(&mut self, batch: Batch<K>) -> Result<(), CommitError<K>> {
         if self.poisoned {
             return Err(CommitError::Poisoned);
         }
-        let floor = batch
-            .floor
-            .map_or(self.meta.floor, |f| f.max(self.meta.floor));
+        let floor = match &batch.floor {
+            Some(floor) if *floor > self.floor => floor.clone(),
+            _ => self.floor.clone(),
+        };
+        if floor.byte_len() > self.config.max_key_len {
+            return Err(CommitError::KeyTooLarge {
+                len: floor.byte_len(),
+            });
+        }
         if let Some(meta) = &batch.meta
             && meta.len() > META_MAX
         {
             return Err(CommitError::MetaTooLarge { len: meta.len() });
         }
         for write in &batch.writes {
-            if let Write::Put { position, .. } = write
-                && *position < floor
+            let longest = match write {
+                Write::Put { key, .. } => key.byte_len(),
+                Write::Clear { start, end, .. } => {
+                    let len = |bound: &Bound<K>| match bound {
+                        Bound::Included(key) | Bound::Excluded(key) => key.byte_len(),
+                        Bound::Unbounded => 0,
+                    };
+                    len(start).max(len(end))
+                }
+            };
+            if longest > self.config.max_key_len {
+                return Err(CommitError::KeyTooLarge { len: longest });
+            }
+            if let Write::Put { key, .. } = write
+                && *key < floor
             {
                 return Err(CommitError::BelowFloor {
-                    position: *position,
+                    key: key.clone(),
                     floor,
                 });
             }
@@ -1152,15 +1332,10 @@ impl<P: LocalStorageProvider> Journal<P> {
         if batch.writes.len() > MAX_BATCH_RECORDS {
             return Err(CommitError::BatchTooLarge);
         }
-        let entry_bytes: u64 = batch
+        let entry_bytes = batch
             .writes
             .iter()
-            .map(|write| match write {
-                Write::Put { payload, .. } => {
-                    u32::try_from(payload.len()).map_or(u64::MAX / 4, entry_footprint)
-                }
-                Write::Clear { .. } => entry_footprint(0),
-            })
+            .map(write_footprint)
             .fold(0_u64, u64::saturating_add);
         if entry_bytes > MAX_OFFSET / 2 {
             return Err(CommitError::BatchTooLarge);
@@ -1170,16 +1345,16 @@ impl<P: LocalStorageProvider> Journal<P> {
     }
 
     /// Write a checked batch. `release`: write the metainfo when the
-    /// oldest pair no longer holds a live position, even if the batch
-    /// changes neither the floor nor the metainfo, so that pair is deleted
-    /// (a merge).
+    /// oldest pair no longer holds a live key, even if the batch changes
+    /// neither the floor nor the metainfo, so that pair is deleted (a
+    /// merge).
     async fn commit_unchecked(
         &mut self,
-        batch: Batch,
-        floor: u64,
+        batch: Batch<K>,
+        floor: K,
         entry_bytes: u64,
         release: bool,
-    ) -> Result<(), CommitError> {
+    ) -> Result<(), CommitError<K>> {
         // Poisoned from the first await until memory follows the disk: a
         // commit dropped in the middle leaves it poisoned.
         self.poisoned = true;
@@ -1192,14 +1367,14 @@ impl<P: LocalStorageProvider> Journal<P> {
                 self.poisoned = false;
                 Ok(())
             }
-            Err(error) => match CopyChanged::position_in(&error) {
-                Some(position) => {
+            Err(error) => match CopyChanged::<K>::key_in(&error) {
+                Some(key) => {
                     // Refused while the batch was encoded, before its first
                     // write (a roll before it may have started a new, empty
                     // pair, which memory records): memory still matches the
                     // disk, and the originals stay live.
                     self.poisoned = false;
-                    Err(CommitError::CopyChanged { position })
+                    Err(CommitError::CopyChanged { key })
                 }
                 None => Err(CommitError::Io {
                     error,
@@ -1215,11 +1390,11 @@ impl<P: LocalStorageProvider> Journal<P> {
 
     async fn commit_inner(
         &mut self,
-        batch: Batch,
-        (floor, entry_bytes, release): (u64, u64, bool),
+        batch: Batch<K>,
+        (floor, entry_bytes, release): (K, u64, bool),
         issued: &mut bool,
     ) -> std::io::Result<()> {
-        let raises_floor = floor > self.meta.floor;
+        let raises_floor = floor > self.floor;
         if !batch.writes.is_empty() {
             if self.data_end > self.config.max_file_size || self.data_end + entry_bytes > MAX_OFFSET
             {
@@ -1235,12 +1410,12 @@ impl<P: LocalStorageProvider> Journal<P> {
                 // one.
                 moonpool_buggify::hint!("journal: batch durable, metainfo stale", HINT_PROB).await;
             }
-            self.keydir.remove_range(..floor);
+            self.keydir.remove_below(&floor);
             let first_file = self.first_live_pair();
             let next = Meta {
                 seq: self.meta.seq + 1,
                 journal: self.id,
-                floor,
+                floor: floor.to_bytes(),
                 high_water: self.last_batch,
                 first_file,
                 bytes: batch.meta.unwrap_or_else(|| self.meta.bytes.clone()),
@@ -1248,12 +1423,13 @@ impl<P: LocalStorageProvider> Journal<P> {
             *issued = true;
             self.meta_file.update(&next).await?;
             self.meta = next;
+            self.floor = floor;
             self.delete_below(first_file).await?;
         }
         Ok(())
     }
 
-    /// The oldest pair that must stay: the oldest any position points into,
+    /// The oldest pair that must stay: the oldest any key points into,
     /// or the active one. Every pair before it holds nothing live, and its
     /// tombstones can only clear what is older still, which is gone too:
     /// bitcask drops a tombstone only when no older file is left.
@@ -1302,69 +1478,72 @@ impl<P: LocalStorageProvider> Journal<P> {
         .await
     }
 
-    /// Write the entries of a batch, durable, then its hint records,
-    /// durable: bitcask's `bitcask_fileops:write/4`, which appends the entry
-    /// to the data file and its hint to the hint file, with the hints
+    /// Write the entries of a batch, durable, then its hint records and key
+    /// area, durable: bitcask's `bitcask_fileops:write/4`, which appends the
+    /// entry to the data file and its hint to the hint file, with the hints
     /// written only once the entries are synced.
-    async fn write_batch(&mut self, writes: &[Write]) -> std::io::Result<()> {
+    async fn write_batch(&mut self, writes: &[Write<K>]) -> std::io::Result<()> {
         let number = self.last_batch + 1;
         let count = u16::try_from(writes.len()).expect("bounded by MAX_BATCH_RECORDS");
-        let stamp = self.meta.stamp();
+        let seq_stamp = self.meta.seq_stamp();
         let active = *self.pairs.keys().next_back().expect("an active pair");
-        let entries_len = entries_len(writes);
+        let entries_len: u64 = writes.iter().map(write_footprint).sum();
         let mut entries = block_buf(usize_of(align_up(entries_len, BLOCK_U64)));
-        let hint_blocks = u64_of(writes.len()).div_ceil(RECORDS_PER_BLOCK);
-        let mut hints = block_buf(usize_of(hint_blocks * BLOCK_U64));
-        let mut located = Vec::with_capacity(writes.len());
+        let mut idents = Vec::with_capacity(writes.len());
+        let mut keys = Vec::with_capacity(writes.len());
         let mut at = 0_usize;
         for (index, write) in writes.iter().enumerate() {
-            let (ident, payload, carried) = identify(write, index, count, number);
+            let (ident, key, payload, carried) = identify(write, index, count, number);
             let entry_crc = self.encode_entry(
                 &ident,
-                payload,
+                (&key, payload),
                 carried,
-                stamp,
+                seq_stamp,
                 &mut entries.as_mut_slice()[at..],
             )?;
-            let offset = self.data_end + u64_of(at);
-            let hint_at = self.hint_end + u64_of(index) * RECORD_U64;
-            Hint {
-                ident,
-                offset,
-                entry_crc,
-            }
-            .encode(
+            idents.push((ident, self.data_end + u64_of(at), entry_crc));
+            keys.push(key);
+            at += usize_of(ident.footprint());
+        }
+        let slots_end = self.hint_end + slot_blocks(count) * BLOCK_U64;
+        let hint_len = slots_end - self.hint_end + key_area_len(idents.iter().map(|(i, ..)| i));
+        let mut hints = block_buf(usize_of(hint_len));
+        let mut located = Vec::with_capacity(writes.len());
+        let mut key_at = slots_end;
+        for (index, ((ident, offset, entry_crc), key)) in idents.iter().zip(&keys).enumerate() {
+            Hint::new(*ident, *offset, *entry_crc, key).encode(
                 self.tag,
                 &mut hints.as_mut_slice()[index * RECORD_SIZE..][..RECORD_SIZE],
             );
+            let long_at = ident.long_key().then_some(key_at);
+            if let Some(start) = long_at {
+                let from = usize_of(start - self.hint_end);
+                hints.as_mut_slice()[from..from + key.len()].copy_from_slice(key);
+                key_at += u64_of(key.len());
+            }
             located.push(Located {
                 file: active,
-                ident,
-                offset,
-                entry_crc,
-                hint_at,
+                ident: *ident,
+                offset: *offset,
+                entry_crc: *entry_crc,
+                hint_at: self.hint_end + u64_of(index) * RECORD_U64,
+                key_at: long_at,
                 damaged: false,
             });
-            at += usize_of(entry_footprint(ident.len));
         }
+        let data_end = self.data_end + align_up(entries_len, BLOCK_U64);
         self.grow(
             active,
-            (
-                self.data_end,
-                self.data_end + align_up(entries_len, BLOCK_U64),
-            ),
-            (self.hint_end, self.hint_end + hint_blocks * BLOCK_U64),
+            (self.data_end, data_end),
+            (self.hint_end, self.hint_end + hint_len),
         )
         .await?;
         // After the grow: its zeros cover the same bytes and would land the
         // declarations on themselves.
         self.declare_batch(
             active,
-            &located,
-            (
-                self.data_end + align_up(entries_len, BLOCK_U64),
-                self.hint_end + hint_blocks * BLOCK_U64,
-            ),
+            (writes, &located),
+            (slots_end, self.hint_end + hint_len, data_end),
         );
         let pair = &self.pairs[&active];
         write_blocks_durable(&pair.data, self.data_end / BLOCK_U64, entries).await?;
@@ -1372,20 +1551,27 @@ impl<P: LocalStorageProvider> Journal<P> {
         // here keeps the batch only if every entry reads back whole.
         moonpool_buggify::hint!("journal: entries durable, hints not written", HINT_PROB).await;
         write_blocks_durable(&pair.hint, self.hint_end / BLOCK_U64, hints).await?;
-        self.data_end += align_up(entries_len, BLOCK_U64);
-        self.hint_end += hint_blocks * BLOCK_U64;
+        self.data_end = data_end;
+        self.hint_end += hint_len;
         self.last_batch = number;
-        for at in located {
-            self.keydir.apply(at);
+        for (at, key) in located.into_iter().zip(&keys) {
+            self.keydir
+                .apply(at, key)
+                .map_err(|_| std::io::Error::other("the journal wrote a key it cannot read"))?;
         }
         Ok(())
     }
 
     /// Declare the puts of a batch as records of the journal's shard, when it
-    /// names one ([`crate::records`]): each put's hint record and entry,
-    /// and the padding up to `(data_end, hint_end)` with the last write
-    /// when it is a put.
-    fn declare_batch(&self, file: u64, located: &[Located], (data_end, hint_end): (u64, u64)) {
+    /// names one ([`crate::records`]): each put's hint record, its key in
+    /// the key area (a long key) and its entry, with the paddings up to
+    /// `(slots_end, hint_end, data_end)` it owns.
+    fn declare_batch(
+        &self,
+        file: u64,
+        (writes, located): (&[Write<K>], &[Located]),
+        (slots_end, hint_end, data_end): (u64, u64, u64),
+    ) {
         let Some(shard) = &self.config.shard else {
             return;
         };
@@ -1394,28 +1580,34 @@ impl<P: LocalStorageProvider> Journal<P> {
         }
         let data = format!("{}/{}", self.dir, data_name(file));
         let hint = format!("{}/{}", self.dir, hint_name(file));
-        let last = located.len().saturating_sub(1);
-        for (index, at) in located.iter().enumerate() {
-            if at.ident.kind != Kind::Put {
-                continue;
-            }
-            let (entry_stop, hint_stop) = if index == last {
-                (data_end, hint_end)
-            } else {
-                (
-                    at.offset + entry_footprint(at.ident.len),
-                    at.hint_at + RECORD_U64,
-                )
-            };
-            records::declare(
-                shard,
-                at.ident.position,
-                &[
-                    (&hint, at.hint_at..hint_stop),
-                    (&data, at.offset..entry_stop),
-                ],
-            );
-        }
+        let puts: Vec<records::Put> = writes
+            .iter()
+            .zip(located)
+            .filter_map(|(write, at)| match write {
+                Write::Put { key, .. } => Some(records::Put {
+                    id: key.record_id(),
+                    hint_at: at.hint_at,
+                    key_area: at
+                        .key_at
+                        .map(|start| start..start + u64::from(at.ident.key_len)),
+                    entry: at.offset..at.offset + at.ident.footprint(),
+                }),
+                Write::Clear { .. } => None,
+            })
+            .collect();
+        let is_put = |at: &Located| at.ident.kind == Kind::Put;
+        let last = located.last().is_some_and(is_put);
+        let last_long = located
+            .iter()
+            .rfind(|at| at.key_at.is_some())
+            .is_some_and(is_put);
+        records::declare_puts(
+            shard,
+            (&hint, &data),
+            &puts,
+            (slots_end, hint_end, Some(data_end)),
+            (last, last_long),
+        );
     }
 
     /// Grow the active pair's files with zeros, written durable, so that
@@ -1483,9 +1675,9 @@ impl<P: LocalStorageProvider> Journal<P> {
         Ok(())
     }
 
-    /// Encode one entry, header then payload, at the start of `buf`, and
-    /// return its header CRC. The payload CRC is taken from the bytes in
-    /// `buf`, the ones the disk gets. A merge copy carries the CRC its
+    /// Encode one entry, header, key then payload, at the start of `buf`,
+    /// and return its header CRC. The payload CRC is taken from the bytes
+    /// in `buf`, the ones the disk gets. A merge copy carries the CRC its
     /// original entry had (`carried`): the copy is refused when the bytes
     /// differ from it, so a bit that flipped in memory between the merge's
     /// read and this write never gets a fresh, valid checksum. The carried
@@ -1494,21 +1686,21 @@ impl<P: LocalStorageProvider> Journal<P> {
     fn encode_entry(
         &self,
         ident: &Ident,
-        payload: &[u8],
+        (key, payload): (&[u8], &[u8]),
         carried: Option<u32>,
-        stamp: u32,
+        seq_stamp: u32,
         buf: &mut [u8],
     ) -> std::io::Result<u32> {
-        let body = &mut buf[ENTRY_HEADER..ENTRY_HEADER + payload.len()];
+        buf[ENTRY_HEADER..ENTRY_HEADER + key.len()].copy_from_slice(key);
+        let body = &mut buf[ENTRY_HEADER + key.len()..ENTRY_HEADER + key.len() + payload.len()];
         body.copy_from_slice(payload);
         let written = crc(body);
         let payload_crc = match carried {
             Some(carried) if carried != written => {
+                let key = K::from_bytes(key).expect("the journal's own key");
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    CopyChanged {
-                        position: ident.position,
-                    },
+                    CopyChanged { key },
                 ));
             }
             Some(carried) => carried,
@@ -1517,7 +1709,7 @@ impl<P: LocalStorageProvider> Journal<P> {
         Ok(EntryHeader::encode(
             ident,
             payload_crc,
-            stamp,
+            seq_stamp,
             self.tag,
             &mut buf[..ENTRY_HEADER],
         ))
@@ -1529,74 +1721,61 @@ impl<P: LocalStorageProvider> Journal<P> {
 /// out of the commit inside an [`std::io::Error`], then turned into
 /// [`CommitError::CopyChanged`].
 #[derive(Debug)]
-pub(super) struct CopyChanged {
-    pub(super) position: u64,
+pub(super) struct CopyChanged<K> {
+    pub(super) key: K,
 }
 
-impl CopyChanged {
-    /// The position of the copy, when `error` carries a `CopyChanged`.
-    fn position_in(error: &std::io::Error) -> Option<u64> {
+impl<K: Key> CopyChanged<K> {
+    /// The key of the copy, when `error` carries a `CopyChanged`.
+    fn key_in(error: &std::io::Error) -> Option<K> {
         error
             .get_ref()
             .and_then(|inner| inner.downcast_ref::<Self>())
-            .map(|changed| changed.position)
+            .map(|changed| changed.key.clone())
     }
 }
 
-impl std::fmt::Display for CopyChanged {
+impl<K: std::fmt::Debug> std::fmt::Display for CopyChanged<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the merge copy of position {} changed in memory",
-            self.position
-        )
+        write!(f, "the merge copy of key {:?} changed in memory", self.key)
     }
 }
 
-impl std::error::Error for CopyChanged {}
+impl<K: std::fmt::Debug> std::error::Error for CopyChanged<K> {}
 
-/// The bytes a checked batch's entries take in the data file, before the
-/// padding to a block.
-fn entries_len(writes: &[Write]) -> u64 {
-    writes
-        .iter()
-        .map(|write| match write {
-            Write::Put { payload, .. } => {
-                entry_footprint(u32::try_from(payload.len()).expect("checked"))
-            }
-            Write::Clear { .. } => entry_footprint(0),
-        })
-        .sum()
+/// The bytes a checked write's entry takes in the data file: its header,
+/// key and payload, before the padding to a block.
+fn write_footprint<K: Key>(write: &Write<K>) -> u64 {
+    let key_len = |key: &K| u16::try_from(key.byte_len()).unwrap_or(u16::MAX);
+    match write {
+        Write::Put { key, payload, .. } => u32::try_from(payload.len())
+            .map_or(u64::MAX / 4, |len| entry_footprint(key_len(key), len)),
+        Write::Clear { start, end, .. } => {
+            let len = |bound: &Bound<K>| match bound {
+                Bound::Included(key) | Bound::Excluded(key) => key_len(key),
+                Bound::Unbounded => 0,
+            };
+            entry_footprint(len(start).saturating_add(len(end)), 0)
+        }
+    }
 }
 
 fn state_of(at: &Located) -> State {
     if at.damaged {
-        State::Corrupt { id: at.ident.id }
+        State::Corrupt {
+            id: at.ident.id,
+            stamp: at.ident.stamp,
+        }
     } else {
         State::Live {
             id: at.ident.id,
             len: at.ident.len,
+            stamp: at.ident.stamp,
         }
     }
 }
 
 const _: () = assert!(BLOCK.is_multiple_of(RECORD_SIZE));
-
-/// Whether `range` is one that `BTreeMap::range` panics on: its start is
-/// above its end, or both bounds sit on one position and one of them
-/// excludes it. Such a range holds no position. (A range such as
-/// `(Excluded(5), Excluded(6))` holds none either, and `BTreeMap::range`
-/// takes it.)
-fn holds_nothing(range: &impl RangeBounds<u64>) -> bool {
-    use std::ops::Bound::{Excluded, Included, Unbounded};
-    match (range.start_bound(), range.end_bound()) {
-        (Unbounded, _) | (_, Unbounded) => false,
-        (Included(start), Included(end)) => start > end,
-        (Included(start) | Excluded(start), Excluded(end)) | (Excluded(start), Included(end)) => {
-            start >= end
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -1607,19 +1786,5 @@ mod tests {
         assert_eq!(ancestors_of("wal"), vec!["."]);
         assert_eq!(ancestors_of("a/b/c"), vec![".", "a", "a/b"]);
         assert_eq!(ancestors_of("/a/b"), vec!["/", "/a"]);
-    }
-
-    #[test]
-    fn an_empty_or_reversed_range_holds_nothing() {
-        use std::ops::Bound::{Excluded, Included, Unbounded};
-        assert!(super::holds_nothing(&(5..5)));
-        assert!(super::holds_nothing(&(Included(6), Excluded(5))));
-        assert!(super::holds_nothing(&(Included(6), Included(5))));
-        assert!(super::holds_nothing(&(Excluded(5), Excluded(5))));
-        assert!(super::holds_nothing(&(Excluded(5), Included(5))));
-        assert!(!super::holds_nothing(&(5..6)));
-        assert!(!super::holds_nothing(&(5..=5)));
-        assert!(!super::holds_nothing(&(Excluded(5), Unbounded)));
-        assert!(!super::holds_nothing(&(..)));
     }
 }

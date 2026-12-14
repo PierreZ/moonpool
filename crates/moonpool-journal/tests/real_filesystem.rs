@@ -55,7 +55,8 @@ async fn committed_bytes_read_back_after_a_reopen() -> Result<(), Box<dyn std::e
             ..JournalConfig::small()
         };
         let id = JournalId(11);
-        let mut journal = Journal::create(provider.clone(), dir, id, config.clone(), b"m0").await?;
+        let mut journal =
+            Journal::<_>::create(provider.clone(), dir, id, config.clone(), b"m0").await?;
         // Lengths around and across block boundaries; enough commits that
         // the small configuration rolls onto new pairs.
         let lens = [1, 4095, 4096, 4097, 12_000, 30_000];
@@ -63,7 +64,7 @@ async fn committed_bytes_read_back_after_a_reopen() -> Result<(), Box<dyn std::e
         for round in 0..6_u8 {
             let mut batch = Batch::new();
             for &len in &lens[..=usize::from(round) % lens.len()] {
-                batch.put(position, [round; ID_SIZE], payload(position, len));
+                batch.put(position, position, [round; ID_SIZE], payload(position, len));
                 position += 1;
             }
             batch.set_meta(vec![round; 7]);
@@ -73,7 +74,7 @@ async fn committed_bytes_read_back_after_a_reopen() -> Result<(), Box<dyn std::e
         let rolled = journal.pairs().len();
         assert!(rolled > 1, "{name}: no roll");
         drop(journal);
-        let (journal, recovery) = Journal::open(provider.clone(), dir, id, config)
+        let (journal, recovery) = Journal::<_>::open(provider.clone(), dir, id, config)
             .await?
             .ok_or("the journal is gone")?;
         assert!(recovery.corrupt.is_empty(), "{name}: {recovery:?}");
@@ -91,7 +92,7 @@ async fn committed_bytes_read_back_after_a_reopen() -> Result<(), Box<dyn std::e
         let replayed = journal.replay(..).await?;
         assert_eq!(replayed.len(), usize::try_from(position)?);
         for (at, entry) in replayed {
-            assert_eq!(entry?.position, at, "{name}");
+            assert_eq!(entry?.key, at, "{name}");
         }
     }
     std::fs::remove_dir_all(&root)?;

@@ -46,7 +46,7 @@ pub(crate) struct Want {
 impl Want {
     /// The offset past the entry's payload.
     fn end(&self) -> u64 {
-        self.offset + ENTRY_HEADER_U64 + u64::from(self.ident.len)
+        self.offset + ENTRY_HEADER_U64 + u64::from(self.ident.key_len) + u64::from(self.ident.len)
     }
 }
 
@@ -85,6 +85,12 @@ pub(crate) fn plan(wants: &[Want]) -> Vec<Range<usize>> {
     runs
 }
 
+/// An entry a run holds intact.
+pub(crate) struct Checked<'a> {
+    pub header: EntryHeader,
+    pub payload: &'a [u8],
+}
+
 /// The bytes of one run of a data file.
 pub(crate) struct Run {
     /// The file offset of `bytes[0]`.
@@ -98,19 +104,23 @@ impl Run {
         Self { start, bytes }
     }
 
-    /// The header and payload of `want`, when its entry is in this run,
-    /// decodes, names `want`'s identity and header CRC, and its payload
-    /// matches. `None`: the entry is damaged.
-    pub(crate) fn checked(&self, want: &Want, tag: u32) -> Option<(EntryHeader, &[u8])> {
+    /// The header, key and payload of `want`, when its entry is in this
+    /// run, decodes, names `want`'s identity and header CRC, and its key and
+    /// payload match their CRCs. `None`: the entry is damaged.
+    pub(crate) fn checked(&self, want: &Want, tag: u32) -> Option<Checked<'_>> {
         let at = usize_of(want.offset.checked_sub(self.start)?);
-        let len = ENTRY_HEADER + usize_of(u64::from(want.ident.len));
+        let key_len = usize::from(want.ident.key_len);
+        let len = ENTRY_HEADER + key_len + usize_of(u64::from(want.ident.len));
         let bytes = self.bytes.get(at..at.checked_add(len)?)?;
-        let (head, payload) = bytes.split_at(ENTRY_HEADER);
+        let (head, rest) = bytes.split_at(ENTRY_HEADER);
+        let (key, payload) = rest.split_at(key_len);
+        // The key is checked against its CRC: the caller knows it already.
         let header = EntryHeader::decode(head, tag)?;
         (header.ident == want.ident
             && header.crc == want.entry_crc
+            && crc(key) == header.ident.key_crc
             && crc(payload) == header.payload_crc)
-            .then_some((header, payload))
+            .then_some(Checked { header, payload })
     }
 }
 
@@ -143,12 +153,16 @@ mod tests {
             offset,
             ident: Ident {
                 kind: Kind::Put,
+                bounds: 0,
                 index: 0,
                 count: 1,
+                key_len: 0,
+                split: 0,
                 len,
                 batch: 1,
-                position: offset,
+                stamp: offset,
                 id: [0; crate::ID_SIZE],
+                key_crc: 0,
             },
             entry_crc: 0,
         }

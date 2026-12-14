@@ -191,7 +191,7 @@ pub(crate) fn crash_loop(seed: u64, model: CrashModel, tally: &mut Tally) {
             // writes back hints, deletes pairs, creates the next pair.
             if round > 0 && rng.below(4) == 0 {
                 let budget = rng.below(60);
-                let handle = tokio::spawn(Journal::open(
+                let handle = tokio::spawn(Journal::<_>::open(
                     sim.storage_provider(ip()),
                     DIR,
                     JOURNAL,
@@ -311,20 +311,22 @@ async fn rot_a_hint(sim: &mut SimWorld, rng: &mut Rng) -> bool {
         if hint.read_at(0, &mut log).await.is_err() {
             return false;
         }
-        let slots = log.len() / 64;
-        if slots <= 64 {
+        // Slots of 128 bytes; the first block holds the header.
+        let slots = log.len() / RECORD;
+        let skip = 4096 / RECORD;
+        if slots <= skip {
             return false;
         }
-        let first = 64 + usize::try_from(pick >> 20).expect("fits") % (slots - 64);
-        for slot in (first..slots).chain(64..first) {
-            let record = &log[slot * 64..slot * 64 + 64];
+        let first = skip + usize::try_from(pick >> 20).expect("fits") % (slots - skip);
+        for slot in (first..slots).chain(skip..first) {
+            let record = &log[slot * RECORD..(slot + 1) * RECORD];
             if !matches!(record[0], 1 | 2) || !valid(record) {
                 continue;
             }
             if !entry_intact(&data, record).await {
                 continue;
             }
-            let at = u64::try_from(slot * 64 + 30).expect("fits");
+            let at = u64::try_from(slot * RECORD + 30).expect("fits");
             let mut byte = [0u8; 1];
             let flipped = async {
                 hint.read_at(at, &mut byte).await?;
@@ -339,10 +341,13 @@ async fn rot_a_hint(sim: &mut SimWorld, rng: &mut Rng) -> bool {
     .await
 }
 
-/// Whether a 64-byte hint record passes its CRC (seeded with the journal's
-/// tag).
+/// The size of a hint record.
+const RECORD: usize = moonpool_journal::RECORD_SIZE;
+
+/// Whether a 128-byte hint record passes its CRC (seeded with the
+/// journal's tag).
 fn valid(record: &[u8]) -> bool {
-    u32_at(record, 60) == crc32c::crc32c_append(tag(), &record[..60])
+    u32_at(record, 124) == crc32c::crc32c_append(tag(), &record[..124])
 }
 
 fn tag() -> u32 {
@@ -357,14 +362,18 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 /// is the record's, and its payload's CRC is the header's.
 async fn entry_intact(file: &impl StorageFile, record: &[u8]) -> bool {
     let len = usize::try_from(u32_at(record, 8)).expect("fits");
-    let offset = u64::from(u32_at(record, 52)) * 8;
-    let expected = u32_at(record, 56);
-    let mut entry = vec![0u8; 64 + len];
+    let key_len = usize::from(u16::from_le_bytes([record[6], record[7]]));
+    let offset = u64::from(u32_at(record, 60)) * 8;
+    let expected = u32_at(record, 64);
+    let mut entry = vec![0u8; 72 + key_len + len];
     if file.read_at(offset, &mut entry).await.is_err() {
         return false;
     }
-    let header = u32_at(&entry, 60) == crc32c::crc32c_append(tag(), &entry[..60]);
-    header && u32_at(&entry, 60) == expected && u32_at(&entry, 52) == crc32c::crc32c(&entry[64..])
+    let header = u32_at(&entry, 68) == crc32c::crc32c_append(tag(), &entry[..68]);
+    header
+        && u32_at(&entry, 68) == expected
+        && u32_at(&entry, 56) == crc32c::crc32c(&entry[72..72 + key_len])
+        && u32_at(&entry, 60) == crc32c::crc32c(&entry[72 + key_len..])
 }
 
 fn random_batch(rng: &mut Rng, ledger: &Shared, version: u64) -> Pending {
@@ -446,10 +455,10 @@ async fn write(mut journal: J, plan: Vec<Step>, ledger: Shared) {
         };
         let mut batch = Batch::new();
         for (position, (id, bytes)) in &pending.puts {
-            batch.put(*position, *id, bytes.clone());
+            batch.put(*position, *position, *id, bytes.clone());
         }
         for range in &pending.clears {
-            batch.clear(range.clone());
+            batch.clear(range.clone(), 1);
         }
         if let Some(floor) = pending.floor {
             batch.truncate_prefix(floor);
@@ -473,9 +482,9 @@ async fn write(mut journal: J, plan: Vec<Step>, ledger: Shared) {
 async fn recover(sim: &mut SimWorld, ledger: &Shared, at: &str, tally: &mut Tally) -> J {
     for _ in 0..64 {
         let opened = run(sim, move |provider| async move {
-            match Journal::open(provider.clone(), DIR, JOURNAL, config()).await? {
+            match Journal::<_>::open(provider.clone(), DIR, JOURNAL, config()).await? {
                 Some(found) => Ok(found),
-                None => Journal::create(provider, DIR, JOURNAL, config(), b"born")
+                None => Journal::<_>::create(provider, DIR, JOURNAL, config(), b"born")
                     .await
                     .map(|journal| (journal, moonpool_journal::Recovery::default())),
             }
@@ -541,10 +550,10 @@ async fn judge(sim: &mut SimWorld, journal: J, ledger: &Shared, at: &str, tally:
     }
 
     // The floor and the metainfo: acknowledged, or the in-flight batch's.
-    let floor_ok = journal.floor() == snapshot.floor
+    let floor_ok = *journal.floor() == snapshot.floor
         || pending
             .floor
-            .is_some_and(|f| journal.floor() == f.max(snapshot.floor));
+            .is_some_and(|f| *journal.floor() == f.max(snapshot.floor));
     assert!(
         floor_ok,
         "{at}: floor {} vs ledger {}",
@@ -575,7 +584,7 @@ async fn judge(sim: &mut SimWorld, journal: J, ledger: &Shared, at: &str, tally:
             .chain(absent.keys())
             .chain(whole.keys())
             .copied()
-            .filter(|p| *p >= floor)
+            .filter(|p| *p >= *floor)
             .filter(|p| found.get(p) != absent.get(p) || found.get(p) != whole.get(p))
             .collect();
         let show = |map: &BTreeMap<u64, Value>, p: &u64| {
@@ -611,7 +620,7 @@ async fn judge(sim: &mut SimWorld, journal: J, ledger: &Shared, at: &str, tally:
         .is_some_and(|new| new != snapshot.meta.as_slice() && journal.meta() == new)
         || pending
             .floor
-            .is_some_and(|f| f > snapshot.floor && journal.floor() != snapshot.floor);
+            .is_some_and(|f| f > snapshot.floor && *journal.floor() != snapshot.floor);
     if meta_landed {
         assert!(
             is_whole,
@@ -621,7 +630,7 @@ async fn judge(sim: &mut SimWorld, journal: J, ledger: &Shared, at: &str, tally:
 
     let mut ledger = ledger.lock().expect("ledger");
     ledger.acked = found;
-    ledger.floor = journal.floor();
+    ledger.floor = *journal.floor();
     ledger.meta = journal.meta().to_vec();
     ledger.pending = None;
     journal

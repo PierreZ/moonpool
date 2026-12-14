@@ -21,6 +21,11 @@
 //! (`journal_chain::ChainNode`): blocks at sequential positions, each naming
 //! the hash of the chain before it, judged on disk after every open.
 //!
+//! Each seed draws what the journal is keyed by: `u64` positions or byte
+//! keys, one per position, of every length the format cares about
+//! (`journal_store`). Every put carries a stamp drawn from its id, which
+//! each read checks.
+//!
 //! `JOURNAL_SIM_SEEDS` sets another seed count for each disk (the nightly
 //! workflow raises it). `JOURNAL_SIM_SEED` replays one seed on every run.
 //! `JOURNAL_SIM_RUN` (`faulty`, `honest`, `keyed`, `chain-faulty`, `chain-honest`)
@@ -136,7 +141,8 @@ const MUST_REACH: [&str; 3] = [
 /// What the keyed run must reach: each kind of key strike, an open that
 /// kept the copy past a lost record, and each rewrite of hint records that
 /// declares them (the open's and the scrub's).
-const KEYED_MUST_REACH: [&str; 6] = [
+const KEYED_MUST_REACH: [&str; 7] = [
+    "a key strike rotted a long key in its key area",
     "a key strike rotted one location of a record",
     "an open on the keyed disk kept the copy past a lost record",
     "a key strike rotted two locations of a record",
@@ -145,12 +151,21 @@ const KEYED_MUST_REACH: [&str; 6] = [
     "a scrub rewrote a hint record from its entry",
 ];
 
+/// What every run must reach on the seeds that draw byte keys
+/// (`journal_store::Keys`): the empty key, a key in the key area, a key
+/// of the largest size.
+const BYTE_KEYS_MUST_REACH: [&str; 3] = [
+    "the node put the empty byte key",
+    "the node put a byte key in the key area",
+    "the node put a byte key of exactly MAX_KEY bytes",
+];
+
 /// Fail unless `report` reached each of [`MUST_REACH`], and, for the
 /// random writer, each edge input of [`journal_edges::MUST_REACH`].
 fn finish(report: &SimulationReport, writer: Writer) {
     finish_or_exit_on_failure(report);
     if env::<u64>("JOURNAL_SIM_SEED").is_none() {
-        for msg in MUST_REACH {
+        for msg in MUST_REACH.into_iter().chain(BYTE_KEYS_MUST_REACH) {
             finish_or_exit_unless_reached(report, msg);
         }
         if matches!(writer, Writer::Random) {

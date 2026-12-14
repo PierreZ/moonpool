@@ -54,12 +54,12 @@ fn config() -> JournalConfig {
 
 async fn open(dir: &str) -> Result<Journal<TokioStorageProvider>> {
     let provider = TokioStorageProvider::new();
-    match Journal::open(provider.clone(), dir, ACCEPTOR, config()).await? {
+    match Journal::<_>::open(provider.clone(), dir, ACCEPTOR, config()).await? {
         Some((journal, recovery)) => {
             println!("  opened: {recovery:?}");
             Ok(journal)
         }
-        None => Ok(Journal::create(provider, dir, ACCEPTOR, config(), b"promise=0").await?),
+        None => Ok(Journal::<_>::create(provider, dir, ACCEPTOR, config(), b"promise=0").await?),
     }
 }
 
@@ -115,16 +115,16 @@ async fn main() -> Result<()> {
     let mut journal = open(&dir).await?;
     let mut batch = Batch::new();
     batch
-        .put(7, ballot_id(3), "set x=7")
-        .put(9, ballot_id(3), "set y=9")
+        .put(7, 7, ballot_id(3), "set x=7")
+        .put(9, 9, ballot_id(3), "set y=9")
         .set_meta("promise=3");
     journal.commit(batch).await?;
     // A lagging acceptor catches up on older slots, and a new leader
     // re-accepts slot 9 at a higher ballot.
     let mut batch = Batch::new();
     batch
-        .put(4, ballot_id(2), "set w=4")
-        .put(9, ballot_id(5), "set y=10")
+        .put(4, 4, ballot_id(2), "set w=4")
+        .put(9, 9, ballot_id(5), "set y=10")
         .set_meta("promise=5");
     journal.commit(batch).await?;
     drop(journal);
@@ -150,7 +150,7 @@ async fn main() -> Result<()> {
 
     println!("4. repair from a peer, then reopen");
     let mut batch = Batch::new();
-    batch.put(7, ballot_id(3), "set x=7");
+    batch.put(7, 7, ballot_id(3), "set x=7");
     journal.commit(batch).await?;
     drop(journal);
     let mut journal = open(&dir).await?;
@@ -178,7 +178,7 @@ async fn main() -> Result<()> {
     assert_eq!(slots, [7, 9], "slot 4 is below the floor");
     // One more accept, so the merged slots are not the newest batch.
     let mut batch = Batch::new();
-    batch.put(11, ballot_id(5), "set z=11");
+    batch.put(11, 11, ballot_id(5), "set z=11");
     journal.commit(batch).await?;
 
     println!("6. scrub: a hint record rots while the journal runs");
@@ -200,7 +200,7 @@ async fn main() -> Result<()> {
     assert_eq!(repaired, 1, "the rotted hint record is rebuilt");
     drop(journal);
     let provider = TokioStorageProvider::new();
-    let (journal, recovery) = Journal::open(provider, &dir, ACCEPTOR, config())
+    let (journal, recovery) = Journal::<_>::open(provider, &dir, ACCEPTOR, config())
         .await?
         .ok_or("the journal is gone")?;
     println!("  reopened: {recovery:?}");

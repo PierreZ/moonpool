@@ -27,29 +27,59 @@ damaged entry whose record survived was written, so it is corruption, not a
 torn write. And it **identifies** what was damaged: the record carries the
 entry's identity, so a replication layer knows what to fetch from a peer.
 
-## Positions, Not Indexes
+## Keys, Stamps and Ids
 
-The journal knows no protocol. An entry is a `u64` **position** and an
-opaque 24-byte `Id` the caller chooses. A Paxos acceptor puts its slot in
-the position and its ballot in the id. A Raft log puts its index and term.
-Positions are written in any order, with gaps, and overwritten:
+The journal knows no protocol. An entry is a **key**, a **stamp** and an
+opaque 24-byte `Id`, all three chosen by the caller. The key is a `u64`
+**position** (`Journal<P>`, the default) or bytes (`Journal<P, Vec<u8>>`,
+up to `MAX_KEY`, 4 KiB): a log or a key-value store. A Paxos acceptor puts
+its slot in the position and its ballot in the id. A Raft log puts its
+index and term. Keys are written in any order, with gaps, and overwritten:
 
 ```rust,ignore
 use moonpool_journal::{Batch, Journal, JournalConfig, JournalId};
 
-let mut journal = Journal::create(provider, "wal", JournalId(0xACCE), JournalConfig::default(), b"promise=0").await?;
+let mut journal = Journal::<_>::create(provider, "wal", JournalId(0xACCE), JournalConfig::default(), b"promise=0").await?;
 let mut batch = Batch::new();
 batch
-    .put(7, ballot_id(3), "set x=7")    // a new slot
-    .put(4, ballot_id(2), "set w=4")    // a lagging acceptor catching up
-    .put(9, ballot_id(5), "set y=10")   // a re-accept at a higher ballot
-    .set_meta("promise=5");             // the node-unique state
+    .put(7, now(), ballot_id(3), "set x=7")    // a new slot
+    .put(4, now(), ballot_id(2), "set w=4")    // a lagging acceptor catching up
+    .put(9, now(), ballot_id(5), "set y=10")   // a re-accept at a higher ballot
+    .set_meta("promise=5");                    // the node-unique state
 journal.commit(batch).await?;
 ```
 
-`Batch::clear(range)` removes positions (a Raft suffix truncation). It
-takes any range: `5..` and `5..=u64::MAX` reach the last position.
-`Batch::truncate_prefix(floor)` drops everything below a floor.
+The **stamp** is a `u64` the caller gives with every put and every clear,
+as bitcask keeps a timestamp with each entry: a time, a logical clock, an
+FDB-style versionstamp. It has no default. The journal stores it twice (in
+the hint record and in the entry), returns it in `Entry`, `State::Live`,
+`State::Corrupt` and `ReadError::Damaged`, keeps it through a merge, and
+never makes one up or compares two.
+
+Keys compare as their bytes on disk, as in bitcask: shorter first when one
+is a prefix of the other. A `u64` key is its 8 bytes big-endian, so byte
+order is numeric order, and in memory it stays a `u64`: a journal of
+positions pays nothing for keys it does not use. The `Key` trait is sealed
+to these two types, because the keydir orders keys in memory and the
+journal reads ranges and the floor from disk, and the two orders must
+agree. A journal opened as the other key type is refused
+(`OpenError::WrongKeyType`).
+
+```rust,ignore
+let mut kv = Journal::<_, Vec<u8>>::create(provider, "kv", JournalId(9), config, b"").await?;
+let mut batch = Batch::new();
+batch.put(b"user/42".to_vec(), versionstamp, id, profile);
+batch.clear(b"session/".to_vec()..b"session0".to_vec(), versionstamp); // a prefix
+kv.commit(batch).await?;
+for (key, read) in kv.replay(b"user/".to_vec()..b"user0".to_vec()).await? { /* .. */ }
+```
+
+`Batch::clear(range, stamp)` removes keys (a Raft suffix truncation). It
+takes any range, with included, excluded and unbounded bounds: `5..` and
+`5..=u64::MAX` reach the last position. One clear is one tombstone,
+whatever the range holds. `Batch::truncate_prefix(floor)` drops every key
+below a floor. A key longer than `JournalConfig::max_key_len` is refused
+before anything is written (`CommitError::KeyTooLarge`).
 `Batch::set_meta` replaces the metainfo (at most `META_MAX` bytes, just under
 4 KiB). A batch holds at most `MAX_BATCH_RECORDS` writes, and after a crash
 it is **whole or absent**.
@@ -63,17 +93,25 @@ rebuilds the keydir without reading the values. The journal takes that shape
 and makes the hint record CLSTORE's persist record:
 
 ```text
-wal/meta                       metainfo copy A (block 0) and copy B (block 16)
-wal/00000000000000000003.data  entries: a 64-byte header, then the payload
-wal/00000000000000000003.hint  one 64-byte hint record per entry
+wal/meta                       metainfo copy A (blocks 0-1) and copy B (blocks 16-17)
+wal/00000000000000000003.data  entries: a 72-byte header, the key, then the payload
+wal/00000000000000000003.hint  one 128-byte hint record per entry, then the batch's key area
 ```
 
-A **hint record** holds the entry's kind, position, `Id`, batch, its index
-and the batch's count, the entry's offset and length, the entry's CRC, and a
-CRC of its own. The **entry header** repeats that identity with its own CRC,
-apart from the payload's, plus a **stamp**: the metainfo `seq` it was
-written under. So an entry and its hint each name the entry alone, and one
-of them is enough.
+A **hint record** holds the entry's kind, the key's length and CRC, the
+caller's stamp, the `Id`, the batch, its index and the batch's count, the
+payload's length, the entry's offset and CRC, the key itself when it is at
+most `INLINE_KEY` (56) bytes, and a CRC of its own. A `u64` key is always
+inline. A longer key goes to the batch's **key area**, which follows the
+batch's hint records, in write order; bitcask writes the key into each hint
+whatever its length. The **entry header** repeats that identity with its
+own CRC, apart from the payload's, plus the journal's **sequence stamp**:
+the metainfo `seq` it was written under. The key follows the header. So an
+entry and its hint each name the entry alone, key included, and one of them
+is enough: a key area that rots is rebuilt from the entries, and a long
+key lost in both copies is a double fault. A **tombstone** is a hint record
+and an entry whose key bytes are the range's start and its end, with a flag
+per bound.
 
 As in bitcask, each open starts a new pair of files, and a pair **rolls** to
 the next once its data file passes `JournalConfig::max_file_size` (64 MiB by
@@ -85,7 +123,7 @@ pair missing from the middle is found. Every batch starts on a fresh 4 KiB
 block in both files, so a commit never writes a sector that holds
 acknowledged data. Every CRC is seeded with the journal's id.
 
-Floor raises and merges give the space back: once no live position points
+Floor raises and merges give the space back: once no live key points
 into the oldest pairs, a commit that writes the metainfo deletes them. A
 pair goes only after every older pair, which is bitcask's rule for
 tombstones: a tombstone may go only once no older file can hold what it
@@ -196,7 +234,7 @@ any more.
 
 ```rust,ignore
 let merge = journal.merge(1 << 20).await?;
-for (position, id) in merge.damaged {
+for (key, id) in merge.damaged {
     // As for a damaged read: fetch it from a peer and write it again.
 }
 ```
@@ -221,8 +259,11 @@ has met every live position of the pair (the keydir counts them per pair)
 reads no further. A damaged hint record, or a hint block the medium fails
 to read, can hide a live entry that the open rebuilt from its data file:
 when a walk reaches the end of the hint file without meeting every live
-position, the merge walks the keydir for that pair instead
-(`Merge::keydir_walks`). A damaged live entry that the cursor passes is
+key, the merge walks the keydir for that pair instead
+(`Merge::keydir_walks`). A hint record whose key is in the key area does
+not say its key without one more read, so the walk passes it and the same
+keydir walk finds it, once per pair; that walk is not counted, since no
+damage hid anything. A damaged live entry that the cursor passes is
 carried with the cursor and reported again by every call, until the caller
 writes it again or clears it.
 
@@ -249,6 +290,7 @@ Where it follows bitcask (`bitcask:merge/3`, `merge_files/1`,
 | one merge folds each input file whole | a call stops at its budget and the next one goes on from the cursor; it stops reading hints once it met every live position of the pair |
 | a file whose fold fails is skipped and stays | a walk that misses a live position falls back to the keydir for that pair |
 | writes into separate merge files beside the writer | one owner: the copies are a batch in the active pair, whole or absent |
+| a copy keeps the entry's timestamp | a copy keeps the caller's stamp |
 | `prefix` or `full` merge drops tombstones; `partial` forwards them | always the oldest pairs: tombstones are dropped |
 | a file whose fold fails is skipped, CRC errors skipped | a damaged entry is reported and keeps its pair |
 | files deleted later, once no iterator reads them | files deleted once the metainfo that lets them go is durable |
@@ -273,7 +315,8 @@ Bitcask has no scrub; each structure here has a twin, and the scrub uses it:
   damaged hint record is rebuilt from its entry's header, and its 4 KiB hint
   block is rewritten when every entry the block names is intact, so a torn
   rewrite loses nothing an open cannot rebuild (`Scrub::hints_repaired`;
-  otherwise `Scrub::hints_unrepaired`).
+  otherwise `Scrub::hints_unrepaired`). A block of a key area is rewritten
+  the same way, from the keys in the entries it holds.
 
 The meta file's blocks between its two copies hold nothing and nothing
 reads them: the scrub writes them again, zeros, once per pass, so damage
@@ -286,12 +329,15 @@ record and its entry both damaged is `ScrubError::DoubleFault`: the next open
 would refuse too, and the caller rebuilds from its peers. A failed rewrite
 poisons the journal, as a failed commit does.
 
-## Records: Each Position on Its Own
+## Records: Each Key on Its Own
 
 A journal that is one copy of a replicated log names its shard in
 `JournalConfig::shard` (the name the program gives to `shard!`). Each put
-is then declared with `record!` as a record of that shard, its position
-the identifier: two locations, its hint record and its entry. The
+is then declared with `record!` as a record of that shard, its key's
+`Key::record_id` the identifier (the position itself, or a 64-bit FNV-1a
+hash of a byte key: two keys with one hash count as one record, which
+makes the fault engine stricter, never more lenient): its hint record, its
+copy in the key area when the key is long, and its entry. The
 simulator can then damage position 7 on one replica and position 8 on
 another, and count each loss against its own position, where a disk with
 no declaration costs the whole copy at the first fault (see
@@ -311,7 +357,8 @@ Three places write a record, and each declares what it writes: a commit
 merge's copies pass here), the open that writes back the rebuilt hints of
 its tail batches, and a scrub that repairs a hint block. The padding of a
 batch, the rest of its last block in each file, goes to its last write
-when that write is a put. A rewrite of hint records declares each live
+when that write is a put, and the padding of a key area to its last long
+key. A rewrite of hint records declares each live
 record again, hint record and entry: the simulator moves the entry's
 bytes to the new declaration, so the record stays whole without a write
 of its entry. A dead record is never declared again: its last
@@ -327,9 +374,13 @@ nothing is declared and the arguments are never built.
 
 The integration tests in `tests/journal.rs` run on `SimWorld` storage with
 `StorageConfiguration::fast_local()`. One test per row of the recovery table
-aims a bit flip with `Journal::layout(position)`, which returns the file and
-the byte range of the position's hint record and of its entry, as two
-`Region`s (`path`, `bytes`). A harness can also weight random storage faults
+aims a bit flip with `Journal::layout(key)`, which returns the file and
+the byte range of the key's hint record, of its copy in the key area when
+it is long, and of its entry, as `Region`s (`path`, `bytes`).
+`tests/byte_keys.rs` does the same for a journal of byte keys: keys of
+every length the format cares about, clears with every kind of bound, a
+floor between prefix keys, stamps through merge and scrub, a rotted key
+area, a long key lost in both copies, and the wrong key type. A harness can also weight random storage faults
 toward one structure with a `FaultFocus` spot:
 
 ```rust,ignore
@@ -375,7 +426,7 @@ fault injector adds the double faults the random families almost never
 reach: it reads where the last acknowledged batch lives from the records
 the journal declared (`record_copies`), rots one byte of a hint and one of
 its entry (or of every hint and the first entry), then crashes the node. One batch in sixteen is wider than a hint
-block (65 to 96 puts); on such a batch the strike may instead rot every
+block (33 to 96 puts); on such a batch the strike may instead rot every
 record of the first hint block and the first entry's header. The records
 past that block still witness the batch: random faults spare the hint files
 while a wide batch commits, and its records past the first block until the
@@ -494,6 +545,27 @@ rewrite of hints and a scrub's repair. With the commit's declaration
 removed, every seed fails; the open's and the scrub's declarations each
 have a test in `tests/journal.rs` that fails without them.
 
+Each seed of every run draws what the journal is keyed by: `u64`
+positions, or byte keys through a map that keeps the order of the
+positions (`journal_store.rs`), so the ledger and the oracles stay the
+same. Position 0 is the empty key, and the others have every length the
+format cares about: inline, exactly 56 and 57 bytes, in the key area, and
+exactly 4 KiB; each run must put each kind. Every put's stamp is drawn
+from its id out of an alphabet a careless journal mishandles (zero,
+`u64::MAX`, rising, falling, the position, one value for all), and every
+entry and every damage report read back must carry it ("an entry keeps
+the stamp its put gave it"). A byte journal also gets a key of
+`MAX_KEY + 1` bytes, refused as `KeyTooLarge`. On the keyed disk, a
+long key's copy in the key area is a third location for the strikes to
+rot.
+
+The keyed run found a bug in the open when hint records grew to 128 bytes:
+a crash in an unsynced growth can leave a hint file that ends inside a
+block, and the open counted only whole blocks, so a hint record written
+before that end read as never written. Under a rotted entry the open then
+refused a double fault that the simulator counted as one lost record. The
+open now reads such a file to its end, then zeros.
+
 `JOURNAL_SIM_SEEDS` raises the seed count of each run, `JOURNAL_SIM_SEED`
 replays one seed, and `JOURNAL_SIM_RUN` (`faulty`, `honest`, `keyed`,
 `chain-faulty`, `chain-honest`) runs one run alone.
@@ -519,9 +591,10 @@ simulator: the provider is the only thing that changes.
 --release -p moonpool-journal --example numbers`). A wrapper around the
 provider counts every file call, so the syncs and bytes are exact: a commit
 is two durable writes whatever its size, a small commit writes a block in
-each file, a merge writes about 1.1 bytes per byte it copies, an open reads
-every 64-byte hint record, and the keydir holds about 181 bytes per key. One
-run, and the comparison with bitcask's sync strategies, record sizes and
+each file, a merge writes about 1.2 bytes per byte it copies, an open reads
+every 128-byte hint record (and the key area of batches with long keys), and
+the keydir holds about 225 bytes per `u64` key, plus the bytes of a byte key.
+One run, and the comparison with bitcask's sync strategies, record sizes and
 keydir, is in
 [`docs/benchmarks/journal-numbers.md`](https://github.com/PierreZ/moonpool/blob/main/docs/benchmarks/journal-numbers.md).
 

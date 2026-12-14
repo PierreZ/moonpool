@@ -106,6 +106,7 @@ enum Direct {
 impl Args {
     fn config(&self) -> JournalConfig {
         JournalConfig {
+            max_key_len: moonpool_journal::MAX_KEY,
             max_file_size: if self.max_file_kib == 0 {
                 JournalConfig::default().max_file_size
             } else {
@@ -234,7 +235,7 @@ async fn writer(
     let dir = args.writer_dir(index);
     let dir = dir.to_str().ok_or("path is not UTF-8")?;
     let id = JournalId(u128::try_from(index)? + 1);
-    let journal = Journal::create(
+    let journal = Journal::<_>::create(
         TokioStorageProvider::new(),
         dir,
         id,
@@ -266,7 +267,12 @@ async fn measure(
     while !stop.load(Ordering::Relaxed) {
         let mut batch = Batch::new();
         for offset in 0..batch_len {
-            batch.put(position + offset, [0; ID_SIZE], payload.clone());
+            batch.put(
+                position + offset,
+                position + offset,
+                [0; ID_SIZE],
+                payload.clone(),
+            );
         }
         if args.truncate_every > 0 && (commits + 1).is_multiple_of(args.truncate_every) {
             batch.truncate_prefix(position);
