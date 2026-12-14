@@ -1462,6 +1462,16 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
                         recovery_delay_ms,
                     },
                 );
+                // A graceful reboot decided at the instant the chaos ended
+                // signals one tick later, after the chaos end cut the
+                // graces that were pending (`cut_pending_graces`): its
+                // grace is cut short here, the same way.
+                let grace = if crate::chaos::window::in_chaos() {
+                    Duration::from_millis(grace_period_ms)
+                } else {
+                    assert_reachable!("chaos end: a grace that starts after it is cut short");
+                    Duration::ZERO
+                };
                 sim.schedule_event(
                     crate::sim::Event::ProcessForceKill {
                         ip,
@@ -1469,7 +1479,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
                         cause: ProcessKillKind::GracePeriodExpired,
                         generation,
                     },
-                    Duration::from_millis(grace_period_ms),
+                    grace,
                 );
             }
             Some(crate::sim::Event::ProcessForceKill {

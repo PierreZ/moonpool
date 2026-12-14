@@ -245,7 +245,9 @@ impl StorageEngine {
             if options.is_truncate()
                 && let Some(file) = self.state.files.get_mut(&existing_id)
             {
+                let gone = file.image.keys_past(0);
                 file.image.set_len(0);
+                self.state.records.retire(gone);
             }
             existing_id
         } else {
@@ -272,6 +274,9 @@ impl StorageEngine {
                     writeback: WritebackErrors::default(),
                 },
             );
+            // A file is there again: the name no longer counts as lost,
+            // also once the code deletes it.
+            self.state.lost_entries.remove(&name);
             self.state.path_to_file.insert(name, file_id);
             file_id
         };
@@ -404,8 +409,19 @@ impl StorageEngine {
         let Some(file_id) = self.state.path_to_file.remove(&(owner_ip, path.clone())) else {
             return Err(StorageError::NotFound { path });
         };
+        self.retire_keys_of(file_id);
         self.drop_file_if_unlinked(file_id);
         Ok(StorageActions::default())
+    }
+
+    /// The code took away a name of `file_id`: its records are gone there
+    /// by the code's own act (a crash that brings the name back brings
+    /// the keys with it).
+    fn retire_keys_of(&mut self, file_id: FileId) {
+        if let Some(file) = self.state.files.get(&file_id) {
+            let keys = file.image.keys_past(0);
+            self.state.records.retire(keys);
+        }
     }
 
     /// Forget a file's contents once nothing reaches it any more: no name,
@@ -458,11 +474,13 @@ impl StorageEngine {
         // The replaced file loses its name, nothing more: handles opened on
         // it before the rename keep its image, as `rename(2)` guarantees.
         if let Some(replaced_id) = self.state.path_to_file.remove(&to_name) {
+            self.retire_keys_of(replaced_id);
             self.drop_file_if_unlinked(replaced_id);
         }
         if let Some(file) = self.state.files.get_mut(&file_id) {
             file.path = to;
         }
+        self.state.lost_entries.remove(&to_name);
         self.state.path_to_file.insert(to_name, file_id);
         Ok(StorageActions::default())
     }
@@ -519,6 +537,12 @@ impl StorageEngine {
     /// Record `fault` in the fault engine with no judgement.
     pub(crate) fn record_fault(&self, fault: &crate::engine::Fault) {
         if let Some(book) = &self.state.shards {
+            // The engine judges what the fault costs from the disks as
+            // they are now: a copy that became dirty since the last read
+            // is torn by a crash the code causes, and that loss is the
+            // code's own.
+            let names = book.shards_of(fault.machine());
+            self.state.refresh_shards(Some(&names));
             book.record(fault);
         }
     }
@@ -1752,6 +1776,8 @@ impl StorageEngine {
     pub(crate) fn simulate_exit(&mut self, ip: IpAddr) -> StorageActions {
         let file_ids = self.files_owned_by(ip);
         let mut actions = StorageActions::default();
+        // The boot ends: the writes its declarations wait for never come.
+        self.state.records.crashed(ip);
         self.end_in_flight_io(ip, &file_ids, true, &mut actions);
         actions
     }
@@ -1807,6 +1833,7 @@ impl StorageEngine {
             let Some(file) = self.state.files.get_mut(file_id) else {
                 continue;
             };
+            let durable_end = file.image.durable_size();
             let report = if keep_cache {
                 // The page cache lives on, and with it a writeback error no
                 // handle saw yet.
@@ -1818,7 +1845,7 @@ impl StorageEngine {
                 file.image.crash(&path, &config, armed, &weigh)
             };
             if !keep_cache {
-                self.state.mark_torn_copies(ip, &path, &report);
+                self.state.mark_torn_copies(ip, &path, &report, durable_end);
             }
             for sector in &report.lost_synced {
                 self.state.record_fault(StorageFaultRecord {
@@ -1834,6 +1861,17 @@ impl StorageEngine {
         }
 
         self.collect_unreachable_files(ip);
+        // What the crash tore, the boot never finished writing: those
+        // declarations are abandoned.
+        let images: Vec<&crate::storage::image::FileImage> = self
+            .state
+            .path_to_file
+            .range((ip, String::new())..)
+            .take_while(|((owner, _), _)| *owner == ip)
+            .filter_map(|(_, file_id)| self.state.files.get(file_id).map(|file| &file.image))
+            .collect();
+        let torn = self.state.records.torn(images);
+        self.state.records.abandon(torn);
 
         let mut actions = StorageActions::default();
         self.end_in_flight_io(ip, &file_ids, close_files, &mut actions);

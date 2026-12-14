@@ -85,6 +85,7 @@ pub mod axum_web;
 /// The dungeon lives in `moonpool-wasm-demo`, so the site explores the same
 /// code in a browser.
 pub use moonpool_wasm_demo::dungeon;
+pub mod helix;
 pub mod journal;
 pub mod journal_chain;
 pub mod journal_edges;

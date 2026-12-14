@@ -12,9 +12,11 @@
 //! The padding of a batch (the rest of its last hint block and of its
 //! last data block) belongs to the last write when that write is a put.
 //! A rewrite of hint blocks (the open's rebuilt tail, a scrub repair)
-//! declares the hint records alone: the entry keeps the key of the commit,
-//! so the record then reads as damaged in one place, and damage to its
-//! entry costs the whole copy. That price is too high, never too low.
+//! declares each record again, hint record and entry: the simulator
+//! gives the new declaration the bytes that the commit's declaration
+//! keys in its entry (with its padding), so the record reads whole in
+//! its new declaration. The old hint record is overwritten and the old
+//! declaration is gone by the journal's own act, not damaged.
 //! A rewrite declares only the records that are still live there: the
 //! simulator takes the last declaration of a position as its copy, so a
 //! dead hint declared again would hide the live copy (in a later pair,
@@ -26,7 +28,7 @@
 
 use std::ops::Range;
 
-use crate::format::{Kind, RECORD_U64};
+use crate::format::{Kind, RECORD_U64, entry_footprint};
 use crate::recover::Resolved;
 
 /// Declare `position` of `shard` at `locations`, written next.
@@ -38,13 +40,14 @@ pub(crate) fn declare(shard: &str, position: u64, locations: &[(&str, Range<u64>
     );
 }
 
-/// Declare the hint records of `writes`, written next to `path` as hint
-/// blocks that end at `end`: each live put's record, the last one with
-/// the rest of the blocks when it is the last write. `live` says whether
-/// a write is the copy of its position the journal reads.
-pub(crate) fn declare_hints(
+/// Declare the records of `writes`, whose hint records are written next
+/// to `path` as hint blocks that end at `end` and whose entries stay in
+/// `data`: each live put's hint record (the last one with the rest of the
+/// blocks when it is the last write) and its entry. `live` says whether a
+/// write is the copy of its position the journal reads.
+pub(crate) fn declare_rewrite(
     shard: &str,
-    path: &str,
+    (path, data): (&str, &str),
     writes: &[Resolved],
     end: u64,
     live: impl Fn(&Resolved) -> bool,
@@ -64,6 +67,11 @@ pub(crate) fn declare_hints(
         } else {
             write.hint_at + RECORD_U64
         };
-        declare(shard, write.ident.position, &[(path, write.hint_at..stop)]);
+        let entry = write.offset..write.offset + entry_footprint(write.ident.len);
+        declare(
+            shard,
+            write.ident.position,
+            &[(path, write.hint_at..stop), (data, entry)],
+        );
     }
 }

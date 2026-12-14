@@ -1,6 +1,7 @@
 name: Nightly simulation
 
-# The journal simulation on many more seeds than a pull request runs. A path
+# The journal and helix simulations on many more seeds than a pull request
+# runs. A path
 # that needs several rare faults in one seed shows up once in hundreds or
 # thousands of seeds: the 50 to 500 seeds of each run in the `sim` job of
 # rust.yml see it only by luck. The binary has four runs (the random writer
@@ -46,6 +47,33 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: nightly-sim-journal
+          path: target/ci-traces/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The helical damage simulation on many more seeds than the `sim` job of
+  # rust.yml. It fails when its must-reach marks go unreached, when the share
+  # of seeds that reach the helix falls under its floor, or on any failing
+  # seed: replay it with HELIX_SIM_SEED.
+  helix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - name: Helix simulation, many seeds
+        env:
+          HELIX_SIM_SEEDS: "2000"
+        run: |
+          set -o pipefail
+          mkdir -p target/ci-traces
+          nix develop --command cargo run --release -p moonpool-sim-examples --bin sim-helix 2>&1 | grep -v '^  #' | tee target/ci-traces/nightly-sim-helix.log
+      - name: Upload the report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-sim-helix
           path: target/ci-traces/
           if-no-files-found: ignore
           retention-days: 14

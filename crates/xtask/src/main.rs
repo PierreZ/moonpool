@@ -56,6 +56,11 @@ const SIM_BINARIES: &[SimBinary] = &[
         SIM_EXAMPLES_PACKAGE,
         "moonpool_sim_examples,moonpool_journal",
     ),
+    SimBinary::new(
+        "sim-helix",
+        SIM_EXAMPLES_PACKAGE,
+        "moonpool_sim_examples,moonpool_journal",
+    ),
     // The site's small system. Its crate builds moonpool-sim without the
     // explorer (it compiles to wasm), so nothing provides the sancov hooks:
     // no instrumentation, the coverage signal is the assertions.

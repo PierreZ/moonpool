@@ -64,5 +64,9 @@ path = "src/bin/sim/operator.rs"
 name = "sim-journal"
 path = "src/bin/sim/journal.rs"
 
+[[bin]]
+name = "sim-helix"
+path = "src/bin/sim/helix.rs"
+
 [lints]
 workspace = true

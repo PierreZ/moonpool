@@ -49,9 +49,16 @@ impl StorageState {
                 marks.records.entry(shard).or_default().damaged = ids;
             }
         }
+        // A sector the crash tears keeps the keys of the last sync when it
+        // keeps its old bytes, and takes the keys of the write it held when
+        // it loses its bytes, is shorn or keeps a latent fault
+        // (`FileImage::crash`): the crash costs the worse of the two.
+        let crash = self.disk_after_crash(ip, now);
+        let with_new_keys = self.with_new_keys(ip, &crash);
         let torn = self
-            .record_view(ip, &self.disk_after_crash(ip, now))
-            .beyond(&view);
+            .record_view(ip, &crash)
+            .beyond(&view)
+            .join(&self.record_view(ip, &with_new_keys).beyond(&view));
         let (whole, records) = costs(&torn, &machine);
         marks.dirty = whole;
         for (shard, ids) in records {
@@ -103,10 +110,77 @@ impl StorageState {
                     .push((path.clone(), sector * size..(sector + 1) * size));
             }
         }
-        // A crash leaves every file with its durable keys: a sector it
-        // keeps old or loses holds the keys of the last sync.
+        // An operation in flight may still land before the kill does, and
+        // the crash then tears what it wrote: a write's bytes, a length
+        // change's file, a name it adds or takes away.
+        for op in self.pending_ops.values().filter(|op| op.owner_ip == ip) {
+            let Some(file) = self.files.get(&op.file_id) else {
+                continue;
+            };
+            match op.op_type {
+                super::state::PendingOpType::Write => {
+                    let end = op.offset.saturating_add(op.len as u64);
+                    now.damage.push((file.path.clone(), op.offset..end));
+                }
+                super::state::PendingOpType::SetLen | super::state::PendingOpType::Allocate => {
+                    now.damage.push((file.path.clone(), 0..u64::MAX));
+                }
+                super::state::PendingOpType::Read | super::state::PendingOpType::Sync => {}
+            }
+        }
+        for op in self.namespace_ops.values().filter(|op| op.owner_ip == ip) {
+            let paths: Vec<&String> = match &op.op {
+                super::state::NamespaceOp::Open { path, options }
+                    if options.is_create() || options.is_create_new() =>
+                {
+                    vec![path]
+                }
+                super::state::NamespaceOp::Delete { path } => vec![path],
+                super::state::NamespaceOp::Rename { from, to } => vec![from, to],
+                _ => Vec::new(),
+            };
+            for path in paths {
+                let path = crate::storage::faults::normalize_path(path);
+                now.damage.push((path.clone(), 0..u64::MAX));
+                now.lost.push(path);
+            }
+        }
+        // Read with the keys of the last sync: a sector the crash keeps old
+        // holds them (see `with_new_keys` for the sectors it loses).
         now.durable = true;
+        now.crash = true;
         now
+    }
+
+    /// `crash` (see [`disk_after_crash`](Self::disk_after_crash)) with the
+    /// sectors it tears read with the keys of the writes they hold: a
+    /// sector the crash loses, shears or leaves with a latent fault takes
+    /// the keys of its unsynced write, and only a sector below its file's
+    /// durable end is marked damaged.
+    fn with_new_keys(&self, ip: IpAddr, crash: &Hypothesis) -> Hypothesis {
+        let size = crate::storage::SECTOR_SIZE as u64;
+        let durable_end = |path: &str| {
+            self.path_to_file
+                .get(&(ip, path.to_string()))
+                .and_then(|file_id| self.files.get(file_id))
+                .map_or(0, |file| file.image.durable_size().div_ceil(size) * size)
+        };
+        let damage = crash
+            .damage
+            .iter()
+            .filter_map(|(path, bytes)| {
+                if crash.lost.contains(path) {
+                    return Some((path.clone(), bytes.clone()));
+                }
+                let end = bytes.end.min(durable_end(path));
+                (bytes.start < end).then(|| (path.clone(), bytes.start..end))
+            })
+            .collect();
+        Hypothesis {
+            damage,
+            durable: false,
+            ..crash.clone()
+        }
     }
 
     /// What `fault` costs on `ip`'s disk now.
@@ -117,6 +191,7 @@ impl StorageState {
         after.lost.extend(fault.lost.iter().cloned());
         after.rekey.clone_from(&fault.rekey);
         after.durable = fault.durable;
+        after.crash = fault.crash;
         self.record_view(ip, &after)
             .beyond(&self.record_view(ip, &now))
     }
@@ -278,24 +353,29 @@ impl StorageState {
             .all(|shard| self.fault_ok(&Fault::Damage(ip, shard.clone()), true))
     }
 
-    /// After a crash of `owner`: mark damaged every sector of `path` that
-    /// the crash did not keep new, when the machine holds a copy of some
-    /// shard. The copy stays damaged until the store rewrites, truncates or
+    /// After a crash of `owner`: mark damaged every sector of `path` below
+    /// its durable end (`durable_end`, before the crash) that the crash
+    /// did not keep new, when the machine holds a copy of some shard. The copy stays damaged until the store rewrites, truncates or
     /// deletes those bytes.
     pub(crate) fn mark_torn_copies(
         &mut self,
         owner: IpAddr,
         path: &str,
         report: &crate::storage::faults::FileCrashReport,
+        durable_end: u64,
     ) {
         if self.machine_shards(owner).is_empty() {
             return;
         }
+        // A sector past the file's durable end held no durable byte: what
+        // the crash leaves there is a torn tail, not damage.
+        let size = crate::storage::SECTOR_SIZE as u64;
         let torn: Vec<u64> = report
             .resolutions
             .iter()
             .filter(|resolution| {
                 resolution.outcome != crate::storage::faults::CrashOutcome::KeptNew
+                    && resolution.sector * size < durable_end
             })
             .map(|resolution| resolution.sector)
             .collect();
@@ -450,6 +530,57 @@ mod tests {
         );
     }
 
+    /// On `owner`: `len` bytes at 0 of `path`, declared as record `id` of
+    /// shard `s` when `record` is set, synced when `synced` is.
+    fn write_record(
+        sim: &mut SimWorld,
+        owner: &str,
+        path: &'static str,
+        record: Option<u64>,
+        synced: bool,
+    ) {
+        let provider = sim.storage_provider(ip(owner));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            provider.create_dir_all("d").await.expect("mkdir");
+            let file = provider
+                .open(path, OpenOptions::create_write())
+                .await
+                .expect("open");
+            if let Some(id) = record {
+                moonpool_buggify::record!("s", id, [(path, 0..512)]);
+            }
+            file.write_at(0, &[7; 512]).await.expect("write");
+            if synced {
+                file.sync_all().await.expect("sync");
+                provider.sync_dir("d").await.expect("sync dir");
+            }
+        }));
+    }
+
+    #[test]
+    fn a_crash_prices_a_lost_sector_with_the_keys_of_its_write() {
+        // Record 1 of `s` in `d/old`, then again in `d/new`: the bytes of
+        // `d/old` are dead. The code writes them again with no key and does
+        // not sync. A crash that loses that sector leaves it with the keys
+        // of the write (none), in a directory where `s` has keys: the whole
+        // copy. The price of the crash must see it before the crash.
+        let (mut sim, _book) = world();
+        write_record(&mut sim, A, "d/old", Some(1), true);
+        write_record(&mut sim, A, "d/new", Some(1), true);
+        write_record(&mut sim, A, "d/old", None, false);
+        let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+        assert!(
+            marks.dirty.contains("s"),
+            "a crash may cost the copy: {marks:?}"
+        );
+        sim.simulate_crash_for_process(ip(A), true);
+        let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+        assert!(
+            marks.damaged.contains("s"),
+            "the crash lost the sector: the copy is damaged, as priced: {marks:?}"
+        );
+    }
+
     #[test]
     fn storage_damage_sees_a_decided_crash() {
         let (mut sim, _book) = world();
@@ -522,6 +653,63 @@ mod tests {
                 .iter()
                 .any(|resolution| resolution.outcome == crate::CrashOutcome::Lost),
             "the unrelated file's unsynced sector rolled back: {unrelated:?}"
+        );
+    }
+
+    #[test]
+    fn a_crash_leaves_a_torn_tail_past_the_durable_end_undamaged() {
+        let (mut sim, _book) = world();
+        let provider = sim.storage_provider(ip(A));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let file = provider
+                .open("tail", OpenOptions::create_write())
+                .await
+                .expect("open");
+            file.write_at(0, &[1; 512]).await.expect("write");
+            file.sync_all().await.expect("sync");
+            provider.sync_dir(".").await.expect("sync dir");
+            file.write_at(512, &[2; 1024])
+                .await
+                .expect("unsynced growth");
+        }));
+        sim.simulate_crash_for_process(ip(A), true);
+        let inner = sim.inner.read();
+        let state = &inner.storage.state;
+        let file = state
+            .path_to_file
+            .get(&(ip(A), "tail".to_string()))
+            .and_then(|id| state.files.get(id))
+            .expect("the file");
+        assert_eq!(file.image.size(), 1536, "the growth's length survived");
+        assert!(
+            file.image.damaged_sectors().is_empty(),
+            "no durable byte was there: the lost sectors are a torn tail"
+        );
+    }
+
+    #[test]
+    fn an_exit_ends_the_declarations_that_wait_for_their_writes() {
+        let (sim, _book) = world();
+        let record = moonpool_buggify::record::Record {
+            shard: "s".into(),
+            id: 7,
+            locations: vec![moonpool_buggify::record::Location::new("d/one", 0..512)],
+            site: "test",
+        };
+        sim.inner
+            .write()
+            .storage
+            .declare_record(Some(ip(A)), record);
+        sim.simulate_exit_for_process(ip(A));
+        assert!(
+            sim.inner
+                .write()
+                .storage
+                .state
+                .records
+                .keys_for_write(Some(ip(A)), "d/one", 0..512)
+                .is_empty(),
+            "the next boot's write has no key"
         );
     }
 

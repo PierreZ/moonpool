@@ -1,0 +1,687 @@
+//! Helical damage: every record of a shard damaged, each on a different
+//! machine, and the shard still whole.
+//!
+//! Three [`HelixNode`]s each hold a copy of the shard [`SHARD`] in a
+//! `moonpool-journal` on their own disk: the same [`POSITIONS`] positions,
+//! each a record of the shard (`JournalConfig::shard`). The workload writes
+//! new versions of the positions into a shared truth, as a client would;
+//! each node brings its journal up to it. A node reads every position on
+//! each turn of its loop, and puts again each one its journal reports
+//! damaged, as a replica that reads a damaged slot from its peers and
+//! writes it back.
+//!
+//! The shard keeps a majority (`Keep::Majority`, one copy of three may be
+//! lost), declared with `shard!` by the nodes, so the fault engine judges
+//! every fault against each record apart. A [`HelixStrike`] aims rot at the
+//! records the nodes declared, never at the journal's format: it asks the
+//! simulator for the copy of each record on a node's disk, rots one byte of
+//! one, and lets the engine refuse it. Attrition crashes and wipes the
+//! nodes, and the storage faults that change bytes for good (misdirected
+//! and phantom writes, unreadable sectors) and the crash physics run too.
+//!
+//! What the run checks:
+//!
+//! - **The helix.** At one moment every node holds a damaged record and
+//!   half of the records are damaged on some node, with no whole copy lost
+//!   ("helical damage: ..."). A record damaged on one node, repaired, then
+//!   damaged on another ("the helix turns").
+//! - **Safe, by the journals alone.** No position is unreadable on two
+//!   nodes at once. Each node reports the positions its journal finds
+//!   damaged (or all of them while it rebuilds a refused or wiped copy) and
+//!   the ones it repaired; the check counts the nodes that found a position
+//!   bad and did not repair it yet. A report comes after the damage and a
+//!   repair is exact, so a count of two is two damaged copies at once. It
+//!   shares no code with the fault engine.
+//! - **It heals.** After the faults stop, every node reads every position
+//!   at the truth's version, with its exact payload.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use moonpool_journal::{
+    Batch, ID_SIZE, Id, Journal, JournalConfig, JournalId, OpenError, ReadError,
+};
+use moonpool_sim::shard::Keep;
+use moonpool_sim::{
+    FaultContext, FaultInjector, Process, RandomProvider, RecordCopy, SimContext,
+    SimStorageProvider, SimulationResult, StorageProvider, TimeProvider, Workload, assert_always,
+    assert_reachable, assert_sometimes, shard,
+};
+
+use crate::support::unless_shutdown;
+
+/// The shard the nodes hold.
+pub const SHARD: &str = "helix";
+
+/// The positions of the shard: each one a record.
+pub const POSITIONS: u64 = 24;
+
+/// The journal's directory on each node's disk.
+const DIR: &str = "helix";
+
+/// The journal's identity.
+const ID: JournalId = JournalId(0x0068_656C_6978);
+
+/// The state key of the cluster.
+const CLUSTER: &str = "helix_cluster";
+
+/// How long the faults run: the builder's `chaos_duration`.
+pub const CHAOS: Duration = Duration::from_secs(30);
+
+/// How long the workload runs: the faults, then a quiet tail to heal in.
+pub const RUN_FOR: Duration = Duration::from_secs(40);
+
+/// The id of version `version` of `position`.
+fn id_of(position: u64, version: u64) -> Id {
+    let mut id = [0; ID_SIZE];
+    id[..8].copy_from_slice(&position.to_le_bytes());
+    id[8..16].copy_from_slice(&version.to_le_bytes());
+    id[16..].copy_from_slice(&(position ^ version.rotate_left(29)).to_le_bytes());
+    id
+}
+
+/// The payload of version `version` of `position`: 50 to 3000 bytes, each
+/// a function of both.
+fn payload_of(position: u64, version: u64) -> Vec<u8> {
+    let seed = position.wrapping_mul(0x9E37_79B9) ^ version.wrapping_mul(0x85EB_CA6B);
+    let len = 50 + usize::try_from(seed % 2950).expect("small");
+    (0..len)
+        .map(|at| u8::try_from((seed.wrapping_add(at as u64 * 7)) % 251).expect("below 251"))
+        .collect()
+}
+
+/// The journal of a node: one copy of the shard.
+fn config() -> JournalConfig {
+    JournalConfig {
+        shard: Some(SHARD.to_string()),
+        ..JournalConfig::small()
+    }
+}
+
+/// What the nodes and the workload share across reboots.
+#[derive(Clone, Default)]
+pub struct Cluster(Arc<Mutex<ClusterState>>);
+
+#[derive(Default)]
+struct ClusterState {
+    /// The version of each position the workload wrote last.
+    truth: BTreeMap<u64, u64>,
+    /// The nodes that hold a whole copy: the members `shard!` lists.
+    whole: BTreeSet<String>,
+    /// The nodes that held a copy once: one that finds no journal lost it.
+    held: BTreeSet<String>,
+    /// For each node, the positions its journal found damaged and that it
+    /// did not repair yet.
+    bad: BTreeMap<String, BTreeSet<u64>>,
+    /// For each node, what it read last of each position: its version,
+    /// and the payload was exact.
+    read: BTreeMap<String, BTreeMap<u64, u64>>,
+    /// Records damaged on one node, by the node, as the simulator counts
+    /// them, for the turn of the helix.
+    damaged_on: BTreeMap<u64, String>,
+    /// Records repaired since they were damaged on the node in
+    /// `damaged_on`.
+    cleared: BTreeSet<u64>,
+    /// The helix was reached in this run.
+    reached: bool,
+    /// For each node, what its copy showed lost when it listed itself
+    /// whole, until the next watch reads it: the code listed that damage,
+    /// and no fault the engine judged put it on a member.
+    listed: BTreeMap<String, Lost>,
+    /// For each member, what its copy showed lost at the last watch.
+    seen: BTreeMap<String, Lost>,
+}
+
+/// What one copy shows lost, as the simulator counts it.
+#[derive(Clone, Default)]
+struct Lost {
+    /// The records damaged on their own.
+    ids: BTreeSet<u64>,
+    /// The whole copy: every record.
+    whole: bool,
+}
+
+impl Lost {
+    fn of(damage: &moonpool_sim::RecordDamage) -> Self {
+        Self {
+            ids: damage
+                .damaged
+                .iter()
+                .filter(|(shard, _)| shard == SHARD)
+                .map(|(_, id)| *id)
+                .collect(),
+            whole: damage.costs_copy_of(SHARD),
+        }
+    }
+
+    fn holds(&self, id: u64) -> bool {
+        self.whole || self.ids.contains(&id)
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.whole && self.ids.is_empty()
+    }
+}
+
+impl Cluster {
+    /// The iteration's cluster, published on first use.
+    #[must_use]
+    pub fn shared(state: &moonpool_sim::StateHandle) -> Self {
+        if let Some(cluster) = state.get::<Self>(CLUSTER) {
+            return cluster;
+        }
+        let cluster = Self::default();
+        state.publish(CLUSTER, cluster.clone());
+        cluster
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut ClusterState) -> T) -> T {
+        f(&mut self
+            .0
+            .lock()
+            .expect("cluster lock poisoned: prior task panicked"))
+    }
+}
+
+impl ClusterState {
+    /// Node `me` found `positions` damaged: no other node may hold one of
+    /// them damaged too.
+    fn found_bad(&mut self, me: &str, positions: impl IntoIterator<Item = u64>) {
+        for position in positions {
+            self.bad.entry(me.to_string()).or_default().insert(position);
+            let holders: Vec<&String> = self
+                .bad
+                .iter()
+                .filter(|(_, bad)| bad.contains(&position))
+                .map(|(node, _)| node)
+                .collect();
+            assert_always!(
+                holders.len() <= 1,
+                "helix: no position is damaged on two nodes at once",
+                { "position" => position, "nodes" => format!("{holders:?}") }
+            );
+        }
+    }
+
+    /// Node `me` holds `position` intact again: durable at `version`.
+    fn repaired(&mut self, me: &str, position: u64, version: u64) {
+        if let Some(bad) = self.bad.get_mut(me) {
+            bad.remove(&position);
+        }
+        self.read
+            .entry(me.to_string())
+            .or_default()
+            .insert(position, version);
+    }
+}
+
+/// A node of the shard.
+pub struct HelixNode;
+
+/// What a node knows of its damage dies with its boot: a put the kill cut
+/// short may have landed whole, so a node that is down claims nothing, and
+/// no node lists it as whole until it opens its copy again.
+struct Forget {
+    cluster: Cluster,
+    me: String,
+}
+
+impl Drop for Forget {
+    fn drop(&mut self) {
+        self.cluster.with(|state| {
+            state.bad.remove(&self.me);
+            // Nor does the node hold a known copy until it opens again: a
+            // wipe may take it, and another node that lists it as whole
+            // would tell the engine the copy is back.
+            state.whole.remove(&self.me);
+            state.listed.remove(&self.me);
+            state.seen.remove(&self.me);
+        });
+    }
+}
+
+/// Why one opening of the journal ended.
+enum Ended {
+    /// An I/O error: open the journal again.
+    Io,
+}
+
+impl From<std::io::Error> for Ended {
+    fn from(_: std::io::Error) -> Self {
+        Self::Io
+    }
+}
+
+impl From<OpenError> for Ended {
+    fn from(_: OpenError) -> Self {
+        Self::Io
+    }
+}
+
+impl From<moonpool_journal::CommitError> for Ended {
+    fn from(_: moonpool_journal::CommitError) -> Self {
+        Self::Io
+    }
+}
+
+/// Declare the shard with the nodes whole now: `me` added or taken out.
+/// A node that adds itself notes what its copy shows lost at that moment:
+/// the damage the code lists, which the engine never judged.
+fn declare(provider: &SimStorageProvider, cluster: &Cluster, me: &str, whole: bool) {
+    let listed = whole.then(|| {
+        provider
+            .record_damage()
+            .map_or_else(|_| Lost::default(), |damage| Lost::of(&damage))
+    });
+    let members = cluster.with(|state| {
+        if let Some(lost) = listed {
+            state.whole.insert(me.to_string());
+            state.listed.insert(me.to_string(), lost);
+        } else {
+            state.whole.remove(me);
+            state.listed.remove(me);
+        }
+        state.whole.clone()
+    });
+    shard!(SHARD, keep = Keep::Majority, members = members);
+}
+
+/// Open the journal, or rebuild it from the truth when there is none or
+/// the open refuses it: a node that lost its copy fetches it again.
+async fn open(ctx: &SimContext, cluster: &Cluster) -> Result<Journal<SimStorageProvider>, Ended> {
+    let me = ctx.my_ip().to_string();
+    let provider = ctx.storage().clone();
+    match Journal::open(provider.clone(), DIR, ID, config()).await {
+        Ok(Some((journal, recovery))) => {
+            let corrupt: Vec<u64> = recovery.corrupt.iter().map(|(p, _)| *p).collect();
+            cluster.with(|state| {
+                // What the node knew died with its boot: a put the crash
+                // cut short may have landed whole. It knows again what
+                // this open finds, and what its next reads find.
+                state.bad.remove(&me);
+                state.found_bad(&me, corrupt);
+            });
+            declare(&provider, cluster, &me, true);
+            Ok(journal)
+        }
+        Ok(None) => {
+            // No journal: the first boot, or a wipe took the copy.
+            let wiped = cluster.with(|state| state.held.contains(&me));
+            rebuild(ctx, cluster, wiped).await
+        }
+        Err(OpenError::Io(error)) => Err(error.into()),
+        Err(error) if error.is_evidence() => {
+            assert_reachable!("helix: a node refused its copy and rebuilt it");
+            rebuild(ctx, cluster, true).await
+        }
+        Err(error) => {
+            assert_always!(false, "helix: an open recovers or refuses on evidence", {
+                "error" => error
+            });
+            Err(Ended::Io)
+        }
+    }
+}
+
+/// Write the whole copy again from the truth. While it does, the node is
+/// out of the members and every position counts as damaged on it.
+async fn rebuild(
+    ctx: &SimContext,
+    cluster: &Cluster,
+    lost: bool,
+) -> Result<Journal<SimStorageProvider>, Ended> {
+    let me = ctx.my_ip().to_string();
+    let provider = ctx.storage().clone();
+    declare(&provider, cluster, &me, false);
+    if lost {
+        cluster.with(|state| state.found_bad(&me, 0..POSITIONS));
+    }
+    if provider.exists(DIR).await? {
+        for name in provider.list_dir(DIR).await? {
+            provider.delete(&format!("{DIR}/{name}")).await?;
+        }
+    }
+    let mut journal = Journal::create(provider.clone(), DIR, ID, config(), b"").await?;
+    let truth = cluster.with(|state| state.truth.clone());
+    let mut batch = Batch::new();
+    for position in 0..POSITIONS {
+        let version = truth.get(&position).copied().unwrap_or(0);
+        batch.put(
+            position,
+            id_of(position, version),
+            payload_of(position, version),
+        );
+    }
+    journal.commit(batch).await?;
+    cluster.with(|state| {
+        for position in 0..POSITIONS {
+            let version = truth.get(&position).copied().unwrap_or(0);
+            state.repaired(&me, position, version);
+        }
+        state.held.insert(me.clone());
+    });
+    declare(&provider, cluster, &me, true);
+    Ok(journal)
+}
+
+/// One turn: read every position, then put again what is damaged,
+/// missing or behind the truth.
+async fn turn(
+    ctx: &SimContext,
+    journal: &mut Journal<SimStorageProvider>,
+    cluster: &Cluster,
+) -> Result<(), Ended> {
+    let me = ctx.my_ip().to_string();
+    let truth = cluster.with(|state| state.truth.clone());
+    let replay = journal.replay(..).await?;
+    let mut held: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut damaged = Vec::new();
+    for (position, read) in replay {
+        match read {
+            Ok(entry) => {
+                let version = u64::from_le_bytes(entry.id[8..16].try_into().expect("8 bytes"));
+                assert_always!(
+                    entry.id == id_of(position, version)
+                        && entry.payload == payload_of(position, version),
+                    "helix: a position reads a version written there, whole",
+                    { "position" => position }
+                );
+                held.insert(position, version);
+            }
+            Err(ReadError::Damaged { .. }) => damaged.push(position),
+            Err(ReadError::Io { .. } | ReadError::Empty { .. }) => {}
+        }
+    }
+    if !damaged.is_empty() {
+        assert_reachable!("helix: a node found a damaged position");
+    }
+    cluster.with(|state| state.found_bad(&me, damaged.iter().copied()));
+    let mut batch = Batch::new();
+    let mut puts = Vec::new();
+    for position in 0..POSITIONS {
+        let want = truth.get(&position).copied().unwrap_or(0);
+        if held.get(&position) != Some(&want) {
+            batch.put(position, id_of(position, want), payload_of(position, want));
+            puts.push((position, want));
+        }
+    }
+    if !puts.is_empty() {
+        journal.commit(batch).await?;
+    }
+    cluster.with(|state| {
+        // A position that reads whole is not damaged any more, whatever
+        // healed it: a put, an open that wrote its hint back, a scrub.
+        for (position, version) in held {
+            if let Some(bad) = state.bad.get_mut(&me) {
+                bad.remove(&position);
+            }
+            state
+                .read
+                .entry(me.clone())
+                .or_default()
+                .insert(position, version);
+        }
+        for (position, version) in puts {
+            state.repaired(&me, position, version);
+        }
+    });
+    // Now and then: find damage before a read does, and drop dead records.
+    match ctx.random().random_range(0..8) {
+        0 => {
+            let scrub = journal
+                .scrub(ctx.random().random_range(4096..262_144))
+                .await
+                .map_err(|_| Ended::Io)?;
+            let found: Vec<u64> = scrub.damaged.iter().map(|(p, _)| *p).collect();
+            cluster.with(|state| state.found_bad(&me, found));
+        }
+        1 if journal.pairs().len() > 3 => {
+            journal
+                .merge(ctx.random().random_range(4096..262_144))
+                .await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl Process for HelixNode {
+    fn name(&self) -> &'static str {
+        "helix_node"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        let cluster = Cluster::shared(ctx.state());
+        let _forget = Forget {
+            cluster: cluster.clone(),
+            me: ctx.my_ip().to_string(),
+        };
+        loop {
+            let life = async {
+                let mut journal = open(ctx, &cluster).await?;
+                loop {
+                    turn(ctx, &mut journal, &cluster).await?;
+                    let pause = Duration::from_millis(ctx.random().random_range(20..120));
+                    let _ = ctx.time().sleep(pause).await;
+                }
+            };
+            let ended: Option<Result<(), Ended>> = unless_shutdown(ctx, life).await;
+            match ended {
+                None => return Ok(()),
+                // An I/O error poisons the journal: open it again.
+                Some(Err(Ended::Io) | Ok(())) => {
+                    let _ = ctx.time().sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    }
+}
+
+/// Writes new versions of the positions while the faults run, then waits
+/// for the nodes to heal, and checks that they did.
+pub struct HelixWorkload;
+
+#[async_trait]
+impl Workload for HelixWorkload {
+    fn name(&self) -> &'static str {
+        "helix_client"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        let cluster = Cluster::shared(ctx.state());
+        let mut elapsed = Duration::ZERO;
+        while elapsed < CHAOS {
+            let pause = Duration::from_millis(ctx.random().random_range(50..400));
+            let _ = ctx.time().sleep(pause).await;
+            elapsed += pause;
+            let position = ctx.random().random_range(0..POSITIONS);
+            cluster.with(|state| *state.truth.entry(position).or_insert(0) += 1);
+        }
+        let _ = ctx.time().sleep(RUN_FOR.saturating_sub(CHAOS)).await;
+        Ok(())
+    }
+
+    async fn check(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        let cluster = Cluster::shared(ctx.state());
+        let nodes = ctx.topology().ips_in_group("helix_node");
+        // Every node reads every position at the truth's version, with
+        // nothing left damaged: the faults stopped ten seconds ago.
+        let (behind, reached) = cluster.with(|state| {
+            let mut behind = Vec::new();
+            for node in &nodes {
+                let bad = state.bad.get(node).cloned().unwrap_or_default();
+                for position in 0..POSITIONS {
+                    let want = state.truth.get(&position).copied().unwrap_or(0);
+                    let read = state.read.get(node).and_then(|read| read.get(&position));
+                    if bad.contains(&position) || read != Some(&want) {
+                        behind.push(format!("{node} {position}: want {want}, read {read:?}"));
+                    }
+                }
+            }
+            (behind, state.reached)
+        });
+        assert_always!(
+            behind.is_empty(),
+            "helix: after the faults, every node reads each last version",
+            { "behind" => format!("{behind:?}") }
+        );
+        assert_sometimes!(reached, "helix: a seed reached the helical damage");
+        Ok(())
+    }
+}
+
+/// Rot aimed by the records the nodes declared, and a watch on what the
+/// simulator counts, for the helix and its turn.
+pub struct HelixStrike;
+
+impl HelixStrike {
+    /// Look at what the disks show now, in records.
+    fn watch(ctx: &FaultContext, nodes: &[String]) -> SimulationResult<()> {
+        let cluster = Cluster::shared(ctx.state());
+        let mut damaged: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        let mut every_node = true;
+        let mut whole_lost = false;
+        // The rule holds over the members: a node out of them (it rebuilds,
+        // or it is down) may show any damage.
+        let members = cluster.with(|state| state.whole.clone());
+        let mut now: BTreeMap<&String, Lost> = BTreeMap::new();
+        for node in nodes {
+            let damage = ctx.record_damage(node)?;
+            whole_lost |= damage.costs_copy_of(SHARD);
+            let lost = Lost::of(&damage);
+            every_node &= !lost.ids.is_empty();
+            for id in &lost.ids {
+                damaged.entry(*id).or_default().push(node.clone());
+            }
+            if members.contains(node) {
+                now.insert(node, lost);
+            }
+        }
+        // A member's loss that is new since the last watch, and that it did
+        // not hold when it listed itself, is a fault the engine admitted on
+        // a member: no other member may hold that record lost. A node that
+        // lists itself with damage brings it in by the code's own act (the
+        // engine counts it so, and judges every later fault with it).
+        let before: BTreeMap<String, Lost> = cluster.with(|state| {
+            state.seen.retain(|node, _| members.contains(node));
+            members
+                .iter()
+                .map(|node| {
+                    let before = state
+                        .listed
+                        .remove(node)
+                        .or_else(|| state.seen.get(node).cloned())
+                        .unwrap_or_default();
+                    (node.clone(), before)
+                })
+                .collect()
+        });
+        for (node, lost) in &now {
+            let before = before.get(*node).cloned().unwrap_or_default();
+            let fresh: Vec<u64> = lost
+                .ids
+                .iter()
+                .copied()
+                .filter(|id| !before.holds(*id))
+                .collect();
+            let clash = |holds: &dyn Fn(&Lost) -> bool| -> Vec<&String> {
+                now.iter()
+                    .filter(|(other, lost)| *other != node && holds(lost))
+                    .map(|(other, _)| *other)
+                    .collect()
+            };
+            for id in fresh {
+                let others = clash(&|other| other.holds(id));
+                assert_always!(
+                    others.is_empty(),
+                    "helix: the engine never damages a record on two nodes",
+                    { "id" => id, "nodes" => format!("{node} new, {others:?}") }
+                );
+            }
+            if lost.whole && !before.whole {
+                let others = clash(&|other| !other.is_empty());
+                assert_always!(
+                    others.is_empty(),
+                    "helix: the engine never damages a record on two nodes",
+                    { "whole" => (*node).clone(), "nodes" => format!("{others:?}") }
+                );
+            }
+        }
+        cluster.with(|state| {
+            for (node, lost) in now {
+                state.seen.insert(node.clone(), lost);
+            }
+        });
+        cluster.with(|state| {
+            for (id, on) in &damaged {
+                let Some(node) = on.first() else { continue };
+                match state.damaged_on.get(id) {
+                    Some(before) if before != node && state.cleared.contains(id) => {
+                        assert_reachable!(
+                            "helix turns: a repaired record is damaged on another node"
+                        );
+                        state.cleared.remove(id);
+                    }
+                    _ => {}
+                }
+                state.damaged_on.insert(*id, node.clone());
+            }
+            for id in state.damaged_on.keys().copied().collect::<Vec<_>>() {
+                if !damaged.contains_key(&id) {
+                    state.cleared.insert(id);
+                }
+            }
+            let share = damaged.len() * 2 >= usize::try_from(POSITIONS).expect("small");
+            if every_node && share && !whole_lost && !nodes.is_empty() {
+                if !state.reached {
+                    assert_reachable!(
+                        "helical damage: a damaged record on every node, half damaged"
+                    );
+                }
+                state.reached = true;
+            }
+        });
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl FaultInjector for HelixStrike {
+    fn name(&self) -> &'static str {
+        "helix_strike"
+    }
+
+    async fn inject(&mut self, ctx: &FaultContext) -> SimulationResult<()> {
+        let nodes = ctx.process_ips();
+        while !ctx.chaos_shutdown().is_cancelled() {
+            let wait = Duration::from_millis(ctx.random().random_range(20..200));
+            let _ = ctx.time().sleep(wait).await;
+            Self::watch(ctx, &nodes)?;
+            let Some(node) = nodes.get(ctx.random().random_range(0..nodes.len().max(1))) else {
+                continue;
+            };
+            if ctx.is_dead(node) {
+                continue;
+            }
+            let held: Vec<RecordCopy> = ctx
+                .record_copies(node)?
+                .into_iter()
+                .filter(|copy| copy.shard == SHARD)
+                .collect();
+            if held.is_empty() {
+                continue;
+            }
+            let copy = &held[ctx.random().random_range(0..held.len())];
+            let (path, bytes) = &copy.locations[ctx.random().random_range(0..copy.locations.len())];
+            let at = ctx.random().random_range(bytes.clone());
+            // The engine refuses the rot when the record, or the copy, may
+            // not be lost now; bytes past the durable end are not there.
+            let _ = ctx.corrupt_bytes(node, path, at..at + 1);
+        }
+        // The last look, as the faults stop.
+        Self::watch(ctx, &nodes)
+    }
+}

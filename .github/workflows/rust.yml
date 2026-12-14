@@ -346,6 +346,7 @@ jobs:
           - topology
           - operator
           - journal
+          - helix
           - transfer
           - rpc-foundations
           - rpc-delivery
