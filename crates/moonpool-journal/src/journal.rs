@@ -195,7 +195,7 @@ pub struct Recovery {
     pub torn: bool,
     /// Hint records rebuilt from their intact entries.
     pub rebuilt: u32,
-    /// The last batch's hint records were rebuilt and written back.
+    /// Rebuilt hint records of the tail batches were written back.
     pub hints_rewritten: bool,
     /// A metainfo copy was rewritten from its twin.
     pub meta_repaired: bool,
@@ -405,12 +405,12 @@ async fn scan_pairs<F: LocalStorageFile>(
     Ok((keydir, last))
 }
 
-/// Hint blocks to write back: the pair, the offset in its hint file, the
-/// bytes.
-type Rewrite = (u64, (u64, Vec<u8>, Vec<Resolved>));
+/// Hint blocks to write back: the pair, and per batch the offset in its
+/// hint file, the bytes and the writes they name.
+type Rewrite = (u64, Vec<(u64, Vec<u8>, Vec<Resolved>)>);
 
 /// After the scan: the last batch, the header of the new pair that fences
-/// the last one, and the tail batch's rebuilt hints to write back.
+/// the last one, and the rebuilt hints of its tail batches to write back.
 fn next_pair(
     id: JournalId,
     first_file: u64,
@@ -427,7 +427,7 @@ fn next_pair(
                 prev_data_end: found.data_end,
                 prev_hint_end: found.hint_end,
             },
-            found.rewrite.map(|rewrite| (number, rewrite)),
+            Some((number, found.rewrite)),
         ),
         None => (
             0,
@@ -740,14 +740,16 @@ impl<P: LocalStorageProvider> Journal<P> {
             merge_at: None,
         };
 
-        // The last batch kept with rebuilt hints: write them back before
-        // the fence makes the batch part of a sealed pair.
-        if let Some((number, (at, bytes, writes))) = rewrite {
-            journal.declare_rewrite(number, &writes, at + u64_of(bytes.len()));
-            let mut buf = block_buf(bytes.len());
-            buf.as_mut_slice().copy_from_slice(&bytes);
-            write_blocks_durable(&journal.pairs[&number].hint, at / BLOCK_U64, buf).await?;
-            recovery.hints_rewritten = true;
+        // The tail batches kept with rebuilt hints: write them back before
+        // the fence makes them part of a sealed pair.
+        if let Some((number, batches)) = rewrite {
+            for (at, bytes, writes) in batches {
+                journal.declare_rewrite(number, &writes, at + u64_of(bytes.len()));
+                let mut buf = block_buf(bytes.len());
+                buf.as_mut_slice().copy_from_slice(&bytes);
+                write_blocks_durable(&journal.pairs[&number].hint, at / BLOCK_U64, buf).await?;
+                recovery.hints_rewritten = true;
+            }
         }
 
         journal.start_pair(&fence_header).await?;

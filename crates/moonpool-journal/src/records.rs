@@ -54,7 +54,9 @@ pub(crate) fn declare_hints(
     }
     let last = writes.len().saturating_sub(1);
     for (index, write) in writes.iter().enumerate() {
-        if write.ident.kind != Kind::Put || !live(write) {
+        // A damaged write keeps the hint record it had: nothing new holds
+        // it.
+        if write.ident.kind != Kind::Put || write.damaged || !live(write) {
             continue;
         }
         let stop = if index == last {

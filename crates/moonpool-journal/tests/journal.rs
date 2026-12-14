@@ -1622,6 +1622,38 @@ fn a_damaged_entry_the_cursor_passed_is_reported_by_every_call_and_pins_nothing(
 }
 
 #[test]
+fn an_open_writes_back_rebuilt_hints_next_to_a_damaged_entry() {
+    runtime().block_on(async {
+        let mut sim = sim(74);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100), (3, 1, 100)]).await;
+        let ((hint, hint_at), _) = spots(&journal, 1);
+        let (_, (entry, entry_at)) = spots(&journal, 2);
+        drop(journal);
+        flip(&mut sim, hint, hint_at).await;
+        flip(&mut sim, entry, entry_at).await;
+        // The hint of 1 is rebuilt from its entry and written back, though
+        // the entry of 2 in the same batch is damaged: a merge walks the
+        // hint file to find what is live.
+        let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(recovery.rebuilt, 1, "{recovery:?}");
+        assert!(recovery.hints_rewritten, "{recovery:?}");
+        assert_eq!(recovery.corrupt, vec![(2, id_of(2))]);
+        drop(journal);
+        // The hint of 2 is kept as it was, valid: the next open rebuilds
+        // nothing, and the read of 2 still finds its damage.
+        let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(recovery.rebuilt, 0, "{recovery:?}");
+        assert!(matches!(journal.state(1), State::Live { .. }));
+        let (_, bytes) = read(&mut sim, journal, 2).await;
+        assert!(
+            matches!(bytes, Err(ReadError::Damaged { position: 2, .. })),
+            "{bytes:?}"
+        );
+    });
+}
+
+#[test]
 fn a_scrub_leaves_the_hints_of_an_unwitnessed_last_batch_to_the_next_open() {
     runtime().block_on(async {
         let mut sim = sim(48);
