@@ -483,7 +483,7 @@ fn recovery(args: &Args, report: &mut String) -> Result<()> {
                 let built = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()?
-                    .block_on(build(dir.clone(), config, args.recovery_mib));
+                    .block_on(build(dir.clone(), config.clone(), args.recovery_mib));
                 if let Err(error) = built {
                     if io == Io::Direct {
                         writeln!(
@@ -502,11 +502,15 @@ fn recovery(args: &Args, report: &mut String) -> Result<()> {
                     Backend::Tokio => tokio::runtime::Builder::new_multi_thread()
                         .enable_all()
                         .build()?
-                        .block_on(reopen(TokioStorageProvider::new(), dir.clone(), config))?,
+                        .block_on(reopen(
+                            TokioStorageProvider::new(),
+                            dir.clone(),
+                            config.clone(),
+                        ))?,
                     Backend::Compio => compio::runtime::Runtime::new()?.block_on(reopen(
                         CompioStorageProvider::new(),
                         dir.clone(),
-                        config,
+                        config.clone(),
                     ))?,
                 };
                 opens.push(open);
