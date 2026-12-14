@@ -20,9 +20,10 @@ use moonpool_sim_examples::helix::{CHAOS, HelixNode, HelixStrike, HelixWorkload}
 use moonpool_sim_examples::support::{finish_or_exit_on_failure, finish_or_exit_unless_reached};
 
 /// The least share of seeds, in percent, that must reach the helix.
-/// Measured: 12% of 200 seeds (2026-12-14). On the 100 seeds of a pull
-/// request, fewer than 4 reach it about once in 500 runs.
-const FLOOR_PERCENT: u64 = 4;
+/// Measured: 37% of 200 seeds (2026-12-14, a strike every 5 to 50 ms). On
+/// the 100 seeds of a pull request, fewer than 15 reach it about once in
+/// 500,000 runs.
+const FLOOR_PERCENT: u64 = 15;
 
 /// What the run must reach, unless it replays one seed.
 const MUST_REACH: [&str; 4] = [
