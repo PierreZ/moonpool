@@ -121,6 +121,7 @@ impl Args {
             } else {
                 self.grow_kib.saturating_mul(1024)
             },
+            shard: None,
         }
     }
 

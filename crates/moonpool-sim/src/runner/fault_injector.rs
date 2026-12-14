@@ -257,6 +257,27 @@ impl FaultContext {
             .map_err(|error| std::io::Error::from(error).into())
     }
 
+    /// The copy of each record on `ip`'s disk
+    /// ([`SimWorld::record_copies`](crate::SimWorld::record_copies)): to aim
+    /// damage at one record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if IP parsing fails.
+    pub fn record_copies(&self, ip: &str) -> SimulationResult<Vec<crate::storage::RecordCopy>> {
+        Ok(self.sim.record_copies(parse_ip(ip)?))
+    }
+
+    /// The damage `ip`'s disk shows, counted in records
+    /// ([`SimWorld::record_damage`](crate::SimWorld::record_damage)).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if IP parsing fails.
+    pub fn record_damage(&self, ip: &str) -> SimulationResult<crate::storage::RecordDamage> {
+        Ok(self.sim.record_damage(parse_ip(ip)?))
+    }
+
     /// Make reads and/or writes touching `sectors` of the file at `path` on
     /// `ip`'s disk fail with an I/O error, until
     /// [`clear_file_eio`](Self::clear_file_eio). Other processes' files at

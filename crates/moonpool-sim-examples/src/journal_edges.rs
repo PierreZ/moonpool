@@ -564,7 +564,8 @@ pub(crate) async fn at_boot(ctx: &SimContext, edges: &Edges, dir: &str, id: Jour
     if edges.has(Edge::OpenOtherId) && ctx.random().random_bool(0.3) {
         let held = provider.exists(&meta).await.unwrap_or(false);
         let other = JournalId(id.0 ^ 1);
-        let answer = moonpool_journal::Journal::open(provider.clone(), dir, other, config).await;
+        let answer =
+            moonpool_journal::Journal::open(provider.clone(), dir, other, config.clone()).await;
         assert_always!(
             !matches!(answer, Ok(Some(_))),
             "an open under another journal's id never opens its files"

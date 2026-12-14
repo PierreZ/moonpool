@@ -21,6 +21,7 @@ use crate::meta::{META_NAME, MetaFile, remove_leftover};
 use crate::pair::{
     self, DATA_COPY, HINT_COPY, HINT_PROB, Pair, data_name, hint_name, open_file, parse_name,
 };
+use crate::records;
 use crate::recover::{Context, Fence, FileScan, Resolved, scan};
 use crate::runs::{Run, Want, plan, read_run};
 use crate::{CommitError, Durable, OpenError, ReadError};
@@ -38,7 +39,7 @@ pub use scrub::{Scrub, ScrubError};
 pub struct JournalId(pub u128);
 
 /// How a journal writes its files.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JournalConfig {
     /// The size at which the active data file rolls to a new pair:
     /// bitcask's `max_file_size`. A batch never splits across pairs, so a
@@ -56,6 +57,14 @@ pub struct JournalConfig {
     /// of [`BLOCK`], at least four blocks (below that every write appends).
     /// Default: 256 KiB.
     pub grow_step: u64,
+    /// The shard the journal is one copy of, as the program names it with
+    /// `moonpool_buggify::shard!`: each put is then declared as a record of
+    /// that shard, its position the record's identifier (see
+    /// `moonpool_buggify::record!`), so the simulator may damage one
+    /// position on one machine and the same position nowhere else. `None`
+    /// (the default) declares nothing: damage anywhere in the journal
+    /// costs the whole copy. Inert outside a simulation.
+    pub shard: Option<String>,
 }
 
 impl JournalConfig {
@@ -81,7 +90,47 @@ impl Default for JournalConfig {
             max_file_size: 64 << 20,
             direct_io: DirectIo::Disabled,
             grow_step: 256 << 10,
+            shard: None,
         }
+    }
+}
+
+/// The identity of the write at `index` of batch `number` of `count`
+/// writes, its payload, and the CRC a merge carries over.
+fn identify(write: &Write, index: usize, count: u16, number: u64) -> (Ident, &[u8], Option<u32>) {
+    let index_u16 = u16::try_from(index).expect("bounded");
+    match write {
+        Write::Put {
+            position,
+            id,
+            payload,
+            carried_crc,
+        } => (
+            Ident {
+                kind: Kind::Put,
+                index: index_u16,
+                count,
+                len: u32::try_from(payload.len()).expect("checked"),
+                batch: number,
+                position: *position,
+                id: *id,
+            },
+            payload.as_slice(),
+            *carried_crc,
+        ),
+        Write::Clear { start, last } => (
+            Ident {
+                kind: Kind::Clear,
+                index: index_u16,
+                count,
+                len: 0,
+                batch: number,
+                position: *start,
+                id: Ident::clear_id(*last),
+            },
+            &[][..],
+            None,
+        ),
     }
 }
 
@@ -191,6 +240,11 @@ struct Located {
 }
 
 impl Located {
+    /// Whether this is where `write`, read from pair `file`, lives.
+    fn holds(&self, file: u64, write: &Resolved) -> bool {
+        self.file == file && self.hint_at == write.hint_at && self.offset == write.offset
+    }
+
     /// The entry this write expects in its data file.
     fn want(&self) -> Want {
         Want {
@@ -353,7 +407,7 @@ async fn scan_pairs<F: LocalStorageFile>(
 
 /// Hint blocks to write back: the pair, the offset in its hint file, the
 /// bytes.
-type Rewrite = (u64, (u64, Vec<u8>));
+type Rewrite = (u64, (u64, Vec<u8>, Vec<Resolved>));
 
 /// After the scan: the last batch, the header of the new pair that fences
 /// the last one, and the tail batch's rebuilt hints to write back.
@@ -688,7 +742,13 @@ impl<P: LocalStorageProvider> Journal<P> {
 
         // The last batch kept with rebuilt hints: write them back before
         // the fence makes the batch part of a sealed pair.
-        if let Some((number, (at, bytes))) = rewrite {
+        if let Some((number, (at, bytes, writes))) = rewrite {
+            if let Some(shard) = &journal.config.shard {
+                let path = format!("{}/{}", journal.dir, hint_name(number));
+                records::declare_hints(shard, &path, &writes, at + u64_of(bytes.len()), |w| {
+                    journal.is_live(number, w)
+                });
+            }
             let mut buf = block_buf(bytes.len());
             buf.as_mut_slice().copy_from_slice(&bytes);
             write_blocks_durable(&journal.pairs[&number].hint, at / BLOCK_U64, buf).await?;
@@ -898,6 +958,15 @@ impl<P: LocalStorageProvider> Journal<P> {
             .slots
             .iter()
             .map(|(&position, at)| (position, state_of(at)))
+    }
+
+    /// Whether `write`, read from pair `file`, is the copy of its position
+    /// the journal reads.
+    fn is_live(&self, file: u64, write: &Resolved) -> bool {
+        self.keydir
+            .slots
+            .get(&write.ident.position)
+            .is_some_and(|at| at.holds(file, write))
     }
 
     /// Where `position`'s hint record and entry live: for diagnostics, and
@@ -1237,40 +1306,7 @@ impl<P: LocalStorageProvider> Journal<P> {
         let mut located = Vec::with_capacity(writes.len());
         let mut at = 0_usize;
         for (index, write) in writes.iter().enumerate() {
-            let index_u16 = u16::try_from(index).expect("bounded");
-            let (ident, payload, carried) = match write {
-                Write::Put {
-                    position,
-                    id,
-                    payload,
-                    carried_crc,
-                } => (
-                    Ident {
-                        kind: Kind::Put,
-                        index: index_u16,
-                        count,
-                        len: u32::try_from(payload.len()).expect("checked"),
-                        batch: number,
-                        position: *position,
-                        id: *id,
-                    },
-                    payload.as_slice(),
-                    *carried_crc,
-                ),
-                Write::Clear { start, last } => (
-                    Ident {
-                        kind: Kind::Clear,
-                        index: index_u16,
-                        count,
-                        len: 0,
-                        batch: number,
-                        position: *start,
-                        id: Ident::clear_id(*last),
-                    },
-                    &[][..],
-                    None,
-                ),
-            };
+            let (ident, payload, carried) = identify(write, index, count, number);
             let entry_crc = self.encode_entry(
                 &ident,
                 payload,
@@ -1308,6 +1344,16 @@ impl<P: LocalStorageProvider> Journal<P> {
             (self.hint_end, self.hint_end + hint_blocks * BLOCK_U64),
         )
         .await?;
+        // After the grow: its zeros cover the same bytes and would land the
+        // declarations on themselves.
+        self.declare_batch(
+            active,
+            &located,
+            (
+                self.data_end + align_up(entries_len, BLOCK_U64),
+                self.hint_end + hint_blocks * BLOCK_U64,
+            ),
+        );
         let pair = &self.pairs[&active];
         write_blocks_durable(&pair.data, self.data_end / BLOCK_U64, entries).await?;
         // The entries are durable and no hint names them yet: a power loss
@@ -1321,6 +1367,43 @@ impl<P: LocalStorageProvider> Journal<P> {
             self.keydir.apply(at);
         }
         Ok(())
+    }
+
+    /// Declare the puts of a batch as records of the journal's shard, when it
+    /// names one ([`crate::records`]): each put's hint record and entry,
+    /// and the padding up to `(data_end, hint_end)` with the last write
+    /// when it is a put.
+    fn declare_batch(&self, file: u64, located: &[Located], (data_end, hint_end): (u64, u64)) {
+        let Some(shard) = &self.config.shard else {
+            return;
+        };
+        if !moonpool_buggify::record::is_active() {
+            return;
+        }
+        let data = format!("{}/{}", self.dir, data_name(file));
+        let hint = format!("{}/{}", self.dir, hint_name(file));
+        let last = located.len().saturating_sub(1);
+        for (index, at) in located.iter().enumerate() {
+            if at.ident.kind != Kind::Put {
+                continue;
+            }
+            let (entry_stop, hint_stop) = if index == last {
+                (data_end, hint_end)
+            } else {
+                (
+                    at.offset + entry_footprint(at.ident.len),
+                    at.hint_at + RECORD_U64,
+                )
+            };
+            records::declare(
+                shard,
+                at.ident.position,
+                &[
+                    (&hint, at.hint_at..hint_stop),
+                    (&data, at.offset..entry_stop),
+                ],
+            );
+        }
     }
 
     /// Grow the active pair's files with zeros, written durable, so that

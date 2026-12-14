@@ -58,6 +58,39 @@ impl SimStorageProvider {
         Ok(())
     }
 
+    /// The copy of each record on this process's disk
+    /// ([`SimWorld::record_copies`](crate::SimWorld::record_copies)).
+    ///
+    /// # Errors
+    ///
+    /// An I/O error if the simulation has shut down.
+    pub fn record_copies(&self) -> io::Result<Vec<super::RecordCopy>> {
+        Ok(self.sim()?.record_copies(self.owner_ip))
+    }
+
+    /// The record whose key is on the byte at `offset` of this process's
+    /// file at `path` ([`SimWorld::record_at`](crate::SimWorld::record_at)).
+    ///
+    /// # Errors
+    ///
+    /// An I/O error if the simulation has shut down or the file is not
+    /// there.
+    pub fn record_at(&self, path: &str, offset: u64) -> io::Result<Option<(String, u64)>> {
+        self.sim()?
+            .record_at(self.owner_ip, path, offset)
+            .map_err(io::Error::from)
+    }
+
+    /// The damage this process's disk shows, in records
+    /// ([`SimWorld::record_damage`](crate::SimWorld::record_damage)).
+    ///
+    /// # Errors
+    ///
+    /// An I/O error if the simulation has shut down.
+    pub fn record_damage(&self) -> io::Result<super::RecordDamage> {
+        Ok(self.sim()?.record_damage(self.owner_ip))
+    }
+
     /// Remove this process's fault focus.
     ///
     /// # Errors

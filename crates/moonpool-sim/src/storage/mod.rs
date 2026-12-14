@@ -92,6 +92,9 @@ mod keys_model_tests;
 /// Storage provider implementation
 pub mod provider;
 
+/// What a disk shows for the records of its program.
+pub mod records;
+
 /// Deterministic storage engine and targeted event types.
 pub mod sim;
 
@@ -125,6 +128,8 @@ pub use faults::{
     StorageFaultKind, StorageFaultRecord,
 };
 pub use image::{FileImage, SectorBitSet};
+
+pub use records::{RecordCopy, RecordDamage};
 
 // Re-export provider
 pub use provider::SimStorageProvider;

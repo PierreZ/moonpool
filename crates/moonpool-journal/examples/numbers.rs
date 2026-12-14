@@ -491,7 +491,7 @@ async fn commits(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()>
     )?;
     writeln!(out, "|---|---|---|---|---|---|---|---|---|")?;
     for shape in &shapes {
-        let (mut journal, _dir, _) = bench.create("commits", shape.config).await?;
+        let (mut journal, _dir, _) = bench.create("commits", shape.config.clone()).await?;
         let payload = vec![0xA5_u8; shape.size];
         let mut histogram = Histogram::<u64>::new_with_bounds(1, 3_600_000_000, 3)?;
         let before = bench.counter.get();
@@ -591,7 +591,8 @@ async fn merges(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> 
         ..JournalConfig::default()
     };
     for dead_tenths in [9_u64, 5, 1] {
-        let (mut journal, dir) = fragmented(bench, config, plan.merge_records, dead_tenths).await?;
+        let (mut journal, dir) =
+            fragmented(bench, config.clone(), plan.merge_records, dead_tenths).await?;
         let pairs = journal.pairs();
         let sealed: Vec<u64> = pairs[..pairs.len() - 1].to_vec();
         let disk_before = dir_bytes(Path::new(&dir))?;
@@ -668,7 +669,7 @@ async fn merge_calls(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result
     };
     let payload = vec![0x3C_u8; RECORD];
     for &keys in &plan.merge_keys {
-        let (mut journal, _dir, _) = bench.create("merge-calls", config).await?;
+        let (mut journal, _dir, _) = bench.create("merge-calls", config.clone()).await?;
         for first in (0..keys).step_by(usize::try_from(BATCH)?) {
             let mut batch = Batch::new();
             for position in first..(first + BATCH).min(keys) {

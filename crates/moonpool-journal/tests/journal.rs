@@ -22,8 +22,14 @@ pub(crate) fn ip() -> IpAddr {
     "10.0.0.1".parse().expect("valid IP")
 }
 
+/// The shard the journal of these tests declares its puts in.
+pub(crate) const SHARD: &str = "journal";
+
 pub(crate) fn config() -> JournalConfig {
-    JournalConfig::small()
+    JournalConfig {
+        shard: Some(SHARD.to_string()),
+        ..JournalConfig::small()
+    }
 }
 
 pub(crate) fn runtime() -> tokio::runtime::Runtime {
@@ -1910,4 +1916,112 @@ where
         tokio::task::yield_now().await;
     }
     handle.await.expect("task panicked")
+}
+
+/// The record whose key is on byte `at` of `path`, as the simulator keeps it.
+fn key_at(sim: &SimWorld, path: &str, at: u64) -> Option<(String, u64)> {
+    sim.record_at(ip(), path, at).expect("the file is there")
+}
+
+/// Every byte of `position`'s hint record and entry carries its key.
+fn assert_keyed(sim: &SimWorld, journal: &J, position: u64) {
+    let layout = journal.layout(position).expect("a live position");
+    let want = Some((SHARD.to_string(), position));
+    for region in [&layout.record, &layout.entry] {
+        for at in [region.bytes.start, region.bytes.end - 1] {
+            assert_eq!(
+                key_at(sim, &region.path, at),
+                want,
+                "{} at {at}",
+                region.path
+            );
+        }
+    }
+}
+
+#[test]
+fn a_commit_declares_each_put_and_gives_the_padding_to_the_last() {
+    runtime().block_on(async {
+        let mut sim = sim(70);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 5000), (3, 1, 10)]).await;
+        for position in 1..=3 {
+            assert_keyed(&sim, &journal, position);
+        }
+        // The rest of the batch's last block, in both files, is the last
+        // put's: every byte the batch wrote has a key.
+        let last = journal.layout(3).expect("live");
+        for region in [&last.record, &last.entry] {
+            let block_end = region.bytes.end.next_multiple_of(4096);
+            assert_eq!(
+                key_at(&sim, &region.path, block_end - 1),
+                Some((SHARD.to_string(), 3)),
+                "{}",
+                region.path
+            );
+        }
+        // A merge copies a live entry forward through a commit: declared
+        // again where it lands.
+        drop(journal);
+        let (journal, _) = reopen(&mut sim).await.expect("reopen");
+        let (journal, merged) = merge(&mut sim, journal, 1 << 20).await;
+        assert!(merged.copied > 0, "{merged:?}");
+        for position in 1..=3 {
+            assert_keyed(&sim, &journal, position);
+        }
+    });
+}
+
+#[test]
+fn a_journal_with_no_shard_declares_nothing() {
+    runtime().block_on(async {
+        let mut sim = sim(71);
+        let journal = run(&mut sim, move |provider| async move {
+            let config = JournalConfig {
+                shard: None,
+                ..config()
+            };
+            Journal::create(provider, DIR, JOURNAL, config, b"born").await
+        })
+        .await
+        .expect("create");
+        let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+        let layout = journal.layout(1).expect("live");
+        assert_eq!(
+            key_at(&sim, &layout.record.path, layout.record.bytes.start),
+            None
+        );
+        assert_eq!(
+            key_at(&sim, &layout.entry.path, layout.entry.bytes.start),
+            None
+        );
+    });
+}
+
+#[test]
+fn the_open_declares_the_hints_it_writes_back() {
+    runtime().block_on(async {
+        let mut sim = sim(72);
+        // The last batch lost its hint block; the open rebuilds the hints
+        // from the entries and writes them back.
+        let journal = last_batch_without_hints(&mut sim, false, false).await;
+        for position in [2, 3] {
+            assert_keyed(&sim, &journal, position);
+        }
+    });
+}
+
+#[test]
+fn a_scrub_declares_the_hint_block_it_repairs() {
+    runtime().block_on(async {
+        let mut sim = sim(73);
+        let journal = five(&mut sim).await;
+        let ((hint, at), _) = spots(&journal, 3);
+        flip(&mut sim, hint, at).await;
+        let (journal, found) = scrub_pass(&mut sim, journal, 0).await;
+        assert_eq!(found.hints_repaired, 1, "{found:?}");
+        for position in 1..=5 {
+            assert_keyed(&sim, &journal, position);
+        }
+    });
 }

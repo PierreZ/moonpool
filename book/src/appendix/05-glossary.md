@@ -58,7 +58,7 @@ Terms are listed alphabetically. Cross-references are in **bold**. Type and macr
 
 **Iteration control** -- `IterationControl::FixedCount(n)` or `UntilCoverageStable { plateau_seeds, max_iterations }` (the default, 10 and 1000).
 
-**Journal** -- `moonpool-journal`: a CLSTORE write-ahead log over `StorageProvider`. Positions in any order, a crash told apart from corruption, damage named by position and `Id`, and `Journal::layout` naming where a position's bytes live, to aim a fault in a test.
+**Journal** -- `moonpool-journal`: a CLSTORE write-ahead log over `StorageProvider`. Positions in any order, a crash told apart from corruption, damage named by position and `Id`, and `Journal::layout` naming where a position's bytes live. With `JournalConfig::shard` it declares each put as a record of that shard (`record!`).
 
 **Keep** -- `moonpool_sim::Keep`, the rule of a **shard**: how many copies each set must keep. `Majority` (`n / 2 + 1`), `AllBut(k)`, `All`, `AtLeast(k)` (capped at the set size).
 

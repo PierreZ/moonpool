@@ -77,7 +77,7 @@ pub(crate) struct FileScan {
     pub rebuilt: u32,
     /// The hint blocks of the tail batch, rebuilt whole: the open writes
     /// them back before it fences the pair.
-    pub rewrite: Option<(u64, Vec<u8>)>,
+    pub rewrite: Option<(u64, Vec<u8>, Vec<Resolved>)>,
 }
 
 /// The facts of the open the scan judges against.
@@ -471,7 +471,11 @@ pub(crate) async fn scan<F: LocalStorageFile>(
         if tail {
             check_tail(data, data_len, &mut writes, context).await?;
             if rebuilt > 0 && writes.iter().all(|write| !write.damaged) {
-                out.rewrite = Some((hint_off, encode_hints(&writes, hint_blocks, context.tag)));
+                out.rewrite = Some((
+                    hint_off,
+                    encode_hints(&writes, hint_blocks, context.tag),
+                    writes.clone(),
+                ));
             }
         }
         out.rebuilt += rebuilt;

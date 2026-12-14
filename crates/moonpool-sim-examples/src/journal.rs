@@ -71,11 +71,11 @@
 //! read a failed commit back from the cache: the simulation had found it,
 //! and the node was changed instead of the journal.)
 //!
-//! # Two disks
+//! # Three disks
 //!
 //! The reporting oracle cannot tell damage the disk made from damage the
 //! journal made: with rot always possible, every report is plausible. So the
-//! binary runs the node on two disks ([`Disk`]):
+//! binary runs the node on three disks ([`Disk`]):
 //!
 //! - [`Disk::Faulty`]: every family but a failed disk, and the strikes. The
 //!   reporting oracle above.
@@ -86,11 +86,20 @@
 //!   damage, so the oracle is strict: every read returns its entry, nothing
 //!   is reported damaged, an open never refuses, and the last batch is never
 //!   dropped.
+//! - [`Disk::Keyed`]: the honest disk's families and the [`KeyStrike`]s,
+//!   which damage bytes picked from the records the journal declared
+//!   (`JournalConfig::shard`). The simulator's count of that damage, in
+//!   records, bounds the journal: no whole copy lost, no refused open, and
+//!   damage reported only on the records it counts.
+//!
+//! The journal declares its puts on every disk: after each commit, on the
+//! honest and keyed disks, the bytes of each put carry the key of its
+//! position.
 //!
 //! The ledger lives in the iteration's [`StateHandle`](moonpool_sim::StateHandle),
 //! so it survives the reboots that the node's memory does not.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -100,11 +109,11 @@ use moonpool_journal::{
     BLOCK, Batch, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, OpenError,
     RECORD_SIZE, Recovery,
 };
-use moonpool_journal::{Layout, Merge, ReadError, Scrub, ScrubError, State};
+use moonpool_journal::{Merge, ReadError, Scrub, ScrubError, State};
 use moonpool_sim::{
-    FaultContext, FaultFocus, FaultInjector, Process, RandomProvider, RebootKind, SimContext,
-    SimStorageProvider, SimulationResult, StorageFault, StorageFaultMask, StorageProvider,
-    TimeProvider, Workload, assert_always, assert_reachable, assert_sometimes,
+    FaultContext, FaultFocus, FaultInjector, Process, RandomProvider, RebootKind, RecordCopy,
+    RecordDamage, SimContext, SimStorageProvider, SimulationResult, StorageFault, StorageFaultMask,
+    StorageProvider, TimeProvider, Workload, assert_always, assert_reachable, assert_sometimes,
 };
 
 use crate::journal_edges::Edges;
@@ -112,6 +121,10 @@ use crate::support::{invalid_state, unless_shutdown};
 
 /// The journal's directory on the node's disk.
 const DIR: &str = "wal";
+
+/// The shard the journal declares its puts in (`JournalConfig::shard`):
+/// the simulator keeps a key on the bytes of each position.
+pub(crate) const SHARD: &str = "journal";
 
 /// The journal's identity.
 const ID: JournalId = JournalId(0x006A_6F75_726E_616C);
@@ -144,7 +157,10 @@ pub(crate) fn u64_of(n: usize) -> u64 {
 /// Pairs that roll every 64 KiB, so a run rolls over many pairs and the
 /// floor deletes them.
 pub(crate) fn config() -> JournalConfig {
-    JournalConfig::small()
+    JournalConfig {
+        shard: Some(SHARD.to_string()),
+        ..JournalConfig::small()
+    }
 }
 
 /// A value at a position.
@@ -275,9 +291,52 @@ impl LastBatch {
 #[derive(Clone)]
 pub(crate) struct Target {
     /// Each put's hint and entry, in the batch's order.
-    pub(crate) puts: Vec<Layout>,
+    pub(crate) puts: Vec<Put>,
     /// The batch holds only puts, so `puts` names every hint of it.
     pub(crate) puts_only: bool,
+}
+
+/// Bytes of one file.
+#[derive(Clone, Debug)]
+pub(crate) struct Spot {
+    pub(crate) path: String,
+    pub(crate) bytes: std::ops::Range<u64>,
+}
+
+/// Where a put lives, as the journal declared it to the simulator: its
+/// hint record and its entry, the two locations of its record.
+#[derive(Clone, Debug)]
+pub(crate) struct Put {
+    pub(crate) record: Spot,
+    pub(crate) entry: Spot,
+}
+
+impl Put {
+    /// The put of a record copy of the journal's shard.
+    fn of(copy: &RecordCopy) -> Option<Self> {
+        let spot = |index: usize| {
+            copy.locations.get(index).map(|(path, bytes)| Spot {
+                path: path.clone(),
+                bytes: bytes.clone(),
+            })
+        };
+        Some(Self {
+            record: spot(0)?,
+            entry: spot(1)?,
+        })
+    }
+}
+
+/// The record copies of the journal's shard on this process's disk, by
+/// position.
+fn copies(ctx: &SimContext) -> BTreeMap<u64, RecordCopy> {
+    ctx.storage()
+        .record_copies()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|copy| copy.shard == SHARD)
+        .map(|copy| (copy.id, copy))
+        .collect()
 }
 
 /// The [`StateHandle`](moonpool_sim::StateHandle) key of the strike's target.
@@ -332,6 +391,8 @@ struct LedgerState {
     rewriting: bool,
     /// Commits so far: each one's version makes its values unique.
     version: u64,
+    /// What the keyed disk may show as damage.
+    allowed: Allowed,
 }
 
 impl LedgerState {
@@ -399,6 +460,11 @@ impl Ledger {
             .expect("ledger lock poisoned: prior task panicked"))
     }
 
+    /// What the keyed disk may show as damage now.
+    pub(crate) fn allowed(&self) -> Allowed {
+        self.with(|state| state.allowed.clone())
+    }
+
     /// The acknowledged positions, floor and metainfo.
     pub(crate) fn view(&self) -> (BTreeMap<u64, Value>, u64, Vec<u8>) {
         self.with(|state| (state.acked.clone(), state.floor, state.meta.clone()))
@@ -427,6 +493,13 @@ pub enum Disk {
     /// Only the families that never change bytes a sync reported durable:
     /// the journal must report no damage on acknowledged data at all.
     Honest,
+    /// The honest disk's families, and the [`KeyStrike`]s, which damage
+    /// bytes picked from the records the journal declared: the keys are
+    /// true. Before each open the node asks the simulator what the disk
+    /// shows, counted in records ([`RecordDamage`]). When no whole copy is
+    /// lost, the open never refuses and the journal reports damage only on
+    /// the positions whose record the disk shows damaged.
+    Keyed,
 }
 
 impl Disk {
@@ -441,12 +514,67 @@ impl Disk {
             // error, which stays until the sector is written again, and the
             // journal counts its blocks as damaged. A write that fails with
             // EIO changes no durable byte, so the honest disk keeps it.
-            Self::Honest => all
+            Self::Honest | Self::Keyed => all
                 .without(StorageFault::Corruption)
                 .without(StorageFault::ReadEio)
                 .without(StorageFault::Misdirect)
                 .without(StorageFault::PhantomWrite),
         }
+    }
+}
+
+impl Disk {
+    /// Whether the journal may report `position` damaged.
+    fn may_damage(self, allowed: &Allowed, position: u64) -> bool {
+        match self {
+            Self::Faulty => true,
+            Self::Honest => false,
+            Self::Keyed => allowed.whole || allowed.positions.contains(&position),
+        }
+    }
+
+    /// Whether an open may refuse on evidence, or a scrub find a double
+    /// fault: the damage costs the whole copy.
+    fn may_refuse(self, allowed: &Allowed) -> bool {
+        match self {
+            Self::Faulty => true,
+            Self::Honest => false,
+            Self::Keyed => allowed.whole,
+        }
+    }
+
+    /// Whether the disk may hide a live position from a hint walk: some
+    /// damage is there.
+    fn may_hide(self, allowed: &Allowed) -> bool {
+        match self {
+            Self::Faulty => true,
+            Self::Honest => false,
+            Self::Keyed => allowed.whole || !allowed.positions.is_empty(),
+        }
+    }
+}
+
+/// On the keyed disk: the damage the simulator showed, counted in records,
+/// at each open since the journal was last rebuilt from the ledger.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Allowed {
+    /// Positions whose record the disk showed damaged.
+    positions: BTreeSet<u64>,
+    /// The disk showed damage that costs the whole copy.
+    whole: bool,
+}
+
+impl Allowed {
+    /// Add what the disk shows now.
+    fn add(&mut self, damage: &RecordDamage) {
+        self.whole |= damage.costs_copy_of(SHARD);
+        self.positions.extend(
+            damage
+                .damaged
+                .iter()
+                .filter(|(shard, _)| shard == SHARD)
+                .map(|(_, id)| *id),
+        );
     }
 }
 
@@ -564,6 +692,16 @@ pub(crate) enum Opened {
 pub(crate) async fn open(ctx: &SimContext, disk: Disk) -> Opened {
     crate::journal_edges::at_boot(ctx, &Edges::shared(ctx), DIR, ID).await;
     let provider = ctx.storage().clone();
+    let ledger = Ledger::shared(ctx.state());
+    if disk == Disk::Keyed {
+        // What the disk shows, counted in records, before the open reads
+        // it: the open may refuse only damage that costs the whole copy,
+        // and report only the records it shows damaged.
+        match provider.record_damage() {
+            Ok(damage) => ledger.with(|state| state.allowed.add(&damage)),
+            Err(error) => return Opened::Ended(Ended::Open(OpenError::Io(error))),
+        }
+    }
     let opened = match Journal::open(provider.clone(), DIR, ID, config()).await {
         Ok(Some(found)) => Ok(found),
         Ok(None) => Journal::create(provider.clone(), DIR, ID, config(), b"")
@@ -575,12 +713,20 @@ pub(crate) async fn open(ctx: &SimContext, disk: Disk) -> Opened {
     // are fair game again.
     let _ = provider.clear_fault_focus();
     match opened {
-        Ok((journal, recovery)) => Opened::Journal(Box::new(journal), recovery),
+        Ok((journal, recovery)) => {
+            if disk == Disk::Keyed {
+                let allowed = ledger.allowed();
+                if !allowed.whole && !allowed.positions.is_empty() {
+                    assert_reachable!("an open on the keyed disk kept the copy past a lost record");
+                }
+            }
+            Opened::Journal(Box::new(journal), recovery)
+        }
         Err(error @ OpenError::Io(_)) => Opened::Ended(Ended::Open(error)),
         Err(error) if error.is_evidence() => {
             assert_always!(
-                disk == Disk::Faulty,
-                "on an honest disk an open never refuses",
+                disk.may_refuse(&ledger.allowed()),
+                "an open refuses only damage that costs the whole copy (on an honest disk, never)",
                 { "error" => error }
             );
             assert_reachable!("an open refused on evidence of damage");
@@ -594,6 +740,64 @@ pub(crate) async fn open(ctx: &SimContext, disk: Disk) -> Opened {
                 "error" => error
             });
             Opened::Ended(Ended::Open(error))
+        }
+    }
+}
+
+/// On a disk that changes no durable byte by itself (honest, keyed), the
+/// keys are where the journal reads: after a commit, the first byte of
+/// each put's hint record and of its entry carries the key of its
+/// position. A write the journal left undeclared takes the key off its
+/// bytes. (Where the journal reads comes from its own diagnostic,
+/// `Journal::layout`: it checks the declarations, it aims nothing.) Where
+/// the disk shows damage the check holds nothing: a failed writeback that
+/// drops new bytes from the cache takes their keys too. The open's rewrite
+/// of rebuilt hints and a scrub's repair have their own tests in
+/// `moonpool-journal`: a failed writeback can leave a hint record the
+/// journal rebuilt only in memory, with no key on its bytes.
+fn check_keys(
+    ctx: &SimContext,
+    journal: &Journal<SimStorageProvider>,
+    disk: Disk,
+    positions: &[u64],
+) {
+    if disk == Disk::Faulty {
+        // A phantom or misdirected write keeps a declared write off its
+        // bytes, and the journal finds out only when it reads them.
+        return;
+    }
+    let provider = ctx.storage();
+    let Ok(damage) = provider.record_damage() else {
+        return;
+    };
+    if damage.costs_copy_of(SHARD) {
+        return;
+    }
+    for &position in positions {
+        if damage.damaged.contains(&(SHARD.to_string(), position)) {
+            continue;
+        }
+        // An earlier put of the batch at the same position, or a clear.
+        let Some(layout) = journal.layout(position) else {
+            continue;
+        };
+        for (what, region) in [("hint", &layout.record), ("entry", &layout.entry)] {
+            let key = provider
+                .record_at(&region.path, region.bytes.start)
+                .ok()
+                .flatten();
+            assert_always!(
+                key.as_ref()
+                    .is_some_and(|(shard, id)| shard == SHARD && *id == position),
+                "a commit puts the key of each put on its bytes",
+                {
+                    "position" => position,
+                    "location" => what,
+                    "path" => region.path.clone(),
+                    "at" => region.bytes.start,
+                    "key" => format!("{key:?}")
+                }
+            );
         }
     }
 }
@@ -623,7 +827,7 @@ async fn run(
                 // A read failed: nothing was written.
                 return Ended::Open(OpenError::Io(error));
             }
-        } else if let Err(error) = step(ctx, &mut journal, ledger, writer).await {
+        } else if let Err(error) = step(ctx, &mut journal, ledger, (writer, disk)).await {
             return Ended::Commit(error);
         }
         let pause = Duration::from_millis(ctx.random().random_range(1..20));
@@ -646,6 +850,7 @@ async fn rebuild(ctx: &SimContext, ledger: &Ledger) -> Result<Journal<SimStorage
     let journal = rebuild_from(ctx, &acked, floor, &meta).await?;
     ledger.with(|state| {
         state.rebuilding = false;
+        state.allowed = Allowed::default();
         state.last = LastBatch {
             witnessed: true,
             before: BTreeMap::new(),
@@ -727,6 +932,7 @@ struct Expected<'a> {
     absent_puts: &'a [(u64, Value)],
     last: &'a LastBatch,
     disk: Disk,
+    allowed: &'a Allowed,
 }
 
 /// What the replay returned, and what the node repairs.
@@ -787,8 +993,8 @@ impl Expected<'_> {
                     // A crash drops a torn batch whole: on a disk that
                     // changes no durable byte, nothing reads as damaged.
                     assert_always!(
-                        self.disk == Disk::Faulty,
-                        "on an honest disk no entry is ever reported damaged",
+                        self.disk.may_damage(self.allowed, position),
+                        "an entry is reported damaged only where the disk may show damage",
                         { "position" => position }
                     );
                     // Write again the value the damaged entry holds, found by
@@ -840,13 +1046,14 @@ async fn reconcile(
     // The open fenced the last batch: a strike now is not the case it aims
     // at.
     Targets::shared(ctx.state()).set(None);
-    let (acked, floor, meta, mut pending, last) = ledger.with(|state| {
+    let (acked, floor, meta, mut pending, last, allowed) = ledger.with(|state| {
         (
             state.acked.clone(),
             state.floor,
             state.meta.clone(),
             state.pending.clone().unwrap_or_default(),
             state.last.on(disk),
+            state.allowed.clone(),
         )
     });
     let absent = pending.known_absent;
@@ -877,8 +1084,8 @@ async fn reconcile(
     };
     for (position, state) in journal.positions() {
         assert_always!(
-            disk == Disk::Faulty || !matches!(state, State::Corrupt { .. }),
-            "on an honest disk no entry is ever reported corrupt",
+            disk.may_damage(&allowed, position) || !matches!(state, State::Corrupt { .. }),
+            "an entry is reported corrupt only where the disk may show damage",
             { "position" => position, "last_batch" => journal.last_batch() }
         );
     }
@@ -892,6 +1099,7 @@ async fn reconcile(
         absent_puts: &absent_puts,
         last: &last,
         disk,
+        allowed: &allowed,
     };
     let Judged {
         mut found,
@@ -1126,8 +1334,8 @@ async fn maintain(
             // Only a damaged hint record, or a hint block the medium failed
             // to read, hides a live position from the walk.
             assert_always!(
-                disk == Disk::Faulty,
-                "on an honest disk a merge's hint walk meets every live position"
+                disk.may_hide(&ledger.allowed()),
+                "a merge's hint walk meets every live position on a disk with no damage"
             );
             assert_reachable!("a merge walked the keydir for a pair its hints did not cover");
         }
@@ -1140,8 +1348,8 @@ async fn maintain(
             }
             Err(ScrubError::DoubleFault { .. }) => {
                 assert_always!(
-                    disk == Disk::Faulty,
-                    "on an honest disk a scrub never finds a double fault"
+                    disk.may_refuse(&ledger.allowed()),
+                    "a scrub finds a double fault only in damage that costs the whole copy"
                 );
                 assert_reachable!("a scrub found a hint record and its entry both damaged");
                 return Ok(Maintained::Rebuild);
@@ -1156,10 +1364,14 @@ async fn maintain(
     if damaged.is_empty() {
         return Ok(Maintained::Kept);
     }
-    assert_always!(
-        disk == Disk::Faulty,
-        "on an honest disk a merge or a scrub never finds damage"
-    );
+    let allowed = ledger.allowed();
+    for (position, _) in &damaged {
+        assert_always!(
+            disk.may_damage(&allowed, *position),
+            "a merge or a scrub finds damage only where the disk may show it",
+            { "position" => *position }
+        );
+    }
     let acked = ledger.with(|state| state.acked.clone());
     let mut rewrite = Vec::new();
     for (position, id) in damaged {
@@ -1211,7 +1423,7 @@ async fn check_live(
     ledger: &Ledger,
     disk: Disk,
 ) -> Result<Vec<(u64, Id)>, Ended> {
-    let acked = ledger.with(|state| state.acked.clone());
+    let (acked, allowed) = ledger.with(|state| (state.acked.clone(), state.allowed.clone()));
     let positions: Vec<u64> = journal.positions().map(|(p, _)| p).collect();
     assert_always!(
         positions.iter().eq(acked.keys()),
@@ -1235,8 +1447,8 @@ async fn check_live(
             ),
             Err(ReadError::Damaged { id, .. }) => {
                 assert_always!(
-                    disk == Disk::Faulty,
-                    "on an honest disk no entry is ever reported damaged",
+                    disk.may_damage(&allowed, position),
+                    "an entry is reported damaged only where the disk may show damage",
                     { "position" => position }
                 );
                 damaged.push((position, id));
@@ -1310,7 +1522,7 @@ async fn step(
     ctx: &SimContext,
     journal: &mut Journal<SimStorageProvider>,
     ledger: &Ledger,
-    writer: Writer,
+    (writer, disk): (Writer, Disk),
 ) -> Result<(), CommitError> {
     let floor = journal.floor();
     let version = ledger.with(|state| {
@@ -1372,11 +1584,14 @@ async fn step(
     if journal.pairs().last().copied() != active {
         assert_reachable!("a commit rolled onto a new file pair");
     }
+    // Where the batch's puts live, as the journal declared them: no
+    // knowledge of the format here.
+    let held = copies(ctx);
     let target = Target {
         puts: pending
             .puts
             .iter()
-            .filter_map(|(position, _)| journal.layout(*position))
+            .filter_map(|(position, _)| held.get(position).and_then(Put::of))
             .collect(),
         // Two puts at one position share one layout, so the hint records no
         // longer follow the puts one for one: the strikes that need that
@@ -1404,6 +1619,8 @@ async fn step(
         }
     }
     let _ = ctx.storage().focus_faults(focus);
+    let puts: Vec<u64> = pending.puts.iter().map(|(position, _)| *position).collect();
+    check_keys(ctx, journal, disk, &puts);
     // Acknowledged: the batch is durable.
     ledger.with(|state| state.ack(pending));
     Targets::shared(ctx.state()).set(Some(target));
@@ -1507,12 +1724,14 @@ impl FaultInjector for JournalStrike {
                 for layout in &target.puts {
                     spots.push((&layout.record.path, layout.record.bytes.start + 20));
                 }
-                spots.push((&first.entry.path, first.entry.bytes.end - 1));
+                let at = ctx.random().random_range(first.entry.bytes.clone());
+                spots.push((&first.entry.path, at));
             } else {
                 let at = ctx.random().random_range(0..target.puts.len());
                 let layout = &target.puts[at];
                 spots.push((&layout.record.path, layout.record.bytes.start + 20));
-                spots.push((&layout.entry.path, layout.entry.bytes.end - 1));
+                let at = ctx.random().random_range(layout.entry.bytes.clone());
+                spots.push((&layout.entry.path, at));
             }
             // A phantom write on this disk may have kept an acknowledged
             // batch off the durable image: then there is nothing to rot.
@@ -1535,6 +1754,83 @@ impl FaultInjector for JournalStrike {
                 assert_reachable!("a strike rotted every hint and the first entry of a batch");
             } else {
                 assert_reachable!("a strike rotted a hint and its entry");
+            }
+            ctx.crash_for(&ip, Duration::from_millis(50))?;
+        }
+        Ok(())
+    }
+}
+
+/// The keyed disk's strikes: damage aimed by the records the journal
+/// declared, never by its format, then a crash.
+///
+/// Each strike picks a record of the journal's shard on the node's disk
+/// and rots one byte of one of its locations (the record alone is lost),
+/// one byte of each of two locations (the whole copy may be lost), or one
+/// byte anywhere in a file that holds records (a byte with no key costs the
+/// whole copy). The node's next open asks the simulator what the disk
+/// shows ([`Disk::Keyed`]) and holds the journal to it.
+pub struct KeyStrike;
+
+#[async_trait]
+impl FaultInjector for KeyStrike {
+    fn name(&self) -> &'static str {
+        "key_strike"
+    }
+
+    async fn inject(&mut self, ctx: &FaultContext) -> SimulationResult<()> {
+        while !ctx.chaos_shutdown().is_cancelled() {
+            let wait = Duration::from_millis(ctx.random().random_range(500..4000));
+            let _ = ctx.time().sleep(wait).await;
+            let Some(ip) = ctx.process_ips().into_iter().next() else {
+                continue;
+            };
+            if ctx.is_dead(&ip) {
+                continue;
+            }
+            let held: Vec<RecordCopy> = ctx
+                .record_copies(&ip)?
+                .into_iter()
+                .filter(|copy| copy.shard == SHARD)
+                .collect();
+            if held.is_empty() {
+                continue;
+            }
+            let copy = &held[ctx.random().random_range(0..held.len())];
+            let pick = |(path, bytes): &(String, std::ops::Range<u64>)| {
+                (path.clone(), ctx.random().random_range(bytes.clone()))
+            };
+            let draw = ctx.random().random_range(0..10);
+            let spots: Vec<(String, u64)> = if draw < 6 {
+                let at = ctx.random().random_range(0..copy.locations.len());
+                vec![pick(&copy.locations[at])]
+            } else if draw < 8 {
+                copy.locations.iter().take(2).map(pick).collect()
+            } else {
+                // A byte anywhere in a file that holds a location of it, up
+                // to the last record there: keyed or not, the simulator
+                // counts it.
+                let (path, _) = &copy.locations[ctx.random().random_range(0..copy.locations.len())];
+                let end = held
+                    .iter()
+                    .flat_map(|copy| &copy.locations)
+                    .filter(|(at, _)| at == path)
+                    .map(|(_, bytes)| bytes.end)
+                    .max()
+                    .unwrap_or(1);
+                vec![(path.clone(), ctx.random().random_range(0..end))]
+            };
+            // The bytes past a file's durable end hold nothing to rot.
+            if spots
+                .iter()
+                .any(|(path, at)| rot(ctx, &ip, path, *at).is_err())
+            {
+                continue;
+            }
+            match (draw, spots.len()) {
+                (0..6, _) => assert_reachable!("a key strike rotted one location of a record"),
+                (6..8, 2) => assert_reachable!("a key strike rotted two locations of a record"),
+                _ => assert_reachable!("a key strike rotted a byte of a file"),
             }
             ctx.crash_for(&ip, Duration::from_millis(50))?;
         }

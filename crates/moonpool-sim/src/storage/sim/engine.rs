@@ -670,7 +670,7 @@ impl StorageEngine {
     /// # Errors
     ///
     /// [`StorageError::NotFound`] when `owner` has no file at `path`.
-    fn file_id_of(&self, owner: IpAddr, path: &str) -> Result<FileId, StorageError> {
+    pub(super) fn file_id_of(&self, owner: IpAddr, path: &str) -> Result<FileId, StorageError> {
         let (resolved, _) = self
             .resolve_path(owner, path, false)
             .map_err(|_| not_found(path))?;
