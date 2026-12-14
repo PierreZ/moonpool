@@ -126,6 +126,43 @@ struct ClusterState {
     cleared: BTreeSet<u64>,
     /// The helix was reached in this run.
     reached: bool,
+    /// For each node, what its copy showed lost when it listed itself
+    /// whole, until the next watch reads it: the code listed that damage,
+    /// and no fault the engine judged put it on a member.
+    listed: BTreeMap<String, Lost>,
+    /// For each member, what its copy showed lost at the last watch.
+    seen: BTreeMap<String, Lost>,
+}
+
+/// What one copy shows lost, as the simulator counts it.
+#[derive(Clone, Default)]
+struct Lost {
+    /// The records damaged on their own.
+    ids: BTreeSet<u64>,
+    /// The whole copy: every record.
+    whole: bool,
+}
+
+impl Lost {
+    fn of(damage: &moonpool_sim::RecordDamage) -> Self {
+        Self {
+            ids: damage
+                .damaged
+                .iter()
+                .filter(|(shard, _)| shard == SHARD)
+                .map(|(_, id)| *id)
+                .collect(),
+            whole: damage.costs_copy_of(SHARD),
+        }
+    }
+
+    fn holds(&self, id: u64) -> bool {
+        self.whole || self.ids.contains(&id)
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.whole && self.ids.is_empty()
+    }
 }
 
 impl Cluster {
@@ -199,6 +236,8 @@ impl Drop for Forget {
             // wipe may take it, and another node that lists it as whole
             // would tell the engine the copy is back.
             state.whole.remove(&self.me);
+            state.listed.remove(&self.me);
+            state.seen.remove(&self.me);
         });
     }
 }
@@ -228,12 +267,21 @@ impl From<moonpool_journal::CommitError> for Ended {
 }
 
 /// Declare the shard with the nodes whole now: `me` added or taken out.
-fn declare(cluster: &Cluster, me: &str, whole: bool) {
+/// A node that adds itself notes what its copy shows lost at that moment:
+/// the damage the code lists, which the engine never judged.
+fn declare(provider: &SimStorageProvider, cluster: &Cluster, me: &str, whole: bool) {
+    let listed = whole.then(|| {
+        provider
+            .record_damage()
+            .map_or_else(|_| Lost::default(), |damage| Lost::of(&damage))
+    });
     let members = cluster.with(|state| {
-        if whole {
+        if let Some(lost) = listed {
             state.whole.insert(me.to_string());
+            state.listed.insert(me.to_string(), lost);
         } else {
             state.whole.remove(me);
+            state.listed.remove(me);
         }
         state.whole.clone()
     });
@@ -255,7 +303,7 @@ async fn open(ctx: &SimContext, cluster: &Cluster) -> Result<Journal<SimStorageP
                 state.bad.remove(&me);
                 state.found_bad(&me, corrupt);
             });
-            declare(cluster, &me, true);
+            declare(&provider, cluster, &me, true);
             Ok(journal)
         }
         Ok(None) => {
@@ -286,7 +334,7 @@ async fn rebuild(
 ) -> Result<Journal<SimStorageProvider>, Ended> {
     let me = ctx.my_ip().to_string();
     let provider = ctx.storage().clone();
-    declare(cluster, &me, false);
+    declare(&provider, cluster, &me, false);
     if lost {
         cluster.with(|state| state.found_bad(&me, 0..POSITIONS));
     }
@@ -295,7 +343,7 @@ async fn rebuild(
             provider.delete(&format!("{DIR}/{name}")).await?;
         }
     }
-    let mut journal = Journal::create(provider, DIR, ID, config(), b"").await?;
+    let mut journal = Journal::create(provider.clone(), DIR, ID, config(), b"").await?;
     let truth = cluster.with(|state| state.truth.clone());
     let mut batch = Batch::new();
     for position in 0..POSITIONS {
@@ -314,7 +362,7 @@ async fn rebuild(
         }
         state.held.insert(me.clone());
     });
-    declare(cluster, &me, true);
+    declare(&provider, cluster, &me, true);
     Ok(journal)
 }
 
@@ -499,38 +547,74 @@ impl HelixStrike {
         // The rule holds over the members: a node out of them (it rebuilds,
         // or it is down) may show any damage.
         let members = cluster.with(|state| state.whole.clone());
-        let mut copies_lost: BTreeSet<&String> = BTreeSet::new();
+        let mut now: BTreeMap<&String, Lost> = BTreeMap::new();
         for node in nodes {
             let damage = ctx.record_damage(node)?;
-            let lost = damage.costs_copy_of(SHARD);
-            whole_lost |= lost;
-            if lost && members.contains(node) {
-                copies_lost.insert(node);
+            whole_lost |= damage.costs_copy_of(SHARD);
+            let lost = Lost::of(&damage);
+            every_node &= !lost.ids.is_empty();
+            for id in &lost.ids {
+                damaged.entry(*id).or_default().push(node.clone());
             }
-            let mine: Vec<u64> = damage
-                .damaged
-                .iter()
-                .filter(|(shard, _)| shard == SHARD)
-                .map(|(_, id)| *id)
-                .collect();
-            every_node &= !mine.is_empty();
-            for id in mine {
-                damaged.entry(id).or_default().push(node.clone());
+            if members.contains(node) {
+                now.insert(node, lost);
             }
         }
-        for (id, on) in &damaged {
-            // A node that lost its whole copy lost this record too.
-            let lost: BTreeSet<&String> = on
+        // A member's loss that is new since the last watch, and that it did
+        // not hold when it listed itself, is a fault the engine admitted on
+        // a member: no other member may hold that record lost. A node that
+        // lists itself with damage brings it in by the code's own act (the
+        // engine counts it so, and judges every later fault with it).
+        let before: BTreeMap<String, Lost> = cluster.with(|state| {
+            state.seen.retain(|node, _| members.contains(node));
+            members
                 .iter()
-                .filter(|node| members.contains(*node))
-                .chain(copies_lost.iter().copied())
+                .map(|node| {
+                    let before = state
+                        .listed
+                        .remove(node)
+                        .or_else(|| state.seen.get(node).cloned())
+                        .unwrap_or_default();
+                    (node.clone(), before)
+                })
+                .collect()
+        });
+        for (node, lost) in &now {
+            let before = before.get(*node).cloned().unwrap_or_default();
+            let fresh: Vec<u64> = lost
+                .ids
+                .iter()
+                .copied()
+                .filter(|id| !before.holds(*id))
                 .collect();
-            assert_always!(
-                lost.len() <= 1,
-                "helix: the engine never damages a record on two nodes",
-                { "id" => *id, "nodes" => format!("{lost:?}") }
-            );
+            let clash = |holds: &dyn Fn(&Lost) -> bool| -> Vec<&String> {
+                now.iter()
+                    .filter(|(other, lost)| *other != node && holds(lost))
+                    .map(|(other, _)| *other)
+                    .collect()
+            };
+            for id in fresh {
+                let others = clash(&|other| other.holds(id));
+                assert_always!(
+                    others.is_empty(),
+                    "helix: the engine never damages a record on two nodes",
+                    { "id" => id, "nodes" => format!("{node} new, {others:?}") }
+                );
+            }
+            if lost.whole && !before.whole {
+                let others = clash(&|other| !other.is_empty());
+                assert_always!(
+                    others.is_empty(),
+                    "helix: the engine never damages a record on two nodes",
+                    { "whole" => (*node).clone(), "nodes" => format!("{others:?}") }
+                );
+            }
         }
+        cluster.with(|state| {
+            for (node, lost) in now {
+                state.seen.insert(node.clone(), lost);
+            }
+        });
         cluster.with(|state| {
             for (id, on) in &damaged {
                 let Some(node) = on.first() else { continue };
