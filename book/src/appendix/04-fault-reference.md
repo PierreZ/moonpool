@@ -68,7 +68,7 @@ A crash (any `RebootKind::Crash`, `CrashAndWipe`, `crash_self`, or a disk crash 
 | `CrashOutcome` | Meaning |
 |----------------|---------|
 | `KeptOld` | The sector holds the bytes before the write, with any latent fault or damage those bytes had. A sector whose fault weight is zero at the crash stays healed. |
-| `KeptNew` | The write survived. |
+| `KeptNew` | The write survived. A write that put the bytes the sector already held always resolves here, with its `record!` keys. |
 | `Lost` | The sector holds the fill pattern (`garbage_fill_probability` chooses garbage over zeros). |
 | `LatentFault` | The sector reads back with one flipped bit until rewritten. The bit is at a fixed position in the sector: a read that covers it sees the same damage whatever its range. |
 | `Shorn` | Part of the sector is old, part new. |

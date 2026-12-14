@@ -807,6 +807,20 @@ impl FileImage {
                     protected,
                     weight,
                 );
+                let outcome = if outcome == CrashOutcome::KeptOld && self.write_left_alone(sector) {
+                    // The unsynced write put the bytes the sector already
+                    // held, with the same marks: kept old and kept new read
+                    // the same, so the crash keeps the write, with its
+                    // keys. Rolled back, the
+                    // sector would read as the write meant and still carry
+                    // the keys of the last sync, and the fault engine would
+                    // count it torn until the store wrote those bytes again,
+                    // which a store never does for bytes it reads as right
+                    // (the zeros of a block's padding).
+                    CrashOutcome::KeptNew
+                } else {
+                    outcome
+                };
                 let outcome = self.apply_outcome(sector, outcome, cut);
                 if outcome == CrashOutcome::KeptOld {
                     self.roll_back_marks(sector, weight);
@@ -826,7 +840,8 @@ impl FileImage {
                 report.resolutions.push(SectorResolution {
                     sector,
                     outcome,
-                    correlated: in_window,
+                    // A run's sector that kept its write is no rollback.
+                    correlated: in_window && outcome != CrashOutcome::KeptNew,
                 });
             }
             if correlated_fired {
@@ -1321,6 +1336,25 @@ impl FileImage {
         }
     }
 
+    /// Whether the unsynced write on `sector` left it as it was: the whole
+    /// sector is durable, holds the same bytes in both images, and carries
+    /// the same latent fault, unreadable and damage marks in both. A write
+    /// that rewrote the right bytes over a rotted sector (a repair) differs
+    /// by its marks: a rollback brings the rot back.
+    fn write_left_alone(&self, sector: u64) -> bool {
+        let shared = self.shared_bounds(sector);
+        let index = as_index(sector);
+        let same = |durable: &SectorBitSet, visible: &SectorBitSet| {
+            durable.is_set(index) == visible.is_set(index)
+        };
+        !shared.is_empty()
+            && shared == self.visible_bounds(sector)
+            && self.committed[shared.clone()] == self.visible[shared]
+            && same(&self.durable_faults, &self.faults)
+            && same(&self.durable_unreadable, &self.unreadable)
+            && same(&self.durable_damaged, &self.damaged)
+    }
+
     /// Commit one dirty sector honestly: the visible bytes become durable.
     fn commit_sector(&mut self, sector: u64) {
         let range = self.shared_bounds(sector);
@@ -1801,6 +1835,76 @@ mod tests {
             image.read(0, &mut buf).expect("read failed");
             assert_eq!(&buf, b"a", "seed {seed}: the sector rolled back");
         }
+    }
+
+    /// An unsynced write of the bytes a sector already holds (the zeros of
+    /// a block's padding) cannot be told from the old bytes after a crash:
+    /// the crash keeps it, with the keys the write gave the sector, and is
+    /// reported so. A write of other bytes still rolls back on some seeds.
+    #[test]
+    fn a_write_of_the_same_bytes_is_kept_with_its_keys() {
+        use crate::storage::CrashOutcome;
+        let config = StorageConfiguration {
+            clean_crash_probability: 0.0,
+            crash_lost_probability: 0.0,
+            crash_latent_fault_probability: 0.0,
+            shorn_write_probability: 0.0,
+            ..StorageConfiguration::fast_local()
+        };
+        let size = SECTOR_SIZE as u64;
+        let mut rolled_back = 0;
+        for seed in 0..16_u64 {
+            for (bytes, same) in [(0u8, true), (9u8, false)] {
+                seeded(seed);
+                let mut image = image(size);
+                image.write(0, &[0; SECTOR_SIZE]);
+                image.sync(&config, &always_eligible);
+                image.write(0, &[bytes; SECTOR_SIZE]);
+                image.rekey(0..size, &[(0..size, 7)]);
+
+                let report = image.crash("f", &config, false, &always_eligible);
+                let kept = report.resolutions[0].outcome == CrashOutcome::KeptNew;
+                let keyed = image.durable_keys().runs().any(|(_, key)| key == 7);
+                assert_eq!(kept, keyed, "seed {seed}: the keys follow the bytes");
+                if same {
+                    assert!(kept, "seed {seed}: the same bytes are kept with their keys");
+                } else if !kept {
+                    rolled_back += 1;
+                }
+            }
+        }
+        assert!(rolled_back > 0, "other bytes roll back on some seed");
+    }
+
+    /// A rewrite of the right bytes over a rotted sector (a repair) that a
+    /// crash rolls back brings the rot back: the marks differ, so the write
+    /// did not leave the sector as it was.
+    #[test]
+    fn an_unsynced_repair_of_a_rotted_sector_can_roll_back() {
+        let config = StorageConfiguration {
+            clean_crash_probability: 0.0,
+            crash_lost_probability: 0.0,
+            crash_latent_fault_probability: 0.0,
+            shorn_write_probability: 0.0,
+            ..StorageConfiguration::fast_local()
+        };
+        let mut rot_back = 0;
+        for seed in 0..16_u64 {
+            seeded(seed);
+            let mut image = image(SECTOR_SIZE as u64);
+            image.write(0, &[5; SECTOR_SIZE]);
+            image.sync(&config, &always_eligible);
+            image.corrupt(0..1);
+            image.mark_damaged(0..1);
+            image.write(0, &[5; SECTOR_SIZE]);
+            assert!(!image.has_damage(), "seed {seed}: the repair healed it");
+            image.crash("f", &config, false, &always_eligible);
+            assert_eq!(image.is_corrupt(0), image.has_damage(), "seed {seed}");
+            if image.has_damage() {
+                rot_back += 1;
+            }
+        }
+        assert!(rot_back > 0, "the rot comes back on some seed");
     }
 
     /// fsyncgate: a failed writeback leaves the new bytes in the cache and
