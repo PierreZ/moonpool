@@ -1664,16 +1664,12 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             }
             ProcessKillKind::Crash => {
                 sim.simulate_crash_for_process(ip, true);
-                if let Some(book) = book {
-                    book.crash_landed(ip);
-                }
+                sim.crash_landed_in_shards(ip);
             }
             ProcessKillKind::CrashAndWipe => {
                 sim.simulate_crash_for_process(ip, true);
                 sim.wipe_storage_for_process(ip);
-                if let Some(book) = book {
-                    book.crash_landed(ip);
-                }
+                sim.crash_landed_in_shards(ip);
             }
         }
     }

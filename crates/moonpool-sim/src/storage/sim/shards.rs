@@ -530,6 +530,37 @@ mod tests {
         );
     }
 
+    /// The code crashes two machines whose copies hold unsynced writes:
+    /// the set goes below its rule by the code's own doing. Each crash
+    /// tears its copy when it lands, and that damage is the same loss, so
+    /// it stays the code's own: no step between a landing and the next
+    /// read of the disks counts the copy whole again.
+    #[test]
+    fn the_damage_of_a_crash_the_code_caused_stays_its_own() {
+        let (mut sim, book) = world();
+        dirty_copy(&mut sim, A, "copy");
+        dirty_copy(&mut sim, B, "copy");
+        sim.record_fault(&Fault::Reboot(ip(A)));
+        sim.record_fault(&Fault::Reboot(ip(B)));
+        assert!(
+            book.tick(Duration::from_millis(1)).is_empty(),
+            "two torn copies of three: the code's own breach"
+        );
+        for machine in [A, B] {
+            sim.simulate_crash_for_process(ip(machine), true);
+            sim.crash_landed_in_shards(ip(machine));
+        }
+        assert!(
+            book.tick(Duration::from_millis(2)).is_empty(),
+            "the crashes landed: still the code's own breach"
+        );
+        sim.refresh_shard_copies(None);
+        assert!(
+            book.tick(Duration::from_millis(3)).is_empty(),
+            "the damage the crashes left is the loss the code caused"
+        );
+    }
+
     /// On `owner`: `len` bytes at 0 of `path`, declared as record `id` of
     /// shard `s` when `record` is set, synced when `synced` is.
     fn write_record(
