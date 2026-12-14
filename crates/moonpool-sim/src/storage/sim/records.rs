@@ -527,9 +527,11 @@ impl RecordBook {
         fault: &Hypothesis,
     ) -> RecordView {
         let mut view = RecordView::default();
-        // After a crash every file has its durable keys: a sector the crash
-        // keeps new may keep its new keys, but a declaration that is not
-        // durable is abandoned either way (see `Declaration::abandoned`).
+        // With `durable`, every file is read with its keys of the last
+        // sync, as a sector a crash keeps old holds them. Without it, the
+        // keys as they are now, as a sector a crash loses holds them. Under
+        // a crash a declaration that is not durable is abandoned either way
+        // (see `Declaration::abandoned`).
         let files: Vec<(&str, &FileImage, KeyRuns)> = files
             .into_iter()
             .map(|(path, image)| {
@@ -820,10 +822,9 @@ pub(crate) struct Hypothesis {
     /// failed writeback that drops the cache): the bytes it damages are
     /// read with the keys they had at the last sync.
     pub(crate) durable: bool,
-    /// The fault is a crash of the machine: on top of `durable`, each
-    /// file's length goes back to its durable one (an unsynced growth is
-    /// gone, not damaged), and the boot ends, so a declaration that is not
-    /// durable is abandoned.
+    /// The fault is a crash of the machine: each file's length goes back
+    /// to its durable one (an unsynced growth is gone, not damaged), and
+    /// the boot ends, so a declaration that is not durable is abandoned.
     pub(crate) crash: bool,
     /// For each directory, the shards keyed in the files that lost their
     /// directory entry there: their keys went with the file, but those
@@ -941,6 +942,15 @@ fn overlaps(a: &Range<u64>, b: &Range<u64>) -> bool {
 }
 
 impl RecordView {
+    /// What `self` or `other` loses: the price of a fault that may leave
+    /// either view.
+    pub(crate) fn join(mut self, other: &Self) -> Self {
+        self.damaged.extend(other.damaged.iter().cloned());
+        self.whole.extend(other.whole.iter().cloned());
+        self.machine |= other.machine;
+        self
+    }
+
     /// What `self` loses beyond `base`: the price of the fault that turns
     /// `base` into `self`. A record of a shard whose whole copy the fault
     /// loses is counted in the whole copy only. A record damaged on a copy

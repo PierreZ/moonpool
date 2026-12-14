@@ -49,9 +49,16 @@ impl StorageState {
                 marks.records.entry(shard).or_default().damaged = ids;
             }
         }
+        // A sector the crash tears keeps the keys of the last sync when it
+        // keeps its old bytes, and takes the keys of the write it held when
+        // it loses its bytes, is shorn or keeps a latent fault
+        // (`FileImage::crash`): the crash costs the worse of the two.
+        let crash = self.disk_after_crash(ip, now);
+        let with_new_keys = self.with_new_keys(ip, &crash);
         let torn = self
-            .record_view(ip, &self.disk_after_crash(ip, now))
-            .beyond(&view);
+            .record_view(ip, &crash)
+            .beyond(&view)
+            .join(&self.record_view(ip, &with_new_keys).beyond(&view));
         let (whole, records) = costs(&torn, &machine);
         marks.dirty = whole;
         for (shard, ids) in records {
@@ -138,11 +145,42 @@ impl StorageState {
                 now.lost.push(path);
             }
         }
-        // A crash leaves every file with its durable keys: a sector it
-        // keeps old or loses holds the keys of the last sync.
+        // Read with the keys of the last sync: a sector the crash keeps old
+        // holds them (see `with_new_keys` for the sectors it loses).
         now.durable = true;
         now.crash = true;
         now
+    }
+
+    /// `crash` (see [`disk_after_crash`](Self::disk_after_crash)) with the
+    /// sectors it tears read with the keys of the writes they hold: a
+    /// sector the crash loses, shears or leaves with a latent fault takes
+    /// the keys of its unsynced write, and only a sector below its file's
+    /// durable end is marked damaged.
+    fn with_new_keys(&self, ip: IpAddr, crash: &Hypothesis) -> Hypothesis {
+        let size = crate::storage::SECTOR_SIZE as u64;
+        let durable_end = |path: &str| {
+            self.path_to_file
+                .get(&(ip, path.to_string()))
+                .and_then(|file_id| self.files.get(file_id))
+                .map_or(0, |file| file.image.durable_size().div_ceil(size) * size)
+        };
+        let damage = crash
+            .damage
+            .iter()
+            .filter_map(|(path, bytes)| {
+                if crash.lost.contains(path) {
+                    return Some((path.clone(), bytes.clone()));
+                }
+                let end = bytes.end.min(durable_end(path));
+                (bytes.start < end).then(|| (path.clone(), bytes.start..end))
+            })
+            .collect();
+        Hypothesis {
+            damage,
+            durable: false,
+            ..crash.clone()
+        }
     }
 
     /// What `fault` costs on `ip`'s disk now.
@@ -489,6 +527,57 @@ mod tests {
         assert!(
             is_rule(&sim.admit_fault(&Fault::Reboot(ip(B)))),
             "A's crash tore its copy: the disk shows the damage"
+        );
+    }
+
+    /// On `owner`: `len` bytes at 0 of `path`, declared as record `id` of
+    /// shard `s` when `record` is set, synced when `synced` is.
+    fn write_record(
+        sim: &mut SimWorld,
+        owner: &str,
+        path: &'static str,
+        record: Option<u64>,
+        synced: bool,
+    ) {
+        let provider = sim.storage_provider(ip(owner));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            provider.create_dir_all("d").await.expect("mkdir");
+            let file = provider
+                .open(path, OpenOptions::create_write())
+                .await
+                .expect("open");
+            if let Some(id) = record {
+                moonpool_buggify::record!("s", id, [(path, 0..512)]);
+            }
+            file.write_at(0, &[7; 512]).await.expect("write");
+            if synced {
+                file.sync_all().await.expect("sync");
+                provider.sync_dir("d").await.expect("sync dir");
+            }
+        }));
+    }
+
+    #[test]
+    fn a_crash_prices_a_lost_sector_with_the_keys_of_its_write() {
+        // Record 1 of `s` in `d/old`, then again in `d/new`: the bytes of
+        // `d/old` are dead. The code writes them again with no key and does
+        // not sync. A crash that loses that sector leaves it with the keys
+        // of the write (none), in a directory where `s` has keys: the whole
+        // copy. The price of the crash must see it before the crash.
+        let (mut sim, _book) = world();
+        write_record(&mut sim, A, "d/old", Some(1), true);
+        write_record(&mut sim, A, "d/new", Some(1), true);
+        write_record(&mut sim, A, "d/old", None, false);
+        let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+        assert!(
+            marks.dirty.contains("s"),
+            "a crash may cost the copy: {marks:?}"
+        );
+        sim.simulate_crash_for_process(ip(A), true);
+        let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+        assert!(
+            marks.damaged.contains("s"),
+            "the crash lost the sector: the copy is damaged, as priced: {marks:?}"
         );
     }
 
