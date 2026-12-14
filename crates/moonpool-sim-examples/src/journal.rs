@@ -1896,6 +1896,15 @@ impl FaultInjector for KeyStrike {
                     .unwrap_or(1);
                 vec![(path.clone(), ctx.random().random_range(0..end))]
             };
+            // The node goes down first and the rot lands while it is down,
+            // so the node never reads the rot before the open that follows
+            // the crash, and the oracle learns it at that open. A crash
+            // that the fault rule refuses leaves the disk alone.
+            ctx.crash_for(&ip, Duration::from_millis(50))?;
+            if !ctx.is_dead(&ip) {
+                continue;
+            }
+            let _ = ctx.time().sleep(Duration::from_millis(1)).await;
             // The bytes past a file's durable end hold nothing to rot.
             if spots
                 .iter()
@@ -1908,7 +1917,6 @@ impl FaultInjector for KeyStrike {
                 (6..8, 2) => assert_reachable!("a key strike rotted two locations of a record"),
                 _ => assert_reachable!("a key strike rotted a byte of a file"),
             }
-            ctx.crash_for(&ip, Duration::from_millis(50))?;
         }
         Ok(())
     }
