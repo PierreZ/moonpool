@@ -610,6 +610,9 @@ impl ShardBook {
         let mut book = self.lock();
         for (ip, held, mut marks) in marks {
             for name in held {
+                // The records first: a fresh copy's first read judges them.
+                let records = marks.records.remove(&name).unwrap_or_default();
+                book.engine.set_records(ip, &name, records);
                 if marks.damaged.contains(&name) {
                     book.engine.damaged(ip, &name);
                 } else {
@@ -617,8 +620,6 @@ impl ShardBook {
                 }
                 book.engine
                     .set_dirty(ip, &name, marks.dirty.contains(&name));
-                let records = marks.records.remove(&name).unwrap_or_default();
-                book.engine.set_records(ip, &name, records);
             }
         }
     }
@@ -837,10 +838,15 @@ impl ShardSink {
 
 impl Sink for ShardSink {
     fn declare(&self, declaration: Declaration) {
-        let at = self
-            .world
-            .upgrade()
-            .map_or(Duration::ZERO, |world| world.current_time());
+        let world = self.world.upgrade();
+        let at = world
+            .as_ref()
+            .map_or(Duration::ZERO, crate::sim::SimWorld::current_time);
+        // The engine judges what the declaration changes from the disks as
+        // they are now, not as its last read left them.
+        if let Ok(world) = &world {
+            world.refresh_shard_copies(Some(std::slice::from_ref(&declaration.name)));
+        }
         let declarer = crate::executor::current_owner();
         tracing::debug!(
             shard = %declaration.name,

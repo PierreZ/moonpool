@@ -489,6 +489,30 @@ impl FileImage {
         }
     }
 
+    /// Give every run of `old` keys the key `new`, in the bytes that
+    /// reads see and in the durable ones: a new declaration of the same
+    /// record adopts them.
+    pub(crate) fn adopt(&mut self, old: &[Key], new: Key) {
+        for map in [&mut self.keys, &mut self.durable_keys] {
+            let runs: Vec<Range<u64>> = map
+                .runs()
+                .filter(|(_, key)| old.contains(key))
+                .map(|(run, _)| run)
+                .collect();
+            for run in runs {
+                map.assign(run, new);
+            }
+        }
+    }
+
+    /// The keys that reads see on the bytes from `len` to the end.
+    pub(crate) fn keys_past(&self, len: u64) -> Vec<Key> {
+        self.keys
+            .overlapping(len..self.size().max(len))
+            .map(|(_, key)| key)
+            .collect()
+    }
+
     /// The keys of the bytes that reads see.
     pub(crate) fn keys(&self) -> &KeyMap {
         &self.keys
@@ -676,11 +700,11 @@ impl FileImage {
             }
             self.revert_keys(sector);
             self.stranded.clear(as_index(sector));
-            // Whole on the device: nothing left to resolve. A tail past the
-            // durable end stays dirty, its length still volatile.
             // The sector reads its durable bytes again, so it takes their
             // marks back: a rot the dropped write had healed is there again.
             self.restore_marks(as_index(sector));
+            // Whole on the device: nothing left to resolve. A tail past the
+            // durable end stays dirty, its length still volatile.
             if shared == self.visible_bounds(sector) {
                 self.dirty.clear(as_index(sector));
             }
@@ -719,6 +743,9 @@ impl FileImage {
             ..FileCrashReport::default()
         };
 
+        // Where the bytes a sync made durable end: past it, a crash leaves a
+        // torn tail, never damage to durable bytes.
+        let durable_end = self.committed.len() as u64;
         // The unsynced length change resolves first: the new length either
         // survives or the file reverts to its last durable length.
         if self.visible.len() != self.committed.len() {
@@ -783,6 +810,17 @@ impl FileImage {
                 let outcome = self.apply_outcome(sector, outcome, cut);
                 if outcome == CrashOutcome::KeptOld {
                     self.roll_back_marks(sector, weight);
+                }
+                let start = sector * SECTOR_SIZE as u64;
+                if start >= durable_end && outcome != CrashOutcome::KeptNew {
+                    // No durable byte was there to damage: what the crash
+                    // leaves is a torn tail, with no key of the write it
+                    // lost (a read may still meet a latent fault there). A
+                    // sector kept new keeps its marks: an earlier fault on
+                    // it stays visible.
+                    self.damaged.clear(index);
+                    self.durable_damaged.clear(index);
+                    self.durable_keys.clear(start..start + SECTOR_SIZE as u64);
                 }
                 note_outcome_reachable(outcome, self.fill.garbage);
                 report.resolutions.push(SectorResolution {
@@ -2138,6 +2176,42 @@ mod tests {
         image.read(0, &mut buf).expect("read");
         assert_ne!(buf, [1; SECTOR_SIZE], "the rotted durable bytes come back");
         assert!(image.damage_overlaps(46..47), "so must their damage mark");
+    }
+
+    /// A crash that keeps an unsynced growth's length but loses its new
+    /// sector leaves a torn tail: no damage mark, and no key of the write it
+    /// lost, so the declaration of that key reads as never landed.
+    #[test]
+    fn a_lost_torn_tail_keeps_no_key() {
+        let config = StorageConfiguration {
+            clean_crash_probability: 0.0,
+            correlated_rollback_probability: 0.0,
+            crash_lost_probability: 1.0,
+            crash_latent_fault_probability: 0.0,
+            shorn_write_probability: 0.0,
+            length_survives_crash_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        };
+        let sector = SECTOR_SIZE as u64;
+        for seed in 0..8_u64 {
+            seeded(seed);
+            let mut image = FileImage::new(0, 42, true);
+            image.write(0, &[3; SECTOR_SIZE]);
+            image.sync(&config, &always_eligible);
+            image.write(sector, &[4; SECTOR_SIZE]);
+            image.rekey(sector..2 * sector, &[(sector..2 * sector, 7)]);
+            image.crash("f", &config, false, &always_eligible);
+            assert_eq!(image.size(), 2 * sector, "seed {seed}: the length survives");
+            assert_eq!(
+                image.keys().runs().count(),
+                0,
+                "seed {seed}: no key is left"
+            );
+            assert!(
+                !image.damage_overlaps(sector..2 * sector),
+                "seed {seed}: a torn tail is not damage"
+            );
+        }
     }
 
     /// The damage of a latent fault is a property of the sector, not of the

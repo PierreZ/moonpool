@@ -1830,8 +1830,9 @@ impl FaultInjector for KeyStrike {
                 vec![pick(&copy.locations[at])]
             } else if draw < 8 {
                 if copy.locations.len() < 2 {
-                    // A hint rewritten by an open or a scrub declares its
-                    // record alone: there is no second location to rot.
+                    // Every journal declaration has two locations (hint
+                    // record and entry); a record with one has no second
+                    // location to rot.
                     continue;
                 }
                 copy.locations.iter().take(2).map(pick).collect()

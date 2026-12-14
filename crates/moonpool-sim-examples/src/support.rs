@@ -85,7 +85,18 @@ pub fn finish_or_exit_on_failure(report: &SimulationReport) {
 /// For a `reachable` assertion that lives in the simulator, not in the
 /// example: one never reached is absent from the report and fails nothing,
 /// so a run that stopped exercising the path would stay green.
+///
+/// # Panics
+///
+/// When `msg` is longer than the 63 bytes the assertion table keeps of a
+/// message: such a message could never be found reached.
 pub fn finish_or_exit_unless_reached(report: &SimulationReport, msg: &str) {
+    // The assertion table keeps 63 bytes of a message: a longer one is
+    // stored cut and never matches here, so the run would fail as unreached.
+    assert!(
+        msg.len() <= 63,
+        "the must-reach message {msg:?} is longer than the 63 bytes the assertion table keeps"
+    );
     let reached = report
         .assertion_details
         .iter()

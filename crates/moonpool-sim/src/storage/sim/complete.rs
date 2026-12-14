@@ -528,7 +528,9 @@ impl StorageEngine {
                 handle_id: pending.handle_id,
             });
         };
+        let gone = file.image.keys_past(new_len);
         file.image.set_len(new_len);
+        self.state.records.retire(gone);
         Ok(())
     }
 

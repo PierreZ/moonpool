@@ -79,10 +79,10 @@ async fn check(
 async fn run(dir: &str, config: JournalConfig) -> Result<(), Box<dyn std::error::Error>> {
     let provider = CompioStorageProvider::new();
     let id = JournalId(11);
-    let mut journal = Journal::create(provider, dir, id, config.clone(), b"m0").await?;
+    let mut journal = Journal::create(provider, dir, id, config, b"m0").await?;
     let first = write(&mut journal, 0, 0).await?;
     assert!(journal.pairs().len() > 1, "{dir}: no roll: {journal:?}");
-    let (journal, recovery) = Journal::open(provider, dir, id, config.clone())
+    let (journal, recovery) = Journal::open(provider, dir, id, config)
         .await?
         .ok_or("the journal is gone")?;
     assert!(recovery.corrupt.is_empty(), "{dir}: {recovery:?}");

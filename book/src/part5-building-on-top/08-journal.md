@@ -309,11 +309,13 @@ let config = JournalConfig {
 Three places write a record, and each declares what it writes: a commit
 (after it grows the files, so the grow's zeros do not take the keys; a
 merge's copies pass here), the open that writes back the rebuilt hints of
-the last batch, and a scrub that repairs a hint block. The padding of a
+its tail batches, and a scrub that repairs a hint block. The padding of a
 batch, the rest of its last block in each file, goes to its last write
-when that write is a put. A rewrite of hint records declares the hint
-records alone: the entry keeps the key of its commit, so damage to that
-entry then costs the whole copy. That price is too high, never too low.
+when that write is a put. A rewrite of hint records declares each live
+record again, hint record and entry: the simulator moves the entry's
+bytes to the new declaration, so the record stays whole without a write
+of its entry. A dead record is never declared again: its last
+declaration would hide the live copy in a later pair.
 File headers, the meta file, the grow's zeros and clear records carry no
 key, and damage there costs the whole copy.
 

@@ -81,6 +81,12 @@ struct Disk {
     damaged: BTreeSet<(&'static str, u64)>,
     /// `(declaration, location)` not landed yet, in the order of the calls.
     pending: Vec<(usize, usize)>,
+    /// `(declaration, location)` whose key the code took off: a write over
+    /// it, or a new declaration of the same record that adopted it.
+    retired: BTreeSet<(usize, usize)>,
+    /// `(declaration, location)` that adopted its sector and keeps its key
+    /// at the machine's next write there.
+    adopted: Vec<(usize, usize)>,
 }
 
 /// What a disk shows, in the model's words.
@@ -169,20 +175,32 @@ fn view(decls: &[Decl], disk: &Disk, fault: Option<Candidate>) -> View {
         if !carried.iter().any(|c| *c) {
             continue;
         }
+        let writing = disk.pending.iter().any(|(n, _)| *n == number);
         let bad = decl
             .locations
             .iter()
             .zip(&carried)
-            .filter(|((path, sector), carried)| !**carried || damaged(path, *sector))
+            .enumerate()
+            .filter(|(index, ((path, sector), carried))| {
+                damaged(path, *sector)
+                    || !(**carried || writing || disk.retired.contains(&(number, *index)))
+            })
             .count();
         if bad >= 2 {
             out.whole.insert(decl.shard);
         }
-        if carried.iter().all(|c| *c) {
-            let hurt = decl
-                .locations
-                .iter()
-                .any(|(path, sector)| damaged(path, *sector));
+        let complete = carried.iter().all(|c| *c);
+        let removed = carried
+            .iter()
+            .enumerate()
+            .any(|(index, c)| !*c && disk.retired.contains(&(number, index)));
+        let any_hurt = decl
+            .locations
+            .iter()
+            .zip(&carried)
+            .any(|((path, sector), carried)| *carried && damaged(path, *sector));
+        if complete || removed || (writing && any_hurt) {
+            let hurt = (complete || writing) && any_hurt;
             let store = dir(decl.locations[0].0);
             let slot = copies
                 .entry((decl.shard, store, decl.id))
@@ -348,22 +366,50 @@ async fn writer(
 /// sector's damage is gone.
 fn model_write(disk: &mut Disk, decls: &[Decl], path: &'static str, sector: u64) {
     disk.damaged.remove(&(path, sector));
-    let winner = disk
-        .pending
-        .iter()
-        .rev()
-        .copied()
-        .find(|(number, index)| decls[*number].locations[*index] == (path, sector));
-    match winner {
+    let covers =
+        |(number, index): &(usize, usize)| decls[*number].locations[*index] == (path, sector);
+    let winner = disk.pending.iter().rev().copied().find(covers);
+    let adopted = disk.adopted.iter().rev().copied().find(covers);
+    disk.adopted.retain(|at| !covers(at));
+    let new = winner.or(adopted);
+    if let Some(old) = disk.keys.get(&(path, sector)).copied()
+        && Some(old) != new
+    {
+        disk.retired.insert(old);
+    }
+    match new {
         Some(at) => {
             disk.keys.insert((path, sector), at);
             // The winner lands; an earlier declaration of the same sector is
             // overtaken, and no later write lands it.
-            disk.pending
-                .retain(|(number, index)| decls[*number].locations[*index] != (path, sector));
+            disk.pending.retain(|at| !covers(at));
         }
         None => {
             disk.keys.remove(&(path, sector));
+        }
+    }
+}
+
+/// The model's side of a declaration: each location that an earlier
+/// declaration of the same record, in the same store, keys takes the new
+/// key, lands, and the earlier location is retired.
+fn model_adopt(disk: &mut Disk, decls: &[Decl], number: usize) {
+    let decl = &decls[number];
+    let store = dir(decl.locations[0].0);
+    for (index, at) in decl.locations.iter().enumerate() {
+        let Some((old, j)) = disk.keys.get(at).copied() else {
+            continue;
+        };
+        let earlier = &decls[old];
+        if old < number
+            && earlier.shard == decl.shard
+            && earlier.id == decl.id
+            && dir(earlier.locations[0].0) == store
+        {
+            disk.keys.insert(*at, (number, index));
+            disk.retired.insert((old, j));
+            disk.pending.retain(|pending| *pending != (number, index));
+            disk.adopted.push((number, index));
         }
     }
 }
@@ -379,10 +425,19 @@ fn step(sim: &mut SimWorld, rng: &mut Rng, decls: &mut Vec<Decl>, disks: &mut [D
             } else {
                 ("s", "a/x")
             };
-            let id = rng.below(IDS);
+            let mut id = rng.below(IDS);
             let first = (home, rng.below(SECTORS));
             let mut locations = vec![first];
-            if rng.chance(50) {
+            let mut shard = shard;
+            // Sometimes the code declares an earlier record again, where it
+            // was: the new declaration adopts the locations that the earlier
+            // one still keys.
+            if !decls.is_empty() && rng.chance(25) {
+                let again = &decls[usize::try_from(rng.below(decls.len() as u64)).expect("few")];
+                shard = again.shard;
+                id = again.id;
+                locations.clone_from(&again.locations);
+            } else if rng.chance(50) {
                 let other = if rng.chance(50) && home == "a/x" {
                     "a/z"
                 } else {
@@ -406,6 +461,7 @@ fn step(sim: &mut SimWorld, rng: &mut Rng, decls: &mut Vec<Decl>, disks: &mut [D
             for index in 0..locations.len() {
                 disks[m].pending.push((number, index));
             }
+            model_adopt(&mut disks[m], decls, number);
             // Sometimes a location never lands: the declaration stays
             // pending, and a later write of the machine that covers it
             // lands it.

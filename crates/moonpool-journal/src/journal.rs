@@ -957,14 +957,18 @@ impl<P: LocalStorageProvider> Journal<P> {
             .map(|(&position, at)| (position, state_of(at)))
     }
 
-    /// Declare the live hint records of `writes`, rewritten in pair
-    /// `file`'s hint file up to `end` (see [`records::declare_hints`]).
+    /// Declare the live records of `writes`, whose hint records are
+    /// rewritten in pair `file`'s hint file up to `end` (see
+    /// [`records::declare_rewrite`]).
     fn declare_rewrite(&self, file: u64, writes: &[Resolved], end: u64) {
         if let Some(shard) = &self.config.shard
             && moonpool_buggify::record::is_active()
         {
-            let path = format!("{}/{}", self.dir, hint_name(file));
-            records::declare_hints(shard, &path, writes, end, |w| self.is_live(file, w));
+            let hint = format!("{}/{}", self.dir, hint_name(file));
+            let data = format!("{}/{}", self.dir, data_name(file));
+            records::declare_rewrite(shard, (&hint, &data), writes, end, |w| {
+                self.is_live(file, w)
+            });
         }
     }
 

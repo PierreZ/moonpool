@@ -414,6 +414,7 @@ impl Engine {
         next: Option<Vec<IpAddr>>,
     ) -> Result<(), NoRule> {
         self.version += 1;
+        let below_before = self.below_rule().iter().any(|(shard, ..)| shard == name);
         let keep = match (keep, self.shards.get(name)) {
             (Some(keep), _) => keep,
             (None, Some(shard)) => shard.keep,
@@ -454,6 +455,12 @@ impl Engine {
             shard.copies.entry(ip).or_default().empty = false;
         }
         self.shards.insert(name.to_string(), shard);
+        // A declaration that takes a set below its rule (it drops a copy
+        // the others needed, or a rule that asks for more) is the code's
+        // own doing, as a retire is: no fault the engine admits explains it.
+        if !below_before && self.below_rule().iter().any(|(shard, ..)| shard == name) {
+            self.self_caused.insert(name.to_string());
+        }
         Ok(())
     }
 
@@ -1010,7 +1017,13 @@ impl Engine {
     /// that becomes dirty on a machine whose crash is decided is lost at
     /// once, as for [`set_dirty`](Self::set_dirty).
     pub fn set_records(&mut self, ip: IpAddr, shard: &str, records: Records) {
-        if let Some(shard) = self.shards.get_mut(shard) {
+        let name = shard;
+        if let Some(shard) = self.shards.get_mut(name) {
+            // As for a whole copy: records damaged on the first read of a
+            // copy the code listed were damaged before it listed them.
+            if !records.damaged.is_empty() && shard.fresh.remove(&ip) {
+                self.self_caused.insert(name.to_string());
+            }
             if records.is_empty() {
                 shard.records.remove(&ip);
             } else {
@@ -1203,6 +1216,35 @@ mod tests {
         );
         assert!(e.check(&rot(1, 4)).is_ok(), "a record nobody lost");
         assert_eq!(e.slack("s"), Some(0), "records 1 to 3 keep two copies each");
+    }
+
+    #[test]
+    fn a_declaration_that_drops_a_needed_copy_is_the_codes_own_breach() {
+        let mut e = engine(3);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        e.apply(&Fault::Record(ip(1), "s".to_string(), 9))
+            .expect("record 9 is whole on machines 2 and 3");
+        // The code takes machine 2 out: record 9 keeps one clean copy of
+        // the two it lists, below the majority, and no fault did it.
+        e.declare("s", None, [ip(1), ip(3)], None)
+            .expect("rule kept");
+        assert!(!e.below_rule().is_empty(), "the set is below its rule");
+        assert!(
+            e.unexplained_breaches().is_empty(),
+            "the code's own declaration explains it"
+        );
+        e.declare("s", None, [ip(1), ip(2), ip(3)], None)
+            .expect("rule kept");
+        assert!(e.below_rule().is_empty(), "back within the rule");
+        e.apply(&Fault::Record(ip(2), "s".to_string(), 1))
+            .expect("record 1 is whole on machines 1 and 3");
+        e.declare("s", None, [ip(1), ip(2)], None)
+            .expect("rule kept");
+        assert!(
+            e.unexplained_breaches().is_empty(),
+            "a new drop is the code's own too"
+        );
     }
 
     #[test]
