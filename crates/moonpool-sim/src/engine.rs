@@ -17,8 +17,9 @@
 //!
 //! - its machine is down with no time to come back ([`Fault::Stop`]), until
 //!   an explicit restart;
-//! - it is empty after a wipe, until a later declaration lists the machine
-//!   again (a declaration lists only whole copies);
+//! - it is empty after a wipe, until a later declaration adds the machine
+//!   back (one that follows a declaration without it); a declaration that
+//!   lists it again, as the last one did, refills nothing;
 //! - it is damaged, until the disk shows the repair ([`Engine::repaired`]);
 //! - its machine has a wipe that is decided and has not landed yet;
 //! - its machine has a crash that is decided and has not landed yet, and
@@ -224,7 +225,7 @@ pub enum Live {
 /// One copy, as the engine counts it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Copy {
-    /// Erased by a wipe, and not listed by a declaration since.
+    /// Erased by a wipe, and not added back by a declaration since.
     pub empty: bool,
     /// Damaged on the disk, and not repaired since.
     pub damaged: bool,
@@ -1382,6 +1383,35 @@ mod tests {
             "an added machine holds a whole copy"
         );
         assert_eq!(e.slack("s"), Some(1));
+    }
+
+    #[test]
+    fn a_wiped_machine_that_moves_between_sets_stays_empty() {
+        let mut e = engine(4);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        e.declare(
+            "s",
+            None,
+            [ip(1), ip(2), ip(3)],
+            Some(vec![ip(2), ip(3), ip(4)]),
+        )
+        .expect("rule kept");
+        e.apply(&Fault::Wipe(ip(4))).expect("one loss in next fits");
+        e.crash_landed(ip(4));
+        e.restarted(ip(4));
+        // The move ends: machine 4 goes from `next` to `members`, listed by
+        // both calls, so it stays empty.
+        e.declare("s", None, [ip(2), ip(3), ip(4)], None)
+            .expect("rule kept");
+        assert!(
+            e.copy(ip(4), "s").empty,
+            "a machine both calls list keeps its copy"
+        );
+        assert!(
+            e.check(&Fault::Wipe(ip(2))).is_err(),
+            "the set keeps 2 of 3 only with machine 2"
+        );
     }
 
     #[test]

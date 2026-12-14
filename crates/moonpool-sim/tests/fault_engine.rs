@@ -836,7 +836,7 @@ fn the_engine_finds_every_allowed_fault_and_only_those_4() {
 
 /// A wipe in the middle of a repair is allowed, and the repair starts again:
 /// the copy counts only once a declaration made after the second wipe
-/// lists it.
+/// adds it back (a drop, then an add); restating the set is no repair.
 #[test]
 fn a_wipe_in_the_middle_of_a_repair_is_allowed() {
     let mut world = World::new();

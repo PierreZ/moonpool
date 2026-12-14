@@ -68,7 +68,7 @@ Four rules hold:
 
 1. **Each call is the whole truth for that name.** The last call wins and overwrites the topology, from any caller. Call `shard!` from the place that decides the members, so that a late call does not bring back an old set.
 2. **The shard remembers its rule.** The first call gives `keep`. A later call without `keep` keeps the rule, and a call with it changes the rule. A first call with no rule is an error of the code under test: the run reports it as an `assert_always!` violation.
-3. **A call lists only whole copies.** A machine that is still catching up is not a member yet. A machine wiped earlier counts as a copy again once a later call lists it.
+3. **A call that adds a machine says it holds a whole copy.** A machine that is still catching up is not a member yet. A machine wiped earlier counts as a copy again once a call adds it back (a call after one that did not list it). A call that lists it as the last call did refills nothing.
 4. **Members are addresses the simulator knows.** `members` and `next` take any iterator of items that convert into `Replica`: `&str`, `String`, `IpAddr` or `SocketAddr`. A plain IP (`"10.0.1.1"`) or an IP and a port (`"10.0.1.1:4500"`) both name the process at that IP.
 
 With `next`, the shard is moving. Until a later call without `next`, the set `members` and the set `next` must both keep their copies.
