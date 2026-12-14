@@ -272,9 +272,36 @@ impl World {
                 if after < before && after < oracle_needs(shard.keep, set.len()) {
                     return false;
                 }
+                // A damaged copy can heal, a wiped one cannot, and a second
+                // fault on a damaged copy can leave it nothing to heal from.
+                // A wipe of a copy that can heal, damage on a damaged copy,
+                // and a crash of a damaged copy with unsynced writes keep
+                // the copies that can heal at what the rule needs.
+                let strikes = match fault {
+                    OFault::Wipe(_) => true,
+                    OFault::Damage(_, target) => target == s && shard.damaged[m],
+                    OFault::Reboot(_) => shard.damaged[m] && shard.unsynced[m],
+                    OFault::Stop(_) => false,
+                };
+                if strikes && self.can_heal(m, s) {
+                    let others = set
+                        .iter()
+                        .filter(|other| **other != m && self.can_heal(**other, s))
+                        .count();
+                    if others < oracle_needs(shard.keep, set.len()) {
+                        return false;
+                    }
+                }
             }
         }
         true
+    }
+
+    /// Whether copy `(m, s)` holds what it held, damaged or not: its
+    /// machine is not stopped, no wipe of it is decided, and no wipe
+    /// erased it.
+    fn can_heal(&self, m: usize, s: usize) -> bool {
+        !matches!(self.run[m], Run::Stopped | Run::WipeDecided) && !self.erased(m, s)
     }
 
     /// Every fault allowed now, by trying them all.

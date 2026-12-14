@@ -464,6 +464,12 @@ pub struct Journal<P: LocalStorageProvider, K: Key = u64> {
     /// Where the next [`Journal::merge`] goes on in the oldest pair's hint
     /// file; `None` starts at the oldest pair's first record.
     merge_at: Option<merge::Cursor<K>>,
+    /// The newest pair that a scrub found damage in that nothing repairs:
+    /// an entry no key points at any more. Its bytes have no twin, and the
+    /// open still reads them, so one more fault on that batch makes the
+    /// next open refuse. A merge removes the pair ([`Journal::merge`],
+    /// [`Journal::holds_stale_damage`]).
+    stale: Option<u64>,
 }
 
 impl<P: LocalStorageProvider, K: Key> std::fmt::Debug for Journal<P, K> {
@@ -517,7 +523,7 @@ async fn scan_pairs<F: LocalStorageFile, K: Key>(
 
 /// Hint blocks to write back: the pair, and per batch the offset in its
 /// hint file, the bytes and the writes they name.
-type Rewrite = (u64, Vec<(u64, Vec<u8>, Vec<Resolved>)>);
+type Rewrite = (u64, Vec<(u64, Vec<u8>, Vec<Resolved>, bool)>);
 
 /// After the scan: the last batch, the header of the new pair that fences
 /// the last one, and the rebuilt hints of its tail batches to write back.
@@ -766,9 +772,20 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             poisoned: false,
             scrub_at: None,
             merge_at: None,
+            stale: None,
         };
         journal.start_pair(&header).await?;
+        journal.claim_copy();
         Ok(journal)
+    }
+
+    /// Claim the meta file for the journal's shard, when it names one: the
+    /// machine holds a copy while the file is there, also an empty journal
+    /// that holds no record ([`moonpool_buggify::record::claim`]).
+    fn claim_copy(&self) {
+        if let Some(shard) = &self.config.shard {
+            moonpool_buggify::record::claim(shard, format!("{}/{META_NAME}", self.dir));
+        }
     }
 
     /// Open the journal in `dir` and recover it. `Ok(None)`: there is no
@@ -889,17 +906,18 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             poisoned: false,
             scrub_at: None,
             merge_at: None,
+            stale: None,
         };
 
         // The tail batches kept with rebuilt hints: write them back before
         // the fence makes them part of a sealed pair.
         if let Some((number, batches)) = rewrite {
-            for (at, bytes, writes) in batches {
+            for (at, bytes, writes, rebuilt) in batches {
                 journal.declare_rewrite(number, &writes, at, None);
                 let mut buf = block_buf(bytes.len());
                 buf.as_mut_slice().copy_from_slice(&bytes);
                 write_blocks_durable(&journal.pairs[&number].hint, at / BLOCK_U64, buf).await?;
-                recovery.hints_rewritten = true;
+                recovery.hints_rewritten |= rebuilt;
             }
         }
 
@@ -912,6 +930,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             )
             .await?;
         }
+        journal.claim_copy();
         Ok(Some((journal, recovery)))
     }
 
@@ -1103,6 +1122,19 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         hint_off: u64,
         block: Option<&Range<u64>>,
     ) {
+        self.declare_rewrite_to(file, writes, hint_off, block, None);
+    }
+
+    /// [`Self::declare_rewrite`], with the end of the entries' padding when
+    /// the rewrite writes the last data block of the batch again.
+    fn declare_rewrite_to(
+        &self,
+        file: u64,
+        writes: &[Resolved],
+        hint_off: u64,
+        block: Option<&Range<u64>>,
+        data_end: Option<u64>,
+    ) {
         if let Some(shard) = &self.config.shard
             && moonpool_buggify::record::is_active()
         {
@@ -1118,9 +1150,13 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                     meets(&slot) || write.key_area().is_some_and(|area| meets(&area))
                 })
             };
-            records::declare_rewrite::<K>(shard, (&hint, &data), writes, (slots_end, end), |w| {
-                touches(w) && self.is_live(file, w)
-            });
+            records::declare_rewrite::<K>(
+                shard,
+                (&hint, &data),
+                writes,
+                (slots_end, end, data_end),
+                |w| touches(w) && self.is_live(file, w),
+            );
         }
     }
 
@@ -1427,6 +1463,18 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             self.delete_below(first_file).await?;
         }
         Ok(())
+    }
+
+    /// Whether a scrub found damage that only a merge removes: an entry
+    /// that no key points at any more, in a pair that is still here. Call
+    /// [`merge`](Self::merge) until this is false, whatever the count of
+    /// pairs: the merge closes the active pair first when it is the one. A
+    /// merge stops at a live damaged entry ([`Merge::damaged`]): write that
+    /// key again or clear it first, or this stays true.
+    #[must_use]
+    pub fn holds_stale_damage(&self) -> bool {
+        self.stale
+            .is_some_and(|pair| self.pairs.contains_key(&pair))
     }
 
     /// The oldest pair that must stay: the oldest any key points into,

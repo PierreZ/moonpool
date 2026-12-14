@@ -444,7 +444,8 @@ async fn turn(
             let found: Vec<u64> = scrub.damaged.iter().map(|(p, _)| *p).collect();
             cluster.with(|state| state.found_bad(&me, found));
         }
-        1 if journal.pairs().len() > 3 => {
+        // Damage on a dead record goes only with its pair.
+        1 if journal.pairs().len() > 3 || journal.holds_stale_damage() => {
             journal
                 .merge(ctx.random().random_range(4096..262_144))
                 .await?;
@@ -664,7 +665,10 @@ impl FaultInjector for HelixStrike {
     async fn inject(&mut self, ctx: &FaultContext) -> SimulationResult<()> {
         let nodes = ctx.process_ips();
         while !ctx.chaos_shutdown().is_cancelled() {
-            let wait = Duration::from_millis(ctx.random().random_range(20..200));
+            // The nodes heal what they find (a put, a scrub that rewrites
+            // a hint or padding, a merge): strikes come often enough that
+            // damage on every node at once still happens.
+            let wait = Duration::from_millis(ctx.random().random_range(5..50));
             let _ = ctx.time().sleep(wait).await;
             Self::watch(ctx, &nodes)?;
             let Some(node) = nodes.get(ctx.random().random_range(0..nodes.len().max(1))) else {

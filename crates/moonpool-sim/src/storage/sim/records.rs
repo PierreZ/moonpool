@@ -1018,6 +1018,17 @@ impl StorageEngine {
         self.state.record_view(ip, &Hypothesis::default()).report()
     }
 
+    /// Keep a [`claim`](moonpool_buggify::record::claim) of a task of
+    /// `owner`: the file at `path` on its disk belongs to its copy of
+    /// `shard`.
+    pub(crate) fn claim_file(&mut self, owner: IpAddr, shard: &str, path: &str) {
+        self.state
+            .claims
+            .entry(owner)
+            .or_default()
+            .insert(normalize_path(path), Arc::from(shard));
+    }
+
     /// Keep a `record!` call of a task of `owner`.
     pub(crate) fn declare_record(&mut self, owner: Option<IpAddr>, record: Record) {
         let number = self.state.records.declare(owner, record);

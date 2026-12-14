@@ -289,6 +289,22 @@ impl SimWorld {
         self.inner.read().storage.admit_fault(fault)
     }
 
+    /// A crash decided for `ip` landed on its disk: read the damage it
+    /// left into the fault engine first, while the copies it tore still
+    /// count as lost to the crash, then mark the machine down. Read the
+    /// other way round, the copies would count whole between the landing
+    /// and the next read of the disks, and a crash the code caused would
+    /// then leave damage that no fault explains. Draws no randomness.
+    pub(crate) fn crash_landed_in_shards(&self, ip: IpAddr) {
+        let inner = self.inner.read();
+        let Some(book) = inner.storage.shard_book() else {
+            return;
+        };
+        let names = book.shards_of(ip);
+        inner.storage.refresh_shard_names(Some(&names));
+        book.crash_landed(ip);
+    }
+
     /// Read the copies of the shards `names` (every shard for `None`) off
     /// the disks into the fault engine. Draws no randomness.
     pub(crate) fn refresh_shard_copies(&self, names: Option<&[String]>) {

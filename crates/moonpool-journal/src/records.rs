@@ -101,12 +101,14 @@ pub(crate) fn declare_puts(
 /// `declared` picks the writes whose bytes the rewrite holds and that are
 /// the copy of their key the journal reads: each gets its hint record, its
 /// key and its entry, and the paddings it owns. A damaged entry's write is
-/// never declared: nothing new holds it.
+/// never declared: nothing new holds it. `data_end`: where the entries'
+/// padding ends, when the rewrite writes the last data block again
+/// (`None`: the entries keep the padding the commit declared).
 pub(crate) fn declare_rewrite<K: Key>(
     shard: &str,
     (path, data): (&str, &str),
     writes: &[Resolved],
-    (slots_end, end): (u64, u64),
+    (slots_end, end, data_end): (u64, u64, Option<u64>),
     declared: impl Fn(&Resolved) -> bool,
 ) {
     if !moonpool_buggify::record::is_active() {
@@ -137,7 +139,7 @@ pub(crate) fn declare_rewrite<K: Key>(
         shard,
         (path, data),
         &puts,
-        (slots_end, end, None),
+        (slots_end, end, data_end),
         (last, last_long),
     );
 }

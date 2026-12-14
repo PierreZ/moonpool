@@ -385,7 +385,11 @@ impl StorageEngine {
     ) -> Result<StorageActions, StorageError> {
         let (_, missing) = self.resolve_path(owner_ip, path, true)?;
         for directory in missing {
-            self.state.directories.insert((owner_ip, directory));
+            // A directory is there again: the name a crash lost no longer
+            // counts as lost, as for a file.
+            let name = (owner_ip, directory);
+            self.state.lost_entries.remove(&name);
+            self.state.directories.insert(name);
         }
         Ok(StorageActions::default())
     }
@@ -1891,6 +1895,7 @@ impl StorageEngine {
     pub(crate) fn wipe_process(&mut self, ip: IpAddr) -> StorageActions {
         self.state.failed_disks.remove(&ip);
         self.state.records.crashed(ip);
+        self.state.claims.remove(&ip);
         self.state.disk_episodes.remove(&ip);
         self.state.busy_until.remove(&ip);
         self.state.queued.retain(|_, queued| queued.owner_ip != ip);

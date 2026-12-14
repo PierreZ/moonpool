@@ -68,7 +68,7 @@ Four rules hold:
 
 1. **Each call is the whole truth for that name.** The last call wins and overwrites the topology, from any caller. Call `shard!` from the place that decides the members, so that a late call does not bring back an old set.
 2. **The shard remembers its rule.** The first call gives `keep`. A later call without `keep` keeps the rule, and a call with it changes the rule. A first call with no rule is an error of the code under test: the run reports it as an `assert_always!` violation.
-3. **A call that adds a machine says it holds a whole copy.** A machine that is still catching up is not a member yet. A machine wiped earlier counts as a copy again once a call adds it back (a call after one that did not list it). A call that lists it as the last call did refills nothing.
+3. **A call that adds a machine says it holds a whole copy, unless the disk can say it.** A machine that is still catching up is not a member yet. For a shard whose records the code names (`record!`), the disk is the proof: a machine a call adds holds no copy until a record of the shard lands on its disk, and a wiped machine holds a copy again as soon as one does. A machine wiped before a move added it, whose process never writes again, so stays lost. For a shard with no record, a machine wiped earlier counts as a copy again once a call adds it back (a call after one that did not list it). A call that lists it as the last call did refills nothing.
 4. **Members are addresses the simulator knows.** `members` and `next` take any iterator of items that convert into `Replica`: `&str`, `String`, `IpAddr` or `SocketAddr`. A plain IP (`"10.0.1.1"`) or an IP and a port (`"10.0.1.1:4500"`) both name the process at that IP.
 
 With `next`, the shard is moving. Until a later call without `next`, the set `members` and the set `next` must both keep their copies.
@@ -92,7 +92,7 @@ A **copy** is what one machine holds for one shard. The engine counts a copy as 
 
 - its machine is **stopped**: down with no time to come back. A hold-down (`FaultContext::crash`), a self-crash with no restart delay and a retired machine are stops. The copy comes back with the restart.
 - its machine has a **wipe** that is decided and has not landed yet.
-- the copy is **empty**: a wipe landed. It stays lost until a `shard!` call adds the machine back: the code drops it, rebuilds the copy, and lists it again. A call that names it as the last call did refills nothing, so a set restated while a member is gone (a move away from it, a renewal) keeps that copy lost.
+- the copy is **empty**: a wipe landed, or a call added the machine to a shard whose records the code names. For such a shard it stays lost until a record of the shard lands on the machine's disk. For a shard with no record, it stays lost until a `shard!` call adds the machine back: the code drops it, rebuilds the copy, and lists it again. A call that names it as the last call did refills nothing, so a set restated while a member is gone (a move away from it, a renewal) keeps that copy lost.
 - the copy is **damaged**, as read off the disk: a damaged byte that no record names (see [Records](#records-a-copy-finer-than-a-disk)), a failed disk, or a lost directory entry. The copy is clean again once the damaged bytes are rewritten, truncated or deleted.
 - its machine has a **crash** that is decided and the copy is **dirty**: a crash could tear a byte or a directory entry that is not synced, and that tear would damage the copy.
 
@@ -130,6 +130,8 @@ A **record** is one identifier of a shard, the same on every member (a Paxos slo
 
 The **price** of a storage fault is what it changes in that view of the disk: the records it damages, and the whole copies it costs. The engine judges each record it damages as `Fault::Record(ip, shard, id)` and each whole copy as `Fault::Damage(ip, shard)`, and the fault lands only when every one is allowed. Rot, a torn or misdirected write, a phantom write, an unreadable page, a failed writeback and a lost directory entry are all priced this way; a crash is priced by its dirty bytes and the writes it cuts in flight before the engine admits it; a failed writeback reverts bytes but keeps the file's length. The random families roll their coins first and ask the engine only when a coin hits, so a verdict never moves the stream.
 
+A store that holds no record yet is still a copy: an empty journal on a machine a call added. The code says so with `record::claim(shard, path)` once the file is on the disk (moonpool-journal claims its meta file at create and at open). While the disk holds that file the machine has a copy of the shard; a wipe removes the claim, and only a new claim or a record that lands gives the copy back. A directory a crash lost costs its copy until the code creates it again.
+
 `moonpool-journal` declares its puts this way when it names its shard (`JournalConfig::shard`). Three read-only calls let a test check that a program's declarations are true, on `SimWorld` (by machine), on `SimStorageProvider` (its own disk) and, for the first, on `FaultContext`:
 
 | Method | Returns |
@@ -144,7 +146,7 @@ Outside a simulation `record!` does nothing, like `shard!`. In a simulation, a r
 
 ## The Rule
 
-After a fault, every set of every shard on the target still keeps at least the copies its `Keep` needs, for the whole copies and for each record some copy lost on its own. A fault that does not lower the count of a set costs that set nothing. So faults pile up for free on a copy that is already lost, and the engine waits for a repair before it takes another copy.
+After a fault, every set of every shard on the target still keeps at least the copies its `Keep` needs, for the whole copies and for each record some copy lost on its own. A fault that does not lower the count of a set costs that set nothing. So faults pile up for free on a copy that is already lost, and the engine waits for a repair before it takes another copy. Damage can heal (the code repairs the bytes from the rest of the copy), but some faults turn damage into a loss that cannot heal: a wipe erases the copy for good, and a second fault on a damaged copy can leave nothing to repair it from (a crash tears one of two twin headers, and rot takes the other). For these faults a copy lost only to damage still counts: a wipe (on every shard of the machine), damage on a copy of the shard that is damaged already, and a reboot of a machine whose damaged copy holds writes a crash may tear. Each must leave every set of the shard with the copies that can heal (not stopped, not wiped) that its `Keep` needs, also when the set is already below its rule.
 
 A fault that the code causes itself is recorded, not judged. A process that crashes itself (`SimContext::crash`, `SimContext::crash_self`) made that decision, so the engine counts it and never refuses it.
 
@@ -186,7 +188,7 @@ A refused storage fault still makes its random draw, so the stream of a seed doe
 The engine checks the run, and either check makes it red:
 
 - **Never beyond the rule.** After every step, no set of a shard is below its rule. The copies are read off the disks at most every 100 ms of simulated time. A fault the engine admitted never puts a set there (the simulator stops a machine from writing once its crash is decided, so a copy cannot turn dirty and torn behind the engine's back). A fault the code causes itself (a self-crash, a retired process) is its own act: the engine records it and leaves out the shards that fault put below their rule on that machine, until they are back within it. What is left is damage that nobody judged, such as `corrupt_bytes_unjudged` past the rule or a direct world injection: `fault engine: no shard goes below its rule`.
-- **It settles.** When the workloads are done and before `check()` runs, every shard is back within its rule, whatever put it below. The repair must happen in the quiet tail between the end of the chaos window and the end of the workloads, while the processes still run: `fault engine: every shard is back within its rule after the faults stop`. A copy the code stopped and never restarted fails it.
+- **It settles.** When the quiet tail ends, every shard is back within its rule, whatever put it below: `fault engine: every shard is back within its rule after the faults stop`. The repair must happen in the quiet tail, while the processes still run. In a run whose processes stop before `check()`, the quiet tail is the time between the end of the chaos window and the end of the workloads, so the engine judges before `check()` runs. In a run whose `check()` runs on the live processes (`chaos_until_run_ends`), the quiet tail is `check()` itself, so the engine judges once every `check()` returned, before the processes stop. A copy the code stopped and never restarted fails it.
 
 A must-reach mark, `shard: a shard spends time with no room left`, records that some shard reached the limit.
 

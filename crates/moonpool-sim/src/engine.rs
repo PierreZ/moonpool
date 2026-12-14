@@ -17,9 +17,12 @@
 //!
 //! - its machine is down with no time to come back ([`Fault::Stop`]), until
 //!   an explicit restart;
-//! - it is empty after a wipe, until a later declaration adds the machine
-//!   back (one that follows a declaration without it); a declaration that
-//!   lists it again, as the last one did, refills nothing;
+//! - it is empty after a wipe: for a shard whose records the code names
+//!   (`record!`, `record::claim`), until a keyed byte or a claimed file of
+//!   the shard is on its disk again ([`Engine::keyed`]); for another shard,
+//!   until a later declaration adds the machine back (one that follows a
+//!   declaration without it), and a declaration that lists it again, as
+//!   the last one did, refills nothing;
 //! - it is damaged, until the disk shows the repair ([`Engine::repaired`]);
 //! - its machine has a wipe that is decided and has not landed yet;
 //! - its machine has a crash that is decided and has not landed yet, and
@@ -225,7 +228,10 @@ pub enum Live {
 /// One copy, as the engine counts it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Copy {
-    /// Erased by a wipe, and not added back by a declaration since.
+    /// Holds nothing of the shard: erased by a wipe, or added by a call
+    /// to a shard whose records the code names. A record that lands on
+    /// the disk since, or (for a shard with no record) a call that adds
+    /// the machine back, ends it.
     pub empty: bool,
     /// Damaged on the disk, and not repaired since.
     pub damaged: bool,
@@ -269,6 +275,9 @@ struct Shard {
     fresh: BTreeSet<IpAddr>,
     /// The records of each copy that are lost on their own.
     records: BTreeMap<IpAddr, Records>,
+    /// Whether the code names the shard's records with `record!`: some
+    /// disk showed a byte keyed to it.
+    keyed: bool,
 }
 
 impl Shard {
@@ -429,13 +438,15 @@ impl Engine {
             }
         };
         let old = self.shards.remove(name);
-        let (copies, records, mut fresh) = old.as_ref().map_or_else(Default::default, |shard| {
-            (
-                shard.copies.clone(),
-                shard.records.clone(),
-                shard.fresh.clone(),
-            )
-        });
+        let (copies, records, mut fresh, keyed) =
+            old.as_ref().map_or_else(Default::default, |shard| {
+                (
+                    shard.copies.clone(),
+                    shard.records.clone(),
+                    shard.fresh.clone(),
+                    shard.keyed,
+                )
+            });
         let mut shard = Shard {
             keep,
             members: members.into_iter().collect(),
@@ -443,6 +454,7 @@ impl Engine {
             copies,
             fresh: BTreeSet::new(),
             records,
+            keyed,
         };
         let listed: Vec<IpAddr> = shard
             .sets()
@@ -456,12 +468,17 @@ impl Engine {
         fresh.extend(added.iter().copied());
         fresh.retain(|ip| listed.contains(ip));
         shard.fresh = fresh;
-        // Only a machine that this call adds holds a whole copy again: the
-        // code put a new copy there. A machine that the last call listed
-        // too keeps the copy it has, so a call that restates a set never
-        // refills a wiped copy.
+        // A shard whose records the code names (`record!`): a machine this
+        // call adds holds nothing until a record of the shard lands on its
+        // disk ([`Engine::keyed`]). Its machine may have been wiped, and
+        // its process may never write the shard again: only the disk
+        // proves the copy. A shard with no record names its copies by the
+        // calls alone: a machine this call adds holds a whole copy again,
+        // the code put a new copy there. A machine that the last call
+        // listed too keeps the copy it has, so a call that restates a set
+        // never refills a wiped copy.
         for ip in added {
-            shard.copies.entry(ip).or_default().empty = false;
+            shard.copies.entry(ip).or_default().empty = shard.keyed;
         }
         self.shards.insert(name.to_string(), shard);
         // A declaration that takes a set below its rule (it drops a copy
@@ -690,7 +707,74 @@ impl Engine {
                 });
             }
         }
+        if let Some(broken) = self.breaks_healable(fault) {
+            return Err(Refusal::Rule {
+                fault: fault.clone(),
+                shard: broken.0,
+                next: broken.1.next,
+                keeps: broken.1.keeps,
+                of: broken.1.of,
+                needs: broken.1.needs,
+            });
+        }
         Ok(())
+    }
+
+    /// `fault` judged on the copies that can still heal. A copy lost only
+    /// to damage (a torn or rotten byte, a crash that tears it) comes back
+    /// when the code repairs it from the rest of the copy, but two faults
+    /// on one copy can leave nothing to repair it from (a crash tears one
+    /// of two twin headers, and rot takes the other), and a wiped copy
+    /// never comes back. So these faults count a copy that can heal as a
+    /// copy: a wipe, on every shard of the machine; damage, on its shard,
+    /// when the copy there is damaged already; and a reboot, on each shard
+    /// whose copy there is damaged and holds writes a crash may tear. Such
+    /// a fault is refused when a set of the shard would keep fewer copies
+    /// that can heal than its rule needs, also when the set is already
+    /// below its rule: faults pile on a lost copy, but none turns damage
+    /// the code can repair into a loss it cannot.
+    fn breaks_healable(&self, fault: &Fault) -> Option<(String, Broken)> {
+        let ip = fault.machine();
+        let can_heal = |shard: &Shard, at: IpAddr| {
+            !matches!(self.live(at), Live::Stopped | Live::Wiping)
+                && !shard.copies.get(&at).is_some_and(|copy| copy.empty)
+        };
+        let copy = |shard: &Shard| shard.copies.get(&ip).copied().unwrap_or_default();
+        let strikes = |name: &str, shard: &Shard| match fault {
+            Fault::Wipe(_) => true,
+            Fault::Damage(_, target) | Fault::Record(_, target, _) => {
+                target == name && copy(shard).damaged
+            }
+            Fault::Reboot(_) => copy(shard).damaged && copy(shard).dirty,
+            Fault::Stop(_) => false,
+        };
+        for (name, shard) in &self.shards {
+            if !shard.holds(ip) || !can_heal(shard, ip) || !strikes(name, shard) {
+                continue;
+            }
+            for (next, set) in shard.sets() {
+                if !set.contains(&ip) {
+                    continue;
+                }
+                let keeps = set
+                    .iter()
+                    .filter(|at| **at != ip && can_heal(shard, **at))
+                    .count();
+                let needs = shard.keep.needs(set.len());
+                if keeps < needs {
+                    return Some((
+                        name.clone(),
+                        Broken {
+                            next,
+                            keeps,
+                            of: set.len(),
+                            needs,
+                        },
+                    ));
+                }
+            }
+        }
+        None
     }
 
     /// What `fault` would strike, when the rule allows it (see [`Aim`]).
@@ -954,6 +1038,27 @@ impl Engine {
     pub fn restarted(&mut self, ip: IpAddr) {
         self.version += 1;
         self.machines.entry(ip).or_default().live = Live::Up;
+    }
+
+    /// The disk of `ip` shows a byte keyed to a record of the shard: the
+    /// code names the shard's records, and the machine's copy holds one,
+    /// written since its last wipe (a wipe erases every key). An empty
+    /// copy is whole again.
+    pub fn keyed(&mut self, ip: IpAddr, shard: &str) {
+        let name = shard;
+        let Some(shard) = self.shards.get_mut(name) else {
+            return;
+        };
+        if !shard.keyed {
+            shard.keyed = true;
+            self.version += 1;
+        }
+        if let Some(copy) = shard.copies.get_mut(&ip)
+            && copy.empty
+        {
+            copy.empty = false;
+            self.version += 1;
+        }
     }
 
     /// The disk shows damage in the machine's copy of the shard. On the
@@ -1383,6 +1488,127 @@ mod tests {
             "an added machine holds a whole copy"
         );
         assert_eq!(e.slack("s"), Some(1));
+    }
+
+    #[test]
+    fn no_wipe_erases_a_damaged_copy_the_rule_still_needs() {
+        let mut e = engine(3);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        // The code's own crashes tear two copies: the set is below its
+        // rule, and both copies can still heal.
+        e.damaged(ip(1), "s");
+        e.damaged(ip(2), "s");
+        assert_eq!(e.slack("s"), Some(0));
+        assert!(
+            e.check(&Fault::Reboot(ip(1))).is_ok(),
+            "a reboot piles on a lost copy"
+        );
+        e.apply(&Fault::Wipe(ip(1)))
+            .expect("2 and 3 can heal, and the rule needs 2");
+        e.crash_landed(ip(1));
+        assert!(
+            e.check(&Fault::Wipe(ip(2))).is_err(),
+            "a wipe would leave one copy that can heal, and the rule needs 2"
+        );
+        assert!(
+            e.check(&Fault::Wipe(ip(3))).is_err(),
+            "nor a wipe of the whole copy"
+        );
+        // Machine 2 heals: the set is back within its rule, and a wipe of
+        // it would take it below again.
+        e.repaired(ip(2), "s");
+        assert!(e.check(&Fault::Wipe(ip(2))).is_err());
+        assert!(
+            e.check(&Fault::Reboot(ip(2))).is_ok(),
+            "a reboot is a pause"
+        );
+    }
+
+    #[test]
+    fn no_fault_on_a_damaged_copy_leaves_nothing_to_heal_it_from() {
+        let mut e = engine(3);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        // Crashes tore one header of machines 1 and 2: their copies are
+        // lost, and the code repairs each from its twin header.
+        e.damaged(ip(1), "s");
+        e.damaged(ip(2), "s");
+        assert!(
+            e.check(&Fault::Damage(ip(1), "s".into())).is_ok(),
+            "2 and 3 can heal: more damage piles on the lost copy"
+        );
+        e.apply(&Fault::Wipe(ip(2)))
+            .expect("1 and 3 can heal, and the rule needs 2");
+        e.crash_landed(ip(2));
+        assert!(
+            e.check(&Fault::Damage(ip(1), "s".into())).is_err(),
+            "rot on the twin would leave only 3 to heal from"
+        );
+        assert!(
+            e.check(&Fault::Record(ip(1), "s".into(), 7)).is_err(),
+            "nor rot on one record of it"
+        );
+        assert!(
+            e.check(&Fault::Reboot(ip(1))).is_ok(),
+            "a reboot of a copy with nothing to tear is a pause"
+        );
+        e.set_dirty(ip(1), "s", true);
+        assert!(
+            e.check(&Fault::Reboot(ip(1))).is_err(),
+            "a crash could tear the twin"
+        );
+        assert!(e.check(&Fault::Stop(ip(1))).is_ok(), "a stop tears nothing");
+        // Machine 1 heals: its copy is whole, and damage is judged as on
+        // any whole copy, which 3 alone cannot spare.
+        e.repaired(ip(1), "s");
+        e.set_dirty(ip(1), "s", false);
+        assert!(e.check(&Fault::Damage(ip(1), "s".into())).is_err());
+        assert!(e.check(&Fault::Reboot(ip(1))).is_ok());
+    }
+
+    #[test]
+    fn a_keyed_copy_is_whole_only_once_a_record_lands() {
+        let mut e = engine(4);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        // The code names its records: some disk shows a key of `s`.
+        e.keyed(ip(2), "s");
+        // A spare is wiped while it holds no copy, and a move adds it.
+        e.apply(&Fault::Wipe(ip(4)))
+            .expect("machine 4 holds no copy");
+        e.crash_landed(ip(4));
+        e.declare(
+            "s",
+            None,
+            [ip(1), ip(2), ip(3)],
+            Some(vec![ip(2), ip(3), ip(4)]),
+        )
+        .expect("rule kept");
+        assert!(
+            e.copy(ip(4), "s").empty,
+            "an added machine holds nothing until a record lands"
+        );
+        assert!(
+            e.check(&Fault::Wipe(ip(2))).is_err(),
+            "the next set keeps 2 of 3 only with machine 2"
+        );
+        // A record of `s` lands on machine 4: its copy is whole.
+        e.restarted(ip(4));
+        e.keyed(ip(4), "s");
+        assert!(!e.copy(ip(4), "s").empty, "the disk proves the copy");
+        assert!(
+            e.check(&Fault::Wipe(ip(2))).is_ok(),
+            "machines 3 and 4 keep the next set"
+        );
+        // A wiped member that writes a record again holds a copy again,
+        // with no call that drops it and adds it back.
+        e.apply(&Fault::Wipe(ip(3))).expect("one loss fits");
+        e.crash_landed(ip(3));
+        assert!(e.copy(ip(3), "s").empty, "the wipe landed");
+        e.restarted(ip(3));
+        e.keyed(ip(3), "s");
+        assert!(!e.copy(ip(3), "s").empty, "a record landed again");
     }
 
     #[test]

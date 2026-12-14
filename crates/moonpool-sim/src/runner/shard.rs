@@ -227,6 +227,8 @@ pub(crate) struct CopyMarks {
     pub(crate) dirty: BTreeSet<String>,
     /// For the other shards, the records lost on their own.
     pub(crate) records: BTreeMap<String, crate::engine::Records>,
+    /// The shards that some byte of the disk carries a `record!` key of.
+    pub(crate) keyed: BTreeSet<String>,
 }
 
 #[derive(Debug, Default)]
@@ -572,6 +574,12 @@ impl ShardBook {
         self.lock().engine.restarted(ip);
     }
 
+    /// Whether the engine already holds `ip`'s copy of `shard` damaged.
+    pub(crate) fn knows_damaged(&self, ip: IpAddr, shard: &str) -> bool {
+        let book = self.lock();
+        book.engine.holds(ip, shard) && book.engine.copy(ip, shard).damaged
+    }
+
     /// Set what the disks show for every copy of the shards `names`
     /// (every shard for `None`): `read(ip)` answers the shards whose copy
     /// on `ip` shows damage, and those whose copy holds writes not synced.
@@ -580,7 +588,11 @@ impl ShardBook {
     /// whose crash is decided counts as lost at once, as the crash will
     /// tear it. The simulator stops a machine from writing once its crash
     /// is decided (the kill lands one tick later), so this stays rare.
-    pub(crate) fn refresh(&self, names: Option<&[String]>, read: &dyn Fn(IpAddr) -> CopyMarks) {
+    pub(crate) fn refresh(
+        &self,
+        (names, only): (Option<&[String]>, Option<IpAddr>),
+        read: &dyn Fn(IpAddr) -> CopyMarks,
+    ) {
         // Which copies to read, under the lock; the disks are read with
         // the lock released, since `read` asks the book which shards a
         // disk holds whole.
@@ -592,6 +604,7 @@ impl ShardBook {
             );
             book.engine
                 .machines()
+                .filter(|ip| only.is_none_or(|only| only == *ip))
                 .map(|ip| {
                     let held: Vec<String> = names
                         .iter()
@@ -620,6 +633,9 @@ impl ShardBook {
                 }
                 book.engine
                     .set_dirty(ip, &name, marks.dirty.contains(&name));
+                if marks.keyed.contains(&name) {
+                    book.engine.keyed(ip, &name);
+                }
             }
         }
     }

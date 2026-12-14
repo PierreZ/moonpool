@@ -43,6 +43,13 @@
 //!    identifier counts as kept. An unreadable sector costs every key in
 //!    its I/O block.
 //!
+//! A store whose shard is empty holds no record, and still holds a copy:
+//! [`claim`] says that a file belongs to the machine's copy of a shard.
+//! While the disk holds that file, the copy is there; a wipe or a delete
+//! of the file ends it. A machine that a wipe emptied holds no copy until
+//! a record lands on it or its code claims a file again, so a copy that
+//! the code lists on a machine where it never runs again stays lost.
+//!
 //! The writes that follow the declaration land its locations, in one write
 //! or in several. A newer declaration of the same bytes overtakes an older
 //! one that no write landed there yet. Like
@@ -90,6 +97,12 @@ pub struct Record {
 pub trait Sink {
     /// A `record!` call ran.
     fn declare(&self, record: Record);
+
+    /// A [`claim`] call ran: the file at `path` belongs to the caller's
+    /// copy of `shard`.
+    fn claim(&self, shard: &str, path: &str) {
+        let _ = (shard, path);
+    }
 }
 
 thread_local! {
@@ -129,6 +142,18 @@ pub fn declare_at(record: Record) {
     SINK.with(|slot| {
         if let Some(sink) = slot.borrow().as_ref() {
             sink.declare(record);
+        }
+    });
+}
+
+/// The file at `path` belongs to this machine's copy of `shard`: while the
+/// disk holds it, the copy is there, even with no record in it. Say it
+/// once the file is on the disk (a store created, or opened). Inert
+/// outside a simulation.
+pub fn claim(shard: &str, path: impl AsRef<Path>) {
+    SINK.with(|slot| {
+        if let Some(sink) = slot.borrow().as_ref() {
+            sink.claim(shard, &path.as_ref().to_string_lossy());
         }
     });
 }
