@@ -74,7 +74,10 @@ const CLUSTER: &str = "helix_cluster";
 pub const CHAOS: Duration = Duration::from_secs(30);
 
 /// How long the workload runs: the faults, then a quiet tail to heal in.
-pub const RUN_FOR: Duration = Duration::from_secs(40);
+/// The tail outlasts the longest recovery delay of a reboot (10 s) with
+/// room for the open: a node killed as the faults stop is back and healed
+/// before the check.
+pub const RUN_FOR: Duration = Duration::from_secs(45);
 
 /// The id of version `version` of `position`.
 fn id_of(position: u64, version: u64) -> Id {
@@ -352,10 +355,10 @@ async fn rebuild(
         }
     }
     let mut journal = Journal::<_>::create(provider.clone(), DIR, ID, config(), b"").await?;
-    let truth = cluster.with(|state| {
-        state.rewriting(&me, 0..POSITIONS);
-        state.truth.clone()
-    });
+    // The node holds nothing until the commit lands: every position stays
+    // counted damaged on it until the commit returns. It is out of the
+    // members meanwhile, so the engine keeps the other copies whole.
+    let truth = cluster.with(|state| state.truth.clone());
     let mut batch = Batch::new();
     for position in 0..POSITIONS {
         let version = truth.get(&position).copied().unwrap_or(0);
@@ -527,7 +530,7 @@ impl Workload for HelixWorkload {
         let cluster = Cluster::shared(ctx.state());
         let nodes = ctx.topology().ips_in_group("helix_node");
         // Every node reads every position at the truth's version, with
-        // nothing left damaged: the faults stopped ten seconds ago.
+        // nothing left damaged: the faults stopped fifteen seconds ago.
         let (behind, reached) = cluster.with(|state| {
             let mut behind = Vec::new();
             for node in &nodes {

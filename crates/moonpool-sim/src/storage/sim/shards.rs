@@ -216,15 +216,40 @@ impl StorageState {
 
     /// What `fault` costs on `ip`'s disk now, and what the disk shows now.
     fn price(&self, ip: IpAddr, fault: &Hypothesis) -> (RecordView, RecordView) {
-        let now = self.disk_now(ip);
+        let mut now = self.disk_now(ip);
+        // A crash decided and not landed yet will end the boot: the price
+        // reads both sides with it, so a fault that lands before the kill
+        // pays for what the crash makes of it (keys of declarations still
+        // being written count as no key once the crash abandons them).
+        now.crash = self.shards.as_ref().is_some_and(|book| book.crashing(ip));
         let mut after = now.clone();
         after.damage.extend(fault.damage.iter().cloned());
         after.lost.extend(fault.lost.iter().cloned());
         after.rekey.clone_from(&fault.rekey);
         after.durable = fault.durable;
-        after.crash = fault.crash;
+        after.crash |= fault.crash;
+        after.exit = fault.exit;
         let before = self.record_view(ip, &now);
         (self.record_view(ip, &after).beyond(&before), before)
+    }
+
+    /// Whether the rule allows the boot of `ip` to end with no crash
+    /// physics: a kill that keeps the page cache, a graceful reboot, a
+    /// restart in place. The disk keeps every byte, but the end abandons
+    /// every declaration still being written (rule 6), and damage on the
+    /// bytes one already holds then costs the whole copy. `count` counts
+    /// the answer, as for [`fault_allowed`](Self::fault_allowed).
+    pub(crate) fn exit_allowed(&self, ip: IpAddr, count: bool) -> bool {
+        let names = self.machine_shards(ip);
+        self.refresh_shards(Some(&names));
+        self.fault_allowed(
+            ip,
+            &Hypothesis {
+                exit: true,
+                ..Hypothesis::default()
+            },
+            count,
+        )
     }
 
     /// Whether the rule allows `fault` on `ip`'s disk. `count` counts the
@@ -506,6 +531,7 @@ mod tests {
     use moonpool_buggify::shard::{Declaration, Keep, replicas};
     use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 
+    use super::Hypothesis;
     use crate::engine::{Fault, Refusal};
     use crate::runner::shard::{GroupConfig, GroupFaults, ShardBook};
     use crate::{SimWorld, StorageConfiguration};
@@ -957,20 +983,46 @@ mod tests {
         );
     }
 
-    /// A boot can end with no judgement (a kill that keeps the page cache,
-    /// the kill at the end of a grace, an exit of the code), and its end
-    /// abandons every declaration still being written: damage on the bytes
-    /// such a declaration already holds then has no key, and costs the
-    /// whole copy. The copy counts that while the declaration is still
-    /// being written, so rot on another copy waits. (Seed
-    /// 8322219399636098278 of the helix: a phantom write hit a batch still
-    /// being written, a kill that keeps the cache ended the boot, and the
-    /// copy was lost whole with no fault the engine judged.)
+    /// On `owner`, in a task the machine owns (a declaration needs an
+    /// owner for its boot's end to abandon it): run `job`.
+    fn owned(
+        sim: &mut SimWorld,
+        owner: &str,
+        job: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let mut job = Some(job);
+        let mut task = None;
+        let owner = ip(owner);
+        crate::executor::Executor::new(0)
+            .block_on(std::future::poll_fn(|context| {
+                let handle = task.get_or_insert_with(|| {
+                    crate::executor::spawn_owned("writer", owner, job.take().expect("once"))
+                });
+                if let std::task::Poll::Ready(done) = std::pin::Pin::new(handle).poll(context) {
+                    return std::task::Poll::Ready(done);
+                }
+                if sim.has_pending_events() {
+                    sim.step();
+                }
+                context.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }))
+            .expect("the job ends");
+    }
+
+    /// The end of a boot with no crash physics (a kill that keeps the page
+    /// cache, which is what a refused crash becomes, a graceful reboot)
+    /// abandons every declaration still being written, and damage on the
+    /// bytes one already holds then costs the whole copy. The engine judges
+    /// that end like any fault. (Seed 8322219399636098278 of the helix: a
+    /// phantom write hit a batch still being written, a kill that keeps
+    /// the cache ended the boot, and the copy was lost whole with no fault
+    /// the engine judged.)
     #[test]
-    fn damage_on_a_record_being_written_costs_what_an_exit_leaves() {
+    fn the_end_of_a_boot_is_judged_for_the_records_it_abandons() {
         let (mut sim, _book) = world();
         let provider = sim.storage_provider(ip(A));
-        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+        owned(&mut sim, A, async move {
             provider.create_dir_all("d").await.expect("mkdir");
             let file = provider
                 .open("d/f", OpenOptions::create_write())
@@ -982,19 +1034,117 @@ mod tests {
             file.write_at(0, &[7; 512]).await.expect("write");
             file.sync_all().await.expect("sync");
             provider.sync_dir("d").await.expect("sync dir");
-        }));
+        });
         sim.corrupt_process_file_bytes(ip(A), "d/f", 0..512)
             .expect("corrupt");
-        let damage = sim.record_damage(ip(A));
+        let state =
+            |sim: &SimWorld, count| sim.inner.read().storage.state.exit_allowed(ip(A), count);
         assert!(
-            damage.costs_copy_of("s"),
-            "an exit now abandons record 1, and its damaged bytes have no key: {damage:?}"
+            !sim.record_damage(ip(A)).costs_copy_of("s"),
+            "while the boot runs, the record is damaged, not the copy"
+        );
+        assert!(state(&sim, false), "B and C are whole: A may lose its copy");
+        write_record(&mut sim, B, "d/other", Some(2), true);
+        sim.corrupt_process_file_bytes(ip(B), "d/other", 0..512)
+            .expect("corrupt");
+        assert!(
+            !state(&sim, false),
+            "B lost record 2: an end of A's boot would leave one copy of it"
         );
         sim.simulate_exit_for_process(ip(A));
-        let damage = sim.record_damage(ip(A));
         assert!(
-            damage.costs_copy_of("s"),
-            "the exit came: the copy is lost whole, as counted: {damage:?}"
+            sim.record_damage(ip(A)).costs_copy_of("s"),
+            "the end came: the copy is lost whole, as priced"
+        );
+    }
+
+    /// A fault that lands while a crash of its machine is decided is
+    /// priced with that crash: the crash will abandon the declarations
+    /// still being written, so damage on their bytes costs the whole copy.
+    /// (Seed 6721095750019589181 of the helix: a phantom write landed
+    /// between a crash's decision and its kill, priced as one record.)
+    #[test]
+    fn a_fault_before_a_decided_crash_lands_is_priced_with_it() {
+        let (mut sim, _book) = world();
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            provider.create_dir_all("d").await.expect("mkdir");
+            let file = provider
+                .open("d/f", OpenOptions::create_write())
+                .await
+                .expect("open");
+            moonpool_buggify::record!("s", 1, [("d/f", 0..1024)]);
+            file.write_at(0, &[7; 512]).await.expect("write");
+            file.sync_all().await.expect("sync");
+            provider.sync_dir("d").await.expect("sync dir");
+        });
+        write_record(&mut sim, B, "d/other", Some(2), true);
+        sim.corrupt_process_file_bytes(ip(B), "d/other", 0..512)
+            .expect("corrupt");
+        let damage = Hypothesis {
+            damage: vec![("d/f".to_string(), 0..512)],
+            ..Hypothesis::default()
+        };
+        let allowed = |sim: &SimWorld| {
+            sim.inner
+                .read()
+                .storage
+                .state
+                .fault_allowed(ip(A), &damage, false)
+        };
+        assert!(allowed(&sim), "with no crash coming it damages record 1");
+        sim.admit_fault(&Fault::Reboot(ip(A)))
+            .expect("A's copy is clean: its crash is allowed");
+        assert!(
+            !allowed(&sim),
+            "the crash will abandon record 1: its damage would cost A's copy, and B lost record 2"
+        );
+    }
+
+    /// A crash can keep an unsynced length, and a sector it keeps new
+    /// keeps the marks a fault left on it: the crash's price reads the
+    /// marks past the durable end too. (Seed 6721095750019589181 of the
+    /// helix: a phantom write marked the unsynced growth of a batch still
+    /// being written; the crash kept the length and abandoned the batch,
+    /// and the marks on bytes with no key cost the whole copy.)
+    #[test]
+    fn a_crash_is_priced_with_the_marks_past_the_durable_end() {
+        let (mut sim, _book) = world();
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            provider.create_dir_all("d").await.expect("mkdir");
+            let file = provider
+                .open("d/f", OpenOptions::create_write())
+                .await
+                .expect("open");
+            moonpool_buggify::record!("s", 1, [("d/f", 0..512)]);
+            file.write_at(0, &[7; 512]).await.expect("write");
+            file.sync_all().await.expect("sync");
+            provider.sync_dir("d").await.expect("sync dir");
+            // Record 2 waits for its second sector; its first is unsynced
+            // growth.
+            moonpool_buggify::record!("s", 2, [("d/f", 512..1536)]);
+            file.write_at(512, &[8; 512]).await.expect("write");
+        });
+        let dirty = |sim: &SimWorld| sim.inner.read().storage.state.copy_marks(ip(A)).dirty;
+        assert!(dirty(&sim).is_empty(), "a crash only drops the growth");
+        {
+            let mut inner = sim.inner.write();
+            let state = &mut inner.storage.state;
+            let id = *state
+                .path_to_file
+                .get(&(ip(A), "d/f".to_string()))
+                .expect("the file");
+            state
+                .files
+                .get_mut(&id)
+                .expect("the file")
+                .image
+                .mark_damaged(1..2);
+        }
+        assert!(
+            dirty(&sim).contains("s"),
+            "the crash may keep the marked sector with no key: it costs the copy"
         );
     }
 

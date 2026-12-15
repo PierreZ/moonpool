@@ -625,25 +625,21 @@ impl RecordBook {
     }
 
     /// The declarations of `seen` whose keys count as no key (rule 6):
-    /// abandoned already, still being written, or torn by a crash.
-    ///
-    /// A declaration still being written counts as abandoned now, not
-    /// only once its owner's boot ends: a boot can end at any moment with
-    /// no judgement (a kill that keeps the page cache, which is what a
-    /// refused crash becomes, the kill at the end of a grace, an exit of
-    /// the code), and damage on the bytes it holds then has no key. (Seed
-    /// 8322219399636098278 of the helix: a phantom write hit a batch still
-    /// being written, a kill that keeps the cache ended the boot, and the
-    /// copy was lost whole with no fault the engine judged.)
+    /// abandoned already, or, under a crash or the end of a boot, still
+    /// being written by a process, or torn by the crash.
     fn abandoned_in(&self, seen: &BTreeMap<u64, Seen>, fault: &Hypothesis) -> BTreeSet<u64> {
         seen.iter()
             .filter(|(number, seen)| {
                 self.declarations.get(number).is_some_and(|declaration| {
                     declaration.abandoned
-                        || self.pending.contains(number)
+                        || (fault.exit
+                            && declaration.owner.is_some()
+                            && self.pending.contains(number))
                         || (fault.crash
-                            && declaration
-                                .tears(|index| seen.locations.get(&index).map_or(0, |at| at.0)))
+                            && (self.pending.contains(number)
+                                || declaration.tears(|index| {
+                                    seen.locations.get(&index).map_or(0, |at| at.0)
+                                })))
                 })
             })
             .map(|(number, _)| *number)
@@ -663,24 +659,30 @@ impl RecordBook {
             let mut bad = 0;
             let mut complete = true;
             let mut removed = false;
+            // A declaration whose writes are still coming is not bad where
+            // they have not landed yet: the code is writing it.
+            let writing = self.pending.contains(number);
             for (index, location) in declaration.locations.iter().enumerate() {
                 let index = u16::try_from(index).unwrap_or(u16::MAX);
                 let (carried, damaged) = seen.locations.get(&index).copied().unwrap_or_default();
                 let held = location.holds(carried);
                 complete &= held;
                 removed |= location.retired && !held;
-                if damaged || !(held || location.retired) {
+                if damaged || !(held || location.retired || writing) {
                     bad += 1;
                 }
             }
             if bad >= 2 {
                 view.whole.insert(Arc::clone(&declaration.shard));
             }
-            if complete || removed {
+            let hurt = seen.locations.values().any(|(_, damaged)| *damaged);
+            if complete || removed || (writing && hurt) {
                 // A declaration the code took away stands in the way of
                 // the earlier ones: the code no longer holds the record
-                // there, and an earlier declaration is not its copy.
-                let damaged = complete && seen.locations.values().any(|(_, damaged)| *damaged);
+                // there, and an earlier declaration is not its copy. A
+                // declaration still being written with damage on what
+                // landed is the copy it will be: damaged.
+                let damaged = (complete || writing) && hurt;
                 let slot = copies
                     .entry((
                         Arc::clone(&declaration.shard),
@@ -827,6 +829,12 @@ pub(crate) struct Hypothesis {
     /// to its durable one (an unsynced growth is gone, not damaged), and
     /// the boot ends, so a declaration that is not durable is abandoned.
     pub(crate) crash: bool,
+    /// The fault ends the boot of the machine with no crash physics (a
+    /// kill that keeps the page cache, a graceful reboot, a restart in
+    /// place): the bytes keep what they hold, and every declaration of the
+    /// boot still being written is abandoned (rule 6), so damage on the
+    /// bytes it already holds has no key.
+    pub(crate) exit: bool,
     /// For each directory, the shards keyed in the files that lost their
     /// directory entry there: their keys went with the file, but those
     /// copies lost it.
@@ -856,7 +864,7 @@ impl Hypothesis {
 
     /// Whether the fault changes nothing.
     pub(crate) fn is_empty(&self) -> bool {
-        self.damage.is_empty() && self.lost.is_empty() && self.rekey.is_none()
+        self.damage.is_empty() && self.lost.is_empty() && self.rekey.is_none() && !self.exit
     }
 
     /// The keys on `path` once the fault's write gave its bytes theirs, in
@@ -888,17 +896,22 @@ impl Hypothesis {
         // The bytes past the file's end are not there: a mark on the last
         // sector damages none of them. After a crash the end is the
         // durable one: an unsynced growth is gone, not damaged.
+        let visible = self
+            .rekey
+            .as_ref()
+            .filter(|rekey| rekey.path == path)
+            .map_or(0, |rekey| rekey.bytes.end)
+            .max(image.size());
         let end = if self.crash {
             image.durable_size()
         } else {
-            self.rekey
-                .as_ref()
-                .filter(|rekey| rekey.path == path)
-                .map_or(0, |rekey| rekey.bytes.end)
-                .max(image.size())
+            visible
         };
+        // A mark a fault left past the durable end can outlive a crash: the
+        // unsynced length may survive it, and a sector the crash keeps new
+        // keeps its marks. The price takes that worse side.
         let marked = image.damaged_sectors().into_iter().any(|sector| {
-            let bytes = sector * size..((sector + 1) * size).min(end);
+            let bytes = sector * size..((sector + 1) * size).min(visible);
             bytes.start < bytes.end && gaps_in(runs, bytes).any(|gap| image.damage_overlaps(gap))
         });
         if marked {
@@ -1350,14 +1363,15 @@ mod tests {
             damaged(&[("s", 0)]),
             "the old copy is the one that counts"
         );
-        // The new declaration is still being written, and counts as
-        // abandoned already (rule 6): its owner's boot can end at any
-        // moment with no judgement. Damage on the bytes it holds has no key.
         corrupt(&sim, "d/hint", 4);
+        assert_eq!(
+            view(&sim).damaged,
+            damaged(&[("s", 0)]),
+            "a declaration still being written is the copy it will be"
+        );
         assert!(
-            view(&sim).whole.contains("s"),
-            "damage on a declaration still being written costs the copy: {:?}",
-            view(&sim)
+            view(&sim).whole.is_empty(),
+            "the data has not landed yet: no second bad location"
         );
     }
 

@@ -136,9 +136,6 @@ fn view(decls: &[Decl], disk: &Disk, fault: Option<Candidate>) -> View {
                 None => false,
             }
     };
-    // A boot can end at any moment with no judgement, and its end abandons
-    // every declaration still being written: its keys count as no key.
-    let abandoned = |number: usize| disk.pending.iter().any(|(n, _)| *n == number);
     let mut out = View::default();
     let mut keyed_dirs: BTreeMap<&str, BTreeSet<&'static str>> = BTreeMap::new();
     let mut bare: BTreeSet<&str> = BTreeSet::new();
@@ -148,16 +145,16 @@ fn view(decls: &[Decl], disk: &Disk, fault: Option<Candidate>) -> View {
     for path in FILES {
         for sector in 0..SECTORS {
             match disk.keys.get(&(path, sector)) {
-                Some((number, _)) if !abandoned(*number) => {
+                Some((number, _)) => {
                     keyed_dirs
                         .entry(dir(path))
                         .or_default()
                         .insert(decls[*number].shard);
                 }
-                _ if damaged(path, sector) => {
+                None if damaged(path, sector) => {
                     bare.insert(dir(path));
                 }
-                _ => {}
+                None => {}
             }
         }
     }
@@ -175,16 +172,18 @@ fn view(decls: &[Decl], disk: &Disk, fault: Option<Candidate>) -> View {
             .enumerate()
             .map(|(index, at)| disk.keys.get(at) == Some(&(number, index)))
             .collect();
-        if !carried.iter().any(|c| *c) || abandoned(number) {
+        if !carried.iter().any(|c| *c) {
             continue;
         }
+        let writing = disk.pending.iter().any(|(n, _)| *n == number);
         let bad = decl
             .locations
             .iter()
             .zip(&carried)
             .enumerate()
             .filter(|(index, ((path, sector), carried))| {
-                damaged(path, *sector) || !(**carried || disk.retired.contains(&(number, *index)))
+                damaged(path, *sector)
+                    || !(**carried || writing || disk.retired.contains(&(number, *index)))
             })
             .count();
         if bad >= 2 {
@@ -200,8 +199,8 @@ fn view(decls: &[Decl], disk: &Disk, fault: Option<Candidate>) -> View {
             .iter()
             .zip(&carried)
             .any(|((path, sector), carried)| *carried && damaged(path, *sector));
-        if complete || removed {
-            let hurt = complete && any_hurt;
+        if complete || removed || (writing && any_hurt) {
+            let hurt = (complete || writing) && any_hurt;
             let store = dir(decl.locations[0].0);
             let slot = copies
                 .entry((decl.shard, store, decl.id))

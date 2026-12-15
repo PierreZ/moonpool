@@ -523,6 +523,12 @@ impl StorageEngine {
         self.state.admit_fault(fault)
     }
 
+    /// Whether the fault engine allows the boot of `ip` to end with no
+    /// crash physics now (see [`StorageState::exit_allowed`]).
+    pub(crate) fn exit_allowed(&self, ip: IpAddr, count: bool) -> bool {
+        self.state.exit_allowed(ip, count)
+    }
+
     /// Whether the fault engine allows damage of `bytes` of `owner`'s
     /// file at `path` now (counted).
     pub(crate) fn shard_damage_allowed(
