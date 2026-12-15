@@ -30,6 +30,11 @@ pub struct RecordDamage {
     /// location of one declaration, or damage on bytes with no key in a
     /// directory where the shard has keys.
     pub whole: BTreeSet<String>,
+    /// Among [`whole`](Self::whole), the shards whose copy the program has
+    /// nothing to rebuild from: a second bad location of one declaration,
+    /// or a file that held their keys and lost its directory entry. The
+    /// fault engine counts such a copy as one that cannot heal.
+    pub ruined: BTreeSet<String>,
     /// Damage on bytes with no key in a directory with no key at all: it
     /// costs every shard on the machine.
     pub machine: bool,

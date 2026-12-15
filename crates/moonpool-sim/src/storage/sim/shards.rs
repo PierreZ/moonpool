@@ -54,6 +54,11 @@ impl StorageState {
             marks.damaged = machine.iter().cloned().collect();
         } else {
             let (whole, records) = costs(&view, &machine);
+            marks.ruined = whole
+                .iter()
+                .filter(|shard| view.ruined.iter().any(|ruined| **ruined == ***shard))
+                .cloned()
+                .collect();
             marks.damaged = whole;
             for (shard, ids) in records {
                 marks.records.entry(shard).or_default().damaged = ids;
@@ -281,11 +286,13 @@ impl StorageState {
         // Damage on a copy that is damaged whole costs it nothing new, so
         // the price leaves it out. It can still leave the copy nothing to
         // heal from (rot on the twin of a torn header): the engine judges
-        // it on the copies that can heal. That judgement reads only this
-        // copy off the disk: the other copies count by whether they can
-        // heal (not stopped, not wiped), and a copy the engine has not yet
-        // read back after a wipe counts as one that cannot, the stricter
-        // side.
+        // it on the copies that can heal (not stopped, not wiped, not
+        // ruined). Whether a copy is ruined is read off its disk, so a
+        // judgement that decides the fault reads every copy of the shard
+        // first; a check that only steers a draw reads this copy alone
+        // when the engine does not know it damaged, and a copy the engine
+        // has not yet read back after a wipe counts as one that cannot
+        // heal, the stricter side.
         let (damaged, _) = costs(&before, &machine);
         let piled: Vec<String> = damaged.difference(&whole).cloned().collect();
         let Some(book) = &self.shards else {
@@ -294,7 +301,9 @@ impl StorageState {
         if piled.is_empty() {
             return true;
         }
-        if piled.iter().any(|shard| !book.knows_damaged(ip, shard)) {
+        if count {
+            self.refresh_shards(Some(&piled));
+        } else if piled.iter().any(|shard| !book.knows_damaged(ip, shard)) {
             self.refresh_machine(ip, &piled);
         }
         piled.into_iter().all(|shard| {
@@ -1008,6 +1017,83 @@ mod tests {
                 std::task::Poll::Pending
             }))
             .expect("the job ends");
+    }
+
+    /// A copy whose record has two bad locations (a journal's hint record
+    /// and its entry) has nothing to rebuild that record from: the code
+    /// may refuse the copy for good, so it does not count as one that can
+    /// heal. A copy damaged on bytes with no key (a torn header with a
+    /// twin) still can. (paros journal-sim, rot seed 16744658917054379592:
+    /// a node refused its store on such a double fault, the engine counted
+    /// that copy as one that heals, and admitted a wipe of another node
+    /// that left the shard beyond repair.)
+    #[test]
+    fn a_copy_with_two_bad_locations_of_a_record_cannot_heal() {
+        let (mut sim, book) = world();
+        // A holds record 1 at two locations: a hint and an entry.
+        let provider = sim.storage_provider(ip(A));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            provider.create_dir_all("d").await.expect("mkdir");
+            let hint = provider
+                .open("d/hint", OpenOptions::create_write())
+                .await
+                .expect("open");
+            let data = provider
+                .open("d/data", OpenOptions::create_write())
+                .await
+                .expect("open");
+            moonpool_buggify::record!("s", 1, [("d/hint", 0..512), ("d/data", 0..512)]);
+            hint.write_at(0, &[7; 512]).await.expect("write");
+            data.write_at(0, &[7; 512]).await.expect("write");
+            hint.sync_all().await.expect("sync");
+            data.sync_all().await.expect("sync");
+            provider.sync_dir("d").await.expect("sync dir");
+        }));
+        write_record(&mut sim, B, "d/f", Some(1), true);
+        write_record(&mut sim, B, "d/header", None, true);
+        write_record(&mut sim, C, "d/f", Some(1), true);
+        // B: damage on bytes with no key, in a directory with keys of `s`.
+        sim.corrupt_process_file_bytes(ip(B), "d/header", 0..512)
+            .expect("corrupt");
+        sim.refresh_shard_copies(None);
+        // A: the hint, then the entry, with no read of the disks since.
+        sim.corrupt_process_file_bytes(ip(A), "d/hint", 0..512)
+            .expect("corrupt");
+        assert!(
+            !sim.record_damage(ip(A)).costs_copy_of("s"),
+            "one bad location costs the record"
+        );
+        sim.corrupt_process_file_bytes(ip(A), "d/data", 0..512)
+            .expect("corrupt");
+        let damage = sim.record_damage(ip(A));
+        assert!(damage.costs_copy_of("s") && damage.ruined.contains("s"));
+        let damage = sim.record_damage(ip(B));
+        assert!(damage.costs_copy_of("s") && !damage.ruined.contains("s"));
+        // More rot on B's header piles on a lost copy, but would leave B
+        // nothing to heal from: judged on the copies that can heal, read
+        // off every disk, A's too.
+        let piled = Hypothesis {
+            damage: vec![("d/header".to_string(), 0..512)],
+            ..Hypothesis::default()
+        };
+        assert!(
+            !sim.inner
+                .read()
+                .storage
+                .state
+                .fault_allowed(ip(B), &piled, true),
+            "only C could heal: rot on B's twin is refused"
+        );
+        sim.refresh_shard_copies(None);
+        assert_eq!(
+            book.check(&Fault::Wipe(ip(B)))
+                .map_err(|refusal| refusal.to_string()),
+            Err(
+                "wipe of 10.0.1.2 refused: shard `s` would keep 1 clean copy of 3 and needs 2"
+                    .to_string()
+            ),
+            "B can heal from its twin, A cannot: a wipe of B leaves only C"
+        );
     }
 
     /// The end of a boot with no crash physics (a kill that keeps the page

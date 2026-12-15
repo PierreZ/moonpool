@@ -125,6 +125,12 @@ pub(crate) struct RecordView {
     /// damaged location of one declaration (rule 3), or damage on bytes
     /// with no key in a directory where the shard has keys (rule 2).
     pub(crate) whole: BTreeSet<Arc<str>>,
+    /// Among [`whole`](Self::whole), the shards whose copy the code has
+    /// nothing to rebuild from: a declaration with two bad locations (rule
+    /// 3; a journal refuses to open on a hint and its entry both damaged),
+    /// or a file holding its keys that lost its directory entry. The code
+    /// may refuse such a copy for good.
+    pub(crate) ruined: BTreeSet<Arc<str>>,
     /// Damage on bytes with no key in a directory with no key at all: it
     /// costs every shard on the machine (rule 2).
     pub(crate) machine: bool,
@@ -620,6 +626,11 @@ impl RecordBook {
                 view.whole.extend(shards.into_iter().cloned());
             }
         }
+        // A file that held keys and lost its directory entry: every record
+        // it held is gone, with nothing in the copy to rebuild it from.
+        for shards in fault.lost_keyed.values() {
+            view.ruined.extend(shards.iter().cloned());
+        }
         self.copy_damage(&seen, &mut view);
         view
     }
@@ -674,6 +685,7 @@ impl RecordBook {
             }
             if bad >= 2 {
                 view.whole.insert(Arc::clone(&declaration.shard));
+                view.ruined.insert(Arc::clone(&declaration.shard));
             }
             let hurt = seen.locations.values().any(|(_, damaged)| *damaged);
             if complete || removed || (writing && hurt) {
@@ -774,6 +786,7 @@ impl RecordView {
                 .map(|(shard, id)| (shard.to_string(), *id))
                 .collect(),
             whole: self.whole.iter().map(ToString::to_string).collect(),
+            ruined: self.ruined.iter().map(ToString::to_string).collect(),
             machine: self.machine,
         }
     }
@@ -961,6 +974,7 @@ impl RecordView {
     pub(crate) fn join(mut self, other: &Self) -> Self {
         self.damaged.extend(other.damaged.iter().cloned());
         self.whole.extend(other.whole.iter().cloned());
+        self.ruined.extend(other.ruined.iter().cloned());
         self.machine |= other.machine;
         self
     }
@@ -988,9 +1002,11 @@ impl RecordView {
                 .cloned()
                 .collect()
         };
+        let ruined = self.ruined.difference(&base.ruined).cloned().collect();
         Self {
             damaged,
             whole,
+            ruined,
             machine,
         }
     }

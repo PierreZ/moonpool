@@ -223,6 +223,9 @@ fn guard_name(group: &str) -> String {
 pub(crate) struct CopyMarks {
     /// The shards whose whole copy is damaged.
     pub(crate) damaged: BTreeSet<String>,
+    /// Among the damaged ones, the shards whose copy the code has nothing
+    /// to rebuild from ([`Engine::set_ruined`]).
+    pub(crate) ruined: BTreeSet<String>,
     /// The shards whose whole copy a crash could tear.
     pub(crate) dirty: BTreeSet<String>,
     /// For the other shards, the records lost on their own.
@@ -648,6 +651,8 @@ impl ShardBook {
                 book.engine.set_records(ip, &name, records);
                 if marks.damaged.contains(&name) {
                     book.engine.damaged(ip, &name);
+                    book.engine
+                        .set_ruined(ip, &name, marks.ruined.contains(&name));
                 } else {
                     book.engine.repaired(ip, &name);
                 }
