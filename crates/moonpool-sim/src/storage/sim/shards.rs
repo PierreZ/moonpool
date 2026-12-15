@@ -78,8 +78,9 @@ impl StorageState {
     }
 
     /// The disk of `ip` as it is: the files that lost their directory entry
-    /// in a crash, and have no file under their name since.
-    fn disk_now(&self, ip: IpAddr) -> Hypothesis {
+    /// in a crash, and have no file under their name since, and the writes
+    /// a failed writeback stranded in the cache.
+    pub(crate) fn disk_now(&self, ip: IpAddr) -> Hypothesis {
         let lost: Vec<(&Name, &BTreeSet<std::sync::Arc<str>>)> = self
             .lost_entries
             .iter()
@@ -92,7 +93,27 @@ impl StorageState {
                 .or_default()
                 .extend(shards.iter().cloned());
         }
+        // A sector a failed writeback stranded holds its write only in the
+        // cache. The engine judged that failure as the loss of the write,
+        // and the loss stands: the code drops the cache when it likes (an
+        // open reads every file from the device), with no fault to judge,
+        // and the sector then reads its durable bytes. Until the code
+        // writes it again, the write it holds counts as lost.
+        let size = crate::storage::SECTOR_SIZE as u64;
+        let damage = self
+            .path_to_file
+            .range((ip, String::new())..)
+            .take_while(|((owner, _), _)| *owner == ip)
+            .filter_map(|((_, path), file_id)| Some((path, self.files.get(file_id)?)))
+            .flat_map(|(path, file)| {
+                file.image
+                    .stranded_sectors()
+                    .into_iter()
+                    .map(move |sector| (path.clone(), sector * size..(sector + 1) * size))
+            })
+            .collect();
         Hypothesis {
+            damage,
             lost: lost.iter().map(|(name, _)| name.1.clone()).collect(),
             lost_keyed,
             ..Hypothesis::default()
@@ -886,6 +907,94 @@ mod tests {
             damaged(&sim).is_empty(),
             "the directory is there again: {:?}",
             damaged(&sim)
+        );
+    }
+
+    /// A failed writeback that keeps the new bytes in the cache strands
+    /// them: the device never got them, and the next cache drop (every
+    /// open of a journal does one) or crash gives back the durable bytes.
+    /// The engine judged the failure as the loss of the write, and that
+    /// loss stands until the code writes the bytes again: rot on another
+    /// copy of the record is refused meanwhile. (Seed 14699272176860526745
+    /// of the helix: the engine counted the record whole again, admitted
+    /// rot on a second copy, and the open's cache drop then showed the
+    /// record damaged on two machines.)
+    #[test]
+    fn a_stranded_write_stays_lost_until_it_is_written_again() {
+        let (mut sim, _book) = world();
+        for machine in [A, B, C] {
+            write_record(&mut sim, machine, "d/old", Some(1), true);
+        }
+        let config = StorageConfiguration {
+            writeback_error_probability: 1.0,
+            writeback_error_revert_probability: 0.0,
+            ..StorageConfiguration::fast_local()
+        };
+        sim.set_storage_config(config);
+        write_record(&mut sim, A, "d/new", Some(1), false);
+        let damage = sim.record_damage(ip(A));
+        assert!(
+            damage.damaged.contains(&("s".to_string(), 1)),
+            "the stranded write of record 1 counts as lost: {damage:?}"
+        );
+        assert!(
+            is_rule(&sim.admit_fault(&Fault::Record(ip(B), "s".to_string(), 1))),
+            "rot on B's record 1 would leave one whole copy of it"
+        );
+        // The next sync reports the writeback error: the code writes the
+        // record again (a write clears the strand) before any sync.
+        sim.set_storage_config(StorageConfiguration::fast_local());
+        write_record(&mut sim, A, "d/new", Some(1), false);
+        let damage = sim.record_damage(ip(A));
+        assert!(
+            damage.damaged.is_empty(),
+            "written again: the cache holds the write for a sync to flush: {damage:?}"
+        );
+        assert!(
+            sim.admit_fault(&Fault::Record(ip(B), "s".to_string(), 1))
+                .is_ok(),
+            "A holds record 1 again"
+        );
+    }
+
+    /// A boot can end with no judgement (a kill that keeps the page cache,
+    /// the kill at the end of a grace, an exit of the code), and its end
+    /// abandons every declaration still being written: damage on the bytes
+    /// such a declaration already holds then has no key, and costs the
+    /// whole copy. The copy counts that while the declaration is still
+    /// being written, so rot on another copy waits. (Seed
+    /// 8322219399636098278 of the helix: a phantom write hit a batch still
+    /// being written, a kill that keeps the cache ended the boot, and the
+    /// copy was lost whole with no fault the engine judged.)
+    #[test]
+    fn damage_on_a_record_being_written_costs_what_an_exit_leaves() {
+        let (mut sim, _book) = world();
+        let provider = sim.storage_provider(ip(A));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            provider.create_dir_all("d").await.expect("mkdir");
+            let file = provider
+                .open("d/f", OpenOptions::create_write())
+                .await
+                .expect("open");
+            // Two sectors declared, one written: the declaration waits for
+            // the second.
+            moonpool_buggify::record!("s", 1, [("d/f", 0..1024)]);
+            file.write_at(0, &[7; 512]).await.expect("write");
+            file.sync_all().await.expect("sync");
+            provider.sync_dir("d").await.expect("sync dir");
+        }));
+        sim.corrupt_process_file_bytes(ip(A), "d/f", 0..512)
+            .expect("corrupt");
+        let damage = sim.record_damage(ip(A));
+        assert!(
+            damage.costs_copy_of("s"),
+            "an exit now abandons record 1, and its damaged bytes have no key: {damage:?}"
+        );
+        sim.simulate_exit_for_process(ip(A));
+        let damage = sim.record_damage(ip(A));
+        assert!(
+            damage.costs_copy_of("s"),
+            "the exit came: the copy is lost whole, as counted: {damage:?}"
         );
     }
 

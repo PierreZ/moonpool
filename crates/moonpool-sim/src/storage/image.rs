@@ -1140,6 +1140,14 @@ impl FileImage {
         self.dirty.iter_ones().collect()
     }
 
+    /// The sectors a failed writeback stranded
+    /// ([`fail_writeback`](Self::fail_writeback)): their new bytes live
+    /// only in the cache, and a [`drop_cache`](Self::drop_cache) or a crash
+    /// gives back their durable ones.
+    pub(crate) fn stranded_sectors(&self) -> Vec<u64> {
+        self.stranded.iter_ones().collect()
+    }
+
     /// Whether a sync flushes `sector`: dirty and not stranded.
     fn is_flushable(&self, sector: u64) -> bool {
         let index = as_index(sector);

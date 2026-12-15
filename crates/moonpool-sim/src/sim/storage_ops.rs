@@ -675,8 +675,10 @@ impl SimWorld {
     /// The damage `ip`'s disk shows now, counted in records: for a test
     /// that checks that the [`record!`](crate::record!) declarations of a
     /// program are true (when no whole copy is lost, the program loses at
-    /// most the damaged records). Takes no simulated time and draws no
-    /// randomness.
+    /// most the damaged records). A write that a failed writeback left only
+    /// in the page cache counts as lost: the disk gives back its durable
+    /// bytes at the next cache drop or crash. Takes no simulated time and
+    /// draws no randomness.
     ///
     /// # Panics
     ///

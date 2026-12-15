@@ -28,10 +28,13 @@
 //! - **Safe, by the journals alone.** No position is unreadable on two
 //!   nodes at once. Each node reports the positions its journal finds
 //!   damaged (or all of them while it rebuilds a refused or wiped copy) and
-//!   the ones it repaired; the check counts the nodes that found a position
-//!   bad and did not repair it yet. A report comes after the damage and a
-//!   repair is exact, so a count of two is two damaged copies at once. It
-//!   shares no code with the fault engine.
+//!   the ones it writes again; the check counts the nodes that found a
+//!   position bad and did not write it again yet. A report comes after the
+//!   damage, and a node stops counting a position when it sends the put
+//!   that repairs it: the put's bytes then hold the position, and if a
+//!   fault takes them (a crash, a failed writeback) the node finds the
+//!   position damaged again at its next read or open. So a count of two is
+//!   two damaged copies at once. It shares no code with the fault engine.
 //! - **It heals.** After the faults stop, every node reads every position
 //!   at the truth's version, with its exact payload.
 
@@ -113,7 +116,7 @@ struct ClusterState {
     /// The nodes that held a copy once: one that finds no journal lost it.
     held: BTreeSet<String>,
     /// For each node, the positions its journal found damaged and that it
-    /// did not repair yet.
+    /// did not write again yet.
     bad: BTreeMap<String, BTreeSet<u64>>,
     /// For each node, what it read last of each position: its version,
     /// and the payload was exact.
@@ -205,11 +208,20 @@ impl ClusterState {
         }
     }
 
+    /// Node `me` sends the put that writes `positions` again: it no longer
+    /// knows them damaged. Whether the put lands, the disk shows, and the
+    /// node's next read or open reports it.
+    fn rewriting(&mut self, me: &str, positions: impl IntoIterator<Item = u64>) {
+        if let Some(bad) = self.bad.get_mut(me) {
+            for position in positions {
+                bad.remove(&position);
+            }
+        }
+    }
+
     /// Node `me` holds `position` intact again: durable at `version`.
     fn repaired(&mut self, me: &str, position: u64, version: u64) {
-        if let Some(bad) = self.bad.get_mut(me) {
-            bad.remove(&position);
-        }
+        self.rewriting(me, [position]);
         self.read
             .entry(me.to_string())
             .or_default()
@@ -221,8 +233,10 @@ impl ClusterState {
 pub struct HelixNode;
 
 /// What a node knows of its damage dies with its boot: a put the kill cut
-/// short may have landed whole, so a node that is down claims nothing, and
-/// no node lists it as whole until it opens its copy again.
+/// short may have landed whole, so a node that is down claims nothing. It
+/// stays a member: a crash keeps the copy on its disk, and the engine judges
+/// every fault on it (a wipe of a down member too) against the rule. Only a
+/// node that rebuilds its copy takes itself out of the members.
 struct Forget {
     cluster: Cluster,
     me: String,
@@ -232,13 +246,6 @@ impl Drop for Forget {
     fn drop(&mut self) {
         self.cluster.with(|state| {
             state.bad.remove(&self.me);
-            // Nor does the node hold a known copy until it opens again: a
-            // wipe may take it, and another node that adds it back as
-            // whole, after a declaration without it, would tell the engine
-            // the copy is back.
-            state.whole.remove(&self.me);
-            state.listed.remove(&self.me);
-            state.seen.remove(&self.me);
         });
     }
 }
@@ -345,7 +352,10 @@ async fn rebuild(
         }
     }
     let mut journal = Journal::<_>::create(provider.clone(), DIR, ID, config(), b"").await?;
-    let truth = cluster.with(|state| state.truth.clone());
+    let truth = cluster.with(|state| {
+        state.rewriting(&me, 0..POSITIONS);
+        state.truth.clone()
+    });
     let mut batch = Batch::new();
     for position in 0..POSITIONS {
         let version = truth.get(&position).copied().unwrap_or(0);
@@ -415,6 +425,7 @@ async fn turn(
         }
     }
     if !puts.is_empty() {
+        cluster.with(|state| state.rewriting(&me, puts.iter().map(|(position, _)| *position)));
         journal.commit(batch).await?;
     }
     cluster.with(|state| {
@@ -552,8 +563,9 @@ impl HelixStrike {
         let mut damaged: BTreeMap<u64, Vec<String>> = BTreeMap::new();
         let mut every_node = true;
         let mut whole_lost = false;
-        // The rule holds over the members: a node out of them (it rebuilds,
-        // or it is down) may show any damage.
+        // The rule holds over the members: a node out of them (it rebuilds
+        // its copy) may show any damage. A node that is down stays a
+        // member.
         let members = cluster.with(|state| state.whole.clone());
         let mut now: BTreeMap<&String, Lost> = BTreeMap::new();
         for node in nodes {

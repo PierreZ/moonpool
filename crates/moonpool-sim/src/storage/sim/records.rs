@@ -625,18 +625,25 @@ impl RecordBook {
     }
 
     /// The declarations of `seen` whose keys count as no key (rule 6):
-    /// abandoned already, or, under a crash, still being written or torn by
-    /// it.
+    /// abandoned already, still being written, or torn by a crash.
+    ///
+    /// A declaration still being written counts as abandoned now, not
+    /// only once its owner's boot ends: a boot can end at any moment with
+    /// no judgement (a kill that keeps the page cache, which is what a
+    /// refused crash becomes, the kill at the end of a grace, an exit of
+    /// the code), and damage on the bytes it holds then has no key. (Seed
+    /// 8322219399636098278 of the helix: a phantom write hit a batch still
+    /// being written, a kill that keeps the cache ended the boot, and the
+    /// copy was lost whole with no fault the engine judged.)
     fn abandoned_in(&self, seen: &BTreeMap<u64, Seen>, fault: &Hypothesis) -> BTreeSet<u64> {
         seen.iter()
             .filter(|(number, seen)| {
                 self.declarations.get(number).is_some_and(|declaration| {
                     declaration.abandoned
+                        || self.pending.contains(number)
                         || (fault.crash
-                            && (self.pending.contains(number)
-                                || declaration.tears(|index| {
-                                    seen.locations.get(&index).map_or(0, |at| at.0)
-                                })))
+                            && declaration
+                                .tears(|index| seen.locations.get(&index).map_or(0, |at| at.0)))
                 })
             })
             .map(|(number, _)| *number)
@@ -656,30 +663,24 @@ impl RecordBook {
             let mut bad = 0;
             let mut complete = true;
             let mut removed = false;
-            // A declaration whose writes are still coming is not bad where
-            // they have not landed yet: the code is writing it.
-            let writing = self.pending.contains(number);
             for (index, location) in declaration.locations.iter().enumerate() {
                 let index = u16::try_from(index).unwrap_or(u16::MAX);
                 let (carried, damaged) = seen.locations.get(&index).copied().unwrap_or_default();
                 let held = location.holds(carried);
                 complete &= held;
                 removed |= location.retired && !held;
-                if damaged || !(held || location.retired || writing) {
+                if damaged || !(held || location.retired) {
                     bad += 1;
                 }
             }
             if bad >= 2 {
                 view.whole.insert(Arc::clone(&declaration.shard));
             }
-            let hurt = seen.locations.values().any(|(_, damaged)| *damaged);
-            if complete || removed || (writing && hurt) {
+            if complete || removed {
                 // A declaration the code took away stands in the way of
                 // the earlier ones: the code no longer holds the record
-                // there, and an earlier declaration is not its copy. A
-                // declaration still being written with damage on what
-                // landed is the copy it will be: damaged.
-                let damaged = (complete || writing) && hurt;
+                // there, and an earlier declaration is not its copy.
+                let damaged = complete && seen.locations.values().any(|(_, damaged)| *damaged);
                 let slot = copies
                     .entry((
                         Arc::clone(&declaration.shard),
@@ -1013,9 +1014,13 @@ impl StorageEngine {
         self.state.record_copies(ip)
     }
 
-    /// The damage `ip`'s disk shows, in records.
+    /// The damage `ip`'s disk shows, in records, as the fault engine counts
+    /// it: also a file that lost its directory entry, and a write a failed
+    /// writeback stranded in the cache.
     pub(crate) fn record_damage(&self, ip: IpAddr) -> crate::storage::RecordDamage {
-        self.state.record_view(ip, &Hypothesis::default()).report()
+        self.state
+            .record_view(ip, &self.state.disk_now(ip))
+            .report()
     }
 
     /// Keep a [`claim`](moonpool_buggify::record::claim) of a task of
@@ -1345,15 +1350,14 @@ mod tests {
             damaged(&[("s", 0)]),
             "the old copy is the one that counts"
         );
+        // The new declaration is still being written, and counts as
+        // abandoned already (rule 6): its owner's boot can end at any
+        // moment with no judgement. Damage on the bytes it holds has no key.
         corrupt(&sim, "d/hint", 4);
-        assert_eq!(
-            view(&sim).damaged,
-            damaged(&[("s", 0)]),
-            "a declaration still being written is the copy it will be"
-        );
         assert!(
-            view(&sim).whole.is_empty(),
-            "the data has not landed yet: no second bad location"
+            view(&sim).whole.contains("s"),
+            "damage on a declaration still being written costs the copy: {:?}",
+            view(&sim)
         );
     }
 
