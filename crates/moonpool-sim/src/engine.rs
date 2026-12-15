@@ -528,21 +528,42 @@ impl Engine {
                 self.machines
                     .get(ip)
                     .is_some_and(|machine| machine.live == Live::Wiping && machine.wipe_admitted)
-                    && !shard.lost_of(*ip, Live::Crashing, None)
+                    && !shard.lost_of(*ip, Live::Up, None)
             })
             .collect();
         for ip in cancelled {
+            // A crash would tear a dirty copy: the kill then keeps the
+            // page cache, a pause that costs nothing.
+            let crash_keeps = !self.dirty_anywhere(ip);
             if let Some(machine) = self.machines.get_mut(&ip) {
-                machine.live = Live::Crashing;
+                machine.live = if crash_keeps {
+                    Live::Crashing
+                } else {
+                    Live::Up
+                };
                 machine.wipe_admitted = false;
                 machine.wipe_cancelled = true;
             }
         }
     }
 
+    /// Whether a copy of `ip` holds writes that are not synced.
+    fn dirty_anywhere(&self, ip: IpAddr) -> bool {
+        self.shards.values().any(|shard| {
+            shard.copies.get(&ip).is_some_and(|copy| copy.dirty)
+                || shard
+                    .records
+                    .get(&ip)
+                    .is_some_and(|records| !records.dirty.is_empty())
+        })
+    }
+
     /// Whether a declaration cancelled the wipe decided for `ip`
-    /// ([`declare`](Self::declare)): the kill that lands next is a crash
-    /// that keeps the disk. Cleared when the crash lands.
+    /// ([`declare`](Self::declare)): the kill that lands next keeps the
+    /// disk. It is a crash while the machine counts as
+    /// [`Crashing`](Live::Crashing), and a kill that keeps the page cache
+    /// once it counts as [`Up`](Live::Up) again (a copy there holds writes
+    /// a crash would tear). Cleared when the kill lands.
     #[must_use]
     pub fn wipe_cancelled(&self, ip: IpAddr) -> bool {
         self.machines
@@ -1020,6 +1041,7 @@ impl Engine {
         let machine = self.machines.entry(ip).or_default();
         machine.live = live_after;
         machine.wipe_admitted = false;
+        machine.wipe_cancelled = false;
         for (name, ..) in self.below_rule() {
             if !before.contains(&name) && self.holds(ip, &name) {
                 self.self_caused.insert(name);
@@ -1178,11 +1200,23 @@ impl Engine {
     /// (`true`), or every write is synced (`false`). A copy that becomes
     /// dirty on a machine whose crash is decided is lost at once, with no
     /// judgement: the caller keeps such a machine from writing.
+    ///
+    /// A machine whose wipe a declaration cancelled into a crash, and whose
+    /// copy turns out dirty, counts as up again: its kill keeps the page
+    /// cache, so the crash tears nothing ([`wipe_cancelled`](Self::wipe_cancelled)).
     pub fn set_dirty(&mut self, ip: IpAddr, shard: &str, dirty: bool) {
         if let Some(copy) = self.copy_mut(ip, shard)
             && copy.dirty != dirty
         {
             copy.dirty = dirty;
+            self.version += 1;
+        }
+        if dirty
+            && let Some(machine) = self.machines.get_mut(&ip)
+            && machine.wipe_cancelled
+            && machine.live == Live::Crashing
+        {
+            machine.live = Live::Up;
             self.version += 1;
         }
     }
@@ -1812,6 +1846,39 @@ mod tests {
         assert!(!e.copy(ip(2), "s").empty, "the crash kept the disk");
         e.restarted(ip(2));
         assert_eq!(e.slack("s"), Some(0));
+    }
+
+    #[test]
+    fn a_cancelled_wipe_on_a_dirty_copy_keeps_the_page_cache() {
+        let mut e = engine(2);
+        e.declare("s", Some(Keep::Majority), [ip(1)], None)
+            .expect("rule given");
+        e.apply(&Fault::Wipe(ip(2)))
+            .expect("machine 2 holds no copy");
+        e.declare("s", None, [ip(1)], Some(vec![ip(1), ip(2)]))
+            .expect("rule kept");
+        assert_eq!(e.live(ip(2)), Live::Crashing);
+        // The disk shows writes of machine 2 that are not synced: a crash
+        // would tear them, so the kill keeps the page cache.
+        e.set_dirty(ip(2), "s", true);
+        assert!(e.wipe_cancelled(ip(2)));
+        assert_eq!(e.live(ip(2)), Live::Up, "the kill is a pause");
+        assert_eq!(e.below_rule(), Vec::new(), "the move keeps both copies");
+    }
+
+    #[test]
+    fn the_codes_own_wipe_after_a_cancel_is_not_cancelled() {
+        let mut e = engine(2);
+        e.declare("s", Some(Keep::Majority), [ip(1)], None)
+            .expect("rule given");
+        e.apply(&Fault::Wipe(ip(2)))
+            .expect("machine 2 holds no copy");
+        e.declare("s", None, [ip(1)], Some(vec![ip(1), ip(2)]))
+            .expect("rule kept");
+        assert!(e.wipe_cancelled(ip(2)));
+        e.record(&Fault::Wipe(ip(2)));
+        assert!(!e.wipe_cancelled(ip(2)), "the code wipes its own machine");
+        assert_eq!(e.live(ip(2)), Live::Wiping);
     }
 
     #[test]

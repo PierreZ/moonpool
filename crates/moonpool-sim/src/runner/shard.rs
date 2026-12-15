@@ -564,10 +564,19 @@ impl ShardBook {
         }
     }
 
-    /// Whether a declaration cancelled the wipe decided for `ip`: its kill
-    /// lands as a crash (see [`Engine::wipe_cancelled`]).
-    pub(crate) fn wipe_cancelled(&self, ip: IpAddr) -> bool {
-        self.lock().engine.wipe_cancelled(ip)
+    /// The kill that lands for a wipe decided for `ip` that a declaration
+    /// cancelled: a crash, or a kill that keeps the page cache when a
+    /// crash would tear a copy (see [`Engine::wipe_cancelled`]). `None`
+    /// when no declaration cancelled it.
+    pub(crate) fn cancelled_wipe(&self, ip: IpAddr) -> Option<crate::sim::ProcessKillKind> {
+        let book = self.lock();
+        book.engine.wipe_cancelled(ip).then(|| {
+            if book.engine.live(ip) == Live::Crashing {
+                crate::sim::ProcessKillKind::Crash
+            } else {
+                crate::sim::ProcessKillKind::KillKeepCache
+            }
+        })
     }
 
     /// A crash or a wipe decided for `ip` landed.
