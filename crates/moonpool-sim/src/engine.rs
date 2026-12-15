@@ -521,9 +521,12 @@ impl Engine {
         Ok(())
     }
 
-    /// Cancel each admitted wipe, not landed yet, whose machine holds a
-    /// copy that a set of the shard `name` below its rule needs, where the
-    /// copy would count under a crash: the wipe then lands as a crash.
+    /// Cancel each admitted wipe, not landed yet, whose machine is in a set
+    /// of the shard `name` below its rule: the wipe then lands as a crash.
+    /// A copy lost for now (empty until a record lands, damaged until the
+    /// repair) can still come back, and the wipe would take that away: a
+    /// code that marks its disk (an identity) never runs again on a wiped
+    /// one.
     fn cancel_wipes_needed_by(&mut self, name: &str) {
         let Some(shard) = self.shards.get(name) else {
             return;
@@ -540,7 +543,6 @@ impl Engine {
                 self.machines
                     .get(ip)
                     .is_some_and(|machine| machine.live == Live::Wiping && machine.wipe_admitted)
-                    && !shard.lost_of(*ip, Live::Up, None)
             })
             .collect();
         for ip in cancelled {
@@ -1937,6 +1939,29 @@ mod tests {
         e.record(&Fault::Wipe(ip(2)));
         assert!(!e.wipe_cancelled(ip(2)), "the code wipes its own machine");
         assert_eq!(e.live(ip(2)), Live::Wiping);
+    }
+
+    #[test]
+    fn a_declaration_cancels_a_wipe_of_a_copy_that_comes_back_with_its_records() {
+        let mut e = engine(2);
+        e.declare("s", Some(Keep::Majority), [ip(1)], None)
+            .expect("rule given");
+        // The code names its records: an added machine holds nothing until
+        // one lands on its disk.
+        e.keyed(ip(1), "s");
+        e.apply(&Fault::Wipe(ip(2)))
+            .expect("machine 2 holds no copy");
+        e.declare("s", None, [ip(1)], Some(vec![ip(1), ip(2)]))
+            .expect("rule kept");
+        assert!(e.copy(ip(2), "s").empty, "no record landed yet");
+        assert!(
+            e.wipe_cancelled(ip(2)),
+            "a wipe would take the disk the records will land on"
+        );
+        e.crash_landed(ip(2));
+        e.restarted(ip(2));
+        e.keyed(ip(2), "s");
+        assert_eq!(e.slack("s"), Some(0), "the move holds both copies");
     }
 
     #[test]
