@@ -59,7 +59,7 @@ the build.
 
 ## Context Sources
 
-The book draws from 22 context sources in `~/workspace/claude/simulation-context-extract/`:
+The book draws from 22 context sources in `~/workspace/claude/simulation-context-extract/` on Pierre's machine (not in this repository):
 - 6 talk recaps (Will Wilson, Lawrie Green, Pierre Zemb)
 - 4 Antithesis blog post recaps (Zelda, Castlevania, Gradius, Metroid)
 - 7 own blog post recaps (Pierre Zemb)

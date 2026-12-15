@@ -58,7 +58,7 @@ not match CI.
 - `nix develop --command cargo nextest run`
 
 **Clippy pedantic is enabled**, and the whole workspace passes it with no
-lint allowed (Pierre, 2026-11-19): no `#[allow(clippy::...)]` and no
+lint allowed: no `#[allow(clippy::...)]` and no
 `allow` entry under `[workspace.lints.clippy]`. Fix the underlying issue
 (refactor the function, split the type, rename the variable, give an
 `assert!` a message, etc.). When a lint is wrong for one item, write
@@ -69,10 +69,6 @@ name it in the PR description.
 - `cargo xtask sim list` — list all simulation binaries
 - `cargo xtask sim run maze` — run binaries matching filter
 - `cargo xtask sim run-all` — run all simulation binaries
-
-**Debug testing**:
-- Default: `UntilCoverageStable { plateau_seeds: 10, max_iterations: 1000 }` — runs adaptively until every `assert_sometimes!`/`assert_reachable!` has fired AND code coverage plateaus (real sancov edges under `cargo xtask sim run`; assertion-coverage fallback otherwise)
-- Debug faulty seeds: `FixedCount(1)` with specific seed and ERROR log level
 
 ## Commit Messages
 Follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/):
@@ -157,19 +153,12 @@ crates/
 └── xtask/                 - Cargo xtask automation (simulation runner)
 ```
 
-**Simulation internals** are split by ownership:
-- `SimWorld` coordinates lifecycle and a global `Scheduler<Event>`. The scheduler
-  alone owns monotonic logical time, same-time FIFO sequence allocation, and
-  cancellation.
-- `NetworkSimulation` owns network topology, connections, faults, pending
-  operations, results, and network wakers. Bind, connect, and accept are real
-  delayed operations.
-- `StorageEngine` owns persistent files, independent open handles, disk configs
-  and degradation episodes, exact pending/completed operations, faults, and
-  storage wakers.
-- Components return ordered scheduling/cancellation effects and `WakeBatch`es to
-  the coordinator. Do not move component state or wakers back into `SimInner`,
-  and never invoke a waker while holding the world lock.
+**Simulation internals** (`SimWorld`, its one `Scheduler<Event>`,
+`NetworkSimulation`, `StorageEngine`, the `WakeBatch` protocol, and how a test
+drives a provider future with `sim.block_on` / `drive` / `settle`): read the
+`changing-the-world` skill before you edit `crates/moonpool-sim/src/{sim,network,storage,executor}`.
+Two rules hold everywhere: do not move component state or wakers back into
+`SimInner`, and never invoke a waker while holding the world lock.
 
 **Dispatch**: providers stay **static-generic** (traits aren't object-safe: Clone supertrait,
 generic `random<T>`, RPIT futures, associated types; sim is test-only so no runtime selection).
@@ -183,17 +172,16 @@ Where generics hurt, erase at an application boundary with a narrowly scoped tra
 - `nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-sim --no-default-features`
 
 ## Testing Philosophy
-**Goal**: 100% sometimes assertion coverage via chaos testing + comprehensive invariant validation
+**Goal**: find bugs, not regression testing. 100% sometimes assertion coverage via chaos testing + comprehensive invariant validation
 **Target**: 100% success rate - no deadlocks/hangs acceptable
 
-**Multi-seed testing**: Default `UntilCoverageStable` runs adaptively until all assert_sometimes! statements have triggered and code coverage plateaus (`.until_coverage_stable(plateau_seeds, max_iterations)` to tune)
-**Failing seeds**: Debug with `SimulationBuilder::set_debug_seeds(vec![failing_seed])` → fix root cause → verify → re-enable chaos
+**Multi-seed testing**: Default `UntilCoverageStable { plateau_seeds: 10, max_iterations: 1000 }` runs adaptively until every `assert_sometimes!`/`assert_reachable!` has fired AND code coverage plateaus (real sancov edges under `cargo xtask sim run`; assertion-coverage fallback otherwise). Tune with `.until_coverage_stable(plateau_seeds, max_iterations)`
+**Failing seeds**: Debug with `SimulationBuilder::set_debug_seeds(vec![failing_seed])` (or `FixedCount(1)`) and ERROR log level → fix root cause → verify → re-enable chaos
 **Infrastructure events**: `SimWorld::run_until_empty` (low-level tests only, not the runner) stops early when only partition heals and restarts remain, unless a partition holds bytes in flight
 **Invariant checking**: Cross-workload properties validated after every simulation step
-**Goal**: Find bugs, not regression testing
 **NEVER remove assertions that catch bugs** — if an assertion fails, fix the underlying bug. Assertions exist to find real issues; deleting a failing assertion hides the bug.
 **When an assertion catches a bug**: find the root cause before you change code. Reproduce the seed alone, read the relevant reference code, and trace the full data flow from the first violation back to the decision that caused it (`debug-a-seed` skill). A fix that only makes the assertion quiet is not a fix.
-**A failing seed is fixed in the code under test, not in the harness.** A change to a workload, a process of an example, a fault mask or an oracle that makes a failing seed pass needs two things before it merges: an issue against the code under test that names the seed and the bug, and Pierre's go-ahead. This holds also when the new harness behaviour is what a careful user would do: the library must stay correct for the user who does not. (In October 2026 the journal simulation found that an open read a failed commit back from the page cache. The example node was changed to lose power on every I/O error, the seeds passed, and the journal kept the bug until a code review found it a month later.)
+**A failing seed is fixed in the code under test, not in the harness.** A change to a workload, a process of an example, a fault mask or an oracle that makes a failing seed pass needs two things before it merges: an issue against the code under test that names the seed and the bug, and Pierre's go-ahead. This holds also when the new harness behaviour is what a careful user would do: the library must stay correct for the user who does not.
 **An oracle that accepts a report must be able to refuse it.** When a check accepts "the system reported damage", some run must exist where no fault explains damage and the same report fails (the journal example's honest disk).
 
 ## Storage Layering
@@ -215,37 +203,7 @@ is not the file's I/O alignment and neither is a crash-atomicity unit; growing a
 file is not preallocation; and file durability is not directory-entry
 durability.
 
-## Storage Testing Patterns
-Storage read, write, sync, and set-length operations return `Poll::Pending` and
-complete through scheduled `StorageEvent`s. Network bind, connect, and accept
-are delayed too. Established stream I/O is buffer-driven and may complete on the
-current poll when data or capacity is already available.
-
-`SimulationBuilder::run()` drives the scheduler and executor for process and
-workload tests. A low-level provider test drives its future and the `SimWorld`
-together with the methods in `crates/moonpool-sim/src/sim/drive.rs`. Do not
-write the poll-and-step loop again:
-
-```rust
-let provider = sim.storage_provider(ip);
-sim.block_on(seed, async move {
-    let file = provider.open("test.txt", OpenOptions::create_write()).await?;
-    file.write_at(0, b"hello").await?;
-    file.sync_all().await
-})?;
-```
-
-- `sim.block_on(seed, future)` - run the future to completion on a new executor
-- `sim.drive(future).await` - the same loop, inside a `block_on` you already have
-- `sim.settle(pinned)` - poll without an executor; `Poll::Pending` means the
-  future is parked on an empty world
-
-**Key functions**:
-- `sim.step()` - Process one simulation event
-- `sim.has_pending_events()` - Check whether the scheduler can make progress
-- `sim.storage_provider()` - Create storage provider for simulation
-- `executor::until_stalled()` - Let all tasks woken by a step run in orchestrator loops
-
+## Storage Faults
 **Fault coverage** (TigerBeetle + FDB patterns):
 - Read/write corruption, EIO on reads and writes (an error is not corrupt bytes)
 - The barrier-bounded crash model: every sector written since the last sync
@@ -285,9 +243,7 @@ Strategic placement: error handling, timeouts, retries, resource limits
 
 ## References
 **Read first**: `docs/analysis/foundationdb/layer-1-flow-runtime.md` (before any `actor.cpp` code)
-**Available files in docs/references**:
-- foundationdb/: Buggify.h, FlowTransport.cpp, FlowTransport.h, Net2.actor.cpp, Net2Packet.cpp, Net2Packet.h, Ping.actor.cpp, sim2.actor.cpp, and the fdbrpc layer (provenance per file in `docs/references/foundationdb/README.md`)
-- tigerbeetle/: packet_simulator.zig
+**Reference sources**: `docs/references/foundationdb/` (Flow, Net2, sim2 and the fdbrpc layer; provenance per file in its `README.md`) and `docs/references/tigerbeetle/` (packet and storage simulators). The `reference-reader` agent reads them for you.
 
 **Read FoundationDB first** before you change how the simulated world behaves (`crates/moonpool-sim/src/{sim,network,storage}`, a new fault): moonpool copies its model, and its knobs and probabilities are the defaults we cite. For simulated networking and connection behavior, check Net2 and `sim2.actor.cpp`. A change that does not touch the world's behaviour (docs, the book, the runner's report, a lint fix) does not need this pass.
 

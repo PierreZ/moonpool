@@ -111,8 +111,7 @@ jobs:
   # moonpool-rpc over real localhost TCP on both Tokio flavors: open-loop
   # unary load, reply streams, an overload burst and its recovery, every
   # runtime back at its resource baseline. The smoke mode checks invariants,
-  # not latency (the full run's numbers are recorded in
-  # docs/plans/moonpool-rpc/qualification.md).
+  # not latency.
   rpc-soak:
     needs: scope
     if: ${{ needs.scope.outputs.rust == 'true' }}

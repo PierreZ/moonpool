@@ -13,7 +13,7 @@
 //! and requires every resource probe back at its baseline
 //! (`ResourceProbe::is_at_baseline`). `--smoke` runs every scenario briefly
 //! at low rates and checks only the invariants (CI); the full run prints
-//! the tables recorded in `docs/plans/moonpool-rpc/qualification.md`.
+//! the latency, throughput and resource tables.
 //!
 //! ```text
 //! cargo run --release -p moonpool-rpc-sim --example rpc_soak -- [--smoke] \
@@ -124,7 +124,7 @@ const CALL_DEADLINE: Duration = Duration::from_secs(10);
 /// A smoke invariant, not a latency target: it must hold for a debug
 /// build on a loaded shared CI runner (macOS included), where the burst's
 /// 8,000 refusals alone take seconds; release runs recover in about
-/// 100 µs (see qualification.md).
+/// 100 µs.
 const RECOVERY_BOUND: Duration = Duration::from_secs(30);
 
 /// A server and a client runtime on one session, with their probes.

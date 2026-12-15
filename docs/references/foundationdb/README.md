@@ -8,8 +8,7 @@ exact code. Two snapshots live side by side; **never combine behaviour across th
 
 - Repository: <https://github.com/apple/foundationdb>
 - Refreshed snapshot: commit `c0c44752df676e4a2d532b5cdb4bf96728a30b78`
-  (committed 2026-08-22), copied 2026-09-22. This is the SHA the
-  `docs/plans/moonpool-rpc/` plan cites.
+  (committed 2026-08-22), copied 2026-09-22.
 - Older snapshot: the simulation/storage files below predate that commit (they were
   copied earlier from a 2024-era tree and carry `.actor` names). They back moonpool's
   existing simulator mapping (`AGENTS.md`, `docs/analysis/foundationdb/simulation.md`) and
