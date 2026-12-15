@@ -26,8 +26,8 @@ you and report the pattern.
 | Component | Files | Owns |
 |---|---|---|
 | `SimWorld` | `sim/world.rs`, `sim/events.rs`, `sim/wakers.rs`, `sim/sleep.rs`, `sim/storage_ops.rs` | lifecycle and the one `Scheduler<Event>`: monotonic logical time (`now`), same-time FIFO sequence allocation, cancellation (`ScheduleId`), `step()`, `has_pending_events()`, `take_faults()` |
-| `NetworkSimulation` | `network/sim/{engine,state,stream,delay,event,facade,provider,types}.rs`, `network/config.rs` | topology, connections, faults and their per-seed configuration, pending operations, results, network wakers. Bind, connect and accept are real delayed operations; established stream I/O is buffer-driven and may complete on the current poll |
-| `StorageEngine` | `storage/sim/{engine,state,event}.rs`, `storage/{config,file,futures,memory,provider,events,error}.rs`, `storage/block/` | files, independent open handles, disk configs and degradation episodes, exact pending/completed operations, faults, storage wakers. Read, write, sync and set_len return `Pending` and complete through a scheduled `StorageEvent` |
+| `NetworkSimulation` | `network/sim/*.rs`, `network/config.rs` | topology, connections, faults and their per-seed configuration, pending operations, results, network wakers. Bind, connect and accept are real delayed operations; established stream I/O is buffer-driven and may complete on the current poll |
+| `StorageEngine` | `storage/sim/*.rs`, `storage/*.rs` | files, independent open handles, disk configs and degradation episodes, exact pending/completed operations, faults, storage wakers. Read, write, sync and set_len return `Pending` and complete through a scheduled `StorageEvent` |
 | executor | `executor/{mod,join}.rs` | the single-threaded seeded task scheduler; `Send + 'static` futures, no `LocalSet` |
 | the stream | `sim/rng.rs` | every draw, counted; the determinism canary |
 
@@ -73,10 +73,11 @@ sim.block_on(seed, async move { /* open, write_at, sync_all */ })?;
 
 `SimWorld::block_on`, `drive` and `settle` live in `src/sim/drive.rs` (`poll` → on
 `Pending`, `sim.step()` while `has_pending_events()`). Do not write that loop
-again. Subsystem tests live in
+again. `sim.settle(pinned)` polls without an executor (`Pending` means the
+future is parked on an empty world); `executor::until_stalled()` lets every
+task woken by a step run in an orchestrator loop. Subsystem tests live in
 `tests/{network,storage,sim,executor}.rs` plus their directories;
-`tests/flow_control.rs`, `raw_network_characterization.rs`,
-`h2_partition_integrity.rs` pin the network's observable behaviour. After a
+`tests/flow_control.rs` and `raw_network_characterization.rs` pin the network's observable behaviour. After a
 world change run the subsystem file, then `cargo xtask sim run-all` (every
 example is a scheduler regression surface), then the portability builds
 (`/validate`): `sim/`, `network/`, `storage/` must stay wasm-clean with

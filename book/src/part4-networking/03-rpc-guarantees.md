@@ -6,9 +6,7 @@ The previous chapter walked through the runtime feature by feature. This one
 is the contract in one place: what `moonpool-rpc` promises, what it does not,
 and how we know. Every promise is backed by tests on real TCP and by
 deterministic campaigns in `moonpool-rpc-sim` whose oracles never ask the
-transport what it thinks happened. The full evidence record (every behaviour
-row, the seeds, the mutation checks and the measurements) lives in the
-repository at `docs/plans/moonpool-rpc/qualification.md`.
+transport what it thinks happened.
 
 ## The Promises
 
