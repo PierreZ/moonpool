@@ -24,6 +24,9 @@
 //!   declaration without it), and a declaration that lists it again, as
 //!   the last one did, refills nothing;
 //! - it is damaged, until the disk shows the repair ([`Engine::repaired`]);
+//!   a copy the code has nothing to rebuild from ([`Engine::set_ruined`])
+//!   cannot heal on its own, and the faults that turn damage into a loss
+//!   are judged without it;
 //! - its machine has a wipe that is decided and has not landed yet;
 //!   a declaration that needs the copy cancels a wipe the engine admitted
 //!   ([`Engine::declare`]), so it lands as a crash;
@@ -229,6 +232,10 @@ pub enum Live {
 
 /// One copy, as the engine counts it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one fact a disk read reports about the copy"
+)]
 pub struct Copy {
     /// Holds nothing of the shard: erased by a wipe, or added by a call
     /// to a shard whose records the code names. A record that lands on
@@ -237,6 +244,11 @@ pub struct Copy {
     pub empty: bool,
     /// Damaged on the disk, and not repaired since.
     pub damaged: bool,
+    /// Damaged with nothing in the copy to rebuild it from: two bad
+    /// locations of one record, or a file of its records gone. The code
+    /// may refuse such a copy for good, so it does not count as a copy
+    /// that can heal. Only a damaged copy is ruined.
+    pub ruined: bool,
     /// Holds writes that are not synced.
     pub dirty: bool,
 }
@@ -806,7 +818,10 @@ impl Engine {
     /// when the code repairs it from the rest of the copy, but two faults
     /// on one copy can leave nothing to repair it from (a crash tears one
     /// of two twin headers, and rot takes the other), and a wiped copy
-    /// never comes back. So these faults count a copy that can heal as a
+    /// never comes back. Nor does a ruined copy ([`Copy::ruined`]): the
+    /// disk shows it damaged with nothing to rebuild it from, and the code
+    /// may refuse it for good (a journal refuses to open on a hint and its
+    /// entry both damaged). So these faults count a copy that can heal as a
     /// copy: a wipe, on every shard of the machine; damage, on its shard,
     /// when the copy there is damaged already; and a reboot, on each shard
     /// whose copy there is damaged and holds writes a crash may tear. Such
@@ -818,7 +833,10 @@ impl Engine {
         let ip = fault.machine();
         let can_heal = |shard: &Shard, at: IpAddr| {
             !matches!(self.live(at), Live::Stopped | Live::Wiping)
-                && !shard.copies.get(&at).is_some_and(|copy| copy.empty)
+                && !shard
+                    .copies
+                    .get(&at)
+                    .is_some_and(|copy| copy.empty || copy.ruined)
         };
         let copy = |shard: &Shard| shard.copies.get(&ip).copied().unwrap_or_default();
         let strikes = |name: &str, shard: &Shard| match fault {
@@ -1192,7 +1210,22 @@ impl Engine {
             && copy.damaged
         {
             copy.damaged = false;
+            copy.ruined = false;
             self.version += 1;
+        }
+    }
+
+    /// The disk shows the damaged copy of `ip` with nothing to rebuild it
+    /// from (`true`): two bad locations of one record, or a file of its
+    /// records gone. Such a copy does not count as one that can heal. A
+    /// copy that is not damaged is never ruined.
+    pub fn set_ruined(&mut self, ip: IpAddr, shard: &str, ruined: bool) {
+        if let Some(copy) = self.copy_mut(ip, shard) {
+            let ruined = ruined && copy.damaged;
+            if copy.ruined != ruined {
+                copy.ruined = ruined;
+                self.version += 1;
+            }
         }
     }
 
@@ -1637,6 +1670,31 @@ mod tests {
             e.check(&Fault::Reboot(ip(2))).is_ok(),
             "a reboot is a pause"
         );
+    }
+
+    #[test]
+    fn a_ruined_copy_does_not_count_as_one_that_heals() {
+        let mut e = engine(3);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        e.damaged(ip(1), "s");
+        e.damaged(ip(2), "s");
+        assert!(
+            e.check(&Fault::Wipe(ip(2))).is_ok(),
+            "1 and 3 can heal, and the rule needs 2"
+        );
+        e.set_ruined(ip(1), "s", true);
+        assert!(e.copy(ip(1), "s").ruined);
+        assert!(
+            e.check(&Fault::Wipe(ip(2))).is_err(),
+            "1 has nothing to rebuild from: only 3 can heal"
+        );
+        // The disk shows the copy rewritten: whole, and no longer ruined.
+        e.repaired(ip(1), "s");
+        assert!(!e.copy(ip(1), "s").ruined);
+        e.set_ruined(ip(3), "s", true);
+        assert!(!e.copy(ip(3), "s").ruined, "only a damaged copy is ruined");
+        assert!(e.check(&Fault::Wipe(ip(2))).is_ok());
     }
 
     #[test]
