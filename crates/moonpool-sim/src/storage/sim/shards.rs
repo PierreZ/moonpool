@@ -286,11 +286,13 @@ impl StorageState {
         // Damage on a copy that is damaged whole costs it nothing new, so
         // the price leaves it out. It can still leave the copy nothing to
         // heal from (rot on the twin of a torn header): the engine judges
-        // it on the copies that can heal. That judgement reads only this
-        // copy off the disk: the other copies count by whether they can
-        // heal (not stopped, not wiped), and a copy the engine has not yet
-        // read back after a wipe counts as one that cannot, the stricter
-        // side.
+        // it on the copies that can heal (not stopped, not wiped, not
+        // ruined). Whether a copy is ruined is read off its disk, so a
+        // judgement that decides the fault reads every copy of the shard
+        // first; a check that only steers a draw reads this copy alone
+        // when the engine does not know it damaged, and a copy the engine
+        // has not yet read back after a wipe counts as one that cannot
+        // heal, the stricter side.
         let (damaged, _) = costs(&before, &machine);
         let piled: Vec<String> = damaged.difference(&whole).cloned().collect();
         let Some(book) = &self.shards else {
@@ -299,7 +301,9 @@ impl StorageState {
         if piled.is_empty() {
             return true;
         }
-        if piled.iter().any(|shard| !book.knows_damaged(ip, shard)) {
+        if count {
+            self.refresh_shards(Some(&piled));
+        } else if piled.iter().any(|shard| !book.knows_damaged(ip, shard)) {
             self.refresh_machine(ip, &piled);
         }
         piled.into_iter().all(|shard| {
@@ -1051,7 +1055,8 @@ mod tests {
         // B: damage on bytes with no key, in a directory with keys of `s`.
         sim.corrupt_process_file_bytes(ip(B), "d/header", 0..512)
             .expect("corrupt");
-        // A: the hint, then the entry.
+        sim.refresh_shard_copies(None);
+        // A: the hint, then the entry, with no read of the disks since.
         sim.corrupt_process_file_bytes(ip(A), "d/hint", 0..512)
             .expect("corrupt");
         assert!(
@@ -1064,6 +1069,21 @@ mod tests {
         assert!(damage.costs_copy_of("s") && damage.ruined.contains("s"));
         let damage = sim.record_damage(ip(B));
         assert!(damage.costs_copy_of("s") && !damage.ruined.contains("s"));
+        // More rot on B's header piles on a lost copy, but would leave B
+        // nothing to heal from: judged on the copies that can heal, read
+        // off every disk, A's too.
+        let piled = Hypothesis {
+            damage: vec![("d/header".to_string(), 0..512)],
+            ..Hypothesis::default()
+        };
+        assert!(
+            !sim.inner
+                .read()
+                .storage
+                .state
+                .fault_allowed(ip(B), &piled, true),
+            "only C could heal: rot on B's twin is refused"
+        );
         sim.refresh_shard_copies(None);
         assert_eq!(
             book.check(&Fault::Wipe(ip(B)))
