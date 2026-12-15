@@ -25,6 +25,8 @@
 //!   the last one did, refills nothing;
 //! - it is damaged, until the disk shows the repair ([`Engine::repaired`]);
 //! - its machine has a wipe that is decided and has not landed yet;
+//!   a declaration that needs the copy cancels a wipe the engine admitted
+//!   ([`Engine::declare`]), so it lands as a crash;
 //! - its machine has a crash that is decided and has not landed yet, and
 //!   the copy holds writes that are not synced ([`Engine::set_dirty`]): the
 //!   crash may tear them. The caller must not let a machine write once its
@@ -258,6 +260,13 @@ impl Records {
 #[derive(Debug, Clone, Default)]
 struct Machine {
     live: Live,
+    /// The engine admitted the wipe decided for the machine
+    /// ([`Engine::apply`]): a declaration that needs a copy of the machine
+    /// may cancel it. A wipe the code causes itself is never cancelled.
+    wipe_admitted: bool,
+    /// A declaration cancelled the wipe decided for the machine: it lands
+    /// as a crash ([`Engine::wipe_cancelled`]).
+    wipe_cancelled: bool,
     /// The kinds the machine's group allows; `None` for every kind.
     kinds: Option<BTreeSet<Kind>>,
 }
@@ -416,6 +425,15 @@ impl Engine {
     /// that both calls list keeps the state of its copy: listing a wiped
     /// machine again does not refill it.
     ///
+    /// A wipe the engine admitted and that has not landed yet was judged
+    /// on the shards of that moment. When this call puts a set below its
+    /// rule because it counts that wipe (it adds the machine, or it asks
+    /// for more copies), the wipe would land on a copy the code needs and
+    /// break the shard for good: the call cancels the wipe, and the
+    /// machine counts as crashing. The caller reads
+    /// [`wipe_cancelled`](Self::wipe_cancelled) when the kill lands, and
+    /// lands it as a crash that keeps the disk.
+    ///
     /// # Errors
     ///
     /// [`NoRule`] when `keep` is `None` and the shard has no rule yet.
@@ -481,6 +499,7 @@ impl Engine {
             shard.copies.entry(ip).or_default().empty = shard.keyed;
         }
         self.shards.insert(name.to_string(), shard);
+        self.cancel_wipes_needed_by(name);
         // A declaration that takes a set below its rule (it drops a copy
         // the others needed, or a rule that asks for more) is the code's
         // own doing, as a retire is: no fault the engine admits explains it.
@@ -488,6 +507,47 @@ impl Engine {
             self.self_caused.insert(name.to_string());
         }
         Ok(())
+    }
+
+    /// Cancel each admitted wipe, not landed yet, whose machine holds a
+    /// copy that a set of the shard `name` below its rule needs, where the
+    /// copy would count under a crash: the wipe then lands as a crash.
+    fn cancel_wipes_needed_by(&mut self, name: &str) {
+        let Some(shard) = self.shards.get(name) else {
+            return;
+        };
+        let below: Vec<&BTreeSet<IpAddr>> = shard
+            .sets()
+            .filter(|(_, set)| self.kept(name, set) < shard.keep.needs(set.len()))
+            .map(|(_, set)| set)
+            .collect();
+        let cancelled: Vec<IpAddr> = below
+            .iter()
+            .flat_map(|set| set.iter().copied())
+            .filter(|ip| {
+                self.machines
+                    .get(ip)
+                    .is_some_and(|machine| machine.live == Live::Wiping && machine.wipe_admitted)
+                    && !shard.lost_of(*ip, Live::Crashing, None)
+            })
+            .collect();
+        for ip in cancelled {
+            if let Some(machine) = self.machines.get_mut(&ip) {
+                machine.live = Live::Crashing;
+                machine.wipe_admitted = false;
+                machine.wipe_cancelled = true;
+            }
+        }
+    }
+
+    /// Whether a declaration cancelled the wipe decided for `ip`
+    /// ([`declare`](Self::declare)): the kill that lands next is a crash
+    /// that keeps the disk. Cleared when the crash lands.
+    #[must_use]
+    pub fn wipe_cancelled(&self, ip: IpAddr) -> bool {
+        self.machines
+            .get(&ip)
+            .is_some_and(|machine| machine.wipe_cancelled)
     }
 
     /// Add `ip` to the members of the shard `name` with a whole copy,
@@ -913,8 +973,21 @@ impl Engine {
     /// The [`Refusal`] of [`check`](Self::check); the state does not change.
     pub fn apply(&mut self, fault: &Fault) -> Result<(), Refusal> {
         self.check(fault)?;
-        self.record(fault);
+        self.applied(fault);
         Ok(())
+    }
+
+    /// Apply `fault`, which [`check`](Self::check) allowed just now: the
+    /// second half of [`apply`](Self::apply), for a caller that counts the
+    /// judgement between. Unlike [`record`](Self::record), the engine owns
+    /// the fault: a later declaration may cancel its wipe.
+    pub fn applied(&mut self, fault: &Fault) {
+        self.record(fault);
+        if let Fault::Wipe(ip) = fault
+            && let Some(machine) = self.machines.get_mut(ip)
+        {
+            machine.wipe_admitted = machine.live == Live::Wiping;
+        }
     }
 
     /// Apply `fault` with no judgement: a fault the code causes itself (a
@@ -944,7 +1017,9 @@ impl Engine {
                 }
             }
         }
-        self.machines.entry(ip).or_default().live = live_after;
+        let machine = self.machines.entry(ip).or_default();
+        machine.live = live_after;
+        machine.wipe_admitted = false;
         for (name, ..) in self.below_rule() {
             if !before.contains(&name) && self.holds(ip, &name) {
                 self.self_caused.insert(name);
@@ -1012,6 +1087,8 @@ impl Engine {
         self.version += 1;
         let machine = self.machines.entry(ip).or_default();
         let wiped = machine.live == Live::Wiping;
+        machine.wipe_admitted = false;
+        machine.wipe_cancelled = false;
         if machine.live != Live::Stopped {
             machine.live = Live::Down;
         }
@@ -1037,7 +1114,10 @@ impl Engine {
     /// The machine runs again, also after a stop (an explicit restart).
     pub fn restarted(&mut self, ip: IpAddr) {
         self.version += 1;
-        self.machines.entry(ip).or_default().live = Live::Up;
+        let machine = self.machines.entry(ip).or_default();
+        machine.live = Live::Up;
+        machine.wipe_admitted = false;
+        machine.wipe_cancelled = false;
     }
 
     /// The disk of `ip` shows a byte keyed to a record of the shard: the
@@ -1710,6 +1790,58 @@ mod tests {
             "the wipe erased the copy when it landed"
         );
         assert_eq!(e.slack("s"), Some(0));
+    }
+
+    #[test]
+    fn a_declaration_that_needs_a_copy_cancels_its_wipe() {
+        let mut e = engine(2);
+        e.declare("s", Some(Keep::Majority), [ip(1)], None)
+            .expect("rule given");
+        e.apply(&Fault::Wipe(ip(2)))
+            .expect("machine 2 holds no copy");
+        // The code books machine 2 before the wipe lands: the move needs
+        // both copies.
+        e.declare("s", None, [ip(1)], Some(vec![ip(1), ip(2)]))
+            .expect("rule kept");
+        assert!(e.wipe_cancelled(ip(2)), "the wipe would break the move");
+        assert_eq!(e.live(ip(2)), Live::Crashing);
+        assert!(!e.is_lost(ip(2), "s"), "a clean copy survives a crash");
+        assert_eq!(e.below_rule(), Vec::new(), "the move keeps both copies");
+        e.crash_landed(ip(2));
+        assert!(!e.wipe_cancelled(ip(2)), "the crash landed");
+        assert!(!e.copy(ip(2), "s").empty, "the crash kept the disk");
+        e.restarted(ip(2));
+        assert_eq!(e.slack("s"), Some(0));
+    }
+
+    #[test]
+    fn a_declaration_with_room_keeps_a_decided_wipe() {
+        let mut e = engine(4);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        e.apply(&Fault::Wipe(ip(4)))
+            .expect("machine 4 holds no copy");
+        e.declare(
+            "s",
+            None,
+            [ip(1), ip(2), ip(3)],
+            Some(vec![ip(2), ip(3), ip(4)]),
+        )
+        .expect("rule kept");
+        assert!(!e.wipe_cancelled(ip(4)), "the next set keeps 2 of 3");
+        assert_eq!(e.live(ip(4)), Live::Wiping);
+    }
+
+    #[test]
+    fn a_declaration_never_cancels_the_codes_own_wipe() {
+        let mut e = engine(2);
+        e.declare("s", Some(Keep::Majority), [ip(1)], None)
+            .expect("rule given");
+        e.record(&Fault::Wipe(ip(2)));
+        e.declare("s", None, [ip(1)], Some(vec![ip(1), ip(2)]))
+            .expect("rule kept");
+        assert!(!e.wipe_cancelled(ip(2)), "the code wiped its own machine");
+        assert_eq!(e.live(ip(2)), Live::Wiping);
     }
 
     #[test]

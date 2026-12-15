@@ -529,7 +529,7 @@ impl ShardBook {
     /// Judge `fault` and, when the rule allows it, apply it to the engine.
     pub(crate) fn admit(&self, fault: &Fault) -> Result<(), Refusal> {
         self.judge(fault)?;
-        self.lock().engine.record(fault);
+        self.lock().engine.applied(fault);
         Ok(())
     }
 
@@ -562,6 +562,12 @@ impl ShardBook {
         if book.engine.live(ip) == Live::Up {
             book.engine.crash_landed(ip);
         }
+    }
+
+    /// Whether a declaration cancelled the wipe decided for `ip`: its kill
+    /// lands as a crash (see [`Engine::wipe_cancelled`]).
+    pub(crate) fn wipe_cancelled(&self, ip: IpAddr) -> bool {
+        self.lock().engine.wipe_cancelled(ip)
     }
 
     /// A crash or a wipe decided for `ip` landed.

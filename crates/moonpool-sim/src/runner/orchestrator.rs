@@ -1504,6 +1504,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
                     return;
                 }
                 assert_reachable!("event: ProcessForceKill");
+                let cause = Self::landing_cause(env.state, ip, cause);
                 let event = SimFaultEvent::ProcessForceKill {
                     ip: ip.to_string(),
                     cause,
@@ -1638,6 +1639,24 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             | ProcessKillKind::RestartInPlace
             | ProcessKillKind::KillKeepCache => crate::network::sim::DeathNotice::Reset,
         }
+    }
+
+    /// The kill that lands for one decided with `cause`: a wipe that a
+    /// declaration cancelled after the engine admitted it (it would land on
+    /// a copy the code now needs) lands as a crash, which keeps the disk.
+    fn landing_cause(
+        state: &StateHandle,
+        ip: std::net::IpAddr,
+        cause: ProcessKillKind,
+    ) -> ProcessKillKind {
+        if cause == ProcessKillKind::CrashAndWipe
+            && crate::runner::shard::ShardBook::of(state)
+                .is_some_and(|book| book.wipe_cancelled(ip))
+        {
+            tracing::debug!(%ip, "a declaration cancelled the wipe: it lands as a crash");
+            return ProcessKillKind::Crash;
+        }
+        cause
     }
 
     /// What a force kill of `cause` does to `ip`'s disk, and what the fault
