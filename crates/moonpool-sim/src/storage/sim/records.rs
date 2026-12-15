@@ -618,6 +618,7 @@ impl RecordBook {
                 .get(directory)
                 .into_iter()
                 .chain(fault.lost_keyed.get(directory))
+                .chain(fault.claimed.get(directory))
                 .flatten()
                 .collect();
             if shards.is_empty() {
@@ -803,6 +804,20 @@ impl super::state::StorageState {
         self.records.copies(files)
     }
 
+    /// The files of `ip`'s disk that a task claimed (`record::claim`),
+    /// each with the shard it claimed it for.
+    pub(crate) fn claimed_files(&self, ip: IpAddr) -> impl Iterator<Item = (&str, &Arc<str>)> {
+        let claims = self.claims.get(&ip);
+        self.path_to_file
+            .range((ip, String::new())..)
+            .take_while(move |((owner, _), _)| *owner == ip)
+            .filter_map(move |((_, path), _)| {
+                claims?
+                    .get(&normalize_path(path))
+                    .map(|shard| (path.as_str(), shard))
+            })
+    }
+
     /// What the disk of `ip` shows for the records of its shards, changed
     /// as `fault` says. Only the files that have a name count: an unlinked
     /// file is gone from the disk for every later open.
@@ -816,7 +831,21 @@ impl super::state::StorageState {
                     .get(file_id)
                     .map(|file| (path.as_str(), &file.image))
             });
-        self.records.view(files, fault)
+        let mut claimed: BTreeMap<String, BTreeSet<Arc<str>>> = BTreeMap::new();
+        for (path, shard) in self.claimed_files(ip) {
+            claimed
+                .entry(directory_of(path).to_string())
+                .or_default()
+                .insert(Arc::clone(shard));
+        }
+        if claimed.is_empty() {
+            return self.records.view(files, fault);
+        }
+        let fault = Hypothesis {
+            claimed,
+            ..fault.clone()
+        };
+        self.records.view(files, &fault)
     }
 }
 
@@ -852,6 +881,11 @@ pub(crate) struct Hypothesis {
     /// directory entry there: their keys went with the file, but those
     /// copies lost it.
     pub(crate) lost_keyed: BTreeMap<String, BTreeSet<Arc<str>>>,
+    /// For each directory, the shards that a file present there claims
+    /// (`record::claim`): the directory belongs to those shards even while
+    /// it holds no record, so damage with no key there costs them, never
+    /// every shard on the machine (rule 2).
+    pub(crate) claimed: BTreeMap<String, BTreeSet<Arc<str>>>,
 }
 
 /// A write as the record book prices it: its normalized path, its bytes,
