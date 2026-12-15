@@ -574,6 +574,11 @@ impl ShardBook {
         self.lock().engine.restarted(ip);
     }
 
+    /// Whether a crash of `ip` is decided and has not landed yet.
+    pub(crate) fn crashing(&self, ip: IpAddr) -> bool {
+        self.lock().engine.live(ip) == crate::engine::Live::Crashing
+    }
+
     /// Whether the engine already holds `ip`'s copy of `shard` damaged.
     pub(crate) fn knows_damaged(&self, ip: IpAddr, shard: &str) -> bool {
         let book = self.lock();

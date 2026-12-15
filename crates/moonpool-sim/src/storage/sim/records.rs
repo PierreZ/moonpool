@@ -625,13 +625,16 @@ impl RecordBook {
     }
 
     /// The declarations of `seen` whose keys count as no key (rule 6):
-    /// abandoned already, or, under a crash, still being written or torn by
-    /// it.
+    /// abandoned already, or, under a crash or the end of a boot, still
+    /// being written by a process, or torn by the crash.
     fn abandoned_in(&self, seen: &BTreeMap<u64, Seen>, fault: &Hypothesis) -> BTreeSet<u64> {
         seen.iter()
             .filter(|(number, seen)| {
                 self.declarations.get(number).is_some_and(|declaration| {
                     declaration.abandoned
+                        || (fault.exit
+                            && declaration.owner.is_some()
+                            && self.pending.contains(number))
                         || (fault.crash
                             && (self.pending.contains(number)
                                 || declaration.tears(|index| {
@@ -826,6 +829,12 @@ pub(crate) struct Hypothesis {
     /// to its durable one (an unsynced growth is gone, not damaged), and
     /// the boot ends, so a declaration that is not durable is abandoned.
     pub(crate) crash: bool,
+    /// The fault ends the boot of the machine with no crash physics (a
+    /// kill that keeps the page cache, a graceful reboot, a restart in
+    /// place): the bytes keep what they hold, and every declaration of the
+    /// boot still being written is abandoned (rule 6), so damage on the
+    /// bytes it already holds has no key.
+    pub(crate) exit: bool,
     /// For each directory, the shards keyed in the files that lost their
     /// directory entry there: their keys went with the file, but those
     /// copies lost it.
@@ -855,7 +864,7 @@ impl Hypothesis {
 
     /// Whether the fault changes nothing.
     pub(crate) fn is_empty(&self) -> bool {
-        self.damage.is_empty() && self.lost.is_empty() && self.rekey.is_none()
+        self.damage.is_empty() && self.lost.is_empty() && self.rekey.is_none() && !self.exit
     }
 
     /// The keys on `path` once the fault's write gave its bytes theirs, in
@@ -887,17 +896,22 @@ impl Hypothesis {
         // The bytes past the file's end are not there: a mark on the last
         // sector damages none of them. After a crash the end is the
         // durable one: an unsynced growth is gone, not damaged.
+        let visible = self
+            .rekey
+            .as_ref()
+            .filter(|rekey| rekey.path == path)
+            .map_or(0, |rekey| rekey.bytes.end)
+            .max(image.size());
         let end = if self.crash {
             image.durable_size()
         } else {
-            self.rekey
-                .as_ref()
-                .filter(|rekey| rekey.path == path)
-                .map_or(0, |rekey| rekey.bytes.end)
-                .max(image.size())
+            visible
         };
+        // A mark a fault left past the durable end can outlive a crash: the
+        // unsynced length may survive it, and a sector the crash keeps new
+        // keeps its marks. The price takes that worse side.
         let marked = image.damaged_sectors().into_iter().any(|sector| {
-            let bytes = sector * size..((sector + 1) * size).min(end);
+            let bytes = sector * size..((sector + 1) * size).min(visible);
             bytes.start < bytes.end && gaps_in(runs, bytes).any(|gap| image.damage_overlaps(gap))
         });
         if marked {
@@ -1013,9 +1027,13 @@ impl StorageEngine {
         self.state.record_copies(ip)
     }
 
-    /// The damage `ip`'s disk shows, in records.
+    /// The damage `ip`'s disk shows, in records, as the fault engine counts
+    /// it: also a file that lost its directory entry, and a write a failed
+    /// writeback stranded in the cache.
     pub(crate) fn record_damage(&self, ip: IpAddr) -> crate::storage::RecordDamage {
-        self.state.record_view(ip, &Hypothesis::default()).report()
+        self.state
+            .record_view(ip, &self.state.disk_now(ip))
+            .report()
     }
 
     /// Keep a [`claim`](moonpool_buggify::record::claim) of a task of

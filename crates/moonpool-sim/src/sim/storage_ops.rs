@@ -279,6 +279,15 @@ impl SimWorld {
         self.inner.write().storage.set_shard_book(book);
     }
 
+    /// Whether the fault engine allows the boot of `ip` to end with no
+    /// crash physics now (a kill that keeps the page cache, a graceful
+    /// reboot, a restart in place): the end abandons the declarations still
+    /// being written, and damage on their bytes costs the copy. `count`
+    /// counts the answer in the report. Draws no randomness.
+    pub(crate) fn exit_allowed(&self, ip: IpAddr, count: bool) -> bool {
+        self.inner.read().storage.exit_allowed(ip, count)
+    }
+
     /// Judge `fault` with the fault engine on the disks as they are now,
     /// and apply it to the engine when the rule allows it. Without a shard
     /// book every fault is allowed. Draws no randomness.
@@ -675,8 +684,10 @@ impl SimWorld {
     /// The damage `ip`'s disk shows now, counted in records: for a test
     /// that checks that the [`record!`](crate::record!) declarations of a
     /// program are true (when no whole copy is lost, the program loses at
-    /// most the damaged records). Takes no simulated time and draws no
-    /// randomness.
+    /// most the damaged records). A write that a failed writeback left only
+    /// in the page cache counts as lost: the disk gives back its durable
+    /// bytes at the next cache drop or crash. Takes no simulated time and
+    /// draws no randomness.
     ///
     /// # Panics
     ///

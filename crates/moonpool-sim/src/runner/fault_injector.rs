@@ -624,8 +624,13 @@ impl FaultContext {
                 tracing::debug!(%refusal, "hold-down refused");
                 return Ok(());
             }
-            assert_reachable!("fault engine: a hold-down becomes a restart in place");
             tracing::debug!(%refusal, "hold-down refused");
+            // A restart in place ends the boot too (see `admit_reboot`).
+            if !self.sim.exit_allowed(ip_addr, true) {
+                assert_reachable!("fault engine: a restart in place is refused");
+                return Ok(());
+            }
+            assert_reachable!("fault engine: a hold-down becomes a restart in place");
             return self.restart(ip);
         }
         let kind = RebootKind::Crash;
@@ -695,8 +700,10 @@ impl FaultContext {
     /// to run. A wipe the rule refuses becomes a crash, and a crash the
     /// rule refuses (its unsynced writes would cost a copy the shard cannot
     /// lose) becomes a kill that keeps the page cache. A graceful reboot
-    /// and a kill that keeps the page cache lose nothing: the engine counts
-    /// them as a pause, with no judgement of the rule. A machine whose
+    /// and a kill that keeps the page cache keep every byte, and the engine
+    /// counts them as a pause; it refuses them only when the end of the
+    /// boot would abandon a declaration still being written whose bytes
+    /// are damaged, and the copy that costs is needed. A machine whose
     /// group leaves out reboots, or that the engine knows down, takes none
     /// of them: `None`. Draws nothing.
     fn admit_reboot(&self, ip: std::net::IpAddr, kind: RebootKind) -> Option<RebootKind> {
@@ -728,6 +735,15 @@ impl FaultContext {
             assert_reachable!("fault engine: a crash keeps the page cache");
             tracing::debug!(%refusal, "crash refused");
             kind = RebootKind::KillKeepCache;
+        }
+        // An end of the boot with no crash physics keeps every byte, but
+        // abandons the declarations still being written: damage on their
+        // bytes would cost the copy.
+        if matches!(kind, RebootKind::Graceful | RebootKind::KillKeepCache)
+            && !self.sim.exit_allowed(ip, true)
+        {
+            assert_reachable!("fault engine: an end of a boot is refused");
+            return None;
         }
         Some(kind)
     }
@@ -1072,8 +1088,10 @@ impl AttritionInjector {
     }
 
     /// The fault the engine judges for a reboot of `ip` of `kind`, if any:
-    /// a graceful reboot and a kill that keeps the page cache lose nothing
-    /// and are judged only on the group's kinds and the machine being up.
+    /// a graceful reboot and a kill that keeps the page cache keep every
+    /// byte, and are judged on the group's kinds, the machine being up and
+    /// the declarations the end of the boot abandons
+    /// ([`exit_allowed`](crate::SimWorld::exit_allowed)).
     fn engine_fault(ip: std::net::IpAddr, kind: RebootKind) -> Option<Fault> {
         match kind {
             RebootKind::CrashAndWipe => Some(Fault::Wipe(ip)),
@@ -1097,7 +1115,10 @@ impl AttritionInjector {
         }
         match Self::engine_fault(addr, kind) {
             Some(fault) => ctx.sim.aim_fault(&fault).ok(),
-            None => Some(crate::engine::Aim::default()),
+            None => ctx
+                .sim
+                .exit_allowed(addr, false)
+                .then(crate::engine::Aim::default),
         }
     }
 
