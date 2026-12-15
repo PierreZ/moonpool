@@ -362,20 +362,14 @@ impl StorageState {
         taken.into_iter().collect()
     }
 
-    /// The shards with a copy on `ip`: each one is the whole disk.
     /// The shards whose claimed files (`record::claim`) `ip`'s disk holds.
     fn claimed_on(&self, ip: IpAddr) -> Vec<std::sync::Arc<str>> {
-        let Some(claims) = self.claims.get(&ip) else {
-            return Vec::new();
-        };
-        self.path_to_file
-            .range((ip, String::new())..)
-            .take_while(|((owner, _), _)| *owner == ip)
-            .filter_map(|((_, path), _)| claims.get(&crate::storage::faults::normalize_path(path)))
-            .cloned()
+        self.claimed_files(ip)
+            .map(|(_, shard)| std::sync::Arc::clone(shard))
             .collect()
     }
 
+    /// The shards with a copy on `ip`: each one is the whole disk.
     fn machine_shards(&self, ip: IpAddr) -> Vec<String> {
         self.shards
             .as_ref()
@@ -912,6 +906,50 @@ mod tests {
         assert!(
             sim.admit_fault(&Fault::Reboot(ip(A))).is_ok(),
             "B's store is there again: B and C keep the rule"
+        );
+    }
+
+    /// Damage with no key in a directory whose file a shard claims costs
+    /// that shard alone, also while the directory holds no record (a store
+    /// that compacted into new files, or one that holds nothing yet): never
+    /// every shard on the machine.
+    #[test]
+    fn damage_in_a_claimed_directory_costs_only_the_claiming_shard() {
+        let (mut sim, book) = world();
+        book.declare(
+            Some(ip(A)),
+            Duration::ZERO,
+            Declaration {
+                name: "t".to_string(),
+                keep: Some(Keep::Majority),
+                members: Some(replicas([A, B, C])),
+                next: None,
+                site: "test:unkeyed",
+            },
+        );
+        for machine in [A, B, C] {
+            let provider = sim.storage_provider(ip(machine));
+            crate::executor::Executor::new(0).block_on(sim.drive(async move {
+                provider.create_dir_all("store").await.expect("create dir");
+                provider.sync_dir(".").await.expect("sync dir");
+            }));
+            write_unsynced(&mut sim, machine, "store/meta");
+            sync(&mut sim, machine, "store/meta");
+            sim.inner
+                .write()
+                .storage
+                .claim_file(ip(machine), "s", "store/meta");
+        }
+        sim.corrupt_process_file_bytes(ip(A), "store/meta", 0..512)
+            .expect("corrupt");
+        let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+        assert!(
+            marks.damaged.contains("s"),
+            "the damage is in the store of s: {marks:?}"
+        );
+        assert!(
+            !marks.damaged.contains("t"),
+            "t claims nothing in the store: {marks:?}"
         );
     }
 
