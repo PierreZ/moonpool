@@ -4,10 +4,13 @@ name: Nightly simulation
 # runs. A path
 # that needs several rare faults in one seed shows up once in hundreds or
 # thousands of seeds: the 50 to 500 seeds of each run in the `sim` job of
-# rust.yml see it only by luck. The binary has four runs (the random writer
-# and the hash chain, each on a faulty and an honest disk), so the seed count
-# is per run. A red run here is a real failing seed, named in the log:
-# replay it with JOURNAL_SIM_SEED.
+# rust.yml see it only by luck. The binary has five runs (the random writer
+# on a faulty, an honest and a keyed disk, the hash chain on a faulty and an
+# honest disk), so the seed count is per run. Each run is its own job
+# (JOURNAL_SIM_RUN): one run of 7500 seeds takes 10 to 15 minutes, and the
+# five in one job passed the 30-minute limit. A red run here is a real
+# failing seed, named in the log: replay it with JOURNAL_SIM_RUN and
+# JOURNAL_SIM_SEED.
 
 on:
   schedule:
@@ -15,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       seeds:
-        description: Seeds for each of the four runs of the journal simulation
+        description: Seeds for each of the five runs of the journal simulation
         default: "7500"
 
 permissions:
@@ -29,8 +32,13 @@ env:
 
 jobs:
   journal:
+    name: journal (${{ matrix.run }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [faulty, honest, keyed, chain-faulty, chain-honest]
     steps:
       - uses: actions/checkout@v7
       - uses: DeterminateSystems/nix-installer-action@main
@@ -38,15 +46,16 @@ jobs:
       - name: Journal simulation, many seeds
         env:
           JOURNAL_SIM_SEEDS: ${{ inputs.seeds || '7500' }}
+          JOURNAL_SIM_RUN: ${{ matrix.run }}
         run: |
           set -o pipefail
           mkdir -p target/ci-traces
-          nix develop --command cargo run --release -p moonpool-sim-examples --bin sim-journal 2>&1 | grep -v '^  #' | tee target/ci-traces/nightly-sim-journal.log
+          nix develop --command cargo run --release -p moonpool-sim-examples --bin sim-journal 2>&1 | grep -v '^  #' | tee target/ci-traces/nightly-sim-journal-${{ matrix.run }}.log
       - name: Upload the report
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: nightly-sim-journal
+          name: nightly-sim-journal-${{ matrix.run }}
           path: target/ci-traces/
           if-no-files-found: ignore
           retention-days: 14
