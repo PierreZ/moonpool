@@ -1225,6 +1225,105 @@ mod tests {
         );
     }
 
+    /// A crash the code causes is judged on the disk as it is with the
+    /// crash still to come, all the way through the crash. The crash
+    /// judges each directory entry it may lose; the boot must not end
+    /// (abandoning the declarations still being written) before those
+    /// judgements, or the cache's bytes past the durable end of such a
+    /// declaration, which the crash drops, read as damage with no key: the
+    /// copy reads lost whole, a lost entry then costs it nothing, and the
+    /// crash ruins a copy the rule still needs with no fault to blame.
+    /// (Seed 2842179011884775148 of paros's journal-sim at Top: a failed
+    /// writeback stranded a batch still being written, the journal crashed
+    /// itself on the failed sync, and its crash brought back the files a
+    /// merge had deleted.)
+    #[test]
+    fn a_crash_judges_its_lost_entries_before_the_boot_ends() {
+        let (mut sim, book) = world();
+        sim.set_storage_config(StorageConfiguration {
+            clean_crash_probability: 0.0,
+            correlated_rollback_probability: 0.0,
+            crash_lost_probability: 1.0,
+            length_survives_crash_probability: 0.0,
+            unsynced_dir_entry_loss_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        });
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            provider.create_dir_all("d").await.expect("mkdir");
+            provider.sync_dir(".").await.expect("sync dir");
+            let file = provider
+                .open("d/f", OpenOptions::create_write())
+                .await
+                .expect("open");
+            moonpool_buggify::record!("s", 1, [("d/f", 0..512)]);
+            file.write_at(0, &[7; 512]).await.expect("write");
+            file.sync_all().await.expect("sync");
+            let old = provider
+                .open("d/old", OpenOptions::create_write())
+                .await
+                .expect("open");
+            old.sync_all().await.expect("sync");
+            drop(old);
+            provider.sync_dir("d").await.expect("sync dir");
+            // A merge deletes `d/old` and does not sync the directory: a
+            // crash may bring it back.
+            provider.delete("d/old").await.expect("delete");
+            // Record 2 waits for its second sector; its first is unsynced
+            // growth.
+            moonpool_buggify::record!("s", 2, [("d/f", 512..1536)]);
+            file.write_at(512, &[8; 512]).await.expect("write");
+        });
+        {
+            // The writeback of that growth fails: it lives only in the
+            // cache, and a crash drops it.
+            let mut inner = sim.inner.write();
+            let state = &mut inner.storage.state;
+            let id = *state
+                .path_to_file
+                .get(&(ip(A), "d/f".to_string()))
+                .expect("the file");
+            let image = &mut state.files.get_mut(&id).expect("the file").image;
+            assert_eq!(image.fail_writeback(false), vec![1]);
+        }
+        let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+        assert!(
+            marks.damaged.is_empty() && marks.dirty.is_empty(),
+            "the stranded write costs record 2 only, and a crash drops it: {marks:?}"
+        );
+        write_record(&mut sim, B, "d/other", Some(1), true);
+        sim.corrupt_process_file_bytes(ip(B), "d/other", 0..512)
+            .expect("corrupt");
+        sim.record_fault(&Fault::Reboot(ip(A)));
+        assert!(
+            book.tick(Duration::from_millis(1)).is_empty(),
+            "A's copy survives its crash"
+        );
+
+        sim.simulate_crash_for_process(ip(A), true);
+        sim.crash_landed_in_shards(ip(A));
+        let back = sim
+            .inner
+            .read()
+            .storage
+            .state
+            .path_to_file
+            .contains_key(&(ip(A), "d/old".to_string()));
+        assert!(
+            !back,
+            "the crash may not bring `d/old` back: that loss costs A's copy, the second of record 1"
+        );
+        sim.refresh_shard_copies(None);
+        assert!(
+            !sim.record_damage(ip(A)).costs_copy_of("s"),
+            "A's copy survives its crash"
+        );
+        assert!(
+            book.tick(Duration::from_millis(2)).is_empty(),
+            "no shard goes below its rule with no fault to blame"
+        );
+    }
+
     /// A crash can keep an unsynced length, and a sector it keeps new
     /// keeps the marks a fault left on it: the crash's price reads the
     /// marks past the durable end too. (Seed 6721095750019589181 of the

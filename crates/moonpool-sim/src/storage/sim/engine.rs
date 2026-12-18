@@ -1824,7 +1824,6 @@ impl StorageEngine {
         // The reboot replaces a failed disk; the operations it parked are
         // failed below with the rest of the process's in-flight I/O.
         self.state.failed_disks.remove(&ip);
-        self.state.records.crashed(ip);
         let config = self.state.config_for(ip).clone();
         let armed = self.state.barrier_violation_armed;
         let file_ids = self.files_owned_by(ip);
@@ -1871,6 +1870,14 @@ impl StorageEngine {
         }
 
         self.collect_unreachable_files(ip);
+        // The boot ends here, once the crash has resolved the disk: the
+        // writes its declarations wait for never come. Not before: the
+        // crash judges each lost name and torn sector against the rule,
+        // and those judgements read the disk as it is with the crash still
+        // to come (priced with its decision). A declaration abandoned
+        // first would make the cache's bytes past the durable end, which
+        // the crash drops, read as damage with no key.
+        self.state.records.crashed(ip);
         // What the crash tore, the boot never finished writing: those
         // declarations are abandoned.
         let images: Vec<&crate::storage::image::FileImage> = self
