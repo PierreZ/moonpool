@@ -722,6 +722,8 @@ impl RecordBook {
         }
         // The store misses a file of its keys and refuses to open: each
         // shard claimed in the directory loses its copy too.
+        // A lost file with no key leaves the store whole.
+        lost_keyed.retain(|_, shards| !shards.is_empty());
         for (directory, shards) in &mut lost_keyed {
             shards.extend(fault.claimed.get(*directory).into_iter().flatten().cloned());
         }
