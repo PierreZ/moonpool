@@ -124,6 +124,7 @@ impl Args {
             },
             shard: None,
             claims: Vec::new(),
+            families: Vec::new(),
         }
     }
 

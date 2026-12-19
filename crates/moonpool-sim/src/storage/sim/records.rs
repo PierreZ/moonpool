@@ -804,19 +804,45 @@ impl super::state::StorageState {
         self.records.copies(files)
     }
 
-    /// The files of `ip`'s disk that a task claimed (`record::claim`),
-    /// once for each shard it claimed the file for.
-    pub(crate) fn claimed_files(&self, ip: IpAddr) -> impl Iterator<Item = (&str, &Arc<str>)> {
+    /// The files of `ip`'s disk that a task claimed, once for each shard it
+    /// claimed the file for: by name (`record::claim`), or by a family
+    /// (`record::claim_family`), for each shard with a copy on `ip` whose
+    /// name starts with the family's prefix.
+    pub(crate) fn claimed_files(&self, ip: IpAddr) -> Vec<(&str, Arc<str>)> {
         let claims = self.claims.get(&ip);
-        self.path_to_file
+        let families = self.families.get(&ip);
+        if claims.is_none() && families.is_none() {
+            return Vec::new();
+        }
+        let machine: Vec<Arc<str>> = if families.is_some() {
+            self.machine_shards(ip).into_iter().map(Arc::from).collect()
+        } else {
+            Vec::new()
+        };
+        let mut claimed = Vec::new();
+        for ((_, path), _) in self
+            .path_to_file
             .range((ip, String::new())..)
-            .take_while(move |((owner, _), _)| *owner == ip)
-            .filter_map(move |((_, path), _)| {
-                claims?
-                    .get(&normalize_path(path))
-                    .map(|shards| (path.as_str(), shards))
-            })
-            .flat_map(|(path, shards)| shards.iter().map(move |shard| (path, shard)))
+            .take_while(|((owner, _), _)| *owner == ip)
+        {
+            let normalized = normalize_path(path);
+            if let Some(shards) = claims.and_then(|claims| claims.get(&normalized)) {
+                claimed.extend(
+                    shards
+                        .iter()
+                        .map(|shard| (path.as_str(), Arc::clone(shard))),
+                );
+            }
+            if let Some(prefixes) = families.and_then(|families| families.get(&normalized)) {
+                claimed.extend(
+                    machine
+                        .iter()
+                        .filter(|shard| prefixes.iter().any(|prefix| shard.starts_with(&**prefix)))
+                        .map(|shard| (path.as_str(), Arc::clone(shard))),
+                );
+            }
+        }
+        claimed
     }
 
     /// What the disk of `ip` shows for the records of its shards, changed
@@ -837,7 +863,7 @@ impl super::state::StorageState {
             claimed
                 .entry(directory_of(path).to_string())
                 .or_default()
-                .insert(Arc::clone(shard));
+                .insert(shard);
         }
         if claimed.is_empty() {
             return self.records.view(files, fault);
@@ -1099,6 +1125,19 @@ impl StorageEngine {
             .entry(normalize_path(path))
             .or_default()
             .insert(Arc::from(shard));
+    }
+
+    /// Keep a [`claim_family`](moonpool_buggify::record::claim_family) of
+    /// a task of `owner`: the file at `path` on its disk belongs to its
+    /// copy of every shard whose name starts with `prefix`.
+    pub(crate) fn claim_family(&mut self, owner: IpAddr, prefix: &str, path: &str) {
+        self.state
+            .families
+            .entry(owner)
+            .or_default()
+            .entry(normalize_path(path))
+            .or_default()
+            .insert(Arc::from(prefix));
     }
 
     /// Keep a `record!` call of a task of `owner`.

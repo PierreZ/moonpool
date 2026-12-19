@@ -389,8 +389,11 @@ of, with no record declared, such as a member of a set and of the pool the
 set is drawn from. The journal claims its meta file for each of them
 (`record::claim`) at create and at open, as it does for its shard: a wipe
 empties those copies until a journal is created there again, and damage
-with no key in its directory costs each of them. Outside a simulation
-nothing is declared and the arguments are never built.
+with no key in its directory costs each of them. `JournalConfig::families`
+names prefixes instead (`record::claim_family`): the store counts for every
+shard whose name starts with one, also a shard declared later, such as a
+booking per caller. Outside a simulation nothing is declared and the
+arguments are never built.
 
 ## Testing It Under Chaos::Storage
 
