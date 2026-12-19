@@ -129,7 +129,7 @@ async fn put(sim: &mut SimWorld, journal: J, keys: &[Vec<u8>], version: u64) -> 
 }
 
 /// Every live key reads its value at `version`, with its stamp and id.
-async fn check(sim: &mut SimWorld, journal: J, keys: &[Vec<u8>], version: u64) -> J {
+async fn check(sim: &mut SimWorld, mut journal: J, keys: &[Vec<u8>], version: u64) -> J {
     let keys = keys.to_vec();
     run(sim, move |_| async move {
         for key in &keys {
@@ -423,7 +423,7 @@ fn damage_reports_the_key_and_its_stamp() {
         drop(journal);
         // The payload's last byte: header and key stay whole.
         flip(&mut sim, entry.path.clone(), entry.bytes.end - 1).await;
-        let (journal, recovery) = reopen(&mut sim).await.expect("open");
+        let (mut journal, recovery) = reopen(&mut sim).await.expect("open");
         assert_eq!(recovery.corrupt, vec![(long.clone(), id(&long, 5))]);
         let want = long.clone();
         run(&mut sim, move |_| async move {

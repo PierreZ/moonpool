@@ -119,7 +119,11 @@ async fn commit(sim: &mut SimWorld, mut journal: J, batch: Batch) -> Result<J, C
     .await
 }
 
-async fn read(sim: &mut SimWorld, journal: J, position: u64) -> (J, Result<Vec<u8>, ReadError>) {
+async fn read(
+    sim: &mut SimWorld,
+    mut journal: J,
+    position: u64,
+) -> (J, Result<Vec<u8>, ReadError>) {
     run(sim, move |_| async move {
         let read = journal.read(position).await.map(|entry| entry.payload);
         (journal, read)
@@ -491,7 +495,7 @@ fn a_damaged_entry_under_an_intact_hint_is_reported_by_identity_never_dropped() 
         // the damage and names the entry.
         let (journal, _) = reopen(&mut sim).await.expect("reopen");
         assert!(matches!(journal.state(2), State::Live { .. }));
-        let (journal, bytes) = read(&mut sim, journal, 2).await;
+        let (mut journal, bytes) = read(&mut sim, journal, 2).await;
         assert!(
             matches!(bytes, Err(ReadError::Damaged { key: 2, id, .. }) if id == id_of(2)),
             "{bytes:?}"
@@ -509,6 +513,61 @@ fn a_damaged_entry_under_an_intact_hint_is_reported_by_identity_never_dropped() 
             vec![2],
             "the replay answers what each read answers"
         );
+    });
+}
+
+#[test]
+fn a_read_that_finds_damage_marks_the_entry_corrupt_and_the_scrub_does_not_report_it_again() {
+    runtime().block_on(async {
+        let mut sim = sim(6);
+        let journal = five(&mut sim).await;
+        let (_, (entry, at)) = spots(&journal, 2);
+        drop(journal);
+        flip(&mut sim, entry, at).await;
+        let (journal, _) = reopen(&mut sim).await.expect("reopen");
+        let (journal, bytes) = read(&mut sim, journal, 2).await;
+        assert!(
+            matches!(bytes, Err(ReadError::Damaged { key: 2, .. })),
+            "{bytes:?}"
+        );
+        // The caller knows the damage: the journal keeps it, so a scrub of a
+        // running node does not report it again after each reopen.
+        assert!(matches!(journal.state(2), State::Corrupt { .. }));
+        let (journal, pass) = scrub_pass(&mut sim, journal, 64 << 10).await;
+        assert_eq!(pass.damaged, Vec::new(), "known damage is not news");
+        // A write of the key ends the damage.
+        let journal = put(&mut sim, journal, &[(2, 2, 100)]).await;
+        assert!(matches!(journal.state(2), State::Live { .. }));
+        let (_, bytes) = read(&mut sim, journal, 2).await;
+        assert_eq!(bytes.expect("written again"), payload(2, 2, 100));
+    });
+}
+
+#[test]
+fn a_replay_that_finds_damage_marks_the_entry_corrupt() {
+    runtime().block_on(async {
+        let mut sim = sim(6);
+        let journal = five(&mut sim).await;
+        let (_, (entry, at)) = spots(&journal, 2);
+        drop(journal);
+        flip(&mut sim, entry, at).await;
+        let (mut journal, _) = reopen(&mut sim).await.expect("reopen");
+        assert!(matches!(journal.state(2), State::Live { .. }));
+        let (journal, replay) = run(&mut sim, move |_| async move {
+            let replay = journal.replay(..).await;
+            (journal, replay)
+        })
+        .await;
+        let replay = replay.expect("replay");
+        assert!(
+            replay
+                .iter()
+                .any(|(p, read)| *p == 2 && matches!(read, Err(ReadError::Damaged { .. }))),
+            "{replay:?}"
+        );
+        assert!(matches!(journal.state(2), State::Corrupt { .. }));
+        let (_, pass) = scrub_pass(&mut sim, journal, 64 << 10).await;
+        assert_eq!(pass.damaged, Vec::new(), "the replay told the caller");
     });
 }
 

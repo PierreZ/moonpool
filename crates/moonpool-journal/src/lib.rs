@@ -61,7 +61,7 @@
 //!     drop(journal);
 //!
 //!     // Opening runs recovery and reports what it found and repaired.
-//!     let (journal, recovery) = Journal::<_>::open(provider, dir, journal_id, JournalConfig::default())
+//!     let (mut journal, recovery) = Journal::<_>::open(provider, dir, journal_id, JournalConfig::default())
 //!         .await?
 //!         .ok_or("the journal is gone")?;
 //!     assert!(recovery.corrupt.is_empty());

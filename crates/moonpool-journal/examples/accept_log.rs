@@ -79,7 +79,7 @@ fn rot(region: &Region) -> Result<()> {
 
 /// Every slot and what it holds, as the acceptor rebuilds its state.
 /// Returns the damaged slots with the ballots their records kept.
-async fn replay(journal: &Journal<TokioStorageProvider>) -> Result<Vec<(u64, u64)>> {
+async fn replay(journal: &mut Journal<TokioStorageProvider>) -> Result<Vec<(u64, u64)>> {
     let mut damaged = Vec::new();
     for (slot, read) in journal.replay(..).await? {
         match read {
@@ -130,11 +130,11 @@ async fn main() -> Result<()> {
     drop(journal);
 
     println!("2. restart and replay");
-    let journal = open(&dir).await?;
+    let mut journal = open(&dir).await?;
     println!("  promise: {}", String::from_utf8_lossy(journal.meta()));
     assert_eq!(journal.meta(), b"promise=5");
     assert!(
-        replay(&journal).await?.is_empty(),
+        replay(&mut journal).await?.is_empty(),
         "every accept reads back"
     );
     let slots: Vec<u64> = journal.positions().map(|(slot, _)| slot).collect();
@@ -145,7 +145,7 @@ async fn main() -> Result<()> {
     drop(journal);
     rot(&layout.entry)?;
     let mut journal = open(&dir).await?;
-    let damaged = replay(&journal).await?;
+    let damaged = replay(&mut journal).await?;
     assert_eq!(damaged, [(7, 3)], "slot 7 is damaged, its ballot known");
 
     println!("4. repair from a peer, then reopen");
@@ -154,7 +154,7 @@ async fn main() -> Result<()> {
     journal.commit(batch).await?;
     drop(journal);
     let mut journal = open(&dir).await?;
-    assert!(replay(&journal).await?.is_empty(), "repaired");
+    assert!(replay(&mut journal).await?.is_empty(), "repaired");
 
     println!("5. compact: raise the floor past the applied slots, then merge");
     let mut batch = Batch::new();
@@ -200,12 +200,15 @@ async fn main() -> Result<()> {
     assert_eq!(repaired, 1, "the rotted hint record is rebuilt");
     drop(journal);
     let provider = TokioStorageProvider::new();
-    let (journal, recovery) = Journal::<_>::open(provider, &dir, ACCEPTOR, config())
+    let (mut journal, recovery) = Journal::<_>::open(provider, &dir, ACCEPTOR, config())
         .await?
         .ok_or("the journal is gone")?;
     println!("  reopened: {recovery:?}");
     assert_eq!(recovery.rebuilt, 0, "the scrub left nothing to rebuild");
-    assert!(replay(&journal).await?.is_empty(), "every slot reads back");
+    assert!(
+        replay(&mut journal).await?.is_empty(),
+        "every slot reads back"
+    );
 
     std::fs::remove_dir_all(&root)?;
     Ok(())

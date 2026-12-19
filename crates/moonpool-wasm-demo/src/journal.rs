@@ -166,7 +166,11 @@ pub struct RotAct {
     pub named: bool,
     /// Every other live position read back its version.
     pub others_read: bool,
-    /// Positions that a full scrub pass reported damaged.
+    /// What the journal holds at the position after the read, without
+    /// reading: `corrupt` once the read found the damage.
+    pub after_read: String,
+    /// Positions that a full scrub pass reported damaged: not the one the
+    /// read found, which the journal already holds as corrupt.
     pub scrub_damaged: Vec<u64>,
     /// After the entry is written again (from a peer, in a real system),
     /// the read returns it.
@@ -429,7 +433,7 @@ fn keydir(journal: &J) -> Vec<Write> {
 }
 
 /// Every `(position, version)` reads back that version.
-async fn read_all(journal: &J, positions: Vec<(u64, u64)>) -> bool {
+async fn read_all(journal: &mut J, positions: Vec<(u64, u64)>) -> bool {
     for (position, version) in positions {
         match journal.read(position).await {
             Ok(entry) if version_of(&entry.id) == version => {}
@@ -650,10 +654,17 @@ impl Scenario {
         let file = format!("{:020}.data", victim.pair);
         self.world.flip(&format!("{DIR}/{file}"), byte);
         let position = victim.position;
+        let mut journal = journal;
         let (j, read) = self.world.run(async move {
             let read = journal.read(position).await;
             (journal, read)
         });
+        let after_read = match j.state(position) {
+            State::Corrupt { .. } => "corrupt",
+            State::Live { .. } => "live",
+            State::Empty => "empty",
+        }
+        .to_owned();
         let (read, named) = match &read {
             Ok(_) => ("the read returned the entry".to_owned(), false),
             Err(error @ ReadError::Damaged { key: at, id, .. }) => (
@@ -667,8 +678,9 @@ impl Scenario {
             .filter(|w| w.position != position)
             .map(|w| (w.position, w.version))
             .collect();
+        let mut j = j;
         let (j, others_read) = self.world.run(async move {
-            let ok = read_all(&j, others).await;
+            let ok = read_all(&mut j, others).await;
             (j, ok)
         });
         let (j, calls) = scrub_pass(&mut self.world, j);
@@ -700,6 +712,7 @@ impl Scenario {
             read,
             named,
             others_read,
+            after_read,
             scrub_damaged,
             repaired,
         };
@@ -736,7 +749,7 @@ impl Scenario {
         act.rebuilt = recovery.rebuilt;
         act.meta_repaired = recovery.meta_repaired;
         act.hints_rewritten = recovery.hints_rewritten;
-        let (journal, calls) = scrub_pass(&mut self.world, journal);
+        let (mut journal, calls) = scrub_pass(&mut self.world, journal);
         act.scrub_hints_repaired = calls.iter().map(|c| c.hints_repaired).sum();
         act.scrub_hints_unrepaired = calls.iter().map(|c| c.hints_unrepaired).sum();
         let live: Vec<(u64, u64)> = journal
@@ -748,7 +761,7 @@ impl Scenario {
             .collect();
         act.all_read = self
             .world
-            .run(async move { read_all(&journal, live).await });
+            .run(async move { read_all(&mut journal, live).await });
         act
     }
 }

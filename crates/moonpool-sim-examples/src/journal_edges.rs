@@ -499,7 +499,7 @@ async fn key_too_large(journal: &mut Store) -> Result<(), CommitError> {
 /// acknowledged positions in its range.
 async fn read(
     ctx: &SimContext,
-    journal: &Store,
+    journal: &mut Store,
     ledger: &Ledger,
     edge: Edge,
 ) -> Result<(), std::io::Error> {

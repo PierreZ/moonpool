@@ -74,7 +74,7 @@ async fn committed_bytes_read_back_after_a_reopen() -> Result<(), Box<dyn std::e
         let rolled = journal.pairs().len();
         assert!(rolled > 1, "{name}: no roll");
         drop(journal);
-        let (journal, recovery) = Journal::<_>::open(provider.clone(), dir, id, config)
+        let (mut journal, recovery) = Journal::<_>::open(provider.clone(), dir, id, config)
             .await?
             .ok_or("the journal is gone")?;
         assert!(recovery.corrupt.is_empty(), "{name}: {recovery:?}");

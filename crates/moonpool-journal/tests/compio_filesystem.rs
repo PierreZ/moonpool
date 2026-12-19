@@ -57,7 +57,7 @@ async fn write(
 
 /// Every entry of `written` reads back, one by one and in a replay.
 async fn check(
-    journal: &Journal<CompioStorageProvider>,
+    journal: &mut Journal<CompioStorageProvider>,
     written: &[(u64, usize)],
     name: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -82,11 +82,11 @@ async fn run(dir: &str, config: JournalConfig) -> Result<(), Box<dyn std::error:
     let mut journal = Journal::<_>::create(provider, dir, id, config.clone(), b"m0").await?;
     let first = write(&mut journal, 0, 0).await?;
     assert!(journal.pairs().len() > 1, "{dir}: no roll: {journal:?}");
-    let (journal, recovery) = Journal::<_>::open(provider, dir, id, config.clone())
+    let (mut journal, recovery) = Journal::<_>::open(provider, dir, id, config.clone())
         .await?
         .ok_or("the journal is gone")?;
     assert!(recovery.corrupt.is_empty(), "{dir}: {recovery:?}");
-    check(&journal, &first, dir).await?;
+    check(&mut journal, &first, dir).await?;
 
     // Raise the floor past everything: the oldest pairs are deleted.
     let mut journal = journal;
@@ -97,12 +97,12 @@ async fn run(dir: &str, config: JournalConfig) -> Result<(), Box<dyn std::error:
         "{dir}: no pair was freed: {journal:?}"
     );
     drop(journal);
-    let (journal, recovery) = Journal::<_>::open(provider, dir, id, config)
+    let (mut journal, recovery) = Journal::<_>::open(provider, dir, id, config)
         .await?
         .ok_or("the journal is gone")?;
     assert!(recovery.corrupt.is_empty(), "{dir}: {recovery:?}");
     assert!(!recovery.torn, "{dir}: {recovery:?}");
-    check(&journal, &second, dir).await
+    check(&mut journal, &second, dir).await
 }
 
 #[test]

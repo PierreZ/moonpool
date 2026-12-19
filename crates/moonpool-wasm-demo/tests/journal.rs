@@ -60,16 +60,21 @@ fn every_act_ends_as_the_page_says() {
             !r.crash.acknowledged || r.crash.verdict == "whole",
             "seed {seed}: an acknowledged batch is gone"
         );
-        // Rot: the read names the position and its version; the scrub finds
-        // it; written again, it reads back.
+        // Rot: the read names the position and its version and marks it
+        // corrupt, so the scrub does not report it again; written again, it
+        // reads back.
         assert!(r.rot.named, "seed {seed}: {}", r.rot.read);
         assert!(
             r.rot.others_read,
             "seed {seed}: another entry did not read back"
         );
+        assert_eq!(
+            r.rot.after_read, "corrupt",
+            "seed {seed}: the read did not mark the rot"
+        );
         assert!(
-            r.rot.scrub_damaged.contains(&r.rot.position),
-            "seed {seed}: the scrub missed the rot"
+            !r.rot.scrub_damaged.contains(&r.rot.position),
+            "seed {seed}: the scrub reported a damage the read had found"
         );
         assert!(r.rot.repaired, "seed {seed}: the entry did not read back");
         // Twins: the hint record and the metainfo come back.
