@@ -123,6 +123,7 @@ impl Args {
                 self.grow_kib.saturating_mul(1024)
             },
             shard: None,
+            claims: Vec::new(),
         }
     }
 

@@ -641,6 +641,20 @@ impl Engine {
         lost(self.live(ip), self.copy(ip, shard))
     }
 
+    /// The machines of the shard, in any of its sets, whose copy is lost
+    /// now. Empty for a shard that is not declared.
+    #[must_use]
+    pub fn lost_copies(&self, name: &str) -> BTreeSet<IpAddr> {
+        let Some(shard) = self.shards.get(name) else {
+            return BTreeSet::new();
+        };
+        shard
+            .sets()
+            .flat_map(|(_, set)| set.iter().copied())
+            .filter(|ip| self.is_lost(*ip, name))
+            .collect()
+    }
+
     /// The copies the shard can still lose: over its sets, the least
     /// count of clean copies above what the rule needs. `None` for a shard
     /// that is not declared.
@@ -1546,6 +1560,12 @@ mod tests {
         e.add_member("g", ip(4));
         assert!(e.is_lost(ip(1), "g"), "the wiped copy stays empty");
         assert_eq!(e.slack("g"), Some(0), "3 of 4 whole, a majority needs 3");
+        assert_eq!(
+            e.lost_copies("g"),
+            [ip(1)].into(),
+            "the wiped copy is the one lost"
+        );
+        assert!(e.lost_copies("nothing").is_empty());
     }
 
     #[test]

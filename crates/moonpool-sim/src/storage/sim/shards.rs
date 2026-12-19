@@ -953,6 +953,54 @@ mod tests {
         );
     }
 
+    /// One file may hold the copies of two shards (a store that two shards
+    /// count, such as a member of a set and of a pool): damage with no key
+    /// there costs both, and nothing else on the machine.
+    #[test]
+    fn a_file_claimed_for_two_shards_costs_both_when_damaged() {
+        let (mut sim, book) = world();
+        for name in ["p", "u"] {
+            book.declare(
+                Some(ip(A)),
+                Duration::ZERO,
+                Declaration {
+                    name: name.to_string(),
+                    keep: Some(Keep::Majority),
+                    members: Some(replicas([A, B, C])),
+                    next: None,
+                    site: "test:two",
+                },
+            );
+        }
+        let provider = sim.storage_provider(ip(A));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            provider.create_dir_all("store").await.expect("create dir");
+            provider.create_dir_all("other").await.expect("create dir");
+            provider.sync_dir(".").await.expect("sync dir");
+        }));
+        write_unsynced(&mut sim, A, "store/meta");
+        sync(&mut sim, A, "store/meta");
+        write_unsynced(&mut sim, A, "other/meta");
+        sync(&mut sim, A, "other/meta");
+        {
+            let mut inner = sim.inner.write();
+            inner.storage.claim_file(ip(A), "s", "store/meta");
+            inner.storage.claim_file(ip(A), "p", "store/meta");
+            inner.storage.claim_file(ip(A), "u", "other/meta");
+        }
+        sim.corrupt_process_file_bytes(ip(A), "store/meta", 0..512)
+            .expect("corrupt");
+        let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+        assert!(
+            marks.damaged.contains("s") && marks.damaged.contains("p"),
+            "the damage is in the store of s and p: {marks:?}"
+        );
+        assert!(
+            !marks.damaged.contains("u"),
+            "u claims nothing in the store: {marks:?}"
+        );
+    }
+
     /// A crash that loses an unsynced directory costs the copy until a
     /// directory is there again, as a lost file does until a file is.
     #[test]

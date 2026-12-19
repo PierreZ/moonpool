@@ -148,8 +148,9 @@ pub fn declare_at(record: Record) {
 
 /// The file at `path` belongs to this machine's copy of `shard`: while the
 /// disk holds it, the copy is there, even with no record in it. Say it
-/// once the file is on the disk (a store created, or opened). Inert
-/// outside a simulation.
+/// once the file is on the disk (a store created, or opened). One file may
+/// belong to the copies of several shards (a store that two shards count):
+/// claim it once for each. Inert outside a simulation.
 pub fn claim(shard: &str, path: impl AsRef<Path>) {
     SINK.with(|slot| {
         if let Some(sink) = slot.borrow().as_ref() {
