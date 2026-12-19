@@ -19,7 +19,9 @@
 //!   an explicit restart;
 //! - it is empty after a wipe: for a shard whose records the code names
 //!   (`record!`, `record::claim`), until a keyed byte or a claimed file of
-//!   the shard is on its disk again ([`Engine::keyed`]); for another shard,
+//!   the shard is on its disk again ([`Engine::keyed`]), and a listed
+//!   copy whose disk shows none once the shard is keyed holds nothing
+//!   ([`Engine::unkeyed`]); for another shard,
 //!   until a later declaration adds the machine back (one that follows a
 //!   declaration without it), and a declaration that lists it again, as
 //!   the last one did, refills nothing;
@@ -1197,6 +1199,43 @@ impl Engine {
         }
     }
 
+    /// The disk of `ip` shows no byte keyed to a record of the shard and
+    /// no file claimed for it. Once some disk showed the shard keyed (the
+    /// code names its records), a copy holds the shard only where a record
+    /// or a claimed file of it is: this copy is empty, whatever the calls
+    /// said, and in whatever order the disks were read. A first call to a
+    /// shard counts each machine it lists whole, as no disk has shown yet
+    /// that the code names its records; a machine wiped before that call
+    /// holds nothing, and this read is the first to tell.
+    ///
+    /// A set this takes below its rule is the code's own doing (it listed
+    /// a copy that holds nothing), and a wipe the engine admitted in that
+    /// set, judged while the copy counted whole, is cancelled as for a
+    /// declaration ([`declare`](Self::declare)). A shard no disk showed
+    /// keyed yet names its copies by the calls alone: nothing changes.
+    /// Answers whether a whole copy turned empty.
+    pub fn unkeyed(&mut self, ip: IpAddr, shard: &str) -> bool {
+        let name = shard;
+        let below_before = self.below_rule().iter().any(|(shard, ..)| shard == name);
+        let Some(shard) = self.shards.get_mut(name) else {
+            return false;
+        };
+        if !shard.keyed || !shard.holds(ip) {
+            return false;
+        }
+        let copy = shard.copies.entry(ip).or_default();
+        if copy.empty {
+            return false;
+        }
+        copy.empty = true;
+        self.version += 1;
+        if !below_before && self.below_rule().iter().any(|(shard, ..)| shard == name) {
+            self.self_caused.insert(name.to_string());
+        }
+        self.cancel_wipes_needed_by(name);
+        true
+    }
+
     /// The disk shows damage in the machine's copy of the shard. On the
     /// first read of a copy the code listed, the damage was there before:
     /// the code listed a damaged copy, and the shard's breach is its own.
@@ -1803,6 +1842,36 @@ mod tests {
         e.restarted(ip(3));
         e.keyed(ip(3), "s");
         assert!(!e.copy(ip(3), "s").empty, "a record landed again");
+    }
+
+    #[test]
+    fn a_listed_copy_with_no_key_of_a_keyed_shard_is_empty() {
+        let mut e = engine(3);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        assert!(
+            !e.unkeyed(ip(1), "s"),
+            "no disk showed a key: the calls name the copies"
+        );
+        assert!(!e.copy(ip(1), "s").empty);
+        e.keyed(ip(2), "s");
+        assert!(e.unkeyed(ip(1), "s"), "the shard is keyed now");
+        assert!(e.copy(ip(1), "s").empty, "no record of `s` on machine 1");
+        assert!(!e.unkeyed(ip(1), "s"), "already empty");
+        assert!(
+            e.check(&Fault::Wipe(ip(2))).is_err(),
+            "machines 2 and 3 keep the set"
+        );
+        // Taking the set below its rule this way is the code's own doing.
+        e.unkeyed(ip(3), "s");
+        assert!(!e.below_rule().is_empty(), "one copy of three");
+        assert!(
+            e.unexplained_breaches().is_empty(),
+            "the code listed copies that hold nothing"
+        );
+        e.keyed(ip(1), "s");
+        e.keyed(ip(3), "s");
+        assert!(e.below_rule().is_empty(), "records landed again");
     }
 
     #[test]

@@ -94,6 +94,9 @@ struct Disk {
 struct View {
     machine: bool,
     whole: BTreeSet<&'static str>,
+    /// The shards some disk showed a key of, with no key on this one: the
+    /// copy holds nothing of the shard.
+    empty: BTreeSet<&'static str>,
     damaged: BTreeSet<(&'static str, u64)>,
 }
 
@@ -101,6 +104,7 @@ impl View {
     fn lost(&self, shard: &str, id: Option<u64>) -> bool {
         self.machine
             || self.whole.contains(shard)
+            || self.empty.contains(shard)
             || id.is_some_and(|id| self.damaged.iter().any(|(s, i)| *s == shard && *i == id))
     }
 }
@@ -127,7 +131,12 @@ impl Candidate {
     }
 }
 
-fn view(decls: &[Decl], disk: &Disk, fault: Option<Candidate>) -> View {
+fn view(
+    decls: &[Decl],
+    disk: &Disk,
+    keyed: &BTreeSet<&'static str>,
+    fault: Option<Candidate>,
+) -> View {
     let damaged = |path: &'static str, sector: u64| {
         disk.damaged.contains(&(path, sector))
             || match fault {
@@ -136,7 +145,14 @@ fn view(decls: &[Decl], disk: &Disk, fault: Option<Candidate>) -> View {
                 None => false,
             }
     };
-    let mut out = View::default();
+    let mut out = View {
+        empty: keyed
+            .iter()
+            .copied()
+            .filter(|shard| !disk.keys.values().any(|(n, _)| decls[*n].shard == *shard))
+            .collect(),
+        ..View::default()
+    };
     let mut keyed_dirs: BTreeMap<&str, BTreeSet<&'static str>> = BTreeMap::new();
     let mut bare: BTreeSet<&str> = BTreeSet::new();
     if let Some(Candidate::File(path)) = fault {
@@ -227,9 +243,18 @@ fn shards() -> [(&'static str, Vec<usize>, Keep); 2] {
 }
 
 /// Whether the model allows `fault` on machine `m`.
-fn oracle_allows(decls: &[Decl], disks: &[Disk], m: usize, fault: Candidate) -> bool {
-    let now: Vec<View> = disks.iter().map(|disk| view(decls, disk, None)).collect();
-    let after = view(decls, &disks[m], Some(fault));
+fn oracle_allows(
+    decls: &[Decl],
+    disks: &[Disk],
+    keyed: &BTreeSet<&'static str>,
+    m: usize,
+    fault: Candidate,
+) -> bool {
+    let now: Vec<View> = disks
+        .iter()
+        .map(|disk| view(decls, disk, keyed, None))
+        .collect();
+    let after = view(decls, &disks[m], keyed, Some(fault));
     for (shard, members, keep) in shards() {
         if !members.contains(&m) {
             continue;
@@ -256,6 +281,22 @@ fn oracle_allows(decls: &[Decl], disks: &[Disk], m: usize, fault: Candidate) -> 
             if others < keep.needs(members.len()) {
                 return false;
             }
+        }
+    }
+    // More damage on a machine whose copy is damaged whole costs that copy
+    // nothing new, but the copy must still heal: the other copies that can
+    // heal (not empty) keep the rule.
+    for (shard, members, keep) in shards() {
+        let damaged_whole = now[m].machine || now[m].whole.contains(shard);
+        if !members.contains(&m) || !damaged_whole || now[m].empty.contains(shard) {
+            continue;
+        }
+        let healers = members
+            .iter()
+            .filter(|member| **member != m && !now[**member].empty.contains(shard))
+            .count();
+        if healers < keep.needs(members.len()) {
+            return false;
         }
     }
     true
@@ -494,19 +535,29 @@ fn run(seed: u64) {
     let mut decls = Vec::new();
     let mut disks = vec![Disk::default(); MACHINES];
     let mut refused = 0;
+    // The shards some disk showed a key of: from then on a copy with no key
+    // holds nothing.
+    let mut keyed: BTreeSet<&'static str> = BTreeSet::new();
     for at in 0..STEPS {
         step(&mut sim, &mut rng, &mut decls, &mut disks);
+        for disk in &disks {
+            keyed.extend(disk.keys.values().map(|(n, _)| decls[*n].shard));
+        }
         for m in 0..MACHINES {
             let candidates = FILES
                 .iter()
                 .flat_map(|path| (0..SECTORS).map(|s| Candidate::Sector(path, s)))
                 .chain(FILES.iter().map(|path| Candidate::File(path)));
             for candidate in candidates {
-                let expected = oracle_allows(&decls, &disks, m, candidate);
+                let expected = oracle_allows(&decls, &disks, &keyed, m, candidate);
+                // Judged as a decision (`count`), which reads every copy of
+                // the shards it judges: a copy that shows no key of a shard
+                // another disk keys is empty, and a check that only steers
+                // a draw may not have read that other disk yet.
                 let got = sim.inner.read().storage.state.fault_allowed(
                     ip(m),
                     &candidate.hypothesis(),
-                    false,
+                    true,
                 );
                 if got != expected && std::env::var_os("PRICE_TRACE").is_some() {
                     let state = &sim.inner.read().storage.state;

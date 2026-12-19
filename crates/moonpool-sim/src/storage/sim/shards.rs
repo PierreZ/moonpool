@@ -1275,6 +1275,9 @@ mod tests {
             file.sync_all().await.expect("sync");
             provider.sync_dir("d").await.expect("sync dir");
         });
+        // B and C hold records of `s` too: their copies are whole.
+        write_record(&mut sim, B, "d/base", Some(3), true);
+        write_record(&mut sim, C, "d/base", Some(3), true);
         sim.corrupt_process_file_bytes(ip(A), "d/f", 0..512)
             .expect("corrupt");
         let state =
@@ -1318,6 +1321,9 @@ mod tests {
             file.sync_all().await.expect("sync");
             provider.sync_dir("d").await.expect("sync dir");
         });
+        // B and C hold records of `s` too: their copies are whole.
+        write_record(&mut sim, B, "d/base", Some(3), true);
+        write_record(&mut sim, C, "d/base", Some(3), true);
         write_record(&mut sim, B, "d/other", Some(2), true);
         sim.corrupt_process_file_bytes(ip(B), "d/other", 0..512)
             .expect("corrupt");
