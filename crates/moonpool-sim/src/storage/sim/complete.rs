@@ -801,6 +801,15 @@ impl StorageEngine {
         };
         file.image.write(landed_at, data);
         if landed_at != offset {
+            // A write past the end still moves the end, as a phantom write
+            // does (the length is metadata the program was told about): the
+            // bytes it missed read as the fill, damaged like the rest. Else
+            // the record the write was meant to hold has no byte to carry
+            // its key, and its loss leaves no mark.
+            let end = offset.saturating_add(data.len() as u64);
+            if file.image.size() < end {
+                file.image.set_len(end);
+            }
             // Both the bytes it clobbered and the ones it missed.
             self.mark_damaged(file_id, sector_range(landed_at, data.len()));
             self.mark_damaged(file_id, sector_range(offset, data.len()));
