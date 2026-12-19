@@ -758,7 +758,17 @@ impl StorageEngine {
             durable: revert,
             ..Hypothesis::default()
         };
-        if !self.state.fault_allowed(owner_ip, &lost, true) {
+        // A revert drops only the sectors the durable file holds whole: a
+        // sector past the durable end keeps its write and its keys, damaged
+        // (`FileImage::fail_writeback`). Such a record is damaged, not gone,
+        // so a revert is priced both ways.
+        let kept = revert.then(|| Hypothesis {
+            durable: false,
+            ..lost.clone()
+        });
+        if !self.state.fault_allowed(owner_ip, &lost, true)
+            || kept.is_some_and(|kept| !self.state.fault_allowed(owner_ip, &kept, true))
+        {
             assert_reachable!("fault engine: a failed writeback is refused");
             return;
         }

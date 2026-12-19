@@ -1468,6 +1468,57 @@ mod tests {
         );
     }
 
+    /// A failed writeback that reverts drops only the sectors the durable
+    /// file holds whole: a write that grew the file keeps its bytes and its
+    /// keys, damaged. On a store that repairs nothing that record does not
+    /// read, so the copy is lost, and the engine prices it so. (Seed
+    /// 11501893265489236739 of the paros journal: the price read the grown
+    /// sector with its durable keys, none, as bare bytes that cost
+    /// nothing, and the matchmaker's copy was lost with no fault judged.)
+    #[test]
+    fn a_reverted_writeback_prices_a_grown_record_as_damaged() {
+        let (mut sim, book) = world();
+        book.declare(
+            Some(ip(A)),
+            Duration::ZERO,
+            Declaration {
+                name: "s".to_string(),
+                keep: None,
+                members: Some(replicas([A, B, C])),
+                next: None,
+                site: "test",
+                repairs: Some(false),
+            },
+        );
+        for owner in [A, B, C] {
+            write_record(&mut sim, owner, "d/f", Some(1), true);
+        }
+        sim.refresh_shard_copies(None);
+        assert!(
+            sim.admit_fault(&Fault::Wipe(ip(C))).is_ok(),
+            "A and B keep two"
+        );
+        sim.set_storage_config(StorageConfiguration {
+            writeback_error_probability: 1.0,
+            writeback_error_revert_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        });
+        let provider = sim.storage_provider(ip(A));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let file = provider
+                .open("d/f", OpenOptions::read_write())
+                .await
+                .expect("open");
+            moonpool_buggify::record!("s", 2, [("d/f", 512..1024)]);
+            file.write_at(512, &[8; 512]).await.expect("write");
+        }));
+        sim.refresh_shard_copies(None);
+        assert!(
+            !book.knows_damaged(ip(A), "s"),
+            "losing A's copy leaves B alone: the writeback is refused"
+        );
+    }
+
     /// The end of a boot with no crash physics (a kill that keeps the page
     /// cache, which is what a refused crash becomes, a graceful reboot)
     /// abandons every declaration still being written, and damage on the

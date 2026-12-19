@@ -267,10 +267,23 @@ impl World {
                 sets.push(next);
             }
             for set in sets {
-                let before = self.kept(None, set, s);
-                let after = self.kept(Some(fault), set, s);
-                if after < before && after < oracle_needs(shard.keep, set.len()) {
-                    return false;
+                // A fault that takes `m`'s copy needs what the rule needs
+                // on the other copies that are whole and running now: a
+                // copy whose machine is down, or going down, comes back,
+                // but nothing counts on it until it does.
+                let takes = !self.lost_after(None, m, s) && self.lost_after(Some(fault), m, s);
+                if takes {
+                    let others = set
+                        .iter()
+                        .filter(|other| {
+                            **other != m
+                                && self.running(**other)
+                                && !self.lost_after(None, **other, s)
+                        })
+                        .count();
+                    if others < oracle_needs(shard.keep, set.len()) {
+                        return false;
+                    }
                 }
                 // A damaged copy can heal, a wiped one cannot, and a second
                 // fault on a damaged copy can leave it nothing to heal from.
@@ -286,7 +299,9 @@ impl World {
                 if strikes && self.can_heal(m, s) {
                     let others = set
                         .iter()
-                        .filter(|other| **other != m && self.can_heal(**other, s))
+                        .filter(|other| {
+                            **other != m && self.can_heal(**other, s) && self.running(**other)
+                        })
                         .count();
                     if others < oracle_needs(shard.keep, set.len()) {
                         return false;
@@ -295,6 +310,11 @@ impl World {
             }
         }
         true
+    }
+
+    /// Whether machine `m` runs with no crash on its way.
+    fn running(&self, m: usize) -> bool {
+        matches!(self.run[m], Run::Up | Run::WipeDecided)
     }
 
     /// Whether copy `(m, s)` holds what it held, damaged or not: its

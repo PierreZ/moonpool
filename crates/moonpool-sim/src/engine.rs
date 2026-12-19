@@ -731,6 +731,35 @@ impl Engine {
             .count()
     }
 
+    /// The copies of `set` other than `ip`'s that keep the record `id`
+    /// (`None`: the whole copies) and run now. A copy on a machine that is
+    /// down, or going down (a reboot it comes back from), is not lost, but
+    /// it does not count for the next fault either: the rule must hold on
+    /// the copies that run, so a fault never lands while the set's slack
+    /// rests on a copy that is not back yet.
+    fn available_besides(
+        &self,
+        shard: &Shard,
+        set: &BTreeSet<IpAddr>,
+        ip: IpAddr,
+        id: Option<u64>,
+    ) -> usize {
+        set.iter()
+            .filter(|at| **at != ip && runs(self.live(**at)))
+            .filter(|at| !shard.lost_of(**at, self.live(**at), id))
+            .count()
+    }
+
+    /// [`available_besides`](Self::available_besides) for every record at
+    /// stake: the least count.
+    fn available_of(&self, shard: &Shard, set: &BTreeSet<IpAddr>, ip: IpAddr) -> usize {
+        std::iter::once(None)
+            .chain(shard.at_stake().into_iter().map(Some))
+            .map(|id| self.available_besides(shard, set, ip, id))
+            .min()
+            .unwrap_or(0)
+    }
+
     /// For each shard that holds a copy on `ip`: the shard's name, the copy,
     /// whether it is lost now, and the set that would break if it were
     /// lost now (`None` when every set can afford it).
@@ -749,7 +778,7 @@ impl Engine {
                     if !set.contains(&ip) {
                         continue;
                     }
-                    let keeps = self.kept(name, set).saturating_sub(1);
+                    let keeps = self.available_of(shard, set, ip);
                     let needs = shard.keep.needs(set.len());
                     if keeps < needs {
                         breaks = Some(Broken {
@@ -884,7 +913,7 @@ impl Engine {
                 }
                 let keeps = set
                     .iter()
-                    .filter(|at| **at != ip && can_heal(shard, **at))
+                    .filter(|at| **at != ip && can_heal(shard, **at) && runs(self.live(**at)))
                     .count();
                 let needs = shard.keep.needs(set.len());
                 if keeps < needs {
@@ -987,7 +1016,7 @@ impl Engine {
                 if !set.contains(&ip) {
                     continue;
                 }
-                let keeps = self.kept_of(shard, set, id) - 1;
+                let keeps = self.available_besides(shard, set, ip, id);
                 let needs = shard.keep.needs(set.len());
                 if keeps < needs {
                     return Some(Broken {
@@ -1014,12 +1043,7 @@ impl Engine {
             if !set.contains(&ip) {
                 continue;
             }
-            let keeps = set
-                .iter()
-                .filter(|other| {
-                    **other != ip && !shard.lost_of(**other, self.live(**other), Some(id))
-                })
-                .count();
+            let keeps = self.available_besides(shard, set, ip, Some(id));
             let needs = shard.keep.needs(set.len());
             if keeps < needs {
                 return Some(Broken {
@@ -1422,6 +1446,13 @@ fn record_lost(live: Live, records: Option<&Records>, id: u64) -> bool {
     records.is_some_and(|records| {
         records.damaged.contains(&id) || (live == Live::Crashing && records.dirty.contains(&id))
     })
+}
+
+/// Whether a machine in this state runs: neither down nor going down. A
+/// copy on a machine that does not run is not lost (a reboot is a pause),
+/// but no fault counts on it (see `Engine::available_besides`).
+fn runs(live: Live) -> bool {
+    matches!(live, Live::Up | Live::Wiping)
 }
 
 /// Whether a copy in this state is lost.
@@ -1911,6 +1942,40 @@ mod tests {
     /// (paros journal-sim, top seed 12681487115855637178: the engine
     /// counted a damaged matchmaker store as a copy that heals, and the
     /// matchmaker pool ended with 4 clean copies of 6.)
+    /// A copy on a machine that reboots is not lost, but no fault counts
+    /// on it: while the slack of a shard rests on it, the next fault that
+    /// takes a copy is refused. A clean reboot takes none, so it is still
+    /// allowed: a reboot is a pause.
+    #[test]
+    fn a_rebooting_copy_does_not_count_for_the_next_fault() {
+        let mut e = engine(3);
+        e.declare("s", Some(Keep::AtLeast(2)), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        assert!(e.check(&Fault::Wipe(ip(3))).is_ok(), "1 and 2 keep two");
+        e.apply(&Fault::Reboot(ip(2)))
+            .expect("a clean reboot is a pause");
+        assert!(e.below_rule().is_empty(), "machine 2's copy is not lost");
+        for fault in [
+            Fault::Wipe(ip(3)),
+            Fault::Damage(ip(3), "s".into()),
+            Fault::Record(ip(3), "s".into(), 7),
+            Fault::Stop(ip(3)),
+        ] {
+            assert!(
+                matches!(e.check(&fault), Err(Refusal::Rule { .. })),
+                "{fault:?}: only machine 1 runs, and the rule needs two"
+            );
+        }
+        assert!(e.check(&Fault::Reboot(ip(3))).is_ok(), "a clean reboot");
+        e.crash_landed(ip(2));
+        assert!(
+            e.check(&Fault::Wipe(ip(3))).is_err(),
+            "machine 2 is down: still nothing counts on it"
+        );
+        e.restarted(ip(2));
+        assert!(e.check(&Fault::Wipe(ip(3))).is_ok(), "machine 2 is back");
+    }
+
     #[test]
     fn damage_on_a_shard_that_repairs_nothing_is_a_loss_for_good() {
         let shard = |repairs: bool| {
