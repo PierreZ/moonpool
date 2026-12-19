@@ -230,6 +230,13 @@ impl StorageState {
         let mut after = now.clone();
         after.damage.extend(fault.damage.iter().cloned());
         after.lost.extend(fault.lost.iter().cloned());
+        for (directory, shards) in &fault.lost_keyed {
+            after
+                .lost_keyed
+                .entry(directory.clone())
+                .or_default()
+                .extend(shards.iter().cloned());
+        }
         after.rekey.clone_from(&fault.rekey);
         after.durable = fault.durable;
         after.crash |= fault.crash;
@@ -517,10 +524,11 @@ impl StorageState {
 /// records it loses.
 ///
 /// A shard whose code repairs no damage (`shard!(.., repairs = false)`)
-/// loses its whole copy only when the copy is ruined: the store reads
-/// around damage it has a twin for, and around bytes no record names, and
-/// serves; it refuses at its next load when a record has nothing left to
-/// read. `repairs` answers whether the code of a shard repairs damage.
+/// loses its whole copy only when the copy is ruined or one of its records
+/// is damaged in every location: the store reads around a damaged twin and
+/// around bytes no record names, and serves; it refuses at its next load
+/// when a record has nothing left to read. Its other damage costs nothing.
+/// `repairs` answers whether the code of a shard repairs damage.
 fn costs(
     view: &RecordView,
     machine: &[String],
@@ -534,7 +542,10 @@ fn costs(
             if repairs(shard) {
                 view.machine || named(&view.whole, shard)
             } else {
-                named(&view.ruined, shard)
+                // A store that repairs nothing reads around bytes that hold
+                // no record and around a damaged twin, and refuses its copy
+                // once a record does not read.
+                named(&view.ruined, shard) || named(&view.unreadable, shard)
             }
         })
         .cloned()
@@ -542,7 +553,9 @@ fn costs(
     let mut records: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     for (shard, id) in &view.damaged {
         let shard = shard.to_string();
-        if machine.contains(&shard) && !whole.contains(&shard) {
+        // A record of a store that repairs nothing costs its whole copy
+        // when it does not read, and nothing while a twin reads.
+        if machine.contains(&shard) && !whole.contains(&shard) && repairs(&shard) {
             records.entry(shard).or_default().insert(*id);
         }
     }
@@ -1287,8 +1300,44 @@ mod tests {
     /// journal-sim, top seeds 337617393360916303 and 17339179710368429509:
     /// matchmaker stores showed damage from their creation, loaded and
     /// served, the engine counted them lost and let wipes pile on them.)
+    /// A store refuses to open on a record with two bad locations (a
+    /// journal's double fault, also of a put a later one overwrote): each
+    /// shard claimed in its directory loses its copy with it.
     #[test]
-    fn a_store_that_repairs_nothing_loses_its_copy_only_when_ruined() {
+    fn a_double_fault_costs_the_shards_claimed_in_the_store() {
+        let (mut sim, _book) = world();
+        let provider = sim.storage_provider(ip(A));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            provider.create_dir_all("d").await.expect("mkdir");
+            let file = provider
+                .open("d/f", OpenOptions::create_write())
+                .await
+                .expect("open");
+            moonpool_buggify::record!("s", 1, [("d/f", 0..512), ("d/f", 1024..1536)]);
+            file.write_at(0, &[7; 1536]).await.expect("write");
+            file.sync_all().await.expect("sync");
+            provider.sync_dir("d").await.expect("sync dir");
+        }));
+        sim.inner.write().storage.claim_file(ip(A), "t", "d/f");
+        let both = Hypothesis {
+            damage: vec![("d/f".to_string(), 0..512), ("d/f".to_string(), 1024..1536)],
+            ..Hypothesis::default()
+        };
+        let world = sim.inner.read();
+        let view = world.storage.state.record_view(ip(A), &both);
+        for shard in ["s", "t"] {
+            assert!(
+                view.whole.contains(shard) && view.ruined.contains(shard),
+                "{shard}: {view:?}"
+            );
+        }
+    }
+
+    /// A record with two locations, twins the store reads either of (two
+    /// copies of a metainfo): one damaged costs a store that repairs
+    /// nothing no copy, both lose it.
+    #[test]
+    fn a_store_that_repairs_nothing_reads_around_a_damaged_twin() {
         let (mut sim, book) = world();
         book.declare(
             Some(ip(A)),
@@ -1305,6 +1354,46 @@ mod tests {
         let provider = sim.storage_provider(ip(A));
         crate::executor::Executor::new(0).block_on(sim.drive(async move {
             provider.create_dir_all("d").await.expect("mkdir");
+            let meta = provider
+                .open("d/meta", OpenOptions::create_write())
+                .await
+                .expect("open");
+            moonpool_buggify::record!("", 9, [("d/meta", 0..512), ("d/meta", 1024..1536)]);
+            meta.write_at(0, &[7; 1536]).await.expect("write");
+            meta.sync_all().await.expect("sync");
+            provider.sync_dir("d").await.expect("sync dir");
+        }));
+        sim.inner.write().storage.claim_file(ip(A), "s", "d/meta");
+        sim.corrupt_process_file_bytes(ip(A), "d/meta", 0..512)
+            .expect("corrupt");
+        sim.refresh_shard_copies(None);
+        assert!(!book.knows_damaged(ip(A), "s"), "the twin reads");
+        sim.corrupt_process_file_bytes(ip(A), "d/meta", 1024..1536)
+            .expect("corrupt");
+        sim.refresh_shard_copies(None);
+        assert!(book.knows_damaged(ip(A), "s"), "both twins are gone");
+    }
+
+    #[test]
+    fn a_store_that_repairs_nothing_loses_its_copy_on_a_damaged_record() {
+        let (mut sim, book) = world();
+        book.declare(
+            Some(ip(A)),
+            Duration::ZERO,
+            Declaration {
+                name: "s".to_string(),
+                keep: None,
+                members: Some(replicas([A, B, C])),
+                next: None,
+                site: "test",
+                repairs: Some(false),
+            },
+        );
+        // A's store names no shard and claims its copy of `s`: its record 1
+        // has no shard and lives in `d/data` alone; `d/hint` holds no record.
+        let provider = sim.storage_provider(ip(A));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            provider.create_dir_all("d").await.expect("mkdir");
             let hint = provider
                 .open("d/hint", OpenOptions::create_write())
                 .await
@@ -1313,18 +1402,18 @@ mod tests {
                 .open("d/data", OpenOptions::create_write())
                 .await
                 .expect("open");
-            moonpool_buggify::record!("s", 1, [("d/hint", 0..512), ("d/data", 0..512)]);
+            moonpool_buggify::record!("", 1, [("d/data", 0..512)]);
             hint.write_at(0, &[7; 512]).await.expect("write");
             data.write_at(0, &[7; 512]).await.expect("write");
             hint.sync_all().await.expect("sync");
             data.sync_all().await.expect("sync");
             provider.sync_dir("d").await.expect("sync dir");
         }));
-        write_record(&mut sim, A, "d/header", None, true);
+        sim.inner.write().storage.claim_file(ip(A), "s", "d/hint");
         write_record(&mut sim, B, "d/f", Some(1), true);
         write_record(&mut sim, C, "d/f", Some(1), true);
         // Bytes no record names: the store reads around them and serves.
-        sim.corrupt_process_file_bytes(ip(A), "d/header", 0..512)
+        sim.corrupt_process_file_bytes(ip(A), "d/hint", 0..512)
             .expect("corrupt");
         sim.refresh_shard_copies(None);
         assert!(!book.knows_damaged(ip(A), "s"), "bare bytes cost no copy");
@@ -1334,36 +1423,45 @@ mod tests {
             Ok(()),
             "A and C keep the majority"
         );
-        // One location of a record with a twin: the copy still serves, only
-        // record 1 counts as bad on A, for good.
-        sim.corrupt_process_file_bytes(ip(A), "d/hint", 0..512)
-            .expect("corrupt");
-        sim.refresh_shard_copies(None);
-        assert!(
-            !book.knows_damaged(ip(A), "s"),
-            "the copy is not lost as a whole"
-        );
-        assert!(
-            book.check(&Fault::Wipe(ip(B))).is_err(),
-            "record 1 would keep only C"
-        );
-        // The twin goes too: record 1 has nothing left to read on A.
-        let ruin = Hypothesis {
+        // The record with no shard counts for the shard claimed in its
+        // store: its damage loses A's copy, which B and C can afford.
+        let rot = Hypothesis {
             damage: vec![("d/data".to_string(), 0..512)],
             ..Hypothesis::default()
         };
-        assert!(
-            sim.inner
-                .read()
-                .storage
-                .state
-                .fault_allowed(ip(A), &ruin, true),
-            "B and C keep the majority without A"
-        );
+        let after = Hypothesis {
+            damage: vec![
+                ("d/hint".to_string(), 0..512),
+                ("d/data".to_string(), 0..512),
+            ],
+            ..Hypothesis::default()
+        };
+        {
+            let world = sim.inner.read();
+            let state = &world.storage.state;
+            let view = state.record_view(ip(A), &after);
+            assert!(
+                view.damaged.contains(&(std::sync::Arc::from("s"), 1)),
+                "record 1 counts for `s`: {view:?}"
+            );
+            assert!(state.fault_allowed(ip(A), &rot, true), "B and C keep it");
+            // A file a crash brings back damaged (a deleted one, its entry
+            // lost) costs the shards of its keys, the record with no shard
+            // for the shard claimed in its directory.
+            let back = Hypothesis {
+                lost_keyed: [("d".to_string(), [std::sync::Arc::from("")].into())].into(),
+                ..Hypothesis::default()
+            };
+            let view = state.record_view(ip(A), &back);
+            assert!(
+                view.ruined.contains("s") && view.whole.contains("s"),
+                "{view:?}"
+            );
+        }
         sim.corrupt_process_file_bytes(ip(A), "d/data", 0..512)
             .expect("corrupt");
         sim.refresh_shard_copies(None);
-        assert!(book.knows_damaged(ip(A), "s"), "the copy is ruined");
+        assert!(book.knows_damaged(ip(A), "s"), "the record does not read");
         assert!(
             book.check(&Fault::Wipe(ip(B))).is_err(),
             "only C would be left"

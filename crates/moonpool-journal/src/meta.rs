@@ -38,8 +38,32 @@ impl Copy {
     }
 }
 
+/// The identifier of the meta file's record, for a journal that declares
+/// it (one that names no shard and claims copies): far from every position
+/// a journal of `u64` keys writes in practice.
+pub(crate) const META_RECORD: u64 = u64::MAX - 1;
+
 pub(crate) struct MetaFile<F> {
     file: BlockFile<F>,
+    /// The path of the meta file, when each write of a copy is declared as
+    /// the meta's record (see [`declare`]).
+    record: Option<String>,
+}
+
+/// Declare the meta file at `path` as one record with no shard, its two
+/// copies its locations (see `moonpool_buggify::record`): the open reads
+/// either copy, so damage on one is read around, and on both the journal
+/// is lost ([`OpenError::MetaLost`]). Said before each write of a copy:
+/// the other copy keeps its bytes.
+fn declare(path: &str) {
+    moonpool_buggify::record!(
+        "",
+        META_RECORD,
+        [
+            (path, 0..META_COPY as u64),
+            (path, META_COPY_B_AT..META_COPY_B_AT + META_COPY as u64),
+        ]
+    );
 }
 
 impl<F: LocalStorageFile> MetaFile<F> {
@@ -51,6 +75,7 @@ impl<F: LocalStorageFile> MetaFile<F> {
         provider: &P,
         dir: &str,
         meta: &Meta,
+        record: bool,
     ) -> Result<Self, OpenError> {
         let temporary = format!("{dir}/{META_TMP}");
         if provider.exists(&temporary).await? {
@@ -64,6 +89,9 @@ impl<F: LocalStorageFile> MetaFile<F> {
         meta.encode(Copy::A as u8, &mut image[..META_COPY]);
         let b_at = crate::format::usize_of(META_COPY_B_AT);
         meta.encode(Copy::B as u8, &mut image[b_at..b_at + META_COPY]);
+        if record {
+            declare(&temporary);
+        }
         write_blocks(&file, 0, image).await?;
         file.sync().await?;
         drop(file);
@@ -73,6 +101,7 @@ impl<F: LocalStorageFile> MetaFile<F> {
         provider.sync_dir(dir).await?;
         Ok(Self {
             file: open_file(provider, dir).await?,
+            record: record.then(|| format!("{dir}/{META_NAME}")),
         })
     }
 
@@ -83,6 +112,7 @@ impl<F: LocalStorageFile> MetaFile<F> {
         provider: &P,
         dir: &str,
         journal: JournalId,
+        record: bool,
     ) -> Result<Option<(Self, Meta, bool)>, OpenError> {
         if !provider.exists(&format!("{dir}/{META_NAME}")).await? {
             return Ok(None);
@@ -98,7 +128,10 @@ impl<F: LocalStorageFile> MetaFile<F> {
         // marked clean but never on the device: it is dropped, so the choice
         // is made on what a power loss keeps.
         read_from_device(&file).await?;
-        let meta_file = Self { file };
+        let meta_file = Self {
+            file,
+            record: record.then(|| format!("{dir}/{META_NAME}")),
+        };
         let (meta, stale) = meta_file.choose(journal).await?;
         if let Some(copy) = stale {
             meta_file.write_durable(copy, &meta).await?;
@@ -161,7 +194,7 @@ impl<F: LocalStorageFile> MetaFile<F> {
             return Err(OpenError::MetaLost);
         }
         file.get_ref().drop_cache().await?;
-        let (meta, _) = Self { file }.choose(journal).await?;
+        let (meta, _) = Self { file, record: None }.choose(journal).await?;
         Ok(Some(meta))
     }
 
@@ -183,6 +216,9 @@ impl<F: LocalStorageFile> MetaFile<F> {
     async fn write_durable(&self, copy: Copy, meta: &Meta) -> std::io::Result<()> {
         let mut block = block_buf(META_COPY);
         meta.encode(copy as u8, block.as_mut_slice());
+        if let Some(path) = &self.record {
+            declare(path);
+        }
         write_blocks_durable(&self.file, copy.block(), block).await?;
         Ok(())
     }

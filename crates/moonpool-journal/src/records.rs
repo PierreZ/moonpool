@@ -27,8 +27,11 @@
 //! after a merge) from the price of a fault. A dead record's rewritten
 //! hint has no key, and damage to it costs the whole copy.
 //!
-//! Outside a simulation, and when the journal names no shard, nothing is
-//! declared and the arguments are not evaluated.
+//! A journal that names no shard but claims copies declares each put's
+//! entry alone, as a record with no shard ([`declare_entries`]).
+//!
+//! Outside a simulation, and when the journal names no shard and claims
+//! nothing, nothing is declared and the arguments are not evaluated.
 
 use std::ops::Range;
 
@@ -43,6 +46,18 @@ pub(crate) fn declare(shard: &str, id: u64, locations: &[(&str, Range<u64>)]) {
         id,
         locations.iter().map(|(path, bytes)| (*path, bytes.clone()))
     );
+}
+
+/// Declare the entry of each of `puts` in `data` as a record with no shard
+/// (an empty name, see `moonpool_buggify::record`): the journal names no
+/// shard and is one copy of each shard it claims, so the record counts for
+/// each of them. Only the entry: the open rebuilds a damaged hint record
+/// from its entry, so damage there alone leaves the put readable, as it
+/// leaves bytes that hold no record. A damaged entry does not read.
+pub(crate) fn declare_entries(data: &str, puts: &[Put]) {
+    for put in puts {
+        declare("", put.id, &[(data, put.entry.clone())]);
+    }
 }
 
 /// Where one put of a batch lives: its hint record, its key in the key

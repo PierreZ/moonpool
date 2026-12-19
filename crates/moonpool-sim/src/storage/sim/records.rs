@@ -134,7 +134,39 @@ pub(crate) struct RecordView {
     /// Damage on bytes with no key in a directory with no key at all: it
     /// costs every shard on the machine (rule 2).
     pub(crate) machine: bool,
+    /// The shards with a record whose copy here is damaged in every
+    /// location: nothing of it reads, also for a store that reads around
+    /// a damaged twin (see `shard!(.., repairs = false)`).
+    pub(crate) unreadable: BTreeSet<Arc<str>>,
 }
+
+/// The shards a declaration counts for: its own, or, for a record with no
+/// shard (an empty name), each shard claimed for the files of its store
+/// (`record::claim`, `record::claim_family`): a store that is one copy of
+/// several shards names its records once, for all of them.
+fn owners(declaration: &Declaration, fault: &Hypothesis) -> Vec<Arc<str>> {
+    if declaration.shard.is_empty() {
+        fault
+            .claimed
+            .get(&*declaration.store)
+            .map_or_else(Vec::new, |shards| shards.iter().cloned().collect())
+    } else {
+        vec![Arc::clone(&declaration.shard)]
+    }
+}
+
+/// The shards claimed in the directory of a declaration's store
+/// (`record::claim`, `record::claim_family`).
+fn claimed_in(declaration: &Declaration, fault: &Hypothesis) -> Vec<Arc<str>> {
+    fault
+        .claimed
+        .get(&*declaration.store)
+        .map_or_else(Vec::new, |shards| shards.iter().cloned().collect())
+}
+
+/// The copy of one record: the number of its declaration, whether it is
+/// damaged, and whether every location of it is.
+type CopyState = (u64, bool, bool);
 
 /// Key runs of one file: the bytes and the key they carry.
 type KeyRuns = Vec<(Range<u64>, Key)>;
@@ -153,6 +185,18 @@ impl RecordBook {
         image
             .keys()
             .runs()
+            .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
+            .map(|declaration| Arc::clone(&declaration.shard))
+            .collect()
+    }
+
+    /// The shards whose declarations key some byte of `image` as of its
+    /// last sync: what a file a crash brings back holds.
+    pub(crate) fn shards_durably_keyed_in(&self, image: &FileImage) -> BTreeSet<Arc<str>> {
+        image
+            .keys()
+            .runs()
+            .chain(image.durable_keys().runs())
             .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
             .map(|declaration| Arc::clone(&declaration.shard))
             .collect()
@@ -613,11 +657,18 @@ impl RecordBook {
                 bare_damage.insert(directory_of(path).to_string());
             }
         }
+        // A record with no shard keys the shards claimed in its directory.
+        for (directory, shards) in &mut keyed_dirs {
+            if shards.remove("") {
+                shards.extend(fault.claimed.get(directory).into_iter().flatten().cloned());
+            }
+        }
+        let lost_keyed = self.lost_keyed(&files, fault);
         for directory in &bare_damage {
             let shards: BTreeSet<&Arc<str>> = keyed_dirs
                 .get(directory)
                 .into_iter()
-                .chain(fault.lost_keyed.get(directory))
+                .chain(lost_keyed.get(directory.as_str()))
                 .chain(fault.claimed.get(directory))
                 .flatten()
                 .collect();
@@ -629,11 +680,60 @@ impl RecordBook {
         }
         // A file that held keys and lost its directory entry: every record
         // it held is gone, with nothing in the copy to rebuild it from.
-        for shards in fault.lost_keyed.values() {
+        for shards in lost_keyed.values() {
+            view.whole.extend(shards.iter().cloned());
             view.ruined.extend(shards.iter().cloned());
         }
-        self.copy_damage(&seen, &mut view);
+        self.copy_damage(&seen, fault, &mut view);
         view
+    }
+
+    /// The files that lost their directory entry and held keys, per
+    /// directory, with the shards of their keys: those a crash already took
+    /// or brings back damaged (`fault.lost_keyed`), and those the fault
+    /// takes (`fault.lost`). A record with no shard names the shards
+    /// claimed in its directory.
+    fn lost_keyed<'a>(
+        &self,
+        files: &[(&'a str, &FileImage, KeyRuns)],
+        fault: &'a Hypothesis,
+    ) -> BTreeMap<&'a str, BTreeSet<Arc<str>>> {
+        let mut lost_keyed: BTreeMap<&str, BTreeSet<Arc<str>>> = BTreeMap::new();
+        for (directory, shards) in &fault.lost_keyed {
+            let claimed = fault.claimed.get(directory);
+            let entry = lost_keyed.entry(directory.as_str()).or_default();
+            for shard in shards {
+                if shard.is_empty() {
+                    entry.extend(claimed.into_iter().flatten().cloned());
+                } else {
+                    entry.insert(Arc::clone(shard));
+                }
+            }
+        }
+        for (path, image, _) in files {
+            if fault.lost.iter().any(|lost| lost == path) {
+                let shards: Vec<Arc<str>> = image
+                    .keys()
+                    .runs()
+                    .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
+                    .flat_map(|declaration| owners(declaration, fault))
+                    .collect();
+                if !shards.is_empty() {
+                    lost_keyed
+                        .entry(directory_of(path))
+                        .or_default()
+                        .extend(shards);
+                }
+            }
+        }
+        // The store misses a file of its keys and refuses to open: each
+        // shard claimed in the directory loses its copy too.
+        // A lost file with no key leaves the store whole.
+        lost_keyed.retain(|_, shards| !shards.is_empty());
+        for (directory, shards) in &mut lost_keyed {
+            shards.extend(fault.claimed.get(*directory).into_iter().flatten().cloned());
+        }
+        lost_keyed
     }
 
     /// The declarations of `seen` whose keys count as no key (rule 6):
@@ -661,9 +761,10 @@ impl RecordBook {
     /// Mark in `view` the records whose copy is damaged: the last complete
     /// declaration of each record in each store, and a declaration that
     /// holds two bad locations costs the whole copy.
-    fn copy_damage(&self, seen: &BTreeMap<u64, Seen>, view: &mut RecordView) {
+    fn copy_damage(&self, seen: &BTreeMap<u64, Seen>, fault: &Hypothesis, view: &mut RecordView) {
         // The last complete declaration of each record in each store.
-        let mut copies: BTreeMap<(Arc<str>, &str, u64), (u64, bool)> = BTreeMap::new();
+        // Per record: the number of its copy, damaged, damaged everywhere.
+        let mut copies: BTreeMap<(Arc<str>, &str, u64), CopyState> = BTreeMap::new();
         for (number, seen) in seen {
             let Some(declaration) = self.declarations.get(number) else {
                 continue;
@@ -685,8 +786,15 @@ impl RecordBook {
                 }
             }
             if bad >= 2 {
-                view.whole.insert(Arc::clone(&declaration.shard));
-                view.ruined.insert(Arc::clone(&declaration.shard));
+                // The store refuses to open (a journal's double fault): its
+                // copy of every shard it holds is lost, also of each shard
+                // claimed in its directory.
+                let lost: Vec<Arc<str>> = owners(declaration, fault)
+                    .into_iter()
+                    .chain(claimed_in(declaration, fault))
+                    .collect();
+                view.whole.extend(lost.iter().cloned());
+                view.ruined.extend(lost);
             }
             let hurt = seen.locations.values().any(|(_, damaged)| *damaged);
             if complete || removed || (writing && hurt) {
@@ -696,21 +804,34 @@ impl RecordBook {
                 // declaration still being written with damage on what
                 // landed is the copy it will be: damaged.
                 let damaged = (complete || writing) && hurt;
+                // Every location damaged: nothing of the record reads.
+                let spent = damaged
+                    && (0..declaration.locations.len()).all(|index| {
+                        let index = u16::try_from(index).unwrap_or(u16::MAX);
+                        seen.locations
+                            .get(&index)
+                            .is_some_and(|(_, damaged)| *damaged)
+                    });
                 let slot = copies
                     .entry((
                         Arc::clone(&declaration.shard),
                         &declaration.store,
                         declaration.id,
                     ))
-                    .or_insert((*number, damaged));
+                    .or_insert((*number, damaged, spent));
                 if *number >= slot.0 {
-                    *slot = (*number, damaged);
+                    *slot = (*number, damaged, spent);
                 }
             }
         }
-        for ((shard, _, id), (_, damaged)) in copies {
-            if damaged {
-                view.damaged.insert((shard, id));
+        for ((_, _, id), (number, damaged, spent)) in copies {
+            if damaged && let Some(declaration) = self.declarations.get(&number) {
+                for owner in owners(declaration, fault) {
+                    if spent {
+                        view.unreadable.insert(Arc::clone(&owner));
+                    }
+                    view.damaged.insert((owner, id));
+                }
             }
         }
     }
@@ -1036,6 +1157,7 @@ impl RecordView {
         self.damaged.extend(other.damaged.iter().cloned());
         self.whole.extend(other.whole.iter().cloned());
         self.ruined.extend(other.ruined.iter().cloned());
+        self.unreadable.extend(other.unreadable.iter().cloned());
         self.machine |= other.machine;
         self
     }
@@ -1064,11 +1186,17 @@ impl RecordView {
                 .collect()
         };
         let ruined = self.ruined.difference(&base.ruined).cloned().collect();
+        let unreadable = self
+            .unreadable
+            .difference(&base.unreadable)
+            .cloned()
+            .collect();
         Self {
             damaged,
             whole,
             ruined,
             machine,
+            unreadable,
         }
     }
 }

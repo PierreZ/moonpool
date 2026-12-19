@@ -590,49 +590,70 @@ fn run(seed: u64) {
     moonpool_buggify::shard::clear_sink();
 }
 
-/// Three seeds per test: a slow CI runner kills a test at 10 seconds.
+/// Two seeds per test: a slow CI runner kills a test at 10 seconds, and
+/// three seeds came close to it.
 fn run_seeds(first: u64) {
-    for seed in first..first + 3 {
+    for seed in first..first + 2 {
         run(seed);
     }
 }
 
 #[test]
-fn the_price_agrees_with_the_oracle_seeds_0_to_2() {
+fn the_price_agrees_with_the_oracle_seeds_0_and_1() {
     run_seeds(0);
 }
 
 #[test]
-fn the_price_agrees_with_the_oracle_seeds_3_to_5() {
-    run_seeds(3);
+fn the_price_agrees_with_the_oracle_seeds_2_and_3() {
+    run_seeds(2);
 }
 
 #[test]
-fn the_price_agrees_with_the_oracle_seeds_6_to_8() {
+fn the_price_agrees_with_the_oracle_seeds_4_and_5() {
+    run_seeds(4);
+}
+
+#[test]
+fn the_price_agrees_with_the_oracle_seeds_6_and_7() {
     run_seeds(6);
 }
 
 #[test]
-fn the_price_agrees_with_the_oracle_seeds_9_to_11() {
-    run_seeds(9);
+fn the_price_agrees_with_the_oracle_seeds_8_and_9() {
+    run_seeds(8);
 }
 
 #[test]
-fn the_price_agrees_with_the_oracle_seeds_12_to_14() {
+fn the_price_agrees_with_the_oracle_seeds_10_and_11() {
+    run_seeds(10);
+}
+
+#[test]
+fn the_price_agrees_with_the_oracle_seeds_12_and_13() {
     run_seeds(12);
 }
 
 #[test]
-fn the_price_agrees_with_the_oracle_seeds_15_to_17() {
-    run_seeds(15);
+fn the_price_agrees_with_the_oracle_seeds_14_and_15() {
+    run_seeds(14);
 }
 
 #[test]
-fn the_price_agrees_with_the_oracle_seeds_18_to_20() {
+fn the_price_agrees_with_the_oracle_seeds_16_and_17() {
+    run_seeds(16);
+}
+
+#[test]
+fn the_price_agrees_with_the_oracle_seeds_18_and_19() {
     run_seeds(18);
 }
 
 #[test]
-fn the_price_agrees_with_the_oracle_seeds_21_to_23() {
-    run_seeds(21);
+fn the_price_agrees_with_the_oracle_seeds_20_and_21() {
+    run_seeds(20);
+}
+
+#[test]
+fn the_price_agrees_with_the_oracle_seeds_22_and_23() {
+    run_seeds(22);
 }

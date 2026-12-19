@@ -201,12 +201,32 @@ impl StorageEngine {
             }
             // The fault engine: a lost entry damages the copy its file
             // holds, so a loss the rule does not allow is not made.
+            // An older file that comes back under a name is damaged until
+            // rewritten: every record it keys is lost with it.
+            let mut lost_keyed: std::collections::BTreeMap<
+                String,
+                std::collections::BTreeSet<std::sync::Arc<str>>,
+            > = std::collections::BTreeMap::new();
+            for name in &unit {
+                if let NamespaceEntry::File(file_id) = self.namespace_entry(name, true)
+                    && let Some(file) = self.state.files.get(&file_id)
+                {
+                    let shards = self.state.records.shards_durably_keyed_in(&file.image);
+                    if !shards.is_empty() {
+                        lost_keyed
+                            .entry(super::records::directory_of(&name.1).to_string())
+                            .or_default()
+                            .extend(shards);
+                    }
+                }
+            }
             let lost = Hypothesis {
                 damage: unit
                     .iter()
                     .map(|name| (name.1.clone(), 0..u64::MAX))
                     .collect(),
                 lost: unit.iter().map(|name| name.1.clone()).collect(),
+                lost_keyed,
                 ..Hypothesis::default()
             };
             if !self.state.fault_allowed(ip, &lost, true) {
