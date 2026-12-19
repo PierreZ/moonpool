@@ -779,6 +779,7 @@ impl Engine {
     /// The [`Refusal`] that names the first shard whose rule would break,
     /// or the kind or the liveness that rules the fault out.
     pub fn check(&self, fault: &Fault) -> Result<(), Refusal> {
+        let fault = &self.as_struck(fault);
         self.check_with(fault, &self.exposure(fault.machine()))
     }
 
@@ -908,6 +909,7 @@ impl Engine {
     ///
     /// The [`Refusal`] of [`check`](Self::check).
     pub fn aim(&self, fault: &Fault) -> Result<Aim, Refusal> {
+        let fault = &self.as_struck(fault);
         let ip = fault.machine();
         let exposure = self.exposure(ip);
         self.check_with(fault, &exposure)?;
@@ -1058,6 +1060,7 @@ impl Engine {
     /// Apply `fault` with no judgement: a fault the code causes itself (a
     /// self-crash), which the engine counts but never refuses.
     pub fn record(&mut self, fault: &Fault) {
+        let fault = &self.as_struck(fault);
         self.version += 1;
         let before: BTreeSet<String> = self
             .below_rule()
@@ -1210,14 +1213,15 @@ impl Engine {
 
     /// Whether the code repairs damage in a copy of the shard `name` while
     /// it runs (`true`, the default), or never does (`false`: a store that
-    /// checks nothing while it runs). A store that repairs nothing reads
-    /// around damage it has a twin for and serves; it refuses its copy at
-    /// its next load once a record has nothing left to read. So the disk
-    /// reports such a copy damaged only when it is ruined (the storage
-    /// side prices it so), and the engine keeps it ruined: it does not
-    /// count as a copy that can heal, and a damage that strikes a copy
-    /// that can heal is judged as a loss for good, as a wipe is. The shard
-    /// remembers it. Nothing happens for a shard that does not exist.
+    /// checks nothing while it runs and refuses its copy at its next load
+    /// once one of its records does not read). The shard remembers it. The
+    /// disk reports such a copy damaged when a record is damaged or the
+    /// copy is ruined, never for bytes that hold no record (the store reads
+    /// around them; the storage side prices it so). A damaged copy of a
+    /// shard that repairs nothing is ruined: it does not count as a copy
+    /// that can heal, and a damage that strikes a copy that can heal is
+    /// judged as a loss for good, as a wipe is. Damage on one record costs
+    /// such a copy whole. Nothing happens for a shard that does not exist.
     pub fn set_repairs(&mut self, name: &str, repairs: bool) {
         let Some(shard) = self.shards.get_mut(name) else {
             return;
@@ -1240,6 +1244,15 @@ impl Engine {
     #[must_use]
     pub fn repairs(&self, name: &str) -> bool {
         self.shards.get(name).is_none_or(|shard| shard.repairs)
+    }
+
+    /// The fault as it strikes: damage on one record of a shard that
+    /// repairs nothing loses the whole copy.
+    fn as_struck(&self, fault: &Fault) -> Fault {
+        match fault {
+            Fault::Record(ip, name, _) if !self.repairs(name) => Fault::Damage(*ip, name.clone()),
+            other => other.clone(),
+        }
     }
 
     /// The disk of `ip` shows no byte keyed to a record of the shard and
@@ -1929,14 +1942,18 @@ mod tests {
             ruined.check(&Fault::Damage(ip(2), "s".into())).is_err(),
             "only machines 3 and 4 heal: the damage would lose machine 2 for good"
         );
+        assert!(
+            ruined.check(&Fault::Record(ip(2), "s".into(), 7)).is_err(),
+            "damage on one record loses the whole copy"
+        );
         // Once machine 2 is back with its writes synced, damage on a clean
         // copy is judged by the count of clean copies, as for any shard.
         ruined.crash_landed(ip(2));
         ruined.restarted(ip(2));
         ruined.set_dirty(ip(2), "s", false);
         assert!(ruined.check(&Fault::Damage(ip(3), "s".into())).is_err());
-        // Damage the disk shows on such a copy is ruin.
-        ruined.damaged(ip(3), "s");
+        // A record damage the code lets through costs the copy whole.
+        ruined.record(&Fault::Record(ip(3), "s".into(), 7));
         let copy = ruined.copy(ip(3), "s");
         assert!(copy.damaged && copy.ruined);
         // A repair the disk shows ends it.

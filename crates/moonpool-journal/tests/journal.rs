@@ -2337,3 +2337,59 @@ fn a_scrub_repairs_the_padding_of_a_block_once_its_hints_are_sound() {
         drop(journal);
     });
 }
+
+/// A journal that names no shard and is a copy of the shards it claims
+/// declares each put's entry alone, and its meta file's two copies as one
+/// record, all with no shard: the simulator counts them for each shard
+/// claimed in the directory.
+#[test]
+fn a_journal_of_claimed_copies_declares_its_entries_and_its_meta_with_no_shard() {
+    runtime().block_on(async {
+        let mut sim = sim(71);
+        let claimed = || JournalConfig {
+            families: vec!["mm ".to_string()],
+            ..JournalConfig::small()
+        };
+        let journal = run(&mut sim, move |provider| async move {
+            Journal::<_>::create(provider, DIR, JOURNAL, claimed(), b"born").await
+        })
+        .await
+        .expect("create");
+        let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 5000)]).await;
+        for position in [1, 2] {
+            let layout = journal.layout(position).expect("a live position");
+            for at in [layout.entry.bytes.start, layout.entry.bytes.end - 1] {
+                assert_eq!(
+                    key_at(&sim, &layout.entry.path, at),
+                    Some((String::new(), position)),
+                    "the entry of {position} at {at}"
+                );
+            }
+            assert_eq!(
+                key_at(&sim, &layout.record.path, layout.record.bytes.start),
+                None,
+                "the open rebuilds a hint record from its entry: no key"
+            );
+        }
+        let meta = format!("{DIR}/meta");
+        for at in [0, 8191, 16 * 4096, 18 * 4096 - 1] {
+            assert_eq!(
+                key_at(&sim, &meta, at),
+                Some((String::new(), u64::MAX - 1)),
+                "copy byte {at} of the meta"
+            );
+        }
+        // A commit that writes the meta again keeps both copies keyed.
+        let mut batch = Batch::new();
+        batch.set_meta("vote=3");
+        drop(commit(&mut sim, journal, batch).await.expect("commit"));
+        for at in [0, 16 * 4096] {
+            assert_eq!(key_at(&sim, &meta, at), Some((String::new(), u64::MAX - 1)));
+        }
+        assert_eq!(
+            key_at(&sim, &meta, 8192),
+            None,
+            "between the copies: nothing"
+        );
+    });
+}

@@ -50,6 +50,11 @@
 //! a record lands on it or its code claims a file again, so a copy that
 //! the code lists on a machine where it never runs again stays lost.
 //!
+//! A store that is one copy of several shards, and names none of them,
+//! declares its records with no shard (an empty name): such a record
+//! counts for each shard that a file of its directory is claimed for
+//! ([`claim`], [`claim_family`]), on that machine.
+//!
 //! The writes that follow the declaration land its locations, in one write
 //! or in several. A newer declaration of the same bytes overtakes an older
 //! one that no write landed there yet. Like
@@ -83,7 +88,8 @@ impl Location {
 /// One `record!` call, as the sink receives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
-    /// The shard the record belongs to, as `shard!` names it.
+    /// The shard the record belongs to, as `shard!` names it. Empty: the
+    /// record belongs to each shard claimed in its store's directory.
     pub shard: String,
     /// The identifier of the record in its shard: the same on every member.
     pub id: u64,

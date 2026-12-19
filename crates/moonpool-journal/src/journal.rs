@@ -64,8 +64,11 @@ pub struct JournalConfig {
     /// that shard, its key's [`Key::record_id`] the record's identifier
     /// (see `moonpool_buggify::record!`), so the simulator may damage one
     /// key on one machine and the same key nowhere else. `None` (the
-    /// default) declares nothing: damage anywhere in the journal costs the
-    /// whole copy. Inert outside a simulation.
+    /// default) declares no record of a shard: damage anywhere in the
+    /// journal costs the whole copy, or, for a journal that claims copies
+    /// ([`claims`](Self::claims), [`families`](Self::families)), each put's
+    /// entry is declared as a record with no shard, which counts for each
+    /// shard claimed. Inert outside a simulation.
     pub shard: Option<String>,
     /// More shards the journal is one whole copy of, with no record
     /// declared: a store that two shards count, such as a member of a set
@@ -102,6 +105,15 @@ impl JournalConfig {
             grow_step: 16 << 10,
             ..Self::default()
         }
+    }
+
+    /// Whether the journal declares its records with no shard: it names
+    /// none and claims copies ([`claims`](Self::claims),
+    /// [`families`](Self::families)). It then declares each put's entry
+    /// and its meta file's two copies, so the simulator knows which damage
+    /// it reads around.
+    pub(crate) fn declares_unnamed(&self) -> bool {
+        self.shard.is_none() && (!self.claims.is_empty() || !self.families.is_empty())
     }
 }
 
@@ -772,7 +784,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             first_file: 1,
             bytes: meta.to_vec(),
         };
-        let meta_file = MetaFile::create(&provider, dir, &first).await?;
+        let meta_file = MetaFile::create(&provider, dir, &first, config.declares_unnamed()).await?;
         let header = FileHeader {
             journal: id,
             number: 1,
@@ -861,7 +873,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             sync_names(&provider, dir).await?;
         }
         let listed = list_pairs(&provider, dir).await?;
-        let Some((meta_file, meta, meta_repaired)) = MetaFile::open(&provider, dir, id).await?
+        let Some((meta_file, meta, meta_repaired)) =
+            MetaFile::open(&provider, dir, id, config.declares_unnamed()).await?
         else {
             if listed.is_empty() {
                 return Ok(None);
@@ -1663,17 +1676,19 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// Declare the puts of a batch as records of the journal's shard, when it
     /// names one ([`crate::records`]): each put's hint record, its key in
     /// the key area (a long key) and its entry, with the paddings up to
-    /// `(slots_end, hint_end, data_end)` it owns.
+    /// `(slots_end, hint_end, data_end)` it owns. A journal that names no
+    /// shard but claims copies ([`JournalConfig::claims`],
+    /// [`JournalConfig::families`]) declares each put's entry alone, as a
+    /// record with no shard ([`records::declare_entries`]).
     fn declare_batch(
         &self,
         file: u64,
         (writes, located): (&[Write<K>], &[Located]),
         (slots_end, hint_end, data_end): (u64, u64, u64),
     ) {
-        let Some(shard) = &self.config.shard else {
-            return;
-        };
-        if !moonpool_buggify::record::is_active() {
+        if (self.config.shard.is_none() && !self.config.declares_unnamed())
+            || !moonpool_buggify::record::is_active()
+        {
             return;
         }
         let data = format!("{}/{}", self.dir, data_name(file));
@@ -1693,6 +1708,10 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 Write::Clear { .. } => None,
             })
             .collect();
+        let Some(shard) = &self.config.shard else {
+            records::declare_entries(&data, &puts);
+            return;
+        };
         let is_put = |at: &Located| at.ident.kind == Kind::Put;
         let last = located.last().is_some_and(is_put);
         let last_long = located

@@ -12,7 +12,8 @@
 //! shard!("journal/orders", members = a, next = b); // a move: both sets hold
 //! shard!("journal/orders", members = b); // the move is done
 //! shard!("journal/orders", gone); // the shard is gone
-//! // A store that repairs no damage while it runs: a ruined copy is lost.
+//! // A store that repairs no damage while it runs: a damaged record loses
+//! // the copy.
 //! shard!("registry", keep = Majority, members = a, repairs = false);
 //! ```
 //!
@@ -36,11 +37,12 @@
 //!    (`"10.0.1.1"`) or an IP and a port (`"10.0.1.1:4500"`).
 //! 5. **Damage is repaired unless the call says otherwise.** A store that
 //!    checks nothing while it runs says `repairs = false` (after `next`, if
-//!    any), and the shard remembers it. Such a store reads around damage
-//!    it has a twin for, and around bytes no `record!` names, and serves;
-//!    it refuses its copy at its next load once a record has nothing left
-//!    to read. The simulator counts only that ruin as a lost copy, and it
-//!    is a loss for good.
+//!    any), and the shard remembers it. Such a store reads around bytes
+//!    no `record!` names, and serves; it refuses its copy at its next load
+//!    once one of its records does not read. So it declares, for each
+//!    record, only the bytes it cannot rebuild from the rest. The
+//!    simulator counts a damaged record, or a ruined copy, as a lost copy,
+//!    and it is a loss for good.
 //!
 //! With `next`, the shard is moving: until a later call without `next`,
 //! the set `members` and the set `next` must both keep their copies.
@@ -189,8 +191,8 @@ pub struct Declaration {
     /// The call site, `file:line`.
     pub site: &'static str,
     /// Whether the code repairs damage in a copy while it runs, when the
-    /// call says (`repairs = false`: a copy is lost, for good, only once a
-    /// record has nothing left to read).
+    /// call says (`repairs = false`: a copy is lost, for good, once one of
+    /// its records does not read).
     /// The shard remembers it; a shard repairs damage until a call says
     /// otherwise.
     pub repairs: Option<bool>,
