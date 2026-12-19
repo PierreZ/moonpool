@@ -207,6 +207,7 @@ The run keeps every declaration and every verdict in one shard book. `ctx.shards
 | `events()` | Every declaration, oldest first: time, caller, site, rule, members. |
 | `counts()` | `ShardCounts`: `declarations`, `moves_started`, `moves_done`, `no_rule`, `allowed` and `refused` per `Kind`, and `recorded`. |
 | `slack(name)` | The copies the shard can still lose now, read fresh off the disks. |
+| `lost(name)` | The machines whose copy of the shard is lost now (down for good, wiped and not refilled, or damaged), read fresh off the disks: a workload gives the code only replicas it can heal from. |
 | `reports()` | Each shard's `ShardReport` so far: `room` (time with room for 0, 1, 2+ losses), `admitted` and `waited` faults by kind. |
 | `resolve_names(table)` | Resolve replicas named `host:port` through a `ScriptedResolver`. |
 

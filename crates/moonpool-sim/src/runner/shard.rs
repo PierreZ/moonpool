@@ -680,6 +680,11 @@ impl ShardBook {
         self.lock().engine.slack(name)
     }
 
+    /// The machines whose copy of `name` is lost.
+    pub(crate) fn lost(&self, name: &str) -> BTreeSet<IpAddr> {
+        self.lock().engine.lost_copies(name)
+    }
+
     /// The shards that `ip` holds a copy of.
     pub(crate) fn shards_of(&self, ip: IpAddr) -> Vec<String> {
         let book = self.lock();
@@ -840,6 +845,24 @@ impl Shards {
     /// the engine last judged a fault count.
     #[must_use]
     pub fn slack(&self, name: &str) -> Option<usize> {
+        self.refresh(name);
+        self.book.slack(name)
+    }
+
+    /// The machines of the shard `name`, in any of its sets, whose copy is
+    /// lost now: down for good, wiped and not refilled, or damaged. Empty
+    /// for a shard that is not declared. Like [`slack`](Self::slack), it
+    /// reads the copies off the disks first. A workload uses it to give the
+    /// code only what the code can heal from, such as a replica to add that
+    /// holds no damage it cannot know of.
+    #[must_use]
+    pub fn lost(&self, name: &str) -> BTreeSet<IpAddr> {
+        self.refresh(name);
+        self.book.lost(name)
+    }
+
+    /// Reads the copies of `name` off the disks.
+    fn refresh(&self, name: &str) {
         let world = self
             .book
             .lock()
@@ -849,7 +872,6 @@ impl Shards {
         if let Some(world) = world {
             world.refresh_shard_copies(Some(&[name.to_string()]));
         }
-        self.book.slack(name)
     }
 
     /// Each shard's run so far: the time at each room, and the faults
