@@ -1935,4 +1935,43 @@ mod tests {
             "another process keeps its declaration"
         );
     }
+
+    #[test]
+    fn a_misdirected_write_past_the_end_still_moves_the_end_and_its_record_is_damaged() {
+        let mut sim = world(3);
+        let mut config = crate::StorageConfiguration::fast_local();
+        config.misdirect_write_probability = 1.0;
+        sim.set_storage_config(config);
+        let provider = sim.storage_provider(ip());
+        let size = crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let data = provider
+                .open("d/data", OpenOptions::create_write())
+                .await
+                .expect("open");
+            data.write_at(0, &[1; SECTOR_BYTES]).await.expect("write");
+            // A write that grows the file: the one other offset it fits at
+            // is 0, so it lands over the first sector.
+            moonpool_buggify::record!("s", 1, [("d/data", SECTOR..2 * SECTOR)]);
+            data.write_at(SECTOR, &[2; SECTOR_BYTES])
+                .await
+                .expect("write");
+            data.sync_all().await.expect("sync");
+            data.size().await.expect("size")
+        }));
+        assert_eq!(
+            size,
+            2 * SECTOR,
+            "the code was told the write landed: the length moves"
+        );
+        let seen = view(&sim);
+        assert_eq!(
+            seen.damaged,
+            damaged(&[("s", 1)]),
+            "the record the write missed reads damaged"
+        );
+        assert!(
+            seen.unreadable.contains("s"),
+            "its only location is damaged: nothing of it reads"
+        );
+    }
 }
