@@ -5,6 +5,46 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-19
+
+### 🚀 Features
+
+- **moonpool-sim**: Claim a file for a family of shards ([#662](https://github.com/PierreZ/moonpool/pull/662))
+- **moonpool-sim**: One file may be claimed for several shards ([#661](https://github.com/PierreZ/moonpool/pull/661))
+- **moonpool-sim**: Helical damage test ([#640](https://github.com/PierreZ/moonpool/pull/640)) ([#649](https://github.com/PierreZ/moonpool/pull/649))
+- **moonpool-journal**: Declare each put as a record ([#639](https://github.com/PierreZ/moonpool/pull/639)) ([#648](https://github.com/PierreZ/moonpool/pull/648))
+- **moonpool-sim**: Record! keys on the bytes, priced per record ([#638](https://github.com/PierreZ/moonpool/pull/638)) ([#647](https://github.com/PierreZ/moonpool/pull/647))
+- **moonpool-sim**: The fault engine checks the run and reports each shard (step 6 of #627) ([#644](https://github.com/PierreZ/moonpool/pull/644))
+- **moonpool-sim**: Attrition chooses its faults from what the rule allows (step 5 of #627) ([#643](https://github.com/PierreZ/moonpool/pull/643))
+- **moonpool-sim**: One fault engine judges every reboot, wipe and storage fault (steps 2-4 of #627) ([#641](https://github.com/PierreZ/moonpool/pull/641))
+- **moonpool-sim**: The fault engine as a pure part, tested against an oracle (step 1 of #627) ([#635](https://github.com/PierreZ/moonpool/pull/635))
+- **moonpool-sim**: Exempt paths from every storage fault family ([#626](https://github.com/PierreZ/moonpool/pull/626))
+- **moonpool-sim**: Read EIO and write EIO are separate fault families ([#619](https://github.com/PierreZ/moonpool/pull/619))
+- **moonpool-buggify**: A declarer can withdraw its shard view ([#617](https://github.com/PierreZ/moonpool/pull/617))
+
+### 🐛 Bug Fixes
+
+- **moonpool-sim**: A listed copy with no key of a keyed shard is empty ([#664](https://github.com/PierreZ/moonpool/pull/664))
+- **moonpool-sim**: A crash ends the boot after it judges its losses ([#660](https://github.com/PierreZ/moonpool/pull/660))
+- **moonpool-sim**: Damage in a claimed directory costs only the claiming shard ([#659](https://github.com/PierreZ/moonpool/pull/659))
+- **moonpool-sim**: A copy with nothing to rebuild from does not count as one that heals ([#657](https://github.com/PierreZ/moonpool/pull/657))
+- **moonpool-sim**: A declaration cancels a wipe that would land on a needed copy ([#656](https://github.com/PierreZ/moonpool/pull/656))
+- **moonpool-sim**: Nightly helix reds and journal job timeout ([#654](https://github.com/PierreZ/moonpool/pull/654))
+- **moonpool-sim**: A crash keeps a write of the bytes a sector held ([#653](https://github.com/PierreZ/moonpool/pull/653))
+- Moonpool fixes for paros's fault engine and record! adoption ([#652](https://github.com/PierreZ/moonpool/pull/652))
+- **moonpool-sim**: Only an added machine holds a whole copy again ([#650](https://github.com/PierreZ/moonpool/pull/650))
+- **moonpool-sim**: A latent read error costs its whole 4 KiB page ([#625](https://github.com/PierreZ/moonpool/pull/625))
+- **moonpool-sim**: A disk that gets faster drains its queue at the new speed ([#620](https://github.com/PierreZ/moonpool/pull/620))
+- **moonpool-sim**: A read EIO is a latent sector error that stays ([#618](https://github.com/PierreZ/moonpool/pull/618))
+- **moonpool-sim**: Only the declarer of a move aborts it; shard! by = key ([#613](https://github.com/PierreZ/moonpool/pull/613))
+- **moonpool-sim**: A kill that leaves the disk alone ends the boot's in-flight I/O ([#612](https://github.com/PierreZ/moonpool/pull/612))
+
+### 🚜 Refactor
+
+- Delete the published layout ([#637](https://github.com/PierreZ/moonpool/pull/637)) ([#646](https://github.com/PierreZ/moonpool/pull/646))
+- **moonpool-sim**: Delete the storage eligibility mask (step 7) ([#645](https://github.com/PierreZ/moonpool/pull/645))
+
+
 ## [0.9.0] - 2026-12-08
 
 ### 🚀 Features
