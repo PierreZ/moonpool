@@ -642,7 +642,7 @@ impl RecordBook {
                     keyed_dirs
                         .entry(directory_of(path).to_string())
                         .or_default()
-                        .extend(owners(declaration, fault));
+                        .insert(Arc::clone(&declaration.shard));
                 }
             }
             let kept: Vec<(Range<u64>, Key)> = runs
@@ -655,6 +655,12 @@ impl RecordBook {
                 .collect();
             if fault.bare_damage_in(path, image, &kept) {
                 bare_damage.insert(directory_of(path).to_string());
+            }
+        }
+        // A record with no shard keys the shards claimed in its directory.
+        for (directory, shards) in &mut keyed_dirs {
+            if shards.remove("") {
+                shards.extend(fault.claimed.get(directory).into_iter().flatten().cloned());
             }
         }
         let lost_keyed = self.lost_keyed(&files, fault);
