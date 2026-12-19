@@ -805,7 +805,7 @@ impl super::state::StorageState {
     }
 
     /// The files of `ip`'s disk that a task claimed (`record::claim`),
-    /// each with the shard it claimed it for.
+    /// once for each shard it claimed the file for.
     pub(crate) fn claimed_files(&self, ip: IpAddr) -> impl Iterator<Item = (&str, &Arc<str>)> {
         let claims = self.claims.get(&ip);
         self.path_to_file
@@ -814,8 +814,9 @@ impl super::state::StorageState {
             .filter_map(move |((_, path), _)| {
                 claims?
                     .get(&normalize_path(path))
-                    .map(|shard| (path.as_str(), shard))
+                    .map(|shards| (path.as_str(), shards))
             })
+            .flat_map(|(path, shards)| shards.iter().map(move |shard| (path, shard)))
     }
 
     /// What the disk of `ip` shows for the records of its shards, changed
@@ -1088,13 +1089,16 @@ impl StorageEngine {
 
     /// Keep a [`claim`](moonpool_buggify::record::claim) of a task of
     /// `owner`: the file at `path` on its disk belongs to its copy of
-    /// `shard`.
+    /// `shard`. A file may belong to the copies of several shards (two
+    /// shards over one store): each claim adds its shard.
     pub(crate) fn claim_file(&mut self, owner: IpAddr, shard: &str, path: &str) {
         self.state
             .claims
             .entry(owner)
             .or_default()
-            .insert(normalize_path(path), Arc::from(shard));
+            .entry(normalize_path(path))
+            .or_default()
+            .insert(Arc::from(shard));
     }
 
     /// Keep a `record!` call of a task of `owner`.

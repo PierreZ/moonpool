@@ -67,6 +67,14 @@ pub struct JournalConfig {
     /// default) declares nothing: damage anywhere in the journal costs the
     /// whole copy. Inert outside a simulation.
     pub shard: Option<String>,
+    /// More shards the journal is one whole copy of, with no record
+    /// declared: a store that two shards count, such as a member of a set
+    /// and of the pool the set is drawn from. The journal claims its meta
+    /// file for each (`moonpool_buggify::record::claim`), as it does for
+    /// [`shard`](Self::shard), so a wipe empties these copies until the
+    /// journal is created again, and damage with no key in its directory
+    /// costs each of them. Empty by default. Inert outside a simulation.
+    pub claims: Vec<String>,
     /// The longest key a commit takes, in bytes, at most [`MAX_KEY`]: a
     /// longer key, or a clear bound, is refused
     /// ([`CommitError::KeyTooLarge`]). Default: [`MAX_KEY`].
@@ -97,6 +105,7 @@ impl Default for JournalConfig {
             direct_io: DirectIo::Disabled,
             grow_step: 256 << 10,
             shard: None,
+            claims: Vec::new(),
             max_key_len: MAX_KEY,
         }
     }
@@ -779,11 +788,12 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         Ok(journal)
     }
 
-    /// Claim the meta file for the journal's shard, when it names one: the
-    /// machine holds a copy while the file is there, also an empty journal
-    /// that holds no record ([`moonpool_buggify::record::claim`]).
+    /// Claim the meta file for the journal's shard, when it names one, and
+    /// for each of its [`claims`](JournalConfig::claims): the machine holds
+    /// a copy while the file is there, also an empty journal that holds no
+    /// record ([`moonpool_buggify::record::claim`]).
     fn claim_copy(&self) {
-        if let Some(shard) = &self.config.shard {
+        for shard in self.config.shard.iter().chain(&self.config.claims) {
             moonpool_buggify::record::claim(shard, format!("{}/{META_NAME}", self.dir));
         }
     }

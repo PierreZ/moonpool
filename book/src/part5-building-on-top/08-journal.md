@@ -382,7 +382,14 @@ File headers, the meta file, the grow's zeros and clear records carry no
 key, and damage there costs the whole copy.
 
 Without a shard (the default) the journal declares nothing: a store whose
-positions are not the same record on every replica. Outside a simulation
+positions are not the same record on every replica.
+
+`JournalConfig::claims` names more shards that the store is one whole copy
+of, with no record declared, such as a member of a set and of the pool the
+set is drawn from. The journal claims its meta file for each of them
+(`record::claim`) at create and at open, as it does for its shard: a wipe
+empties those copies until a journal is created there again, and damage
+with no key in its directory costs each of them. Outside a simulation
 nothing is declared and the arguments are never built.
 
 ## Testing It Under Chaos::Storage
