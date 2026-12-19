@@ -315,7 +315,7 @@ Bitcask has no scrub; each structure here has a twin, and the scrub uses it:
   a `read` or a `replay` already found it: those answer `ReadError::Damaged`
   and mark the entry corrupt too, so a caller that reopens after a damage and
   replays it is not told again at its next scrub. A write of the key ends the
-  mark. A
+  mark; a reopen forgets it (it lives in memory). A
   damaged hint record is rebuilt from its entry's header, and its 4 KiB hint
   block is rewritten when every entry the block names is intact, so a torn
   rewrite loses nothing an open cannot rebuild (`Scrub::hints_repaired`;

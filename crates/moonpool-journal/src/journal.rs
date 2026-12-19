@@ -1235,7 +1235,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// A read that finds the entry damaged marks it corrupt, as a
     /// [`scrub`](Self::scrub) does: [`state`](Self::state) then answers
     /// [`State::Corrupt`], and no scrub reports the key again. The caller
-    /// knows the damage from this answer; a write of the key ends it.
+    /// knows the damage from this answer; a write of the key ends it. The
+    /// mark is sticky (a later read answers from it, with no new check)
+    /// and lives in memory: a reopen forgets it.
     ///
     /// # Errors
     /// [`ReadError::Empty`] when nothing is live there;
@@ -1290,23 +1292,27 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         if holds_nothing(&bounds) {
             return Ok(Vec::new());
         }
-        let located: Vec<(K, Located)> = self
+        let located: Vec<(&K, Located)> = self
             .keydir
             .slots
             .range(bounds)
-            .map(|(key, at)| (key.clone(), *at))
+            .map(|(key, at)| (key, *at))
             .collect();
         // A key whose pair is gone reads as empty, as for `read`.
         let mut answers: Vec<Result<Entry<K>, ReadError<K>>> = located
             .iter()
-            .map(|(key, _)| Err(ReadError::Empty { key: key.clone() }))
+            .map(|(key, _)| {
+                Err(ReadError::Empty {
+                    key: (*key).clone(),
+                })
+            })
             .collect();
         // The live entries of each pair, as indexes into `located`.
         let mut by_pair: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
         for (index, (key, at)) in located.iter().enumerate() {
             if at.damaged {
                 answers[index] = Err(ReadError::Damaged {
-                    key: key.clone(),
+                    key: (*key).clone(),
                     id: at.ident.id,
                     stamp: at.ident.stamp,
                 });
@@ -1326,15 +1332,15 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                     let (key, at) = &located[*index];
                     answers[*index] = if let Some(entry) = run.checked(want, self.tag) {
                         Ok(Entry {
-                            key: key.clone(),
+                            key: (*key).clone(),
                             id: at.ident.id,
                             stamp: at.ident.stamp,
                             payload: entry.payload.to_vec(),
                         })
                     } else {
-                        found_damaged.push(*index);
+                        found_damaged.push(((*key).clone(), *at));
                         Err(ReadError::Damaged {
-                            key: key.clone(),
+                            key: (*key).clone(),
                             id: at.ident.id,
                             stamp: at.ident.stamp,
                         })
@@ -1342,15 +1348,15 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 }
             }
         }
-        for index in found_damaged {
-            let (key, at) = &located[index];
-            self.keydir.mark_damaged(key, at);
-        }
-        Ok(located
+        let answers = located
             .into_iter()
             .zip(answers)
-            .map(|((key, _), answer)| (key, answer))
-            .collect())
+            .map(|((key, _), answer)| (key.clone(), answer))
+            .collect();
+        for (key, at) in found_damaged {
+            self.keydir.mark_damaged(&key, &at);
+        }
+        Ok(answers)
     }
 
     /// Make `batch` durable: whole, or absent after a crash.
