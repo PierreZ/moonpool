@@ -423,10 +423,11 @@ macro_rules! shard {
                 members: None,
                 next: None,
                 site: concat!(file!(), ":", line!()),
+                repairs: None,
             });
         }
     };
-    ($name:expr, keep = $keep:expr, members = $members:expr $(, next = $next:expr)? $(,)?) => {
+    ($name:expr, keep = $keep:expr, members = $members:expr $(, next = $next:expr)? $(, repairs = $repairs:expr)? $(,)?) => {
         if $crate::shard::is_active() {
             $crate::shard::declare_at($crate::shard::Declaration {
                 name: ::std::string::ToString::to_string(&$name),
@@ -434,10 +435,11 @@ macro_rules! shard {
                 members: Some($crate::shard::replicas($members)),
                 next: $crate::shard!(@next $($next)?),
                 site: concat!(file!(), ":", line!()),
+                repairs: $crate::shard!(@repairs $($repairs)?),
             });
         }
     };
-    ($name:expr, members = $members:expr $(, next = $next:expr)? $(,)?) => {
+    ($name:expr, members = $members:expr $(, next = $next:expr)? $(, repairs = $repairs:expr)? $(,)?) => {
         if $crate::shard::is_active() {
             $crate::shard::declare_at($crate::shard::Declaration {
                 name: ::std::string::ToString::to_string(&$name),
@@ -445,6 +447,7 @@ macro_rules! shard {
                 members: Some($crate::shard::replicas($members)),
                 next: $crate::shard!(@next $($next)?),
                 site: concat!(file!(), ":", line!()),
+                repairs: $crate::shard!(@repairs $($repairs)?),
             });
         }
     };
@@ -453,6 +456,12 @@ macro_rules! shard {
     };
     (@next $next:expr) => {
         Some($crate::shard::replicas($next))
+    };
+    (@repairs) => {
+        None
+    };
+    (@repairs $repairs:expr) => {
+        Some($repairs)
     };
 }
 

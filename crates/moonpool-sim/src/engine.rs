@@ -301,6 +301,10 @@ struct Shard {
     /// Whether the code names the shard's records with `record!`: some
     /// disk showed a byte keyed to it.
     keyed: bool,
+    /// Whether the code repairs damage in a copy of the shard while it
+    /// runs ([`Engine::set_repairs`]). When it does not, any damage loses
+    /// the copy for good: a damaged copy is ruined.
+    repairs: bool,
 }
 
 impl Shard {
@@ -470,13 +474,14 @@ impl Engine {
             }
         };
         let old = self.shards.remove(name);
-        let (copies, records, mut fresh, keyed) =
+        let (copies, records, mut fresh, keyed, repairs) =
             old.as_ref().map_or_else(Default::default, |shard| {
                 (
                     shard.copies.clone(),
                     shard.records.clone(),
                     shard.fresh.clone(),
                     shard.keyed,
+                    shard.repairs,
                 )
             });
         let mut shard = Shard {
@@ -487,6 +492,7 @@ impl Engine {
             fresh: BTreeSet::new(),
             records,
             keyed,
+            repairs: old.is_none() || repairs,
         };
         let listed: Vec<IpAddr> = shard
             .sets()
@@ -773,6 +779,7 @@ impl Engine {
     /// The [`Refusal`] that names the first shard whose rule would break,
     /// or the kind or the liveness that rules the fault out.
     pub fn check(&self, fault: &Fault) -> Result<(), Refusal> {
+        let fault = &self.as_struck(fault);
         self.check_with(fault, &self.exposure(fault.machine()))
     }
 
@@ -859,8 +866,10 @@ impl Engine {
         let copy = |shard: &Shard| shard.copies.get(&ip).copied().unwrap_or_default();
         let strikes = |name: &str, shard: &Shard| match fault {
             Fault::Wipe(_) => true,
+            // On a shard that repairs nothing, damage on a copy that can
+            // heal loses it for good, as a wipe does.
             Fault::Damage(_, target) | Fault::Record(_, target, _) => {
-                target == name && copy(shard).damaged
+                target == name && (copy(shard).damaged || !shard.repairs)
             }
             Fault::Reboot(_) => copy(shard).damaged && copy(shard).dirty,
             Fault::Stop(_) => false,
@@ -900,6 +909,7 @@ impl Engine {
     ///
     /// The [`Refusal`] of [`check`](Self::check).
     pub fn aim(&self, fault: &Fault) -> Result<Aim, Refusal> {
+        let fault = &self.as_struck(fault);
         let ip = fault.machine();
         let exposure = self.exposure(ip);
         self.check_with(fault, &exposure)?;
@@ -1050,6 +1060,7 @@ impl Engine {
     /// Apply `fault` with no judgement: a fault the code causes itself (a
     /// self-crash), which the engine counts but never refuses.
     pub fn record(&mut self, fault: &Fault) {
+        let fault = &self.as_struck(fault);
         self.version += 1;
         let before: BTreeSet<String> = self
             .below_rule()
@@ -1067,6 +1078,7 @@ impl Engine {
             if shard.holds(ip) {
                 let copy = shard.copies.entry(ip).or_default();
                 *copy = effect(fault, name, live, *copy).1;
+                copy.ruined |= copy.damaged && !shard.repairs;
                 if let Fault::Record(_, target, id) = fault
                     && target == name
                 {
@@ -1199,6 +1211,48 @@ impl Engine {
         }
     }
 
+    /// Whether the code repairs damage in a copy of the shard `name` while
+    /// it runs (`true`, the default), or any damage loses the copy for
+    /// good (`false`: a store that checks nothing while it runs and refuses
+    /// a damaged disk at its next load). The shard remembers it. A damaged
+    /// copy of a shard that repairs nothing is ruined: it does not count as
+    /// a copy that can heal, and a damage that strikes a copy that can heal
+    /// is judged as a loss for good, as a wipe is. Damage on one record
+    /// costs such a copy whole. Nothing happens for a shard that does not
+    /// exist.
+    pub fn set_repairs(&mut self, name: &str, repairs: bool) {
+        let Some(shard) = self.shards.get_mut(name) else {
+            return;
+        };
+        if shard.repairs == repairs {
+            return;
+        }
+        shard.repairs = repairs;
+        self.version += 1;
+        if !repairs {
+            for copy in shard.copies.values_mut() {
+                copy.ruined = copy.damaged;
+            }
+        }
+    }
+
+    /// Whether the code repairs damage in a copy of the shard `name`
+    /// ([`set_repairs`](Self::set_repairs)); `true` for a shard that does
+    /// not exist.
+    #[must_use]
+    pub fn repairs(&self, name: &str) -> bool {
+        self.shards.get(name).is_none_or(|shard| shard.repairs)
+    }
+
+    /// The fault as it strikes: damage on one record of a shard that
+    /// repairs nothing loses the whole copy.
+    fn as_struck(&self, fault: &Fault) -> Fault {
+        match fault {
+            Fault::Record(ip, name, _) if !self.repairs(name) => Fault::Damage(*ip, name.clone()),
+            other => other.clone(),
+        }
+    }
+
     /// The disk of `ip` shows no byte keyed to a record of the shard and
     /// no file claimed for it. Once some disk showed the shard keyed (the
     /// code names its records), a copy holds the shard only where a record
@@ -1246,11 +1300,14 @@ impl Engine {
         {
             self.self_caused.insert(name.to_string());
         }
-        if let Some(copy) = self.copy_mut(ip, name)
-            && !copy.damaged
-        {
-            copy.damaged = true;
-            self.version += 1;
+        let repairs = self.repairs(name);
+        if let Some(copy) = self.copy_mut(ip, name) {
+            let ruined = copy.ruined || !repairs;
+            if !copy.damaged || copy.ruined != ruined {
+                copy.damaged = true;
+                copy.ruined = ruined;
+                self.version += 1;
+            }
         }
     }
 
@@ -1275,6 +1332,7 @@ impl Engine {
     /// records gone. Such a copy does not count as one that can heal. A
     /// copy that is not damaged is never ruined.
     pub fn set_ruined(&mut self, ip: IpAddr, shard: &str, ruined: bool) {
+        let ruined = ruined || !self.repairs(shard);
         if let Some(copy) = self.copy_mut(ip, shard) {
             let ruined = ruined && copy.damaged;
             if copy.ruined != ruined {
@@ -1842,6 +1900,68 @@ mod tests {
         e.restarted(ip(3));
         e.keyed(ip(3), "s");
         assert!(!e.copy(ip(3), "s").empty, "a record landed again");
+    }
+
+    /// A store that checks nothing while it runs (paros's matchmaker
+    /// store) loses its copy for good on any damage. Damage that piles on
+    /// a copy lost for now (a crash decided, writes not synced) then costs
+    /// a copy that would have come back, and is judged as a wipe is.
+    /// (paros journal-sim, top seed 12681487115855637178: the engine
+    /// counted a damaged matchmaker store as a copy that heals, and the
+    /// matchmaker pool ended with 4 clean copies of 6.)
+    #[test]
+    fn damage_on_a_shard_that_repairs_nothing_is_a_loss_for_good() {
+        let shard = |repairs: bool| {
+            let mut e = engine(4);
+            e.declare(
+                "s",
+                Some(Keep::AtLeast(3)),
+                [ip(1), ip(2), ip(3), ip(4)],
+                None,
+            )
+            .expect("rule given");
+            e.set_repairs("s", repairs);
+            // Machine 1's copy is damaged; machine 2 crashes itself with
+            // writes not synced, so its copy is lost for now.
+            e.damaged(ip(1), "s");
+            e.set_dirty(ip(2), "s", true);
+            e.record(&Fault::Reboot(ip(2)));
+            e
+        };
+        let repaired = shard(true);
+        assert!(!repaired.copy(ip(1), "s").ruined, "the code repairs it");
+        assert!(
+            repaired.check(&Fault::Damage(ip(2), "s".into())).is_ok(),
+            "machines 1, 3 and 4 heal: damage piles on a lost copy"
+        );
+        let mut ruined = shard(false);
+        assert!(ruined.copy(ip(1), "s").ruined, "the code repairs nothing");
+        assert!(
+            ruined.check(&Fault::Damage(ip(2), "s".into())).is_err(),
+            "only machines 3 and 4 heal: the damage would lose machine 2 for good"
+        );
+        assert!(
+            ruined.check(&Fault::Record(ip(2), "s".into(), 7)).is_err(),
+            "damage on one record loses the whole copy"
+        );
+        // Once machine 2 is back with its writes synced, damage on a clean
+        // copy is judged by the count of clean copies, as for any shard.
+        ruined.crash_landed(ip(2));
+        ruined.restarted(ip(2));
+        ruined.set_dirty(ip(2), "s", false);
+        assert!(ruined.check(&Fault::Damage(ip(3), "s".into())).is_err());
+        // A record damage the code lets through costs the copy whole.
+        ruined.record(&Fault::Record(ip(3), "s".into(), 7));
+        let copy = ruined.copy(ip(3), "s");
+        assert!(copy.damaged && copy.ruined);
+        // A repair the disk shows ends it.
+        ruined.repaired(ip(3), "s");
+        assert!(!ruined.copy(ip(3), "s").damaged);
+        // A later call without `repairs` keeps the shard's choice.
+        ruined
+            .declare("s", None, [ip(1), ip(2), ip(3), ip(4)], None)
+            .expect("rule kept");
+        assert!(!ruined.repairs("s"));
     }
 
     #[test]

@@ -12,6 +12,8 @@
 //! shard!("journal/orders", members = a, next = b); // a move: both sets hold
 //! shard!("journal/orders", members = b); // the move is done
 //! shard!("journal/orders", gone); // the shard is gone
+//! // A store that repairs no damage while it runs: any damage is a loss.
+//! shard!("registry", keep = Majority, members = a, repairs = false);
 //! ```
 //!
 //! A shard is a named piece of data that a set of machines holds. Its rule
@@ -32,6 +34,11 @@
 //!    did refills nothing: restating a set is no repair.
 //! 4. **`members` are addresses the simulator knows**: a process IP
 //!    (`"10.0.1.1"`) or an IP and a port (`"10.0.1.1:4500"`).
+//! 5. **Damage is repaired unless the call says otherwise.** A store that
+//!    checks nothing while it runs, and loses the whole copy at its next
+//!    load on any damage, says `repairs = false` (after `next`, if any):
+//!    the shard remembers it, and the simulator then counts any damage as
+//!    a loss for good.
 //!
 //! With `next`, the shard is moving: until a later call without `next`,
 //! the set `members` and the set `next` must both keep their copies.
@@ -179,6 +186,11 @@ pub struct Declaration {
     pub next: Option<Vec<Replica>>,
     /// The call site, `file:line`.
     pub site: &'static str,
+    /// Whether the code repairs damage in a copy while it runs, when the
+    /// call says (`repairs = false`: any damage loses the copy for good).
+    /// The shard remembers it; a shard repairs damage until a call says
+    /// otherwise.
+    pub repairs: Option<bool>,
 }
 
 /// The simulator's side of the shards, installed per thread for a run.
