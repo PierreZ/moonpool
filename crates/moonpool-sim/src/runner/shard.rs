@@ -416,6 +416,7 @@ impl ShardBook {
             members,
             next,
             site,
+            repairs,
         } = declaration;
         let Some(members) = members else {
             book.engine.gone(&name);
@@ -460,6 +461,9 @@ impl ShardBook {
                 )
             );
             return;
+        }
+        if let Some(repairs) = repairs {
+            book.engine.set_repairs(&name, repairs);
         }
         let keep = keep
             .or_else(|| book.shards.get(&name).map(|shard| shard.keep))
@@ -652,8 +656,12 @@ impl ShardBook {
             for name in held {
                 // The records first: a fresh copy's first read judges them.
                 let records = marks.records.remove(&name).unwrap_or_default();
+                // A copy of a shard that repairs nothing is lost whole by
+                // damage on any one record.
+                let whole = marks.damaged.contains(&name)
+                    || (!book.engine.repairs(&name) && !records.damaged.is_empty());
                 book.engine.set_records(ip, &name, records);
-                if marks.damaged.contains(&name) {
+                if whole {
                     book.engine.damaged(ip, &name);
                     book.engine
                         .set_ruined(ip, &name, marks.ruined.contains(&name));
@@ -996,6 +1004,7 @@ mod tests {
             members: Some(replicas(members)),
             next: next.map(replicas),
             site: "test",
+            repairs: None,
         }
     }
 
@@ -1170,6 +1179,7 @@ mod tests {
                 members: None,
                 next: None,
                 site: "test",
+                repairs: None,
             },
         );
         assert!(
