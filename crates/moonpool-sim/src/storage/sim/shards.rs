@@ -1300,6 +1300,39 @@ mod tests {
     /// journal-sim, top seeds 337617393360916303 and 17339179710368429509:
     /// matchmaker stores showed damage from their creation, loaded and
     /// served, the engine counted them lost and let wipes pile on them.)
+    /// A store refuses to open on a record with two bad locations (a
+    /// journal's double fault, also of a put a later one overwrote): each
+    /// shard claimed in its directory loses its copy with it.
+    #[test]
+    fn a_double_fault_costs_the_shards_claimed_in_the_store() {
+        let (mut sim, _book) = world();
+        let provider = sim.storage_provider(ip(A));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            provider.create_dir_all("d").await.expect("mkdir");
+            let file = provider
+                .open("d/f", OpenOptions::create_write())
+                .await
+                .expect("open");
+            moonpool_buggify::record!("s", 1, [("d/f", 0..512), ("d/f", 1024..1536)]);
+            file.write_at(0, &[7; 1536]).await.expect("write");
+            file.sync_all().await.expect("sync");
+            provider.sync_dir("d").await.expect("sync dir");
+        }));
+        sim.inner.write().storage.claim_file(ip(A), "t", "d/f");
+        let both = Hypothesis {
+            damage: vec![("d/f".to_string(), 0..512), ("d/f".to_string(), 1024..1536)],
+            ..Hypothesis::default()
+        };
+        let world = sim.inner.read();
+        let view = world.storage.state.record_view(ip(A), &both);
+        for shard in ["s", "t"] {
+            assert!(
+                view.whole.contains(shard) && view.ruined.contains(shard),
+                "{shard}: {view:?}"
+            );
+        }
+    }
+
     /// A record with two locations, twins the store reads either of (two
     /// copies of a metainfo): one damaged costs a store that repairs
     /// nothing no copy, both lose it.

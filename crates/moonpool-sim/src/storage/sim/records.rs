@@ -155,6 +155,15 @@ fn owners(declaration: &Declaration, fault: &Hypothesis) -> Vec<Arc<str>> {
     }
 }
 
+/// The shards claimed in the directory of a declaration's store
+/// (`record::claim`, `record::claim_family`).
+fn claimed_in(declaration: &Declaration, fault: &Hypothesis) -> Vec<Arc<str>> {
+    fault
+        .claimed
+        .get(&*declaration.store)
+        .map_or_else(Vec::new, |shards| shards.iter().cloned().collect())
+}
+
 /// The copy of one record: the number of its declaration, whether it is
 /// damaged, and whether every location of it is.
 type CopyState = (u64, bool, bool);
@@ -711,6 +720,11 @@ impl RecordBook {
                 }
             }
         }
+        // The store misses a file of its keys and refuses to open: each
+        // shard claimed in the directory loses its copy too.
+        for (directory, shards) in &mut lost_keyed {
+            shards.extend(fault.claimed.get(*directory).into_iter().flatten().cloned());
+        }
         lost_keyed
     }
 
@@ -764,8 +778,15 @@ impl RecordBook {
                 }
             }
             if bad >= 2 {
-                view.whole.extend(owners(declaration, fault));
-                view.ruined.extend(owners(declaration, fault));
+                // The store refuses to open (a journal's double fault): its
+                // copy of every shard it holds is lost, also of each shard
+                // claimed in its directory.
+                let lost: Vec<Arc<str>> = owners(declaration, fault)
+                    .into_iter()
+                    .chain(claimed_in(declaration, fault))
+                    .collect();
+                view.whole.extend(lost.iter().cloned());
+                view.ruined.extend(lost);
             }
             let hurt = seen.locations.values().any(|(_, damaged)| *damaged);
             if complete || removed || (writing && hurt) {
