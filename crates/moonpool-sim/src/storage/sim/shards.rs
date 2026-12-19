@@ -578,6 +578,7 @@ mod tests {
                 members: Some(replicas([A, B, C])),
                 next: None,
                 site: "test:1",
+                repairs: None,
             },
         );
         (sim, book)
@@ -812,6 +813,7 @@ mod tests {
                 members: Some(replicas([A, B, C])),
                 next: None,
                 site: "test:2",
+                repairs: None,
             },
         );
         assert!(
@@ -828,6 +830,7 @@ mod tests {
                 members: Some(replicas([A, C])),
                 next: None,
                 site: "test:3",
+                repairs: None,
             },
         );
         book.declare(
@@ -839,6 +842,7 @@ mod tests {
                 members: Some(replicas([A, B, C])),
                 next: None,
                 site: "test:4",
+                repairs: None,
             },
         );
         assert!(
@@ -889,6 +893,7 @@ mod tests {
                     members: Some(replicas(members)),
                     next: None,
                     site: "test:claim",
+                    repairs: None,
                 },
             );
         };
@@ -926,6 +931,7 @@ mod tests {
                 members: Some(replicas([A, B, C])),
                 next: None,
                 site: "test:unkeyed",
+                repairs: None,
             },
         );
         for machine in [A, B, C] {
@@ -970,6 +976,7 @@ mod tests {
                     members: Some(replicas([A, B, C])),
                     next: None,
                     site: "test:two",
+                    repairs: None,
                 },
             );
         }
@@ -1018,6 +1025,7 @@ mod tests {
                     members: Some(members),
                     next: None,
                     site: "test:family",
+                    repairs: None,
                 },
             );
         };
