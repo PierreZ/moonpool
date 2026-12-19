@@ -12,7 +12,7 @@ import { crateDocTest, excerpt, repoFile } from "../../../lib/source.mjs";
 
 const test = crateDocTest(repoFile("crates/moonpool-journal/src/lib.rs"));
 const commit = excerpt(test, "let ballot =", "journal.commit(batch)");
-const open = excerpt(test, "let (journal, recovery) =", "recovery.corrupt.is_empty()");
+const open = excerpt(test, "let (mut journal, recovery) =", "recovery.corrupt.is_empty()");
 ---
 <Extra path="extras/journal/" description="A write-ahead journal with the files of bitcask that tells a crash apart from corruption and names the damaged entry, run live on a simulated disk.">
   <p class="lede">Your log reads an entry with a bad checksum. Is it the end of a write that a crash cut? Or an old
