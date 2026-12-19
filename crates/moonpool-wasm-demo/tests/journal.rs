@@ -68,7 +68,10 @@ fn every_act_ends_as_the_page_says() {
             r.rot.others_read,
             "seed {seed}: another entry did not read back"
         );
-        assert!(r.rot.marked, "seed {seed}: the read did not mark the rot");
+        assert_eq!(
+            r.rot.after_read, "corrupt",
+            "seed {seed}: the read did not mark the rot"
+        );
         assert!(
             !r.rot.scrub_damaged.contains(&r.rot.position),
             "seed {seed}: the scrub reported a damage the read had found"

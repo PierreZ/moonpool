@@ -103,7 +103,7 @@ export function journalHtml(run) {
   const rotSay = rot.named
     ? `The read says: <q>${esc(rot.read)}</q>, with the id of version ${rot.version}.`
     : `The read says: <q>${esc(rot.read)}</q>.`;
-  const scrubSay = rot.marked && !rot.scrub_damaged.includes(rot.position)
+  const scrubSay = rot.after_read === "corrupt" && !rot.scrub_damaged.includes(rot.position)
     ? `The journal now holds position ${rot.position} as corrupt, so a scrub pass does not report it again.`
     : rot.scrub_damaged.includes(rot.position)
       ? `A scrub pass reports position ${rot.position} again.`

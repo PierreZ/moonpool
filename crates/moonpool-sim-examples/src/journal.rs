@@ -1461,7 +1461,11 @@ fn note_scrub(scrub: &Scrub) {
 /// acknowledged ones, and each reads its acknowledged value, or, on the
 /// faulty disk, is reported damaged under its acknowledged id. Returns the
 /// damaged ones.
-async fn check_live(journal: &mut Store, ledger: &Ledger, disk: Disk) -> Result<Vec<(u64, Id)>, Ended> {
+async fn check_live(
+    journal: &mut Store,
+    ledger: &Ledger,
+    disk: Disk,
+) -> Result<Vec<(u64, Id)>, Ended> {
     let (acked, allowed) = ledger.with(|state| (state.acked.clone(), state.allowed.clone()));
     let positions: Vec<u64> = journal.positions().into_iter().map(|(p, _)| p).collect();
     assert_always!(

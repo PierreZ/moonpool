@@ -1299,9 +1299,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         // A key whose pair is gone reads as empty, as for `read`.
         let mut answers: Vec<Result<Entry<K>, ReadError<K>>> = located
             .iter()
-            .map(|(key, _)| {
-                Err(ReadError::Empty { key: key.clone() })
-            })
+            .map(|(key, _)| Err(ReadError::Empty { key: key.clone() }))
             .collect();
         // The live entries of each pair, as indexes into `located`.
         let mut by_pair: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
@@ -1326,21 +1324,20 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 let run = read_run(data, data_len, &wants[run_range.clone()]).await?;
                 for (index, want) in indexes[run_range.clone()].iter().zip(&wants[run_range]) {
                     let (key, at) = &located[*index];
-                    answers[*index] = match run.checked(want, self.tag) {
-                        Some(entry) => Ok(Entry {
+                    answers[*index] = if let Some(entry) = run.checked(want, self.tag) {
+                        Ok(Entry {
                             key: key.clone(),
                             id: at.ident.id,
                             stamp: at.ident.stamp,
                             payload: entry.payload.to_vec(),
-                        }),
-                        None => {
-                            found_damaged.push(*index);
-                            Err(ReadError::Damaged {
-                                key: key.clone(),
-                                id: at.ident.id,
-                                stamp: at.ident.stamp,
-                            })
-                        }
+                        })
+                    } else {
+                        found_damaged.push(*index);
+                        Err(ReadError::Damaged {
+                            key: key.clone(),
+                            id: at.ident.id,
+                            stamp: at.ident.stamp,
+                        })
                     };
                 }
             }

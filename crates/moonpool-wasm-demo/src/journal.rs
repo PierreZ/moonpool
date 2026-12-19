@@ -166,8 +166,9 @@ pub struct RotAct {
     pub named: bool,
     /// Every other live position read back its version.
     pub others_read: bool,
-    /// After the read, the journal holds the position as corrupt.
-    pub marked: bool,
+    /// What the journal holds at the position after the read, without
+    /// reading: `corrupt` once the read found the damage.
+    pub after_read: String,
     /// Positions that a full scrub pass reported damaged: not the one the
     /// read found, which the journal already holds as corrupt.
     pub scrub_damaged: Vec<u64>,
@@ -658,7 +659,12 @@ impl Scenario {
             let read = journal.read(position).await;
             (journal, read)
         });
-        let marked = matches!(j.state(position), State::Corrupt { .. });
+        let after_read = match j.state(position) {
+            State::Corrupt { .. } => "corrupt",
+            State::Live { .. } => "live",
+            State::Empty => "empty",
+        }
+        .to_owned();
         let (read, named) = match &read {
             Ok(_) => ("the read returned the entry".to_owned(), false),
             Err(error @ ReadError::Damaged { key: at, id, .. }) => (
@@ -706,7 +712,7 @@ impl Scenario {
             read,
             named,
             others_read,
-            marked,
+            after_read,
             scrub_damaged,
             repaired,
         };

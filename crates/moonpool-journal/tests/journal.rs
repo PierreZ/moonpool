@@ -119,7 +119,11 @@ async fn commit(sim: &mut SimWorld, mut journal: J, batch: Batch) -> Result<J, C
     .await
 }
 
-async fn read(sim: &mut SimWorld, mut journal: J, position: u64) -> (J, Result<Vec<u8>, ReadError>) {
+async fn read(
+    sim: &mut SimWorld,
+    mut journal: J,
+    position: u64,
+) -> (J, Result<Vec<u8>, ReadError>) {
     run(sim, move |_| async move {
         let read = journal.read(position).await.map(|entry| entry.payload);
         (journal, read)
@@ -522,7 +526,10 @@ fn a_read_that_finds_damage_marks_the_entry_corrupt_and_the_scrub_does_not_repor
         flip(&mut sim, entry, at).await;
         let (journal, _) = reopen(&mut sim).await.expect("reopen");
         let (journal, bytes) = read(&mut sim, journal, 2).await;
-        assert!(matches!(bytes, Err(ReadError::Damaged { key: 2, .. })), "{bytes:?}");
+        assert!(
+            matches!(bytes, Err(ReadError::Damaged { key: 2, .. })),
+            "{bytes:?}"
+        );
         // The caller knows the damage: the journal keeps it, so a scrub of a
         // running node does not report it again after each reopen.
         assert!(matches!(journal.state(2), State::Corrupt { .. }));

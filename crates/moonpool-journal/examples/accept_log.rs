@@ -205,7 +205,10 @@ async fn main() -> Result<()> {
         .ok_or("the journal is gone")?;
     println!("  reopened: {recovery:?}");
     assert_eq!(recovery.rebuilt, 0, "the scrub left nothing to rebuild");
-    assert!(replay(&mut journal).await?.is_empty(), "every slot reads back");
+    assert!(
+        replay(&mut journal).await?.is_empty(),
+        "every slot reads back"
+    );
 
     std::fs::remove_dir_all(&root)?;
     Ok(())

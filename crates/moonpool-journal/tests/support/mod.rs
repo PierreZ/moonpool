@@ -527,7 +527,13 @@ fn candidates(snapshot: &Ledger, pending: &Pending) -> [BTreeMap<u64, Value>; 2]
 }
 
 /// Check every position, then make the ledger what the disk holds.
-async fn judge(sim: &mut SimWorld, mut journal: J, ledger: &Shared, at: &str, tally: &mut Tally) -> J {
+async fn judge(
+    sim: &mut SimWorld,
+    mut journal: J,
+    ledger: &Shared,
+    at: &str,
+    tally: &mut Tally,
+) -> J {
     let snapshot = ledger.lock().expect("ledger").clone();
     let pending = snapshot.pending.clone().unwrap_or_default();
     let (journal, replay) = run(sim, move |_| async move {
