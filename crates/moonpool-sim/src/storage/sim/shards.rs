@@ -230,6 +230,13 @@ impl StorageState {
         let mut after = now.clone();
         after.damage.extend(fault.damage.iter().cloned());
         after.lost.extend(fault.lost.iter().cloned());
+        for (directory, shards) in &fault.lost_keyed {
+            after
+                .lost_keyed
+                .entry(directory.clone())
+                .or_default()
+                .extend(shards.iter().cloned());
+        }
         after.rekey.clone_from(&fault.rekey);
         after.durable = fault.durable;
         after.crash |= fault.crash;
@@ -1405,6 +1412,18 @@ mod tests {
                 "record 1 counts for `s`: {view:?}"
             );
             assert!(state.fault_allowed(ip(A), &rot, true), "B and C keep it");
+            // A file a crash brings back damaged (a deleted one, its entry
+            // lost) costs the shards of its keys, the record with no shard
+            // for the shard claimed in its directory.
+            let back = Hypothesis {
+                lost_keyed: [("d".to_string(), [std::sync::Arc::from("")].into())].into(),
+                ..Hypothesis::default()
+            };
+            let view = state.record_view(ip(A), &back);
+            assert!(
+                view.ruined.contains("s") && view.whole.contains("s"),
+                "{view:?}"
+            );
         }
         sim.corrupt_process_file_bytes(ip(A), "d/data", 0..512)
             .expect("corrupt");

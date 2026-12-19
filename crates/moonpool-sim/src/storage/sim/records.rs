@@ -181,6 +181,18 @@ impl RecordBook {
             .collect()
     }
 
+    /// The shards whose declarations key some byte of `image` as of its
+    /// last sync: what a file a crash brings back holds.
+    pub(crate) fn shards_durably_keyed_in(&self, image: &FileImage) -> BTreeSet<Arc<str>> {
+        image
+            .keys()
+            .runs()
+            .chain(image.durable_keys().runs())
+            .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
+            .map(|declaration| Arc::clone(&declaration.shard))
+            .collect()
+    }
+
     /// Keep a `record!` call made by a task of `owner`, and give back its
     /// number.
     pub(crate) fn declare(&mut self, owner: Option<IpAddr>, record: Record) -> u64 {
@@ -636,11 +648,12 @@ impl RecordBook {
                 bare_damage.insert(directory_of(path).to_string());
             }
         }
+        let lost_keyed = self.lost_keyed(&files, fault);
         for directory in &bare_damage {
             let shards: BTreeSet<&Arc<str>> = keyed_dirs
                 .get(directory)
                 .into_iter()
-                .chain(fault.lost_keyed.get(directory))
+                .chain(lost_keyed.get(directory.as_str()))
                 .chain(fault.claimed.get(directory))
                 .flatten()
                 .collect();
@@ -652,11 +665,53 @@ impl RecordBook {
         }
         // A file that held keys and lost its directory entry: every record
         // it held is gone, with nothing in the copy to rebuild it from.
-        for shards in fault.lost_keyed.values() {
+        for shards in lost_keyed.values() {
+            view.whole.extend(shards.iter().cloned());
             view.ruined.extend(shards.iter().cloned());
         }
         self.copy_damage(&seen, fault, &mut view);
         view
+    }
+
+    /// The files that lost their directory entry and held keys, per
+    /// directory, with the shards of their keys: those a crash already took
+    /// or brings back damaged (`fault.lost_keyed`), and those the fault
+    /// takes (`fault.lost`). A record with no shard names the shards
+    /// claimed in its directory.
+    fn lost_keyed<'a>(
+        &self,
+        files: &[(&'a str, &FileImage, KeyRuns)],
+        fault: &'a Hypothesis,
+    ) -> BTreeMap<&'a str, BTreeSet<Arc<str>>> {
+        let mut lost_keyed: BTreeMap<&str, BTreeSet<Arc<str>>> = BTreeMap::new();
+        for (directory, shards) in &fault.lost_keyed {
+            let claimed = fault.claimed.get(directory);
+            let entry = lost_keyed.entry(directory.as_str()).or_default();
+            for shard in shards {
+                if shard.is_empty() {
+                    entry.extend(claimed.into_iter().flatten().cloned());
+                } else {
+                    entry.insert(Arc::clone(shard));
+                }
+            }
+        }
+        for (path, image, _) in files {
+            if fault.lost.iter().any(|lost| lost == path) {
+                let shards: Vec<Arc<str>> = image
+                    .keys()
+                    .runs()
+                    .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
+                    .flat_map(|declaration| owners(declaration, fault))
+                    .collect();
+                if !shards.is_empty() {
+                    lost_keyed
+                        .entry(directory_of(path))
+                        .or_default()
+                        .extend(shards);
+                }
+            }
+        }
+        lost_keyed
     }
 
     /// The declarations of `seen` whose keys count as no key (rule 6):
