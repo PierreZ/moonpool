@@ -5,6 +5,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-19
+
+### 🚀 Features
+
+- **moonpool-sim**: Claim a file for a family of shards ([#662](https://github.com/PierreZ/moonpool/pull/662))
+- **moonpool-sim**: One file may be claimed for several shards ([#661](https://github.com/PierreZ/moonpool/pull/661))
+- **moonpool-journal**: Byte keys and caller stamps (format 9) ([#651](https://github.com/PierreZ/moonpool/pull/651))
+- **moonpool-sim**: Helical damage test ([#640](https://github.com/PierreZ/moonpool/pull/640)) ([#649](https://github.com/PierreZ/moonpool/pull/649))
+- **moonpool-journal**: Declare each put as a record ([#639](https://github.com/PierreZ/moonpool/pull/639)) ([#648](https://github.com/PierreZ/moonpool/pull/648))
+- **moonpool-sim**: One fault engine judges every reboot, wipe and storage fault (steps 2-4 of #627) ([#641](https://github.com/PierreZ/moonpool/pull/641))
+- **moonpool-journal**: Examples for merge and scrub, and the store's numbers ([#605](https://github.com/PierreZ/moonpool/pull/605))
+- **moonpool-journal**: Merge and scrub for the bitcask store ([#604](https://github.com/PierreZ/moonpool/pull/604))
+- **moonpool-journal**: Rewrite as a CLSTORE bitcask store ([#602](https://github.com/PierreZ/moonpool/pull/602))
+
+### 🐛 Bug Fixes
+
+- **moonpool-journal**: A read that finds damage marks the entry corrupt ([#663](https://github.com/PierreZ/moonpool/pull/663))
+- Moonpool fixes for paros's fault engine and record! adoption ([#652](https://github.com/PierreZ/moonpool/pull/652))
+- **moonpool-journal**: Count a striped hint record against the whole copy ([#624](https://github.com/PierreZ/moonpool/pull/624))
+- **moonpool-journal**: Publish the dead records of each kept pair ([#623](https://github.com/PierreZ/moonpool/pull/623))
+- **moonpool-journal**: Publish a new pair's headers before it is written ([#621](https://github.com/PierreZ/moonpool/pull/621))
+- **moonpool-sim**: A read EIO is a latent sector error that stays ([#618](https://github.com/PierreZ/moonpool/pull/618))
+- **moonpool-journal**: A clear takes any range and reaches u64::MAX ([#616](https://github.com/PierreZ/moonpool/pull/616))
+- **moonpool-journal**: Replay of a reversed range reads nothing; journal sim sends edge inputs ([#615](https://github.com/PierreZ/moonpool/pull/615))
+- **moonpool-journal**: A merge copy keeps its original payload CRC ([#610](https://github.com/PierreZ/moonpool/pull/610))
+- **moonpool-journal**: Any hint record of a batch witnesses it at open ([#607](https://github.com/PierreZ/moonpool/pull/607))
+
+### ⚡ Performance
+
+- **moonpool-journal**: Grow the active files ahead with zeros ([#614](https://github.com/PierreZ/moonpool/pull/614))
+- **moonpool-journal**: Merge walks the oldest pair's hint records with a cursor ([#609](https://github.com/PierreZ/moonpool/pull/609))
+- **moonpool-journal**: Read entries in runs ([#608](https://github.com/PierreZ/moonpool/pull/608))
+
+### 🚜 Refactor
+
+- Delete the published layout ([#637](https://github.com/PierreZ/moonpool/pull/637)) ([#646](https://github.com/PierreZ/moonpool/pull/646))
+
+
 ## [0.9.0] - 2026-12-08
 
 ### 🚀 Features

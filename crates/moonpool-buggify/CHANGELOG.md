@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-19
+
+### 🚀 Features
+
+- **moonpool-sim**: Claim a file for a family of shards ([#662](https://github.com/PierreZ/moonpool/pull/662))
+- **moonpool-sim**: One file may be claimed for several shards ([#661](https://github.com/PierreZ/moonpool/pull/661))
+- **moonpool-sim**: Record! keys on the bytes, priced per record ([#638](https://github.com/PierreZ/moonpool/pull/638)) ([#647](https://github.com/PierreZ/moonpool/pull/647))
+- **moonpool-sim**: The fault engine checks the run and reports each shard (step 6 of #627) ([#644](https://github.com/PierreZ/moonpool/pull/644))
+- **moonpool-sim**: One fault engine judges every reboot, wipe and storage fault (steps 2-4 of #627) ([#641](https://github.com/PierreZ/moonpool/pull/641))
+- **moonpool-sim**: The fault engine as a pure part, tested against an oracle (step 1 of #627) ([#635](https://github.com/PierreZ/moonpool/pull/635))
+- **moonpool-buggify**: A declarer can withdraw its shard view ([#617](https://github.com/PierreZ/moonpool/pull/617))
+
+### 🐛 Bug Fixes
+
+- Moonpool fixes for paros's fault engine and record! adoption ([#652](https://github.com/PierreZ/moonpool/pull/652))
+- **moonpool-sim**: Only an added machine holds a whole copy again ([#650](https://github.com/PierreZ/moonpool/pull/650))
+- **moonpool-sim**: Only the declarer of a move aborts it; shard! by = key ([#613](https://github.com/PierreZ/moonpool/pull/613))
+
+
 ## [0.9.0] - 2026-12-08
 
 ### 🚀 Features

@@ -27,11 +27,11 @@ path = "src/bin/site_run.rs"
 # The simulator without its production (tokio net/fs) features is wasm-able.
 # The explorer runs every timeline in process where there is no fork (wasm32),
 # so the dungeon page explores in the browser.
-moonpool-sim = { path = "../moonpool-sim", version = "0.9.0", default-features = false, features = ["exploration"] }
+moonpool-sim = { path = "../moonpool-sim", version = "0.10.0", default-features = false, features = ["exploration"] }
 # The dungeon draws its levels through moonpool-sim's seeded RNG; no OS entropy.
 rand = { version = "0.10", default-features = false }
 # The journal page (src/journal.rs): the real journal on the simulated disk.
-moonpool-journal = { path = "../moonpool-journal", version = "0.9.0" }
+moonpool-journal = { path = "../moonpool-journal", version = "0.10.0" }
 async-trait = "0.1"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
