@@ -101,7 +101,7 @@ fn encode(ctx: &SimContext, position: u64, before: u64) -> Vec<u8> {
 /// The next batch of the chain, built on the last block the journal holds.
 /// `None` when that block reads as damaged: the writer cannot link to it,
 /// and waits for the next open to repair it.
-pub(crate) async fn draw(ctx: &SimContext, journal: &Store, version: u64) -> Option<Pending> {
+pub(crate) async fn draw(ctx: &SimContext, journal: &mut Store, version: u64) -> Option<Pending> {
     let floor = journal.floor();
     let positions: Vec<u64> = journal.positions().into_iter().map(|(p, _)| p).collect();
     let (next, mut before) = match positions.last() {

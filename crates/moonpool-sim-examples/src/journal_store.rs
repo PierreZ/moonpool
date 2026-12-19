@@ -352,7 +352,7 @@ fn layout_in<K: SimKey>(journal: &Journal<SimStorageProvider, K>, position: u64)
 
 /// Read `position` from `journal`.
 async fn read_in<K: SimKey>(
-    journal: &Journal<SimStorageProvider, K>,
+    journal: &mut Journal<SimStorageProvider, K>,
     position: u64,
 ) -> Result<Entry<K>, ReadError<K>> {
     journal.read(K::of(position)).await
@@ -360,7 +360,7 @@ async fn read_in<K: SimKey>(
 
 /// Replay the positions in `bounds` from `journal`.
 async fn replay_in<K: SimKey>(
-    journal: &Journal<SimStorageProvider, K>,
+    journal: &mut Journal<SimStorageProvider, K>,
     (start, end): (Bound<u64>, Bound<u64>),
 ) -> Result<Vec<(K, Result<Entry<K>, ReadError<K>>)>, std::io::Error> {
     let map = |bound: Bound<u64>| match bound {
@@ -462,13 +462,13 @@ impl Store {
     }
 
     /// Read `position`.
-    pub(crate) async fn read(&self, position: u64) -> Result<Entry, ReadError> {
+    pub(crate) async fn read(&mut self, position: u64) -> Result<Entry, ReadError> {
         each!(self, j => read_answer(read_in(j, position).await))
     }
 
     /// Read every position in `range`, in order.
     pub(crate) async fn replay(
-        &self,
+        &mut self,
         range: impl std::ops::RangeBounds<u64>,
     ) -> Result<Vec<(u64, Result<Entry, ReadError>)>, std::io::Error> {
         let bounds = (range.start_bound().cloned(), range.end_bound().cloned());

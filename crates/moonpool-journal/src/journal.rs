@@ -387,6 +387,17 @@ impl<K: Key> Keydir<K> {
             .collect()
     }
 
+    /// Mark the entry under `key` damaged, when the keydir still points
+    /// at `at`: a read found its bytes damaged.
+    fn mark_damaged(&mut self, key: &K, at: &Located) {
+        if let Some(slot) = self.slots.get_mut(key)
+            && slot.file == at.file
+            && slot.offset == at.offset
+        {
+            slot.damaged = true;
+        }
+    }
+
     fn insert(&mut self, key: K, at: Located) {
         *self.refs.entry(at.file).or_default() += 1;
         if let Some(old) = self.slots.insert(key, at) {
@@ -1221,14 +1232,19 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
 
     /// Read the entry under `key` and check it against its identity.
     ///
+    /// A read that finds the entry damaged marks it corrupt, as a
+    /// [`scrub`](Self::scrub) does: [`state`](Self::state) then answers
+    /// [`State::Corrupt`], and no scrub reports the key again. The caller
+    /// knows the damage from this answer; a write of the key ends it.
+    ///
     /// # Errors
     /// [`ReadError::Empty`] when nothing is live there;
     /// [`ReadError::Damaged`] when the bytes are damaged (a medium error
     /// counts); [`ReadError::Io`] when the provider fails otherwise.
-    pub async fn read(&self, key: impl Borrow<K>) -> Result<Entry<K>, ReadError<K>> {
+    pub async fn read(&mut self, key: impl Borrow<K>) -> Result<Entry<K>, ReadError<K>> {
         let key = key.borrow();
         let empty = || ReadError::Empty { key: key.clone() };
-        let at = self.keydir.slots.get(key).ok_or_else(empty)?;
+        let at = *self.keydir.slots.get(key).ok_or_else(empty)?;
         let damaged = || ReadError::Damaged {
             key: key.clone(),
             id: at.ident.id,
@@ -1242,7 +1258,10 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         let len = usize::from(at.ident.key_len) + usize_of(u64::from(at.ident.len));
         let bytes = read_bytes(&pair.data, at.offset, ENTRY_HEADER + len).await?;
         let run = Run::new(at.offset, bytes);
-        let entry = run.checked(&want, self.tag).ok_or_else(damaged)?;
+        let Some(entry) = run.checked(&want, self.tag) else {
+            self.keydir.mark_damaged(key, &at);
+            return Err(damaged());
+        };
         Ok(Entry {
             key: key.clone(),
             id: at.ident.id,
@@ -1259,31 +1278,29 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// read, not one each.
     ///
     /// An empty or reversed range (its start above its end) reads
-    /// nothing.
+    /// nothing. Each entry found damaged is marked corrupt, as for `read`.
     ///
     /// # Errors
     /// An I/O error that is not the medium's.
     pub async fn replay(
-        &self,
+        &mut self,
         range: impl RangeBounds<K>,
     ) -> Result<Vec<(K, Result<Entry<K>, ReadError<K>>)>, std::io::Error> {
         let bounds = (range.start_bound(), range.end_bound());
         if holds_nothing(&bounds) {
             return Ok(Vec::new());
         }
-        let located: Vec<(&K, Located)> = self
+        let located: Vec<(K, Located)> = self
             .keydir
             .slots
             .range(bounds)
-            .map(|(key, at)| (key, *at))
+            .map(|(key, at)| (key.clone(), *at))
             .collect();
         // A key whose pair is gone reads as empty, as for `read`.
         let mut answers: Vec<Result<Entry<K>, ReadError<K>>> = located
             .iter()
             .map(|(key, _)| {
-                Err(ReadError::Empty {
-                    key: (*key).clone(),
-                })
+                Err(ReadError::Empty { key: key.clone() })
             })
             .collect();
         // The live entries of each pair, as indexes into `located`.
@@ -1291,7 +1308,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         for (index, (key, at)) in located.iter().enumerate() {
             if at.damaged {
                 answers[index] = Err(ReadError::Damaged {
-                    key: (*key).clone(),
+                    key: key.clone(),
                     id: at.ident.id,
                     stamp: at.ident.stamp,
                 });
@@ -1299,6 +1316,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 by_pair.entry(at.file).or_default().push(index);
             }
         }
+        let mut found_damaged = Vec::new();
         for (number, mut indexes) in by_pair {
             let data = &self.pairs[&number].data;
             indexes.sort_unstable_by_key(|index| located[*index].1.offset);
@@ -1310,24 +1328,31 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                     let (key, at) = &located[*index];
                     answers[*index] = match run.checked(want, self.tag) {
                         Some(entry) => Ok(Entry {
-                            key: (*key).clone(),
+                            key: key.clone(),
                             id: at.ident.id,
                             stamp: at.ident.stamp,
                             payload: entry.payload.to_vec(),
                         }),
-                        None => Err(ReadError::Damaged {
-                            key: (*key).clone(),
-                            id: at.ident.id,
-                            stamp: at.ident.stamp,
-                        }),
+                        None => {
+                            found_damaged.push(*index);
+                            Err(ReadError::Damaged {
+                                key: key.clone(),
+                                id: at.ident.id,
+                                stamp: at.ident.stamp,
+                            })
+                        }
                     };
                 }
             }
         }
+        for index in found_damaged {
+            let (key, at) = &located[index];
+            self.keydir.mark_damaged(key, at);
+        }
         Ok(located
             .into_iter()
             .zip(answers)
-            .map(|((key, _), answer)| (key.clone(), answer))
+            .map(|((key, _), answer)| (key, answer))
             .collect())
     }
 

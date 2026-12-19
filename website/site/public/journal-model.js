@@ -103,9 +103,11 @@ export function journalHtml(run) {
   const rotSay = rot.named
     ? `The read says: <q>${esc(rot.read)}</q>, with the id of version ${rot.version}.`
     : `The read says: <q>${esc(rot.read)}</q>.`;
-  const scrubSay = rot.scrub_damaged.includes(rot.position)
-    ? `A scrub pass reports position ${rot.position} too.`
-    : "A scrub pass reports nothing.";
+  const scrubSay = rot.marked && !rot.scrub_damaged.includes(rot.position)
+    ? `The journal now holds position ${rot.position} as corrupt, so a scrub pass does not report it again.`
+    : rot.scrub_damaged.includes(rot.position)
+      ? `A scrub pass reports position ${rot.position} again.`
+      : "The journal does not hold the position as corrupt.";
   const hintFix = twins.hints_rewritten
     ? "The open rebuilt the hint record from its entry and wrote it back."
     : twins.scrub_hints_repaired
