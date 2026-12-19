@@ -75,6 +75,13 @@ pub struct JournalConfig {
     /// journal is created again, and damage with no key in its directory
     /// costs each of them. Empty by default. Inert outside a simulation.
     pub claims: Vec<String>,
+    /// Name prefixes of families of shards that this journal is a copy of
+    /// too, on the machines that each shard names: the journal claims its
+    /// meta file for each family (`moonpool_buggify::record::claim_family`),
+    /// as for [`claims`](Self::claims), so a shard declared later under the
+    /// prefix (one per caller, one per call) counts this journal as well.
+    /// Default: none.
+    pub families: Vec<String>,
     /// The longest key a commit takes, in bytes, at most [`MAX_KEY`]: a
     /// longer key, or a clear bound, is refused
     /// ([`CommitError::KeyTooLarge`]). Default: [`MAX_KEY`].
@@ -106,6 +113,7 @@ impl Default for JournalConfig {
             grow_step: 256 << 10,
             shard: None,
             claims: Vec::new(),
+            families: Vec::new(),
             max_key_len: MAX_KEY,
         }
     }
@@ -793,8 +801,12 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// a copy while the file is there, also an empty journal that holds no
     /// record ([`moonpool_buggify::record::claim`]).
     fn claim_copy(&self) {
+        let meta = format!("{}/{META_NAME}", self.dir);
         for shard in self.config.shard.iter().chain(&self.config.claims) {
-            moonpool_buggify::record::claim(shard, format!("{}/{META_NAME}", self.dir));
+            moonpool_buggify::record::claim(shard, &meta);
+        }
+        for prefix in &self.config.families {
+            moonpool_buggify::record::claim_family(prefix, &meta);
         }
     }
 

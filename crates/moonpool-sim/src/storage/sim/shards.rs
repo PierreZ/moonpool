@@ -365,12 +365,13 @@ impl StorageState {
     /// The shards whose claimed files (`record::claim`) `ip`'s disk holds.
     fn claimed_on(&self, ip: IpAddr) -> Vec<std::sync::Arc<str>> {
         self.claimed_files(ip)
-            .map(|(_, shard)| std::sync::Arc::clone(shard))
+            .into_iter()
+            .map(|(_, shard)| shard)
             .collect()
     }
 
     /// The shards with a copy on `ip`: each one is the whole disk.
-    fn machine_shards(&self, ip: IpAddr) -> Vec<String> {
+    pub(crate) fn machine_shards(&self, ip: IpAddr) -> Vec<String> {
         self.shards
             .as_ref()
             .map_or_else(Vec::new, |book| book.shards_of(ip))
@@ -529,9 +530,9 @@ fn costs(
 
 #[cfg(test)]
 mod tests {
-    use std::{net::IpAddr, time::Duration};
+    use std::{collections::BTreeSet, net::IpAddr, time::Duration};
 
-    use moonpool_buggify::shard::{Declaration, Keep, replicas};
+    use moonpool_buggify::shard::{Declaration, Keep, Replica, replicas};
     use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 
     use super::Hypothesis;
@@ -998,6 +999,73 @@ mod tests {
         assert!(
             !marks.damaged.contains("u"),
             "u claims nothing in the store: {marks:?}"
+        );
+    }
+
+    /// A file claimed for a family of shards counts for every shard whose
+    /// name starts with the prefix, also one declared after the claim, and
+    /// only on the machines that the shard names; a wipe forgets the claim.
+    #[test]
+    fn a_file_claimed_for_a_family_costs_each_shard_of_it() {
+        let (mut sim, book) = world();
+        let declare = |name: &str, members: Vec<Replica>| {
+            book.declare(
+                Some(ip(A)),
+                Duration::ZERO,
+                Declaration {
+                    name: name.to_string(),
+                    keep: Some(Keep::Majority),
+                    members: Some(members),
+                    next: None,
+                    site: "test:family",
+                },
+            );
+        };
+        declare("mm set", replicas([A, B, C]));
+        declare("other", replicas([A, B, C]));
+        let provider = sim.storage_provider(ip(A));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            provider.create_dir_all("store").await.expect("create dir");
+            provider.sync_dir(".").await.expect("sync dir");
+        }));
+        write_unsynced(&mut sim, A, "store/meta");
+        sync(&mut sim, A, "store/meta");
+        sim.inner
+            .write()
+            .storage
+            .claim_family(ip(A), "mm ", "store/meta");
+        // Declared after the claim, under the prefix: it counts too.
+        declare("mm booking by x", replicas([A, B]));
+        // Under the prefix, but A is not a member: no copy on A.
+        declare("mm booking by y", replicas([B, C]));
+        let claimed: BTreeSet<String> = sim
+            .inner
+            .read()
+            .storage
+            .state
+            .claimed_on(ip(A))
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            claimed,
+            BTreeSet::from(["mm booking by x".to_string(), "mm set".to_string()])
+        );
+        sim.corrupt_process_file_bytes(ip(A), "store/meta", 0..512)
+            .expect("corrupt");
+        let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+        assert!(
+            marks.damaged.contains("mm set") && marks.damaged.contains("mm booking by x"),
+            "the damage is in the store of the family: {marks:?}"
+        );
+        assert!(
+            !marks.damaged.contains("other"),
+            "other claims nothing in the store: {marks:?}"
+        );
+        sim.inner.write().storage.wipe_process(ip(A));
+        assert!(
+            sim.inner.read().storage.state.claimed_on(ip(A)).is_empty(),
+            "a wipe forgets the claim"
         );
     }
 

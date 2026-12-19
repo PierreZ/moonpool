@@ -354,6 +354,12 @@ pub(crate) struct StorageState {
     /// every shard claimed on it: while the disk holds one, the machine
     /// holds those copies. A wipe forgets them.
     pub(crate) claims: BTreeMap<IpAddr, BTreeMap<String, BTreeSet<Arc<str>>>>,
+    /// The files that each machine's code claimed for a family of shards
+    /// (`moonpool_buggify::record::claim_family`), by normalized path, each
+    /// with every name prefix claimed on it: while the disk holds one, the
+    /// machine holds a copy of every shard it is a member of whose name
+    /// starts with one of them. A wipe forgets them.
+    pub(crate) families: BTreeMap<IpAddr, BTreeMap<String, BTreeSet<Arc<str>>>>,
     /// Names whose directory entry a crash lost: a machine that holds a
     /// copy shows it damaged until a file is there again.
     pub(crate) lost_entries: BTreeMap<Name, BTreeSet<Arc<str>>>,
@@ -411,6 +417,7 @@ impl StorageState {
             shards: None,
             records: super::records::RecordBook::default(),
             claims: BTreeMap::new(),
+            families: BTreeMap::new(),
             lost_entries: BTreeMap::new(),
             immune: BTreeSet::new(),
             fault_records: Vec::new(),

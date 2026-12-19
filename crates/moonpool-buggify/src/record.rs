@@ -103,6 +103,12 @@ pub trait Sink {
     fn claim(&self, shard: &str, path: &str) {
         let _ = (shard, path);
     }
+
+    /// A [`claim_family`] call ran: the file at `path` belongs to the
+    /// caller's copy of every shard whose name starts with `prefix`.
+    fn claim_family(&self, prefix: &str, path: &str) {
+        let _ = (prefix, path);
+    }
 }
 
 thread_local! {
@@ -155,6 +161,20 @@ pub fn claim(shard: &str, path: impl AsRef<Path>) {
     SINK.with(|slot| {
         if let Some(sink) = slot.borrow().as_ref() {
             sink.claim(shard, &path.as_ref().to_string_lossy());
+        }
+    });
+}
+
+/// The file at `path` belongs to this machine's copy of every shard whose
+/// name starts with `prefix`, also of a shard declared later: a store that
+/// counts for shards whose names it cannot know (one per caller, one per
+/// call) claims their common prefix once. A claim counts for a shard only
+/// on a machine that the shard names. Say it once the file is on the disk,
+/// as [`claim`]. Inert outside a simulation.
+pub fn claim_family(prefix: &str, path: impl AsRef<Path>) {
+    SINK.with(|slot| {
+        if let Some(sink) = slot.borrow().as_ref() {
+            sink.claim_family(prefix, &path.as_ref().to_string_lossy());
         }
     });
 }
