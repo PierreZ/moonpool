@@ -656,12 +656,8 @@ impl ShardBook {
             for name in held {
                 // The records first: a fresh copy's first read judges them.
                 let records = marks.records.remove(&name).unwrap_or_default();
-                // A copy of a shard that repairs nothing is lost whole by
-                // damage on any one record.
-                let whole = marks.damaged.contains(&name)
-                    || (!book.engine.repairs(&name) && !records.damaged.is_empty());
                 book.engine.set_records(ip, &name, records);
-                if whole {
+                if marks.damaged.contains(&name) {
                     book.engine.damaged(ip, &name);
                     book.engine
                         .set_ruined(ip, &name, marks.ruined.contains(&name));
@@ -680,6 +676,12 @@ impl ShardBook {
         for (ip, name) in unkeyed {
             book.engine.unkeyed(ip, &name);
         }
+    }
+
+    /// Whether the code of `name` repairs damage in its copies
+    /// ([`Engine::repairs`]).
+    pub(crate) fn repairs(&self, name: &str) -> bool {
+        self.lock().engine.repairs(name)
     }
 
     /// Whether the engine knows the machine at `ip` up.
