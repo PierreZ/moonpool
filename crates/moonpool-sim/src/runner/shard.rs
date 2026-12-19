@@ -644,6 +644,10 @@ impl ShardBook {
             .map(|(ip, held)| (ip, held, read(ip)))
             .collect();
         let mut book = self.lock();
+        // The copies whose disk shows no key or claim of their shard,
+        // judged once every disk of this read told whether the shard is
+        // keyed: a later disk may be the first to show it.
+        let mut unkeyed: Vec<(IpAddr, String)> = Vec::new();
         for (ip, held, mut marks) in marks {
             for name in held {
                 // The records first: a fresh copy's first read judges them.
@@ -660,8 +664,13 @@ impl ShardBook {
                     .set_dirty(ip, &name, marks.dirty.contains(&name));
                 if marks.keyed.contains(&name) {
                     book.engine.keyed(ip, &name);
+                } else {
+                    unkeyed.push((ip, name));
                 }
             }
+        }
+        for (ip, name) in unkeyed {
+            book.engine.unkeyed(ip, &name);
         }
     }
 
@@ -918,7 +927,15 @@ impl Sink for ShardSink {
             moving = declaration.next.is_some(),
             "shard declared"
         );
+        let name = declaration.name.clone();
         self.book.declare(declarer, at, declaration);
+        // A first call counts each listed machine whole, as no disk was
+        // read for the shard yet: read them now, so a copy that holds no
+        // record of a keyed shard counts empty before any fault is judged
+        // or lands ([`Engine::unkeyed`]).
+        if let Ok(world) = &world {
+            world.refresh_shard_copies(Some(&[name]));
+        }
     }
 }
 
@@ -1014,6 +1031,53 @@ mod tests {
         assert!(
             book.judge(&Fault::Wipe(ip(3))).is_err(),
             "the overwrite counts"
+        );
+    }
+
+    #[test]
+    fn a_wiped_machine_a_first_call_lists_counts_empty_once_a_disk_shows_keys() {
+        let book = book(4, GroupFaults::Dynamic);
+        // Another shard lifts the group's guard.
+        book.declare(
+            None,
+            Duration::ZERO,
+            declaration("t", Some(Keep::Majority), &[3, 4], None),
+        );
+        // Machine 1 is wiped while it holds no copy, and machine 2 has a
+        // wipe decided that has not landed yet.
+        assert!(book.admit(&Fault::Wipe(ip(1))).is_ok(), "1 is a spare");
+        book.crash_landed(ip(1));
+        book.restarted(ip(1));
+        assert!(book.admit(&Fault::Wipe(ip(2))).is_ok(), "2 is a spare");
+        // The first call to `s` lists the wiped machine: no disk showed yet
+        // that the code names the records of `s`, so it counts whole, and
+        // the set keeps 2 of 3 with the decided wipe.
+        book.declare(
+            None,
+            Duration::ZERO,
+            declaration("s", Some(Keep::Majority), &[1, 2, 3], None),
+        );
+        assert!(book.cancelled_wipe(ip(2)).is_none());
+        // The disks are read in the order of the machines: machine 1 shows
+        // no key of `s` before machine 3 shows the first one.
+        let keyed = |ip_: IpAddr| CopyMarks {
+            keyed: if ip_ == ip(3) {
+                BTreeSet::from(["s".to_string()])
+            } else {
+                BTreeSet::new()
+            },
+            ..CopyMarks::default()
+        };
+        book.refresh((None, None), &keyed);
+        let lost = book.lost("s");
+        assert!(lost.contains(&ip(1)), "the wiped copy holds nothing");
+        assert!(
+            book.cancelled_wipe(ip(2)).is_some(),
+            "the wipe of 2 would leave one copy of three"
+        );
+        assert!(
+            !book.lost("t").contains(&ip(3)),
+            "a shard no disk shows keyed keeps the copies its calls name"
         );
     }
 
