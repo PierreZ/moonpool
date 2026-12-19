@@ -582,7 +582,7 @@ async fn reopen<P: LocalStorageProvider>(
     config: JournalConfig,
 ) -> Result<(Duration, Duration, usize)> {
     let opening = Instant::now();
-    let (journal, recovery) = Journal::<_>::open(provider, &dir, JournalId(7), config)
+    let (mut journal, recovery) = Journal::<_>::open(provider, &dir, JournalId(7), config)
         .await?
         .ok_or("the recovery journal is gone")?;
     let open = opening.elapsed();
