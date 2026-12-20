@@ -766,6 +766,7 @@ impl RecordBook {
             .filter(|(number, seen)| {
                 self.declarations.get(number).is_some_and(|declaration| {
                     declaration.abandoned
+                        || fault.torn.contains(number)
                         || (fault.exit
                             && declaration.owner.is_some()
                             && self.pending.contains(number))
@@ -1060,6 +1061,10 @@ pub(crate) struct Hypothesis {
     /// sector error: the bytes do not read at all, rather than reading
     /// wrong. Each is in `damage` too.
     pub(crate) unreadable: Vec<(String, Range<u64>)>,
+    /// The numbers of the declarations the fault may tear: a crash that
+    /// loses some sectors of a write and keeps others abandons the
+    /// declaration, so its keys on the bytes kept count as no key.
+    pub(crate) torn: BTreeSet<u64>,
 }
 
 /// A write as the record book prices it: its normalized path, its bytes,

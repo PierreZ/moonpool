@@ -247,6 +247,7 @@ impl StorageState {
                 .extend(shards.iter().cloned());
         }
         after.rekey.clone_from(&fault.rekey);
+        after.torn.extend(fault.torn.iter().copied());
         after.durable = fault.durable;
         after.crash |= fault.crash;
         after.exit = fault.exit;
@@ -604,8 +605,12 @@ impl StorageState {
     /// A latent fault commits the write with its keys and corrupts it, so
     /// a store reads a record that landed and is corrupt: it is judged
     /// here, once for every fresh sector of the machine, with the crash
-    /// that strikes them. The check is not counted: the crash draws the
-    /// latent fault, which most crashes never do.
+    /// that strikes them. A write over several fresh sectors can lose some
+    /// and keep a latent fault on another: its declaration tears, so the
+    /// corrupt bytes it kept hold no key, which costs the whole copy. The
+    /// judgement reads each declaration keyed on two fresh sectors or more
+    /// as torn. The check is not counted: the crash draws the latent fault,
+    /// which most crashes never do.
     pub(crate) fn fresh_latent_allowed(
         &self,
         ip: IpAddr,
@@ -628,6 +633,7 @@ impl StorageState {
         let fault = Hypothesis {
             damage,
             crash: true,
+            torn: self.fresh_declarations_torn(fresh),
             ..Hypothesis::default()
         };
         if self.fault_allowed(ip, &fault, false) {
@@ -635,6 +641,34 @@ impl StorageState {
         }
         crate::assert_reachable!("fault engine: a latent fault on a fresh write is refused");
         false
+    }
+
+    /// The declarations keyed on two sectors of `fresh` or more: a crash
+    /// can lose one of those sectors and keep another.
+    fn fresh_declarations_torn(&self, fresh: &BTreeMap<FileId, BTreeSet<u64>>) -> BTreeSet<u64> {
+        let size = crate::storage::SECTOR_SIZE as u64;
+        let mut sectors_of: BTreeMap<u64, usize> = BTreeMap::new();
+        for (file_id, sectors) in fresh {
+            let Some(file) = self.files.get(file_id) else {
+                continue;
+            };
+            for sector in sectors {
+                let numbers: BTreeSet<u64> = file
+                    .image
+                    .keys()
+                    .overlapping(sector * size..(sector + 1) * size)
+                    .map(|(_, key)| super::records::split_key(key).0)
+                    .collect();
+                for number in numbers {
+                    *sectors_of.entry(number).or_default() += 1;
+                }
+            }
+        }
+        sectors_of
+            .into_iter()
+            .filter(|(_, count)| *count >= 2)
+            .map(|(number, _)| number)
+            .collect()
     }
 
     /// After a crash of `owner`: mark damaged every sector of `path` that
@@ -1016,6 +1050,72 @@ mod tests {
             assert_eq!(
                 lost, !wiped,
                 "wiped {wiped}: the latent fault strikes only where the rule affords it: {marks:?}"
+            );
+        }
+    }
+
+    /// Record 1 of `s` on A is written over two sectors of durable zeros
+    /// and not synced; B lost record 2. A crash that loses one sector and
+    /// keeps a latent fault on the other tears the declaration: the corrupt
+    /// bytes it kept hold no key, which costs A's whole copy and would
+    /// leave record 2 on C alone. The latent fault is refused there, and
+    /// strikes once B is whole.
+    #[test]
+    fn a_latent_fault_on_a_torn_fresh_write_is_judged_as_the_whole_copy() {
+        for b_lost in [true, false] {
+            let mut latent = 0;
+            for seed in 0..32 {
+                let (mut sim, _book) = world();
+                sim.set_storage_config(StorageConfiguration {
+                    clean_crash_probability: 0.0,
+                    correlated_rollback_probability: 0.0,
+                    crash_lost_probability: 0.5,
+                    crash_latent_fault_probability: 0.5,
+                    length_survives_crash_probability: 1.0,
+                    ..StorageConfiguration::fast_local()
+                });
+                let provider = sim.storage_provider(ip(A));
+                crate::executor::Executor::new(0).block_on(sim.drive(async move {
+                    provider.create_dir_all("d").await.expect("mkdir");
+                    let file = provider
+                        .open("d/j", OpenOptions::create_write())
+                        .await
+                        .expect("open");
+                    file.write_at(0, &[0; 4096]).await.expect("zeros");
+                    file.sync_all().await.expect("sync");
+                    provider.sync_dir("d").await.expect("sync dir");
+                    moonpool_buggify::record!("s", 1, [("d/j", 0..1024)]);
+                    file.write_at(0, &[7; 1024]).await.expect("unsynced record");
+                }));
+                write_record(&mut sim, B, "d/old", Some(1), true);
+                write_record(&mut sim, C, "d/old", Some(1), true);
+                write_record(&mut sim, B, "d/two", Some(2), true);
+                if b_lost {
+                    sim.corrupt_process_file_bytes(ip(B), "d/two", 0..512)
+                        .expect("corrupt");
+                }
+                assert!(sim.admit_fault(&Fault::Reboot(ip(A))).is_ok());
+                crate::sim::rng::set_sim_seed(seed);
+                sim.simulate_crash_for_process(ip(A), true);
+                latent += sim
+                    .take_storage_crash_reports()
+                    .iter()
+                    .filter(|report| report.path == "d/j")
+                    .flat_map(|report| &report.resolutions)
+                    .filter(|at| at.outcome == crate::CrashOutcome::LatentFault)
+                    .count();
+                let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+                if b_lost {
+                    assert!(
+                        !marks.damaged.contains("s"),
+                        "seed {seed}: A's whole copy is lost with record 2 lost on B: {marks:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                latent > 0,
+                !b_lost,
+                "b_lost {b_lost}: the latent fault strikes only where the rule affords the copy"
             );
         }
     }
