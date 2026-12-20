@@ -622,14 +622,16 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
 
     /// Edit every sampled network chaos profile: `tune` runs after Random or
     /// Swarm sampling and the buggify knobs, and before the
-    /// [`network_fault_mask`](Self::network_fault_mask). It draws nothing,
-    /// so the draw order, exploration recipes and replay do not change.
+    /// [`network_fault_mask`](Self::network_fault_mask). The runner draws
+    /// nothing for it; `tune` must not draw randomness either, so the draw
+    /// order, exploration recipes and replay do not change.
     /// Several calls run in call order. It runs only when
     /// [`Chaos::Network`](crate::Chaos::Network) is enabled.
     ///
     /// Use it to reach a part of the fault space no profile samples, or to
     /// fit a range to the system: partitions longer than its timeouts,
-    /// for example.
+    /// for example. A tune that sets a rate also overrides the swarm coin
+    /// of that family; only a mask removes a family after it.
     ///
     /// # Example
     ///
@@ -655,7 +657,8 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// Edit every sampled storage profile, the storage twin of
     /// [`tune_network_chaos`](Self::tune_network_chaos): after sampling and
     /// the buggify knobs, before the
-    /// [`storage_fault_mask`](Self::storage_fault_mask), drawing nothing. It
+    /// [`storage_fault_mask`](Self::storage_fault_mask); `tune` must not draw
+    /// randomness. It
     /// runs only when [`Chaos::Storage`](crate::Chaos::Storage) is enabled.
     /// No profile samples shorn writes or barrier violations: this is how a
     /// campaign turns them on.

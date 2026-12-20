@@ -28,7 +28,7 @@
 //!
 //! | Partition Type | Config/Method | Default | Real-World Scenario |
 //! |----------------|---------------|---------|---------------------|
-//! | Random partition | `partition_rate` + `partition_duration` | 0/s, 200ms-2s (per seed: 0.2-3 s, or 5-30 s on one seed in four) | Split-brain, quorum loss, stale leader, leader election |
+//! | Random partition | `partition_rate` + `partition_duration` | 0/s, 200ms-2s (per seed: 0.1-3 s, or 5-30 s on one seed in four) | Split-brain, quorum loss, stale leader, leader election |
 //! | Directed pair | `partition_pair()` | Manual | One-way loss between two nodes |
 //! | Pair restore | `restore_partition()` | Manual | Heals both directed pair entries |
 //! | Send-only block | `partition_send_from()` | Manual | Asymmetric network failures |
@@ -639,7 +639,7 @@ impl ChaosConfiguration {
             // One seed in four draws long partitions of 5 to 30 s, longer than
             // the call timeouts of a typical system: a stale leader keeps
             // running with its memory, and the bytes held in flight arrive
-            // late at heal. The other seeds keep cuts of 0.2 to 3 s. Both
+            // late at heal. The other seeds keep cuts of 0.1 to 3 s. Both
             // arms draw the floor and the width, so the draw count is fixed.
             partition_duration: if sim_random_range(0..4) == 0 {
                 floor_and_width_micros(5_000_000..15_000_000, 1..15_000_000)
