@@ -378,6 +378,19 @@ impl StorageState {
             .collect()
     }
 
+    /// Whether `fault` on `ip`'s disk costs the whole copy of a shard whose
+    /// code repairs no damage (`shard!(.., repairs = false)`): that code
+    /// refuses its copy for good on what it read.
+    pub(crate) fn loses_unrepaired_copy(&self, ip: IpAddr, fault: &Hypothesis) -> bool {
+        let machine = self.machine_shards(ip);
+        if machine.is_empty() || fault.is_empty() {
+            return false;
+        }
+        let (price, _) = self.price(ip, fault);
+        let (whole, _) = costs(&price, &machine, &|shard| self.repairs_of(shard));
+        whole.iter().any(|shard| !self.repairs_of(shard))
+    }
+
     /// Whether the code of `shard` repairs damage in its copies
     /// (`shard!(.., repairs = false)` says it does not).
     fn repairs_of(&self, shard: &str) -> bool {
@@ -1373,6 +1386,90 @@ mod tests {
             .expect("corrupt");
         sim.refresh_shard_copies(None);
         assert!(book.knows_damaged(ip(A), "s"), "both twins are gone");
+    }
+
+    /// On A: a store with one record of `s` and no shard (record 1 in
+    /// `d/data`, which also holds 4 KiB no record names, so a read can be
+    /// served from elsewhere), claimed for `s`; B and C hold record 1 too.
+    /// Then A reads record 1 while every read is misdirected, and the
+    /// disks are read back.
+    fn misdirected_read_of_a_record(repairs: Option<bool>) -> (SimWorld, ShardBook) {
+        let (mut sim, book) = world();
+        book.declare(
+            Some(ip(A)),
+            Duration::ZERO,
+            Declaration {
+                name: "s".to_string(),
+                keep: None,
+                members: Some(replicas([A, B, C])),
+                next: None,
+                site: "test",
+                repairs,
+            },
+        );
+        let provider = sim.storage_provider(ip(A));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            provider.create_dir_all("d").await.expect("mkdir");
+            let data = provider
+                .open("d/data", OpenOptions::create_write())
+                .await
+                .expect("open");
+            moonpool_buggify::record!("", 1, [("d/data", 0..512)]);
+            data.write_at(0, &[7; 512]).await.expect("write");
+            data.write_at(512, &[9; 4096]).await.expect("write");
+            data.sync_all().await.expect("sync");
+            provider.sync_dir("d").await.expect("sync dir");
+        }));
+        sim.inner.write().storage.claim_file(ip(A), "s", "d/data");
+        write_record(&mut sim, B, "d/f", Some(1), true);
+        write_record(&mut sim, C, "d/f", Some(1), true);
+        sim.refresh_shard_copies(None);
+        assert!(!book.knows_damaged(ip(A), "s"), "A's copy reads");
+        sim.set_storage_config(StorageConfiguration {
+            misdirect_read_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        });
+        let provider = sim.storage_provider(ip(A));
+        let read = crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let data = provider
+                .open("d/data", OpenOptions::read_only())
+                .await
+                .expect("open");
+            let mut bytes = vec![0; 512];
+            data.read_at(0, &mut bytes).await.expect("read");
+            bytes
+        }));
+        assert_ne!(read, vec![7; 512], "the read was served from elsewhere");
+        sim.refresh_shard_copies(None);
+        (sim, book)
+    }
+
+    /// A store that repairs nothing (paros's matchmaker store) refuses its
+    /// copy for good once a record does not read, also when the read was
+    /// only misdirected and the disk still holds the record. The engine
+    /// counts that copy lost, so the next fault cannot take another copy
+    /// the rule needs. (paros journal-sim, rot seed 632500980819880936: a
+    /// misdirected read made spare matchmaker 9 refuse its store, the
+    /// engine still counted its copy of the matchmaker pool, then wiped
+    /// matchmaker 5 and left the pool one copy short with no spare.)
+    #[test]
+    fn a_misdirected_read_costs_a_store_that_repairs_nothing_its_copy() {
+        let (sim, book) = misdirected_read_of_a_record(Some(false));
+        assert!(book.knows_damaged(ip(A), "s"), "A refuses its copy");
+        assert!(
+            is_rule(&book.check(&Fault::Wipe(ip(B)))),
+            "A's copy is lost: a wipe of B would leave C alone"
+        );
+        drop(sim);
+    }
+
+    /// A store that repairs damage reads the record again, or rewrites it
+    /// from its peers: a misdirected read leaves its copy whole.
+    #[test]
+    fn a_misdirected_read_leaves_a_store_that_repairs_its_copy() {
+        let (sim, book) = misdirected_read_of_a_record(None);
+        assert!(!book.knows_damaged(ip(A), "s"), "the disk holds the record");
+        drop(sim);
     }
 
     #[test]
