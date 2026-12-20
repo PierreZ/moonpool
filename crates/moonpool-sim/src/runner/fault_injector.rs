@@ -952,27 +952,34 @@ struct Pressure {
     edge: f64,
     /// How likely a round takes a quorum of one shard down by reboots.
     quorum: f64,
+    /// How likely a process round strikes its victim again just after it
+    /// restarts, while it replays its state or joins again.
+    recovering: f64,
 }
 
 impl Pressure {
     /// The chances a seed draws from: from no pressure to near the limit.
     const EDGE: [f64; 4] = [0.0, 0.3, 0.6, 0.9];
     const QUORUM: [f64; 4] = [0.0, 0.05, 0.15, 0.3];
+    const RECOVERING: [f64; 4] = [0.0, 0.1, 0.3, 0.6];
 
     /// Draw one seed's pressure.
     fn draw() -> Self {
         let edge = crate::sim::sim_random_range(0..Self::EDGE.len());
         let quorum = crate::sim::sim_random_range(0..Self::QUORUM.len());
+        let recovering = crate::sim::sim_random_range(0..Self::RECOVERING.len());
         assert_sometimes_each!(
             "attrition_pressure",
             [
                 ("edge", i64::try_from(edge).unwrap_or(i64::MAX)),
-                ("quorum", i64::try_from(quorum).unwrap_or(i64::MAX))
+                ("quorum", i64::try_from(quorum).unwrap_or(i64::MAX)),
+                ("recovering", i64::try_from(recovering).unwrap_or(i64::MAX))
             ]
         );
         Self {
             edge: Self::EDGE[edge],
             quorum: Self::QUORUM[quorum],
+            recovering: Self::RECOVERING[recovering],
         }
     }
 
@@ -1195,7 +1202,12 @@ impl AttritionInjector {
     }
 
     /// Reboot one allowed live process, chosen by the engine's weights.
-    fn inject_process(&self, ctx: &FaultContext, pressure: Pressure) -> SimulationResult<()> {
+    /// Returns the victim, if the round had one.
+    fn inject_process(
+        &self,
+        ctx: &FaultContext,
+        pressure: Pressure,
+    ) -> SimulationResult<Option<String>> {
         // Only a live process can be killed: drawing a dead one would schedule
         // a second restart for it.
         let live: Vec<String> = ctx
@@ -1205,7 +1217,7 @@ impl AttritionInjector {
             .collect();
         if live.is_empty() {
             assert_reachable!("attrition: no live victim");
-            return Ok(());
+            return Ok(None);
         }
         let at_edge = Pressure::roll(pressure.edge);
         let mut kind = self.choose_kind();
@@ -1216,7 +1228,7 @@ impl AttritionInjector {
         }
         let Some((ip, kind, aim)) = Self::choose_target(ctx, &live, kind, at_edge) else {
             assert_reachable!("attrition: the rule allows no reboot now");
-            return Ok(());
+            return Ok(None);
         };
         if aim.faulted {
             assert_reachable!("attrition: a fault piles up on a machine already faulted");
@@ -1228,6 +1240,38 @@ impl AttritionInjector {
             assert_reachable!("attrition: a fault leaves a shard no room");
         }
         Self::note_victim(ctx, &ip);
+        self.reboot(ctx, &ip, kind)?;
+        Ok(Some(ip))
+    }
+
+    /// Strike `victim` again a drawn 0 to 500 ms after it restarts: a crash
+    /// during recovery, while it replays its state or joins again. Waits
+    /// for the restart in steps of 10 ms; gives up when the chaos window
+    /// closes first. The fault engine judges the strike like any round, at
+    /// the strongest kind the rule allows there. Draws the delay first,
+    /// then the kind and the weights.
+    async fn strike_recovering(&self, ctx: &FaultContext, victim: &str) -> SimulationResult<()> {
+        let after = Duration::from_millis(
+            u64::try_from(crate::sim::sim_random_range(0..500)).expect("a delay is non-negative"),
+        );
+        while ctx.is_dead(victim) {
+            if ctx.chaos_shutdown().is_cancelled() {
+                return Ok(());
+            }
+            ctx.sleep(Duration::from_millis(10)).await?;
+        }
+        ctx.sleep(after).await?;
+        if ctx.chaos_shutdown().is_cancelled() || ctx.is_dead(victim) {
+            return Ok(());
+        }
+        let kind = self.choose_kind();
+        let Some((ip, kind, _)) = Self::choose_target(ctx, &[victim.to_string()], kind, false)
+        else {
+            assert_reachable!("attrition: the rule spares a process in its recovery");
+            return Ok(());
+        };
+        assert_reachable!("attrition: a fault strikes a process during its recovery");
+        tracing::info!(%ip, ?kind, ?after, "attrition: striking a process just after its restart");
         self.reboot(ctx, &ip, kind)
     }
 
@@ -1335,10 +1379,13 @@ impl FaultInjector for AttritionInjector {
             assert_reachable!("attrition: the never-reboot regime");
         }
         let pressure = *self.pressure.get_or_insert_with(Pressure::draw);
+        let interval = self.config.interval_ms.clone().unwrap_or(1000..5000);
+        // An empty range is one value.
+        let interval = interval.start..interval.end.max(interval.start + 1);
         while !ctx.chaos_shutdown().is_cancelled() {
-            // Random delay between reboot attempts (1-5 seconds).
+            // Random delay between reboot attempts.
             let delay = Duration::from_millis(
-                u64::try_from(crate::sim::sim_random_range(1000..5000))
+                u64::try_from(crate::sim::sim_random_range(interval.clone()))
                     .expect("delay_ms is non-negative"),
             );
             ctx.sleep(delay).await?;
@@ -1359,7 +1406,13 @@ impl FaultInjector for AttritionInjector {
                 continue;
             }
             match self.config.scope {
-                AttritionScope::PerProcess => self.inject_process(ctx, pressure)?,
+                AttritionScope::PerProcess => {
+                    if let Some(victim) = self.inject_process(ctx, pressure)?
+                        && Pressure::roll(pressure.recovering)
+                    {
+                        self.strike_recovering(ctx, &victim).await?;
+                    }
+                }
                 AttritionScope::PerMachine => {
                     let machines = ctx.machine_registry().all_machines();
                     self.inject_domain(ctx, DomainLevel::Machine, &machines)?;

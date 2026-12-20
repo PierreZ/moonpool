@@ -183,6 +183,7 @@ fn a_live_run_dropped_during_chaos_leaves_no_state_behind() {
                 prob_wipe: 0.0,
                 recovery_delay_ms: None,
                 grace_period_ms: None,
+                interval_ms: None,
                 scope: moonpool_sim::AttritionScope::PerProcess,
             },
             mode: moonpool_sim::ChaosMode::Random,

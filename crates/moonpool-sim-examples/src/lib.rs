@@ -38,6 +38,7 @@
 //!                 prob_wipe: 0.0,
 //!                 recovery_delay_ms: None,
 //!                 grace_period_ms: None,
+//!                 interval_ms: None,
 //!                 scope: AttritionScope::PerProcess,
 //!             },
 //!             mode: ChaosMode::Random,
