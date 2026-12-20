@@ -134,7 +134,7 @@ pub struct OutageLanded {
     pub at: Duration,
     /// The victims, in ascending IP order. A process already dead at the
     /// outage instant is not one: it comes back on its own schedule. Nor is
-    /// one the fault engine spared.
+    /// one the fault engine may not reboot at all.
     pub victims: Vec<String>,
     /// Each victim's time down, parallel to `victims`.
     pub down: Vec<Duration>,
@@ -211,8 +211,10 @@ impl FaultInjector for OutageInjector {
         });
 
         let at = ctx.time().now();
-        // The fault engine spares the victims whose crash the rule refuses:
-        // only the victims that fit go down, in IP order.
+        // The fault engine judges each victim in IP order: a crash the rule
+        // refuses becomes a kill that keeps the page cache, so the victim
+        // still goes down. Only a victim the engine may not reboot at all
+        // stays up.
         let mut landed = Vec::with_capacity(victims.len());
         for (ip, down) in victims.iter().zip(&down) {
             landed.push(ctx.crash_for_gated(&ip.to_string(), Duration::from_millis(*down))?);

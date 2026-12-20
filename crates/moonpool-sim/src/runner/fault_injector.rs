@@ -664,9 +664,12 @@ impl FaultContext {
         self.crash_for_gated(ip, down).map(|_| ())
     }
 
-    /// [`crash_for`](Self::crash_for), answering whether the crash was
-    /// scheduled: the fault engine spares a victim whose crash the rule
-    /// does not allow.
+    /// [`crash_for`](Self::crash_for), answering whether the process went
+    /// down. The fault engine judges the crash like an attrition reboot: a
+    /// crash the rule refuses becomes a kill that keeps the page cache, so
+    /// the process still goes down and its memory still empties. Only a
+    /// machine whose group takes no reboot, that the engine knows down, or
+    /// whose end of boot the rule refuses stays up.
     pub(crate) fn crash_for_gated(&self, ip: &str, down: Duration) -> SimulationResult<bool> {
         let ip_addr = parse_ip(ip)?;
         if self.retired(ip_addr) {
@@ -676,12 +679,13 @@ impl FaultContext {
             assert_reachable!("crash_for: target already dead, skipped");
             return Ok(false);
         }
-        if let Err(refusal) = self.sim.admit_fault(&Fault::Reboot(ip_addr)) {
+        let Some(kind) = self.admit_reboot(ip_addr, RebootKind::Crash) else {
             assert_reachable!("fault engine: a timed crash spares its victim");
-            tracing::debug!(%refusal, "timed crash refused");
             return Ok(false);
+        };
+        if kind == RebootKind::KillKeepCache {
+            assert_reachable!("fault engine: a timed crash keeps the page cache");
         }
-        let kind = RebootKind::Crash;
         self.mark_dead(ip_addr);
         self.sim.schedule_event(
             crate::sim::Event::ProcessForceKill {
@@ -692,7 +696,12 @@ impl FaultContext {
             },
             Duration::from_nanos(1),
         );
-        tracing::info!("Crashed process at IP {} (restart in {:?})", ip, down);
+        tracing::info!(
+            "Crashed process at IP {} as {:?} (restart in {:?})",
+            ip,
+            kind,
+            down
+        );
         Ok(true)
     }
 
