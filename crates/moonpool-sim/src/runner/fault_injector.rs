@@ -1244,24 +1244,37 @@ impl AttritionInjector {
         Ok(Some(ip))
     }
 
-    /// Strike `victim` again a drawn 0 to 500 ms after it restarts: a crash
-    /// during recovery, while it replays its state or joins again. Waits
-    /// for the restart in steps of 10 ms; gives up when the chaos window
-    /// closes first. The fault engine judges the strike like any round, at
+    /// Strike `victim` again a drawn 0 to 500 ms after it restarts (plus up
+    /// to 10 ms of polling): a crash during recovery, while it replays its
+    /// state or joins again. Waits for the restart in steps of 10 ms; gives
+    /// up when the chaos window closes first, when the victim leaves the
+    /// run, or when it stays down past this regime's longest grace and
+    /// recovery (another injector holds it down), so the regime never goes
+    /// quiet. The fault engine judges the strike like any round, at
     /// the strongest kind the rule allows there. Draws the delay first,
     /// then the kind and the weights.
     async fn strike_recovering(&self, ctx: &FaultContext, victim: &str) -> SimulationResult<()> {
         let after = Duration::from_millis(
             u64::try_from(crate::sim::sim_random_range(0..500)).expect("a delay is non-negative"),
         );
+        let (recovery, grace) = self.delay_ranges();
+        let longest = Duration::from_millis(
+            u64::try_from(recovery.end.saturating_add(grace.end)).unwrap_or(u64::MAX),
+        );
+        let gone = |ctx: &FaultContext| !ctx.process_ips().iter().any(|ip| ip == victim);
+        let since = ctx.time().now();
         while ctx.is_dead(victim) {
-            if ctx.chaos_shutdown().is_cancelled() {
+            if ctx.chaos_shutdown().is_cancelled() || gone(ctx) {
+                return Ok(());
+            }
+            if ctx.time().now().saturating_sub(since) > longest {
+                assert_reachable!("attrition: a victim stays down past its recovery");
                 return Ok(());
             }
             ctx.sleep(Duration::from_millis(10)).await?;
         }
         ctx.sleep(after).await?;
-        if ctx.chaos_shutdown().is_cancelled() || ctx.is_dead(victim) {
+        if ctx.chaos_shutdown().is_cancelled() || ctx.is_dead(victim) || gone(ctx) {
             return Ok(());
         }
         let kind = self.choose_kind();
@@ -1271,6 +1284,7 @@ impl AttritionInjector {
             return Ok(());
         };
         assert_reachable!("attrition: a fault strikes a process during its recovery");
+        Self::note_victim(ctx, &ip);
         tracing::info!(%ip, ?kind, ?after, "attrition: striking a process just after its restart");
         self.reboot(ctx, &ip, kind)
     }
