@@ -185,6 +185,77 @@ fn a_failed_writeback_lands_only_where_the_shard_can_lose_the_copy() {
     assert!(refused > 0, "the engine refused the failure");
 }
 
+/// Write and sync three whole copies of `s`, damage the second out of band
+/// when `damage_one`, then overwrite the first copy's synced bytes and sync
+/// them with every sync failing. Returns whether that sync failed, and the
+/// reboots the engine refused. A failed sync is an error the program may
+/// answer with a crash of its own, and the overwrite is not durable yet: the
+/// engine judges the crash the error may cause (moonpool #672).
+fn fail_a_dirty_copys_sync(damage_one: bool, directory: bool) -> (bool, u64) {
+    let nodes = ips(3);
+    let mut sim = SimWorld::new_with_seed(7);
+    sim.set_storage_config(StorageConfiguration::fast_local());
+    let shards = sim.install_shard_book(&nodes);
+    moonpool_sim::shard!(
+        "s",
+        keep = Keep::Majority,
+        members = nodes.iter().map(ToString::to_string)
+    );
+    for ip in &nodes {
+        write_copy(&mut sim, *ip, "registry");
+    }
+    if damage_one {
+        sim.corrupt_process_file_bytes(nodes[1], "registry", 0..SECTOR)
+            .expect("corrupt");
+    }
+    sim.set_process_storage_config(
+        nodes[0],
+        StorageConfiguration {
+            sync_failure_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        },
+    );
+    let failed = local_runtime().block_on(async {
+        run_as(&mut sim, nodes[0], move |provider| async move {
+            let file = provider
+                .open("registry", OpenOptions::read_write())
+                .await
+                .expect("open");
+            file.write_at(0, &vec![0xA5; SECTOR_SIZE])
+                .await
+                .expect("write");
+            if directory {
+                provider.sync_dir(".").await.is_err()
+            } else {
+                file.sync_all().await.is_err()
+            }
+        })
+        .await
+    });
+    let refused = shards.counts().refused_of(Kind::Reboot);
+    moonpool_sim::shard::clear_sink();
+    (failed, refused)
+}
+
+/// A failed sync and a failed directory sync land only where the crash
+/// they may cause keeps the shard within its rule.
+#[test]
+fn a_failed_sync_lands_only_where_its_crash_may() {
+    for directory in [false, true] {
+        let (failed, _) = fail_a_dirty_copys_sync(false, directory);
+        assert!(
+            failed,
+            "two other clean copies: the sync fails ({directory})"
+        );
+        let (failed, refused) = fail_a_dirty_copys_sync(true, directory);
+        assert!(
+            !failed,
+            "the last copy the shard needs: the sync succeeds ({directory})"
+        );
+        assert!(refused > 0, "the engine refused the crash ({directory})");
+    }
+}
+
 /// Write and sync three whole copies of `s` in a file whose directory
 /// entry is never synced, damage the second out of band when `damage_one`,
 /// then crash the first with every unsynced entry lost. Returns whether

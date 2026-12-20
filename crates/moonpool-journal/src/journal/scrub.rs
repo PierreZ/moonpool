@@ -33,7 +33,7 @@ use crate::pair::{self, DATA_COPY, HINT_COPY};
 use crate::recover::{
     Context, Files, Hints, Resolved, Slots, batch_size, encode_hints, hint_at, resolve,
 };
-use crate::runs::{Want, plan, read_run};
+use crate::runs::{Run, Want, plan, read_run};
 
 /// Where the scrub goes on: the next batch to check, and where it starts.
 #[derive(Clone, Copy, Debug)]
@@ -392,14 +392,38 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             return Ok(());
         }
         let first = pad_end - BLOCK_U64;
+        let in_block = |write: &Resolved| write.offset + write.ident.footprint() > first;
+        // One read covers every entry of the block and its padding: the
+        // block is written back from these bytes, so the entries in it are
+        // checked on these bytes too, never on an earlier read.
+        let start = writes
+            .iter()
+            .filter(|write| in_block(write))
+            .map(|write| write.offset)
+            .min()
+            .unwrap_or(first)
+            .min(first);
         let data = &self.pairs[&number].data;
-        let block = read_bytes(data, first, BLOCK).await?;
+        let run = Run::new(
+            start,
+            read_bytes(data, start, usize_of(pad_end - start)).await?,
+        );
+        let block = &run.bytes()[usize_of(first - start)..];
         let pad = usize_of(entries_end - first)..BLOCK;
         // An unreadable block holds an entry too: the entry check reports it.
-        if !block.unreadable().is_empty() || block[pad.clone()].iter().all(|byte| *byte == 0) {
+        if !run.bytes().unreadable().is_empty() || block[pad.clone()].iter().all(|byte| *byte == 0)
+        {
             return Ok(());
         }
-        let in_block = |write: &Resolved| write.offset + write.ident.footprint() > first;
+        // An entry of the block that this read does not hold intact (a
+        // misdirected read, or damage since the entry check): the block is
+        // not written from these bytes, and the next pass sees it again.
+        let read_intact = writes
+            .iter()
+            .all(|write| !in_block(write) || run.checked(&write.want(), self.tag).is_some());
+        if !read_intact {
+            return Ok(());
+        }
         // A torn rewrite of the block tears its entries: each must have a
         // sound hint record (and key copy) to come back from at the next
         // open. A hint the scrub just repaired reads sound at the next pass.

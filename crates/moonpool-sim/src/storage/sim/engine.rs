@@ -830,7 +830,12 @@ impl StorageEngine {
             return (Err(error), actions);
         }
         let probability = self.state.config_for(owner_ip).sync_failure_probability;
-        if probability > 0.0 && sim_random::<f64>() < probability && !self.state.immune(owner_ip) {
+        // As for a failed file sync: the engine judges the crash the error
+        // may cause, after the coin.
+        if probability > 0.0
+            && sim_random::<f64>() < probability
+            && self.state.crash_error_allowed(owner_ip)
+        {
             assert_reachable!("disk: directory sync failed");
             self.record(&directory, StorageFaultKind::SyncFailure, None);
             actions.fault(SimFaultEvent::StorageSyncFault {

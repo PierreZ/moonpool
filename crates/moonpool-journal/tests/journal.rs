@@ -2314,6 +2314,46 @@ fn an_open_leaves_the_hint_padding_of_a_tail_batch_with_a_damaged_entry() {
     });
 }
 
+/// The scrub writes the last block of a batch back from the bytes it read
+/// for it, so it checks the entries of the block on those bytes: a
+/// misdirected read of the block, after the entries read intact, must not
+/// write foreign bytes over a live entry.
+#[test]
+fn a_scrub_never_writes_back_a_padding_block_it_misread() {
+    runtime().block_on(async {
+        for seed in 0..64 {
+            let mut sim = sim(seed);
+            let journal = five(&mut sim).await;
+            let layout = journal.layout(3).expect("live");
+            flip(
+                &mut sim,
+                layout.entry.path.clone(),
+                layout.entry.bytes.end + 10,
+            )
+            .await;
+            let mut misreads = StorageConfiguration::fast_local();
+            misreads.misdirect_read_probability = 0.5;
+            sim.set_storage_config(misreads);
+            // A misread can make a scrub call refuse (two bad locations of
+            // one record): the scrub stops there, as a caller would.
+            let mut journal = journal;
+            loop {
+                let (back, found) = scrub(&mut sim, journal, 0).await;
+                journal = back;
+                if found.map_or(true, |found| found.pass_done) {
+                    break;
+                }
+            }
+            sim.set_storage_config(StorageConfiguration::fast_local());
+            drop(journal);
+            let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+            assert_eq!(recovery.corrupt, Vec::new(), "seed {seed}");
+            let (_, bytes) = read(&mut sim, journal, 3).await;
+            assert_eq!(bytes.expect("intact"), payload(3, 1, 100), "seed {seed}");
+        }
+    });
+}
+
 /// A torn rewrite of a data block tears its entries, so the scrub rewrites
 /// the padding of a block only once each entry in it has a sound hint
 /// record: here the next pass, after this one repaired the hint.

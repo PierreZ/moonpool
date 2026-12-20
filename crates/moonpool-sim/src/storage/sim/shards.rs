@@ -265,6 +265,33 @@ impl StorageState {
         )
     }
 
+    /// Whether the rule allows a disk error on `ip` that the program may
+    /// answer with a crash of its own (a failed write, sync or directory
+    /// sync): the error is judged at the price of that crash, a crash of
+    /// the machine with its dirty state now, and counted. When allowed, the
+    /// engine marks the crash paid ([`Engine::crash_paid`]), so the
+    /// self-crash that follows excuses nothing. An immune machine takes no
+    /// error.
+    ///
+    /// [`Engine::crash_paid`]: crate::engine::Engine::crash_paid
+    pub(crate) fn crash_error_allowed(&self, ip: IpAddr) -> bool {
+        if self.immune(ip) {
+            return false;
+        }
+        let Some(book) = &self.shards else {
+            return true;
+        };
+        let names = book.shards_of(ip);
+        self.refresh_shards(Some(&names));
+        let fault = Fault::Reboot(ip);
+        if book.judge(&fault).is_err() {
+            crate::assert_reachable!("fault engine: a disk error is refused for its crash");
+            return false;
+        }
+        book.crash_paid(ip);
+        true
+    }
+
     /// Whether the rule allows `fault` on `ip`'s disk. `count` counts the
     /// answer in the report: a judgement that decides a fault by itself
     /// counts; a check that only steers a draw does not.
@@ -1195,10 +1222,12 @@ mod tests {
             damage.damaged.is_empty(),
             "written again: the cache holds the write for a sync to flush: {damage:?}"
         );
+        // The failed writeback was judged with the crash the code may
+        // answer it with: until that crash lands or A restarts, no fault
+        // counts on A's copy, though A holds record 1 again.
         assert!(
-            sim.admit_fault(&Fault::Record(ip(B), "s".to_string(), 1))
-                .is_ok(),
-            "A holds record 1 again"
+            is_rule(&sim.admit_fault(&Fault::Record(ip(B), "s".to_string(), 1))),
+            "A's crash is paid: rot on B would rest on A"
         );
     }
 
@@ -1463,12 +1492,21 @@ mod tests {
         drop(sim);
     }
 
-    /// A store that repairs damage reads the record again, or rewrites it
-    /// from its peers: a misdirected read leaves its copy whole.
+    /// A store that repairs damage may hold the record it misread as lost
+    /// until it fetches it again (a journal node marks the slot faulty):
+    /// the record counts damaged until the code writes its bytes again,
+    /// and the rest of the copy stays whole. (paros journal-sim, top seed
+    /// 15501136959284372633: node 3 read its learned slot 0 from the wrong
+    /// offset, marked it faulty, and the engine read the disk clean.)
     #[test]
-    fn a_misdirected_read_leaves_a_store_that_repairs_its_copy() {
+    fn a_misdirected_read_costs_a_store_that_repairs_its_record() {
         let (sim, book) = misdirected_read_of_a_record(None);
-        assert!(!book.knows_damaged(ip(A), "s"), "the disk holds the record");
+        assert!(!book.knows_damaged(ip(A), "s"), "the copy can heal");
+        let damage = sim.record_damage(ip(A));
+        assert!(
+            damage.damaged.contains(&("s".to_string(), 1)),
+            "record 1 counts damaged: {damage:?}"
+        );
         drop(sim);
     }
 
