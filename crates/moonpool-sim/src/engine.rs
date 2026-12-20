@@ -469,7 +469,7 @@ impl Engine {
         next: Option<Vec<IpAddr>>,
     ) -> Result<(), NoRule> {
         self.version += 1;
-        let below_before = self.below_rule().iter().any(|(shard, ..)| shard == name);
+        let breached_before = self.breached_unexcused(name);
         let keep = match (keep, self.shards.get(name)) {
             (Some(keep), _) => keep,
             (None, Some(shard)) => shard.keep,
@@ -529,7 +529,10 @@ impl Engine {
         // A declaration that takes a set below its rule (it drops a copy
         // the others needed, or a rule that asks for more) is the code's
         // own doing, as a retire is: no fault the engine admits explains it.
-        if !below_before && self.below_rule().iter().any(|(shard, ..)| shard == name) {
+        // A shard below its rule already, with every breach excused, counts
+        // as within it: a call that drops the excused copies, or the copy
+        // they leaned on, makes a breach of its own.
+        if !breached_before && self.breached_unexcused(name) {
             // No copy acted: every copy that loses something now is the
             // declaration's to explain.
             let lost: Vec<IpAddr> = self.shards.get(name).map_or_else(Vec::new, |shard| {
@@ -1223,18 +1226,31 @@ impl Engine {
         self.self_caused = excused;
         below
             .into_iter()
-            .filter(|(name, next, _, _, needs)| {
-                let (Some(shard), Some(machines)) =
-                    (self.shards.get(name), self.self_caused.get(name))
-                else {
-                    return true;
-                };
-                shard
-                    .sets()
-                    .find(|(is_next, _)| is_next == next)
-                    .is_none_or(|(_, set)| self.kept_excusing(shard, set, machines) < *needs)
-            })
+            .filter(|(name, next, _, _, needs)| self.unexcused(name, *next, *needs))
             .collect()
+    }
+
+    /// Whether a set of the shard `name` is below its rule with the copies
+    /// excused now counted as kept: a breach that no act of the code
+    /// explains, as [`unexplained_breaches`](Self::unexplained_breaches)
+    /// judges it.
+    fn breached_unexcused(&self, name: &str) -> bool {
+        self.below_rule()
+            .iter()
+            .any(|(at, next, _, _, needs)| at == name && self.unexcused(name, *next, *needs))
+    }
+
+    /// Whether the set `next` of the shard `name` keeps fewer than `needs`
+    /// copies with the copies excused now counted as kept.
+    fn unexcused(&self, name: &str, next: bool, needs: usize) -> bool {
+        let (Some(shard), Some(machines)) = (self.shards.get(name), self.self_caused.get(name))
+        else {
+            return true;
+        };
+        shard
+            .sets()
+            .find(|(is_next, _)| *is_next == next)
+            .is_none_or(|(_, set)| self.kept_excusing(shard, set, machines) < needs)
     }
 
     /// Whether `ip`'s copy of `shard` is lost whole, or loses a record.
@@ -2123,6 +2139,38 @@ mod tests {
         e.set_dirty(ip(1), "s", false);
         assert!(e.check(&Fault::Damage(ip(1), "s".into())).is_err());
         assert!(e.check(&Fault::Reboot(ip(1))).is_ok());
+    }
+
+    /// The code lists six machines and only one holds the shard: the
+    /// copies the disks show empty are the code's own doing, excused as
+    /// far as the rule needs. A later call that drops the excused copies
+    /// and the one clean copy, and keeps three empty ones, makes a breach
+    /// of its own: no fault the engine admits explains it. (paros
+    /// journal-sim, PR #1858's node pool, tornwrite seed
+    /// 16064743938473689722: the call came while the shard was below its
+    /// rule with every breach excused, and the engine read that as a
+    /// breach that the call did not make.)
+    #[test]
+    fn a_call_that_breaks_an_excused_shard_is_the_codes_own() {
+        let mut e = engine(6);
+        let all = [ip(1), ip(2), ip(3), ip(4), ip(5), ip(6)];
+        e.declare("s", Some(Keep::AtLeast(3)), all, None)
+            .expect("rule given");
+        e.keyed(ip(5), "s");
+        for at in [1, 2, 3, 4, 6] {
+            e.unkeyed(ip(at), "s");
+        }
+        assert!(!e.below_rule().is_empty(), "one clean copy of six");
+        assert!(
+            e.unexplained_breaches().is_empty(),
+            "the code listed copies that hold nothing"
+        );
+        e.declare("s", None, [ip(1), ip(2), ip(3)], None)
+            .expect("rule kept");
+        assert!(
+            e.unexplained_breaches().is_empty(),
+            "the call dropped the copies the shard leaned on"
+        );
     }
 
     #[test]
