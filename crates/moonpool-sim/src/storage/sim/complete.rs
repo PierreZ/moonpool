@@ -108,8 +108,13 @@ impl StorageEngine {
             self.record(&path, StorageFaultKind::ReadCorruption, Some(sectors));
         }
 
-        let read_offset =
-            self.misdirect_read((owner_ip, &path), &config, pending.offset, len, file_size);
+        let read_offset = self.misdirect_read(
+            (pending.file_id, owner_ip, &path),
+            &config,
+            pending.offset,
+            len,
+            file_size,
+        );
         let misdirected = read_offset != pending.offset;
 
         let mut data = vec![0; len];
@@ -143,9 +148,18 @@ impl StorageEngine {
     /// The draw is gated by the configured rate alone, so the weights only
     /// grant immunity, as for a misdirected write: an immune sector is
     /// neither read from elsewhere nor served to another read.
+    ///
+    /// The engine judges the read as damage of the bytes asked for, and
+    /// counts the verdict: nothing else judges this fault. The disk keeps
+    /// its bytes, so a store that repairs damage reads them again or
+    /// rewrites them. A store that repairs nothing
+    /// (`shard!(.., repairs = false)`) refuses its copy for good on what
+    /// it read: when the read costs such a copy, the bytes asked for stay
+    /// marked damaged until the code writes them again, so the engine keeps
+    /// counting the copy lost.
     fn misdirect_read(
         &mut self,
-        (owner_ip, path): (IpAddr, &str),
+        (file_id, owner_ip, path): (FileId, IpAddr, &str),
         config: &StorageConfiguration,
         offset: u64,
         len: usize,
@@ -161,15 +175,21 @@ impl StorageEngine {
                 .state
                 .weight_range(owner_ip, path, sector_range(served, len))
                 <= 0.0
-            || !self.state.fault_allowed(
-                owner_ip,
-                &Hypothesis::damage(path, offset..offset + len as u64),
-                false,
-            )
         {
             return offset;
         }
+        let asked = offset..offset + len as u64;
+        let fault = Hypothesis::damage(path, asked.clone());
+        if !self.state.fault_allowed(owner_ip, &fault, true) {
+            return offset;
+        }
         assert_reachable!("disk fault: read served from the wrong offset");
+        if self.state.loses_unrepaired_copy(owner_ip, &fault)
+            && let Some(file) = self.state.files.get_mut(&file_id)
+        {
+            file.image.mark_damaged_bytes(asked);
+            assert_reachable!("disk fault: a misdirected read cost a copy that repairs nothing");
+        }
         self.record(
             path,
             StorageFaultKind::MisdirectedRead,
