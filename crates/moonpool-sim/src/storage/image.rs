@@ -738,47 +738,40 @@ impl FileImage {
         barrier_violation_armed: bool,
         weight: &dyn Fn(u64) -> f64,
     ) -> FileCrashReport {
+        self.crash_with(path, config, (barrier_violation_armed, true), weight)
+    }
+
+    /// [`crash`](Self::crash), where `fresh_latent` says whether a latent
+    /// fault may strike a sector that held nothing durable (a write over
+    /// durable zeros with no key): when it may not, such a sector that
+    /// draws a latent fault loses its bytes instead. The fault engine
+    /// judges that latent fault apart, since the crash's price leaves the
+    /// sectors that held nothing out.
+    pub(crate) fn crash_with(
+        &mut self,
+        path: &str,
+        config: &StorageConfiguration,
+        (barrier_violation_armed, fresh_latent): (bool, bool),
+        weight: &dyn Fn(u64) -> f64,
+    ) -> FileCrashReport {
         let mut report = FileCrashReport {
             path: path.to_string(),
             ..FileCrashReport::default()
         };
 
-        // Where the bytes a sync made durable end: past it, a crash leaves a
-        // torn tail, never damage to durable bytes.
+        // Where the bytes a sync made durable end, and the sectors whose
+        // durable version a tear can lose: past the durable end, or over
+        // durable zeros with no key, a crash leaves a torn write that was
+        // never durable, never damage to durable bytes.
         let durable_end = self.committed.len() as u64;
+        let held: Vec<u64> = self
+            .dirty_sectors()
+            .into_iter()
+            .filter(|sector| self.holds_durable(*sector))
+            .collect();
         // The unsynced length change resolves first: the new length either
         // survives or the file reverts to its last durable length.
-        if self.visible.len() != self.committed.len() {
-            if sim_random::<f64>() < config.length_survives_crash_probability {
-                assert_reachable!("disk crash: an unsynced length change survived");
-                let old_len = self.committed.len();
-                self.committed.resize(self.visible.len(), 0);
-                self.durable_keys.truncate(self.committed.len() as u64);
-                // Everything the file gained reads the fill pattern, the rest
-                // of a partial tail sector included: the durable image must not
-                // invent zeros where the visible one holds garbage.
-                fill_extension(&mut self.committed, old_len, self.fill);
-            } else if let Some(partial) = self.partial_growth_length() {
-                // Writeback reached part of an unsynced growth: the file
-                // comes back at a sector boundary between the two lengths.
-                assert_reachable!("disk crash: an unsynced growth survived in part");
-                let old_len = self.committed.len();
-                self.committed.resize(partial, 0);
-                fill_extension(&mut self.committed, old_len, self.fill);
-                self.durable_keys.truncate(partial as u64);
-                self.visible.truncate(partial);
-                self.keys.truncate(partial as u64);
-                self.resize_bitsets(self.sectors());
-                report.length_reverted = true;
-            } else {
-                assert_reachable!("disk crash: an unsynced length change reverted");
-                let durable = self.committed.len();
-                self.visible.truncate(durable);
-                self.keys.truncate(durable as u64);
-                self.resize_bitsets(self.sectors());
-                report.length_reverted = true;
-            }
-        }
+        self.resolve_length(config, &mut report);
 
         let dirty = self.dirty_sectors();
         let lied: Vec<u64> = dirty
@@ -821,14 +814,27 @@ impl FileImage {
                 } else {
                     outcome
                 };
+                let start = sector * SECTOR_SIZE as u64;
+                let durable = held.binary_search(&sector).is_ok();
+                // A latent fault leaves the sector unreadable, which costs
+                // a copy even where it held nothing; the engine judged it
+                // apart (`fresh_latent`).
+                let fresh = !durable && start < durable_end;
+                let outcome = if outcome == CrashOutcome::LatentFault && fresh && !fresh_latent {
+                    assert_reachable!("disk crash: a refused latent fault lost a fresh write");
+                    CrashOutcome::Lost
+                } else {
+                    outcome
+                };
                 let outcome = self.apply_outcome(sector, outcome, cut);
                 if outcome == CrashOutcome::KeptOld {
                     self.roll_back_marks(sector, weight);
                 }
-                let start = sector * SECTOR_SIZE as u64;
-                if start >= durable_end && outcome != CrashOutcome::KeptNew {
+                let torn_tail =
+                    start >= durable_end || (fresh && outcome != CrashOutcome::LatentFault);
+                if torn_tail && outcome != CrashOutcome::KeptNew {
                     // No durable byte was there to damage: what the crash
-                    // leaves is a torn tail, with no key of the write it
+                    // leaves is a torn write, with no key of the write it
                     // lost (a read may still meet a latent fault there). A
                     // sector kept new keeps its marks: an earlier fault on
                     // it stays visible.
@@ -842,6 +848,7 @@ impl FileImage {
                     outcome,
                     // A run's sector that kept its write is no rollback.
                     correlated: in_window && outcome != CrashOutcome::KeptNew,
+                    held: durable || (fresh && outcome == CrashOutcome::LatentFault),
                 });
             }
             if correlated_fired {
@@ -1347,6 +1354,60 @@ impl FileImage {
         for sector in 0..len.div_ceil(SECTOR_SIZE as u64) {
             self.allocated.set(as_index(sector));
         }
+    }
+
+    /// Resolve an unsynced length change at a crash: the new length
+    /// survives, survives in part, or the file reverts to its last durable
+    /// length.
+    fn resolve_length(&mut self, config: &StorageConfiguration, report: &mut FileCrashReport) {
+        if self.visible.len() != self.committed.len() {
+            if sim_random::<f64>() < config.length_survives_crash_probability {
+                assert_reachable!("disk crash: an unsynced length change survived");
+                let old_len = self.committed.len();
+                self.committed.resize(self.visible.len(), 0);
+                self.durable_keys.truncate(self.committed.len() as u64);
+                // Everything the file gained reads the fill pattern, the rest
+                // of a partial tail sector included: the durable image must not
+                // invent zeros where the visible one holds garbage.
+                fill_extension(&mut self.committed, old_len, self.fill);
+            } else if let Some(partial) = self.partial_growth_length() {
+                // Writeback reached part of an unsynced growth: the file
+                // comes back at a sector boundary between the two lengths.
+                assert_reachable!("disk crash: an unsynced growth survived in part");
+                let old_len = self.committed.len();
+                self.committed.resize(partial, 0);
+                fill_extension(&mut self.committed, old_len, self.fill);
+                self.durable_keys.truncate(partial as u64);
+                self.visible.truncate(partial);
+                self.keys.truncate(partial as u64);
+                self.resize_bitsets(self.sectors());
+                report.length_reverted = true;
+            } else {
+                assert_reachable!("disk crash: an unsynced length change reverted");
+                let durable = self.committed.len();
+                self.visible.truncate(durable);
+                self.keys.truncate(durable as u64);
+                self.resize_bitsets(self.sectors());
+                report.length_reverted = true;
+            }
+        }
+    }
+
+    /// Whether `sector` holds something durable that a torn write over it
+    /// can lose: durable bytes that are not all zeros, a durable key, or a
+    /// durable fault mark. A sector past the durable end holds nothing.
+    pub(crate) fn holds_durable(&self, sector: u64) -> bool {
+        let bytes = self.committed_bounds(sector);
+        if bytes.is_empty() {
+            return false;
+        }
+        let index = as_index(sector);
+        let keyed = (bytes.start as u64)..(bytes.end as u64);
+        self.committed[bytes].iter().any(|byte| *byte != 0)
+            || self.durable_keys.overlapping(keyed).next().is_some()
+            || self.durable_damaged.is_set(index)
+            || self.durable_unreadable.is_set(index)
+            || self.durable_faults.is_set(index)
     }
 
     /// Whether the unsynced write on `sector` left it as it was: the whole

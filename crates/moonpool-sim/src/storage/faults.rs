@@ -97,6 +97,12 @@ pub struct SectorResolution {
     pub outcome: CrashOutcome,
     /// Whether the sector was part of a correlated rollback run.
     pub correlated: bool,
+    /// Whether the crash damaged something durable there: the sector lies
+    /// below the file's durable end and held durable bytes that are not
+    /// zeros with no key and no fault mark, or the crash left it with a
+    /// latent fault. A tear of a sector that held nothing loses only a
+    /// write that was never durable.
+    pub held: bool,
 }
 
 /// What one crash did to one file.
