@@ -396,8 +396,19 @@ empties those copies until a journal is created there again, and damage
 with no key in its directory costs each of them. `JournalConfig::families`
 names prefixes instead (`record::claim_family`): the store counts for every
 shard whose name starts with one, also a shard declared later, such as a
-booking per caller. Outside a simulation nothing is declared and the
-arguments are never built.
+booking per caller.
+
+A journal that names no shard but claims copies declares each put's entry
+as a record with no shard, which counts for every shard claimed in its
+directory. It also declares each twin that the open reads either copy of
+as one record with no shard: the meta file's two copies (identifier
+`u64::MAX - 1`) and the two copies of each file pair's header, block 0 of
+the data file and of the hint file (identifier `u64::MAX - 1 - n` for pair
+`n`), declared when the pair is created and when a scrub rewrites a copy.
+A store that repairs nothing (`shard!(.., repairs = false)`) reads around
+damage with no key, so only these records tell the simulator that damage
+on both copies of a twin loses the store. Outside a simulation nothing is
+declared and the arguments are never built.
 
 ## Testing It Under Chaos::Storage
 

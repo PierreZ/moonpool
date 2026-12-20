@@ -68,7 +68,9 @@ pub struct JournalConfig {
     /// journal costs the whole copy, or, for a journal that claims copies
     /// ([`claims`](Self::claims), [`families`](Self::families)), each put's
     /// entry is declared as a record with no shard, which counts for each
-    /// shard claimed. Inert outside a simulation.
+    /// shard claimed, as are the meta file's two copies and the two
+    /// copies of each file pair's header (one record each). Inert outside
+    /// a simulation.
     pub shard: Option<String>,
     /// More shards the journal is one whole copy of, with no record
     /// declared: a store that two shards count, such as a member of a set
@@ -109,9 +111,10 @@ impl JournalConfig {
 
     /// Whether the journal declares its records with no shard: it names
     /// none and claims copies ([`claims`](Self::claims),
-    /// [`families`](Self::families)). It then declares each put's entry
-    /// and its meta file's two copies, so the simulator knows which damage
-    /// it reads around.
+    /// [`families`](Self::families)). It then declares each put's entry,
+    /// its meta file's two copies and each file pair's two header copies,
+    /// so the simulator knows which damage it reads around and which damage
+    /// it refuses on.
     pub(crate) fn declares_unnamed(&self) -> bool {
         self.shard.is_none() && (!self.claims.is_empty() || !self.families.is_empty())
     }
@@ -984,7 +987,13 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// failure the next open deletes the half-made pair (a crashed
     /// creation).
     async fn start_pair(&mut self, header: &FileHeader) -> std::io::Result<()> {
-        let pair = pair::create(&self.provider, &self.dir, header, self.config.direct_io).await?;
+        let pair = pair::create(
+            &self.provider,
+            &self.dir,
+            header,
+            (self.config.direct_io, self.config.declares_unnamed()),
+        )
+        .await?;
         self.pairs.insert(header.number, pair);
         self.data_end = BLOCK_U64;
         self.hint_end = BLOCK_U64;

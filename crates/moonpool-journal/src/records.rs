@@ -8,8 +8,9 @@
 //! batch's key area in the hint file, and its entry in the data file.
 //! Damage to one entry then costs that key on that machine, not the whole
 //! copy. Everything else the
-//! journal writes (file headers, the meta file, the zeros of a grow, clear
-//! records) has no key, and damage there costs the whole copy.
+//! journal of a named shard writes (file headers, the meta file, the zeros
+//! of a grow, clear records) has no key, and damage there costs the whole
+//! copy.
 //!
 //! The padding of a batch (the rest of its last hint block and of its
 //! last data block) belongs to the last write when that write is a put,
@@ -28,7 +29,12 @@
 //! hint has no key, and damage to it costs the whole copy.
 //!
 //! A journal that names no shard but claims copies declares each put's
-//! entry alone, as a record with no shard ([`declare_entries`]).
+//! entry alone, as a record with no shard ([`declare_entries`]), and each
+//! twin it reads either copy of as one record with no shard: the meta
+//! file's two copies (`meta::declare`) and the two copies of a file pair's
+//! header (`pair::declare_header`). A store that repairs nothing reads
+//! around damage with no key, so only such a record tells the simulator
+//! that damage on both copies loses the store.
 //!
 //! Outside a simulation, and when the journal names no shard and claims
 //! nothing, nothing is declared and the arguments are not evaluated.
