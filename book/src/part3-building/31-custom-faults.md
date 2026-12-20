@@ -84,7 +84,7 @@ A fault factory requires `chaos_duration`. `run()` returns `SimulationError::Inv
 | `corrupt_bytes(ip, path, range)` | Mutate exactly those bytes, durably, on that process's disk alone, if the fault engine allows it. |
 | `fail_file_with_eio(ip, path, sectors, target)`, `clear_file_eio(ip, path, target)` | EIO on reads, writes or both, for a sector range of one file. |
 
-The storage methods are covered in [Shards and the Fault Engine](33-aimed-faults.md). The reboot methods follow the rules in [Attrition](09-attrition.md): a process counts as dead from the decision, a dead process is skipped, and a kill lands one scheduler tick after the call. A scripted fault asks the fault engine as a built-in one does. A refused wipe becomes a crash, a refused crash keeps the page cache, a refused `crash` (hold-down) becomes a restart in place, and a refused `crash_for` crashes nothing.
+The storage methods are covered in [Shards and the Fault Engine](33-aimed-faults.md). The reboot methods follow the rules in [Attrition](09-attrition.md): a process counts as dead from the decision, a dead process is skipped, and a kill lands one scheduler tick after the call. A scripted fault asks the fault engine as a built-in one does. A refused wipe becomes a crash, a refused crash keeps the page cache, a refused `crash` (hold-down) becomes a restart in place, and a refused `crash_for` keeps the page cache too.
 
 ## Scripted Lifecycle Faults
 

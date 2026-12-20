@@ -4,7 +4,7 @@
 
 ## The Whole Rack Goes Dark
 
-Attrition takes one process or one failure domain at a time, and that is the point: it models the steady drizzle of failures a healthy cluster rides through. A rack-wide power loss is a different fault. Every process of a group loses power **at the same instant**. Every memory is gone. What survives is exactly what the disks hold, and no peer can repair a copy from memory, because no peer is awake. Then the machines come back one by one, each on its own schedule, and one straggler takes much longer than the rest.
+Attrition takes one process or one failure domain at a time, and that is the point: it models the steady drizzle of failures a healthy cluster rides through. A rack-wide power loss is a different fault. Every process of a group loses power **at the same instant**. Every process memory is gone, and no peer can repair a copy from memory, because no peer is awake. What survives is what the disks hold, plus the page cache of a victim whose crash the fault engine refused (see below). Then the machines come back one by one, each on its own schedule, and one straggler takes much longer than the rest.
 
 FoundationDB's simulator models this as `killDataCenter` in `sim2.actor.cpp`: it kills every machine of a datacenter in one loop and lets each machine's own reboot delay bring it back. A quorum protocol that never faces it has never had its recovery path tested from cold disks alone.
 
@@ -68,15 +68,15 @@ if let Some(landed) = ctx.state().get::<OutageLanded>(OUTAGE_STATE_KEY) {
 }
 ```
 
-A custom injector that waits for that key can plan latent disk damage at the one moment no copy lives in memory anywhere. A process can read it after its own reboot to learn it came back from a group-wide cut.
+A custom injector that waits for that key can plan latent disk damage at the one moment no process of the group is awake to repair it. A process can read it after its own reboot to learn it came back from a group-wide cut.
 
 ## What the Fault Engine Spares
 
-An outage is not a license to lose data no design survives. Each victim's crash goes to the [fault engine](33-aimed-faults.md) before it lands, one victim after the other. The engine applies each admitted crash before it judges the next. A victim whose crash would leave a shard with fewer copies than its `Keep` needs stays up, and only the victims that fit go down. A victim whose group leaves out `Kind::Reboot` stays up too.
+An outage is not a license to lose data no design survives. Each victim's crash goes to the [fault engine](33-aimed-faults.md) before it lands, one victim after the other, and the engine applies each admitted crash before it judges the next. A crash that would leave a shard with fewer copies than its `Keep` needs becomes a kill that keeps the page cache, as an attrition reboot does: the victim still goes down at the instant and its memory still empties, but its unsynced writes survive, so no copy is lost. The outage keeps its promise that every memory of the group is gone at once.
 
-What can a crash cost? A process that goes down with a restart delay keeps its copies: a reboot is a pause. A crash costs a copy only when that copy holds bytes not synced yet, since the crash may tear them. So on a cold, synced cluster the whole group goes dark. With a commit in flight on every replica, the engine keeps enough of them up for each shard to keep its rule. `OutageLanded::victims` lists only the processes that went down.
+What can a crash cost? A process that goes down with a restart delay keeps its copies: a reboot is a pause. A crash costs a copy only when that copy holds bytes not synced yet, since the crash may tear them. So on a cold, synced cluster every victim crashes. With a commit in flight on every replica, enough of them keep their page cache for each shard to keep its rule.
 
-The engine draws nothing, so the delays drawn at the instant are the same whatever it spares. When the engine spares every victim, nothing lands and no `OutageLanded` is published. `crates/moonpool-sim/tests/outage.rs` shows that case: an outage over a group whose `.only(..)` leaves out reboots takes nobody down.
+A victim stays up only when its group leaves out `Kind::Reboot`, when the engine already knows it down, or when the end of its boot would abandon a declaration still being written whose bytes are damaged. `OutageLanded::victims` lists only the processes that went down. The engine draws nothing, so the delays drawn at the instant are the same whatever it spares. When every victim stays up, nothing lands and no `OutageLanded` is published. `crates/moonpool-sim/tests/outage.rs` shows both cases: an outage over a group whose `.only(..)` leaves out reboots takes nobody down, and an outage over a `Keep::All` group with unsynced writes on every copy still takes every victim down.
 
 ## Self-Crashes: A Process Chooses the Instant
 

@@ -4,16 +4,18 @@
 //! instant while the other group is untouched, each victim restarts after
 //! its own drawn delay with the straggler last (after the chaos window has
 //! closed), the dead set drains back to empty before the run ends, and the
-//! same seed replays the same kill and restart schedule.
+//! same seed replays the same kill and restart schedule. A victim whose
+//! crash the fault engine refuses still goes down, keeping its page cache.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_sim::{
-    Chaos, ChaosMode, FaultContext, FaultInjector, NetworkProvider, OUTAGE_STATE_KEY, Outage,
-    OutageLanded, Process, SimContext, SimulationBuilder, SimulationError, SimulationResult,
-    TcpListenerTrait, TimeProvider, Workload,
+    Chaos, ChaosMode, FaultContext, FaultInjector, GroupFaults, Keep, NetworkProvider,
+    OUTAGE_STATE_KEY, Outage, OutageLanded, Process, SimContext, SimulationBuilder,
+    SimulationError, SimulationResult, TcpListenerTrait, TimeProvider, Workload,
 };
 
 const CHAOS: Duration = Duration::from_secs(5);
@@ -327,5 +329,82 @@ fn an_outage_over_a_group_the_engine_may_not_reboot_takes_nobody_down() {
             5,
             "seed {seed}: every process booted once"
         );
+    }
+}
+
+/// Writes its copy and never syncs it: a crash would tear the unsynced
+/// bytes, so under `Keep::All` the fault engine refuses every crash. After
+/// a reboot it checks the write survived in the page cache.
+struct Dirty(Boots);
+
+#[async_trait]
+impl Process for Dirty {
+    fn name(&self) -> &'static str {
+        "acceptor"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        lock(&self.0).push((ctx.my_ip().to_string(), ctx.time().now()));
+        let file = ctx
+            .storage()
+            .open("data", OpenOptions::create_write())
+            .await?;
+        if lock(&self.0)
+            .iter()
+            .filter(|(ip, _)| ip == ctx.my_ip())
+            .count()
+            > 1
+        {
+            // Back from the outage: the unsynced write survived, so the kill
+            // kept the page cache.
+            let mut back = [0; 512];
+            file.read_at(0, &mut back).await?;
+            if back != [7; 512] {
+                return Err(SimulationError::InvalidState(format!(
+                    "{}: the unsynced write was lost",
+                    ctx.my_ip()
+                )));
+            }
+        }
+        file.write_at(0, &[7; 512]).await?;
+        ctx.shutdown().cancelled().await;
+        Ok(())
+    }
+}
+
+/// An outage over a group whose every crash the fault engine refuses:
+/// each victim still goes down at the one instant, as a kill that keeps
+/// the page cache, and comes back.
+#[test]
+fn an_outage_downs_a_victim_whose_crash_the_engine_refuses() {
+    for seed in [1, 2, 3] {
+        let boots: Boots = Arc::default();
+        let probe: Shared<Probe> = Arc::default();
+        let factory_probe = probe.clone();
+        let acceptor_boots = boots.clone();
+        let report = SimulationBuilder::new()
+            .processes(3, move || Box::new(Dirty(acceptor_boots.clone())))
+            .faults(GroupFaults::Static(Keep::All))
+            .processes(2, node("matchmaker", &boots))
+            .workload(Patience)
+            .enable_chaos([Chaos::Outage {
+                config: outage(),
+                mode: ChaosMode::Random,
+            }])
+            .fault_factory(move || Box::new(ProbeInjector(factory_probe.clone())))
+            .chaos_duration(CHAOS)
+            .set_iterations(1)
+            .set_debug_seeds(vec![seed])
+            .run()
+            .expect("simulation configuration is valid");
+        assert_eq!(report.failed_runs, 0, "seed {seed}: {report}");
+        let probe = lock(&probe).clone();
+        let landed = probe.landed.expect("the outage landed");
+        assert_eq!(landed.victims, ["10.0.1.1", "10.0.1.2", "10.0.1.3"]);
+        assert_eq!(probe.all_down_at_once, Some(true), "seed {seed}");
+        let boots = lock(&boots).clone();
+        for ip in &landed.victims {
+            assert_eq!(boots_of(&boots, ip).len(), 2, "seed {seed}: {ip} boots");
+        }
     }
 }

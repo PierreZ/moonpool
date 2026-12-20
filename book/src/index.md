@@ -69,7 +69,7 @@ This page is a map of the book. Each entry links to one chapter and says what it
 - [hint!: Naming Fault Sites](./part3-building/29-hints.md): the code names a moment, the simulator decides; the three checks; the journal example.
 - [Swarm Testing: Masks and Budgets](./part3-building/28-swarm-testing.md): fault masks, budgets, `swarm_operations`, one workload with many behaviours.
 - [Attrition: Process Reboots](./part3-building/09-attrition.md): reboot kinds, swarm regimes, what the fault engine refuses, failure domains.
-- [Correlated Outages and Self-Crashes](./part3-building/30-outages.md): `Chaos::Outage`, the victims the fault engine spares, `SimContext::crash_self`.
+- [Correlated Outages and Self-Crashes](./part3-building/30-outages.md): `Chaos::Outage`, what the fault engine judges, `SimContext::crash_self`.
 - [Network Faults](./part3-building/10-network-faults.md): the nine families, partitions, black holes, network masks.
 - [Storage Faults](./part3-building/11-storage-faults.md): storage layering, the barrier-bounded crash model, the lost-synced-write oracle.
 - [Shards and the Fault Engine](./part3-building/33-aimed-faults.md): one rule for every reboot, wipe and storage fault; `GroupFaults`, `.only`, `shard!` and `Keep`; fault focus, targeted injection.
