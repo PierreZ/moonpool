@@ -1748,6 +1748,39 @@ fn an_open_writes_back_rebuilt_hints_next_to_a_damaged_entry() {
     });
 }
 
+/// The open writes the tail's hint region again, and keeps the hint record
+/// of a damaged entry as it was: the journal still holds that key, damaged,
+/// until the caller writes it again. So the rewrite declares the damaged
+/// put's record again, hint record and entry, and the simulator counts the
+/// damage that the journal reports. A rewrite that left it out would strip
+/// the key from the hint record, and the simulator would hold no copy of
+/// the record at all.
+#[test]
+fn an_open_rewrite_keeps_a_damaged_entry_declared() {
+    runtime().block_on(async {
+        let mut sim = sim(76);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100), (3, 1, 100)]).await;
+        let ((hint, hint_at), _) = spots(&journal, 1);
+        let (entry, entry_at) = header_spot(&journal, 2);
+        let record = journal.layout(2).expect("live").record;
+        drop(journal);
+        sim.corrupt_process_file_bytes(ip(), &hint, hint_at..hint_at + 1)
+            .expect("damage the hint of 1");
+        sim.corrupt_process_file_bytes(ip(), &entry, entry_at..entry_at + 1)
+            .expect("damage the entry of 2");
+        let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert!(recovery.hints_rewritten, "{recovery:?}");
+        assert_eq!(recovery.corrupt, vec![(2, id_of(2))]);
+        let want = Some((SHARD.to_string(), 2));
+        for at in [record.bytes.start, record.bytes.end - 1] {
+            assert_eq!(key_at(&sim, &record.path, at), want, "hint of 2 at {at}");
+        }
+        assert_eq!(key_at(&sim, &entry, entry_at), want, "entry of 2");
+        drop(journal);
+    });
+}
+
 /// A crash can tear the rest of the last hint block of the tail batch while
 /// its hint records survive: no read checks those bytes. The open writes
 /// the tail's hint region again, so no byte the crash tore stays.
