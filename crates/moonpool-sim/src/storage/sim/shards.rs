@@ -276,12 +276,15 @@ impl StorageState {
     /// Whether the rule allows a disk error on `ip` that the program may
     /// answer with a crash of its own (a failed write, sync or directory
     /// sync): the error is judged at the price of that crash, a crash of
-    /// the machine with its dirty state now, and counted. When allowed, the
+    /// the machine over unsynced writes in every copy it holds (the code
+    /// writes until its crash lands, [`Engine::check_crash_error`]), and
+    /// counted. When allowed, the
     /// engine marks the crash paid ([`Engine::crash_paid`]), so the
     /// self-crash that follows excuses nothing. An immune machine takes no
     /// error.
     ///
     /// [`Engine::crash_paid`]: crate::engine::Engine::crash_paid
+    /// [`Engine::check_crash_error`]: crate::engine::Engine::check_crash_error
     pub(crate) fn crash_error_allowed(&self, ip: IpAddr) -> bool {
         if self.immune(ip) {
             return false;
@@ -291,8 +294,7 @@ impl StorageState {
         };
         let names = book.shards_of(ip);
         self.refresh_shards(Some(&names));
-        let fault = Fault::Reboot(ip);
-        if book.judge(&fault).is_err() {
+        if book.judge_crash_error(ip).is_err() {
             crate::assert_reachable!("fault engine: a disk error is refused for its crash");
             return false;
         }

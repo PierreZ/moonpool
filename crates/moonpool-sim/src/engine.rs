@@ -878,6 +878,26 @@ impl Engine {
         self.check_with(fault, &self.exposure(fault.machine()))
     }
 
+    /// Whether the rule allows a disk error on `ip` that the code may
+    /// answer with a crash of its own: a [`Fault::Reboot`] judged with every
+    /// copy on `ip` dirty. The code keeps running between the error and its
+    /// crash, and the writes it makes then are torn by that crash, so the
+    /// price is that of a crash over unsynced writes, whatever the disk
+    /// shows now.
+    ///
+    /// # Errors
+    ///
+    /// The [`Refusal`] of [`check`](Self::check).
+    pub fn check_crash_error(&self, ip: IpAddr) -> Result<(), Refusal> {
+        let mut what_if = self.clone();
+        for shard in what_if.shards.values_mut() {
+            if shard.holds(ip) {
+                shard.copies.entry(ip).or_default().dirty = true;
+            }
+        }
+        what_if.check(&Fault::Reboot(ip))
+    }
+
     fn check_with(&self, fault: &Fault, exposure: &[Exposure<'_>]) -> Result<(), Refusal> {
         let ip = fault.machine();
         if !self.allows_kind(ip, fault.kind()) {
@@ -2264,6 +2284,25 @@ mod tests {
         };
         assert!(after(true).is_empty(), "the code's own crash");
         assert!(!after(false).is_empty(), "a write the caller let through");
+    }
+
+    /// A disk error the code answers with a crash is priced as a crash
+    /// over unsynced writes: the code writes until the kill lands. A clean
+    /// reboot of the same machine is a pause.
+    #[test]
+    fn a_disk_error_is_priced_as_a_crash_over_unsynced_writes() {
+        let mut e = engine(3);
+        e.declare("all", Some(Keep::All), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        assert!(e.check(&Fault::Reboot(ip(3))).is_ok(), "a clean reboot");
+        assert!(
+            matches!(e.check_crash_error(ip(3)), Err(Refusal::Rule { .. })),
+            "the crash may tear the copy, and the rule needs every copy"
+        );
+        let mut m = engine(3);
+        m.declare("most", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        assert!(m.check_crash_error(ip(3)).is_ok(), "two copies stay");
     }
 
     #[test]
