@@ -531,7 +531,9 @@ impl Engine {
         // own doing, as a retire is: no fault the engine admits explains it.
         // A shard below its rule already, with every breach excused, counts
         // as within it: a call that drops the excused copies, or the copy
-        // they leaned on, makes a breach of its own.
+        // they leaned on, makes a breach of its own. The judgement is per
+        // shard: a breach no act explains in one set before the call (a
+        // move's `next`) keeps the call from excusing a breach in another.
         if !breached_before && self.breached_unexcused(name) {
             // No copy acted: every copy that loses something now is the
             // declaration's to explain.
@@ -2145,11 +2147,7 @@ mod tests {
     /// copies the disks show empty are the code's own doing, excused as
     /// far as the rule needs. A later call that drops the excused copies
     /// and the one clean copy, and keeps three empty ones, makes a breach
-    /// of its own: no fault the engine admits explains it. (paros
-    /// journal-sim, PR #1858's node pool, tornwrite seed
-    /// 16064743938473689722: the call came while the shard was below its
-    /// rule with every breach excused, and the engine read that as a
-    /// breach that the call did not make.)
+    /// of its own: no fault the engine admits explains it.
     #[test]
     fn a_call_that_breaks_an_excused_shard_is_the_codes_own() {
         let mut e = engine(6);
@@ -2170,6 +2168,36 @@ mod tests {
         assert!(
             e.unexplained_breaches().is_empty(),
             "the call dropped the copies the shard leaned on"
+        );
+    }
+
+    /// The same call, made before any step check prunes the excuses, is
+    /// still the code's own. A breach no act of the code explains before
+    /// the call stays one after it: the call excuses nothing.
+    #[test]
+    fn a_call_excuses_nothing_on_a_shard_already_broken() {
+        let six = |unjudged: bool| {
+            let mut e = engine(6);
+            let all = [ip(1), ip(2), ip(3), ip(4), ip(5), ip(6)];
+            e.declare("s", Some(Keep::AtLeast(3)), all, None)
+                .expect("rule given");
+            e.keyed(ip(5), "s");
+            for at in [1, 2, 3, 4, 6] {
+                e.unkeyed(ip(at), "s");
+            }
+            if unjudged {
+                // The clean copy is lost to damage nobody judged.
+                e.repaired(ip(5), "s");
+                e.damaged(ip(5), "s");
+            }
+            e.declare("s", None, [ip(1), ip(2), ip(3)], None)
+                .expect("rule kept");
+            e.unexplained_breaches()
+        };
+        assert!(six(false).is_empty(), "the call's own breach");
+        assert!(
+            !six(true).is_empty(),
+            "the damage of the clean copy stays unexplained"
         );
     }
 
