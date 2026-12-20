@@ -333,7 +333,8 @@ fn an_outage_over_a_group_the_engine_may_not_reboot_takes_nobody_down() {
 }
 
 /// Writes its copy and never syncs it: a crash would tear the unsynced
-/// bytes, so under `Keep::All` the fault engine refuses every crash.
+/// bytes, so under `Keep::All` the fault engine refuses every crash. After
+/// a reboot it checks the write survived in the page cache.
 struct Dirty(Boots);
 
 #[async_trait]
@@ -348,6 +349,23 @@ impl Process for Dirty {
             .storage()
             .open("data", OpenOptions::create_write())
             .await?;
+        if lock(&self.0)
+            .iter()
+            .filter(|(ip, _)| ip == ctx.my_ip())
+            .count()
+            > 1
+        {
+            // Back from the outage: the unsynced write survived, so the kill
+            // kept the page cache.
+            let mut back = [0; 512];
+            file.read_at(0, &mut back).await?;
+            if back != [7; 512] {
+                return Err(SimulationError::InvalidState(format!(
+                    "{}: the unsynced write was lost",
+                    ctx.my_ip()
+                )));
+            }
+        }
         file.write_at(0, &[7; 512]).await?;
         ctx.shutdown().cancelled().await;
         Ok(())

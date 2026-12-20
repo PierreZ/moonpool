@@ -97,7 +97,7 @@ The weights are relative, and all three at zero never reboots. Each `Chaos::Attr
 | `down` | `1s..10s` | How long each victim stays down. |
 | `straggler` | `None` | One victim that stays down longer. Must start at or after `down`'s end. |
 
-At most one outage per run. Under `Swarm` the outage is dropped on half the seeds and its straggler on half the rest. A victim the fault engine refuses stays up, and the others go down. The landed outage is published as `OutageLanded { at, victims, down, straggler }` under `OUTAGE_STATE_KEY` (`"moonpool.outage"`).
+At most one outage per run. Under `Swarm` the outage is dropped on half the seeds and its straggler on half the rest. A victim whose crash the fault engine refuses goes down as a kill that keeps the page cache; only a victim the engine may not reboot at all stays up. The landed outage is published as `OutageLanded { at, victims, down, straggler }` under `OUTAGE_STATE_KEY` (`"moonpool.outage"`).
 
 ## Gray Failure
 

@@ -178,8 +178,7 @@ A refusal changes the fault. It never stops the run. Attrition meets few refusal
 | Crash | It becomes a kill that keeps the page cache: no crash physics, nothing unsynced is lost. |
 | Graceful reboot, kill that keeps the page cache | Judged only for the declarations the end of the boot abandons; refused, the process keeps running. |
 | Hold-down (`FaultContext::crash`) | It becomes a restart in place, judged like a kill that keeps the page cache; refused, nothing happens. |
-| `FaultContext::crash_for` | No crash. |
-| Outage victim | That victim stays up. The others go down. |
+| `FaultContext::crash_for`, outage victim | It becomes a kill that keeps the page cache, like a crash; the victim stays up only when no reboot is allowed. |
 | `hint!` reboot | The hint resolves and the process keeps running. |
 | Storage fault | It does not land. |
 

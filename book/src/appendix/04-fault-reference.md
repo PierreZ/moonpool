@@ -121,7 +121,8 @@ Every process fault but a graceful reboot and a self-crash asks the fault engine
 | Wipe | Runs as a crash. |
 | Crash | Runs as a kill that keeps the page cache (`RebootKind::KillKeepCache`): no crash physics. |
 | Hold-down (`FaultContext::crash`) | Runs as a restart in place. |
-| `crash_for`, outage victim, hint | No crash. |
+| `crash_for`, outage victim | Runs as a kill that keeps the page cache. |
+| `hint!` reboot | No crash. |
 
 A process whose group's `.only(..)` leaves out `Kind::Reboot` takes none of them. A self-crash is recorded, never refused. Storage faults ask the same engine: a refused storage fault does not land, and its random draw still happens. Network faults are not judged. See [Shards and the Fault Engine](../part3-building/33-aimed-faults.md).
 

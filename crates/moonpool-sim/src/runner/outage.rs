@@ -10,13 +10,15 @@
 //! and lets each machine's own reboot delay bring it back.
 //!
 //! Each kill is a [`ProcessKillKind::Crash`](crate::ProcessKillKind::Crash)
-//! that carries its own restart delay, so the restart is a scheduled
+//! (or a [`ProcessKillKind::KillKeepCache`](crate::ProcessKillKind::KillKeepCache),
+//! see below) that carries its own restart delay, so the restart is a scheduled
 //! `ProcessRestart` event, not a step of the injector: it runs even once the
 //! chaos window has closed and the injector is gone.
 //!
 //! The fault engine judges each crash (see [`shard`](super::shard)): a
-//! victim whose crash the rule refuses stays up, and only the victims that
-//! fit go down.
+//! crash the rule refuses becomes a kill that keeps the page cache, so the
+//! victim still goes down. Only a victim the engine may not reboot at all
+//! stays up.
 
 use std::net::IpAddr;
 use std::ops::Range;

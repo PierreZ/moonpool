@@ -4,7 +4,7 @@
 
 ## The Whole Rack Goes Dark
 
-Attrition takes one process or one failure domain at a time, and that is the point: it models the steady drizzle of failures a healthy cluster rides through. A rack-wide power loss is a different fault. Every process of a group loses power **at the same instant**. Every memory is gone. What survives is exactly what the disks hold, and no peer can repair a copy from memory, because no peer is awake. Then the machines come back one by one, each on its own schedule, and one straggler takes much longer than the rest.
+Attrition takes one process or one failure domain at a time, and that is the point: it models the steady drizzle of failures a healthy cluster rides through. A rack-wide power loss is a different fault. Every process of a group loses power **at the same instant**. Every process memory is gone, and no peer can repair a copy from memory, because no peer is awake. What survives is what the disks hold, plus the page cache of a victim whose crash the fault engine refused (see below). Then the machines come back one by one, each on its own schedule, and one straggler takes much longer than the rest.
 
 FoundationDB's simulator models this as `killDataCenter` in `sim2.actor.cpp`: it kills every machine of a datacenter in one loop and lets each machine's own reboot delay bring it back. A quorum protocol that never faces it has never had its recovery path tested from cold disks alone.
 
@@ -68,7 +68,7 @@ if let Some(landed) = ctx.state().get::<OutageLanded>(OUTAGE_STATE_KEY) {
 }
 ```
 
-A custom injector that waits for that key can plan latent disk damage at the one moment no copy lives in memory anywhere. A process can read it after its own reboot to learn it came back from a group-wide cut.
+A custom injector that waits for that key can plan latent disk damage at the one moment no process of the group is awake to repair it. A process can read it after its own reboot to learn it came back from a group-wide cut.
 
 ## What the Fault Engine Spares
 
