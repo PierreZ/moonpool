@@ -227,7 +227,8 @@ fn write_report_timing(w: &mut impl Write, report: &SimulationReport) {
 
 /// Each shard's run over the successful seeds: the share of time with room
 /// for 0, 1 and 2 or more losses, the faults admitted and the faults that
-/// waited for a repair. Silent with no shard.
+/// waited for a repair, and the processes that declared it when more than
+/// one did in a run. Silent with no shard.
 fn write_report_shards(w: &mut impl Write, report: &SimulationReport) {
     let mut total: BTreeMap<&str, crate::runner::shard::ShardReport> = BTreeMap::new();
     for metrics in report.individual_metrics.iter().flatten() {
@@ -238,7 +239,10 @@ fn write_report_shards(w: &mut impl Write, report: &SimulationReport) {
     if total.is_empty() {
         return;
     }
-    let _ = writeln!(w, "  Shards       room 0 / 1 / 2+, admitted, waited");
+    let _ = writeln!(
+        w,
+        "  Shards       room 0 / 1 / 2+, admitted, waited, declarers when several"
+    );
     let kinds = |counts: &BTreeMap<crate::engine::Kind, u64>| -> String {
         if counts.is_empty() {
             return "none".to_string();
@@ -248,6 +252,17 @@ fn write_report_shards(w: &mut impl Write, report: &SimulationReport) {
             .map(|(kind, count)| format!("{count} {kind}"))
             .collect::<Vec<_>>()
             .join(", ")
+    };
+    let declarers = |shard: &crate::runner::shard::ShardReport| -> String {
+        if shard.runs_declared_by_several == 0 {
+            return String::new();
+        }
+        let by: Vec<&str> = shard.declared_by.iter().map(String::as_str).collect();
+        format!(
+            ", declared by several processes in {} runs ({})",
+            shard.runs_declared_by_several,
+            by.join(", ")
+        )
     };
     for (name, shard) in total {
         let all = shard
@@ -259,12 +274,13 @@ fn write_report_shards(w: &mut impl Write, report: &SimulationReport) {
         let pct = |at: usize| shard.room[at].as_millis() * 100 / all;
         let _ = writeln!(
             w,
-            "    {name}: {}% / {}% / {}%, admitted {}, waited {}",
+            "    {name}: {}% / {}% / {}%, admitted {}, waited {}{}",
             pct(0),
             pct(1),
             pct(2),
             kinds(&shard.admitted),
             kinds(&shard.waited),
+            declarers(&shard),
         );
     }
 }
