@@ -56,9 +56,11 @@ pub enum GroupFaults {
     /// The harness, once: the group is one shard whose members are the
     /// machines of the group, with this rule, from time zero.
     Static(Keep),
-    /// The code, with `shard!`. Before the first declaration that names a
-    /// machine of the group, the group loses no data. A machine that no
-    /// declaration names is a spare and takes any fault.
+    /// The code, with `shard!`. A machine of the group loses no data until
+    /// a declaration names it: the code may hold data there that it has
+    /// not declared yet. Once a declaration named a machine of the group,
+    /// a machine the group spawns is a spare, and a machine that a later
+    /// call leaves out of every shard takes any fault.
     Dynamic,
 }
 
@@ -84,6 +86,10 @@ pub struct ShardCounts {
     /// Declarations with no rule for a shard that had none: errors of the
     /// code under test, reported by the run.
     pub no_rule: u64,
+    /// Declarations with a member that names no machine of the run (no
+    /// address, or one the run does not know): errors of the code under
+    /// test, reported by the run.
+    pub unresolved: u64,
     /// Faults the engine allowed, by kind.
     pub allowed: BTreeMap<Kind, u64>,
     /// Faults the engine refused, by kind.
@@ -125,6 +131,10 @@ pub struct ShardReport {
     /// Faults the engine refused because this shard needs the copy, by
     /// kind: they wait for a repair.
     pub waited: BTreeMap<Kind, u64>,
+    /// The processes that declared the shard (`"outside a process"` for a
+    /// call with no process): more than one is legal (a leader and a move
+    /// starter), and a stale caller overwrites a newer call.
+    pub declared_by: BTreeSet<String>,
 }
 
 impl ShardReport {
@@ -139,6 +149,7 @@ impl ShardReport {
         for (kind, count) in &other.waited {
             *self.waited.entry(*kind).or_default() += count;
         }
+        self.declared_by.extend(other.declared_by.iter().cloned());
     }
 }
 
@@ -212,8 +223,8 @@ fn static_name(group: &str) -> String {
     format!("group {group}")
 }
 
-/// The name of the guard a [`GroupFaults::Dynamic`] group holds until the
-/// first declaration names one of its machines.
+/// The name of the guard a [`GroupFaults::Dynamic`] group holds on each of
+/// its machines until a declaration names that machine.
 fn guard_name(group: &str) -> String {
     format!("group {group} before its first declaration")
 }
@@ -240,9 +251,11 @@ struct Book {
     shards: BTreeMap<String, ShardState>,
     events: Vec<ShardEvent>,
     counts: ShardCounts,
-    /// The machines of each dynamic group that still holds its guard.
+    /// The machines of each dynamic group that no declaration named yet:
+    /// they hold the group's guard.
     guards: BTreeMap<String, BTreeSet<IpAddr>>,
-    /// The dynamic groups whose guard a declaration lifted.
+    /// The dynamic groups a declaration named a machine of: a machine they
+    /// spawn from then on is a spare.
     lifted: BTreeSet<String>,
     /// The shards a group makes (a `Static` group's shard, a `Dynamic`
     /// group's guard): a retired machine leaves them.
@@ -277,11 +290,45 @@ impl Book {
         names.addresses(host).and_then(|ips| ips.first().copied())
     }
 
-    fn ips(&self, replicas: &[Replica]) -> Vec<IpAddr> {
-        replicas
+    /// Lift the guard of each machine in `named` ([`GroupFaults::Dynamic`]).
+    fn lift_guards(&mut self, named: &BTreeSet<IpAddr>) {
+        let touched: Vec<String> = self
+            .guards
             .iter()
-            .filter_map(|replica| self.ip_of(replica))
-            .collect()
+            .filter(|(_, ips)| !ips.is_disjoint(named))
+            .map(|(group, _)| group.clone())
+            .collect();
+        for group in touched {
+            let guard_shard = guard_name(&group);
+            let left: BTreeSet<IpAddr> = self.guards[&group].difference(named).copied().collect();
+            self.lifted.insert(group.clone());
+            if left.is_empty() {
+                self.guards.remove(&group);
+                self.engine.gone(&guard_shard);
+                self.group_shards.remove(&guard_shard);
+                crate::assert_reachable!("shard: a dynamic group's guard lifts");
+            } else {
+                self.engine
+                    .declare(&guard_shard, None, left.iter().copied(), None)
+                    .expect("the guard has its rule");
+                self.guards.insert(group, left);
+                crate::assert_reachable!("shard: a dynamic group's guard lifts from one machine");
+            }
+        }
+    }
+
+    /// The machines of `replicas`, and the replicas that name no machine
+    /// of the run: no address, or an address the engine does not know.
+    fn ips(&self, replicas: &[Replica]) -> (Vec<IpAddr>, Vec<String>) {
+        let mut ips = Vec::new();
+        let mut unknown = Vec::new();
+        for replica in replicas {
+            match self.ip_of(replica) {
+                Some(ip) if self.engine.knows(ip) => ips.push(ip),
+                _ => unknown.push(replica.address().to_string()),
+            }
+        }
+        (ips, unknown)
     }
 }
 
@@ -418,34 +465,48 @@ impl ShardBook {
             site,
             repairs,
         } = declaration;
+        book.reports
+            .entry(name.clone())
+            .or_default()
+            .declared_by
+            .insert(declarer.map_or_else(|| "outside a process".to_string(), |ip| ip.to_string()));
         let Some(members) = members else {
             book.engine.gone(&name);
             book.shards.remove(&name);
             crate::assert_reachable!("shard: a shard is gone");
             return;
         };
-        let member_ips = book.ips(&members);
-        let next_ips = next.as_deref().map(|next| book.ips(next));
-        // The first declaration that names a machine of a dynamic group
-        // lifts the group's guard: from now on the code gives its rules.
+        let (member_ips, mut unknown) = book.ips(&members);
+        let next_ips = next.as_deref().map(|next| {
+            let (ips, more) = book.ips(next);
+            unknown.extend(more);
+            ips
+        });
+        // A member that names no machine would leave the shard with fewer
+        // copies than the code declared, and the rule judged on the wrong
+        // set.
+        if !unknown.is_empty() {
+            book.counts.unresolved += 1;
+            tracing::error!(shard = %name, site, ?unknown, "shard declared with a member that names no machine");
+            crate::assert_always!(
+                false,
+                format!(
+                    "shard `{name}` declared at {site} with members that name no machine of the run: {unknown:?}"
+                )
+            );
+        }
+        // A declaration that names a machine of a dynamic group lifts the
+        // guard of that machine: the code gives its rules for it from now
+        // on. The machines of the group that no declaration named yet keep
+        // the guard, as the code may hold data there that it has not
+        // declared. A machine the group spawns once a declaration named one
+        // of its machines is a spare.
         let named: BTreeSet<IpAddr> = member_ips
             .iter()
             .chain(next_ips.iter().flatten())
             .copied()
             .collect();
-        let lifted: Vec<String> = book
-            .guards
-            .iter()
-            .filter(|(_, ips)| !ips.is_disjoint(&named))
-            .map(|(group, _)| group.clone())
-            .collect();
-        for group in lifted {
-            book.guards.remove(&group);
-            book.engine.gone(&guard_name(&group));
-            book.group_shards.remove(&guard_name(&group));
-            book.lifted.insert(group);
-            crate::assert_reachable!("shard: a dynamic group's guard lifts");
-        }
+        book.lift_guards(&named);
         let was_moving = book.shards.get(&name).is_some_and(ShardState::is_moving);
         if book
             .engine
@@ -1031,6 +1092,17 @@ mod tests {
         }
     }
 
+    fn gone(name: &str) -> Declaration {
+        Declaration {
+            name: name.to_string(),
+            keep: None,
+            members: None,
+            next: None,
+            site: "test",
+            repairs: None,
+        }
+    }
+
     fn book(machines: u8, faults: GroupFaults) -> ShardBook {
         let book = ShardBook::new();
         let ips: Vec<IpAddr> = (1..=machines).map(ip).collect();
@@ -1069,12 +1141,19 @@ mod tests {
     #[test]
     fn a_wiped_machine_a_first_call_lists_counts_empty_once_a_disk_shows_keys() {
         let book = book(4, GroupFaults::Dynamic);
-        // Another shard lifts the group's guard.
+        // Other shards lift the guard of every machine; `u` then lets 1
+        // and 2 go.
         book.declare(
             None,
             Duration::ZERO,
             declaration("t", Some(Keep::Majority), &[3, 4], None),
         );
+        book.declare(
+            None,
+            Duration::ZERO,
+            declaration("u", Some(Keep::Majority), &[1, 2], None),
+        );
+        book.declare(None, Duration::ZERO, gone("u"));
         // Machine 1 is wiped while it holds no copy, and machine 2 has a
         // wipe decided that has not landed yet.
         assert!(book.admit(&Fault::Wipe(ip(1))).is_ok(), "1 is a spare");
@@ -1125,7 +1204,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dynamic_group_loses_no_data_before_its_first_declaration() {
+    fn a_dynamic_group_guards_each_machine_until_a_declaration_names_it() {
         let book = book(3, GroupFaults::Dynamic);
         assert!(book.judge(&Fault::Wipe(ip(1))).is_err(), "guarded");
         assert!(
@@ -1138,12 +1217,57 @@ mod tests {
             declaration("s", Some(Keep::Majority), &[1, 2], None),
         );
         assert!(
-            book.judge(&Fault::Wipe(ip(3))).is_ok(),
-            "a spare takes any fault"
+            book.judge(&Fault::Wipe(ip(3))).is_err(),
+            "no declaration named 3 yet: it keeps its guard"
         );
         assert!(
             book.judge(&Fault::Wipe(ip(1))).is_err(),
             "a majority of two keeps both"
+        );
+        book.declare(
+            None,
+            Duration::ZERO,
+            declaration("t", Some(Keep::Majority), &[3], None),
+        );
+        book.declare(None, Duration::ZERO, gone("t"));
+        assert!(
+            book.judge(&Fault::Wipe(ip(3))).is_ok(),
+            "a machine a call left out of every shard takes any fault"
+        );
+        book.spawned("nodes", ip(4));
+        assert!(
+            book.judge(&Fault::Wipe(ip(4))).is_ok(),
+            "a machine spawned after a declaration is a spare"
+        );
+    }
+
+    #[test]
+    fn a_member_that_names_no_machine_is_counted() {
+        let book = book(3, GroupFaults::Dynamic);
+        book.declare(
+            None,
+            Duration::ZERO,
+            declaration("s", Some(Keep::Majority), &[1, 2, 9], None),
+        );
+        assert_eq!(Shards::new(book).counts().unresolved, 1);
+    }
+
+    #[test]
+    fn the_report_names_each_process_that_declared_a_shard() {
+        let book = book(3, GroupFaults::Dynamic);
+        for declarer in [ip(1), ip(2), ip(1)] {
+            book.declare(
+                Some(declarer),
+                Duration::ZERO,
+                declaration("s", Some(Keep::Majority), &[1, 2, 3], None),
+            );
+        }
+        let reports = Shards::new(book).reports();
+        let by = &reports.get("s").expect("declared").declared_by;
+        assert_eq!(
+            by,
+            &BTreeSet::from([ip(1).to_string(), ip(2).to_string()]),
+            "two processes declared `s`"
         );
     }
 

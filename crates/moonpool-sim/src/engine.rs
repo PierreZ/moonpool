@@ -455,6 +455,12 @@ impl Engine {
         self.machines.keys().copied()
     }
 
+    /// Whether the engine knows the machine at `ip`.
+    #[must_use]
+    pub fn knows(&self, ip: IpAddr) -> bool {
+        self.machines.contains_key(&ip)
+    }
+
     /// Declare a shard: the whole truth for `name`, which overwrites the
     /// last declaration. `keep` changes the rule; without it the shard keeps
     /// the rule it has. A machine that this call adds (the last call did
