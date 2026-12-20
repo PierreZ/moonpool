@@ -270,14 +270,21 @@ impl World {
                 // A fault that takes `m`'s copy needs what the rule needs
                 // on the other copies that are whole and running now: a
                 // copy whose machine is down, or going down, comes back,
-                // but nothing counts on it until it does.
+                // but only damage counts on it until it does (the first
+                // damage of a copy heals: the code repairs it).
                 let takes = !self.lost_after(None, m, s) && self.lost_after(Some(fault), m, s);
                 if takes {
+                    let heals = matches!(fault, OFault::Damage(_, target) if target == s);
                     let others = set
                         .iter()
                         .filter(|other| {
                             **other != m
-                                && self.running(**other)
+                                && (self.running(**other)
+                                    || (heals
+                                        && matches!(
+                                            self.run[**other],
+                                            Run::Down | Run::CrashDecided
+                                        )))
                                 && !self.lost_after(None, **other, s)
                         })
                         .count();
