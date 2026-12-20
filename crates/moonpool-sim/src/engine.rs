@@ -283,10 +283,24 @@ struct Machine {
     wipe_cancelled: bool,
     /// The kinds the machine's group allows; `None` for every kind.
     kinds: Option<BTreeSet<Kind>>,
+    /// Who pays for the crash the code causes itself ([`Crash`]).
+    crash: Crash,
+}
+
+/// Who pays for a crash of a machine that the code causes itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Crash {
+    /// No such crash is pending.
+    #[default]
+    None,
     /// The engine admitted a disk error on the machine with the price of
     /// the crash it can cause ([`Engine::crash_paid`]): the crash that the
     /// code then causes itself is the engine's, not the code's own.
-    crash_paid: bool,
+    Paid,
+    /// The crash decided for the machine is the code's own
+    /// ([`Engine::record`]): the code keeps running until the kill lands,
+    /// and a write it makes until then is torn by its own crash.
+    Own,
 }
 
 #[derive(Debug, Clone)]
@@ -651,7 +665,7 @@ impl Engine {
     /// restarts: a program that survives the error keeps its machine out
     /// of the room of other faults until then.
     pub fn crash_paid(&mut self, ip: IpAddr) {
-        self.machines.entry(ip).or_default().crash_paid = true;
+        self.machines.entry(ip).or_default().crash = Crash::Paid;
     }
 
     /// The names of the shards, in order.
@@ -799,7 +813,7 @@ impl Engine {
             && self
                 .machines
                 .get(&ip)
-                .is_none_or(|machine| !machine.crash_paid)
+                .is_none_or(|machine| machine.crash != Crash::Paid)
     }
 
     /// [`available_besides`](Self::available_besides) for every record at
@@ -1179,7 +1193,11 @@ impl Engine {
         // A crash that a disk error the engine admitted made the code
         // cause is paid for: it excuses nothing. A stop is more than the
         // crash that was paid: the code chose to stay down.
-        let paid = std::mem::take(&mut machine.crash_paid) && matches!(fault, Fault::Reboot(_));
+        let paid =
+            std::mem::take(&mut machine.crash) == Crash::Paid && matches!(fault, Fault::Reboot(_));
+        if own && !paid && live_after == Live::Crashing {
+            machine.crash = Crash::Own;
+        }
         if !own || paid {
             return;
         }
@@ -1255,6 +1273,13 @@ impl Engine {
             .is_none_or(|(_, set)| self.kept_excusing(shard, set, machines) < needs)
     }
 
+    /// Whether `ip`'s whole copy of the shard `name` is lost.
+    fn loses_copy(&self, ip: IpAddr, name: &str) -> bool {
+        self.shards
+            .get(name)
+            .is_some_and(|shard| shard.holds(ip) && shard.lost_of(ip, self.live(ip), None))
+    }
+
     /// Whether `ip`'s copy of `shard` is lost whole, or loses a record.
     fn loses_something(&self, shard: &Shard, ip: IpAddr) -> bool {
         self.losses(shard, ip).into_iter().any(|lost| lost)
@@ -1325,7 +1350,7 @@ impl Engine {
         let wiped = machine.live == Live::Wiping;
         machine.wipe_admitted = false;
         machine.wipe_cancelled = false;
-        machine.crash_paid = false;
+        machine.crash = Crash::None;
         if machine.live != Live::Stopped {
             machine.live = Live::Down;
         }
@@ -1355,7 +1380,7 @@ impl Engine {
         machine.live = Live::Up;
         machine.wipe_admitted = false;
         machine.wipe_cancelled = false;
-        machine.crash_paid = false;
+        machine.crash = Crash::None;
     }
 
     /// The disk of `ip` shows a byte keyed to a record of the shard: the
@@ -1521,17 +1546,32 @@ impl Engine {
     /// The machine's copy of the shard holds writes that are not synced
     /// (`true`), or every write is synced (`false`). A copy that becomes
     /// dirty on a machine whose crash is decided is lost at once, with no
-    /// judgement: the caller keeps such a machine from writing.
+    /// judgement: the caller keeps such a machine from writing. A crash
+    /// the code decided itself is the exception: the code runs until the
+    /// kill lands, and the copy it makes dirty until then is its own loss.
     ///
     /// A machine whose wipe a declaration cancelled into a crash, and whose
     /// copy turns out dirty, counts as up again: its kill keeps the page
     /// cache, so the crash tears nothing ([`wipe_cancelled`](Self::wipe_cancelled)).
     pub fn set_dirty(&mut self, ip: IpAddr, shard: &str, dirty: bool) {
+        let lost_before = self.loses_copy(ip, shard);
         if let Some(copy) = self.copy_mut(ip, shard)
             && copy.dirty != dirty
         {
             copy.dirty = dirty;
             self.version += 1;
+        }
+        // A write the code makes after it decided its own crash is torn by
+        // that crash: the loss is the code's own, as the crash is.
+        if !lost_before
+            && self.loses_copy(ip, shard)
+            && self
+                .machines
+                .get(&ip)
+                .is_some_and(|machine| machine.crash == Crash::Own)
+            && self.below_rule().iter().any(|(name, ..)| name == shard)
+        {
+            self.excuse(shard, [ip]);
         }
         if dirty
             && let Some(machine) = self.machines.get_mut(&ip)
@@ -2199,6 +2239,31 @@ mod tests {
             !six(true).is_empty(),
             "the damage of the clean copy stays unexplained"
         );
+    }
+
+    /// The code decides its own crash while its copy is clean, and keeps
+    /// writing until the kill lands: the crash tears what it wrote, a loss
+    /// of the code's own. After a crash the engine admitted, the caller
+    /// keeps the machine from writing, so the same loss is a fault nobody
+    /// judged.
+    #[test]
+    fn a_write_after_the_codes_own_crash_is_its_own_loss() {
+        let after = |own: bool| {
+            let mut e = engine(3);
+            e.declare("s", Some(Keep::All), [ip(1), ip(2), ip(3)], None)
+                .expect("rule given");
+            if own {
+                e.record(&Fault::Reboot(ip(3)));
+            } else {
+                e.apply(&Fault::Reboot(ip(3))).expect("a clean reboot");
+            }
+            assert!(e.below_rule().is_empty(), "a clean crash takes nothing");
+            e.set_dirty(ip(3), "s", true);
+            assert!(!e.below_rule().is_empty(), "the crash tears the write");
+            e.unexplained_breaches()
+        };
+        assert!(after(true).is_empty(), "the code's own crash");
+        assert!(!after(false).is_empty(), "a write the caller let through");
     }
 
     #[test]
