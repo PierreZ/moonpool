@@ -456,18 +456,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         }
         let mut buf = block_buf(BLOCK);
         buf.as_mut_slice()[..pad.start].copy_from_slice(&block[..pad.start]);
-        // Only writes whose entries read intact are declared again: a
-        // damaged entry elsewhere in the batch keeps its damage.
-        let marked: Vec<Resolved> = writes
-            .iter()
-            .zip(entry_intact)
-            .map(|(write, intact)| {
-                let mut write = write.clone();
-                write.damaged |= !*intact;
-                write
-            })
-            .collect();
-        self.declare_rewrite_to(number, &marked, hint_off, None, Some(pad_end));
+        // Every live put of the batch is declared again, a damaged one too:
+        // its new declaration adopts its damaged entry and keeps the damage.
+        self.declare_rewrite_to(number, writes, hint_off, None, Some(pad_end));
         self.poisoned = true;
         write_blocks_durable(&self.pairs[&number].data, first / BLOCK_U64, buf).await?;
         self.poisoned = false;

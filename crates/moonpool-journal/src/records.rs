@@ -22,6 +22,9 @@
 //! keys in its entry (with its padding), so the record reads whole in
 //! its new declaration. The old hint record is overwritten and the old
 //! declaration is gone by the journal's own act, not damaged.
+//! A live record with a damaged entry is declared again too: the journal
+//! still reads its key there, damaged, until the caller writes it again,
+//! and the simulator must count that damage.
 //! A rewrite declares only the records that are still live there: the
 //! simulator takes the last declaration of a key as its copy, so a
 //! dead hint declared again would hide the live copy (in a later pair,
@@ -121,8 +124,10 @@ pub(crate) fn declare_puts(
 /// `end`) is written again in `path`, while the entries stay in `data`.
 /// `declared` picks the writes whose bytes the rewrite holds and that are
 /// the copy of their key the journal reads: each gets its hint record, its
-/// key and its entry, and the paddings it owns. A damaged entry's write is
-/// never declared: nothing new holds it. `data_end`: where the entries'
+/// key and its entry, and the paddings it owns. A write with a damaged
+/// entry is declared too: the journal still holds its key, damaged, and the
+/// rewrite keeps its hint record, so the new declaration carries the damage
+/// that the journal reports. `data_end`: where the entries'
 /// padding ends, when the rewrite writes the last data block again
 /// (`None`: the entries keep the padding the commit declared).
 pub(crate) fn declare_rewrite<K: Key>(
@@ -135,8 +140,7 @@ pub(crate) fn declare_rewrite<K: Key>(
     if !moonpool_buggify::record::is_active() {
         return;
     }
-    let chosen =
-        |write: &Resolved| write.ident.kind == Kind::Put && !write.damaged && declared(write);
+    let chosen = |write: &Resolved| write.ident.kind == Kind::Put && declared(write);
     let puts: Vec<Put> = writes
         .iter()
         .filter(|write| chosen(write))

@@ -380,7 +380,9 @@ when that write is a put, and the padding of a key area to its last long
 key. A rewrite of hint records declares each live
 record again, hint record and entry: the simulator moves the entry's
 bytes to the new declaration, so the record stays whole without a write
-of its entry. A dead record is never declared again: its last
+of its entry. A live record whose entry is damaged is declared again
+too, so the simulator counts the damage that the journal reports for that
+key. A dead record is never declared again: its last
 declaration would hide the live copy in a later pair.
 File headers, the meta file, the grow's zeros and clear records carry no
 key, and damage there costs the whole copy.
