@@ -40,7 +40,7 @@ SimulationBuilder::new()
 | `Static(keep)` | The harness, once. The group is one shard, named `group <name>`, whose members are the machines of the group. | Faults up to `keep`, from time zero. |
 | `Dynamic` | The code, with `shard!`, at each change. | Faults up to the rules declared now. |
 
-Each machine of a `Dynamic` group is held with `Keep::All` until a declaration names that machine: the code may hold data there that it has not declared yet, so no wipe, hold-down or failed disk lands there, while reboots still do. A machine that a declaration named and that a later call leaves out of every shard is a spare and takes any fault, and so is a machine the group spawns once a declaration named one of its machines.
+Each machine of a `Dynamic` group is held with `Keep::All` until a declaration names that machine: the code may hold data there that it has not declared yet, so no wipe, hold-down or failed disk lands there, while reboots still do. This holds also for a machine the group spawns later, unless a declaration named it before it booted. A machine that a declaration named and that a later call leaves out of every shard is a spare and takes any fault.
 
 A machine's copy of a shard is its whole disk. This is true for a shard the code declares, for a `Static` group's shard, and for the hold of a `Dynamic` group on the machines no declaration named yet. The copy is damaged while any file on the disk holds a damaged sector, a crash lost a directory entry, or the disk failed. It is dirty while any file holds a write or a directory entry that is not synced. So a storage fault anywhere on that disk is a damage of the copy, and the engine judges it.
 
@@ -207,10 +207,10 @@ The run keeps every declaration and every verdict in one shard book. `ctx.shards
 | `get(name)` | The `ShardState` now: `keep`, `members`, `next`. |
 | `names()` | Every shard declared now, sorted. A `Static` group is `group <name>`. |
 | `events()` | Every declaration, oldest first: time, caller, site, rule, members. |
-| `counts()` | `ShardCounts`: `declarations`, `moves_started`, `moves_done`, `no_rule`, `unresolved` (a member that names no machine of the run, which also fails the run), `allowed` and `refused` per `Kind`, and `recorded`. |
+| `counts()` | `ShardCounts`: `declarations`, `moves_started`, `moves_done`, `no_rule`, `unresolved` (a member that names no address: not an IP, and a host the name table does not know; it also fails the run), `allowed` and `refused` per `Kind`, and `recorded`. |
 | `slack(name)` | The copies the shard can still lose now, read fresh off the disks. |
 | `lost(name)` | The machines whose copy of the shard is lost now (down for good, wiped and not refilled, or damaged), read fresh off the disks: a workload gives the code only replicas it can heal from. |
-| `reports()` | Each shard's `ShardReport` so far: `room` (time with room for 0, 1, 2+ losses), `admitted` and `waited` faults by kind, and `declared_by` (the processes that declared it; the printed report names them when more than one did). |
+| `reports()` | Each shard's `ShardReport` so far: `room` (time with room for 0, 1, 2+ losses), `admitted` and `waited` faults by kind, `declared_by` (the processes that declared it, by IP) and `runs_declared_by_several` (the printed report names the declarers when it is above zero). |
 | `resolve_names(table)` | Resolve replicas named `host:port` through a `ScriptedResolver`. |
 
 A workload's `check` reads the counts to prove the engine had work to do:

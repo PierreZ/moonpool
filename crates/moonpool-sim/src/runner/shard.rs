@@ -58,9 +58,9 @@ pub enum GroupFaults {
     Static(Keep),
     /// The code, with `shard!`. A machine of the group loses no data until
     /// a declaration names it: the code may hold data there that it has
-    /// not declared yet. Once a declaration named a machine of the group,
-    /// a machine the group spawns is a spare, and a machine that a later
-    /// call leaves out of every shard takes any fault.
+    /// not declared yet, also a machine the group spawns later. A machine
+    /// that a declaration named and that a later call leaves out of every
+    /// shard is a spare and takes any fault.
     Dynamic,
 }
 
@@ -86,9 +86,9 @@ pub struct ShardCounts {
     /// Declarations with no rule for a shard that had none: errors of the
     /// code under test, reported by the run.
     pub no_rule: u64,
-    /// Declarations with a member that names no machine of the run (no
-    /// address, or one the run does not know): errors of the code under
-    /// test, reported by the run.
+    /// Declarations with a member that names no address (not an IP, and a
+    /// host the name table does not know): errors of the code under test,
+    /// reported by the run.
     pub unresolved: u64,
     /// Faults the engine allowed, by kind.
     pub allowed: BTreeMap<Kind, u64>,
@@ -131,10 +131,14 @@ pub struct ShardReport {
     /// Faults the engine refused because this shard needs the copy, by
     /// kind: they wait for a repair.
     pub waited: BTreeMap<Kind, u64>,
-    /// The processes that declared the shard (`"outside a process"` for a
-    /// call with no process): more than one is legal (a leader and a move
-    /// starter), and a stale caller overwrites a newer call.
+    /// The processes that declared the shard, by IP (`"outside a process"`
+    /// for a call with no process): more than one is legal (a leader and a
+    /// move starter), and a stale caller overwrites a newer call. A stale
+    /// caller that restarted on the same IP does not show here.
     pub declared_by: BTreeSet<String>,
+    /// The runs in which more than one process declared the shard: 1 for
+    /// one run, summed by [`absorb`](Self::absorb).
+    pub runs_declared_by_several: u64,
 }
 
 impl ShardReport {
@@ -150,6 +154,7 @@ impl ShardReport {
             *self.waited.entry(*kind).or_default() += count;
         }
         self.declared_by.extend(other.declared_by.iter().cloned());
+        self.runs_declared_by_several += other.runs_declared_by_several;
     }
 }
 
@@ -226,7 +231,7 @@ fn static_name(group: &str) -> String {
 /// The name of the guard a [`GroupFaults::Dynamic`] group holds on each of
 /// its machines until a declaration names that machine.
 fn guard_name(group: &str) -> String {
-    format!("group {group} before its first declaration")
+    format!("group {group}, machines no declaration named")
 }
 
 /// What a disk shows for the copies it holds.
@@ -254,9 +259,9 @@ struct Book {
     /// The machines of each dynamic group that no declaration named yet:
     /// they hold the group's guard.
     guards: BTreeMap<String, BTreeSet<IpAddr>>,
-    /// The dynamic groups a declaration named a machine of: a machine they
-    /// spawn from then on is a spare.
-    lifted: BTreeSet<String>,
+    /// The machines a declaration named: they hold no guard, also when
+    /// their group spawns them after the call.
+    named: BTreeSet<IpAddr>,
     /// The shards a group makes (a `Static` group's shard, a `Dynamic`
     /// group's guard): a retired machine leaves them.
     group_shards: BTreeSet<String>,
@@ -292,6 +297,7 @@ impl Book {
 
     /// Lift the guard of each machine in `named` ([`GroupFaults::Dynamic`]).
     fn lift_guards(&mut self, named: &BTreeSet<IpAddr>) {
+        self.named.extend(named.iter().copied());
         let touched: Vec<String> = self
             .guards
             .iter()
@@ -301,7 +307,6 @@ impl Book {
         for group in touched {
             let guard_shard = guard_name(&group);
             let left: BTreeSet<IpAddr> = self.guards[&group].difference(named).copied().collect();
-            self.lifted.insert(group.clone());
             if left.is_empty() {
                 self.guards.remove(&group);
                 self.engine.gone(&guard_shard);
@@ -317,15 +322,17 @@ impl Book {
         }
     }
 
-    /// The machines of `replicas`, and the replicas that name no machine
-    /// of the run: no address, or an address the engine does not know.
+    /// The machines of `replicas`, and the replicas that name no address:
+    /// not an IP, and a host the name table does not know. An address the
+    /// engine does not know yet counts: a workload may declare a machine
+    /// it spawned before the machine boots.
     fn ips(&self, replicas: &[Replica]) -> (Vec<IpAddr>, Vec<String>) {
         let mut ips = Vec::new();
         let mut unknown = Vec::new();
         for replica in replicas {
             match self.ip_of(replica) {
-                Some(ip) if self.engine.knows(ip) => ips.push(ip),
-                _ => unknown.push(replica.address().to_string()),
+                Some(ip) => ips.push(ip),
+                None => unknown.push(replica.address().to_string()),
             }
         }
         (ips, unknown)
@@ -364,9 +371,8 @@ impl ShardBook {
 
     /// Add the machines of a group, with its fault configuration. Called
     /// again for machines a workload spawns into the group: a `Static`
-    /// group's shard grows, a `Dynamic` group still under its guard grows
-    /// the guard, and once the code declared its rules a spawned machine is
-    /// a spare.
+    /// group's shard grows, and a `Dynamic` group's guard takes each
+    /// machine no declaration named yet.
     pub(crate) fn add_group(&self, group: &str, ips: &[IpAddr], config: &GroupConfig) {
         let mut book = self.lock();
         let book = &mut *book;
@@ -405,7 +411,12 @@ impl ShardBook {
                 }
             }
             GroupFaults::Dynamic => {
-                if book.lifted.contains(group) {
+                let ips: Vec<IpAddr> = ips
+                    .iter()
+                    .copied()
+                    .filter(|ip| !book.named.contains(ip))
+                    .collect();
+                if ips.is_empty() {
                     return;
                 }
                 let name = guard_name(group);
@@ -419,7 +430,7 @@ impl ShardBook {
                     book.group_shards.insert(name);
                 } else {
                     for ip in ips {
-                        book.engine.add_member(&name, *ip);
+                        book.engine.add_member(&name, ip);
                     }
                 }
             }
@@ -465,11 +476,11 @@ impl ShardBook {
             site,
             repairs,
         } = declaration;
-        book.reports
-            .entry(name.clone())
-            .or_default()
+        let report = book.reports.entry(name.clone()).or_default();
+        report
             .declared_by
             .insert(declarer.map_or_else(|| "outside a process".to_string(), |ip| ip.to_string()));
+        report.runs_declared_by_several = u64::from(report.declared_by.len() > 1);
         let Some(members) = members else {
             book.engine.gone(&name);
             book.shards.remove(&name);
@@ -482,31 +493,24 @@ impl ShardBook {
             unknown.extend(more);
             ips
         });
-        // A member that names no machine would leave the shard with fewer
-        // copies than the code declared, and the rule judged on the wrong
-        // set.
+        // A member with no address leaves the shard with fewer copies than
+        // the code declared, and the rule judged on the wrong set. The run
+        // fails; the engine judges the rest of the set until it ends.
         if !unknown.is_empty() {
             book.counts.unresolved += 1;
-            tracing::error!(shard = %name, site, ?unknown, "shard declared with a member that names no machine");
-            crate::assert_always!(
-                false,
-                format!(
-                    "shard `{name}` declared at {site} with members that name no machine of the run: {unknown:?}"
-                )
-            );
+            tracing::error!(shard = %name, site, ?unknown, "shard declared with a member that names no address");
+            crate::assert_always!(false, "shard: a declared member names no address");
         }
         // A declaration that names a machine of a dynamic group lifts the
         // guard of that machine: the code gives its rules for it from now
         // on. The machines of the group that no declaration named yet keep
         // the guard, as the code may hold data there that it has not
-        // declared. A machine the group spawns once a declaration named one
-        // of its machines is a spare.
+        // declared. The guard lifts once the shard's own call is accepted.
         let named: BTreeSet<IpAddr> = member_ips
             .iter()
             .chain(next_ips.iter().flatten())
             .copied()
             .collect();
-        book.lift_guards(&named);
         let was_moving = book.shards.get(&name).is_some_and(ShardState::is_moving);
         if book
             .engine
@@ -523,6 +527,7 @@ impl ShardBook {
             );
             return;
         }
+        book.lift_guards(&named);
         if let Some(repairs) = repairs {
             book.engine.set_repairs(&name, repairs);
         }
@@ -1236,20 +1241,40 @@ mod tests {
         );
         book.spawned("nodes", ip(4));
         assert!(
-            book.judge(&Fault::Wipe(ip(4))).is_ok(),
-            "a machine spawned after a declaration is a spare"
+            book.judge(&Fault::Wipe(ip(4))).is_err(),
+            "a machine spawned after a declaration keeps the guard too"
         );
+        // A machine declared before it boots holds no guard once it does.
+        book.declare(
+            None,
+            Duration::ZERO,
+            declaration("v", Some(Keep::Majority), &[3, 5], None),
+        );
+        book.declare(None, Duration::ZERO, gone("v"));
+        book.spawned("nodes", ip(5));
+        assert!(
+            book.judge(&Fault::Wipe(ip(5))).is_ok(),
+            "a call named 5 before it booted"
+        );
+        assert_eq!(Shards::new(book).counts().unresolved, 0);
     }
 
     #[test]
-    fn a_member_that_names_no_machine_is_counted() {
+    fn a_member_that_names_no_address_is_counted() {
         let book = book(3, GroupFaults::Dynamic);
         book.declare(
             None,
             Duration::ZERO,
-            declaration("s", Some(Keep::Majority), &[1, 2, 9], None),
+            declaration("s", Some(Keep::Majority), &[1, 2], None),
         );
-        assert_eq!(Shards::new(book).counts().unresolved, 1);
+        let mut named = declaration("t", Some(Keep::Majority), &[1, 2], None);
+        named.next = Some(vec![Replica::from(ip(1)), Replica::new("nowhere:4500")]);
+        book.declare(None, Duration::ZERO, named);
+        assert_eq!(
+            Shards::new(book).counts().unresolved,
+            1,
+            "a host the name table does not know names no address"
+        );
     }
 
     #[test]
@@ -1269,6 +1294,7 @@ mod tests {
             &BTreeSet::from([ip(1).to_string(), ip(2).to_string()]),
             "two processes declared `s`"
         );
+        assert_eq!(reports["s"].runs_declared_by_several, 1);
     }
 
     #[test]
