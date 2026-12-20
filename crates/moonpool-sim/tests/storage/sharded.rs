@@ -257,11 +257,12 @@ fn a_failed_sync_lands_only_where_its_crash_may() {
 }
 
 /// Write and sync three whole copies of `s`, damage the second out of band
-/// when `damage_one`, then fill the first machine's disk and write past the
-/// end of its copy. Returns whether that write met `ENOSPC`, and the
-/// reboots the engine refused. A full disk is an error the program may
-/// answer with a crash of its own: the engine judges that crash.
-fn fill_a_copys_disk(damage_one: bool) -> (bool, u64) {
+/// when `damage_one`, then fill the first machine's disk and grow its copy:
+/// a write past the end, or an `allocate` when `allocate`. Returns whether
+/// that growth met `ENOSPC`, and the reboots the engine allowed and
+/// refused. A full disk is an error the program may answer with a crash of
+/// its own: the engine judges that crash.
+fn fill_a_copys_disk(damage_one: bool, allocate: bool) -> (bool, u64, u64) {
     let nodes = ips(3);
     let mut sim = SimWorld::new_with_seed(7);
     sim.set_storage_config(StorageConfiguration::fast_local());
@@ -285,8 +286,15 @@ fn fill_a_copys_disk(damage_one: bool) -> (bool, u64) {
                 .open("registry", OpenOptions::read_write())
                 .await
                 .expect("open");
-            match file.write_at(4 * SECTOR, &vec![0xA5; SECTOR_SIZE]).await {
-                Ok(_) => false,
+            let grown = if allocate {
+                file.allocate(5 * SECTOR).await
+            } else {
+                file.write_at(4 * SECTOR, &vec![0xA5; SECTOR_SIZE])
+                    .await
+                    .map(drop)
+            };
+            match grown {
+                Ok(()) => false,
                 Err(error) => {
                     assert_eq!(error.kind(), ErrorKind::StorageFull, "only a full disk");
                     true
@@ -295,20 +303,33 @@ fn fill_a_copys_disk(damage_one: bool) -> (bool, u64) {
         })
         .await
     });
-    let refused = shards.counts().refused_of(Kind::Reboot);
+    let counts = shards.counts();
     moonpool_sim::shard::clear_sink();
-    (full, refused)
+    (
+        full,
+        counts.allowed_of(Kind::Reboot),
+        counts.refused_of(Kind::Reboot),
+    )
 }
 
-/// A full disk refuses a write only where the crash it may cause keeps
-/// the shard within its rule; elsewhere the write fits.
+/// A full disk refuses a write or an `allocate` only where the crash it may
+/// cause keeps the shard within its rule; elsewhere the growth fits.
 #[test]
-fn a_full_disk_refuses_a_write_only_where_its_crash_may() {
-    let (full, _) = fill_a_copys_disk(false);
-    assert!(full, "two other clean copies: the disk is full");
-    let (full, refused) = fill_a_copys_disk(true);
-    assert!(!full, "the last copy the shard needs: the write fits");
-    assert!(refused > 0, "the engine refused the crash");
+fn a_full_disk_refuses_growth_only_where_its_crash_may() {
+    for allocate in [false, true] {
+        let (full, allowed, _) = fill_a_copys_disk(false, allocate);
+        assert!(
+            full,
+            "two other clean copies: the disk is full ({allocate})"
+        );
+        assert!(allowed > 0, "the engine admitted the crash ({allocate})");
+        let (full, _, refused) = fill_a_copys_disk(true, allocate);
+        assert!(
+            !full,
+            "the last copy the shard needs: the growth fits ({allocate})"
+        );
+        assert!(refused > 0, "the engine refused the crash ({allocate})");
+    }
 }
 
 /// Write and sync three whole copies of `s` in a file whose directory

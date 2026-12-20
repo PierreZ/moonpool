@@ -179,10 +179,11 @@ impl StorageEngine {
     ///
     /// `ENOSPC` is an error the program may answer with a crash of its own,
     /// so a full disk is a crash the fault engine must admit, like a failed
-    /// write (moonpool #672): when the engine refuses that crash, the growth
-    /// fits.
-    pub(super) fn meets_full_disk(&self, owner_ip: IpAddr, growth: u64) -> bool {
-        if growth == 0 {
+    /// write: when the engine refuses that crash, the growth fits. A
+    /// `detached` operation (its future was dropped) has nobody to see the
+    /// error, so it pays no crash: its growth fits.
+    pub(super) fn meets_full_disk(&self, owner_ip: IpAddr, growth: u64, detached: bool) -> bool {
+        if growth == 0 || detached {
             return false;
         }
         let full = self

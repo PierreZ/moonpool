@@ -206,8 +206,9 @@ and under the simulator in its own `#[test]`.
   every record may then rot, each on a different machine.
 - Full disks: `set_disk_capacity` gives a disk a size (optionally
   amplified), so growth past it fails with `ENOSPC` and a delete or a
-  truncate frees space. `SystemSample::space` reports the free bytes
-  (`statvfs` in production).
+  truncate frees space. On a machine that holds shard copies, the fault
+  engine judges `ENOSPC` like a failed write: refused, the growth fits.
+  `SystemSample::space` reports the free bytes (`statvfs` in production).
 - Custom faults: `fault_factory` with a `FaultInjector` and its
   `FaultContext`. `chaos_duration` closes the chaos window and opens a
   quiet recovery tail; `chaos_until_run_ends` keeps chaos on for the whole
