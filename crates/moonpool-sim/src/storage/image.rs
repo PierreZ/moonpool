@@ -1035,6 +1035,11 @@ impl FileImage {
         self.damaged.iter_ones().collect()
     }
 
+    /// The sectors that hold a latent sector error.
+    pub(crate) fn unreadable_sectors(&self) -> Vec<u64> {
+        self.unreadable.iter_ones().collect()
+    }
+
     /// Whether any sector holds a write not synced.
     #[must_use]
     pub fn has_dirty(&self) -> bool {
