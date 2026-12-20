@@ -554,6 +554,12 @@ impl ShardBook {
         pure(|| book.engine.quorums())
     }
 
+    /// The engine admitted a disk error on `ip` at the price of the crash
+    /// it may cause (see [`Engine::crash_paid`]).
+    pub(crate) fn crash_paid(&self, ip: IpAddr) {
+        self.lock().engine.crash_paid(ip);
+    }
+
     /// Record a fault the code caused itself: counted, never refused.
     pub(crate) fn record(&self, fault: &Fault) {
         let mut book = self.lock();

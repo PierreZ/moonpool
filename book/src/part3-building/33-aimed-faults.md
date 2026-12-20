@@ -150,6 +150,8 @@ After a fault, every set of every shard on the target still keeps at least the c
 
 A fault that the code causes itself is recorded, not judged. A process that crashes itself (`SimContext::crash`, `SimContext::crash_self`) made that decision, so the engine counts it and never refuses it.
 
+A disk error that the code can answer with a crash of its own (a failed write, a failed sync, a failed directory sync) is judged when the simulator draws it, at the price of that crash: a crash of the machine with its dirty state now. When the engine refuses the crash, the error does not land (its coin is still drawn, so the seed replays). When it admits it, the crash that the code then causes itself is paid for: it excuses nothing.
+
 ## How the Engine Chooses
 
 Attrition does not draw a victim and ask. The engine lists what the rule allows and attrition draws from that list (see [Attrition](09-attrition.md)). For each candidate the engine answers an `Aim`:
@@ -187,7 +189,7 @@ A refused storage fault still makes its random draw, so the stream of a seed doe
 
 The engine checks the run, and either check makes it red:
 
-- **Never beyond the rule.** After every step, no set of a shard is below its rule. The copies are read off the disks at most every 100 ms of simulated time. A fault the engine admitted never puts a set there (the simulator stops a machine from writing once its crash is decided, so a copy cannot turn dirty and torn behind the engine's back). A fault the code causes itself (a self-crash, a retired process) is its own act: the engine records it and leaves out the shards that fault put below their rule on that machine, until they are back within it. What is left is damage that nobody judged, such as `corrupt_bytes_unjudged` past the rule or a direct world injection: `fault engine: no shard goes below its rule`.
+- **Never beyond the rule.** After every step, no set of a shard is below its rule. The copies are read off the disks at most every 100 ms of simulated time. A fault the engine admitted never puts a set there (the simulator stops a machine from writing once its crash is decided, so a copy cannot turn dirty and torn behind the engine's back). A fault the code causes itself (a self-crash, a retired process) is its own act: the engine records it and excuses only the copy it lost, on that machine, until the copy or the shard is back. A set below its rule is counted again as if the excused copies were kept, and a set still below its rule then is a breach. What is left is damage that nobody judged, such as `corrupt_bytes_unjudged` past the rule or a direct world injection: `fault engine: no shard goes below its rule`.
 - **It settles.** When the quiet tail ends, every shard is back within its rule, whatever put it below: `fault engine: every shard is back within its rule after the faults stop`. The repair must happen in the quiet tail, while the processes still run. In a run whose processes stop before `check()`, the quiet tail is the time between the end of the chaos window and the end of the workloads, so the engine judges before `check()` runs. In a run whose `check()` runs on the live processes (`chaos_until_run_ends`), the quiet tail is `check()` itself, so the engine judges once every `check()` returned, before the processes stop. A copy the code stopped and never restarted fails it.
 
 A must-reach mark, `shard: a shard spends time with no room left`, records that some shard reached the limit.

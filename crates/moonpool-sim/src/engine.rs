@@ -283,6 +283,10 @@ struct Machine {
     wipe_cancelled: bool,
     /// The kinds the machine's group allows; `None` for every kind.
     kinds: Option<BTreeSet<Kind>>,
+    /// The engine admitted a disk error on the machine with the price of
+    /// the crash it can cause ([`Engine::crash_paid`]): the crash that the
+    /// code then causes itself is the engine's, not the code's own.
+    crash_paid: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -394,9 +398,11 @@ pub struct Quorum {
 pub struct Engine {
     machines: BTreeMap<IpAddr, Machine>,
     shards: BTreeMap<String, Shard>,
-    /// The shards a fault of the code itself put below their rule, until
-    /// they are back within it.
-    self_caused: BTreeSet<String>,
+    /// For each shard below its rule, the machines whose copy a fault of
+    /// the code itself lost, until the copy or the shard is back. Only
+    /// those copies are excused: a breach that remains when they count as
+    /// kept is a fault nobody judged.
+    self_caused: BTreeMap<String, BTreeSet<IpAddr>>,
     /// Grows with every change of the state, so a reader can skip work
     /// when nothing changed.
     version: u64,
@@ -524,7 +530,16 @@ impl Engine {
         // the others needed, or a rule that asks for more) is the code's
         // own doing, as a retire is: no fault the engine admits explains it.
         if !below_before && self.below_rule().iter().any(|(shard, ..)| shard == name) {
-            self.self_caused.insert(name.to_string());
+            // No copy acted: every copy that loses something now is the
+            // declaration's to explain.
+            let lost: Vec<IpAddr> = self.shards.get(name).map_or_else(Vec::new, |shard| {
+                shard
+                    .sets()
+                    .flat_map(|(_, set)| set.iter().copied())
+                    .filter(|ip| self.loses_something(shard, *ip))
+                    .collect()
+            });
+            self.excuse(name, lost);
         }
         Ok(())
     }
@@ -611,6 +626,24 @@ impl Engine {
         self.version += 1;
         self.shards.remove(name);
         self.self_caused.remove(name);
+    }
+
+    /// Excuse the copies of `machines` in the shard `name`: the code lost
+    /// them itself.
+    fn excuse(&mut self, name: &str, machines: impl IntoIterator<Item = IpAddr>) {
+        self.self_caused
+            .entry(name.to_string())
+            .or_default()
+            .extend(machines);
+    }
+
+    /// The engine admitted a disk error on `ip` that the code may answer
+    /// with a crash of its own, judged as a crash of the machine now: that
+    /// crash, when [`record`](Self::record)ed, is paid for, and excuses
+    /// nothing. The mark ends when the machine's crash lands or it
+    /// restarts.
+    pub fn crash_paid(&mut self, ip: IpAddr) {
+        self.machines.entry(ip).or_default().crash_paid = true;
     }
 
     /// The names of the shards, in order.
@@ -1086,11 +1119,6 @@ impl Engine {
     pub fn record(&mut self, fault: &Fault) {
         let fault = &self.as_struck(fault);
         self.version += 1;
-        let before: BTreeSet<String> = self
-            .below_rule()
-            .into_iter()
-            .map(|(name, ..)| name)
-            .collect();
         let ip = fault.machine();
         let live = self.live(ip);
         let mut live_after = effect(fault, "", live, Copy::default()).0;
@@ -1114,27 +1142,87 @@ impl Engine {
         machine.live = live_after;
         machine.wipe_admitted = false;
         machine.wipe_cancelled = false;
+        // A crash that a disk error the engine admitted made the code
+        // cause is paid for: it excuses nothing.
+        let paid = std::mem::take(&mut machine.crash_paid)
+            && matches!(fault, Fault::Reboot(_) | Fault::Stop(_));
+        if paid {
+            return;
+        }
         for (name, ..) in self.below_rule() {
-            if !before.contains(&name) && self.holds(ip, &name) {
-                self.self_caused.insert(name);
+            if self.holds(ip, &name) && self.loses(ip, &name) {
+                self.excuse(&name, [ip]);
             }
         }
     }
 
     /// The sets below their rule that no fault of the code explains:
     /// `(shard, next, keeps, of, needs)`. A fault the engine admits never
-    /// puts a set there, and a fault the code causes itself
-    /// ([`record`](Self::record)) is its own: such a shard is left out
-    /// until it is back within its rule. What is left is a fault that
-    /// nobody judged.
+    /// puts a set there. A fault the code causes itself
+    /// ([`record`](Self::record), a declaration, a copy listed empty or
+    /// damaged) excuses only the copies it lost: the set is counted again
+    /// as if they were kept, and a set still below its rule then is a fault
+    /// that nobody judged.
     pub fn unexplained_breaches(&mut self) -> Vec<(String, bool, usize, usize, usize)> {
         let below = self.below_rule();
-        self.self_caused
-            .retain(|name| below.iter().any(|(shard, ..)| shard == name));
+        let mut excused = std::mem::take(&mut self.self_caused);
+        excused.retain(|name, machines| {
+            let Some(shard) = self.shards.get(name) else {
+                return false;
+            };
+            machines.retain(|ip| self.loses_something(shard, *ip));
+            !machines.is_empty() && below.iter().any(|(at, ..)| at == name)
+        });
+        self.self_caused = excused;
         below
             .into_iter()
-            .filter(|(shard, ..)| !self.self_caused.contains(shard))
+            .filter(|(name, next, _, _, needs)| {
+                let (Some(shard), Some(machines)) =
+                    (self.shards.get(name), self.self_caused.get(name))
+                else {
+                    return true;
+                };
+                shard
+                    .sets()
+                    .find(|(is_next, _)| is_next == next)
+                    .is_none_or(|(_, set)| self.kept_excusing(shard, set, machines) < *needs)
+            })
             .collect()
+    }
+
+    /// Whether `ip`'s copy of the shard `name` is lost whole, or loses a
+    /// record.
+    fn loses(&self, ip: IpAddr, name: &str) -> bool {
+        self.shards
+            .get(name)
+            .is_some_and(|shard| self.loses_something(shard, ip))
+    }
+
+    /// Whether `ip`'s copy of `shard` is lost whole, or loses a record.
+    fn loses_something(&self, shard: &Shard, ip: IpAddr) -> bool {
+        let live = self.live(ip);
+        std::iter::once(None)
+            .chain(shard.at_stake().into_iter().map(Some))
+            .any(|id| shard.lost_of(ip, live, id))
+    }
+
+    /// [`kept`](Self::kept) of `set`, with the copies of `excused` counted
+    /// as kept.
+    fn kept_excusing(
+        &self,
+        shard: &Shard,
+        set: &BTreeSet<IpAddr>,
+        excused: &BTreeSet<IpAddr>,
+    ) -> usize {
+        std::iter::once(None)
+            .chain(shard.at_stake().into_iter().map(Some))
+            .map(|id| {
+                set.iter()
+                    .filter(|ip| excused.contains(ip) || !shard.lost_of(**ip, self.live(**ip), id))
+                    .count()
+            })
+            .min()
+            .unwrap_or(0)
     }
 
     /// Every fault the rule allows now, in a stable order: for each machine,
@@ -1183,6 +1271,7 @@ impl Engine {
         let wiped = machine.live == Live::Wiping;
         machine.wipe_admitted = false;
         machine.wipe_cancelled = false;
+        machine.crash_paid = false;
         if machine.live != Live::Stopped {
             machine.live = Live::Down;
         }
@@ -1212,6 +1301,7 @@ impl Engine {
         machine.live = Live::Up;
         machine.wipe_admitted = false;
         machine.wipe_cancelled = false;
+        machine.crash_paid = false;
     }
 
     /// The disk of `ip` shows a byte keyed to a record of the shard: the
@@ -1296,7 +1386,6 @@ impl Engine {
     /// Answers whether a whole copy turned empty.
     pub fn unkeyed(&mut self, ip: IpAddr, shard: &str) -> bool {
         let name = shard;
-        let below_before = self.below_rule().iter().any(|(shard, ..)| shard == name);
         let Some(shard) = self.shards.get_mut(name) else {
             return false;
         };
@@ -1309,8 +1398,8 @@ impl Engine {
         }
         copy.empty = true;
         self.version += 1;
-        if !below_before && self.below_rule().iter().any(|(shard, ..)| shard == name) {
-            self.self_caused.insert(name.to_string());
+        if self.below_rule().iter().any(|(shard, ..)| shard == name) {
+            self.excuse(name, [ip]);
         }
         self.cancel_wipes_needed_by(name);
         true
@@ -1324,7 +1413,7 @@ impl Engine {
         if let Some(shard) = self.shards.get_mut(name)
             && shard.fresh.remove(&ip)
         {
-            self.self_caused.insert(name.to_string());
+            self.excuse(name, [ip]);
         }
         let repairs = self.repairs(name);
         if let Some(copy) = self.copy_mut(ip, name) {
@@ -1422,7 +1511,10 @@ impl Engine {
             // As for a whole copy: records damaged on the first read of a
             // copy the code listed were damaged before it listed them.
             if !records.damaged.is_empty() && shard.fresh.remove(&ip) {
-                self.self_caused.insert(name.to_string());
+                self.self_caused
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert(ip);
             }
             if records.is_empty() {
                 shard.records.remove(&ip);
@@ -1582,6 +1674,59 @@ mod tests {
             engine.unexplained_breaches().len(),
             1,
             "a self-crash on another shard excuses nothing on s"
+        );
+    }
+
+    #[test]
+    fn a_self_caused_loss_excuses_only_its_own_copy() {
+        let mut engine = engine(3);
+        engine
+            .declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule");
+        for m in 1..=3 {
+            engine.repaired(ip(m), "s");
+        }
+        engine.record(&Fault::Stop(ip(1)));
+        engine.record(&Fault::Stop(ip(2)));
+        assert_eq!(engine.unexplained_breaches(), Vec::new(), "the code's own");
+        engine.damaged(ip(3), "s");
+        assert_eq!(
+            engine.unexplained_breaches(),
+            vec![("s".to_string(), false, 0, 3, 2)],
+            "damage nobody judged on another member is not excused"
+        );
+    }
+
+    #[test]
+    fn a_crash_paid_by_a_disk_error_excuses_nothing() {
+        let mut engine = engine(3);
+        engine
+            .declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule");
+        for m in 1..=3 {
+            engine.repaired(ip(m), "s");
+        }
+        engine.set_dirty(ip(1), "s", true);
+        engine
+            .check(&Fault::Reboot(ip(1)))
+            .expect("all clean: a crash");
+        engine.crash_paid(ip(1));
+        engine
+            .apply(&Fault::Wipe(ip(2)))
+            .expect("the crash is not decided");
+        engine.record(&Fault::Reboot(ip(1)));
+        assert_eq!(
+            engine.unexplained_breaches(),
+            vec![("s".to_string(), false, 1, 3, 2)],
+            "the engine paid for the crash, then admitted a wipe: its breach"
+        );
+        engine.crash_landed(ip(1));
+        engine.restarted(ip(1));
+        engine.record(&Fault::Stop(ip(1)));
+        assert_eq!(
+            engine.unexplained_breaches(),
+            Vec::new(),
+            "the mark ends with the crash: a later self-stop is the code's"
         );
     }
 

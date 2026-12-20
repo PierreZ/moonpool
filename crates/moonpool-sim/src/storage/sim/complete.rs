@@ -151,12 +151,13 @@ impl StorageEngine {
     ///
     /// The engine judges the read as damage of the bytes asked for, and
     /// counts the verdict: nothing else judges this fault. The disk keeps
-    /// its bytes, so a store that repairs damage reads them again or
-    /// rewrites them. A store that repairs nothing
-    /// (`shard!(.., repairs = false)`) refuses its copy for good on what
-    /// it read: when the read costs such a copy, the bytes asked for stay
-    /// marked damaged until the code writes them again, so the engine keeps
-    /// counting the copy lost.
+    /// its bytes, but the program acts on what it read: a store that
+    /// repairs nothing (`shard!(.., repairs = false)`) refuses its copy for
+    /// good, and a store that repairs damage may hold the record lost in
+    /// memory until it fetches it again (a journal node marks the slot
+    /// faulty). So on a machine that holds a copy, the bytes asked for stay
+    /// marked damaged until the code writes them again, and the engine
+    /// keeps counting what the read cost.
     fn misdirect_read(
         &mut self,
         (file_id, owner_ip, path): (FileId, IpAddr, &str),
@@ -184,11 +185,11 @@ impl StorageEngine {
             return offset;
         }
         assert_reachable!("disk fault: read served from the wrong offset");
-        if self.state.loses_unrepaired_copy(owner_ip, &fault)
+        if self.state.holds_copies(owner_ip)
             && let Some(file) = self.state.files.get_mut(&file_id)
         {
             file.image.mark_damaged_bytes(asked);
-            assert_reachable!("disk fault: a misdirected read cost a copy that repairs nothing");
+            assert_reachable!("disk fault: a misdirected read left its bytes damaged");
         }
         self.record(
             path,
@@ -364,13 +365,17 @@ impl StorageEngine {
                     rekey: rekey.clone(),
                     ..Hypothesis::default()
                 },
-                false,
+                true,
             ),
             None => true,
         };
+        // A failed write is an error the program may answer with a crash
+        // of its own: the engine judges that crash too, with the machine's
+        // dirty state now.
         let random_eio = config.write_eio_probability > 0.0
             && eio_roll < weighted(config.write_eio_probability, range_weight)
-            && allowed(&self.state, None);
+            && allowed(&self.state, None)
+            && owner.is_none_or(|owner| self.state.crash_error_allowed(owner));
         if targeted || random_eio {
             assert_reachable!("disk fault: write failed with EIO");
             return WriteLanding::Eio;
@@ -480,10 +485,13 @@ impl StorageEngine {
             });
         };
         let config = self.state.config_for(owner_ip).clone();
-        // The coin is drawn first, so immunity never shifts the stream.
+        // The coin is drawn first, so immunity never shifts the stream. A
+        // failed sync is an error the program may answer with a crash of
+        // its own: the engine judges that crash, with the machine's dirty
+        // state now (immunity included).
         if config.sync_failure_probability > 0.0
             && sim_random::<f64>() < config.sync_failure_probability
-            && !self.state.immune(owner_ip)
+            && self.state.crash_error_allowed(owner_ip)
         {
             assert_reachable!("disk fault: sync failed");
             self.record(&path, StorageFaultKind::SyncFailure, None);
