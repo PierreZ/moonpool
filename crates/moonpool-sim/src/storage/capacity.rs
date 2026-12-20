@@ -15,7 +15,11 @@
 //! shrinking one frees its space at once.
 //!
 //! A full disk is a normal result, not chaos with a rate: the harness
-//! decides which disk is small and when. Recovery mode
+//! decides which disk is small and when. On a machine that holds copies of
+//! a declared shard, `ENOSPC` is an error the program may answer with a
+//! crash of its own, so the fault engine judges it like a failed write: it
+//! lands only when the engine admits a reboot of the machine, and otherwise
+//! the growth fits. Recovery mode
 //! ([`SimWorld::enter_recovery_mode`](crate::SimWorld::enter_recovery_mode))
 //! lifts every limit, so the quiet tail runs on disks with room. Setting a
 //! capacity in recovery mode does nothing. The limit belongs to the machine:

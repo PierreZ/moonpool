@@ -597,7 +597,7 @@ impl StorageEngine {
                 handle_id: pending.handle_id,
             });
         };
-        if !self.has_room(pending.owner_ip, needed) {
+        if self.meets_full_disk(pending.owner_ip, needed) {
             let sectors = 0..len.div_ceil(SECTOR_SIZE as u64);
             return Err(self.refuse_full((pending.owner_ip, file_id), &path, sectors, actions));
         }
@@ -728,7 +728,7 @@ impl StorageEngine {
             .files
             .get(&file_id)
             .map_or(0, |file| file.image.space_needed_for_write(offset, len));
-        if self.has_room(owner_ip, growth) {
+        if !self.meets_full_disk(owner_ip, growth) {
             return Ok(());
         }
         let sectors = sector_range(offset, len);

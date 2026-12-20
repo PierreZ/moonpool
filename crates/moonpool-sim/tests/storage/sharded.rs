@@ -3,12 +3,12 @@
 //! is its copy of every shard it holds, so a fault lands
 //! only while every shard of the machine keeps what its rule says.
 
-use std::net::IpAddr;
+use std::{io::ErrorKind, net::IpAddr};
 
 use crate::{local_runtime, run_as};
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_sim::engine::Kind;
-use moonpool_sim::{Keep, SECTOR_SIZE, SimWorld, StorageConfiguration};
+use moonpool_sim::{DiskCapacity, Keep, SECTOR_SIZE, SimWorld, StorageConfiguration};
 
 const SECTOR: u64 = SECTOR_SIZE as u64;
 
@@ -254,6 +254,61 @@ fn a_failed_sync_lands_only_where_its_crash_may() {
         );
         assert!(refused > 0, "the engine refused the crash ({directory})");
     }
+}
+
+/// Write and sync three whole copies of `s`, damage the second out of band
+/// when `damage_one`, then fill the first machine's disk and write past the
+/// end of its copy. Returns whether that write met `ENOSPC`, and the
+/// reboots the engine refused. A full disk is an error the program may
+/// answer with a crash of its own: the engine judges that crash.
+fn fill_a_copys_disk(damage_one: bool) -> (bool, u64) {
+    let nodes = ips(3);
+    let mut sim = SimWorld::new_with_seed(7);
+    sim.set_storage_config(StorageConfiguration::fast_local());
+    let shards = sim.install_shard_book(&nodes);
+    moonpool_sim::shard!(
+        "s",
+        keep = Keep::Majority,
+        members = nodes.iter().map(ToString::to_string)
+    );
+    for ip in &nodes {
+        write_copy(&mut sim, *ip, "registry");
+    }
+    if damage_one {
+        sim.corrupt_process_file_bytes(nodes[1], "registry", 0..SECTOR)
+            .expect("corrupt");
+    }
+    sim.set_disk_capacity(nodes[0], Some(DiskCapacity::new(4 * SECTOR)));
+    let full = local_runtime().block_on(async {
+        run_as(&mut sim, nodes[0], move |provider| async move {
+            let file = provider
+                .open("registry", OpenOptions::read_write())
+                .await
+                .expect("open");
+            match file.write_at(4 * SECTOR, &vec![0xA5; SECTOR_SIZE]).await {
+                Ok(_) => false,
+                Err(error) => {
+                    assert_eq!(error.kind(), ErrorKind::StorageFull, "only a full disk");
+                    true
+                }
+            }
+        })
+        .await
+    });
+    let refused = shards.counts().refused_of(Kind::Reboot);
+    moonpool_sim::shard::clear_sink();
+    (full, refused)
+}
+
+/// A full disk refuses a write only where the crash it may cause keeps
+/// the shard within its rule; elsewhere the write fits.
+#[test]
+fn a_full_disk_refuses_a_write_only_where_its_crash_may() {
+    let (full, _) = fill_a_copys_disk(false);
+    assert!(full, "two other clean copies: the disk is full");
+    let (full, refused) = fill_a_copys_disk(true);
+    assert!(!full, "the last copy the shard needs: the write fits");
+    assert!(refused > 0, "the engine refused the crash");
 }
 
 /// Write and sync three whole copies of `s` in a file whose directory
