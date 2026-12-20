@@ -590,70 +590,42 @@ fn run(seed: u64) {
     moonpool_buggify::shard::clear_sink();
 }
 
-/// Two seeds per test: a slow CI runner kills a test at 10 seconds, and
-/// three seeds came close to it.
-fn run_seeds(first: u64) {
-    for seed in first..first + 2 {
-        run(seed);
-    }
+/// One test per seed: a slow CI runner kills a test at 10 seconds, and two
+/// seeds in one test came close to it. Every seed still runs.
+macro_rules! seeds {
+    ($($name:ident = $seed:literal),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                run($seed);
+            }
+        )*
+    };
 }
 
-#[test]
-fn the_price_agrees_with_the_oracle_seeds_0_and_1() {
-    run_seeds(0);
-}
-
-#[test]
-fn the_price_agrees_with_the_oracle_seeds_2_and_3() {
-    run_seeds(2);
-}
-
-#[test]
-fn the_price_agrees_with_the_oracle_seeds_4_and_5() {
-    run_seeds(4);
-}
-
-#[test]
-fn the_price_agrees_with_the_oracle_seeds_6_and_7() {
-    run_seeds(6);
-}
-
-#[test]
-fn the_price_agrees_with_the_oracle_seeds_8_and_9() {
-    run_seeds(8);
-}
-
-#[test]
-fn the_price_agrees_with_the_oracle_seeds_10_and_11() {
-    run_seeds(10);
-}
-
-#[test]
-fn the_price_agrees_with_the_oracle_seeds_12_and_13() {
-    run_seeds(12);
-}
-
-#[test]
-fn the_price_agrees_with_the_oracle_seeds_14_and_15() {
-    run_seeds(14);
-}
-
-#[test]
-fn the_price_agrees_with_the_oracle_seeds_16_and_17() {
-    run_seeds(16);
-}
-
-#[test]
-fn the_price_agrees_with_the_oracle_seeds_18_and_19() {
-    run_seeds(18);
-}
-
-#[test]
-fn the_price_agrees_with_the_oracle_seeds_20_and_21() {
-    run_seeds(20);
-}
-
-#[test]
-fn the_price_agrees_with_the_oracle_seeds_22_and_23() {
-    run_seeds(22);
-}
+seeds!(
+    the_price_agrees_with_the_oracle_seed_0 = 0,
+    the_price_agrees_with_the_oracle_seed_1 = 1,
+    the_price_agrees_with_the_oracle_seed_2 = 2,
+    the_price_agrees_with_the_oracle_seed_3 = 3,
+    the_price_agrees_with_the_oracle_seed_4 = 4,
+    the_price_agrees_with_the_oracle_seed_5 = 5,
+    the_price_agrees_with_the_oracle_seed_6 = 6,
+    the_price_agrees_with_the_oracle_seed_7 = 7,
+    the_price_agrees_with_the_oracle_seed_8 = 8,
+    the_price_agrees_with_the_oracle_seed_9 = 9,
+    the_price_agrees_with_the_oracle_seed_10 = 10,
+    the_price_agrees_with_the_oracle_seed_11 = 11,
+    the_price_agrees_with_the_oracle_seed_12 = 12,
+    the_price_agrees_with_the_oracle_seed_13 = 13,
+    the_price_agrees_with_the_oracle_seed_14 = 14,
+    the_price_agrees_with_the_oracle_seed_15 = 15,
+    the_price_agrees_with_the_oracle_seed_16 = 16,
+    the_price_agrees_with_the_oracle_seed_17 = 17,
+    the_price_agrees_with_the_oracle_seed_18 = 18,
+    the_price_agrees_with_the_oracle_seed_19 = 19,
+    the_price_agrees_with_the_oracle_seed_20 = 20,
+    the_price_agrees_with_the_oracle_seed_21 = 21,
+    the_price_agrees_with_the_oracle_seed_22 = 22,
+    the_price_agrees_with_the_oracle_seed_23 = 23,
+);
