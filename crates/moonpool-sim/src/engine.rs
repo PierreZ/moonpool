@@ -283,10 +283,24 @@ struct Machine {
     wipe_cancelled: bool,
     /// The kinds the machine's group allows; `None` for every kind.
     kinds: Option<BTreeSet<Kind>>,
+    /// Who pays for the crash the code causes itself ([`Crash`]).
+    crash: Crash,
+}
+
+/// Who pays for a crash of a machine that the code causes itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Crash {
+    /// No such crash is pending.
+    #[default]
+    None,
     /// The engine admitted a disk error on the machine with the price of
     /// the crash it can cause ([`Engine::crash_paid`]): the crash that the
     /// code then causes itself is the engine's, not the code's own.
-    crash_paid: bool,
+    Paid,
+    /// The crash decided for the machine is the code's own
+    /// ([`Engine::record`]): the code keeps running until the kill lands,
+    /// and a write it makes until then is torn by its own crash.
+    Own,
 }
 
 #[derive(Debug, Clone)]
@@ -469,7 +483,7 @@ impl Engine {
         next: Option<Vec<IpAddr>>,
     ) -> Result<(), NoRule> {
         self.version += 1;
-        let below_before = self.below_rule().iter().any(|(shard, ..)| shard == name);
+        let breached_before = self.breached_unexcused(name);
         let keep = match (keep, self.shards.get(name)) {
             (Some(keep), _) => keep,
             (None, Some(shard)) => shard.keep,
@@ -529,7 +543,12 @@ impl Engine {
         // A declaration that takes a set below its rule (it drops a copy
         // the others needed, or a rule that asks for more) is the code's
         // own doing, as a retire is: no fault the engine admits explains it.
-        if !below_before && self.below_rule().iter().any(|(shard, ..)| shard == name) {
+        // A shard below its rule already, with every breach excused, counts
+        // as within it: a call that drops the excused copies, or the copy
+        // they leaned on, makes a breach of its own. The judgement is per
+        // shard: a breach no act explains in one set before the call (a
+        // move's `next`) keeps the call from excusing a breach in another.
+        if !breached_before && self.breached_unexcused(name) {
             // No copy acted: every copy that loses something now is the
             // declaration's to explain.
             let lost: Vec<IpAddr> = self.shards.get(name).map_or_else(Vec::new, |shard| {
@@ -646,7 +665,7 @@ impl Engine {
     /// restarts: a program that survives the error keeps its machine out
     /// of the room of other faults until then.
     pub fn crash_paid(&mut self, ip: IpAddr) {
-        self.machines.entry(ip).or_default().crash_paid = true;
+        self.machines.entry(ip).or_default().crash = Crash::Paid;
     }
 
     /// The names of the shards, in order.
@@ -794,7 +813,7 @@ impl Engine {
             && self
                 .machines
                 .get(&ip)
-                .is_none_or(|machine| !machine.crash_paid)
+                .is_none_or(|machine| machine.crash != Crash::Paid)
     }
 
     /// [`available_besides`](Self::available_besides) for every record at
@@ -857,6 +876,26 @@ impl Engine {
     pub fn check(&self, fault: &Fault) -> Result<(), Refusal> {
         let fault = &self.as_struck(fault);
         self.check_with(fault, &self.exposure(fault.machine()))
+    }
+
+    /// Whether the rule allows a disk error on `ip` that the code may
+    /// answer with a crash of its own: a [`Fault::Reboot`] judged with every
+    /// copy on `ip` dirty. The code keeps running between the error and its
+    /// crash, and the writes it makes then are torn by that crash, so the
+    /// price is that of a crash over unsynced writes, whatever the disk
+    /// shows now.
+    ///
+    /// # Errors
+    ///
+    /// The [`Refusal`] of [`check`](Self::check).
+    pub fn check_crash_error(&self, ip: IpAddr) -> Result<(), Refusal> {
+        let mut what_if = self.clone();
+        for shard in what_if.shards.values_mut() {
+            if shard.holds(ip) {
+                shard.copies.entry(ip).or_default().dirty = true;
+            }
+        }
+        what_if.check(&Fault::Reboot(ip))
     }
 
     fn check_with(&self, fault: &Fault, exposure: &[Exposure<'_>]) -> Result<(), Refusal> {
@@ -1174,7 +1213,11 @@ impl Engine {
         // A crash that a disk error the engine admitted made the code
         // cause is paid for: it excuses nothing. A stop is more than the
         // crash that was paid: the code chose to stay down.
-        let paid = std::mem::take(&mut machine.crash_paid) && matches!(fault, Fault::Reboot(_));
+        let paid =
+            std::mem::take(&mut machine.crash) == Crash::Paid && matches!(fault, Fault::Reboot(_));
+        if own && !paid && live_after == Live::Crashing {
+            machine.crash = Crash::Own;
+        }
         if !own || paid {
             return;
         }
@@ -1223,18 +1266,38 @@ impl Engine {
         self.self_caused = excused;
         below
             .into_iter()
-            .filter(|(name, next, _, _, needs)| {
-                let (Some(shard), Some(machines)) =
-                    (self.shards.get(name), self.self_caused.get(name))
-                else {
-                    return true;
-                };
-                shard
-                    .sets()
-                    .find(|(is_next, _)| is_next == next)
-                    .is_none_or(|(_, set)| self.kept_excusing(shard, set, machines) < *needs)
-            })
+            .filter(|(name, next, _, _, needs)| self.unexcused(name, *next, *needs))
             .collect()
+    }
+
+    /// Whether a set of the shard `name` is below its rule with the copies
+    /// excused now counted as kept: a breach that no act of the code
+    /// explains, as [`unexplained_breaches`](Self::unexplained_breaches)
+    /// judges it.
+    fn breached_unexcused(&self, name: &str) -> bool {
+        self.below_rule()
+            .iter()
+            .any(|(at, next, _, _, needs)| at == name && self.unexcused(name, *next, *needs))
+    }
+
+    /// Whether the set `next` of the shard `name` keeps fewer than `needs`
+    /// copies with the copies excused now counted as kept.
+    fn unexcused(&self, name: &str, next: bool, needs: usize) -> bool {
+        let (Some(shard), Some(machines)) = (self.shards.get(name), self.self_caused.get(name))
+        else {
+            return true;
+        };
+        shard
+            .sets()
+            .find(|(is_next, _)| *is_next == next)
+            .is_none_or(|(_, set)| self.kept_excusing(shard, set, machines) < needs)
+    }
+
+    /// Whether `ip`'s whole copy of the shard `name` is lost.
+    fn loses_copy(&self, ip: IpAddr, name: &str) -> bool {
+        self.shards
+            .get(name)
+            .is_some_and(|shard| shard.holds(ip) && shard.lost_of(ip, self.live(ip), None))
     }
 
     /// Whether `ip`'s copy of `shard` is lost whole, or loses a record.
@@ -1307,7 +1370,7 @@ impl Engine {
         let wiped = machine.live == Live::Wiping;
         machine.wipe_admitted = false;
         machine.wipe_cancelled = false;
-        machine.crash_paid = false;
+        machine.crash = Crash::None;
         if machine.live != Live::Stopped {
             machine.live = Live::Down;
         }
@@ -1337,7 +1400,7 @@ impl Engine {
         machine.live = Live::Up;
         machine.wipe_admitted = false;
         machine.wipe_cancelled = false;
-        machine.crash_paid = false;
+        machine.crash = Crash::None;
     }
 
     /// The disk of `ip` shows a byte keyed to a record of the shard: the
@@ -1503,17 +1566,32 @@ impl Engine {
     /// The machine's copy of the shard holds writes that are not synced
     /// (`true`), or every write is synced (`false`). A copy that becomes
     /// dirty on a machine whose crash is decided is lost at once, with no
-    /// judgement: the caller keeps such a machine from writing.
+    /// judgement: the caller keeps such a machine from writing. A crash
+    /// the code decided itself is the exception: the code runs until the
+    /// kill lands, and the copy it makes dirty until then is its own loss.
     ///
     /// A machine whose wipe a declaration cancelled into a crash, and whose
     /// copy turns out dirty, counts as up again: its kill keeps the page
     /// cache, so the crash tears nothing ([`wipe_cancelled`](Self::wipe_cancelled)).
     pub fn set_dirty(&mut self, ip: IpAddr, shard: &str, dirty: bool) {
+        let lost_before = self.loses_copy(ip, shard);
         if let Some(copy) = self.copy_mut(ip, shard)
             && copy.dirty != dirty
         {
             copy.dirty = dirty;
             self.version += 1;
+        }
+        // A write the code makes after it decided its own crash is torn by
+        // that crash: the loss is the code's own, as the crash is.
+        if !lost_before
+            && self.loses_copy(ip, shard)
+            && self
+                .machines
+                .get(&ip)
+                .is_some_and(|machine| machine.crash == Crash::Own)
+            && self.below_rule().iter().any(|(name, ..)| name == shard)
+        {
+            self.excuse(shard, [ip]);
         }
         if dirty
             && let Some(machine) = self.machines.get_mut(&ip)
@@ -2123,6 +2201,108 @@ mod tests {
         e.set_dirty(ip(1), "s", false);
         assert!(e.check(&Fault::Damage(ip(1), "s".into())).is_err());
         assert!(e.check(&Fault::Reboot(ip(1))).is_ok());
+    }
+
+    /// The code lists six machines and only one holds the shard: the
+    /// copies the disks show empty are the code's own doing, excused as
+    /// far as the rule needs. A later call that drops the excused copies
+    /// and the one clean copy, and keeps three empty ones, makes a breach
+    /// of its own: no fault the engine admits explains it.
+    #[test]
+    fn a_call_that_breaks_an_excused_shard_is_the_codes_own() {
+        let mut e = engine(6);
+        let all = [ip(1), ip(2), ip(3), ip(4), ip(5), ip(6)];
+        e.declare("s", Some(Keep::AtLeast(3)), all, None)
+            .expect("rule given");
+        e.keyed(ip(5), "s");
+        for at in [1, 2, 3, 4, 6] {
+            e.unkeyed(ip(at), "s");
+        }
+        assert!(!e.below_rule().is_empty(), "one clean copy of six");
+        assert!(
+            e.unexplained_breaches().is_empty(),
+            "the code listed copies that hold nothing"
+        );
+        e.declare("s", None, [ip(1), ip(2), ip(3)], None)
+            .expect("rule kept");
+        assert!(
+            e.unexplained_breaches().is_empty(),
+            "the call dropped the copies the shard leaned on"
+        );
+    }
+
+    /// The same call, made before any step check prunes the excuses, is
+    /// still the code's own. A breach no act of the code explains before
+    /// the call stays one after it: the call excuses nothing.
+    #[test]
+    fn a_call_excuses_nothing_on_a_shard_already_broken() {
+        let six = |unjudged: bool| {
+            let mut e = engine(6);
+            let all = [ip(1), ip(2), ip(3), ip(4), ip(5), ip(6)];
+            e.declare("s", Some(Keep::AtLeast(3)), all, None)
+                .expect("rule given");
+            e.keyed(ip(5), "s");
+            for at in [1, 2, 3, 4, 6] {
+                e.unkeyed(ip(at), "s");
+            }
+            if unjudged {
+                // The clean copy is lost to damage nobody judged.
+                e.repaired(ip(5), "s");
+                e.damaged(ip(5), "s");
+            }
+            e.declare("s", None, [ip(1), ip(2), ip(3)], None)
+                .expect("rule kept");
+            e.unexplained_breaches()
+        };
+        assert!(six(false).is_empty(), "the call's own breach");
+        assert!(
+            !six(true).is_empty(),
+            "the damage of the clean copy stays unexplained"
+        );
+    }
+
+    /// The code decides its own crash while its copy is clean, and keeps
+    /// writing until the kill lands: the crash tears what it wrote, a loss
+    /// of the code's own. After a crash the engine admitted, the caller
+    /// keeps the machine from writing, so the same loss is a fault nobody
+    /// judged.
+    #[test]
+    fn a_write_after_the_codes_own_crash_is_its_own_loss() {
+        let after = |own: bool| {
+            let mut e = engine(3);
+            e.declare("s", Some(Keep::All), [ip(1), ip(2), ip(3)], None)
+                .expect("rule given");
+            if own {
+                e.record(&Fault::Reboot(ip(3)));
+            } else {
+                e.apply(&Fault::Reboot(ip(3))).expect("a clean reboot");
+            }
+            assert!(e.below_rule().is_empty(), "a clean crash takes nothing");
+            e.set_dirty(ip(3), "s", true);
+            assert!(!e.below_rule().is_empty(), "the crash tears the write");
+            e.unexplained_breaches()
+        };
+        assert!(after(true).is_empty(), "the code's own crash");
+        assert!(!after(false).is_empty(), "a write the caller let through");
+    }
+
+    /// A disk error the code answers with a crash is priced as a crash
+    /// over unsynced writes: the code writes until the kill lands. A clean
+    /// reboot of the same machine is a pause.
+    #[test]
+    fn a_disk_error_is_priced_as_a_crash_over_unsynced_writes() {
+        let mut e = engine(3);
+        e.declare("all", Some(Keep::All), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        assert!(e.check(&Fault::Reboot(ip(3))).is_ok(), "a clean reboot");
+        assert!(
+            matches!(e.check_crash_error(ip(3)), Err(Refusal::Rule { .. })),
+            "the crash may tear the copy, and the rule needs every copy"
+        );
+        let mut m = engine(3);
+        m.declare("most", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        assert!(m.check_crash_error(ip(3)).is_ok(), "two copies stay");
     }
 
     #[test]

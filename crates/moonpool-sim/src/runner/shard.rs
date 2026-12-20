@@ -497,9 +497,24 @@ impl ShardBook {
     /// Judge `fault` with the one rule and count the answer. Read the state
     /// of the copies off the disks with [`refresh`](Self::refresh) first.
     pub(crate) fn judge(&self, fault: &Fault) -> Result<(), Refusal> {
+        self.judge_by(fault, |engine| engine.check(fault))
+    }
+
+    /// Judge a disk error on `ip` at the price of the crash the code may
+    /// answer it with ([`Engine::check_crash_error`]), and count the answer
+    /// as a judgement of a reboot of `ip`.
+    pub(crate) fn judge_crash_error(&self, ip: IpAddr) -> Result<(), Refusal> {
+        self.judge_by(&Fault::Reboot(ip), |engine| engine.check_crash_error(ip))
+    }
+
+    fn judge_by(
+        &self,
+        fault: &Fault,
+        check: impl FnOnce(&Engine) -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
         let mut book = self.lock();
         let book = &mut *book;
-        let verdict = pure(|| book.engine.check(fault));
+        let verdict = pure(|| check(&book.engine));
         let counts = match verdict {
             Ok(()) => &mut book.counts.allowed,
             Err(_) => &mut book.counts.refused,
