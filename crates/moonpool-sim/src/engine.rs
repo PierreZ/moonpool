@@ -1667,9 +1667,6 @@ fn record_lost(live: Live, records: Option<&Records>, id: u64) -> bool {
     })
 }
 
-/// Whether a machine in this state runs: neither down nor going down. A
-/// copy on a machine that does not run is not lost (a reboot is a pause),
-/// but no fault counts on it (see `Engine::available_besides`).
 /// Whether `fault` is damage that heals on the copy of shard `name`: damage
 /// of that shard, which the code repairs while it runs. On a copy damaged
 /// already it is no fault that takes the copy (the copy is lost), and
@@ -1679,6 +1676,10 @@ fn heals(fault: &Fault, name: &str, shard: &Shard) -> bool {
         && matches!(fault, Fault::Damage(_, target) | Fault::Record(_, target, _) if target == name)
 }
 
+/// Whether a machine in this state runs: neither down nor going down. A
+/// copy on a machine that does not run is not lost (a reboot is a pause),
+/// but only damage that heals counts on it (see
+/// `Engine::available_besides`).
 fn runs(live: Live) -> bool {
     matches!(live, Live::Up | Live::Wiping)
 }
