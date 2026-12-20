@@ -17,6 +17,12 @@
 //! chunks while the run writes them, and stops at the first chunk that no
 //! behaviour matches.
 //!
+//! A trace also writes itself as the NDJSON file of a
+//! [Specular](https://github.com/specular-org/Specular) trace harness
+//! ([`Trace::to_specular_ndjson`], [`SpecularFormat`]), so Specular's agents
+//! can validate their models against simulation runs with no
+//! instrumentation of their own.
+//!
 //! The crate has no dependency and does not need the simulator: a sans-I/O
 //! harness records events itself, and `moonpool-sim` builds a [`Trace`]
 //! from its captured timeline. Running TLC needs a platform that can start
@@ -43,6 +49,7 @@
 
 mod check;
 mod live;
+mod specular;
 mod trace;
 mod value;
 
@@ -51,5 +58,6 @@ pub use check::{
     TraceCheck, Verdict,
 };
 pub use live::{DEFAULT_BACKLOG, DEFAULT_CHUNK, Live, LiveCheck, MAX_CHUNK};
+pub use specular::SpecularFormat;
 pub use trace::{EVENT_FIELD, Trace};
 pub use value::{Value, ValueError};

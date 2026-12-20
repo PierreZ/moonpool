@@ -45,5 +45,8 @@ Traces of Distributed Programs Against TLA+ Specifications" (2024).
 - The trace spec's configuration must check the end invariant
   (`TraceUnfinished == l <= Len(Trace)`) as its last `INVARIANT`;
   `TraceCheck` refuses it otherwise.
+- `Trace::to_specular_ndjson` (or `SpecularFormat`) writes the trace as the
+  NDJSON file of a [Specular](https://github.com/specular-org/Specular)
+  trace harness: a `config` line, then one `trace` line per event.
 - The book chapter "Checking Runs Against a TLA+ Spec" explains the trace
   spec, the verdicts and the controls.
