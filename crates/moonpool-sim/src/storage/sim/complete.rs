@@ -185,11 +185,28 @@ impl StorageEngine {
             return offset;
         }
         assert_reachable!("disk fault: read served from the wrong offset");
-        if self.state.holds_copies(owner_ip)
-            && let Some(file) = self.state.files.get_mut(&file_id)
-        {
-            file.image.mark_damaged_bytes(asked);
-            assert_reachable!("disk fault: a misdirected read left its bytes damaged");
+        let unrepaired = self.state.loses_unrepaired_copy(owner_ip, &fault);
+        let holds = self.state.holds_copies(owner_ip);
+        if let Some(file) = self.state.files.get_mut(&file_id) {
+            if unrepaired {
+                file.image.mark_damaged_bytes(asked);
+                assert_reachable!(
+                    "disk fault: a misdirected read cost a copy that repairs nothing"
+                );
+            } else if holds {
+                let records: Vec<Range<u64>> = file
+                    .image
+                    .keys()
+                    .overlapping(asked.clone())
+                    .map(|(bytes, _)| bytes.start.max(asked.start)..bytes.end.min(asked.end))
+                    .collect();
+                if !records.is_empty() {
+                    assert_reachable!("disk fault: a misdirected read left its records damaged");
+                }
+                for bytes in records {
+                    file.image.mark_damaged_bytes(bytes);
+                }
+            }
         }
         self.record(
             path,
@@ -369,12 +386,10 @@ impl StorageEngine {
             ),
             None => true,
         };
-        // A failed write is an error the program may answer with a crash
-        // of its own: the engine judges that crash too, with the machine's
-        // dirty state now.
+        // A failed write lands nothing: it costs only the crash the program
+        // may answer it with, judged with the machine's dirty state now.
         let random_eio = config.write_eio_probability > 0.0
             && eio_roll < weighted(config.write_eio_probability, range_weight)
-            && allowed(&self.state, None)
             && owner.is_none_or(|owner| self.state.crash_error_allowed(owner));
         if targeted || random_eio {
             assert_reachable!("disk fault: write failed with EIO");
@@ -658,7 +673,9 @@ impl StorageEngine {
                     unreadable: vec![(path.to_string(), bytes.clone())],
                     ..Hypothesis::damage(path, bytes)
                 };
+                // The program may answer the error with a crash of its own.
                 self.state.fault_allowed(owner_ip, &fault, false)
+                    && self.state.crash_error_allowed(owner_ip)
             });
         let random_hit = planted.is_some();
         if let Some(page) = planted {
@@ -797,8 +814,11 @@ impl StorageEngine {
             durable: false,
             ..lost.clone()
         });
+        // The next sync reports the error: the program may answer it with a
+        // crash of its own, judged now as for a failed sync.
         if !self.state.fault_allowed(owner_ip, &lost, true)
             || kept.is_some_and(|kept| !self.state.fault_allowed(owner_ip, &kept, true))
+            || !self.state.crash_error_allowed(owner_ip)
         {
             assert_reachable!("fault engine: a failed writeback is refused");
             return;

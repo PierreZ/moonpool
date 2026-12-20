@@ -639,9 +639,12 @@ impl Engine {
 
     /// The engine admitted a disk error on `ip` that the code may answer
     /// with a crash of its own, judged as a crash of the machine now: that
-    /// crash, when [`record`](Self::record)ed, is paid for, and excuses
-    /// nothing. The mark ends when the machine's crash lands or it
-    /// restarts.
+    /// crash, when [`record`](Self::record)ed as a reboot, is paid for, and
+    /// excuses nothing. Until then no other fault counts on the machine's
+    /// copies, as for a machine going down. The mark ends when the code
+    /// records a fault of the machine, when its crash lands or when it
+    /// restarts: a program that survives the error keeps its machine out
+    /// of the room of other faults until then.
     pub fn crash_paid(&mut self, ip: IpAddr) {
         self.machines.entry(ip).or_default().crash_paid = true;
     }
@@ -778,9 +781,20 @@ impl Engine {
         id: Option<u64>,
     ) -> usize {
         set.iter()
-            .filter(|at| **at != ip && runs(self.live(**at)))
+            .filter(|at| **at != ip && self.runs_now(**at))
             .filter(|at| !shard.lost_of(**at, self.live(**at), id))
             .count()
+    }
+
+    /// Whether `ip` runs and no crash is paid for it
+    /// ([`crash_paid`](Self::crash_paid)): a paid crash is decided by the
+    /// code, so the next fault must not count on the machine's copies.
+    fn runs_now(&self, ip: IpAddr) -> bool {
+        runs(self.live(ip))
+            && self
+                .machines
+                .get(&ip)
+                .is_none_or(|machine| !machine.crash_paid)
     }
 
     /// [`available_besides`](Self::available_besides) for every record at
@@ -1106,7 +1120,7 @@ impl Engine {
     /// judgement between. Unlike [`record`](Self::record), the engine owns
     /// the fault: a later declaration may cancel its wipe.
     pub fn applied(&mut self, fault: &Fault) {
-        self.record(fault);
+        self.strike(fault, false);
         if let Fault::Wipe(ip) = fault
             && let Some(machine) = self.machines.get_mut(ip)
         {
@@ -1115,11 +1129,26 @@ impl Engine {
     }
 
     /// Apply `fault` with no judgement: a fault the code causes itself (a
-    /// self-crash), which the engine counts but never refuses.
+    /// self-crash), which the engine counts but never refuses. It excuses
+    /// each copy of the machine that it newly loses (a whole copy or a
+    /// record), in a shard it leaves below its rule; a copy lost before
+    /// stays as it was judged.
     pub fn record(&mut self, fault: &Fault) {
+        self.strike(fault, true);
+    }
+
+    /// Apply `fault`: the code's own when `own`, else a fault the engine
+    /// admitted, which excuses nothing.
+    fn strike(&mut self, fault: &Fault, own: bool) {
         let fault = &self.as_struck(fault);
         self.version += 1;
         let ip = fault.machine();
+        let before: BTreeMap<String, Vec<bool>> = self
+            .shards
+            .iter()
+            .filter(|(_, shard)| shard.holds(ip))
+            .map(|(name, shard)| (name.clone(), self.losses(shard, ip)))
+            .collect();
         let live = self.live(ip);
         let mut live_after = effect(fault, "", live, Copy::default()).0;
         if live == Live::Stopped {
@@ -1143,17 +1172,35 @@ impl Engine {
         machine.wipe_admitted = false;
         machine.wipe_cancelled = false;
         // A crash that a disk error the engine admitted made the code
-        // cause is paid for: it excuses nothing.
-        let paid = std::mem::take(&mut machine.crash_paid)
-            && matches!(fault, Fault::Reboot(_) | Fault::Stop(_));
-        if paid {
+        // cause is paid for: it excuses nothing. A stop is more than the
+        // crash that was paid: the code chose to stay down.
+        let paid = std::mem::take(&mut machine.crash_paid) && matches!(fault, Fault::Reboot(_));
+        if !own || paid {
             return;
         }
         for (name, ..) in self.below_rule() {
-            if self.holds(ip, &name) && self.loses(ip, &name) {
+            let (Some(was), Some(shard)) = (before.get(&name), self.shards.get(&name)) else {
+                continue;
+            };
+            let newly = self
+                .losses(shard, ip)
+                .iter()
+                .zip(was)
+                .any(|(now, was)| *now && !*was);
+            if newly {
                 self.excuse(&name, [ip]);
             }
         }
+    }
+
+    /// For the whole copy, then each record at stake: whether `ip`'s copy
+    /// of `shard` loses it.
+    fn losses(&self, shard: &Shard, ip: IpAddr) -> Vec<bool> {
+        let live = self.live(ip);
+        std::iter::once(None)
+            .chain(shard.at_stake().into_iter().map(Some))
+            .map(|id| shard.lost_of(ip, live, id))
+            .collect()
     }
 
     /// The sets below their rule that no fault of the code explains:
@@ -1190,20 +1237,9 @@ impl Engine {
             .collect()
     }
 
-    /// Whether `ip`'s copy of the shard `name` is lost whole, or loses a
-    /// record.
-    fn loses(&self, ip: IpAddr, name: &str) -> bool {
-        self.shards
-            .get(name)
-            .is_some_and(|shard| self.loses_something(shard, ip))
-    }
-
     /// Whether `ip`'s copy of `shard` is lost whole, or loses a record.
     fn loses_something(&self, shard: &Shard, ip: IpAddr) -> bool {
-        let live = self.live(ip);
-        std::iter::once(None)
-            .chain(shard.at_stake().into_iter().map(Some))
-            .any(|id| shard.lost_of(ip, live, id))
+        self.losses(shard, ip).into_iter().any(|lost| lost)
     }
 
     /// [`kept`](Self::kept) of `set`, with the copies of `excused` counted
@@ -1392,13 +1428,20 @@ impl Engine {
         if !shard.keyed || !shard.holds(ip) {
             return false;
         }
+        let live = self
+            .machines
+            .get(&ip)
+            .map_or(Live::Up, |machine| machine.live);
         let copy = shard.copies.entry(ip).or_default();
         if copy.empty {
             return false;
         }
+        // A copy lost before (damaged, stopped) loses nothing more here:
+        // its loss stays as it was judged.
+        let lost_before = lost(live, *copy);
         copy.empty = true;
         self.version += 1;
-        if self.below_rule().iter().any(|(shard, ..)| shard == name) {
+        if !lost_before && self.below_rule().iter().any(|(shard, ..)| shard == name) {
             self.excuse(name, [ip]);
         }
         self.cancel_wipes_needed_by(name);
@@ -1711,23 +1754,69 @@ mod tests {
             .check(&Fault::Reboot(ip(1)))
             .expect("all clean: a crash");
         engine.crash_paid(ip(1));
-        engine
-            .apply(&Fault::Wipe(ip(2)))
-            .expect("the crash is not decided");
+        assert!(
+            engine.check(&Fault::Wipe(ip(2))).is_err(),
+            "the paid crash is decided by the code: no fault counts on its copy"
+        );
         engine.record(&Fault::Reboot(ip(1)));
+        assert_eq!(engine.unexplained_breaches(), Vec::new());
+        // Damage nobody judged on a second copy: the paid crash excuses
+        // nothing, so the breach shows.
+        engine.damaged(ip(2), "s");
         assert_eq!(
             engine.unexplained_breaches(),
             vec![("s".to_string(), false, 1, 3, 2)],
-            "the engine paid for the crash, then admitted a wipe: its breach"
+            "the paid crash is the engine's: it hides no breach"
         );
-        engine.crash_landed(ip(1));
-        engine.restarted(ip(1));
+    }
+
+    #[test]
+    fn a_paid_crash_does_not_cover_a_stop() {
+        let mut engine = engine(3);
+        engine
+            .declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule");
+        for m in 1..=3 {
+            engine.repaired(ip(m), "s");
+        }
+        engine.crash_paid(ip(1));
+        engine.record(&Fault::Stop(ip(2)));
         engine.record(&Fault::Stop(ip(1)));
         assert_eq!(
             engine.unexplained_breaches(),
             Vec::new(),
-            "the mark ends with the crash: a later self-stop is the code's"
+            "two stops the code chose: each excuses its own copy"
         );
+    }
+
+    #[test]
+    fn a_fault_on_a_copy_lost_before_excuses_nothing() {
+        for own in [true, false] {
+            let mut engine = engine(3);
+            engine
+                .declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+                .expect("rule");
+            for m in 1..=3 {
+                engine.repaired(ip(m), "s");
+            }
+            engine
+                .apply(&Fault::Damage(ip(1), "s".into()))
+                .expect("two of three kept");
+            engine.damaged(ip(2), "s");
+            assert_eq!(engine.unexplained_breaches().len(), 1);
+            if own {
+                engine.record(&Fault::Stop(ip(1)));
+            } else {
+                engine
+                    .apply(&Fault::Reboot(ip(1)))
+                    .expect("a fault piles on a lost copy");
+            }
+            assert_eq!(
+                engine.unexplained_breaches().len(),
+                1,
+                "own {own}: the copy was lost before, the breach stays"
+            );
+        }
     }
 
     fn engine(machines: u8) -> Engine {

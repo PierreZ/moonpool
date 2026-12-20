@@ -405,6 +405,19 @@ impl StorageState {
             .collect()
     }
 
+    /// Whether `fault` on `ip`'s disk costs the whole copy of a shard whose
+    /// code repairs no damage (`shard!(.., repairs = false)`): that code
+    /// refuses its copy for good on what it read.
+    pub(crate) fn loses_unrepaired_copy(&self, ip: IpAddr, fault: &Hypothesis) -> bool {
+        let machine = self.machine_shards(ip);
+        if machine.is_empty() || fault.is_empty() {
+            return false;
+        }
+        let (price, _) = self.price(ip, fault);
+        let (whole, _) = costs(&price, &machine, &|shard| self.repairs_of(shard));
+        whole.iter().any(|shard| !self.repairs_of(shard))
+    }
+
     /// Whether the code of `shard` repairs damage in its copies
     /// (`shard!(.., repairs = false)` says it does not).
     fn repairs_of(&self, shard: &str) -> bool {
@@ -1209,10 +1222,12 @@ mod tests {
             damage.damaged.is_empty(),
             "written again: the cache holds the write for a sync to flush: {damage:?}"
         );
+        // The failed writeback was judged with the crash the code may
+        // answer it with: until that crash lands or A restarts, no fault
+        // counts on A's copy, though A holds record 1 again.
         assert!(
-            sim.admit_fault(&Fault::Record(ip(B), "s".to_string(), 1))
-                .is_ok(),
-            "A holds record 1 again"
+            is_rule(&sim.admit_fault(&Fault::Record(ip(B), "s".to_string(), 1))),
+            "A's crash is paid: rot on B would rest on A"
         );
     }
 
