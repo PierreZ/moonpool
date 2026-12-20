@@ -147,6 +147,7 @@ SimulationBuilder::new()
 | `accept_backlog_capacity(n)` | Maximum unaccepted connections per listener. Must be positive. | [Network Faults](./10-network-faults.md#flow-control) |
 | `network_fault_mask(mask)` | Keep only these network families after per-seed sampling. Draws nothing. | [Swarm Testing](./28-swarm-testing.md) |
 | `storage_fault_mask(mask)` | The storage twin of `network_fault_mask`. | [Swarm Testing](./28-swarm-testing.md) |
+| `tune_network_chaos(f)`, `tune_storage_chaos(f)` | Edit each sampled profile before the masks. Draws nothing. | [Swarm Testing](./28-swarm-testing.md) |
 | `faults(GroupFaults)` | Who gives the last group's rule: `Random` (default), `Static(keep)` or `Dynamic` (the code, with `shard!`). Panics with no group before it. | [Shards and the Fault Engine](./33-aimed-faults.md#who-gives-the-rule) |
 | `only(&[Kind])` | The fault kinds (`Reboot`, `Stop`, `Wipe`, `Damage`) the engine may use on the last group. A group without `Damage` takes no storage fault. Panics with no group before it. | [Shards and the Fault Engine](./33-aimed-faults.md#who-gives-the-rule) |
 | `trace_level(level)` | The tracing floor for the subscriber and timeline. `INFO` by default. | [Reproducing](./21-reproducing.md#turning-up-the-logging) |

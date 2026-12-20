@@ -55,7 +55,7 @@ A fault coin is only rolled when an operation can make progress. A re-poll of a 
 
 ## Partitions
 
-A partition cuts one direction between two IPs. Random partitions arrive as a Poisson process in simulated time, at `partition_rate` per second. The count does not grow with traffic: a busy run and a quiet run see the same number. At most one random partition is in force at a time. The next one is drawn from the moment the current one heals, so every partition is followed by a healed gap (TigerBeetle's partition stability). Clogs arrive the same way, at `clog_rate` per second for the whole network, and may overlap as in FoundationDB.
+A partition cuts one direction between two IPs. Random partitions arrive as a Poisson process in simulated time, at `partition_rate` per second. The count does not grow with traffic: a busy run and a quiet run see the same number. At most one random partition is in force at a time. The next one is drawn from the moment the current one heals, so every partition is followed by a healed gap (TigerBeetle's partition stability). A sampled profile draws partitions of 0.1 to 3 s, and on one seed in four partitions of 5 to 30 s: longer than the call timeouts of a typical system, so a stale leader keeps running with its memory and the bytes held in flight arrive late at heal. Clogs arrive the same way, at `clog_rate` per second for the whole network, and may overlap as in FoundationDB.
 
 `partition_strategy` decides who is cut when a partition arrives:
 

@@ -152,6 +152,10 @@ pub struct SimulationBuilder<P: ProviderBundle = SimProviders> {
     pub(super) network_fault_mask: crate::NetworkFaultMask,
     /// Storage fault families retained after the storage profile is sampled.
     pub(super) storage_fault_mask: crate::StorageFaultMask,
+    /// Edits of each sampled network chaos profile, in call order.
+    pub(super) network_tunes: Vec<NetworkTune>,
+    /// Edits of each sampled storage profile, in call order.
+    pub(super) storage_tunes: Vec<StorageTune>,
     /// Distance-based link latency, applied to every iteration's network config.
     pub(super) link_latency: Option<crate::network::LinkLatencyConfig>,
     /// End-to-end byte window per stream direction, applied to every
@@ -272,6 +276,8 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             storage_chaos: None,
             network_fault_mask: crate::NetworkFaultMask::all(),
             storage_fault_mask: crate::StorageFaultMask::all(),
+            network_tunes: Vec::new(),
+            storage_tunes: Vec::new(),
             link_latency: None,
             tcp_send_window_bytes: None,
             accept_backlog_capacity: None,
@@ -611,6 +617,67 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     #[must_use]
     pub fn storage_fault_mask(mut self, mask: crate::StorageFaultMask) -> Self {
         self.storage_fault_mask = mask;
+        self
+    }
+
+    /// Edit every sampled network chaos profile: `tune` runs after Random or
+    /// Swarm sampling and the buggify knobs, and before the
+    /// [`network_fault_mask`](Self::network_fault_mask). The runner draws
+    /// nothing for it; `tune` must not draw randomness either, so the draw
+    /// order, exploration recipes and replay do not change.
+    /// Several calls run in call order. It runs only when
+    /// [`Chaos::Network`](crate::Chaos::Network) is enabled.
+    ///
+    /// Use it to reach a part of the fault space no profile samples, or to
+    /// fit a range to the system: partitions longer than its timeouts,
+    /// for example. A tune that sets a rate also overrides the swarm coin
+    /// of that family; only a mask removes a family after it.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::time::Duration;
+    /// use moonpool_sim::{Chaos, ChaosMode, SimulationBuilder};
+    ///
+    /// let _builder = SimulationBuilder::new()
+    ///     .enable_chaos([Chaos::Network(ChaosMode::Swarm)])
+    ///     .tune_network_chaos(|chaos| {
+    ///         chaos.partition_duration = Duration::from_secs(10)..Duration::from_secs(40);
+    ///     });
+    /// ```
+    #[must_use]
+    pub fn tune_network_chaos(
+        mut self,
+        tune: impl Fn(&mut crate::ChaosConfiguration) + 'static,
+    ) -> Self {
+        self.network_tunes.push(Box::new(tune));
+        self
+    }
+
+    /// Edit every sampled storage profile, the storage twin of
+    /// [`tune_network_chaos`](Self::tune_network_chaos): after sampling and
+    /// the buggify knobs, before the
+    /// [`storage_fault_mask`](Self::storage_fault_mask); `tune` must not draw
+    /// randomness. It
+    /// runs only when [`Chaos::Storage`](crate::Chaos::Storage) is enabled.
+    /// No profile samples shorn writes or barrier violations: this is how a
+    /// campaign turns them on.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use moonpool_sim::{Chaos, ChaosMode, SimulationBuilder};
+    ///
+    /// let _builder = SimulationBuilder::new()
+    ///     .enable_chaos([Chaos::Storage(ChaosMode::Random)])
+    ///     .tune_storage_chaos(|storage| storage.shorn_write_probability = 0.05);
+    /// ```
+    #[must_use]
+    pub fn tune_storage_chaos(
+        mut self,
+        tune: impl Fn(&mut crate::StorageConfiguration) + 'static,
+    ) -> Self {
+        self.storage_tunes.push(Box::new(tune));
         self
     }
 
@@ -1465,6 +1532,13 @@ pub(super) enum ChaosEnd {
     WithRun,
 }
 
+/// An edit of a sampled network chaos profile
+/// ([`tune_network_chaos`](SimulationBuilder::tune_network_chaos)).
+pub(super) type NetworkTune = Box<dyn Fn(&mut crate::ChaosConfiguration)>;
+/// An edit of a sampled storage profile
+/// ([`tune_storage_chaos`](SimulationBuilder::tune_storage_chaos)).
+pub(super) type StorageTune = Box<dyn Fn(&mut crate::StorageConfiguration)>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1705,6 +1779,55 @@ mod tests {
         assert_eq!(masked, expected, "the mask changed another fault family");
         assert!(masked.chaos.partial_read_max_bytes > 0);
         assert!(masked.chaos.partial_write_max_bytes > 0);
+    }
+
+    #[test]
+    fn a_tune_edits_the_sampled_profile_and_draws_nothing() {
+        let seed = 31;
+        let (baseline, baseline_draws) =
+            sampled_network_config(ChaosMode::Random, crate::NetworkFaultMask::all(), seed);
+        crate::sim::reset_sim_rng();
+        crate::sim::rng::set_sim_config_seed(seed);
+        let sim = SimulationBuilder::new()
+            .enable_chaos([Chaos::Network(ChaosMode::Random)])
+            .tune_network_chaos(|chaos| {
+                chaos.partition_duration = Duration::from_secs(40)..Duration::from_secs(50);
+            })
+            .tune_network_chaos(|chaos| chaos.partition_duration.end = Duration::from_secs(60))
+            .build_sim_for_iteration(seed);
+        let tuned = sim.with_network_config(Clone::clone);
+        assert_eq!(crate::sim::rng_call_count(), baseline_draws);
+        let mut expected = baseline;
+        expected.chaos.partition_duration = Duration::from_secs(40)..Duration::from_secs(60);
+        assert_eq!(
+            tuned, expected,
+            "the tunes ran out of order or changed more"
+        );
+    }
+
+    #[test]
+    fn a_storage_tune_reaches_a_family_no_profile_samples() {
+        let seed = 31;
+        crate::sim::reset_sim_rng();
+        crate::sim::rng::set_sim_config_seed(seed);
+        let sim = SimulationBuilder::new()
+            .enable_chaos([Chaos::Storage(ChaosMode::Random)])
+            .tune_storage_chaos(|storage| storage.shorn_write_probability = 0.05)
+            .build_sim_for_iteration(seed);
+        let shorn = sim.with_storage_config(|config| config.shorn_write_probability);
+        assert!(
+            (shorn - 0.05).abs() < f64::EPSILON,
+            "shorn writes at {shorn}"
+        );
+    }
+
+    #[test]
+    fn a_tune_of_a_disabled_surface_does_nothing() {
+        let sim = SimulationBuilder::new()
+            .tune_network_chaos(|chaos| chaos.partition_rate = 1.0)
+            .build_sim_for_iteration(31);
+        let rate = sim.with_network_config(|config| config.chaos.partition_rate);
+        assert!(rate.abs() < f64::EPSILON, "partition rate {rate}");
     }
 
     #[test]

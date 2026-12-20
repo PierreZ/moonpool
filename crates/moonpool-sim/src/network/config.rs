@@ -28,7 +28,7 @@
 //!
 //! | Partition Type | Config/Method | Default | Real-World Scenario |
 //! |----------------|---------------|---------|---------------------|
-//! | Random partition | `partition_rate` + `partition_duration` | 0/s, 200ms-2s | Split-brain, quorum loss, leader election |
+//! | Random partition | `partition_rate` + `partition_duration` | 0/s, 200ms-2s (per seed: 0.1-3 s, or 5-30 s on one seed in four) | Split-brain, quorum loss, stale leader, leader election |
 //! | Directed pair | `partition_pair()` | Manual | One-way loss between two nodes |
 //! | Pair restore | `restore_partition()` | Manual | Heals both directed pair entries |
 //! | Send-only block | `partition_send_from()` | Manual | Asymmetric network failures |
@@ -636,7 +636,16 @@ impl ChaosConfiguration {
             // keeps a partition about every few seconds. Never zero, so the
             // swarm mask alone decides whether the family is off.
             partition_rate: f64::from(sim_random_range(1..11)) / 20.0,
-            partition_duration: floor_and_width_micros(100_000..1_000_000, 100_000..2_000_000),
+            // One seed in four draws long partitions of 5 to 30 s, longer than
+            // the call timeouts of a typical system: a stale leader keeps
+            // running with its memory, and the bytes held in flight arrive
+            // late at heal. The other seeds keep cuts of 0.1 to 3 s. Both
+            // arms draw the floor and the width, so the draw count is fixed.
+            partition_duration: if sim_random_range(0..4) == 0 {
+                floor_and_width_micros(5_000_000..15_000_000, 1..15_000_000)
+            } else {
+                floor_and_width_micros(100_000..1_000_000, 100_000..2_000_000)
+            },
             // Bit flip probability range: 0.001% to 0.02% (very low, like FDB)
             bit_flip_probability: f64::from(sim_random_range(1..20)) / 100_000.0,
             bit_flip_min_bits: 1,
@@ -1210,6 +1219,7 @@ impl NetworkConfiguration {
 mod swarm_tests {
     use super::{ChaosConfiguration, ConnectFailureMode, NetworkConfiguration};
     use crate::sim::rng::{reset_sim_rng, set_sim_seed};
+    use std::time::Duration;
 
     /// The on/off state of each swarmed fault family, in mask order.
     fn enabled_families(chaos: &ChaosConfiguration) -> [bool; 8] {
@@ -1230,6 +1240,34 @@ mod swarm_tests {
         reset_sim_rng();
         set_sim_seed(seed);
         NetworkConfiguration::swarm_for_seed()
+    }
+
+    /// A share of seeds draws partitions longer than a call timeout (5 to
+    /// 30 s), the others short cuts of at most 3 s.
+    #[test]
+    fn some_seeds_draw_long_partitions() {
+        let (mut long, mut short) = (0, 0);
+        for seed in 0..400_u64 {
+            reset_sim_rng();
+            set_sim_seed(seed);
+            let range = NetworkConfiguration::random_for_seed()
+                .chaos
+                .partition_duration;
+            if range.start >= Duration::from_secs(5) {
+                assert!(
+                    range.end <= Duration::from_secs(30),
+                    "seed {seed}: {range:?}"
+                );
+                long += 1;
+            } else {
+                assert!(
+                    range.end <= Duration::from_secs(3),
+                    "seed {seed}: {range:?}"
+                );
+                short += 1;
+            }
+        }
+        assert!((60..140).contains(&long), "{long} long, {short} short");
     }
 
     /// No seed gets a latency or duration range that inverts into a

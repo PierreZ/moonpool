@@ -56,6 +56,21 @@ SimulationBuilder::new()
 
 Both masks have the same shape: `all()`, `none()`, `with(fault)`, `without(fault)` and `contains(fault)`. The default is `all()`. A mask is applied after profile sampling and after `Chaos::BuggifyKnobs`, right before the world is built, and it consumes no randomness. Adding or removing a mask shifts no draw, so recipes and replays stay valid. A family a mask removes is never chosen, whatever the seed's coin said.
 
+A mask can only take a family away. To reach a part of the fault space no profile samples, or to fit a range to the system, `tune_network_chaos` and `tune_storage_chaos` edit the sampled profile. They run after sampling and the buggify knobs, before the masks, in call order, only for a surface that is enabled. The runner draws nothing for them, and a tune must not draw randomness either, so replays stay valid. A tune that sets a rate overrides the seed's swarm coin for that family; only a mask removes a family after it:
+
+```rust
+use std::time::Duration;
+
+SimulationBuilder::new()
+    .enable_chaos([Chaos::Network(ChaosMode::Swarm), Chaos::Storage(ChaosMode::Random)])
+    // Partitions up to 40 s, past the 30 s storage timeout of the system.
+    .tune_network_chaos(|chaos| {
+        chaos.partition_duration = Duration::from_secs(10)..Duration::from_secs(40);
+    })
+    // No profile samples shorn writes: turn them on.
+    .tune_storage_chaos(|storage| storage.shorn_write_probability = 0.05)
+```
+
 The `NetworkFault` families are `Clog`, `Partition`, `BitFlip`, `RandomClose`, `ConnectFailure`, `ClockDrift`, `BuggifiedDelay`, `PairLatency` and `BlackHole`. The `StorageFault` families are `Corruption`, `ReadEio`, `WriteEio`, `Misdirect`, `PhantomWrite`, `SyncFailure`, `ShortTransfer`, `DirEntryLoss`, `CrashDamage`, `Degradation`, `DiskFailure`, `DroppedMutationDiscard` and `WritebackError`. Partial reads and writes are TCP behaviour driven by buggify, not a family, so no mask touches them.
 
 `NetworkFault::ALL` and `StorageFault::ALL` list the families, and `name()` gives each one in `snake_case` (`bit_flip`, `sync_failure`). `NetworkFaultMask::of(&chaos)` and `StorageFaultMask::of(&config)` go the other way: the families a sampled profile has on. `names()` writes a mask as a comma-separated list.
