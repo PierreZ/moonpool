@@ -230,6 +230,7 @@ impl StorageState {
         let mut after = now.clone();
         after.damage.extend(fault.damage.iter().cloned());
         after.lost.extend(fault.lost.iter().cloned());
+        after.unreadable.extend(fault.unreadable.iter().cloned());
         for (directory, shards) in &fault.lost_keyed {
             after
                 .lost_keyed
@@ -1516,6 +1517,65 @@ mod tests {
         assert!(
             !book.knows_damaged(ip(A), "s"),
             "losing A's copy leaves B alone: the writeback is refused"
+        );
+    }
+
+    /// A store that repairs nothing reads around wrong bytes that hold no
+    /// record, but not around a sector it cannot read: what that sector
+    /// held is unknown, and a journal refuses to open over an unreadable
+    /// hint past its last batch (a batch it may have acknowledged could be
+    /// there). So a latent sector error on bytes with no key costs the
+    /// copy. (Seed 2519429805599243212 of the paros journal: a read error
+    /// on a matchmaker's last hint block was priced free, and its store
+    /// refused at the next open.)
+    #[test]
+    fn a_store_that_repairs_nothing_cannot_read_around_an_unreadable_sector() {
+        let (mut sim, book) = world();
+        book.declare(
+            Some(ip(A)),
+            Duration::ZERO,
+            Declaration {
+                name: "s".to_string(),
+                keep: None,
+                members: Some(replicas([A, B, C])),
+                next: None,
+                site: "test",
+                repairs: Some(false),
+            },
+        );
+        for owner in [A, B, C] {
+            write_record(&mut sim, owner, "d/f", Some(1), true);
+        }
+        // A file of A's store that holds no record: a journal's hints.
+        let provider = sim.storage_provider(ip(A));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let hint = provider
+                .open("d/hint", OpenOptions::create_write())
+                .await
+                .expect("open");
+            hint.write_at(0, &[7; 512]).await.expect("write");
+            hint.sync_all().await.expect("sync");
+            provider.sync_dir("d").await.expect("sync dir");
+        }));
+        sim.refresh_shard_copies(None);
+        assert!(
+            sim.admit_fault(&Fault::Wipe(ip(C))).is_ok(),
+            "A and B keep two"
+        );
+        let rot = Hypothesis::damage("d/hint", 0..512);
+        let unreadable = Hypothesis {
+            unreadable: vec![("d/hint".to_string(), 0..512)],
+            ..Hypothesis::damage("d/hint", 0..512)
+        };
+        let world = sim.inner.read();
+        let state = &world.storage.state;
+        assert!(
+            state.fault_allowed(ip(A), &rot, true),
+            "wrong bytes with no key: the store reads around them"
+        );
+        assert!(
+            !state.fault_allowed(ip(A), &unreadable, true),
+            "a sector it cannot read costs A's copy, and B alone is too few"
         );
     }
 

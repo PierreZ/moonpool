@@ -164,6 +164,37 @@ fn claimed_in(declaration: &Declaration, fault: &Hypothesis) -> Vec<Arc<str>> {
         .map_or_else(Vec::new, |shards| shards.iter().cloned().collect())
 }
 
+/// Mark in `view` the shards of each directory with damage on bytes with no
+/// key (`bare`, with whether some of them do not read): those keyed there,
+/// lost there, or claimed there, or the whole machine when there are none.
+fn cost_bare(
+    bare: &BTreeMap<String, bool>,
+    keyed_dirs: &BTreeMap<String, BTreeSet<Arc<str>>>,
+    lost_keyed: &BTreeMap<&str, BTreeSet<Arc<str>>>,
+    fault: &Hypothesis,
+    view: &mut RecordView,
+) {
+    for (directory, unreadable) in bare {
+        let shards: BTreeSet<&Arc<str>> = keyed_dirs
+            .get(directory)
+            .into_iter()
+            .chain(lost_keyed.get(directory.as_str()))
+            .chain(fault.claimed.get(directory))
+            .flatten()
+            .collect();
+        if shards.is_empty() {
+            view.machine = true;
+        } else {
+            // A store reads around wrong bytes with no record, never
+            // around a sector it cannot read (`bare_unreadable_in`).
+            if *unreadable {
+                view.unreadable.extend(shards.iter().map(|s| Arc::clone(s)));
+            }
+            view.whole.extend(shards.into_iter().cloned());
+        }
+    }
+}
+
 /// The copy of one record: the number of its declaration, whether it is
 /// damaged, and whether every location of it is.
 type CopyState = (u64, bool, bool);
@@ -624,11 +655,12 @@ impl RecordBook {
         }
         let abandoned = self.abandoned_in(&seen, fault);
         seen.retain(|number, _| !abandoned.contains(number));
-        // Directories with damage on bytes with no key.
-        let mut bare_damage: BTreeSet<String> = fault
+        // Directories with damage on bytes with no key, and whether some of
+        // those bytes do not read at all.
+        let mut bare_damage: BTreeMap<String, bool> = fault
             .lost
             .iter()
-            .map(|path| directory_of(path).to_string())
+            .map(|path| (directory_of(path).to_string(), false))
             .collect();
         let mut keyed_dirs: BTreeMap<String, BTreeSet<Arc<str>>> = BTreeMap::new();
         for (path, image, runs) in &files {
@@ -653,8 +685,11 @@ impl RecordBook {
                 })
                 .cloned()
                 .collect();
-            if fault.bare_damage_in(path, image, &kept) {
-                bare_damage.insert(directory_of(path).to_string());
+            let unreadable = fault.bare_unreadable_in(path, image, &kept);
+            if unreadable || fault.bare_damage_in(path, image, &kept) {
+                *bare_damage
+                    .entry(directory_of(path).to_string())
+                    .or_default() |= unreadable;
             }
         }
         // A record with no shard keys the shards claimed in its directory.
@@ -664,20 +699,7 @@ impl RecordBook {
             }
         }
         let lost_keyed = self.lost_keyed(&files, fault);
-        for directory in &bare_damage {
-            let shards: BTreeSet<&Arc<str>> = keyed_dirs
-                .get(directory)
-                .into_iter()
-                .chain(lost_keyed.get(directory.as_str()))
-                .chain(fault.claimed.get(directory))
-                .flatten()
-                .collect();
-            if shards.is_empty() {
-                view.machine = true;
-            } else {
-                view.whole.extend(shards.into_iter().cloned());
-            }
-        }
+        cost_bare(&bare_damage, &keyed_dirs, &lost_keyed, fault, &mut view);
         // A file that held keys and lost its directory entry: every record
         // it held is gone, with nothing in the copy to rebuild it from.
         for shards in lost_keyed.values() {
@@ -1034,6 +1056,10 @@ pub(crate) struct Hypothesis {
     /// it holds no record, so damage with no key there costs them, never
     /// every shard on the machine (rule 2).
     pub(crate) claimed: BTreeMap<String, BTreeSet<Arc<str>>>,
+    /// Byte ranges, by normalized path, where the fault plants a latent
+    /// sector error: the bytes do not read at all, rather than reading
+    /// wrong. Each is in `damage` too.
+    pub(crate) unreadable: Vec<(String, Range<u64>)>,
 }
 
 /// A write as the record book prices it: its normalized path, its bytes,
@@ -1086,6 +1112,36 @@ impl Hypothesis {
 
     /// Whether a damaged byte of `path` (marked on `image`, or struck by
     /// the fault) carries none of `runs`.
+    /// Whether a sector of `path` that does not read (a latent sector error,
+    /// or one this fault plants) holds bytes with no key. A store reads
+    /// around wrong bytes that hold no record, but what a sector it cannot
+    /// read held is unknown: it may be a record the store must find (a
+    /// journal's hint past its last batch), so even a store that repairs
+    /// nothing refuses its copy there.
+    fn bare_unreadable_in(
+        &self,
+        path: &str,
+        image: &FileImage,
+        runs: &[(Range<u64>, Key)],
+    ) -> bool {
+        let size = crate::storage::SECTOR_SIZE as u64;
+        let end = if self.crash {
+            image.durable_size()
+        } else {
+            image.size()
+        };
+        let planted = image.unreadable_sectors().into_iter().any(|sector| {
+            let bytes = sector * size..((sector + 1) * size).min(end);
+            bytes.start < bytes.end && gaps_in(runs, bytes).next().is_some()
+        });
+        planted
+            || self
+                .unreadable
+                .iter()
+                .filter(|(at, _)| at == path)
+                .any(|(_, hit)| gaps_in(runs, hit.start..hit.end.min(end)).next().is_some())
+    }
+
     fn bare_damage_in(&self, path: &str, image: &FileImage, runs: &[(Range<u64>, Key)]) -> bool {
         let size = crate::storage::SECTOR_SIZE as u64;
         // The bytes past the file's end are not there: a mark on the last

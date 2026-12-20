@@ -626,8 +626,11 @@ impl StorageEngine {
                 // An unreadable page costs every record with a byte in it.
                 let size = SECTOR_SIZE as u64;
                 let bytes = page.start * size..page.end * size;
-                self.state
-                    .fault_allowed(owner_ip, &Hypothesis::damage(path, bytes), false)
+                let fault = Hypothesis {
+                    unreadable: vec![(path.to_string(), bytes.clone())],
+                    ..Hypothesis::damage(path, bytes)
+                };
+                self.state.fault_allowed(owner_ip, &fault, false)
             });
         let random_hit = planted.is_some();
         if let Some(page) = planted {
