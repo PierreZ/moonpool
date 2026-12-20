@@ -24,7 +24,7 @@ use std::net::IpAddr;
 use std::ops::Range;
 
 use super::records::{Hypothesis, RecordView, Rekey};
-use super::state::{Name, StorageState};
+use super::state::{FileId, Name, StorageState};
 use crate::engine::{Aim, Fault, Quorum, Refusal};
 use crate::runner::shard::CopyMarks;
 
@@ -129,6 +129,7 @@ impl StorageState {
     /// synced, and every file whose directory entry is not synced.
     fn disk_after_crash(&self, ip: IpAddr, mut now: Hypothesis) -> Hypothesis {
         let size = crate::storage::SECTOR_SIZE as u64;
+        let fresh_sectors = self.fresh_sectors(ip);
         for ((owner, path), file_id) in &self.path_to_file {
             if *owner != ip {
                 continue;
@@ -141,13 +142,12 @@ impl StorageState {
                 now.lost.push(path.clone());
                 continue;
             }
-            // A dirty sector over durable zeros with no key holds a write
-            // that was never durable: its tear loses nothing (a member
-            // never received the record). Past the durable end, the view
-            // reads the tear as a torn tail.
-            let end = file.image.durable_size();
+            // A fresh sector holds a write that was never durable: its tear
+            // loses nothing (a member never received the record). Past the
+            // durable end, the view reads the tear as a torn tail.
+            let fresh = fresh_sectors.get(file_id);
             for sector in file.image.dirty_sectors() {
-                if sector * size < end && !file.image.holds_durable(sector) {
+                if fresh.is_some_and(|fresh| fresh.contains(&sector)) {
                     continue;
                 }
                 now.damage
@@ -525,44 +525,110 @@ impl StorageState {
             .all(|shard| self.fault_ok(&Fault::Damage(ip, shard.clone()), true))
     }
 
-    /// Whether a crash of `ip` may leave a latent fault on a sector that
-    /// held nothing durable (an unsynced write over durable zeros with no
-    /// key). The crash's price leaves those sectors out: a tear loses only
-    /// a write that was never durable. A latent fault leaves them
-    /// unreadable, which costs a copy, so it is judged here, once for every
-    /// such sector of the machine, and counted.
+    /// The dirty sectors of `ip`'s files, below each file's durable end,
+    /// whose tear loses only a write that was never durable: the sector
+    /// holds nothing durable ([`FileImage::holds_durable`]: durable zeros
+    /// with no key and no fault mark, the space a journal grows before it
+    /// writes), no sector of its run of dirty sectors holds something
+    /// durable, and no declaration keyed on it has bytes on a dirty sector
+    /// that does. A write that also overwrites durable bytes in place can
+    /// tear into a record that is neither version: its fresh sectors count
+    /// with the rest of the write.
+    ///
+    /// [`FileImage::holds_durable`]: crate::storage::image::FileImage::holds_durable
+    pub(crate) fn fresh_sectors(&self, ip: IpAddr) -> BTreeMap<FileId, BTreeSet<u64>> {
+        let size = crate::storage::SECTOR_SIZE as u64;
+        let declarations = |image: &crate::storage::image::FileImage, sector: u64| {
+            image
+                .keys()
+                .overlapping(sector * size..(sector + 1) * size)
+                .map(|(_, key)| super::records::split_key(key).0)
+                .collect::<Vec<u64>>()
+        };
+        let mut candidates: BTreeMap<FileId, BTreeSet<u64>> = BTreeMap::new();
+        let mut at_risk: BTreeSet<u64> = BTreeSet::new();
+        let files = self
+            .path_to_file
+            .range((ip, String::new())..)
+            .take_while(|((owner, _), _)| *owner == ip)
+            .filter_map(|(_, file_id)| Some((*file_id, self.files.get(file_id)?)));
+        for (file_id, file) in files {
+            let end = file.image.durable_size();
+            let dirty = file.image.dirty_sectors();
+            let mut run: Vec<u64> = Vec::new();
+            let mut flush = |run: &mut Vec<u64>| {
+                let held: Vec<u64> = run
+                    .iter()
+                    .copied()
+                    .filter(|sector| sector * size < end && file.image.holds_durable(*sector))
+                    .collect();
+                if held.is_empty() {
+                    candidates
+                        .entry(file_id)
+                        .or_default()
+                        .extend(run.iter().copied().filter(|sector| sector * size < end));
+                } else {
+                    for sector in held {
+                        at_risk.extend(declarations(&file.image, sector));
+                    }
+                }
+                run.clear();
+            };
+            for sector in dirty {
+                if run.last().is_some_and(|last| last + 1 != sector) {
+                    flush(&mut run);
+                }
+                run.push(sector);
+            }
+            flush(&mut run);
+        }
+        for (file_id, sectors) in &mut candidates {
+            let Some(file) = self.files.get(file_id) else {
+                continue;
+            };
+            sectors.retain(|sector| {
+                declarations(&file.image, *sector)
+                    .iter()
+                    .all(|number| !at_risk.contains(number))
+            });
+        }
+        candidates.retain(|_, sectors| !sectors.is_empty());
+        candidates
+    }
+
+    /// Whether a crash of `ip` may leave a latent fault on a fresh sector
+    /// ([`fresh_sectors`](Self::fresh_sectors)). The crash's price leaves
+    /// those sectors out: a tear loses only a write that was never durable.
+    /// A latent fault commits the write with its keys and corrupts it, so
+    /// a store reads a record that landed and is corrupt: it is judged
+    /// here, once for every fresh sector of the machine, with the crash
+    /// that strikes them. The check is not counted: the crash draws the
+    /// latent fault, which most crashes never do.
     pub(crate) fn fresh_latent_allowed(
         &self,
         ip: IpAddr,
         config: &crate::storage::StorageConfiguration,
+        fresh: &BTreeMap<FileId, BTreeSet<u64>>,
     ) -> bool {
-        if config.crash_latent_fault_probability <= 0.0 || self.machine_shards(ip).is_empty() {
+        if config.crash_latent_fault_probability <= 0.0 || fresh.is_empty() {
             return true;
         }
         let size = crate::storage::SECTOR_SIZE as u64;
-        let fresh: Vec<(String, Range<u64>)> = self
-            .path_to_file
-            .range((ip, String::new())..)
-            .take_while(|((owner, _), _)| *owner == ip)
-            .filter_map(|((_, path), file_id)| Some((path, self.files.get(file_id)?)))
-            .flat_map(|(path, file)| {
-                let end = file.image.durable_size();
-                file.image
-                    .dirty_sectors()
-                    .into_iter()
-                    .filter(move |sector| sector * size < end && !file.image.holds_durable(*sector))
+        let damage: Vec<(String, Range<u64>)> = fresh
+            .iter()
+            .filter_map(|(file_id, sectors)| Some((&self.files.get(file_id)?.path, sectors)))
+            .flat_map(|(path, sectors)| {
+                sectors
+                    .iter()
                     .map(move |sector| (path.clone(), sector * size..(sector + 1) * size))
             })
             .collect();
-        if fresh.is_empty() {
-            return true;
-        }
         let fault = Hypothesis {
-            damage: fresh.clone(),
-            unreadable: fresh,
+            damage,
+            crash: true,
             ..Hypothesis::default()
         };
-        if self.fault_allowed(ip, &fault, true) {
+        if self.fault_allowed(ip, &fault, false) {
             return true;
         }
         crate::assert_reachable!("fault engine: a latent fault on a fresh write is refused");
@@ -930,6 +996,18 @@ mod tests {
             }
             assert!(sim.admit_fault(&Fault::Reboot(ip(A))).is_ok());
             sim.simulate_crash_for_process(ip(A), true);
+            let outcomes: Vec<crate::CrashOutcome> = sim
+                .take_storage_crash_reports()
+                .iter()
+                .filter(|report| report.path == "d/j")
+                .flat_map(|report| report.resolutions.iter().map(|at| at.outcome))
+                .collect();
+            let expected = if wiped {
+                crate::CrashOutcome::Lost
+            } else {
+                crate::CrashOutcome::LatentFault
+            };
+            assert_eq!(outcomes, vec![expected], "wiped {wiped}");
             let marks = sim.inner.read().storage.state.copy_marks(ip(A));
             let lost = marks.damaged.contains("s")
                 || marks.records.values().any(|r| !r.damaged.is_empty());
@@ -938,6 +1016,82 @@ mod tests {
                 "wiped {wiped}: the latent fault strikes only where the rule affords it: {marks:?}"
             );
         }
+    }
+
+    /// On `A`: `d/j` holds 1024 synced zero bytes, then record 1 of `s`
+    /// over `0..first` synced, then record 1 declared again over `0..1024`
+    /// and written in place, not synced. B and C hold record 1. A crash
+    /// that keeps one sector new and the other old leaves neither version:
+    /// the engine must see record 1 damaged on A whenever the bytes mix.
+    fn torn_mix(first: usize) {
+        for seed in 0..64 {
+            let (mut sim, _book) = world();
+            sim.set_storage_config(StorageConfiguration {
+                clean_crash_probability: 0.0,
+                correlated_rollback_probability: 0.0,
+                crash_lost_probability: 0.0,
+                crash_latent_fault_probability: 0.0,
+                length_survives_crash_probability: 1.0,
+                ..StorageConfiguration::fast_local()
+            });
+            for machine in [B, C] {
+                write_record(&mut sim, machine, "d/old", Some(1), true);
+            }
+            let provider = sim.storage_provider(ip(A));
+            crate::executor::Executor::new(0).block_on(sim.drive(async move {
+                provider.create_dir_all("d").await.expect("mkdir");
+                let file = provider
+                    .open("d/j", OpenOptions::create_write())
+                    .await
+                    .expect("open");
+                file.write_at(0, &[0; 1024]).await.expect("zeros");
+                let bytes = 0..u64::try_from(first).expect("small");
+                moonpool_buggify::record!("s", 1, [("d/j", bytes)]);
+                file.write_at(0, &vec![7; first]).await.expect("record");
+                file.sync_all().await.expect("sync");
+                provider.sync_dir("d").await.expect("sync dir");
+                moonpool_buggify::record!("s", 1, [("d/j", 0..1024)]);
+                file.write_at(0, &[9; 1024])
+                    .await
+                    .expect("unsynced rewrite");
+            }));
+            crate::sim::rng::set_sim_seed(seed);
+            sim.simulate_crash_for_process(ip(A), true);
+            let state = &sim.inner.read().storage.state;
+            let file = state
+                .path_to_file
+                .get(&(ip(A), "d/j".to_string()))
+                .and_then(|id| state.files.get(id))
+                .expect("d/j");
+            let bytes = file.image.durable_bytes();
+            let new = bytes[..1024].iter().all(|byte| *byte == 9);
+            let old = bytes[..first].iter().all(|byte| *byte == 7)
+                && bytes[first..1024].iter().all(|byte| *byte == 0);
+            let marks = state.copy_marks(ip(A));
+            let lost = marks.damaged.contains("s")
+                || marks
+                    .records
+                    .get("s")
+                    .is_some_and(|records| records.damaged.contains(&1));
+            assert!(
+                new || old || lost,
+                "seed {seed}: record 1 tore into neither version and the engine counts it kept: {marks:?}"
+            );
+        }
+    }
+
+    /// A rewrite in place that grows over durable zeros: its fresh sector
+    /// tears with the rest of the write.
+    #[test]
+    fn a_record_torn_across_durable_and_fresh_sectors_costs_it() {
+        torn_mix(512);
+    }
+
+    /// A rewrite in place over durable bytes: the sector kept old is what
+    /// shows the record torn.
+    #[test]
+    fn a_record_torn_across_kept_old_and_kept_new_costs_it() {
+        torn_mix(1024);
     }
 
     /// The control: the same write over a durable record of the shard

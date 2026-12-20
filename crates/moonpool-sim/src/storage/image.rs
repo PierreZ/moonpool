@@ -51,7 +51,10 @@
 //! the sector's fault weight is zero then: an immune or gated sector stays
 //! healed, so a rollback never brings back damage the fault engine refused.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 use tracing::instrument;
 
 use rand::{RngExt, SeedableRng};
@@ -738,37 +741,40 @@ impl FileImage {
         barrier_violation_armed: bool,
         weight: &dyn Fn(u64) -> f64,
     ) -> FileCrashReport {
-        self.crash_with(path, config, (barrier_violation_armed, true), weight)
+        self.crash_with(
+            path,
+            config,
+            (barrier_violation_armed, true),
+            weight,
+            &BTreeSet::new(),
+        )
     }
 
-    /// [`crash`](Self::crash), where `fresh_latent` says whether a latent
-    /// fault may strike a sector that held nothing durable (a write over
-    /// durable zeros with no key): when it may not, such a sector that
-    /// draws a latent fault loses its bytes instead. The fault engine
-    /// judges that latent fault apart, since the crash's price leaves the
-    /// sectors that held nothing out.
+    /// [`crash`](Self::crash), where `fresh` names the dirty sectors below
+    /// the durable end whose tear loses only a write that was never
+    /// durable (the fault engine decides them:
+    /// `StorageState::fresh_sectors`). Such a sector is a torn tail: it
+    /// keeps no key of the write it lost and no damage mark, unless it
+    /// draws a latent fault, which the engine judges apart: `fresh_latent`
+    /// says whether it may strike; when it may not, the sector loses its
+    /// bytes instead.
     pub(crate) fn crash_with(
         &mut self,
         path: &str,
         config: &StorageConfiguration,
         (barrier_violation_armed, fresh_latent): (bool, bool),
         weight: &dyn Fn(u64) -> f64,
+        fresh: &BTreeSet<u64>,
     ) -> FileCrashReport {
         let mut report = FileCrashReport {
             path: path.to_string(),
             ..FileCrashReport::default()
         };
 
-        // Where the bytes a sync made durable end, and the sectors whose
-        // durable version a tear can lose: past the durable end, or over
-        // durable zeros with no key, a crash leaves a torn write that was
-        // never durable, never damage to durable bytes.
+        // Where the bytes a sync made durable end: past it, or on a
+        // `fresh` sector, a crash leaves a torn write that was never
+        // durable, never damage to durable bytes.
         let durable_end = self.committed.len() as u64;
-        let held: Vec<u64> = self
-            .dirty_sectors()
-            .into_iter()
-            .filter(|sector| self.holds_durable(*sector))
-            .collect();
         // The unsynced length change resolves first: the new length either
         // survives or the file reverts to its last durable length.
         self.resolve_length(config, &mut report);
@@ -815,11 +821,12 @@ impl FileImage {
                     outcome
                 };
                 let start = sector * SECTOR_SIZE as u64;
-                let durable = held.binary_search(&sector).is_ok();
-                // A latent fault leaves the sector unreadable, which costs
-                // a copy even where it held nothing; the engine judged it
-                // apart (`fresh_latent`).
-                let fresh = !durable && start < durable_end;
+                let fresh = start < durable_end && fresh.contains(&sector);
+                let durable = start < durable_end && !fresh;
+                // A latent fault commits the write with its keys and
+                // corrupts it: a store reads a record that landed whole and
+                // is corrupt, not a torn tail. The engine judged it apart
+                // (`fresh_latent`).
                 let outcome = if outcome == CrashOutcome::LatentFault && fresh && !fresh_latent {
                     assert_reachable!("disk crash: a refused latent fault lost a fresh write");
                     CrashOutcome::Lost

@@ -1441,7 +1441,7 @@ fn key_of(number: u64, index: usize) -> Key {
 }
 
 /// The declaration and the location of a key.
-fn split_key(key: Key) -> (u64, u16) {
+pub(crate) fn split_key(key: Key) -> (u64, u16) {
     let index = u16::try_from(key & ((1 << LOCATION_BITS) - 1)).unwrap_or(u16::MAX);
     (key >> LOCATION_BITS, index)
 }
