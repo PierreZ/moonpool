@@ -223,6 +223,7 @@ impl StorageEngine {
         pending: PendingStorageOp,
         actions: &mut StorageActions,
     ) -> Result<StorageCompletion, StorageError> {
+        let detached = pending.is_detached();
         let Some(data) = pending.data else {
             return Err(StorageError::InvalidOperationData { operation_id });
         };
@@ -248,8 +249,8 @@ impl StorageEngine {
         self.require_room_for_write(
             (owner_ip, pending.file_id),
             &path,
-            offset,
-            data.len(),
+            (offset, data.len()),
+            detached,
             actions,
         )?;
 
@@ -597,7 +598,7 @@ impl StorageEngine {
                 handle_id: pending.handle_id,
             });
         };
-        if !self.has_room(pending.owner_ip, needed) {
+        if self.meets_full_disk(pending.owner_ip, needed, pending.is_detached()) {
             let sectors = 0..len.div_ceil(SECTOR_SIZE as u64);
             return Err(self.refuse_full((pending.owner_ip, file_id), &path, sectors, actions));
         }
@@ -714,13 +715,14 @@ impl StorageEngine {
     }
 
     /// `ENOSPC` when the sectors of a write that have no space yet (holes,
-    /// and sectors past the end) do not fit on the disk.
+    /// and sectors past the end) do not fit on the disk
+    /// ([`Self::meets_full_disk`]).
     fn require_room_for_write(
         &mut self,
         (owner_ip, file_id): (IpAddr, FileId),
         path: &str,
-        offset: u64,
-        len: usize,
+        (offset, len): (u64, usize),
+        detached: bool,
         actions: &mut StorageActions,
     ) -> Result<(), StorageError> {
         let growth = self
@@ -728,7 +730,7 @@ impl StorageEngine {
             .files
             .get(&file_id)
             .map_or(0, |file| file.image.space_needed_for_write(offset, len));
-        if self.has_room(owner_ip, growth) {
+        if !self.meets_full_disk(owner_ip, growth, detached) {
             return Ok(());
         }
         let sectors = sector_range(offset, len);

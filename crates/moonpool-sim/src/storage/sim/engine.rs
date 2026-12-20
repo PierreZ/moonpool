@@ -174,14 +174,22 @@ impl StorageEngine {
         Some(capacity.space(self.state.file_bytes(ip)))
     }
 
-    /// Whether growing a file of `owner_ip`'s by `growth` bytes fits its
+    /// Whether growing a file of `owner_ip`'s by `growth` bytes meets a full
     /// disk. Draws nothing: a disk with no limit always has room.
-    pub(super) fn has_room(&self, owner_ip: IpAddr, growth: u64) -> bool {
-        if growth == 0 {
-            return true;
+    ///
+    /// `ENOSPC` is an error the program may answer with a crash of its own,
+    /// so a full disk is a crash the fault engine must admit, like a failed
+    /// write: when the engine refuses that crash, the growth fits. A
+    /// `detached` operation (its future was dropped) has nobody to see the
+    /// error, so it pays no crash: its growth fits.
+    pub(super) fn meets_full_disk(&self, owner_ip: IpAddr, growth: u64, detached: bool) -> bool {
+        if growth == 0 || detached {
+            return false;
         }
-        self.disk_capacity(owner_ip)
-            .is_none_or(|capacity| capacity.fits(self.state.file_bytes(owner_ip), growth))
+        let full = self
+            .disk_capacity(owner_ip)
+            .is_some_and(|capacity| !capacity.fits(self.state.file_bytes(owner_ip), growth));
+        full && self.state.crash_error_allowed(owner_ip)
     }
 
     pub(crate) fn disk_episode_for(&self, ip: IpAddr) -> Option<DiskDegradationState> {
