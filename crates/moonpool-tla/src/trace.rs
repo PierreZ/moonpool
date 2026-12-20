@@ -69,6 +69,12 @@ impl Trace {
         &self.events
     }
 
+    /// The definitions, by name.
+    #[must_use]
+    pub fn definitions(&self) -> &BTreeMap<String, Value> {
+        &self.definitions
+    }
+
     /// The first `len` events, with every definition.
     #[must_use]
     pub fn prefix(&self, len: usize) -> Self {
