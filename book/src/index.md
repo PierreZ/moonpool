@@ -17,7 +17,7 @@ This page is a map of the book. Each entry links to one chapter and says what it
 | How do I add faults? | [Chaos in Moonpool](./part3-building/07-chaos.md) |
 | How does my code mark a place where a fault is interesting? | [hint!: Naming Fault Sites](./part3-building/29-hints.md) and [Buggify](./part3-building/08-buggify.md) |
 | How do I get a different fault mix on each seed? | [Swarm Testing: Masks and Budgets](./part3-building/28-swarm-testing.md) |
-| How do I simulate slow machines and gray failures? | [CPU Time and Gray Failures](./part3-building/26-cpu-and-gray-failure.md) |
+| How do I simulate slow machines, gray failures and process pauses? | [CPU Time and Gray Failures](./part3-building/26-cpu-and-gray-failure.md) |
 | How do I take down a whole rack? | [Correlated Outages and Self-Crashes](./part3-building/30-outages.md) |
 | How do I use assertions? | [Assertions: Finding Bugs](./part3-building/12-assertions.md) |
 | A seed failed. What now? | [Debugging a Failing Seed](./part3-building/20-debugging.md) |
@@ -73,7 +73,7 @@ This page is a map of the book. Each entry links to one chapter and says what it
 - [Network Faults](./part3-building/10-network-faults.md): the nine families, partitions, black holes, network masks.
 - [Storage Faults](./part3-building/11-storage-faults.md): storage layering, the barrier-bounded crash model, the lost-synced-write oracle.
 - [Shards and the Fault Engine](./part3-building/33-aimed-faults.md): one rule for every reboot, wipe and storage fault; `GroupFaults`, `.only`, `shard!` and `Keep`; fault focus, targeted injection.
-- [CPU Time and Gray Failures](./part3-building/26-cpu-and-gray-failure.md): the CPU gate, `cpu_charge`, `SystemProvider`, `Chaos::GrayFailure`, slow machines.
+- [CPU Time and Gray Failures](./part3-building/26-cpu-and-gray-failure.md): the CPU gate, `cpu_charge`, `SystemProvider`, `Chaos::GrayFailure`, slow machines, `Chaos::Pause`, frozen processes.
 - [Custom Fault Injectors](./part3-building/31-custom-faults.md): `FaultInjector`, `fault_factory`, the `FaultContext` methods.
 - [Assertions: Finding Bugs](./part3-building/12-assertions.md): the nine macros, where counts live, how assertions decide when to stop.
 - [Invariants vs Discovery vs Guidance](./part3-building/13-assertion-concepts.md): three jobs, and what each kind does in the runner and the explorer.

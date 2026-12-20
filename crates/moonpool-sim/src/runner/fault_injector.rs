@@ -367,6 +367,19 @@ impl FaultContext {
         Ok(self.sim.slowness(parse_ip(ip)?))
     }
 
+    /// Pause the process at `ip` for `duration` (see
+    /// [`SimWorld::pause_process`]): none of its tasks runs until then. The
+    /// fault engine does not judge a pause: the process loses no byte.
+    pub fn pause(&self, ip: std::net::IpAddr, duration: Duration) {
+        self.sim.pause_process(ip, duration);
+    }
+
+    /// Whether the process at `ip` is paused now.
+    #[must_use]
+    pub fn is_paused(&self, ip: std::net::IpAddr) -> bool {
+        self.sim.is_paused(ip)
+    }
+
     /// Give the disk of the process at `ip` a size limit, or lift it with
     /// `None`: it fills up and refuses growth with `ENOSPC` (see
     /// [`SimWorld::set_disk_capacity`]).

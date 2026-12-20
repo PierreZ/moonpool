@@ -1,11 +1,13 @@
-//! The CPU model (`Chaos::Cpu`) and gray failures (`Chaos::GrayFailure`)
-//! through the builder.
+//! The CPU model (`Chaos::Cpu`), gray failures (`Chaos::GrayFailure`) and
+//! process pauses (`Chaos::Pause`) through the builder.
 //!
 //! Echo servers answer a pinging workload while they sample their own
 //! counters. With the model on, the servers' CPU time is real and in range,
 //! the campaign replays bit for bit, and the swarm leaves the model off on
 //! some seeds. A gray failure slows at most its budget of machines at once,
-//! reaches each kind, and leaves every machine healthy at the cutoff.
+//! reaches each kind, and leaves every machine healthy at the cutoff. A
+//! pause freezes at most its budget of processes at once, short and long,
+//! and the campaign replays bit for bit.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -16,7 +18,7 @@ use async_trait::async_trait;
 use futures::io::{AsyncReadExt, AsyncWriteExt};
 use moonpool_core::{Providers, SystemProvider, SystemSample};
 use moonpool_sim::{
-    Chaos, ChaosMode, FaultContext, FaultInjector, GrayFailure, NetworkProvider, Process,
+    Chaos, ChaosMode, FaultContext, FaultInjector, GrayFailure, NetworkProvider, Pause, Process,
     SimContext, SimWorld, SimulationBuilder, SimulationError, SimulationReport, SimulationResult,
     Slowness, TcpListenerTrait, TimeProvider, Workload,
 };
@@ -392,4 +394,107 @@ fn a_busy_yield_fails_under_the_cpu_model_too() {
         .or_else(|| payload.downcast_ref::<&str>().map(ToString::to_string))
         .unwrap_or_default();
     assert!(message.contains("no outside world event"), "{message}");
+}
+
+/// What the pause probe saw: the most processes paused at once, and every
+/// process ever paused.
+#[derive(Debug, Default, Clone)]
+struct PauseProbe {
+    most_at_once: usize,
+    paused: BTreeSet<String>,
+}
+
+/// Watches which processes are paused through the chaos window.
+struct PauseWatch(Shared<PauseProbe>);
+
+#[async_trait]
+impl FaultInjector for PauseWatch {
+    fn name(&self) -> &'static str {
+        "pause_watch"
+    }
+
+    async fn inject(&mut self, ctx: &FaultContext) -> SimulationResult<()> {
+        while !ctx.chaos_shutdown().is_cancelled() {
+            let paused: Vec<String> = ctx
+                .process_ips()
+                .into_iter()
+                .filter(|ip| ip.parse().is_ok_and(|ip| ctx.is_paused(ip)))
+                .collect();
+            {
+                let mut probe = lock(&self.0);
+                probe.most_at_once = probe.most_at_once.max(paused.len());
+                probe.paused.extend(paused);
+            }
+            ctx.time()
+                .sleep(Duration::from_millis(10))
+                .await
+                .map_err(|error| sleep_failed(&error))?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_pause_freezes_within_its_budget_short_and_long_and_replays() {
+    let samples: Shared<Vec<SystemSample>> = Arc::default();
+    let probe: Shared<PauseProbe> = Arc::default();
+    let factory_probe = probe.clone();
+    let report = campaign(
+        vec![Chaos::Pause {
+            config: Pause {
+                long_probability: 0.5,
+                ..Pause::new(1)
+            },
+            mode: ChaosMode::Random,
+        }],
+        (1..=8).collect(),
+        &samples,
+    )
+    .fault_factory(move || Box::new(PauseWatch(factory_probe.clone())))
+    .check_determinism()
+    .run()
+    .expect("simulation configuration is valid");
+    assert_eq!(report.failed_runs, 0, "{report}");
+    let probe = lock(&probe).clone();
+    assert_eq!(probe.most_at_once, 1, "the budget is one paused process");
+    assert!(probe.paused.len() > 1, "pauses strike several processes");
+    for gate in [
+        "pause: a short pause",
+        "pause: a pause outlasts a 3 s timeout",
+    ] {
+        assert!(reached(&report, gate), "{gate} never reached");
+    }
+}
+
+#[test]
+fn the_swarm_turns_pauses_on_and_off_and_names_only_registered_groups() {
+    let samples: Shared<Vec<SystemSample>> = Arc::default();
+    let probe: Shared<PauseProbe> = Arc::default();
+    let factory_probe = probe.clone();
+    let report = campaign(
+        vec![Chaos::Pause {
+            config: Pause::new(2),
+            mode: ChaosMode::Swarm,
+        }],
+        (1..=8).collect(),
+        &samples,
+    )
+    .fault_factory(move || Box::new(PauseWatch(factory_probe.clone())))
+    .run()
+    .expect("simulation configuration is valid");
+    assert_eq!(report.failed_runs, 0, "{report}");
+    assert!(!lock(&probe).paused.is_empty(), "some seed pauses");
+    let result = campaign(
+        vec![Chaos::Pause {
+            config: Pause::new(1).victims(moonpool_sim::GrayVictims::group("acceptor")),
+            mode: ChaosMode::Random,
+        }],
+        vec![1],
+        &samples,
+    )
+    .run();
+    assert!(matches!(
+        result,
+        Err(SimulationError::InvalidConfiguration(_))
+    ));
 }

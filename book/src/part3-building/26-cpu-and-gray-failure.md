@@ -111,6 +111,24 @@ if !ctx.slowness(acceptor_ip).is_healthy() {
 }
 ```
 
+## Process Pauses
+
+A slow machine still answers. A paused one does not, and then it comes back as if nothing happened. A GC pause, a VM migration, a `SIGSTOP`: the process stops running for a while, keeps its memory and its disk, and goes on. Its timers fire into the void, its peers time out, and when it wakes every task that woke runs at once, with a view of the world as old as the pause. A leader that held a lease still believes it holds it. `Chaos::Pause` freezes processes like that:
+
+```rust
+SimulationBuilder::new()
+    .processes(5, || Box::new(Acceptor::new()))
+    .enable_chaos([Chaos::Pause {
+        config: Pause::new(1).victims(GrayVictims::group("acceptor")),
+        mode: ChaosMode::Swarm,
+    }])
+    .chaos_duration(Duration::from_secs(30))
+```
+
+The injector waits a drawn interval (`interval_ms`, 0.5 s to 5 s), picks one live process that `victims` admits and that is not paused, and pauses it. Three pauses in four are short (`short_ms`, 10 ms to 1 s, a GC); one in four is long (`long_ms`, 1 s to 10 s, longer than the usual RPC and lease timeouts; `long_probability` sets the share). At most `max_paused` processes are paused at once. `ChaosMode::Swarm` runs the pauses on half of the seeds. The reach gates `pause: a short pause` and `pause: a pause outlasts a 3 s timeout` show which lengths a campaign reached.
+
+The pause goes through the CPU gate, so it works with the CPU model on or off: no task of the process is polled before the pause ends, and timers, network and disk completions go on as before. A task without an owner (a workload, a fault injector) never pauses. A pause loses no byte, so the fault engine does not judge it, as it does not judge a gray failure: it may freeze any process, a quorum of them too if `max_paused` allows it. A kill ends the pause (the next boot starts awake), and recovery mode wakes every paused process, so the quiet tail runs with no pause. A custom injector pauses by hand with `FaultContext::pause(ip, duration)` and reads `FaultContext::is_paused(ip)`; a pause that runs already is extended, never shortened. Each pause is a `process_pause` entry in the fault timeline.
+
 ## What the Gate Does Not See
 
 The gate stamps everything that goes through the world: timers, storage operations, network events, sent chunks and the wakes they cause. A few paths reach another owner directly. Each is bounded by one poll's CPU time, or is not part of the system under test:

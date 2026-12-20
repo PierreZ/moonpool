@@ -735,3 +735,119 @@ fn a_write_past_its_service_finishes_its_latency_at_the_new_speed() {
         "{run:?}"
     );
 }
+
+/// A process that wakes every 100 ms and notes the time, ten times.
+fn ticker(sim: &SimWorld, ip: IpAddr) -> (Shared<Vec<u64>>, JoinHandle<()>) {
+    let ticks: Shared<Vec<u64>> = Arc::default();
+    let noted = Arc::clone(&ticks);
+    let time = sim.time_provider();
+    let handle = spawn_owned("ticker", ip, async move {
+        for _ in 0..10 {
+            time.sleep(Duration::from_millis(100)).await.expect("sleep");
+            let now = u64::try_from(time.now().as_millis()).expect("millis fit u64");
+            lock(&noted).push(now);
+        }
+    });
+    (ticks, handle)
+}
+
+/// Drive the world until its clock reaches `deadline`: a timer at
+/// `deadline` keeps the world from stepping past it.
+async fn run_until(sim: &mut SimWorld, deadline: Duration) {
+    let time = sim.time_provider();
+    let wait = deadline.saturating_sub(sim.current_time());
+    let _alarm = spawn("alarm", async move {
+        time.sleep(wait).await.expect("sleep");
+    });
+    loop {
+        until_stalled().await;
+        if !sim.has_pending_events() || sim.current_time() >= deadline {
+            break;
+        }
+        sim.step();
+    }
+}
+
+/// 8. A paused process runs no task until the pause ends: the timer that
+///    fired during the pause runs its task at the end, with the late clock,
+///    and a process that is not paused keeps its pace. With the CPU model
+///    on or off, the answer is the same.
+#[test]
+fn a_paused_process_runs_nothing_until_its_pause_ends() {
+    for model in [None, Some(CpuModel::new(Duration::ZERO, 0, 0))] {
+        let mut sim = SimWorld::new_with_network_config_and_seed(zero_latency(), 8);
+        sim.set_cpu_model(model);
+        Executor::new(8).block_on(async {
+            let (paused, _a) = ticker(&sim, SERVER);
+            let (awake, _b) = ticker(&sim, OTHER);
+            run_until(&mut sim, Duration::from_millis(250)).await;
+            sim.pause_process(SERVER, Duration::from_millis(1000));
+            assert!(sim.is_paused(SERVER));
+            assert!(!sim.is_paused(OTHER));
+            run(&mut sim).await;
+            assert!(!sim.is_paused(SERVER));
+            assert_eq!(
+                *lock(&paused),
+                [100, 200, 1250, 1350, 1450, 1550, 1650, 1750, 1850, 1950],
+                "the tick due at 300 ms runs at 1250 ms, when the pause ends"
+            );
+            assert_eq!(
+                *lock(&awake),
+                (1..=10).map(|tick| tick * 100).collect::<Vec<u64>>()
+            );
+        });
+        assert!(
+            sim.take_faults()
+                .iter()
+                .any(|record| record.event.kind() == "process_pause"),
+            "the pause is in the fault timeline"
+        );
+    }
+}
+
+/// 9. Recovery mode wakes every paused process at once, and a kill ends the
+///    pause of its process: a pause never outlives the chaos window or the
+///    boot it froze.
+#[test]
+fn recovery_and_kill_end_a_pause() {
+    let mut sim = SimWorld::new_with_network_config_and_seed(zero_latency(), 9);
+    Executor::new(9).block_on(async {
+        let (ticks, _a) = ticker(&sim, SERVER);
+        run_until(&mut sim, Duration::from_millis(150)).await;
+        sim.pause_process(SERVER, Duration::from_secs(60));
+        sim.pause_process(OTHER, Duration::from_secs(60));
+        run_until(&mut sim, Duration::from_millis(500)).await;
+        assert_eq!(*lock(&ticks), [100], "nothing runs during the pause");
+        sim.enter_recovery_mode();
+        assert!(!sim.is_paused(SERVER) && !sim.is_paused(OTHER));
+        run_until(&mut sim, Duration::from_millis(600)).await;
+        assert_eq!(lock(&ticks).first().copied(), Some(100));
+        assert_eq!(
+            lock(&ticks).get(1).copied(),
+            Some(500),
+            "the tick of 200 ms runs when recovery wakes the process"
+        );
+
+        sim.pause_process(SERVER, Duration::from_secs(60));
+        sim.reset_cpu_owner(SERVER);
+        assert!(!sim.is_paused(SERVER), "the next boot starts awake");
+    });
+}
+
+/// 10. A second pause of a paused process extends the pause, never
+///     shortens it.
+#[test]
+fn a_second_pause_extends_never_shortens() {
+    let sim = SimWorld::new_with_network_config_and_seed(zero_latency(), 10);
+    sim.pause_process(SERVER, Duration::from_secs(5));
+    sim.pause_process(SERVER, Duration::from_secs(1));
+    assert_eq!(
+        sim.inner.read().cpu.paused.get(&SERVER).copied(),
+        Some(Duration::from_secs(5))
+    );
+    sim.pause_process(SERVER, Duration::from_secs(9));
+    assert_eq!(
+        sim.inner.read().cpu.paused.get(&SERVER).copied(),
+        Some(Duration::from_secs(9))
+    );
+}

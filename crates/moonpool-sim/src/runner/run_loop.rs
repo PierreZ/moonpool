@@ -572,7 +572,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
 
     /// Resolve this seed's CPU model (installed on `sim`) and gray-failure
     /// regimes, then build every fault injector of the timeline. The CPU
-    /// model, then the gray failures, then the clock model, draw last of all: a campaign without
+    /// model, then the gray failures, then the clock model, then the pauses, draw last of all: a campaign without
     /// them makes none of these draws, so opting in shifts no other surface's
     /// sample (the draw-order contract).
     fn fault_injectors_for_seed(
@@ -622,11 +622,25 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             crate::assert_reachable!("clocks: a seed runs with the world clock");
         }
         sim.set_clock_model(clock_model);
+        // The pauses draw after the clock model.
+        let pauses = self
+            .pauses
+            .iter()
+            .filter_map(|(base, mode)| {
+                ChaosMode::resolve(
+                    Some(*mode),
+                    || None,
+                    || Some(base.clone()),
+                    || base.swarm_for_seed(),
+                )
+            })
+            .collect();
         Self::collect_fault_injectors(
             &self.fault_factories,
             attritions,
             outages,
             gray_failures,
+            pauses,
             &self.spawnable_groups,
             self.chaos_duration,
         )
@@ -641,6 +655,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         attritions: Vec<Attrition>,
         outages: Vec<crate::runner::outage::Outage>,
         gray_failures: Vec<crate::runner::gray_failure::GrayFailure>,
+        pauses: Vec<crate::runner::pause::Pause>,
         spawnable_groups: &[String],
         chaos_duration: Option<Duration>,
     ) -> Vec<Box<dyn FaultInjector>> {
@@ -653,6 +668,9 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         }
         for outage in outages {
             fault_injectors.push(Box::new(crate::runner::outage::OutageInjector::new(outage)));
+        }
+        for pause in pauses {
+            fault_injectors.push(Box::new(crate::runner::pause::PauseInjector::new(pause)));
         }
         // Without a chaos window no injector runs (validated up front).
         if let Some(chaos_duration) = chaos_duration {
@@ -704,6 +722,13 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             return Err(SimulationError::InvalidConfiguration(reason));
         }
         if let Some(reason) = self
+            .pauses
+            .iter()
+            .find_map(|(pause, _)| pause.invalid(&registered))
+        {
+            return Err(SimulationError::InvalidConfiguration(reason));
+        }
+        if let Some(reason) = self
             .attritions
             .iter()
             .find_map(|(attrition, _)| self.attrition_invalid(attrition))
@@ -741,6 +766,9 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
                 "{} Chaos::GrayFailure regime(s)",
                 self.gray_failures.len()
             ));
+        }
+        if !self.pauses.is_empty() {
+            unrun.push(format!("{} Chaos::Pause regime(s)", self.pauses.len()));
         }
         if unrun.is_empty() {
             return Ok(());

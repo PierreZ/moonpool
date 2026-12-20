@@ -249,4 +249,14 @@ pub enum Chaos {
         /// kind; `Swarm` masks each kind (CPU, disk, network) per seed.
         mode: ChaosMode,
     },
+    /// Process pauses: a process freezes for a drawn length, keeps its
+    /// memory and disk, and wakes up with a stale view of the world (see
+    /// [`Pause`](crate::Pause)). Each entry adds one injector.
+    Pause {
+        /// The pause regime.
+        config: crate::Pause,
+        /// Per-seed sampling strategy: `Random` pauses on every seed;
+        /// `Swarm` on half of the seeds. It draws last, after the clocks.
+        mode: ChaosMode,
+    },
 }

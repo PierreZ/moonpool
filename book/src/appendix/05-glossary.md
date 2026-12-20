@@ -14,7 +14,7 @@ Terms are listed alphabetically. Cross-references are in **bold**. Type and macr
 
 **Buggify knob** -- `buggify_knob!(default, lo..hi)` in `moonpool-sim`: a configuration value that takes a random value in range on some seeds. `Chaos::BuggifyKnobs` applies the same idea to the network and storage profiles.
 
-**Chaos surface** -- One entry of `SimulationBuilder::enable_chaos`: `Chaos::Network`, `Storage`, `Attrition`, `Outage`, `BuggifyKnobs`, `Cpu`, `Clocks` or `GrayFailure`. Each carries a **chaos mode**.
+**Chaos surface** -- One entry of `SimulationBuilder::enable_chaos`: `Chaos::Network`, `Storage`, `Attrition`, `Outage`, `BuggifyKnobs`, `Cpu`, `Clocks`, `GrayFailure` or `Pause`. Each carries a **chaos mode**.
 
 **Chaos mode** -- `ChaosMode::Random` (every family on, rates drawn per seed) or `ChaosMode::Swarm` (a per-seed subset of families). See **swarm testing**.
 
@@ -93,6 +93,8 @@ Terms are listed alphabetically. Cross-references are in **bold**. Type and macr
 **SelfCrash** -- `SimContext::self_crash()` and `crash_self(kind, delay)`: a process kills itself at an exact point of its own protocol, without a fault injector and without a draw.
 
 **Shard** -- A named piece of data that a set of machines holds. The code declares it with `moonpool_buggify::shard!` (re-exported by `moonpool_sim`): `shard!(name, keep = Keep::Majority, members = a)` gives the rule, `shard!(name, members = a, next = b)` declares a move (both sets must keep their copies), `shard!(name, gone)` removes it. Each call is the whole truth for that name: the last call wins. The shard remembers its rule. A call lists only machines that hold a whole copy. `members` takes `&str`, `String`, `IpAddr` or `SocketAddr`. The run's shard book (`ctx.shards()`, `FaultContext::shards()`) keeps every declaration and verdict: `get`, `names`, `events`, `counts`, `slack`. Inert in production, like `hint!`.
+
+**Process pause** -- A process that freezes for a while and keeps its memory and disk (`Pause`, `Chaos::Pause`, `FaultContext::pause`). No task of it runs until the pause ends; then every woken task runs at once. Not judged by the fault engine.
 
 **Slowness** -- `Slowness { cpu, disk, network }` multipliers on one process, `HEALTHY` when all are 1. Set by **gray failure** or `FaultContext::set_slowness`.
 

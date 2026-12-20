@@ -55,7 +55,7 @@ There is no builder method that takes a `NetworkConfiguration` or `StorageConfig
 | `ProcessCount` | `Fixed(usize)`, `Range(RangeInclusive<usize>)` |
 | `WorkloadCount` | `Fixed(usize)`, `Random(Range<usize>)` |
 | `ChaosMode` | `Random` (every family on, rates drawn per seed), `Swarm` (a per-seed subset of families) |
-| `Chaos` | `Network(ChaosMode)`, `Storage(ChaosMode)`, `Attrition { config, mode }`, `Outage { config, mode }`, `BuggifyKnobs`, `Cpu(ChaosMode)`, `Clocks(ChaosMode)`, `GrayFailure { config, mode }` |
+| `Chaos` | `Network(ChaosMode)`, `Storage(ChaosMode)`, `Attrition { config, mode }`, `Outage { config, mode }`, `BuggifyKnobs`, `Cpu(ChaosMode)`, `Clocks(ChaosMode)`, `GrayFailure { config, mode }`, `Pause { config, mode }` |
 
 Without `Chaos::Network`, the network is **not** fault-free. It uses `NetworkConfiguration::default()`, whose `ChaosConfiguration::default()` keeps random closes, clock drift, buggified delays and probabilistic connect failures on, as FoundationDB does. Without `Chaos::Storage`, storage uses `StorageConfiguration::default()`, where every fault probability is 0.
 
@@ -66,7 +66,7 @@ Every random decision is a counted draw on the one simulation stream. The runner
 1. Network profile and storage profile, **before** the reset that starts the RNG count. A replay breakpoint can never land on them.
 2. The world reset.
 3. Swarm operation masks (when enabled).
-4. Attrition, outage, CPU model and gray-failure regimes.
+4. Attrition, outage, CPU model, gray-failure, clock and pause regimes.
 5. The run itself.
 
 Adding a draw anywhere shifts every later seed. That is intended. The same seed must still replay identically.
@@ -115,6 +115,21 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 | `kinds` | `GrayKinds::ALL` | `cpu`, `disk`, `network` flags. `Swarm` masks each per seed. |
 
 `SimContext::slowness(ip)` and `FaultContext::slowness(ip)` return the current `Slowness { cpu, disk, network }`. `Slowness::HEALTHY` is all ones. When a disk factor goes down, the operations already queued on that disk drain at the new factor from that moment.
+
+## Pause
+
+`Pause::new(max_paused)`:
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `victims` | `GrayVictims::Any` | Which processes may be paused. Set with `.victims(..)`. |
+| `max_paused` | as given | Processes paused at the same time. 0 is refused. |
+| `interval_ms` | `500..5000` | Wait between two strikes. |
+| `short_ms` | `10..1000` | Length of a short pause. |
+| `long_ms` | `1000..10_000` | Length of a long pause. |
+| `long_probability` | `0.25` | Chance that a pause is long. |
+
+`Swarm` draws one coin per seed: no pause on half the seeds. The pause coin draws last, after the clock model. Each strike draws the interval, the victim, then two draws for the length.
 
 ## CPU Model
 

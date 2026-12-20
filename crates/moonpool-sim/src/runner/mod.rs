@@ -17,6 +17,7 @@
 //! | [`fault_injector`] | [`FaultInjector`], [`FaultContext`], the built-in attrition injector |
 //! | [`outage`] | [`Outage`], [`OutageLanded`] |
 //! | [`gray_failure`] | [`GrayFailure`], [`GrayKinds`] |
+//! | [`pause`] | [`Pause`]: processes that freeze and wake up late |
 //! | [`hint`] | The hint sink |
 //! | [`shard`] | [`ShardBook`], [`Shards`], [`GroupFaults`]: the run's fault engine and its shards |
 //! | [`groups`] | [`GroupRegistry`]: process groups and their IP ranges |
@@ -44,6 +45,7 @@ pub mod membership;
 pub(crate) mod metrics;
 pub(crate) mod orchestrator;
 pub mod outage;
+pub mod pause;
 pub mod process;
 pub(crate) mod process_manager;
 pub mod report;
@@ -69,6 +71,7 @@ pub use live::{LiveClock, LiveSimulation, LiveStatus};
 pub use locality::{LocalityConfig, MachineRegistry};
 pub use membership::{DeploymentChanges, DomainSpec, Membership};
 pub use outage::{OUTAGE_STATE_KEY, Outage, OutageLanded};
+pub use pause::Pause;
 pub use process::{Attrition, AttritionScope, Process, RebootKind};
 pub use report::{SimulationMetrics, SimulationReport};
 pub use seed_plan::SeedPlan;
