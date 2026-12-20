@@ -26,10 +26,16 @@
 //! (`journal_store`). Every put carries a stamp drawn from its id, which
 //! each read checks.
 //!
+//! Last, the determinism canary: a few seeds of each disk and writer run
+//! twice, and every random draw of the second run must match the first
+//! (`SimulationBuilder::check_determinism`). The storage engine, the shard
+//! book, `record!` and the journal itself are under it.
+//!
 //! `JOURNAL_SIM_SEEDS` sets another seed count for each disk (the nightly
-//! workflow raises it). `JOURNAL_SIM_SEED` replays one seed on every run.
-//! `JOURNAL_SIM_RUN` (`faulty`, `honest`, `keyed`, `chain-faulty`, `chain-honest`)
-//! runs one of the five alone.
+//! workflow raises it), and `JOURNAL_SIM_CANARY_SEEDS` the canary's.
+//! `JOURNAL_SIM_SEED` replays one seed on every run. `JOURNAL_SIM_RUN`
+//! (`faulty`, `honest`, `keyed`, `chain-faulty`, `chain-honest`, `canary`)
+//! runs one of the six alone.
 
 use std::time::Duration;
 
@@ -41,7 +47,9 @@ use moonpool_sim_examples::journal::{
 };
 use moonpool_sim_examples::journal_chain::ChainNode;
 use moonpool_sim_examples::journal_edges;
-use moonpool_sim_examples::support::{finish_or_exit_on_failure, finish_or_exit_unless_reached};
+use moonpool_sim_examples::support::{
+    finish_or_exit_on_divergence, finish_or_exit_on_failure, finish_or_exit_unless_reached,
+};
 
 /// A kill kept, in the page cache, sectors that a failed writeback left off
 /// the device: the state in which a journal that reads the cache at its next
@@ -62,10 +70,15 @@ fn env<T: std::str::FromStr>(name: &str) -> Option<T> {
 
 /// The seeds each disk runs: `JOURNAL_SIM_SEEDS`, or `default`.
 fn seeds(default: usize) -> usize {
-    let seeds = env("JOURNAL_SIM_SEEDS").unwrap_or(default);
+    seed_count("JOURNAL_SIM_SEEDS", default)
+}
+
+/// The seed count in the environment variable `name`, or `default`.
+fn seed_count(name: &str, default: usize) -> usize {
+    let seeds = env(name).unwrap_or(default);
     if seeds == 0 {
         // Zero seeds would pass without running anything.
-        eprintln!("JOURNAL_SIM_SEEDS=0 runs nothing: ask for at least one seed");
+        eprintln!("{name}=0 runs nothing: ask for at least one seed");
         std::process::exit(2);
     }
     seeds
@@ -80,8 +93,9 @@ enum Writer {
     Chain,
 }
 
-/// The run of the node on `disk`, for `iterations` seeds.
-fn run(disk: Disk, writer: Writer, iterations: usize) -> SimulationReport {
+/// The run of the node on `disk`, for `iterations` seeds; under the
+/// determinism canary when `canary`, each seed twice.
+fn run(disk: Disk, writer: Writer, iterations: usize, canary: bool) -> SimulationReport {
     let builder = match writer {
         Writer::Random => {
             SimulationBuilder::new().processes(1, move || Box::new(JournalNode(disk)))
@@ -89,7 +103,7 @@ fn run(disk: Disk, writer: Writer, iterations: usize) -> SimulationReport {
         Writer::Chain => SimulationBuilder::new().processes(1, move || Box::new(ChainNode(disk))),
     };
     let builder = builder
-        .workload(JournalWorkload)
+        .workload_factory(|| Box::new(JournalWorkload))
         // Crash-heavy, and never a wipe: a wiped disk is data loss by
         // definition, not something a local journal can recover from.
         .enable_chaos([
@@ -124,6 +138,11 @@ fn run(disk: Disk, writer: Writer, iterations: usize) -> SimulationReport {
         // Damage aimed by the records the journal declared: the node holds
         // the journal to what the simulator counts.
         Disk::Keyed => builder.fault_factory(|| Box::new(KeyStrike)),
+    };
+    let builder = if canary {
+        builder.check_determinism()
+    } else {
+        builder
     };
     let builder = match env::<u64>("JOURNAL_SIM_SEED") {
         Some(seed) => builder.set_debug_seeds(vec![seed]).set_iterations(1),
@@ -186,7 +205,7 @@ fn main() {
     if wanted("faulty") {
         eprintln!("=== journal on a faulty disk ===");
         finish(
-            &run(Disk::Faulty, Writer::Random, seeds(50)),
+            &run(Disk::Faulty, Writer::Random, seeds(50), false),
             Writer::Random,
         );
     }
@@ -195,7 +214,7 @@ fn main() {
     // loss) needs three rare things in one seed.
     if wanted("honest") {
         eprintln!("=== journal on an honest disk ===");
-        let honest = run(Disk::Honest, Writer::Random, seeds(500));
+        let honest = run(Disk::Honest, Writer::Random, seeds(500), false);
         finish(&honest, Writer::Random);
         if env::<u64>("JOURNAL_SIM_SEED").is_none() {
             finish_or_exit_unless_reached(&honest, STRANDED_KEPT);
@@ -204,7 +223,7 @@ fn main() {
     // Damage aimed by the journal's own declarations: the keys are true.
     if wanted("keyed") {
         eprintln!("=== journal on a keyed disk ===");
-        let keyed = run(Disk::Keyed, Writer::Random, seeds(200));
+        let keyed = run(Disk::Keyed, Writer::Random, seeds(200), false);
         finish(&keyed, Writer::Random);
         if env::<u64>("JOURNAL_SIM_SEED").is_none() {
             for msg in KEYED_MUST_REACH {
@@ -214,10 +233,31 @@ fn main() {
     }
     if wanted("chain-faulty") {
         eprintln!("=== hash chain on a faulty disk ===");
-        finish(&run(Disk::Faulty, Writer::Chain, seeds(50)), Writer::Chain);
+        finish(
+            &run(Disk::Faulty, Writer::Chain, seeds(50), false),
+            Writer::Chain,
+        );
     }
     if wanted("chain-honest") {
         eprintln!("=== hash chain on an honest disk ===");
-        finish(&run(Disk::Honest, Writer::Chain, seeds(200)), Writer::Chain);
+        finish(
+            &run(Disk::Honest, Writer::Chain, seeds(200), false),
+            Writer::Chain,
+        );
+    }
+    // Every disk and writer, a few seeds each, run twice: each draw of the
+    // second run must match the first.
+    if wanted("canary") {
+        let seeds = seed_count("JOURNAL_SIM_CANARY_SEEDS", 8);
+        for (name, disk, writer) in [
+            ("faulty", Disk::Faulty, Writer::Random),
+            ("honest", Disk::Honest, Writer::Random),
+            ("keyed", Disk::Keyed, Writer::Random),
+            ("chain-faulty", Disk::Faulty, Writer::Chain),
+            ("chain-honest", Disk::Honest, Writer::Chain),
+        ] {
+            eprintln!("=== determinism canary: {name} ===");
+            finish_or_exit_on_divergence(&run(disk, writer, seeds, true));
+        }
     }
 }

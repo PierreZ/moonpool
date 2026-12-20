@@ -57,6 +57,24 @@ pub fn reboot_attrition(scope: AttritionScope) -> Chaos {
     }
 }
 
+/// Print `report` and exit with status 1 when a seed failed or an always
+/// assertion broke, the determinism canary's among them. Coverage is not
+/// judged: a canary campaign runs a few seeds twice to prove they replay,
+/// and the main campaign of the same binary judges what they reach.
+pub fn finish_or_exit_on_divergence(report: &SimulationReport) {
+    report.eprint();
+    if report.is_failure() {
+        eprintln!(
+            "ERROR: canary campaign: {} seeds failed {:?}, {} assertion violations, {} dropped assertion allocations",
+            report.seeds_failing.len(),
+            report.seeds_failing,
+            report.assertion_violations.len(),
+            report.dropped_assertion_allocations,
+        );
+        process::exit(1);
+    }
+}
+
 /// Print the report and exit non-zero when the run did not pass.
 ///
 /// Gates on [`SimulationReport::exit_code`], not on `seeds_failing` alone: an
