@@ -1837,6 +1837,12 @@ impl StorageEngine {
         // reports use the name that actually remains on this process's disk.
         // Keep every original image until the byte-crash oracle has checked it.
         self.resolve_namespace_crash(ip, keep_cache);
+        let fresh = if keep_cache {
+            BTreeMap::new()
+        } else {
+            self.state.fresh_sectors(ip)
+        };
+        let fresh_latent = keep_cache || self.state.fresh_latent_allowed(ip, &config, &fresh);
         // Resolve each file's unsynced writes through the crash model, in
         // stable file order.
         for file_id in &file_ids {
@@ -1847,7 +1853,6 @@ impl StorageEngine {
             let Some(file) = self.state.files.get_mut(file_id) else {
                 continue;
             };
-            let durable_end = file.image.durable_size();
             let report = if keep_cache {
                 // The page cache lives on, and with it a writeback error no
                 // handle saw yet.
@@ -1856,10 +1861,17 @@ impl StorageEngine {
                 // The reboot starts with an empty page cache: no error is
                 // pending.
                 file.writeback.reported = file.writeback.count;
-                file.image.crash(&path, &config, armed, &weigh)
+                let none = BTreeSet::new();
+                file.image.crash_with(
+                    &path,
+                    &config,
+                    (armed, fresh_latent),
+                    &weigh,
+                    fresh.get(file_id).unwrap_or(&none),
+                )
             };
             if !keep_cache {
-                self.state.mark_torn_copies(ip, &path, &report, durable_end);
+                self.state.mark_torn_copies(ip, &path, &report);
             }
             for sector in &report.lost_synced {
                 self.state.record_fault(StorageFaultRecord {
