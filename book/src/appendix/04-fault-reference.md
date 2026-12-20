@@ -11,7 +11,7 @@ Enabled by `Chaos::Network(mode)`, limited by `network_fault_mask`. Each family 
 | `NetworkFault` | Bit | What happens | Config fields |
 |----------------|-----|--------------|---------------|
 | `Clog` | `1 << 0` | One IP's sends, receives or both are held for a duration, then resume. Arrivals are a rate per simulated second. | `clog_rate`, `clog_duration` |
-| `Partition` | `1 << 1` | Directed partitions. Sends between the chosen IPs are stalled until healed. Arrivals are a rate per simulated second, one partition at a time. | `partition_rate`, `partition_duration`, `partition_strategy` |
+| `Partition` | `1 << 1` | Directed partitions. Sends between the chosen IPs are stalled until healed. Arrivals are a rate per simulated second, one partition at a time. A sampled profile lasts 0.2 to 3 s, or 5 to 30 s on one seed in four. | `partition_rate`, `partition_duration`, `partition_strategy` |
 | `BitFlip` | `1 << 2` | 1 to 32 bits of in-flight data are flipped. | `bit_flip_probability`, `bit_flip_min_bits`, `bit_flip_max_bits`, `bit_flip_cooldown` |
 | `RandomClose` | `1 << 3` | A connection closes during I/O. A share is an explicit close, the rest a reset. | `random_close_probability`, `random_close_cooldown`, `random_close_explicit_ratio` |
 | `ConnectFailure` | `1 << 4` | `connect` fails or hangs. | `connect_failure_mode`, `connect_failure_probability` |

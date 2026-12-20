@@ -22,6 +22,7 @@ Every value on this page is read from the current source. The code wins when the
 | `fault_factory(\|\| Box<dyn FaultInjector>)` | | A custom injector per run. `run()` returns `InvalidConfiguration` without `chaos_duration`. |
 | `network_fault_mask(NetworkFaultMask)` | `all()` | Remove network fault families after the per-seed draw. |
 | `storage_fault_mask(StorageFaultMask)` | `all()` | Remove storage fault families after the per-seed draw. |
+| `tune_network_chaos(\|chaos\| ..)`, `tune_storage_chaos(\|storage\| ..)` | none | Edit each sampled profile of an enabled surface, after the buggify knobs and before the masks, in call order. Draws nothing. |
 | `faults(GroupFaults)` | `Random` | Who gives the last group's rule: `Random`, `Static(Keep)` or `Dynamic` (the code, with `shard!`). Panics with no group before it. |
 | `only(&[Kind])` | every kind | The fault kinds (`Reboot`, `Stop`, `Wipe`, `Damage`) the fault engine may use on the last group. Without `Damage`, no storage fault of any family. Panics with no group before it. |
 | `swarm_operations()` | off | Draw a per-seed subset of each workload's operation alphabet. |

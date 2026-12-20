@@ -441,8 +441,9 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// The Swarm network subset (if any) draws from the simulation stream
     /// before the storage subset, keeping the per-seed draw order fixed and
     /// reproducible (see the draw-order contract on [`ChaosMode::resolve`]).
-    /// The caller's [`NetworkFaultMask`](crate::NetworkFaultMask) and
-    /// [`StorageFaultMask`](crate::StorageFaultMask) are applied
+    /// The caller's tunes, then its
+    /// [`NetworkFaultMask`](crate::NetworkFaultMask) and
+    /// [`StorageFaultMask`](crate::StorageFaultMask), are applied
     /// afterward and consume no draws.
     pub(super) fn build_sim_for_iteration(&self, seed: u64) -> crate::sim::SimWorld {
         let network_chaos = self.network_chaos;
@@ -472,6 +473,18 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             }
             if storage_chaos.is_some() {
                 storage_config.apply_buggify_knobs();
+            }
+        }
+        // The caller's tunes edit an enabled surface's sampled profile. They
+        // draw nothing, so replay does not change.
+        if network_chaos.is_some() {
+            for tune in &self.network_tunes {
+                tune(&mut network_config.chaos);
+            }
+        }
+        if storage_chaos.is_some() {
+            for tune in &self.storage_tunes {
+                tune(&mut storage_config);
             }
         }
         // A caller mask is the final fault-family decision. It consumes no RNG,
