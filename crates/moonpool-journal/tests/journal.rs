@@ -2393,3 +2393,48 @@ fn a_journal_of_claimed_copies_declares_its_entries_and_its_meta_with_no_shard()
         );
     });
 }
+
+/// A journal of claimed copies declares the header of each file pair as one
+/// record with no shard, its two copies (block 0 of the data file and of the
+/// hint file) its locations: damage on one copy is read around, and on both
+/// the pair does not open. The record of pair `n` is `u64::MAX - 1 - n`,
+/// below the meta file's record. A scrub that rewrites one copy declares
+/// the record again, so the copy stays keyed.
+#[test]
+fn a_journal_of_claimed_copies_declares_each_pair_header_as_one_record() {
+    runtime().block_on(async {
+        let mut sim = sim(72);
+        let claimed = || JournalConfig {
+            families: vec!["mm ".to_string()],
+            ..JournalConfig::small()
+        };
+        let mut journal = run(&mut sim, move |provider| async move {
+            Journal::<_>::create(provider, DIR, JOURNAL, claimed(), b"born").await
+        })
+        .await
+        .expect("create");
+        for position in 1..=32 {
+            journal = put(&mut sim, journal, &[(position, 1, 3000)]).await;
+        }
+        let pairs = journal.pairs();
+        assert!(pairs.len() > 1, "the log rolled: {pairs:?}");
+        let header = |number: u64| Some((String::new(), u64::MAX - 1 - number));
+        for &number in &pairs {
+            for path in [
+                format!("{DIR}/{number:020}.data"),
+                format!("{DIR}/{number:020}.hint"),
+            ] {
+                for at in [0, 4095] {
+                    assert_eq!(key_at(&sim, &path, at), header(number), "{path} at {at}");
+                }
+            }
+        }
+        let hint = format!("{DIR}/00000000000000000001.hint");
+        sim.corrupt_process_file_bytes(ip(), &hint, 40..41)
+            .expect("damage one header copy");
+        let (journal, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert_eq!(found.headers_repaired, 1, "{found:?}");
+        assert_eq!(key_at(&sim, &hint, 40), header(1), "the rewritten copy");
+        drop(journal);
+    });
+}

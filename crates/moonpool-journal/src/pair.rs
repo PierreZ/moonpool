@@ -10,8 +10,9 @@ use std::io;
 
 use moonpool_core::{BlockFile, DirectIo, LocalStorageFile, LocalStorageProvider, OpenOptions};
 
-use crate::format::{BLOCK, FileHeader};
+use crate::format::{BLOCK, BLOCK_U64, FileHeader};
 use crate::io::{block_buf, write_blocks_durable};
+use crate::meta::META_RECORD;
 
 /// The chance a simulation reboots at a moment the journal names.
 pub(crate) const HINT_PROB: f64 = 0.05;
@@ -43,6 +44,30 @@ pub(crate) fn parse_name(name: &str) -> Option<(u64, bool)> {
     Some((stem.parse().ok()?, hint))
 }
 
+/// The identifier of the record of pair `number`'s header, for a journal
+/// that declares it (see [`declare_header`]): the identifiers just below
+/// [`META_RECORD`], one for each pair (pair numbers start at 1).
+pub(crate) fn header_record(number: u64) -> u64 {
+    META_RECORD - number
+}
+
+/// Declare the header of pair `number` in `dir` as one record with no
+/// shard, its two copies (block 0 of the data file and block 0 of the hint
+/// file) its locations (see `moonpool_buggify::record`): the open reads
+/// either copy, so damage on one is read around, and on both the pair is
+/// unusable and the journal does not open (`OpenError::BadFile`). Said
+/// before the writes of the copies, as the meta file's record is.
+pub(crate) fn declare_header(dir: &str, number: u64) {
+    moonpool_buggify::record!(
+        "",
+        header_record(number),
+        [
+            (format!("{dir}/{}", data_name(number)), 0..BLOCK_U64),
+            (format!("{dir}/{}", hint_name(number)), 0..BLOCK_U64),
+        ]
+    );
+}
+
 /// An open pair.
 pub(crate) struct Pair<F> {
     pub data: BlockFile<F>,
@@ -65,6 +90,8 @@ pub(crate) async fn open_file<P: LocalStorageProvider>(
 
 /// Create pair `header.number`: both files with their header copy, durable,
 /// then the directory synced. A file left by a crashed creation is replaced.
+/// With `record`, the two header copies are declared as one record first
+/// ([`declare_header`]).
 ///
 /// The files are created buffered (direct I/O cannot be required of a file
 /// an open creates) and reopened with `direct_io` once they are durable.
@@ -72,8 +99,11 @@ pub(crate) async fn create<P: LocalStorageProvider>(
     provider: &P,
     dir: &str,
     header: &FileHeader,
-    direct_io: DirectIo,
+    (direct_io, record): (DirectIo, bool),
 ) -> io::Result<Pair<P::File>> {
+    if record {
+        declare_header(dir, header.number);
+    }
     let mut files = Vec::with_capacity(2);
     for (name, copy) in [
         (data_name(header.number), DATA_COPY),

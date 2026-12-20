@@ -29,7 +29,7 @@ use crate::format::{
 };
 use crate::io::{block_buf, blocks_held, read_bytes, read_from_device, write_blocks_durable};
 use crate::key::Key;
-use crate::pair::{DATA_COPY, HINT_COPY};
+use crate::pair::{self, DATA_COPY, HINT_COPY};
 use crate::recover::{
     Context, Files, Hints, Resolved, Slots, batch_size, encode_hints, hint_at, resolve,
 };
@@ -230,6 +230,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 if header_copy(file, copy).await? != Some(pair.header) {
                     let mut block = block_buf(BLOCK);
                     pair.header.encode(copy, block.as_mut_slice());
+                    if self.config.declares_unnamed() {
+                        pair::declare_header(&self.dir, number);
+                    }
                     self.poisoned = true;
                     write_blocks_durable(file, 0, block).await?;
                     self.poisoned = false;
