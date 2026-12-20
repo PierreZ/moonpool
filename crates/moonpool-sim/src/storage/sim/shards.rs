@@ -542,11 +542,7 @@ impl StorageState {
     pub(crate) fn fresh_sectors(&self, ip: IpAddr) -> BTreeMap<FileId, BTreeSet<u64>> {
         let size = crate::storage::SECTOR_SIZE as u64;
         let declarations = |image: &crate::storage::image::FileImage, sector: u64| {
-            image
-                .keys()
-                .overlapping(sector * size..(sector + 1) * size)
-                .map(|(_, key)| super::records::split_key(key).0)
-                .collect::<Vec<u64>>()
+            declarations_on(image, sector).collect::<Vec<u64>>()
         };
         let mut candidates: BTreeMap<FileId, BTreeSet<u64>> = BTreeMap::new();
         let mut at_risk: BTreeSet<u64> = BTreeSet::new();
@@ -646,19 +642,13 @@ impl StorageState {
     /// The declarations keyed on two sectors of `fresh` or more: a crash
     /// can lose one of those sectors and keep another.
     fn fresh_declarations_torn(&self, fresh: &BTreeMap<FileId, BTreeSet<u64>>) -> BTreeSet<u64> {
-        let size = crate::storage::SECTOR_SIZE as u64;
         let mut sectors_of: BTreeMap<u64, usize> = BTreeMap::new();
         for (file_id, sectors) in fresh {
             let Some(file) = self.files.get(file_id) else {
                 continue;
             };
             for sector in sectors {
-                let numbers: BTreeSet<u64> = file
-                    .image
-                    .keys()
-                    .overlapping(sector * size..(sector + 1) * size)
-                    .map(|(_, key)| super::records::split_key(key).0)
-                    .collect();
+                let numbers: BTreeSet<u64> = declarations_on(&file.image, *sector).collect();
                 for number in numbers {
                     *sectors_of.entry(number).or_default() += 1;
                 }
@@ -713,6 +703,18 @@ impl StorageState {
         }
         crate::assert_reachable!("fault engine: a crash tore a copy");
     }
+}
+
+/// The numbers of the declarations keyed on `sector` of `image`.
+fn declarations_on(
+    image: &crate::storage::image::FileImage,
+    sector: u64,
+) -> impl Iterator<Item = u64> + '_ {
+    let size = crate::storage::SECTOR_SIZE as u64;
+    image
+        .keys()
+        .overlapping(sector * size..(sector + 1) * size)
+        .map(|(_, key)| super::records::split_key(key).0)
 }
 
 /// What `view` costs the shards among `machine` (those with a copy on the

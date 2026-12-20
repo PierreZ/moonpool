@@ -1090,7 +1090,11 @@ impl Hypothesis {
 
     /// Whether the fault changes nothing.
     pub(crate) fn is_empty(&self) -> bool {
-        self.damage.is_empty() && self.lost.is_empty() && self.rekey.is_none() && !self.exit
+        self.damage.is_empty()
+            && self.lost.is_empty()
+            && self.rekey.is_none()
+            && !self.exit
+            && self.torn.is_empty()
     }
 
     /// The keys on `path` once the fault's write gave its bytes theirs, in
