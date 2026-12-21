@@ -18,7 +18,8 @@ use moonpool_sim::{
 };
 use moonpool_sim_examples::helix::{CHAOS, HelixNode, HelixStrike, HelixWorkload};
 use moonpool_sim_examples::support::{
-    finish_or_exit_on_divergence, finish_or_exit_on_failure, finish_or_exit_unless_reached,
+    env, finish_or_exit_on_divergence, finish_or_exit_on_failure, finish_or_exit_unless_reached,
+    seed_count,
 };
 
 /// The least share of seeds, in percent, that must reach the helix.
@@ -37,10 +38,6 @@ const MUST_REACH: [&str; 4] = [
 
 /// The per-seed mark of the helix, counted for the floor.
 const REACHED: &str = "helix: a seed reached the helical damage";
-
-fn env(name: &str) -> Option<u64> {
-    std::env::var(name).ok().and_then(|v| v.parse().ok())
-}
 
 /// The helix campaign over `seeds` seeds.
 fn campaign(seeds: usize) -> SimulationBuilder {
@@ -79,20 +76,20 @@ fn campaign(seeds: usize) -> SimulationBuilder {
 
 fn main() {
     moonpool_sim::init_sim_tracing(tracing::Level::WARN);
-    let seeds = usize::try_from(env("HELIX_SIM_SEEDS").unwrap_or(100)).expect("a seed count");
+    let seeds = seed_count("HELIX_SIM_SEEDS", 100);
     let builder = campaign(seeds);
-    let builder = match env("HELIX_SIM_SEED") {
+    let builder = match env::<u64>("HELIX_SIM_SEED") {
         Some(seed) => builder.set_debug_seeds(vec![seed]).set_iterations(1),
         None => builder,
     };
     let report = builder.run().expect("simulation configuration is valid");
     finish_or_exit_on_failure(&report);
-    if env("HELIX_SIM_SEED").is_some() {
+    if env::<u64>("HELIX_SIM_SEED").is_some() {
         return;
     }
     // A few seeds run twice: each draw of the second run must match the
     // first, over the fault engine, the shard book and `record!`.
-    let canary = usize::try_from(env("HELIX_SIM_CANARY_SEEDS").unwrap_or(8)).expect("a seed count");
+    let canary = seed_count("HELIX_SIM_CANARY_SEEDS", 8);
     eprintln!("=== determinism canary ===");
     finish_or_exit_on_divergence(
         &campaign(canary)

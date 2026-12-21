@@ -48,7 +48,8 @@ use moonpool_sim_examples::journal::{
 use moonpool_sim_examples::journal_chain::ChainNode;
 use moonpool_sim_examples::journal_edges;
 use moonpool_sim_examples::support::{
-    finish_or_exit_on_divergence, finish_or_exit_on_failure, finish_or_exit_unless_reached,
+    env, finish_or_exit_on_divergence, finish_or_exit_on_failure, finish_or_exit_unless_reached,
+    seed_count,
 };
 
 /// A kill kept, in the page cache, sectors that a failed writeback left off
@@ -56,32 +57,9 @@ use moonpool_sim_examples::support::{
 /// open takes a failed commit for a written one (fsyncgate).
 const STRANDED_KEPT: &str = "disk: a kill kept sectors that a failed writeback stranded";
 
-/// The number in the environment variable `name`, if it is set. A value
-/// that is set but is not a number stops the run: falling back to the
-/// default would run other seeds than the ones asked for, in silence.
-fn env<T: std::str::FromStr>(name: &str) -> Option<T> {
-    let value = std::env::var(name).ok()?;
-    if let Ok(number) = value.trim().parse() {
-        return Some(number);
-    }
-    eprintln!("{name}={value:?} is not a number");
-    std::process::exit(2);
-}
-
 /// The seeds each disk runs: `JOURNAL_SIM_SEEDS`, or `default`.
 fn seeds(default: usize) -> usize {
     seed_count("JOURNAL_SIM_SEEDS", default)
-}
-
-/// The seed count in the environment variable `name`, or `default`.
-fn seed_count(name: &str, default: usize) -> usize {
-    let seeds = env(name).unwrap_or(default);
-    if seeds == 0 {
-        // Zero seeds would pass without running anything.
-        eprintln!("{name}=0 runs nothing: ask for at least one seed");
-        std::process::exit(2);
-    }
-    seeds
 }
 
 /// What the node writes.

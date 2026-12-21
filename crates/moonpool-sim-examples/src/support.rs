@@ -57,12 +57,42 @@ pub fn reboot_attrition(scope: AttritionScope) -> Chaos {
     }
 }
 
+/// The number in the environment variable `name`, if it is set. A value
+/// that is set but is not a number stops the run: falling back to the
+/// default would run other seeds than the ones asked for, in silence.
+#[must_use]
+pub fn env<T: std::str::FromStr>(name: &str) -> Option<T> {
+    let value = std::env::var(name).ok()?;
+    if let Ok(number) = value.trim().parse() {
+        return Some(number);
+    }
+    eprintln!("{name}={value:?} is not a number");
+    process::exit(2);
+}
+
+/// The seed count in the environment variable `name`, or `default`. Zero
+/// stops the run: zero seeds would pass without running anything.
+#[must_use]
+pub fn seed_count(name: &str, default: usize) -> usize {
+    let seeds = env(name).unwrap_or(default);
+    if seeds == 0 {
+        eprintln!("{name}=0 runs nothing: ask for at least one seed");
+        process::exit(2);
+    }
+    seeds
+}
+
+/// The always-assertion the determinism canary fires on each replay.
+const CANARY_MATCHED: &str = "determinism canary: replay matched the recorded draw sequence";
+
 /// Print `report` and exit with status 1 when a seed failed or an always
-/// assertion broke, the determinism canary's among them. Coverage is not
+/// assertion broke, the determinism canary's among them, or when no seed
+/// was replayed at all. Coverage is not
 /// judged: a canary campaign runs a few seeds twice to prove they replay,
 /// and the main campaign of the same binary judges what they reach.
 pub fn finish_or_exit_on_divergence(report: &SimulationReport) {
     report.eprint();
+    eprintln!("(a canary campaign judges replays, not coverage)");
     if report.is_failure() {
         eprintln!(
             "ERROR: canary campaign: {} seeds failed {:?}, {} assertion violations, {} dropped assertion allocations",
@@ -73,6 +103,7 @@ pub fn finish_or_exit_on_divergence(report: &SimulationReport) {
         );
         process::exit(1);
     }
+    finish_or_exit_unless_reached(report, CANARY_MATCHED);
 }
 
 /// Print the report and exit non-zero when the run did not pass.
