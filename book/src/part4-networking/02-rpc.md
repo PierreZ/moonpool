@@ -100,7 +100,8 @@ A `send` is FoundationDB's `RequestStream::send` (`sendUnreliable`): delivered
 zero or one time, never sent again, in order on its connection. Order can
 break only across connections: a frame written on a connection that a new one
 replaced can arrive after a later frame on the new one. The simulation adds no
-repeat and no reordering of its own on top of that.
+repeat and no reordering of its own on top of that; its fault points may only
+drop a frame (a refused overload), which the contract allows.
 
 Reliable delivery is about connections, not deadlines. A copy goes out again
 only when the connection that carried the previous one ends. A handler that
