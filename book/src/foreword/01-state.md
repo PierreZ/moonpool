@@ -28,7 +28,7 @@ The workspace holds eighteen crates. Thirteen are published to crates.io. Five a
 
 ## What is stable
 
-The **simulation engine** is the oldest and most exercised part. One OS thread, one seeded random stream, logical time that jumps when every task is blocked. The same seed gives the same execution, and `SimulationBuilder::check_determinism` runs every seed twice to check that claim. The engine runs the example simulations and the RPC campaigns in CI on every commit.
+The **simulation engine** is the oldest and most exercised part. One OS thread, one seeded random stream, logical time that jumps when every task is blocked. The same seed gives the same execution, and `SimulationBuilder::check_determinism` runs every seed twice to check that claim. The engine runs the example simulations and the RPC campaigns in CI on every commit, and the canary checks the journal and helix examples, disks and shards included.
 
 **Chaos** covers the network (partitions, latency, close, corruption, partial writes), storage (corruption, torn writes, misdirection, sync failures, stalls, the barrier-bounded crash model) and process attrition (graceful reboots and crashes). `ChaosMode::Swarm` enables a random subset of fault families per seed. `buggify_knob!` pushes configuration knobs to extremes.
 

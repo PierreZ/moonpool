@@ -6,7 +6,8 @@ name: Nightly simulation
 # thousands of seeds: the 50 to 500 seeds of each run in the `sim` job of
 # rust.yml see it only by luck. The binary has five runs (the random writer
 # on a faulty, an honest and a keyed disk, the hash chain on a faulty and an
-# honest disk), so the seed count is per run. Each run is its own job
+# honest disk), so the seed count is per run. Its sixth run, the
+# determinism canary, runs on every pull request and is left out here. Each run is its own job
 # (JOURNAL_SIM_RUN): one run of 7500 seeds takes 10 to 15 minutes, and the
 # five in one job passed the 30-minute limit. A red run here is a real
 # failing seed, named in the log: replay it with JOURNAL_SIM_RUN and

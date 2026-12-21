@@ -610,7 +610,9 @@ open now reads such a file to its end, then zeros.
 
 `JOURNAL_SIM_SEEDS` raises the seed count of each run, `JOURNAL_SIM_SEED`
 replays one seed, and `JOURNAL_SIM_RUN` (`faulty`, `honest`, `keyed`,
-`chain-faulty`, `chain-honest`) runs one run alone.
+`chain-faulty`, `chain-honest`, `canary`) runs one run alone. The
+`canary` run replays `JOURNAL_SIM_CANARY_SEEDS` seeds (8 by default) of
+each of the five others under the determinism canary.
 
 ## On a Real Disk
 
