@@ -34,7 +34,7 @@ compio-providers = ["moonpool-core/compio-providers"]
 # The example and the real-filesystem tests run the journal on Tokio;
 # `tests/send.rs` pins that its futures stay `Send` there.
 moonpool-core = { path = "../moonpool-core", version = "0.9.0", default-features = false, features = ["tokio-providers"] }
-# `futures::poll!` in `tests/journal.rs` drives a commit by hand.
+# `futures::poll!` in `tests/journal.rs` drives a commit, a merge or a scrub by hand.
 futures = "0.3"
 # The runtime `tests/compio_filesystem.rs` drives the journal on.
 compio = { version = "0.19", default-features = false, features = ["runtime", "io-uring", "polling"] }
