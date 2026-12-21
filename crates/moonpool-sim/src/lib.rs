@@ -206,12 +206,12 @@
 //! | [`Chaos::Pause`] | Processes that freeze, keep everything, and wake up late ([`Pause`]) |
 //! | [`Chaos::BuggifyKnobs`] | Pushes enabled network and storage knobs to extremes on some seeds |
 //!
-//! A surface that is off is not fault-free. Buggify sites fire on every
-//! seed, and without [`Chaos::Network`] the network uses
-//! [`NetworkConfiguration::default`], which keeps `FoundationDB`'s
-//! always-on behavior: rare random closes, clock drift, buggified delays,
-//! and buggified connects that fail or hang forever. Bound every network
-//! call in a workload with a simulated timeout, as the quick start does.
+//! Without [`Chaos::Network`] the network has no fault
+//! ([`NetworkConfiguration::without_chaos`]), but a run is not fault-free:
+//! buggify sites in the code under test fire on every seed. With
+//! [`Chaos::Network`], connects can fail or hang until the SYN timeout.
+//! Bound every network call in a workload with a simulated timeout, as the
+//! quick start does.
 //!
 //! More controls:
 //!

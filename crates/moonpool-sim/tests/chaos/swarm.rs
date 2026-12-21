@@ -8,7 +8,7 @@
 //! `crates/moonpool-sim/src/network/config.rs`.
 //!
 //! The workload deliberately does not open connections. Under some swarm subsets
-//! `ConnectFailureMode::Probabilistic` makes `connect()` hang forever — correct
+//! `ConnectFailureMode::Probabilistic` makes `connect()` hang until the SYN timeout (127 s) — correct
 //! chaos behavior, but it would make this plumbing test depend on which subsets
 //! the entropy-seeded iteration happens to draw. `bind()` has no failure mode,
 //! so it exercises the swarm-configured network provider without that coupling.
