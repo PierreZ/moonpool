@@ -11,7 +11,7 @@ use futures::stream::FuturesUnordered;
 use moonpool_rpc::{AccessClass, IncomingRequest, RequestStream, RpcDriver};
 use moonpool_sim::{
     Process, SimContext, SimulationError, SimulationResult, StateHandle, TimeProvider,
-    assert_always, assert_reachable, assert_sometimes,
+    assert_always, assert_reachable,
 };
 
 use super::messages::{DIRECTORY_ID, Directory, Done, Execute, Listing, Mode};
@@ -134,13 +134,6 @@ fn handle<'a>(
     match mode {
         Mode::Reply => {
             let _ = reply.send(&done);
-        }
-        Mode::Datagram => {
-            // Ids grow with each job: a datagram below the newest one this
-            // handler saw arrived behind a later datagram.
-            if ledger.newest_datagram(request.id) > request.id {
-                assert_sometimes!(true, "rpc datagram overtaken by a later one");
-            }
         }
         Mode::Slow => {
             let delay = Duration::from_millis(u64::from(request.delay_ms));

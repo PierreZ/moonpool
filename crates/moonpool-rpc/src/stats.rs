@@ -161,12 +161,6 @@ pub struct RpcStats {
     pub injected_ack_deferrals: u64,
     /// Failure-monitor wakeups a buggify site published with nothing changed.
     pub injected_spurious_wakeups: u64,
-    /// Datagrams ([`ServiceClient::send_datagram`](crate::ServiceClient::send_datagram))
-    /// a buggify site sent a second time.
-    pub injected_datagram_repeats: u64,
-    /// Datagrams a buggify site held back for a short delay, so later ones
-    /// overtake them.
-    pub injected_datagram_delays: u64,
     /// Reply streams this runtime consumes right now.
     pub streams_consuming: usize,
     /// Reply streams this runtime produces right now.
@@ -266,8 +260,6 @@ pub(crate) struct Counters {
     pub(crate) injected_overloads: AtomicU64,
     pub(crate) injected_ack_deferrals: AtomicU64,
     pub(crate) injected_spurious_wakeups: AtomicU64,
-    pub(crate) injected_datagram_repeats: AtomicU64,
-    pub(crate) injected_datagram_delays: AtomicU64,
     pub(crate) live_server_streams: AtomicUsize,
     pub(crate) stream_buffered_bytes: AtomicU64,
     pub(crate) queued_bytes: AtomicU64,
@@ -390,8 +382,6 @@ impl Counters {
             injected_overloads: load(&self.injected_overloads),
             injected_ack_deferrals: load(&self.injected_ack_deferrals),
             injected_spurious_wakeups: load(&self.injected_spurious_wakeups),
-            injected_datagram_repeats: load(&self.injected_datagram_repeats),
-            injected_datagram_delays: load(&self.injected_datagram_delays),
             streams_consuming: 0,
             streams_producing: self.live_server_streams.load(Ordering::Relaxed),
             stream_buffered_bytes: self.stream_buffered_bytes.load(Ordering::Relaxed),

@@ -30,7 +30,6 @@ pub const SERVER_BOOTS_KEY: &str = "rpc.server.boots";
 #[derive(Clone, Default)]
 pub struct Ledger {
     receipts: Arc<Mutex<BTreeMap<u64, u32>>>,
-    newest_datagram: Arc<Mutex<u64>>,
 }
 
 impl Ledger {
@@ -52,15 +51,6 @@ impl Ledger {
         let count = receipts.entry(id).or_insert(0);
         *count += 1;
         *count
-    }
-
-    /// Note that a handler received datagram `id`; returns the newest
-    /// datagram id received so far, this one included.
-    #[must_use]
-    pub fn newest_datagram(&self, id: u64) -> u64 {
-        let mut newest = lock(&self.newest_datagram);
-        *newest = (*newest).max(id);
-        *newest
     }
 
     /// How many times a handler received request `id`.

@@ -92,18 +92,16 @@ says what it risks:
 | Call | Delivery | What a result means |
 |---|---|---|
 | `send(&req)` | one-way, zero or one executions | `Ok` means queued, nothing more |
-| `send_datagram(&req)` | one-way, zero, one or more executions, in any order | `Ok` means queued; a simulation sends some twice and holds some back up to 100 ms so later ones overtake them |
 | `try_get_reply(&req)`, `try_get_reply_within(&req, timeout)`, `attempt(&req)` | one attempt, never retransmitted | a reply, or an error that says what it proves |
 | `get_reply(&req)` | kept in memory and sent again on every new connection | **may execute more than once**; the first outcome wins |
 | `get_reply_unless_failed_for(&req, sustained, slope)` | reliable, bounded by observed failure | `PeerFailed` keeps the ambiguity of every copy sent |
 
-Over TCP a `send` is never repeated and never overtaken, and its contract
-says so. A protocol that is written for a lossy, repeating, reordering network
-(Paxos messages, gossip) uses `send_datagram` instead: its contract is the
-looser one, so the simulation may bend it. Two buggify sites do: one sends the
-datagram a second time, the other holds it back for a random delay of up to
-100 ms of provider time. Both stop when the chaos window ends. `RpcStats` counts them (`injected_datagram_repeats`,
-`injected_datagram_delays`). Outside a simulation `send_datagram` is `send`.
+A `send` is FoundationDB's `RequestStream::send` (`sendUnreliable`): delivered
+zero or one time, never sent again, in order on its connection. Order can
+break only across connections: a frame written on a connection that a new one
+replaced can arrive after a later frame on the new one. The simulation adds no
+repeat and no reordering of its own on top of that; its fault points may only
+drop a frame (a refused overload), which the contract allows.
 
 Reliable delivery is about connections, not deadlines. A copy goes out again
 only when the connection that carried the previous one ends. A handler that

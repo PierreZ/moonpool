@@ -294,8 +294,7 @@ and under the simulator in its own `#[test]`.
 ### Networking and RPC
 
 - Raw TCP over `NetworkProvider`: test your own protocol byte for byte.
-- `moonpool-rpc`: typed dynamic endpoints, delivery modes (a datagram send
-  that a simulation repeats and reorders), reply streams,
+- `moonpool-rpc`: typed dynamic endpoints, delivery modes, reply streams,
   per-endpoint admission queues, buggify points inside the runtime,
   `#[service]` derive and TLS (mutual TLS included, simulated by
   `sim-rpc-tls`).
