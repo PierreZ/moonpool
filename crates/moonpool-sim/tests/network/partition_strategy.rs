@@ -60,6 +60,15 @@ fn run_rotation(
     strategy: PartitionStrategy,
     locality_map: BTreeMap<IpAddr, LocalityInfo>,
 ) -> (SimWorld, Vec<SimFaultEvent>) {
+    run_rotation_with_seed(strategy, locality_map, SEED)
+}
+
+/// [`run_rotation`] under `seed`.
+fn run_rotation_with_seed(
+    strategy: PartitionStrategy,
+    locality_map: BTreeMap<IpAddr, LocalityInfo>,
+    seed: u64,
+) -> (SimWorld, Vec<SimFaultEvent>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -67,7 +76,7 @@ fn run_rotation(
         .expect("failed to build test runtime");
 
     let mut sim =
-        SimWorld::new_with_network_config_and_seed(NetworkConfiguration::fast_local(), SEED);
+        SimWorld::new_with_network_config_and_seed(NetworkConfiguration::fast_local(), seed);
     sim.set_localities(locality_map);
 
     let faults = runtime.block_on(async {
@@ -288,5 +297,101 @@ fn locality_strategies_degrade_to_random_without_topology() {
         fingerprint(&random_faults),
         fingerprint(&datacenter_faults),
         "IsolateDatacenter without locality must behave like Random"
+    );
+}
+
+/// The pairs a step's faults cut, as `(from, to)`.
+fn cut_pairs(faults: &[SimFaultEvent]) -> Vec<(IpAddr, IpAddr)> {
+    faults
+        .iter()
+        .map(|event| match event {
+            SimFaultEvent::PartitionCreated { from, to } => (
+                from.parse().expect("fault carries a valid IP"),
+                to.parse().expect("fault carries a valid IP"),
+            ),
+            other => panic!("expected only bidirectional partitions, got {other:?}"),
+        })
+        .collect()
+}
+
+/// `Bridge` splits the other nodes into two sides that cannot talk, and
+/// keeps one bridge node that talks to both: reachability is no longer
+/// transitive. Checked over many draws, so every bridge and split comes up.
+#[test]
+fn a_bridge_keeps_one_node_that_reaches_both_sides() {
+    let nodes = [ip(1), ip(2), ip(3), ip(4)];
+    let mut bridges_seen = std::collections::BTreeSet::new();
+    for seed in 0..32 {
+        let (sim, faults) =
+            run_rotation_with_seed(PartitionStrategy::Bridge, BTreeMap::new(), seed);
+        let pairs = cut_pairs(&faults);
+        assert!(!pairs.is_empty(), "the bridge cut something (seed {seed})");
+        let bridges: Vec<IpAddr> = nodes
+            .iter()
+            .copied()
+            .filter(|node| nodes.iter().all(|other| !sim.is_partitioned(*node, *other)))
+            .collect();
+        let [bridge] = bridges.as_slice() else {
+            panic!("exactly one node reaches every other one, got {bridges:?} (seed {seed})");
+        };
+        bridges_seen.insert(*bridge);
+        // Every cut pair is cut both ways, and the bridge reaches both ends.
+        for &(a, b) in &pairs {
+            assert_cut(&sim, a, b);
+            assert_intact(&sim, *bridge, a);
+            assert_intact(&sim, *bridge, b);
+        }
+        // The other nodes form two sides: same side intact, across cut.
+        let side_of = |node: IpAddr| pairs.iter().any(|&(a, _)| a == node);
+        for &a in nodes.iter().filter(|node| *node != bridge) {
+            for &b in nodes.iter().filter(|node| **node != a && *node != bridge) {
+                if side_of(a) == side_of(b) {
+                    assert_intact(&sim, a, b);
+                } else {
+                    assert_cut(&sim, a, b);
+                }
+            }
+        }
+    }
+    assert_eq!(bridges_seen.len(), 4, "every node serves as the bridge");
+}
+
+/// `RandomPairs` cuts exactly the pairs it records, both ways, and leaves
+/// every other pair intact. Over many draws some cut is not transitive: two
+/// nodes that cannot talk share a peer that talks to both, which no group
+/// cut can make.
+#[test]
+fn random_pairs_cut_exactly_the_recorded_pairs_and_break_transitivity() {
+    let nodes = [ip(1), ip(2), ip(3), ip(4)];
+    let mut non_transitive = 0;
+    for seed in 0..32 {
+        let (sim, faults) =
+            run_rotation_with_seed(PartitionStrategy::RandomPairs, BTreeMap::new(), seed);
+        let pairs = cut_pairs(&faults);
+        for (index, &a) in nodes.iter().enumerate() {
+            for &b in &nodes[index + 1..] {
+                if pairs.contains(&(a, b)) || pairs.contains(&(b, a)) {
+                    assert_cut(&sim, a, b);
+                } else {
+                    assert_intact(&sim, a, b);
+                }
+            }
+        }
+        let broken = nodes.iter().any(|&a| {
+            nodes.iter().any(|&b| {
+                a != b
+                    && sim.is_partitioned(a, b)
+                    && nodes.iter().any(|&c| {
+                        c != a && c != b && !sim.is_partitioned(a, c) && !sim.is_partitioned(c, b)
+                    })
+            })
+        });
+        if broken {
+            non_transitive += 1;
+        }
+    }
+    assert!(
+        non_transitive > 0,
+        "some draw in 32 cuts a pair whose ends share a peer"
     );
 }

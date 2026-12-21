@@ -216,7 +216,7 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 
 `disabled()` zeroes every probability and turns every flag off. `swarm_for_seed()` draws `random_for_seed()` then 9 coins (0.5 each) that keep or drop clog, partition, bit flip, random close, connect failure, clock drift, buggified delay, pair latency and black hole. `apply_buggify_knobs()` (under `Chaos::BuggifyKnobs`) spikes clog to 2..5 per second, partition to 0.5..2 per second, random close to 0.01..0.1, black hole to 0.01..0.1, and bit flip to 0.001..0.01. It spikes a family only when it was already above 0, so a family the swarm turned off stays off.
 
-`PartitionStrategy`: `Random`, `UniformSize`, `IsolateSingle`, `IsolateZone`, `IsolateDatacenter`, `AsymmetricSend`, `AsymmetricRecv`. `ConnectFailureMode`: `Disabled`, `AlwaysFail`, `Probabilistic`.
+`PartitionStrategy`: `Random`, `UniformSize`, `IsolateSingle`, `IsolateZone`, `IsolateDatacenter`, `AsymmetricSend`, `AsymmetricRecv`, `Bridge`, `RandomPairs`. `ConnectFailureMode`: `Disabled`, `AlwaysFail`, `Probabilistic`.
 
 ## StorageConfiguration
 

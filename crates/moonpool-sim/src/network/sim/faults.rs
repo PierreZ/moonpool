@@ -97,6 +97,12 @@ impl NetworkSimulation {
         if ips.len() < 2 {
             return (NetworkActions::default(), now);
         }
+        // A bridge needs a node on each side and the bridge itself.
+        let strategy = if strategy == PartitionStrategy::Bridge && ips.len() < 3 {
+            PartitionStrategy::IsolateSingle
+        } else {
+            strategy
+        };
         let duration = crate::network::sample_duration(&duration_range);
         let deadline = now.saturating_add(duration);
         if matches!(
@@ -113,38 +119,36 @@ impl NetworkSimulation {
             };
             return (actions, deadline);
         }
-        let selected = self.select_partition_group(&ips, strategy);
+        let pairs = self.select_cut_pairs(&ips, strategy);
         let mut actions = NetworkActions::default();
-        if selected.is_empty() || selected.len() == ips.len() {
+        if pairs.is_empty() {
             return (actions, now);
         }
-        let other = ips
-            .iter()
-            .filter(|ip| !selected.contains(ip))
-            .copied()
-            .collect::<Vec<_>>();
-        for from in selected {
-            for &to in &other {
-                if self.state.is_partitioned(from, to, now) {
-                    continue;
-                }
-                self.state.ip_partitions.insert(
-                    (from, to),
-                    PartitionState {
-                        expires_at: deadline,
-                    },
-                );
-                self.state.ip_partitions.insert(
-                    (to, from),
-                    PartitionState {
-                        expires_at: deadline,
-                    },
-                );
-                actions.record(SimFaultEvent::PartitionCreated {
-                    from: from.to_string(),
-                    to: to.to_string(),
-                });
+        for (from, to) in pairs {
+            if self.state.is_partitioned(from, to, now) {
+                continue;
             }
+            // A cut already in force on one direction keeps the later
+            // deadline: a short partition never shortens a long one.
+            for pair in [(from, to), (to, from)] {
+                match self.state.ip_partitions.get_mut(&pair) {
+                    Some(state) => {
+                        keep_later_deadline(&mut state.expires_at, deadline);
+                    }
+                    None => {
+                        self.state.ip_partitions.insert(
+                            pair,
+                            PartitionState {
+                                expires_at: deadline,
+                            },
+                        );
+                    }
+                }
+            }
+            actions.record(SimFaultEvent::PartitionCreated {
+                from: from.to_string(),
+                to: to.to_string(),
+            });
         }
         Self::reach_partition_strategy(strategy);
         actions.schedule_at(
@@ -281,8 +285,71 @@ impl NetworkSimulation {
             PartitionStrategy::IsolateDatacenter => {
                 assert_reachable!("network: a datacenter is isolated");
             }
+            PartitionStrategy::Bridge => {
+                assert_reachable!("network: a bridge partition goes up");
+            }
+            PartitionStrategy::RandomPairs => {
+                assert_reachable!("network: random pairs are cut");
+            }
             _ => assert_reachable!("network: a random partition goes up"),
         }
+    }
+
+    /// The pairs a partition cuts, both directions each, under `strategy`
+    /// (`ips` sorted, at least two). Empty when the draw cuts nothing.
+    fn select_cut_pairs(
+        &self,
+        ips: &[IpAddr],
+        strategy: PartitionStrategy,
+    ) -> Vec<(IpAddr, IpAddr)> {
+        match strategy {
+            PartitionStrategy::Bridge => Self::select_bridge(ips),
+            PartitionStrategy::RandomPairs => {
+                let mut pairs = Vec::new();
+                for (index, &a) in ips.iter().enumerate() {
+                    for &b in &ips[index + 1..] {
+                        if sim_random::<f64>() < 0.5 {
+                            pairs.push((a, b));
+                        }
+                    }
+                }
+                pairs
+            }
+            _ => {
+                let selected = self.select_partition_group(ips, strategy);
+                if selected.len() == ips.len() {
+                    return Vec::new();
+                }
+                let other = ips
+                    .iter()
+                    .filter(|ip| !selected.contains(ip))
+                    .copied()
+                    .collect::<Vec<_>>();
+                selected
+                    .iter()
+                    .flat_map(|&a| other.iter().map(move |&b| (a, b)))
+                    .collect()
+            }
+        }
+    }
+
+    /// A bridge: one random node, and the others shuffled and split into two
+    /// non-empty sides; only the pairs across the sides are cut.
+    fn select_bridge(ips: &[IpAddr]) -> Vec<(IpAddr, IpAddr)> {
+        let bridge = ips[sim_random_range(0..ips.len())];
+        let mut rest = ips
+            .iter()
+            .copied()
+            .filter(|ip| *ip != bridge)
+            .collect::<Vec<_>>();
+        for i in (1..rest.len()).rev() {
+            rest.swap(i, sim_random_range(0..i + 1));
+        }
+        let split = sim_random_range(1..rest.len());
+        let (left, right) = rest.split_at(split);
+        left.iter()
+            .flat_map(|&a| right.iter().map(move |&b| (a, b)))
+            .collect()
     }
 
     fn select_partition_group(&self, ips: &[IpAddr], strategy: PartitionStrategy) -> Vec<IpAddr> {
