@@ -8,13 +8,6 @@ use moonpool_rpc_sim::tls::tls_campaign;
 /// canary.
 const SEED_BUDGET: u64 = 32;
 
-fn fired(report: &moonpool_sim::SimulationReport, message: &str) -> bool {
-    report
-        .assertion_results
-        .get(message)
-        .is_some_and(|stats| stats.successes > 0)
-}
-
 /// No oracle violation, and the contracts the campaign claims are observed.
 #[test]
 fn bounded_campaign_hits_every_required_scenario() {
@@ -68,7 +61,7 @@ fn bounded_campaign_hits_every_required_scenario() {
         "rpc tls new session kept out of a private endpoint",
         "rpc tls request kept out of a private endpoint was not admitted",
     ] {
-        if !fired(&report, required) {
+        if !report.reached(required) {
             missing.push(required);
         }
     }

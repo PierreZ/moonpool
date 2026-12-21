@@ -869,6 +869,7 @@ mod tests {
         let msg = format!("{}é{}", "a".repeat(36), "b".repeat(10));
         let detail = AssertionDetail {
             msg,
+            msg_hash: 0,
             kind: AssertKind::Always,
             pass_count: 1,
             fail_count: 0,

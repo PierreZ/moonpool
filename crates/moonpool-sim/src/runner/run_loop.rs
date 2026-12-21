@@ -2021,6 +2021,7 @@ fn build_assertion_details(
 
             Some(AssertionDetail {
                 msg: name,
+                msg_hash: slot.msg_hash,
                 kind,
                 pass_count: slot.pass_count,
                 fail_count: slot.fail_count,
@@ -2048,6 +2049,7 @@ fn build_bucket_summaries(
             .entry(bucket.site_hash)
             .or_insert_with(|| BucketSiteSummary {
                 msg: bucket.msg_str().to_string(),
+                site_hash: bucket.site_hash,
                 buckets_discovered: 0,
                 total_hits: 0,
             });

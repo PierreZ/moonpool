@@ -38,13 +38,6 @@ fn assert_clean(report: &SimulationReport) {
     );
 }
 
-fn fired(report: &SimulationReport, message: &str) -> bool {
-    report
-        .assertion_results
-        .get(message)
-        .is_some_and(|stats| stats.successes > 0)
-}
-
 /// Every stream contract the campaign claims is observed within a fixed
 /// seed budget, every seed twice under the RNG canary, with no oracle
 /// violation.
@@ -100,7 +93,7 @@ fn bounded_campaign_hits_every_required_scenario() {
         "rpc stream producer shut down gracefully mid-stream",
         "rpc stream failed by a graceful producer shutdown",
     ] {
-        if !fired(&report, required) {
+        if !report.reached(required) {
             missing.push(required);
         }
     }

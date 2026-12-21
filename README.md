@@ -158,7 +158,8 @@ and under the simulator in its own `#[test]`.
 - `check_determinism` runs each seed twice and fails it when the draw
   sequences differ.
 - `SimulationReport` with failing seeds, assertion and coverage violations,
-  exploration results and application metrics.
+  exploration results and application metrics. `report.reached(msg)` and
+  `report.stats(msg)` find one assertion site by its full message.
 
 ### Chaos and faults
 

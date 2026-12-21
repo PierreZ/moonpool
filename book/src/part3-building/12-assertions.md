@@ -103,6 +103,8 @@ Both lists are on `SimulationReport` as `assertion_violations` and `coverage_vio
   ○  assert_sometimes!('stairs without key') has 0% success rate (1000 checks)
 ```
 
+A slot keeps 63 bytes of its message, so a long message has a cut name in `assertion_results` (with a hash suffix when two cut names collide). To ask about one site, give its full message to the report: `report.reached(msg)` says whether the run reached it: a coverage site once it is satisfied (a `sometimes_all` only when every proposition held at once, a `sometimes_each` once it filled a bucket), an always-style site once it was evaluated (read `site(msg).status` for its verdict). `report.stats(msg)` gives its `AssertionStats` and `report.site(msg)` its `AssertionDetail`; a `sometimes_each` site has no slot, so those two answer `None` for it. Each finds the site by the hash of the whole message, so a test never has to copy the cut.
+
 `✓` is pass, `✗` is a contract failure, `○` is a coverage miss. `report.is_failure()` is true for failed seeds, always violations and dropped allocations. It is **not** true for coverage gaps: a CI job that wants coverage enforced checks `coverage_violations` and `convergence_timeout` as well.
 
 ## Assertions Decide When to Stop
