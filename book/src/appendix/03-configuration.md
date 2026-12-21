@@ -152,8 +152,9 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 | `max_epoch` | `MAX_EPOCH` = 1 s | Each boot starts its clock at a value in `0..max_epoch`. |
 | `max_rate_error_ppm` | `MAX_RATE_ERROR_PPM` = 50 000 | Each machine's rate is in `1 ± max_rate_error_ppm / 10⁶`. It applies to `now()`, `timer()`, `sleep` and `timeout`. |
 | `salt` | one draw | The epochs and rates are a hash of the salt, the address and the boot number. They make no other draw. |
+| `max_wall_offset` | `MAX_WALL_OFFSET` = 1 s | Each machine's `wall_clock()` is off from the world's by a value in `± max_wall_offset`, hashed like the rate. `ClockModel::wall_offset(d)` changes it. |
 
-`ClockModel::swarm_for_seed() -> Option<ClockModel>` draws one coin (0.5) and then the salt. The clock model draws last, after the CPU model and the gray failures. `SimWorld::set_clock_model` installs a model by hand, `SimWorld::boot_process_clock(ip)` starts a new boot clock, and `SimWorld::process_clock(ip)` returns it. `SimTimeProvider::for_ip(sim, ip)` reads that clock.
+`ClockModel::swarm_for_seed() -> Option<ClockModel>` draws one coin (0.5) and then the salt. The clock model draws last, after the CPU model and the gray failures. `SimWorld::set_clock_model` installs a model by hand, `SimWorld::boot_process_clock(ip)` starts a new boot clock, and `SimWorld::process_clock(ip)` returns it. `SimTimeProvider::for_ip(sim, ip)` reads that clock. `SimWorld::wall_clock(Some(ip))` is a machine's wall clock (`WALL_EPOCH` + world time + offset + steps) and `SimWorld::step_wall_clock(ip, delta_ms)` steps it. With a chaos window the runner's clock-step injector steps one live machine forward or back by 200 ms to 5 s every 2 s to 20 s; the steps stop with the window and are not undone.
 
 ## Locality
 

@@ -60,7 +60,7 @@ use std::sync::Arc;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use self::clock::SystemUtc;
-pub use self::clock::{FixedUtc, NoUtc, UtcClock, UtcTime};
+pub use self::clock::{FixedUtc, NoUtc, ProviderUtc, UtcClock, UtcTime};
 use crate::endpoint::{AccessClass, Endpoint, EndpointToken};
 use crate::interface::InterfaceId;
 use crate::protocol::{MethodId, SchemaVersion};

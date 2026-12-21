@@ -9,8 +9,8 @@ use std::{net::IpAddr, time::Duration};
 use async_trait::async_trait;
 use moonpool_sim::{
     Chaos, ChaosMode, ClockModel, Event, FaultContext, FaultInjector, Process, SimContext,
-    SimTimeProvider, SimWorld, SimulationBuilder, SimulationError, SimulationResult, TimeProvider,
-    Workload, assert_always,
+    SimFaultEvent, SimTimeProvider, SimWorld, SimulationBuilder, SimulationError, SimulationResult,
+    TimeProvider, WALL_EPOCH, Workload, assert_always,
 };
 
 const LAST_NOW: &str = "clock:last_now";
@@ -157,4 +157,141 @@ fn without_a_model_a_process_reads_world_time() {
     let time = SimTimeProvider::for_ip(sim.downgrade(), ip);
     advance_to(&mut sim, Duration::from_secs(7));
     assert_eq!(time.now(), Duration::from_secs(7));
+}
+
+#[test]
+fn without_a_model_the_wall_clock_is_the_world_s() {
+    let mut sim = SimWorld::new();
+    let ip: IpAddr = "10.0.1.1".parse().expect("valid address");
+    let process = SimTimeProvider::for_ip(sim.downgrade(), ip);
+    let workload = SimTimeProvider::new(sim.downgrade());
+    advance_to(&mut sim, Duration::from_secs(7));
+    let expected = WALL_EPOCH + Duration::from_secs(7);
+    assert_eq!(process.wall_clock(), expected);
+    assert_eq!(workload.wall_clock(), expected);
+}
+
+#[test]
+fn each_machine_has_its_wall_clock_and_a_step_moves_only_that_clock() {
+    let mut sim = SimWorld::new();
+    sim.set_clock_model(Some(ClockModel::new(Duration::ZERO, 0, 42)));
+    let first: IpAddr = "10.0.1.1".parse().expect("valid address");
+    let second: IpAddr = "10.0.1.2".parse().expect("valid address");
+    sim.boot_process_clock(first);
+    sim.boot_process_clock(second);
+    let first_time = SimTimeProvider::for_ip(sim.downgrade(), first);
+    let second_time = SimTimeProvider::for_ip(sim.downgrade(), second);
+    let workload = SimTimeProvider::new(sim.downgrade());
+    advance_to(&mut sim, Duration::from_secs(100));
+
+    let world = WALL_EPOCH + Duration::from_secs(100);
+    assert_eq!(workload.wall_clock(), world);
+    let off = |wall: Duration| wall.abs_diff(world);
+    assert!(off(first_time.wall_clock()) <= ClockModel::MAX_WALL_OFFSET);
+    assert!(off(second_time.wall_clock()) <= ClockModel::MAX_WALL_OFFSET);
+    assert_ne!(
+        first_time.wall_clock(),
+        second_time.wall_clock(),
+        "salt 42 gives two offsets"
+    );
+
+    let before = (
+        first_time.wall_clock(),
+        first_time.now(),
+        first_time.timer(),
+    );
+    sim.step_wall_clock(first, -3_000);
+    assert_eq!(
+        first_time.wall_clock(),
+        before.0.saturating_sub(Duration::from_secs(3))
+    );
+    assert_eq!(first_time.now(), before.1, "a step leaves now() alone");
+    assert_eq!(
+        workload.wall_clock(),
+        world,
+        "a step leaves the world's clock alone"
+    );
+
+    // A reboot keeps the machine's clock.
+    sim.boot_process_clock(first);
+    assert_eq!(
+        first_time.wall_clock(),
+        before.0.saturating_sub(Duration::from_secs(3))
+    );
+
+    let steps: Vec<(String, i64)> = sim
+        .take_faults()
+        .into_iter()
+        .filter_map(|record| match record.event {
+            SimFaultEvent::WallClockStep { ip, delta_ms } => Some((ip, delta_ms)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(steps, vec![(first.to_string(), -3_000)]);
+}
+
+const LAST_WALL: &str = "clock:last_wall";
+
+/// Stamps its wall clock every 100 ms, and notes a stamp below the last one.
+struct StampingProcess;
+
+#[async_trait]
+impl Process for StampingProcess {
+    fn name(&self) -> &'static str {
+        "stamping"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        while !ctx.shutdown().is_cancelled() {
+            let wall = ctx.time().wall_clock();
+            if let Some(last) = ctx.state().get::<Duration>(LAST_WALL) {
+                moonpool_sim::assert_sometimes!(wall < last, "a wall-clock stamp went back");
+            }
+            ctx.state().publish(LAST_WALL, wall);
+            if ctx.time().sleep(Duration::from_millis(100)).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Waits out the chaos window.
+struct Waiter;
+
+#[async_trait]
+impl Workload for Waiter {
+    fn name(&self) -> &'static str {
+        "waiter"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        ctx.time()
+            .sleep(Duration::from_secs(70))
+            .await
+            .map_err(sleep_error)
+    }
+}
+
+#[test]
+fn the_clock_model_steps_wall_clocks_during_the_chaos_window() {
+    let report = SimulationBuilder::new()
+        .processes(2, || Box::new(StampingProcess))
+        .workload_factory(|| Box::new(Waiter))
+        .enable_chaos([Chaos::Clocks(ChaosMode::Random)])
+        .chaos_duration(Duration::from_secs(60))
+        .set_iterations(4)
+        .set_debug_seeds(vec![1, 2, 3, 4])
+        .run()
+        .expect("simulation configuration is valid");
+    assert_eq!(report.failed_runs, 0, "{report:?}");
+    let fired = |message: &str| {
+        report
+            .assertion_results
+            .get(message)
+            .is_some_and(|stats| stats.successes > 0)
+    };
+    assert!(fired("clocks: a wall clock stepped forward"));
+    assert!(fired("clocks: a wall clock stepped back"));
+    assert!(fired("a wall-clock stamp went back"));
 }

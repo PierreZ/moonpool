@@ -401,6 +401,10 @@ impl LocalTimeProvider for RcTime {
         self.0.get()
     }
 
+    fn wall_clock(&self) -> Duration {
+        self.0.get()
+    }
+
     async fn timeout<F, T>(&self, _duration: Duration, future: F) -> Result<T, TimeError>
     where
         F: Future<Output = T>,

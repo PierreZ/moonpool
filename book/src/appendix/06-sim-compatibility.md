@@ -9,7 +9,8 @@ Use this list when you bring an existing crate into a moonpool simulation. Deter
 | Forbidden | Use instead |
 |-----------|-------------|
 | `tokio::time::sleep`, `tokio::time::timeout`, `tokio::time::Instant` | `time.sleep(d)`, `time.timeout(d, fut)`, `time.now()` |
-| `std::time::Instant::now`, `std::time::SystemTime::now` | `time.now()` for canonical time, `time.timer()` for the node's drifted clock |
+| `std::time::Instant::now` | `time.now()` for canonical time, `time.timer()` for the node's drifted clock |
+| `std::time::SystemTime::now` | `time.wall_clock()`: time since the UNIX epoch, skewed per machine and stepped in simulation |
 
 `TimeProvider` is the one seam. In simulation `sleep` advances logical time. In production it falls through to tokio. Never measure elapsed time against a real clock.
 

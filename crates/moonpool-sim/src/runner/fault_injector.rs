@@ -381,6 +381,12 @@ impl FaultContext {
         true
     }
 
+    /// Step the wall clock of the machine at `ip` by `delta_ms`, forward or
+    /// back (see [`SimWorld::step_wall_clock`]).
+    pub fn step_wall_clock(&self, ip: std::net::IpAddr, delta_ms: i64) {
+        self.sim.step_wall_clock(ip, delta_ms);
+    }
+
     /// Whether the process at `ip` is paused now.
     #[must_use]
     pub fn is_paused(&self, ip: std::net::IpAddr) -> bool {
