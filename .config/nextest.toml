@@ -42,6 +42,13 @@ slow-timeout = { period = "10s", terminate-after = 6 }
 filter = 'package(moonpool-sim) and test(=runner::builder::tests::a_storage_fault_mask_keeps_its_family_out_and_draws_nothing)'
 slow-timeout = { period = "10s", terminate-after = 4 }
 
+# The attrition cadence tests run 16 seeds of a 30 s chaos window each:
+# about 2.4 s in the debug profile locally, past the 10 s kill on a loaded CI
+# runner. A wider budget for that binary, still far short of a hang.
+[[profile.default.overrides]]
+filter = 'package(moonpool-sim) and binary(attrition_cadence)'
+slow-timeout = { period = "10s", terminate-after = 4 }
+
 # The busy-yield test under the CPU model polls one task a million times,
 # and each poll is a CPU slot and a world step: about 6.5s in the debug
 # profile locally, past the 10s kill on a loaded CI runner. The bound is
