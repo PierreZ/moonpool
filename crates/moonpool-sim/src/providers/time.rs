@@ -70,6 +70,11 @@ impl TimeProvider for SimTimeProvider {
         self.local(self.sim.timer().unwrap_or(Duration::ZERO))
     }
 
+    fn wall_clock(&self) -> Duration {
+        // The machine's wall clock, not the boot's: no epoch, no rate.
+        self.sim.wall_clock(self.ip)
+    }
+
     async fn timeout<F, T>(&self, duration: Duration, future: F) -> Result<T, TimeError>
     where
         F: std::future::Future<Output = T> + Send,

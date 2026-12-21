@@ -394,7 +394,7 @@ pub use network::sim::NetworkEvent;
 pub use sim::{
     ClockModel, CpuModel, DeterminismViolation, Event, ProcessClock, ProcessKillKind,
     SYSTEM_SAMPLES_KEPT, ScheduleError, ScheduleId, Scheduled, Scheduler, SimFaultRecord, SimWorld,
-    SleepFuture, Slowness, StorageOperation, WeakSimWorld, begin_determinism_check,
+    SleepFuture, Slowness, StorageOperation, WALL_EPOCH, WeakSimWorld, begin_determinism_check,
     begin_determinism_record, clear_rng_breakpoints, clear_swarm_op_mask, current_sim_seed,
     draw_swarm_op_mask, finish_determinism_check, reset_rng_call_count, reset_sim_rng,
     rng_call_count, rng_draws, set_rng_breakpoints, set_sim_seed, sim_random, sim_random_bool,

@@ -9,8 +9,8 @@ use std::{net::IpAddr, time::Duration};
 use async_trait::async_trait;
 use moonpool_sim::{
     Chaos, ChaosMode, ClockModel, Event, FaultContext, FaultInjector, Process, SimContext,
-    SimTimeProvider, SimWorld, SimulationBuilder, SimulationError, SimulationResult, TimeProvider,
-    Workload, assert_always,
+    SimFaultEvent, SimTimeProvider, SimWorld, SimulationBuilder, SimulationError, SimulationResult,
+    TimeProvider, WALL_EPOCH, Workload, assert_always,
 };
 
 const LAST_NOW: &str = "clock:last_now";
@@ -157,4 +157,162 @@ fn without_a_model_a_process_reads_world_time() {
     let time = SimTimeProvider::for_ip(sim.downgrade(), ip);
     advance_to(&mut sim, Duration::from_secs(7));
     assert_eq!(time.now(), Duration::from_secs(7));
+}
+
+#[test]
+fn without_a_model_the_wall_clock_is_the_world_s() {
+    let mut sim = SimWorld::new();
+    let ip: IpAddr = "10.0.1.1".parse().expect("valid address");
+    let process = SimTimeProvider::for_ip(sim.downgrade(), ip);
+    let workload = SimTimeProvider::new(sim.downgrade());
+    advance_to(&mut sim, Duration::from_secs(7));
+    let expected = WALL_EPOCH + Duration::from_secs(7);
+    assert_eq!(process.wall_clock(), expected);
+    assert_eq!(workload.wall_clock(), expected);
+}
+
+#[test]
+fn each_machine_has_its_wall_clock_and_a_step_moves_only_that_clock() {
+    let mut sim = SimWorld::new();
+    sim.set_clock_model(Some(ClockModel::new(Duration::ZERO, 0, 42)));
+    let first: IpAddr = "10.0.1.1".parse().expect("valid address");
+    let second: IpAddr = "10.0.1.2".parse().expect("valid address");
+    sim.boot_process_clock(first);
+    sim.boot_process_clock(second);
+    let first_time = SimTimeProvider::for_ip(sim.downgrade(), first);
+    let second_time = SimTimeProvider::for_ip(sim.downgrade(), second);
+    let workload = SimTimeProvider::new(sim.downgrade());
+    advance_to(&mut sim, Duration::from_secs(100));
+
+    let world = WALL_EPOCH + Duration::from_secs(100);
+    assert_eq!(workload.wall_clock(), world);
+    let off = |wall: Duration| wall.abs_diff(world);
+    assert!(off(first_time.wall_clock()) <= ClockModel::MAX_WALL_OFFSET);
+    assert!(off(second_time.wall_clock()) <= ClockModel::MAX_WALL_OFFSET);
+    assert_ne!(
+        first_time.wall_clock(),
+        second_time.wall_clock(),
+        "salt 42 gives two offsets"
+    );
+
+    let before = (
+        first_time.wall_clock(),
+        first_time.now(),
+        first_time.timer(),
+    );
+    sim.step_wall_clock(first, -3_000);
+    assert_eq!(
+        first_time.wall_clock(),
+        before.0.saturating_sub(Duration::from_secs(3))
+    );
+    assert_eq!(first_time.now(), before.1, "a step leaves now() alone");
+    assert_eq!(
+        workload.wall_clock(),
+        world,
+        "a step leaves the world's clock alone"
+    );
+
+    // A reboot keeps the machine's clock.
+    sim.boot_process_clock(first);
+    assert_eq!(
+        first_time.wall_clock(),
+        before.0.saturating_sub(Duration::from_secs(3))
+    );
+
+    let steps: Vec<(String, i64)> = sim
+        .take_faults()
+        .into_iter()
+        .filter_map(|record| match record.event {
+            SimFaultEvent::WallClockStep { ip, delta_ms } => Some((ip, delta_ms)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(steps, vec![(first.to_string(), -3_000)]);
+}
+
+/// Stamps its wall clock every 100 ms, and notes a stamp below its own
+/// last one. Its `now()` never goes back.
+struct StampingProcess;
+
+#[async_trait]
+impl Process for StampingProcess {
+    fn name(&self) -> &'static str {
+        "stamping"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        let mut last: Option<(Duration, Duration)> = None;
+        while !ctx.shutdown().is_cancelled() {
+            let (wall, now) = (ctx.time().wall_clock(), ctx.time().now());
+            if let Some((last_wall, last_now)) = last {
+                moonpool_sim::assert_sometimes!(wall < last_wall, "a wall-clock stamp went back");
+                assert_always!(now >= last_now, "now() never goes back across a step");
+            }
+            last = Some((wall, now));
+            if ctx.time().sleep(Duration::from_millis(100)).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+const CHAOS: Duration = Duration::from_secs(60);
+
+/// Waits out the chaos window, then checks the steps: each machine's sum
+/// bounded, and after the window only the corrections that bring every
+/// machine back to its offset.
+struct StepJudge;
+
+#[async_trait]
+impl Workload for StepJudge {
+    fn name(&self) -> &'static str {
+        "step_judge"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        ctx.time()
+            .sleep(CHAOS + Duration::from_secs(10))
+            .await
+            .map_err(sleep_error)?;
+        let mut sums: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+        for record in ctx.faults().records() {
+            if let SimFaultEvent::WallClockStep { ip, delta_ms } = record.event {
+                let chaos_ms = u64::try_from(CHAOS.as_millis()).unwrap_or(u64::MAX);
+                let sum = sums.entry(ip).or_insert(0);
+                *sum += delta_ms;
+                assert_always!(sum.abs() <= 5_000, "a machine's steps stay within 5 s");
+                if record.time_ms > chaos_ms {
+                    assert_always!(*sum == 0, "a step after the chaos window only corrects");
+                }
+            }
+        }
+        assert_always!(
+            sums.values().all(|sum| *sum == 0),
+            "recovery steps every machine back to its offset"
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn the_clock_model_steps_wall_clocks_during_the_chaos_window() {
+    let report = SimulationBuilder::new()
+        .processes(2, || Box::new(StampingProcess))
+        .workload_factory(|| Box::new(StepJudge))
+        .enable_chaos([Chaos::Clocks(ChaosMode::Random)])
+        .chaos_duration(CHAOS)
+        .set_iterations(4)
+        .set_debug_seeds(vec![1, 2, 3, 4])
+        .run()
+        .expect("simulation configuration is valid");
+    assert_eq!(report.failed_runs, 0, "{report:?}");
+    assert!(
+        report.assertion_violations.is_empty(),
+        "{:?}",
+        report.assertion_violations
+    );
+    assert!(report.reached("clocks: a wall clock stepped forward"));
+    assert!(report.reached("clocks: a wall clock stepped back"));
+    assert!(report.reached("a wall-clock stamp went back"));
 }

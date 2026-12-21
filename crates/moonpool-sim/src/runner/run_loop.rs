@@ -651,7 +651,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
                 regimes: regimes.join(","),
             });
         }
-        Self::collect_fault_injectors(
+        let mut injectors = Self::collect_fault_injectors(
             &self.fault_factories,
             attritions,
             outages,
@@ -659,7 +659,12 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             pauses,
             &self.spawnable_groups,
             self.chaos_duration,
-        )
+        );
+        // The clock model steps wall clocks during the chaos window.
+        if clocks_on && self.chaos_duration.is_some() {
+            injectors.push(Box::new(crate::runner::clock_step::ClockStepInjector));
+        }
+        injectors
     }
 
     /// The seed-level regimes a run has on, in draw order, for the

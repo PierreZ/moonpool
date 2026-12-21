@@ -35,7 +35,7 @@ pub mod wakers;
 pub mod world;
 
 // Re-export main types at module level
-pub use clock::{ClockModel, ProcessClock};
+pub use clock::{ClockModel, ProcessClock, WALL_EPOCH};
 pub use cpu::{CpuModel, Slowness};
 pub use events::{
     Event, ProcessKillKind, ScheduleError, ScheduleId, Scheduled, Scheduler, StorageOperation,

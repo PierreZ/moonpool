@@ -82,6 +82,21 @@ pub trait TimeProvider: Clone + Send + Sync + 'static {
         self.now()
     }
 
+    /// Read the wall clock: the time since the UNIX epoch, as this
+    /// machine's clock shows it.
+    ///
+    /// Unlike [`now`](Self::now) and [`timer`](Self::timer) it is not
+    /// monotonic: NTP or an operator can step it forward or back, and two
+    /// machines disagree by their offsets. Use it to stamp a record or to
+    /// compare with a deadline given in UTC (a certificate's expiry, a TTL a
+    /// client sent); never to measure a duration or to schedule.
+    ///
+    /// In production it is [`SystemTime::now`](std::time::SystemTime::now).
+    /// In simulation it starts at 2026-01-01T00:00:00Z and runs with world
+    /// time; under `Chaos::Clocks` each machine has its own offset and its
+    /// clock is stepped forward and back during the chaos window.
+    fn wall_clock(&self) -> Duration;
+
     /// Run a future with a timeout.
     ///
     /// Returns `Ok(result)` if the future completes within the timeout,
@@ -129,6 +144,10 @@ pub trait LocalTimeProvider: Clone + 'static {
         LocalTimeProvider::now(self)
     }
 
+    /// Read the wall clock: time since the UNIX epoch, not monotonic. See
+    /// [`TimeProvider::wall_clock`].
+    fn wall_clock(&self) -> Duration;
+
     /// Run a future with a timeout. See [`TimeProvider::timeout`].
     ///
     /// Returns `Ok(result)` if the future completes within the timeout,
@@ -162,6 +181,10 @@ impl<P: TimeProvider> LocalTimeProvider for P {
 
     fn timer(&self) -> Duration {
         TimeProvider::timer(self)
+    }
+
+    fn wall_clock(&self) -> Duration {
+        TimeProvider::wall_clock(self)
     }
 
     fn timeout<F, T>(
@@ -260,6 +283,15 @@ impl TokioTimeProvider {
     }
 }
 
+/// The operating system's wall clock since the UNIX epoch; zero for a clock
+/// set before 1970.
+#[cfg(any(feature = "tokio-providers", feature = "compio-providers"))]
+fn system_wall_clock() -> Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+}
+
 #[cfg(feature = "tokio-providers")]
 impl Default for TokioTimeProvider {
     fn default() -> Self {
@@ -277,6 +309,10 @@ impl TimeProvider for TokioTimeProvider {
     fn now(&self) -> Duration {
         // Return elapsed time since provider creation
         self.start_time.elapsed()
+    }
+
+    fn wall_clock(&self) -> Duration {
+        system_wall_clock()
     }
 
     async fn timeout<F, T>(&self, duration: Duration, future: F) -> Result<T, TimeError>
@@ -331,6 +367,10 @@ impl LocalTimeProvider for CompioTimeProvider {
 
     fn now(&self) -> Duration {
         self.start_time.elapsed()
+    }
+
+    fn wall_clock(&self) -> Duration {
+        system_wall_clock()
     }
 
     async fn timeout<F, T>(&self, duration: Duration, future: F) -> Result<T, TimeError>

@@ -82,6 +82,15 @@ pub enum SimFaultEvent {
         /// How long the pause lasts, in milliseconds.
         duration_ms: u64,
     },
+    /// The wall clock of a machine was stepped (NTP, an operator): its
+    /// `wall_clock()` jumps by `delta_ms`, forward or back. Its monotonic
+    /// clocks do not move.
+    WallClockStep {
+        /// IP address of the machine.
+        ip: String,
+        /// The step, in milliseconds: positive forward, negative back.
+        delta_ms: i64,
+    },
     /// Process restarted after recovery delay.
     ProcessRestart {
         /// IP address of the process.
@@ -345,6 +354,7 @@ impl SimFaultEvent {
             Self::ProcessGracefulShutdown { .. } => "process_graceful_shutdown",
             Self::ProcessForceKill { .. } => "process_force_kill",
             Self::ProcessPause { .. } => "process_pause",
+            Self::WallClockStep { .. } => "wall_clock_step",
             Self::ProcessRestart { .. } => "process_restart",
             Self::ProcessSpawn { .. } => "process_spawn",
             Self::ProcessExit { .. } => "process_exit",

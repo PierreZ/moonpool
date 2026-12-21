@@ -6,8 +6,12 @@
 //! never Unix time, so it cannot tell whether a certificate or a token is
 //! valid. Credential and certificate validation read a [`UtcClock`]
 //! instead, supplied explicitly: [`SystemUtc`] in production, a scripted
-//! [`FixedUtc`] in simulation and tests. Nothing in this crate reads the
-//! host clock unless it is handed a [`SystemUtc`].
+//! [`FixedUtc`] in simulation and tests, or [`ProviderUtc`], the
+//! [`wall_clock`](moonpool_core::TimeProvider::wall_clock) of a time
+//! provider (the system clock in production; in a simulation each
+//! machine's own clock, skewed and stepped under `Chaos::Clocks`). Nothing
+//! in this crate reads the host clock unless it is handed a [`SystemUtc`]
+//! or a production [`ProviderUtc`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -128,9 +132,64 @@ impl UtcClock for SystemUtc {
     }
 }
 
+/// The [`wall_clock`](moonpool_core::TimeProvider::wall_clock) of a time
+/// provider, in whole seconds. In production it reads the system clock; in
+/// a simulation, the wall clock of the provider's machine, so expiry checks
+/// meet a clock that is off and that steps back and forth.
+#[derive(Debug, Clone)]
+pub struct ProviderUtc<T>(pub T);
+
+impl<T: moonpool_core::TimeProvider> UtcClock for ProviderUtc<T> {
+    fn now_utc(&self) -> Option<UtcTime> {
+        Some(UtcTime(self.0.wall_clock().as_secs()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{FixedUtc, NoUtc, UtcClock, UtcTime};
+    use super::{FixedUtc, NoUtc, ProviderUtc, UtcClock, UtcTime};
+
+    /// A time provider whose wall clock reads a fixed value.
+    #[derive(Clone)]
+    struct Wall(std::time::Duration);
+
+    impl moonpool_core::TimeProvider for Wall {
+        fn sleep(
+            &self,
+            _: std::time::Duration,
+        ) -> impl Future<Output = Result<(), moonpool_core::TimeError>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn now(&self) -> std::time::Duration {
+            std::time::Duration::ZERO
+        }
+
+        fn wall_clock(&self) -> std::time::Duration {
+            self.0
+        }
+
+        async fn timeout<F, T>(
+            &self,
+            _: std::time::Duration,
+            future: F,
+        ) -> Result<T, moonpool_core::TimeError>
+        where
+            F: Future<Output = T> + Send,
+            T: Send,
+        {
+            Ok(future.await)
+        }
+    }
+
+    #[test]
+    fn a_provider_clock_reads_the_wall_clock_in_whole_seconds() {
+        let clock = ProviderUtc(Wall(std::time::Duration::from_millis(1_767_225_600_900)));
+        assert_eq!(
+            clock.now_utc(),
+            Some(UtcTime::from_unix_seconds(1_767_225_600))
+        );
+    }
 
     #[test]
     fn scripted_time_is_shared_settable_and_can_be_unknown() {

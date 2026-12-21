@@ -20,6 +20,17 @@
 //!
 //! Workloads have no process clock: they read world time.
 //!
+//! The wall clock ([`TimeProvider::wall_clock`](moonpool_core::TimeProvider::wall_clock))
+//! is the machine's, not the boot's: it starts at [`WALL_EPOCH`] and runs
+//! with world time. Under the model each machine adds its own offset in
+//! `± max_wall_offset`, and [`SimWorld::step_wall_clock`] steps it forward
+//! or back (a fault event; the runner's clock-step injector does it during
+//! the chaos window). Steps survive a reboot: they are the machine's. The
+//! wall clock runs at world rate, not at the machine's rate: NTP
+//! disciplines it. [`SimWorld::enter_recovery_mode`] steps each stepped
+//! machine back to its offset, as NTP would correct it, so the quiet tail
+//! runs with bounded skew.
+//!
 //! The epochs and rates come from a hash of the model's `salt`, the address
 //! and the boot number. They make no draw from the simulation stream, so the
 //! only draws are the ones that sample the model.
@@ -43,7 +54,14 @@ pub struct ClockModel {
     pub max_rate_error_ppm: u32,
     /// The value that the epochs and rates are hashed from.
     pub salt: u64,
+    /// The largest offset of a machine's wall clock from world wall time,
+    /// either way. Zero gives each machine the world's wall clock.
+    pub max_wall_offset: Duration,
 }
+
+/// The world's wall clock at world time zero: 2026-01-01T00:00:00Z, as
+/// time since the UNIX epoch.
+pub const WALL_EPOCH: Duration = Duration::from_hours(490_896);
 
 impl ClockModel {
     /// The epoch bound of [`random_for_seed`](Self::random_for_seed).
@@ -54,13 +72,28 @@ impl ClockModel {
     /// detectors meet a clock that is clearly fast or slow.
     pub const MAX_RATE_ERROR_PPM: u32 = 50_000;
 
-    /// A model with the given bounds and salt.
+    /// The wall-clock offset bound of [`new`](Self::new): one second, a
+    /// machine whose NTP is far off.
+    pub const MAX_WALL_OFFSET: Duration = Duration::from_secs(1);
+
+    /// A model with the given bounds and salt, and wall-clock offsets up to
+    /// [`MAX_WALL_OFFSET`](Self::MAX_WALL_OFFSET).
     #[must_use]
     pub const fn new(max_epoch: Duration, max_rate_error_ppm: u32, salt: u64) -> Self {
         Self {
             max_epoch,
             max_rate_error_ppm,
             salt,
+            max_wall_offset: Self::MAX_WALL_OFFSET,
+        }
+    }
+
+    /// The same model with wall-clock offsets up to `max_wall_offset`.
+    #[must_use]
+    pub const fn wall_offset(self, max_wall_offset: Duration) -> Self {
+        Self {
+            max_wall_offset,
+            ..self
         }
     }
 
@@ -100,6 +133,18 @@ impl ClockModel {
         let span = u64::from(self.max_rate_error_ppm) * 2 + 1;
         let offset = self.hash(ip, u64::MAX) % span;
         i64::try_from(offset).unwrap_or(0) - i64::from(self.max_rate_error_ppm)
+    }
+
+    /// The wall-clock offset of the machine at `ip`, in nanoseconds, in
+    /// `± max_wall_offset`.
+    fn wall_offset_nanos(&self, ip: IpAddr) -> i128 {
+        let bound = self.max_wall_offset.as_nanos();
+        if bound == 0 {
+            return 0;
+        }
+        let span = bound.saturating_mul(2).saturating_add(1);
+        let offset = u128::from(self.hash(ip, u64::MAX - 1)) % span;
+        i128::try_from(offset).unwrap_or(0) - i128::try_from(bound).unwrap_or(0)
     }
 
     /// The epoch of boot number `boot` of the process at `ip`.
@@ -155,6 +200,8 @@ pub(crate) struct ClockState {
     model: Option<ClockModel>,
     boots: BTreeMap<IpAddr, u64>,
     clocks: BTreeMap<IpAddr, ProcessClock>,
+    /// The sum of the wall-clock steps of each machine, in nanoseconds.
+    wall_steps: BTreeMap<IpAddr, i128>,
 }
 
 impl SimWorld {
@@ -197,12 +244,90 @@ impl SimWorld {
     pub fn process_clock(&self, ip: IpAddr) -> Option<ProcessClock> {
         self.inner.read().clocks.clocks.get(&ip).copied()
     }
+
+    /// The wall clock of the machine at `ip` (see the module docs of
+    /// `moonpool_sim::sim::clock`): [`WALL_EPOCH`] plus world time, plus
+    /// the machine's offset under the model and the steps it took. `None`
+    /// reads the world's wall clock (a workload). Never below the epoch of
+    /// 1970. Under the CPU model a process reads its own local time here,
+    /// which can be ahead of what another caller reads for the same
+    /// machine at the same moment.
+    #[must_use]
+    pub fn wall_clock(&self, ip: Option<IpAddr>) -> Duration {
+        let inner = self.inner.read();
+        let world =
+            i128::try_from(WALL_EPOCH.saturating_add(inner.now()).as_nanos()).unwrap_or(i128::MAX);
+        let skew = ip.map_or(0, |ip| {
+            let offset = inner
+                .clocks
+                .model
+                .map_or(0, |model| model.wall_offset_nanos(ip));
+            offset.saturating_add(inner.clocks.wall_steps.get(&ip).copied().unwrap_or(0))
+        });
+        let nanos = u64::try_from(world.saturating_add(skew).max(0)).unwrap_or(u64::MAX);
+        Duration::from_nanos(nanos)
+    }
+
+    /// Step the wall clock of the machine at `ip` by `delta_ms`, forward
+    /// (positive) or back: NTP or an operator set the clock. Its monotonic
+    /// clocks (`now()`, `timer()`) do not move. Recorded as a
+    /// [`WallClockStep`](crate::SimFaultEvent::WallClockStep) fault. It
+    /// applies with the clock model off too, and in recovery mode: a
+    /// harness that steps asks for it.
+    pub fn step_wall_clock(&self, ip: IpAddr, delta_ms: i64) {
+        let mut inner = self.inner.write();
+        let step = inner.clocks.wall_steps.entry(ip).or_insert(0);
+        *step = step.saturating_add(i128::from(delta_ms) * 1_000_000);
+        inner.record_fault(crate::SimFaultEvent::WallClockStep {
+            ip: ip.to_string(),
+            delta_ms,
+        });
+    }
+
+    /// The sum of the wall-clock steps of the machine at `ip`, in
+    /// milliseconds (rounded toward zero).
+    #[must_use]
+    pub fn wall_clock_steps_ms(&self, ip: IpAddr) -> i64 {
+        let nanos = self
+            .inner
+            .read()
+            .clocks
+            .wall_steps
+            .get(&ip)
+            .copied()
+            .unwrap_or(0);
+        i64::try_from(nanos / 1_000_000).unwrap_or(0)
+    }
+}
+
+impl super::world::SimInner {
+    /// Step every stepped machine back to its offset, as NTP corrects a
+    /// clock once it is reachable again; each correction is a
+    /// [`WallClockStep`](crate::SimFaultEvent::WallClockStep).
+    pub(crate) fn correct_wall_clocks(&mut self) {
+        let stepped: Vec<(IpAddr, i128)> = std::mem::take(&mut self.clocks.wall_steps)
+            .into_iter()
+            .filter(|(_, nanos)| *nanos != 0)
+            .collect();
+        for (ip, nanos) in stepped {
+            self.record_fault(crate::SimFaultEvent::WallClockStep {
+                ip: ip.to_string(),
+                delta_ms: i64::try_from(-nanos / 1_000_000).unwrap_or(0),
+            });
+        }
+    }
 }
 
 impl WeakSimWorld {
     /// The clock of the process at `ip` (see [`SimWorld::process_clock`]).
     pub(crate) fn process_clock(&self, ip: IpAddr) -> Option<ProcessClock> {
         self.upgrade().ok()?.process_clock(ip)
+    }
+
+    /// The wall clock at `ip` (see [`SimWorld::wall_clock`]); the epoch
+    /// alone once the world is gone.
+    pub(crate) fn wall_clock(&self, ip: Option<IpAddr>) -> Duration {
+        self.upgrade().map_or(WALL_EPOCH, |sim| sim.wall_clock(ip))
     }
 }
 
