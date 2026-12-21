@@ -208,6 +208,33 @@ impl<P: RpcProviders, M: RpcMethod> ServiceClient<P, M> {
             )
     }
 
+    /// A datagram: fire and forget, where the server may execute the request
+    /// zero, one or more times, in any order relative to other datagrams.
+    ///
+    /// Outside a simulation it is [`send`](Self::send). In a simulation, until
+    /// the chaos window ends, two buggify fault sites use the looser contract: one sends the request a
+    /// second time, the other holds it back for a short delay (at most
+    /// 100 ms of provider time) so a later datagram overtakes it. Use it for
+    /// a protocol that already survives a lossy, repeating, reordering
+    /// network (Paxos messages, gossip), so the simulation tests that.
+    ///
+    /// # Errors
+    ///
+    /// The local refusals of [`send`](Self::send). A held datagram counts as
+    /// sent: a refusal when it leaves loses it.
+    pub fn send_datagram(&self, request: &M::Request) -> Result<(), RpcError> {
+        let (body, identity) = self.encode(request)?;
+        self.rpc
+            .upgrade()
+            .ok_or(RpcError::not_admitted(ErrorReason::Shutdown))?
+            .send_datagram(
+                &self.target.endpoint(),
+                identity,
+                body,
+                self.credentials.clone(),
+            )
+    }
+
     /// Reliable delivery: keep the request while waiting and send it again
     /// on every new connection until an outcome arrives
     /// (`FoundationDB`'s `getReply`).

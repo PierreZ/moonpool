@@ -163,6 +163,7 @@
 //! | Call | Delivery | Completion |
 //! |---|---|---|
 //! | [`ServiceClient::send`] | one-way, zero or one executions | `Ok` means queued, never "executed" |
+//! | [`ServiceClient::send_datagram`] | one-way, zero, one or more executions in any order (a simulation repeats and delays some) | `Ok` means queued, never "executed" |
 //! | [`ServiceClient::try_get_reply`], [`ServiceClient::attempt`] | one attempt, never retransmitted | reply, or an error that says what it proves |
 //! | [`ServiceClient::get_reply`] | request retained in memory and resent on every new connection: **may execute more than once** | first outcome wins; a dead dynamic endpoint ends it at once |
 //! | [`ServiceClient::get_reply_unless_failed_for`] | reliable, bounded by sustained observed failure | [`ErrorReason::PeerFailed`] keeps the ambiguity |

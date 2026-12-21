@@ -22,7 +22,7 @@ use super::handle::RpcHandle;
 use super::peer::jittered;
 use super::upgrade::{Acceptor, Connector, Plaintext};
 use super::wake_set::WakeSet;
-use super::{Command, Listener, SessionUpgrade, Shared, Stream};
+use super::{Command, LateDatagram, Listener, SessionUpgrade, Shared, Stream};
 use crate::config::RpcConfig;
 use crate::protocol::{PROTOCOL_VERSION, decode_message_at};
 use crate::stats::{Counters, TaskGuard};
@@ -207,18 +207,24 @@ impl<P: RpcProviders, U: SessionUpgrade<P>> RpcDriver<P, U> {
                         // A graceful shutdown began: close the listener.
                         acceptor = None;
                     }
+                    Command::LateDatagram(late) => {
+                        children.push(Box::pin(Either::Right(Either::Right(send_late(
+                            Arc::clone(&shared),
+                            late,
+                        )))));
+                    }
                 }
             }
             while ready.has(2)
                 && let Poll::Ready(Some((connection, stream))) =
                     accepted.poll_next_unpin(&mut wakes.context(2))
             {
-                children.push(Box::pin(Either::Right(drive_inbound(
+                children.push(Box::pin(Either::Right(Either::Left(drive_inbound(
                     Arc::clone(&shared),
                     Arc::clone(&upgrade),
                     connection,
                     stream,
-                ))));
+                )))));
             }
             // Returns Pending once every child is parked (or after its
             // cooperative budget, having scheduled a re-poll). A child pushed
@@ -385,6 +391,21 @@ impl<P: RpcProviders> Shared<P> {
             self.random().random_ratio(),
         )
     }
+}
+
+/// Send a datagram a buggify site held back, once its delay passed. It
+/// already counted as sent: a refusal now loses it, which its contract
+/// allows.
+async fn send_late<P: RpcProviders>(shared: Arc<Shared<P>>, late: LateDatagram) {
+    let LateDatagram {
+        endpoint,
+        identity,
+        body,
+        credentials,
+        delay,
+    } = late;
+    let _ = shared.time().sleep(delay).await;
+    let _ = shared.send_one_way(&endpoint, identity, body, credentials);
 }
 
 /// Run the framed session until either direction ends, the peer fails to
