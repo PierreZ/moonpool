@@ -108,10 +108,12 @@ use std::time::Duration;
 ///   (rack or region loss)
 /// - `AsymmetricSend` / `AsymmetricRecv`: Tests one-way reachability, where a node
 ///   still hears the cluster but cannot answer (or the reverse)
+/// - `Bridge` / `RandomPairs`: Tests non-transitive reachability, where two
+///   nodes that cannot talk share a peer that talks to both
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PartitionStrategy {
-    /// Random IP pairs selected for partitioning.
-    /// Current behavior - randomly selects which connections to partition.
+    /// A random group: each node joins the cut side with probability one
+    /// half, and the cut side loses every pair to the rest.
     #[default]
     Random,
 
@@ -162,8 +164,8 @@ pub enum PartitionStrategy {
     Bridge,
 
     /// Random pairs: each pair of nodes is cut with probability one half, in
-    /// both directions. Every node may still reach some peers, and no group
-    /// is cut cleanly from another: a partial, non-transitive partition.
+    /// both directions, drawn independently. The cut is usually partial and
+    /// non-transitive: a node reaches some peers and not others.
     RandomPairs,
 }
 
@@ -1503,6 +1505,8 @@ mod partition_strategy_tests {
             PartitionStrategy::IsolateDatacenter,
             PartitionStrategy::AsymmetricSend,
             PartitionStrategy::AsymmetricRecv,
+            PartitionStrategy::Bridge,
+            PartitionStrategy::RandomPairs,
         ] {
             assert!(
                 seen.contains(&format!("{expected:?}")),

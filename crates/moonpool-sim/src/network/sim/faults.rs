@@ -128,13 +128,22 @@ impl NetworkSimulation {
             if self.state.is_partitioned(from, to, now) {
                 continue;
             }
+            // A cut already in force on one direction keeps the later
+            // deadline: a short partition never shortens a long one.
             for pair in [(from, to), (to, from)] {
-                self.state.ip_partitions.insert(
-                    pair,
-                    PartitionState {
-                        expires_at: deadline,
-                    },
-                );
+                match self.state.ip_partitions.get_mut(&pair) {
+                    Some(state) => {
+                        keep_later_deadline(&mut state.expires_at, deadline);
+                    }
+                    None => {
+                        self.state.ip_partitions.insert(
+                            pair,
+                            PartitionState {
+                                expires_at: deadline,
+                            },
+                        );
+                    }
+                }
             }
             actions.record(SimFaultEvent::PartitionCreated {
                 from: from.to_string(),
