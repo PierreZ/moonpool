@@ -196,7 +196,9 @@ and under the simulator in its own `#[test]`.
   assertion and its time, the chaos regimes the seed ran under, the count
   of each fault kind that struck, and the last faults before the violation.
   Every campaign counts the faults that struck, per kind, and flags a
-  fault family that was on and never struck.
+  fault family that was on and never struck. A workload reads the faults
+  of its run typed with `ctx.faults()`: wipes, disk failures, boots, who
+  is down.
 - `Chaos::Cpu` and `Chaos::GrayFailure`: a CPU model per process and slow
   but alive machines. Workloads read `SimContext::slowness`.
 - `Chaos::Pause`: a process freezes for 10 ms to 10 s, keeps its memory

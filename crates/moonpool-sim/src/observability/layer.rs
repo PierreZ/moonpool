@@ -64,6 +64,9 @@ struct EventStore {
     seq_counter: u64,
     /// Captured events grouped by their name (the tracing message).
     by_name: BTreeMap<String, Vec<TraceEvent>>,
+    /// Every fault of the seed, typed, in the order the timeline got them
+    /// (read through [`FaultHistory`](crate::FaultHistory)).
+    faults: Vec<crate::SimFaultRecord>,
     /// Latest known sim time. Advanced by `SimulationLayerHandle::set_sim_time_ms`
     /// (orchestrator pushes after each `sim.step()`) and read at capture time.
     last_sim_time_ms: u64,
@@ -74,6 +77,7 @@ impl EventStore {
         Self {
             seq_counter: 0,
             by_name: BTreeMap::new(),
+            faults: Vec::new(),
             last_sim_time_ms: 0,
         }
     }
@@ -268,6 +272,7 @@ impl SimulationLayerHandle {
         {
             let mut store = self.events.lock();
             store.by_name.clear();
+            store.faults.clear();
             store.seq_counter = 0;
             store.last_sim_time_ms = 0;
         }
@@ -312,7 +317,13 @@ impl SimulationLayerHandle {
         if scripted {
             fields.insert("scripted".to_owned(), FieldValue::Bool(true));
         }
-        self.events.lock().push(
+        let mut store = self.events.lock();
+        store.faults.push(crate::SimFaultRecord {
+            time_ms,
+            event: fault.clone(),
+            scripted,
+        });
+        store.push(
             time_ms,
             "sim".to_owned(),
             "moonpool_sim::fault".to_owned(),
@@ -320,6 +331,14 @@ impl SimulationLayerHandle {
             SIM_FAULT_EVENT_NAME.to_owned(),
             fields,
         );
+    }
+
+    /// Run `read` over every fault of the seed so far, typed, in timeline
+    /// order. [`FaultHistory`](crate::FaultHistory) is the reader workloads
+    /// use. `read` runs under the store's lock: it must not come back to
+    /// the layer (log an event, query it).
+    pub(crate) fn with_faults<R>(&self, read: impl FnOnce(&[crate::SimFaultRecord]) -> R) -> R {
+        read(&self.events.lock().faults)
     }
 
     /// Preserve a runner-detected task panic after actor tasks have settled.

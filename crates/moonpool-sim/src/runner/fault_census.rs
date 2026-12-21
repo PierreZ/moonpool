@@ -51,7 +51,7 @@ pub(crate) fn census_key(event: &TraceEvent) -> Option<String> {
 fn strike_key(event: &TraceEvent) -> Option<String> {
     let kind = event.str("kind")?;
     match kind {
-        "chaos_families" | "chaos_regimes" => None,
+        "chaos_families" | "chaos_regimes" | "process_exit" => None,
         "storage_read_fault" => Some(format!("{kind}({})", event.str("read_kind").unwrap_or("?"))),
         "storage_write_fault" => Some(format!(
             "{kind}({})",

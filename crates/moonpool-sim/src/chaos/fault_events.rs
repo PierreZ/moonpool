@@ -48,6 +48,10 @@ use crate::sim::ProcessKillKind;
 /// Well-known event name for simulator-emitted fault events.
 pub const SIM_FAULT_EVENT_NAME: &str = "sim_fault";
 
+/// The `write_kind` of a [`SimFaultEvent::StorageWriteFault`] that found the
+/// disk full (`ENOSPC`).
+pub const WRITE_FULL: &str = "full";
+
 /// Fault events automatically recorded by the simulator.
 ///
 /// Invariants read these from the timeline via [`crate::TraceQuery`]:
@@ -89,6 +93,12 @@ pub enum SimFaultEvent {
         ip: String,
         /// Its process group.
         group: String,
+    },
+    /// A process's `run` returned (or panicked) by itself: its boot ended
+    /// with no kill. Not a fault; the fault census leaves it out.
+    ProcessExit {
+        /// IP address of the process.
+        ip: String,
     },
     /// A process was retired mid-run: killed, never restarted.
     ProcessRetire {
@@ -337,6 +347,7 @@ impl SimFaultEvent {
             Self::ProcessPause { .. } => "process_pause",
             Self::ProcessRestart { .. } => "process_restart",
             Self::ProcessSpawn { .. } => "process_spawn",
+            Self::ProcessExit { .. } => "process_exit",
             Self::ProcessRetire { .. } => "process_retire",
             Self::PartitionCreated { .. } => "partition_created",
             Self::PartitionHealed { .. } => "partition_healed",

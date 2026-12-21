@@ -361,3 +361,214 @@ fn a_discarded_dropped_write_reaches_the_timeline() {
     let seen = kinds(&sim);
     assert!(seen.contains(&"storage_mutation_discarded"), "{seen:?}");
 }
+
+/// Wipes the first process once at 1 s.
+struct Wiper;
+
+#[async_trait]
+impl FaultInjector for Wiper {
+    fn name(&self) -> &'static str {
+        "wiper"
+    }
+
+    async fn inject(&mut self, ctx: &FaultContext) -> SimulationResult<()> {
+        ctx.sleep(Duration::from_secs(1)).await?;
+        ctx.reboot("10.0.1.1", moonpool_sim::RebootKind::CrashAndWipe)?;
+        Ok(())
+    }
+}
+
+/// Reads the typed fault history at the end of the run, after the wiped
+/// process's restart (1 s to 10 s after the wipe).
+struct HistoryReader;
+
+#[async_trait]
+impl Workload for HistoryReader {
+    fn name(&self) -> &'static str {
+        "history"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        ctx.time()
+            .sleep(Duration::from_secs(12))
+            .await
+            .map_err(|error| sleep_failed(&error))?;
+        let ip = "10.0.1.1".parse().expect("valid IP");
+        let faults = ctx.faults();
+        assert_always!(faults.wipes(ip) == 1, "history: the wipe is counted");
+        assert_always!(!faults.is_down(ip), "history: the wiped process came back");
+        let boots = faults.boots(ip);
+        assert_always!(boots.len() == 2, "history: the wipe ended the first boot");
+        Ok(())
+    }
+}
+
+/// A workload reads the faults of its run as typed values.
+#[test]
+fn a_workload_reads_its_faults_typed() {
+    struct Idle;
+    #[async_trait]
+    impl moonpool_sim::Process for Idle {
+        fn name(&self) -> &'static str {
+            "idle"
+        }
+        async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+            ctx.shutdown().cancelled().await;
+            Ok(())
+        }
+    }
+
+    let report = SimulationBuilder::new()
+        .processes(1, || Box::new(Idle))
+        .workload(HistoryReader)
+        .fault_factory(|| Box::new(Wiper))
+        .chaos_duration(Duration::from_secs(3))
+        .set_iterations(1)
+        .set_debug_seeds(vec![21])
+        .run()
+        .expect("simulation configuration is valid");
+    assert!(!report.is_failure(), "{report}");
+}
+
+/// Returns from `run` at 1 s, by itself.
+struct Quitter;
+
+#[async_trait]
+impl moonpool_sim::Process for Quitter {
+    fn name(&self) -> &'static str {
+        "quitter"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        ctx.time()
+            .sleep(Duration::from_secs(1))
+            .await
+            .map_err(|error| sleep_failed(&error))?;
+        Ok(())
+    }
+}
+
+/// Checks at 2 s that the process that quit is down, with no kill.
+struct ExitReader;
+
+#[async_trait]
+impl Workload for ExitReader {
+    fn name(&self) -> &'static str {
+        "exit-reader"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        ctx.time()
+            .sleep(Duration::from_secs(2))
+            .await
+            .map_err(|error| sleep_failed(&error))?;
+        let ip = "10.0.1.1".parse().expect("valid IP");
+        let faults = ctx.faults();
+        let boots = faults.boots(ip);
+        assert_always!(
+            boots.len() == 1
+                && boots[0]
+                    .ended
+                    .is_some_and(|end| end.kill.is_none() && end.at_ms == 1000),
+            "history: an exit ends the boot with no kill"
+        );
+        assert_always!(
+            faults.down() == vec![ip],
+            "history: the process that quit is down"
+        );
+        Ok(())
+    }
+}
+
+/// A process whose `run` returns is down, its boot ended by the exit.
+#[test]
+fn a_process_that_quits_is_down() {
+    let report = SimulationBuilder::new()
+        .processes(1, || Box::new(Quitter))
+        .workload(ExitReader)
+        .set_iterations(1)
+        .set_debug_seeds(vec![22])
+        .run()
+        .expect("simulation configuration is valid");
+    assert!(!report.is_failure(), "{report}");
+}
+
+/// Crashes the first process at 1 s; it restarts 1 s to 10 s later.
+struct Crasher;
+
+#[async_trait]
+impl FaultInjector for Crasher {
+    fn name(&self) -> &'static str {
+        "crasher"
+    }
+
+    async fn inject(&mut self, ctx: &FaultContext) -> SimulationResult<()> {
+        ctx.sleep(Duration::from_secs(1)).await?;
+        ctx.reboot("10.0.1.1", moonpool_sim::RebootKind::Crash)?;
+        Ok(())
+    }
+}
+
+/// Retires the crashed process while it is down, then checks at 12 s that
+/// it stayed down.
+struct Retirer;
+
+#[async_trait]
+impl Workload for Retirer {
+    fn name(&self) -> &'static str {
+        "retirer"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        ctx.time()
+            .sleep(Duration::from_millis(1001))
+            .await
+            .map_err(|error| sleep_failed(&error))?;
+        ctx.deployment().retire("10.0.1.1")?;
+        ctx.time()
+            .sleep(Duration::from_secs(11))
+            .await
+            .map_err(|error| sleep_failed(&error))?;
+        let ip = "10.0.1.1".parse().expect("valid IP");
+        let faults = ctx.faults();
+        assert_always!(
+            faults.is_down(ip),
+            "history: a process retired while down stays down"
+        );
+        assert_always!(
+            faults.count(|record| matches!(
+                record.event,
+                moonpool_sim::SimFaultEvent::ProcessRestart { .. }
+            )) == 0,
+            "history: a retired process gets no restart"
+        );
+        Ok(())
+    }
+}
+
+/// A process retired while a restart is pending stays down.
+#[test]
+fn a_process_retired_while_down_stays_down() {
+    struct Idle;
+    #[async_trait]
+    impl moonpool_sim::Process for Idle {
+        fn name(&self) -> &'static str {
+            "idle"
+        }
+        async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+            ctx.shutdown().cancelled().await;
+            Ok(())
+        }
+    }
+
+    let report = SimulationBuilder::new()
+        .processes(1, || Box::new(Idle))
+        .workload(Retirer)
+        .fault_factory(|| Box::new(Crasher))
+        .chaos_duration(Duration::from_secs(3))
+        .set_iterations(1)
+        .set_debug_seeds(vec![23])
+        .run()
+        .expect("simulation configuration is valid");
+    assert!(!report.is_failure(), "{report}");
+}

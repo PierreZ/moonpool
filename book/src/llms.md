@@ -77,7 +77,7 @@ impl Workload for Driver {
 | Lifecycle | `shutdown()` (a `CancellationToken`), `crash_self(kind, Option<Duration>)`, `self_crash() -> SelfCrash` |
 | Deployment | `deployment() -> &Deployment { spawn(group), spawn_in(group, DomainSpec), spawn_group(name, count, factory), retire(ip), version() }`; refuses from a process; topology queries read the live `Membership` |
 | Shared state | `state()` → `StateHandle { publish(key, v), get::<T>(key), contains(key) }` |
-| Observation | `observability()` (a `TraceQuery`), `disk_counters(ip)`, `system_samples(ip)`, `slowness(ip)`, `tap_network(NetworkTap)` (every delivery of stream bytes, as `DeliveredBytes { connection, sender, from, to, bytes }`; runs under the world lock, must not call back) |
+| Observation | `faults()` → `FaultHistory` (the seed's faults typed: `records() -> Vec<SimFaultRecord { time_ms, event, scripted }>`, `count(\|record\| ..)` (over a copy), `wipes(ip)` (`storage_wipe` records), `last_wipe_ms(until)`, `disk_failures(ip)`, `full_disk_writes(ip)` (`write_kind == WRITE_FULL`), `boots(ip) -> Vec<Boot { started_ms, ended: Option<BootEnd { at_ms, kill: Option<ProcessKillKind> }> }>` (a process started with the seed boots at 0; `kill: None` = its `run` returned, `process_exit`, or it was retired), `is_down(ip)` (a grace period counts as up), `down()`; reset per seed), `observability()` (a `TraceQuery`), `disk_counters(ip)`, `system_samples(ip)`, `slowness(ip)`, `tap_network(NetworkTap)` (every delivery of stream bytes, as `DeliveredBytes { connection, sender, from, to, bytes }`; runs under the world lock, must not call back) |
 | Metrics | `metrics::<S>()`, `metrics_handle()` |
 
 ## SimulationBuilder

@@ -166,6 +166,7 @@ The `kind` values, with their fields:
 | Process | `process_graceful_shutdown` | `ip`, `grace_period_ms` |
 | | `process_force_kill` | `ip`, `cause` (`grace_period_expired`, `crash`, `crash_and_wipe`, `restart_in_place`) |
 | | `process_restart` | `ip` |
+| | `process_exit` | `ip`: the process's `run` returned (or panicked) by itself; not a fault |
 | | `process_pause` | `ip`, `duration_ms` |
 | | `slowness_changed` | `ip`, `cpu`, `disk`, `network` |
 | Network | `partition_created`, `partition_healed` | `from`, `to` |
@@ -187,6 +188,8 @@ The `kind` values, with their fields:
 | | `storage_crash_sectors` | `ip`, `path`, `kept_old`, `kept_new`, `lost`, `latent`, `shorn`, `lost_synced` (sector indexes, comma separated), `clean`, `length_reverted` |
 
 A fault a harness asked for (a `FaultContext` or `SimWorld` injection: a partition, a black hole, a targeted `EIO`, a failed disk) carries `scripted = true`, so a reader tells it from a random family's strike.
+
+A workload that judges its run by the faults it met reads them typed, not by string: `ctx.faults()` returns a `FaultHistory` over the same records as `SimFaultEvent` values. `wipes(ip)`, `disk_failures(ip)`, `full_disk_writes(ip)`, `last_wipe_ms(until)`, `boots(ip)` (each boot's start and the kill that ended it) and `is_down(ip)` cover the common questions, and `count(|record| matches!(record.event, SimFaultEvent::..))` the rest; `down()` lists the processes that are down. A renamed fault then breaks the build, where a filter on `e.str("kind")` would silently count zero.
 
 `storage_crash_sectors` follows each `storage_crash`, once per file that had unsynced writes. A clean crash keeps every unsynced write: it lists them all in `kept_new` and sets `clean`. It is read-only: it reports what the crash model decided for each sector and draws nothing, so it never changes a run. A recorder can draw a file as a row of sectors with it, and an invariant can tell "my unsynced write was lost" from "my synced write was lost".
 
