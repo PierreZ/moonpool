@@ -596,7 +596,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             crate::assert_reachable!("cpu: a seed runs with the CPU model off");
         }
         sim.set_cpu_model(cpu_model);
-        let gray_failures = self
+        let gray_failures: Vec<crate::runner::gray_failure::GrayFailure> = self
             .gray_failures
             .iter()
             .map(|(base, mode)| {
@@ -622,9 +622,10 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         } else if self.clock_chaos.is_some() {
             crate::assert_reachable!("clocks: a seed runs with the world clock");
         }
+        let clocks_on = clock_model.is_some();
         sim.set_clock_model(clock_model);
         // The pauses draw after the clock model.
-        let pauses = self
+        let pauses: Vec<crate::runner::pause::Pause> = self
             .pauses
             .iter()
             .filter_map(|(base, mode)| {
@@ -636,6 +637,20 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
                 )
             })
             .collect();
+        let regimes = Self::regimes_description(
+            &attritions,
+            &outages,
+            cpu_model.is_some(),
+            &gray_failures,
+            clocks_on,
+            &pauses,
+            self.fault_factories.len(),
+        );
+        if !regimes.is_empty() {
+            sim.note_fault(crate::SimFaultEvent::ChaosRegimes {
+                regimes: regimes.join(","),
+            });
+        }
         Self::collect_fault_injectors(
             &self.fault_factories,
             attritions,
@@ -645,6 +660,67 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             &self.spawnable_groups,
             self.chaos_duration,
         )
+    }
+
+    /// The seed-level regimes a run has on, in draw order, for the
+    /// [`ChaosRegimes`](crate::SimFaultEvent::ChaosRegimes) event. Reads
+    /// only; it draws nothing.
+    fn regimes_description(
+        attritions: &[Attrition],
+        outages: &[crate::runner::outage::Outage],
+        cpu: bool,
+        gray_failures: &[crate::runner::gray_failure::GrayFailure],
+        clocks: bool,
+        pauses: &[crate::runner::pause::Pause],
+        custom: usize,
+    ) -> Vec<String> {
+        let mut regimes = Vec::new();
+        for attrition in attritions {
+            let kinds: Vec<&str> = [
+                ("graceful", attrition.prob_graceful),
+                ("crash", attrition.prob_crash),
+                ("wipe", attrition.prob_wipe),
+            ]
+            .into_iter()
+            .filter(|(_, weight)| *weight > 0.0)
+            .map(|(name, _)| name)
+            .collect();
+            regimes.push(if kinds.is_empty() {
+                "attrition(never)".to_owned()
+            } else {
+                format!("attrition({})", kinds.join("+"))
+            });
+        }
+        regimes.extend(outages.iter().map(|_| "outage".to_owned()));
+        if cpu {
+            regimes.push("cpu".to_owned());
+        }
+        for gray in gray_failures {
+            let kinds: Vec<&str> = [
+                ("cpu", gray.kinds.cpu && cpu),
+                ("disk", gray.kinds.disk),
+                ("network", gray.kinds.network),
+            ]
+            .into_iter()
+            .filter(|(_, on)| *on)
+            .map(|(name, _)| name)
+            .collect();
+            if !kinds.is_empty() {
+                regimes.push(format!("gray({} max {})", kinds.join("+"), gray.max_slow));
+            }
+        }
+        if clocks {
+            regimes.push("clocks".to_owned());
+        }
+        regimes.extend(
+            pauses
+                .iter()
+                .map(|pause| format!("pause(max {})", pause.max_paused)),
+        );
+        if custom > 0 {
+            regimes.push(format!("custom injectors x{custom}"));
+        }
+        regimes
     }
 
     /// Build one fresh injector per registered factory and one built-in
@@ -1124,6 +1200,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             seeds_stalled: Vec::new(),
             failure_causes: BTreeMap::new(),
             seed_violations: BTreeMap::new(),
+            failed_seeds: BTreeMap::new(),
             assertion_results: BTreeMap::new(),
             assertion_violations: Vec::new(),
             dropped_assertion_allocations: 0,
@@ -1324,14 +1401,26 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             Err(_) => true,
         };
 
-        if self.handle_orchestration_result(
+        let failed_before = state.metrics_collector.failed_run_count();
+        let outcome = self.handle_orchestration_result(
             state,
             orchestration_result,
             seed,
             iteration_count,
             start_time,
-        ) == IterationOutcome::Deadlocked
-        {
+        );
+        // This run failed (not only an earlier run of the same seed).
+        if state.metrics_collector.failed_run_count() > failed_before {
+            state.metrics_collector.record_failed_seed(
+                seed,
+                crate::runner::fault_summary::failed_seed_report(
+                    obs_handle,
+                    crate::chaos::assertions::first_always_violation(),
+                    crate::chaos::assertions::violation_cut(),
+                ),
+            );
+        }
+        if outcome == IterationOutcome::Deadlocked {
             crate::sim::stop_determinism_canary();
             // Keep the per-seed exploration series aligned with seeds_used.
             #[cfg(feature = "exploration")]

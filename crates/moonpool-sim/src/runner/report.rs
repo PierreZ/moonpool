@@ -405,6 +405,12 @@ pub struct SimulationReport {
     /// [`assertion_violations`](Self::assertion_violations) only, because the
     /// timeline runs in a forked child.
     pub seed_violations: BTreeMap<u64, Vec<String>>,
+    /// For each failing seed, its fault story: the first violation and its
+    /// simulated time, the regimes it had on, a count per fault kind and the
+    /// last faults before the violation. Read from the root run of the seed;
+    /// a seed failed only by a second pass (the determinism replay, an
+    /// exploration timeline) has none.
+    pub failed_seeds: BTreeMap<u64, crate::runner::fault_summary::FailedSeedReport>,
     /// Aggregated assertion results across all iterations
     pub assertion_results: BTreeMap<String, AssertionStats>,
     /// Always-type assertion violations (definite bugs).
@@ -638,6 +644,7 @@ mod tests {
             seeds_stalled: Vec::new(),
             failure_causes: BTreeMap::new(),
             seed_violations: BTreeMap::new(),
+            failed_seeds: BTreeMap::new(),
             assertion_results: BTreeMap::new(),
             assertion_violations: Vec::new(),
             dropped_assertion_allocations: 0,

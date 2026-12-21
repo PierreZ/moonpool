@@ -32,7 +32,7 @@ Every storage operation is `Pending` first and completes through its own event. 
 
 ## Faults in the Timeline
 
-Every fault the engines inject is also an event in the captured timeline, under the name `sim_fault` with a `kind` field. The runner merges `SimWorld::take_faults()` into the timeline after each step, with `source = "sim"`. The kinds mirror the fault surfaces: `partition_created`, `partition_healed`, `interface_clogged`, `random_close`, `black_hole`, `bit_flip`, `storage_read_fault`, `storage_write_fault`, `storage_sync_fault`, `storage_disk_failure`, `storage_crash`, `storage_crash_sectors`, `storage_wipe`, `process_graceful_shutdown`, `process_force_kill`, `process_restart`, `process_pause`, the directed partition pairs, and `chaos_families`: once per seed, the network and storage families the seed has on.
+Every fault the engines inject is also an event in the captured timeline, under the name `sim_fault` with a `kind` field. The runner merges `SimWorld::take_faults()` into the timeline after each step, with `source = "sim"`. The kinds mirror the fault surfaces: `partition_created`, `partition_healed`, `interface_clogged`, `random_close`, `black_hole`, `bit_flip`, `storage_read_fault`, `storage_write_fault`, `storage_sync_fault`, `storage_disk_failure`, `storage_crash`, `storage_crash_sectors`, `storage_wipe`, `process_graceful_shutdown`, `process_force_kill`, `process_restart`, `process_pause`, `disk_stall`, `disk_throttle`, `connect_failed`, `connect_hang`, `slowness_changed`, the directed partition pairs, `chaos_families`: once per seed, the network and storage families the seed has on, and `chaos_regimes`: once per seed, the seed-level chaos (attrition, outage, CPU, gray failure, clocks, pause, custom injectors). A failing seed's report reads these rows for you: its fault story names the first violation, the regimes and the last faults before it ([Running Simulations](./05-running.md#when-things-fail)).
 
 A workload reads them in `check()` through `ctx.observability()`, and an invariant reads them with a cursor:
 
@@ -70,7 +70,7 @@ Not every event matters to an investigation. `PartitionRestore`, `SendPartitionC
 
 ## Practical Tips
 
-**Start narrow.** Run the pinned seed at the default level first, read the `[ASSERTION FAILED]` lines and the `sim_fault` rows. Widen to `trace_level(LevelFilter::TRACE)` only when the rows do not explain it.
+**Start narrow.** Read the failing seed's fault story in the report first. Then run the pinned seed at the default level, read the `[ASSERTION FAILED]` lines and the `sim_fault` rows. Widen to `trace_level(LevelFilter::TRACE)` only when the rows do not explain it.
 
 **Print simulated time.** `SimTime` as the subscriber's timer, as [Events and Invariants](./17-events-and-invariants.md#simulation-time-in-log-output) shows. Wall-clock timestamps on a simulated run are all the same millisecond.
 

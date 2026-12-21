@@ -185,6 +185,11 @@ impl NetworkProvider for SimNetworkProvider {
                 // Always fail with connection_failed when buggified
                 if buggify!() {
                     tracing::debug!(addr = %addr, "Connection establishment failed (AlwaysFail mode)");
+                    sim.note_fault(crate::SimFaultEvent::ConnectFailed {
+                        from: self.local_ip.to_string(),
+                        to: addr.to_string(),
+                        error: format!("{:?}", io::ErrorKind::ConnectionRefused),
+                    });
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionRefused,
                         "Connection establishment failed (AlwaysFail mode)",
@@ -208,6 +213,11 @@ impl NetworkProvider for SimNetworkProvider {
                             io::ErrorKind::ConnectionRefused
                         };
                         tracing::debug!(addr = %addr, ?kind, "Connection establishment failed (Probabilistic mode - error)");
+                        sim.note_fault(crate::SimFaultEvent::ConnectFailed {
+                            from: self.local_ip.to_string(),
+                            to: addr.to_string(),
+                            error: format!("{kind:?}"),
+                        });
                         return Err(io::Error::new(
                             kind,
                             "Connection establishment failed (Probabilistic mode)",
@@ -220,6 +230,10 @@ impl NetworkProvider for SimNetworkProvider {
                         // logic, and the connect still ends in the quiet tail.
                         tracing::debug!(addr = %addr, "Connection hanging until the SYN timeout (Probabilistic mode - hang)");
                         crate::assert_reachable!("network: a connect hangs until the SYN timeout");
+                        sim.note_fault(crate::SimFaultEvent::ConnectHang {
+                            from: self.local_ip.to_string(),
+                            to: addr.to_string(),
+                        });
                         drop(sim);
                         if let Ok(sleep) = self.sim.sleep(SYN_TIMEOUT) {
                             let _ = sleep.await;

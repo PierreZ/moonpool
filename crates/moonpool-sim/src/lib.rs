@@ -409,13 +409,14 @@ pub use locality::{DomainLevel, LinkClass, LocalityInfo};
 pub use engine::Keep;
 pub use runner::{
     Attrition, AttritionScope, Chaos, ChaosMode, DEFAULT_MAX_SPAWNS, Deployment, DeploymentChanges,
-    DomainSpec, FaultContext, FaultInjector, GrayFailure, GrayKinds, GrayVictims, GroupConfig,
-    GroupFaults, GroupRegistry, INSTANCE_LABEL, IterationControl, LiveClock, LiveSimulation,
-    LiveStatus, LocalityConfig, MachineRegistry, Membership, MetricsHandle, OUTAGE_STATE_KEY,
-    Outage, OutageLanded, Pause, Process, ProcessTags, ProviderBundle, ProviderEnv,
-    ProviderFactory, RebootKind, SHARD_BOOK_KEY, SeedPlan, SelfCrash, ShardBook, ShardCounts,
-    ShardEvent, ShardReport, ShardState, Shards, SimContext, SimulationBuilder, SimulationMetrics,
-    SimulationReport, TagRegistry, Workload, WorkloadCount, WorkloadTopology,
+    DomainSpec, FailedSeedReport, FaultContext, FaultInjector, FirstViolation, GrayFailure,
+    GrayKinds, GrayVictims, GroupConfig, GroupFaults, GroupRegistry, INSTANCE_LABEL,
+    IterationControl, LiveClock, LiveSimulation, LiveStatus, LocalityConfig, MachineRegistry,
+    Membership, MetricsHandle, OUTAGE_STATE_KEY, Outage, OutageLanded, Pause, Process, ProcessTags,
+    ProviderBundle, ProviderEnv, ProviderFactory, RebootKind, SHARD_BOOK_KEY, SeedPlan, SelfCrash,
+    ShardBook, ShardCounts, ShardEvent, ShardReport, ShardState, Shards, SimContext,
+    SimulationBuilder, SimulationMetrics, SimulationReport, TagRegistry, Workload, WorkloadCount,
+    WorkloadTopology,
 };
 
 // Application-metrics vocabulary, re-exported from moonpool-core so a

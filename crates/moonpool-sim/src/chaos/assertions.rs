@@ -43,6 +43,69 @@ thread_local! {
     /// assertion state that the between-seed reset already handled (a selective
     /// reset under exploration, or accumulation without it).
     static SKIP_NEXT_ASSERTION_RESET: Cell<bool> = const { Cell::new(false) };
+    /// The first always-type violation of this iteration and the simulated
+    /// time it happened at, in milliseconds.
+    static FIRST_VIOLATION: RefCell<Option<(String, u64)>> = const { RefCell::new(None) };
+    /// The simulated time the runner last pushed, in milliseconds: the time
+    /// a violation recorded now happens at.
+    static VIOLATION_CLOCK_MS: Cell<u64> = const { Cell::new(0) };
+    /// Whether the runner is in its checks (the shard rule, the invariants)
+    /// after a drain of the faults, rather than in a task poll.
+    static IN_CHECKS: Cell<bool> = const { Cell::new(false) };
+    /// How the first violation is placed in the fault timeline.
+    static VIOLATION_WINDOW: Cell<ViolationWindow> = const { Cell::new(ViolationWindow::None) };
+}
+
+/// Where the first violation sits among the faults the runner drains into
+/// the timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViolationWindow {
+    /// No violation yet, or one in the checks: its time places it.
+    None,
+    /// A violation in a task poll, whose faults the next drain brings in.
+    Open,
+    /// The drain after the violation ended at this timeline length.
+    Closed(u64),
+}
+
+/// Mark that the runner is (or is no longer) in its checks after a drain.
+pub(crate) fn set_in_checks(in_checks: bool) {
+    IN_CHECKS.with(|flag| flag.set(in_checks));
+}
+
+/// Close the window of a violation from a task poll at the end of the
+/// drain that follows it: `timeline_len` events precede the cut.
+pub(crate) fn close_violation_window(timeline_len: usize) {
+    VIOLATION_WINDOW.with(|window| {
+        if window.get() == ViolationWindow::Open {
+            window.set(ViolationWindow::Closed(
+                u64::try_from(timeline_len).unwrap_or(u64::MAX),
+            ));
+        }
+    });
+}
+
+/// The timeline length at the end of the drain that followed the first
+/// violation, when it came from a task poll: every fault before it is at or
+/// before the violation, also when a CPU charge put its time a little later.
+pub(crate) fn violation_cut() -> Option<u64> {
+    match VIOLATION_WINDOW.with(Cell::get) {
+        ViolationWindow::Closed(len) => Some(len),
+        ViolationWindow::None | ViolationWindow::Open => None,
+    }
+}
+
+/// Set the simulated time, in milliseconds, that a violation recorded from
+/// now on is stamped with. The runner pushes it after every step.
+pub(crate) fn set_violation_clock_ms(ms: u64) {
+    VIOLATION_CLOCK_MS.with(|clock| clock.set(ms));
+}
+
+/// The first always-type assertion violated during this iteration, with the
+/// simulated time in milliseconds when it was first violated.
+#[must_use]
+pub fn first_always_violation() -> Option<(String, u64)> {
+    FIRST_VIOLATION.with(|first| first.borrow().clone())
 }
 
 /// Record that the always-type assertion `msg` was violated during this
@@ -59,11 +122,24 @@ pub fn record_always_violation(msg: impl AsRef<str>) {
             violations.insert(msg.to_owned());
         }
     });
+    FIRST_VIOLATION.with(|first| {
+        let mut first = first.borrow_mut();
+        if first.is_none() {
+            *first = Some((msg.to_owned(), VIOLATION_CLOCK_MS.with(Cell::get)));
+            if !IN_CHECKS.with(Cell::get) {
+                VIOLATION_WINDOW.with(|window| window.set(ViolationWindow::Open));
+            }
+        }
+    });
 }
 
 /// Forget this iteration's violations. Must be called at the start of each iteration.
 pub fn reset_always_violations() {
     ALWAYS_VIOLATIONS.with(|violations| violations.borrow_mut().clear());
+    FIRST_VIOLATION.with(|first| first.borrow_mut().take());
+    VIOLATION_CLOCK_MS.with(|clock| clock.set(0));
+    VIOLATION_WINDOW.with(|window| window.set(ViolationWindow::None));
+    IN_CHECKS.with(|flag| flag.set(false));
 }
 
 /// Check whether any always-type assertion was violated during this iteration.

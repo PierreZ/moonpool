@@ -192,6 +192,9 @@ and under the simulator in its own `#[test]`.
   no shard goes below its rule without a cause, and every shard is back
   within its rule after the faults stop; the report shows each shard's
   time at room 0, 1 and 2+.
+- A failing seed tells its fault story in the report: the first violated
+  assertion and its time, the chaos regimes the seed ran under, the count
+  of each fault kind that struck, and the last faults before the violation.
 - `Chaos::Cpu` and `Chaos::GrayFailure`: a CPU model per process and slow
   but alive machines. Workloads read `SimContext::slowness`.
 - `Chaos::Pause`: a process freezes for 10 ms to 10 s, keeps its memory

@@ -1482,6 +1482,11 @@ impl StorageEngine {
         self.state.slow_factors.get(&ip).copied().unwrap_or(1)
     }
 
+    /// The machines with a disk slowness on record.
+    pub(crate) fn slow_ips(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.state.slow_factors.keys().copied()
+    }
+
     /// Forget every disk slowness: every disk is healthy again.
     ///
     /// Every queue drains at the healthy speed from `now` (see
@@ -2112,6 +2117,12 @@ impl StorageEngine {
             .ok_or(StorageError::MissingFile { file_id })
     }
 
+    /// The stall and throttle episodes entered since the last call, for the
+    /// world's fault timeline.
+    pub(crate) fn take_episode_faults(&mut self) -> Vec<SimFaultEvent> {
+        std::mem::take(&mut self.state.episode_faults)
+    }
+
     pub(super) fn update_disk_episode(
         &mut self,
         owner_ip: IpAddr,
@@ -2156,6 +2167,13 @@ impl StorageEngine {
         };
         if let Some(episode) = episode {
             self.state.disk_episodes.insert(owner_ip, episode);
+            let ip = owner_ip.to_string();
+            let duration_ms = u64::try_from(episode.expires_at.saturating_sub(now).as_millis())
+                .unwrap_or(u64::MAX);
+            self.state.episode_faults.push(match episode.kind {
+                DiskEpisodeKind::Stall => SimFaultEvent::DiskStall { ip, duration_ms },
+                DiskEpisodeKind::Throttle => SimFaultEvent::DiskThrottle { ip, duration_ms },
+            });
         }
         episode
     }
