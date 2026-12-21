@@ -21,6 +21,17 @@ draw taken outside the one stream. Read the FoundationDB material first:
 are the second reference. The `reference-reader` agent can do this pass for
 you and report the pattern.
 
+Where our types come from, in the local copies under `docs/references/`:
+
+| moonpool | Reference |
+|---|---|
+| `SimWorld` | `sim2.actor.cpp:1051+` |
+| process reboot and kill | `sim2.actor.cpp` |
+| network configuration | `tigerbeetle/packet_simulator.zig:12-488` |
+| reliable delivery, queuing | `Net2Packet.h:30-111`, `Net2Packet.h:43-91` |
+| ping | `Ping.actor.cpp:29-38,147-169` |
+| buggify | `foundationdb/Buggify.h:79-88` |
+
 ## Who owns what
 
 | Component | Files | Owns |

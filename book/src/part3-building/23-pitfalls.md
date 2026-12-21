@@ -135,7 +135,7 @@ network.send(&payload).await?;
 
 **Cause**: storage read, write, sync and set-length return `Pending` and complete through a scheduled event. Bind, connect and accept are delayed too. A test that polls the future without stepping `SimWorld` never completes it.
 
-**Fix**: prefer `SimulationBuilder::run()`, which interleaves executor drains and scheduler steps. For a provider test, drive the future and the world together on `Executor::block_on` with the `drive` helper from the root `AGENTS.md`, as [Storage Faults](./11-storage-faults.md) shows.
+**Fix**: prefer `SimulationBuilder::run()`, which interleaves executor drains and scheduler steps. For a provider test, drive the future and the world together with `SimWorld::drive` or `SimWorld::block_on`, as [Storage Faults](./11-storage-faults.md) shows.
 
 ## Awaiting `until_stalled()` From a Task
 

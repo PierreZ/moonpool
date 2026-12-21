@@ -12,12 +12,11 @@ result means nothing here.
 
 ## The gate, in order
 
-Run each step and stop at the first failure. Fix, then rerun from the top so a
-fix in one step cannot silently break an earlier one.
+`scripts/check.sh` runs fmt, clippy and the unit tests, prints what failed, and is
+what the Stop hook and the `checks` job run. Then run every test:
 
 ```bash
-nix develop --command cargo fmt
-nix develop --command cargo clippy -- --deny warnings
+scripts/check.sh
 nix develop --command cargo nextest run
 ```
 
@@ -70,8 +69,6 @@ nix develop --command bash -c 'cd website/site && npm test'
 
 ## Remote sessions
 
-If `CLAUDE_CODE_REMOTE=true`, Nix is not preinstalled. Install it first
-(`sudo apt-get install -y nix-bin`, write `experimental-features = nix-command
-flakes` to `~/.config/nix/nix.conf`, and export
-`NIX_SSL_CERT_FILE=/root/.ccr/ca-bundle.crt`) as the root `AGENTS.md`
-describes. Do not fall back to the sandbox toolchain.
+`scripts/check.sh` installs Nix when it is missing. The root `AGENTS.md`
+(Environment) has the two exports for the commands you run yourself. Do not fall
+back to the sandbox toolchain.
