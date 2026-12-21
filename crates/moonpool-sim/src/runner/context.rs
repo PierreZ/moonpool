@@ -410,6 +410,11 @@ impl<P: ProviderBundle> SimContext<P> {
         crate::Shards::new(crate::runner::shard::ShardBook::of(&self.state).unwrap_or_default())
     }
 
+    /// The environment this context's providers were built from.
+    pub(crate) fn env(&self) -> &ProviderEnv {
+        &self.env
+    }
+
     /// Get a clonable handle to the observability layer.
     ///
     /// The handle implements [`crate::TraceQuery`], so workloads can read
@@ -421,6 +426,16 @@ impl<P: ProviderBundle> SimContext<P> {
     #[must_use]
     pub fn observability(&self) -> &SimulationLayerHandle {
         &self.obs
+    }
+
+    /// The faults of the current seed so far, typed: wipes and disk
+    /// failures per process, its boots, whether it is down
+    /// ([`FaultHistory`](crate::FaultHistory)). A judge that reads them here
+    /// breaks the build when a fault is renamed, where a string filter on
+    /// the timeline would count zero.
+    #[must_use]
+    pub fn faults(&self) -> crate::FaultHistory {
+        crate::FaultHistory::of_run(self.obs.clone(), self.topology.membership().clone())
     }
 
     /// Get this node's application metrics source, downcast to its type.

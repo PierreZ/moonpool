@@ -805,7 +805,7 @@ impl StorageEngine {
         actions.fault(SimFaultEvent::StorageWriteFault {
             ip: owner_ip.to_string(),
             file_id: file_id.0,
-            write_kind: "full".to_string(),
+            write_kind: crate::chaos::fault_events::WRITE_FULL.to_string(),
         });
         StorageError::Os {
             file_id,

@@ -408,15 +408,15 @@ pub use locality::{DomainLevel, LinkClass, LocalityInfo};
 // Runner module re-exports
 pub use engine::Keep;
 pub use runner::{
-    Attrition, AttritionScope, Chaos, ChaosMode, DEFAULT_MAX_SPAWNS, Deployment, DeploymentChanges,
-    DomainSpec, FailedSeedReport, FaultContext, FaultInjector, FaultTally, FirstViolation,
-    GrayFailure, GrayKinds, GrayVictims, GroupConfig, GroupFaults, GroupRegistry, INSTANCE_LABEL,
-    IterationControl, LiveClock, LiveSimulation, LiveStatus, LocalityConfig, MachineRegistry,
-    Membership, MetricsHandle, OUTAGE_STATE_KEY, Outage, OutageLanded, Pause, Process, ProcessTags,
-    ProviderBundle, ProviderEnv, ProviderFactory, RebootKind, SHARD_BOOK_KEY, SeedPlan, SelfCrash,
-    ShardBook, ShardCounts, ShardEvent, ShardReport, ShardState, Shards, SimContext,
-    SimulationBuilder, SimulationMetrics, SimulationReport, TagRegistry, Workload, WorkloadCount,
-    WorkloadTopology,
+    Attrition, AttritionScope, Boot, BootEnd, Chaos, ChaosMode, DEFAULT_MAX_SPAWNS, Deployment,
+    DeploymentChanges, DomainSpec, FailedSeedReport, FaultContext, FaultHistory, FaultInjector,
+    FaultTally, FirstViolation, GrayFailure, GrayKinds, GrayVictims, GroupConfig, GroupFaults,
+    GroupRegistry, INSTANCE_LABEL, IterationControl, LiveClock, LiveSimulation, LiveStatus,
+    LocalityConfig, MachineRegistry, Membership, MetricsHandle, OUTAGE_STATE_KEY, Outage,
+    OutageLanded, Pause, Process, ProcessTags, ProviderBundle, ProviderEnv, ProviderFactory,
+    RebootKind, SHARD_BOOK_KEY, SeedPlan, SelfCrash, ShardBook, ShardCounts, ShardEvent,
+    ShardReport, ShardState, Shards, SimContext, SimulationBuilder, SimulationMetrics,
+    SimulationReport, TagRegistry, Workload, WorkloadCount, WorkloadTopology,
 };
 
 // Application-metrics vocabulary, re-exported from moonpool-core so a
@@ -438,9 +438,10 @@ pub use moonpool_buggify::{
 
 // Chaos module re-exports
 pub use chaos::{
-    AssertionStats, SIM_FAULT_EVENT_NAME, SimFaultEvent, StateHandle, always_violations,
-    assertion_results, buggify_init, buggify_reset, chaos_ended_at, has_always_violations,
-    in_chaos, reset_always_violations, reset_assertion_results, validate_assertion_contracts,
+    AssertionStats, SIM_FAULT_EVENT_NAME, SimFaultEvent, StateHandle, WRITE_FULL,
+    always_violations, assertion_results, buggify_init, buggify_reset, chaos_ended_at,
+    has_always_violations, in_chaos, reset_always_violations, reset_assertion_results,
+    validate_assertion_contracts,
 };
 
 // Observability module re-exports (plain-tracing capture + invariants)

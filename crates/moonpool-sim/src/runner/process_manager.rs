@@ -133,11 +133,17 @@ pub(crate) fn spawn_process<P: ProviderBundle>(
     let owner: std::net::IpAddr = ip
         .parse()
         .expect("a process IP is a valid address: the manager assigned it");
+    let world = ctx.env().world().clone();
     let handle = crate::executor::spawn_owned(
         &format!("process@{span_ip}"),
         owner,
         async move {
             let outcome = AssertUnwindSafe(process.run(&ctx)).catch_unwind().await;
+            // The boot ended by itself: say so in the fault timeline. A kill
+            // aborts this task first, so a killed boot records no exit.
+            if let Ok(world) = world.upgrade() {
+                world.note_fault(crate::SimFaultEvent::ProcessExit { ip: ip.clone() });
+            }
             match outcome {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
@@ -397,6 +403,11 @@ impl<'a, P: ProviderBundle> ProcessManager<'a, P> {
             .lock()
             .expect("Mutex poisoned: prior task panicked")
             .insert(ip);
+    }
+
+    /// Whether `ip` was retired: it never boots again.
+    pub(crate) fn is_retired(&self, ip: std::net::IpAddr) -> bool {
+        self.membership.is_retired(ip)
     }
 
     pub(crate) fn restart(&mut self, ip: std::net::IpAddr, env: &ProcessEnv<'_, P>) {

@@ -121,6 +121,6 @@ pub use assertions::{
     reset_always_violations, reset_assertion_results, validate_assertion_contracts,
 };
 pub use buggify::{buggify_init, buggify_internal, buggify_knob_internal, buggify_reset};
-pub use fault_events::{SIM_FAULT_EVENT_NAME, SimFaultEvent};
+pub use fault_events::{SIM_FAULT_EVENT_NAME, SimFaultEvent, WRITE_FULL};
 pub use state_handle::StateHandle;
 pub use window::{chaos_ended_at, in_chaos};

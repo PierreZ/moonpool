@@ -162,7 +162,7 @@ The engine records `SimFaultEvent`s. The runner merges them into the trace under
 
 | `kind` | Family |
 |--------|--------|
-| `process_graceful_shutdown`, `process_force_kill`, `process_restart` | process lifecycle |
+| `process_graceful_shutdown`, `process_force_kill`, `process_restart`, `process_exit` | process lifecycle (`process_exit`: the process's `run` returned by itself; not counted as a fault) |
 | `process_pause` | a process paused (`ip`, `duration_ms`) |
 | `partition_created`, `partition_healed` | directed partitions |
 | `send_partition_created`, `send_partition_healed`, `recv_partition_created`, `recv_partition_healed` | one-sided partitions |

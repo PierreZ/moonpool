@@ -1585,6 +1585,12 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             return;
         }
         assert_reachable!("event: ProcessRestart");
+        if process_manager.is_retired(ip) {
+            // A process retired while down stays down: its pending restart
+            // boots nothing, and the timeline shows no restart.
+            assert_reachable!("deployment: a restart of a retired process is dropped");
+            return;
+        }
         if process_manager.is_running(ip) {
             // Restarting a running process is a kill, then a boot.
             // Killing cancels the root task, but the executor drops

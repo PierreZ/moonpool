@@ -113,6 +113,7 @@ Every phase receives a `SimContext`. The parts a workload uses:
 | `ctx.state()` | shared state: `publish(key, value)` and `get::<T>(key)`, read by invariants and other workloads |
 | `ctx.shutdown()` | the cancellation token the runner fires at the end of the run phase |
 | `ctx.observability()` | a `TraceQuery` over the captured timeline, for `check()` |
+| `ctx.faults()` | the faults of the seed so far, typed (`FaultHistory`): `wipes(ip)`, `disk_failures(ip)`, `full_disk_writes(ip)`, `boots(ip)`, `is_down(ip)`, `count(\|record\| ..)` over `SimFaultEvent` values |
 | `ctx.metrics_handle()` | every node's metrics sources, to read a server's counters in `check()` |
 | `ctx.disk_counters(ip)` | the simulator's ground-truth counters for a process's disk |
 | `ctx.system_samples(ip)` | the last samples that process was handed by its `SystemProvider` |
