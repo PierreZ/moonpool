@@ -394,6 +394,7 @@ fn chaos_surfaces(chaos: ChaosSet, swarm: bool) -> Vec<Chaos> {
                 // run shows a transfer that is sent again after a reboot.
                 recovery_delay_ms: Some(200..1000),
                 grace_period_ms: None,
+                interval_ms: None,
                 scope: AttritionScope::PerProcess,
             },
             mode: ChaosMode::Random,

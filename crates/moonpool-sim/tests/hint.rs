@@ -121,6 +121,7 @@ fn run(regime: Regime, seeds: usize, check_determinism: bool) -> (u64, u64, u64)
                 prob_wipe: 0.0,
                 recovery_delay_ms: Some(50..200),
                 grace_period_ms: None,
+                interval_ms: None,
                 scope: AttritionScope::PerProcess,
             },
             mode: ChaosMode::Random,

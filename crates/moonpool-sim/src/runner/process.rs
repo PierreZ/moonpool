@@ -152,6 +152,7 @@ pub enum AttritionScope {
 ///     prob_wipe: 0.2,
 ///     recovery_delay_ms: None,
 ///     grace_period_ms: None,
+///     interval_ms: None,
 ///     scope: AttritionScope::PerProcess,
 /// };
 /// ```
@@ -182,6 +183,15 @@ pub struct Attrition {
     ///
     /// Defaults to `2000..5000` (2-5 seconds) if not set.
     pub grace_period_ms: Option<Range<usize>>,
+
+    /// Time between two rounds of this regime, in milliseconds.
+    ///
+    /// The injector sleeps a seeded random value from this range before
+    /// each round. A short range strikes often, a long one leaves the
+    /// system long quiet spells.
+    ///
+    /// Defaults to `1000..5000` (1-5 seconds) if not set.
+    pub interval_ms: Option<Range<usize>>,
 
     /// The failure domain each reboot targets.
     ///
@@ -223,14 +233,16 @@ impl Attrition {
     /// importantly the **never-reboot** case (needed to find slow leaks / timer
     /// overflows) and single-mode cases ("always crash", "graceful-only").
     ///
-    /// Draws exactly six values from the simulation stream (fixed sequence ⇒
+    /// Draws exactly seven values from the simulation stream (fixed sequence ⇒
     /// reproducible per seed). The first draw, with ~50% probability, sets
     /// every reboot-kind weight to `0.0`: the never-reboot regime. The
     /// remaining three each mask one reboot-kind weight to `0.0` with ~50%
     /// probability; when all three are masked off the regime never reboots
     /// either. A fifth draw scales the configured recovery-delay range to
     /// 50%-200% of its pinned values. The sixth is reserved for failure scope;
-    /// the runner uses it to select a topology-backed scope.
+    /// the runner uses it to select a topology-backed scope. The seventh
+    /// scales the interval between rounds to 25%-200%, so some seeds strike
+    /// four times as often as the configured regime.
     #[must_use]
     pub fn swarm_for_seed(&self) -> Attrition {
         self.swarm_for_seed_with_topology(None)
@@ -260,7 +272,7 @@ impl Attrition {
 
         // Scale the whole window rather than sampling the eventual delay here:
         // the injector still performs its usual single draw per reboot, so the
-        // regime costs a fixed six draws at build time and nothing at runtime.
+        // regime costs a fixed seven draws at build time and nothing at runtime.
         let recovery = self.recovery_delay_ms.clone().unwrap_or(1000..10000);
         let scale_percent = crate::sim::sim_random_range(50..201);
         regime.recovery_delay_ms = Some(Self::scaled_range(recovery, scale_percent));
@@ -272,6 +284,10 @@ impl Attrition {
             let scopes = Self::viable_scopes(topology);
             regime.scope = scopes[scope_draw % scopes.len()];
         }
+
+        let interval = self.interval_ms.clone().unwrap_or(1000..5000);
+        let interval_percent = crate::sim::sim_random_range(25..201);
+        regime.interval_ms = Some(Self::scaled_range(interval, interval_percent));
         regime
     }
 
@@ -335,6 +351,7 @@ mod swarm_tests {
             prob_wipe: 0.2,
             recovery_delay_ms: None,
             grace_period_ms: None,
+            interval_ms: None,
             scope: AttritionScope::PerProcess,
         }
     }
@@ -397,7 +414,31 @@ mod swarm_tests {
     }
 
     #[test]
-    fn attrition_swarm_costs_exactly_six_draws() {
+    fn swarm_strikes_up_to_four_times_as_often() {
+        let starts: Vec<usize> = (0..200_u64)
+            .map(|seed| {
+                swarm_for(seed)
+                    .interval_ms
+                    .expect("swarm sets the interval")
+                    .start
+            })
+            .collect();
+        assert!(
+            starts.iter().all(|start| (250..=2000).contains(start)),
+            "{starts:?}"
+        );
+        assert!(
+            starts.iter().any(|start| *start < 500),
+            "no seed strikes often"
+        );
+        assert!(
+            starts.iter().any(|start| *start > 1500),
+            "no seed strikes rarely"
+        );
+    }
+
+    #[test]
+    fn attrition_swarm_costs_exactly_seven_draws() {
         // The regime is drawn from the one simulation stream at a fixed
         // position, so its footprint is part of every seed's replay.
         set_sim_seed(42);
@@ -405,7 +446,7 @@ mod swarm_tests {
 
         let _ = base().swarm_for_seed();
 
-        assert_eq!(rng_call_count() - before, 6);
+        assert_eq!(rng_call_count() - before, 7);
     }
 
     fn topology(processes_per_machine: usize) -> MachineRegistry {

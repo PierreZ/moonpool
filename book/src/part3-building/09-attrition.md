@@ -6,7 +6,7 @@
 
 A distributed system that only works while every node is healthy is a single point of failure with extra network hops. Real clusters lose nodes all the time. A rolling deployment restarts a process. A kernel panic kills one. A power failure wipes its storage. Your system must handle all three while it keeps serving requests.
 
-Attrition is moonpool's built-in injector for that drizzle of failures. During the chaos window it waits 1 to 5 simulated seconds, picks a live victim, kills it in one of three ways, and restarts it after a recovery delay. Then it waits again. The goal is to prove the system tolerates node loss without anyone writing a test per failure.
+Attrition is moonpool's built-in injector for that drizzle of failures. During the chaos window it waits an interval (1 to 5 simulated seconds by default), picks a live victim, kills it in one of three ways, and restarts it after a recovery delay. Then it waits again. The goal is to prove the system tolerates node loss without anyone writing a test per failure.
 
 ## Three Kinds of Reboot
 
@@ -29,6 +29,7 @@ Attrition {
     prob_wipe: 0.2,
     recovery_delay_ms: Some(1000..10000),
     grace_period_ms: Some(2000..5000),
+    interval_ms: None,
     scope: AttritionScope::PerProcess,
 }
 ```
@@ -38,6 +39,8 @@ Attrition {
 **`recovery_delay_ms`** is the range a dead process stays dead, drawn per reboot. `None` means `1000..10000`.
 
 **`grace_period_ms`** is the range a graceful shutdown may take, drawn per reboot. `None` means `2000..5000`.
+
+**`interval_ms`** is the range the injector waits between two rounds, drawn per round. `None` means `1000..5000`. A short range keeps the cluster in constant churn; a long one leaves quiet spells.
 
 **`scope`** is the failure domain a reboot targets. `PerProcess` kills one process. `PerMachine`, `PerZone` and `PerDatacenter` kill every collocated process together and need a `.cluster()` topology.
 
@@ -60,6 +63,7 @@ SimulationBuilder::new()
             prob_wipe: 0.2,
             recovery_delay_ms: None,
             grace_period_ms: None,
+            interval_ms: None,
             scope: AttritionScope::PerProcess,
         },
         mode: ChaosMode::Random,
@@ -73,12 +77,13 @@ SimulationBuilder::new()
 
 ## Random or Swarm
 
-`ChaosMode::Random` runs the regime as written on every seed. `ChaosMode::Swarm` draws the **regime** per seed, in six draws on the simulation stream:
+`ChaosMode::Random` runs the regime as written on every seed. `ChaosMode::Swarm` draws the **regime** per seed, in seven draws on the simulation stream:
 
 1. Every weight becomes 0 on half the seeds. That is the never-reboot regime, which finds the slow leaks and timer bugs that constant restarting hides.
 2. Each reboot kind is masked off on half the seeds. One kind left is a single-mode regime, such as always-crash or graceful-only.
 3. The recovery-delay range is scaled to between 50% and 200% of the configured one.
 4. With `.cluster()`, the scope is drawn among `PerProcess` and the correlated scopes whose domains all hold processes. A flat `.processes()` campaign keeps its scope.
+5. The interval between rounds is scaled to between 25% and 200% of the configured one, so some seeds strike four times as often.
 
 The injector still makes its usual draws per reboot for kind, delay and victim. The regime costs a fixed footprint at a fixed position, so it replays with the seed. Regimes are drawn in registration order after the stream is reseeded. [Swarm Testing](28-swarm-testing.md) explains why the never-reboot seed is as valuable as the crash-heavy one.
 
@@ -98,6 +103,7 @@ Each seed also draws its own pressure, with no setting:
 
 - **Edge rounds.** A share of the rounds (0, 30, 60 or 90 percent) aims at the limit. Such a round takes the regime's strongest kind (a wipe, when the regime has wipes), and a fault that costs a shard a copy weighs more, most of all one that leaves a shard with no room. So some seeds spend much of the run at the limit, and some never go there.
 - **Quorum rounds.** In a `PerProcess` regime, a share of the rounds (0, 5, 15 or 30 percent) takes one shard's quorum down by reboots: it reboots all but `needs - 1` of the machines of one set that are up, each with a kind drawn from the regime's weights (a graceful-only regime stays graceful). A reboot is a pause, not a loss, so the rule allows it while no copy holds unsynced writes. A crash the rule refuses keeps the page cache.
+- **Strikes during recovery.** In a `PerProcess` regime, a share of the process rounds (0, 10, 30 or 60 percent) strikes its victim again 0 to 500 ms after it restarts (plus up to 10 ms of polling), while it replays its state or joins its peers again: a crash during recovery is a classic source of bugs. The injector waits for the restart in steps of 10 ms, and the fault engine judges the second strike like any round, at the strongest kind the rule allows. The next interval starts after the strike, so on such seeds rounds come less often. The injector stops waiting when the victim leaves the run or stays down past the regime's longest grace and recovery (another injector holds it down).
 
 This is why the old dead-process budget is gone. A wiped process is dead only during its recovery delay. It then restarts, alive but empty, long before the system has rebuilt what it lost. A budget that counts dead processes lets two wipes a few seconds apart erase two of three replicas. A Paxos deployment with three matchmakers lost two of them that way, 6 s apart. The engine counts the empty copy as lost until the code adds that machine back in a `shard!` call (one that follows a call without it), so it chooses the second wipe elsewhere, or a crash.
 

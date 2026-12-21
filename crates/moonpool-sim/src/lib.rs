@@ -128,6 +128,7 @@
 //!     prob_wipe: 0.1,
 //!     recovery_delay_ms: None,
 //!     grace_period_ms: None,
+//!     interval_ms: None,
 //!     scope: AttritionScope::PerProcess,
 //! };
 //! let builder = SimulationBuilder::new()

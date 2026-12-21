@@ -18,7 +18,7 @@ The fix is counterintuitive. For each run, turn **off** a random subset of featu
 |---------|-----------------------------|
 | `Chaos::Network(Swarm)` | One coin each for clog, partition, bit flip, random close, connect failure, clock drift, buggified delay, pair latency and black hole. |
 | `Chaos::Storage(Swarm)` | One coin each for read and write corruption, crash damage, misdirected reads and writes, phantom writes, sync failure, disk stall, disk throttle, disk failure, short transfer, directory-entry loss, read EIO and write EIO. |
-| `Chaos::Attrition { mode: Swarm, .. }` | Six draws: every weight to 0 on half the seeds (the never-reboot regime), one mask per reboot kind, a recovery-delay range scaled to 50% to 200% of the configured one, and with `.cluster()` a failure scope among the populated ones. All three kinds masked off never reboots either. |
+| `Chaos::Attrition { mode: Swarm, .. }` | Seven draws: every weight to 0 on half the seeds (the never-reboot regime), one mask per reboot kind, a recovery-delay range scaled to 50% to 200% of the configured one, with `.cluster()` a failure scope among the populated ones, and an interval between rounds scaled to 25% to 200%. All three kinds masked off never reboots either. |
 | `Chaos::Outage { mode: Swarm, .. }` | Two draws: no outage on half the seeds, and no straggler on half the rest. |
 | `Chaos::Cpu(Swarm)` | The CPU model on for half the seeds, with per-seed costs. |
 | `Chaos::GrayFailure { mode: Swarm, .. }` | Each kind (CPU, disk, network) masked per seed. |
