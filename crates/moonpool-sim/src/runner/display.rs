@@ -401,6 +401,8 @@ pub(crate) fn write_report(w: &mut impl Write, report: &SimulationReport, color:
         write_exploration(w, exp, color);
     }
 
+    write_fault_census(w, report, color);
+
     // === Assertions ===
     if !report.assertion_details.is_empty() {
         write_assertions(w, &report.assertion_details, color);
@@ -579,6 +581,41 @@ fn write_exploration(w: &mut impl Write, exp: &ExplorationReport, color: bool) {
                 pairs.join(", ")
             );
         }
+    }
+}
+
+/// How often each fault kind struck over the root seeds, most frequent
+/// first, then the families that were on and never struck. Silent when no
+/// fault struck and no family was on.
+fn write_fault_census(w: &mut impl Write, report: &SimulationReport, color: bool) {
+    if report.fault_census.is_empty() && report.families_never_struck.is_empty() {
+        return;
+    }
+    section_header(
+        w,
+        &format!("Faults ({})", report.fault_census.len()),
+        color,
+        ansi::BOLD_CYAN,
+    );
+    let mut tallies: Vec<_> = report.fault_census.iter().collect();
+    tallies.sort_by(|a, b| b.1.total.cmp(&a.1.total).then(a.0.cmp(b.0)));
+    let width = tallies.iter().map(|(key, _)| key.len()).max().unwrap_or(0);
+    for (key, tally) in tallies {
+        let _ = writeln!(
+            w,
+            "  {key:<width$}  {} seeds  {} total",
+            fmt_num(tally.seeds),
+            fmt_num(tally.total)
+        );
+    }
+    for (family, seeds) in &report.families_never_struck {
+        let _ = writeln!(
+            w,
+            "  {}○{}  never struck: {family} (on in {} seeds)",
+            paint(ansi::YELLOW, color),
+            paint(ansi::RESET, color),
+            fmt_num(*seeds)
+        );
     }
 }
 

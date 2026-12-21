@@ -411,6 +411,17 @@ pub struct SimulationReport {
     /// a seed failed only by a second pass (the determinism replay, an
     /// exploration timeline) has none.
     pub failed_seeds: BTreeMap<u64, crate::runner::fault_summary::FailedSeedReport>,
+    /// How often each fault kind struck over the root seeds, by census key
+    /// (the fault's kind, with the sub-kind of a storage read or write
+    /// fault, such as `storage_write_fault(eio)`).
+    pub fault_census: BTreeMap<String, crate::runner::fault_census::FaultTally>,
+    /// The fault families (`network: x`, `storage: x`) that some root seed
+    /// had on and that never struck, each with the number of seeds that had
+    /// it on. A low-rate family can stay silent for a whole campaign: the
+    /// report flags it. Families that shape every message rather than strike
+    /// a moment ([`SHAPING_FAMILIES`](crate::runner::fault_census::SHAPING_FAMILIES))
+    /// are never listed.
+    pub families_never_struck: BTreeMap<String, u64>,
     /// Aggregated assertion results across all iterations
     pub assertion_results: BTreeMap<String, AssertionStats>,
     /// Always-type assertion violations (definite bugs).
@@ -645,6 +656,8 @@ mod tests {
             failure_causes: BTreeMap::new(),
             seed_violations: BTreeMap::new(),
             failed_seeds: BTreeMap::new(),
+            fault_census: BTreeMap::new(),
+            families_never_struck: BTreeMap::new(),
             assertion_results: BTreeMap::new(),
             assertion_violations: Vec::new(),
             dropped_assertion_allocations: 0,

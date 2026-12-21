@@ -47,6 +47,9 @@ pub(crate) struct StorageActions {
     pub(crate) scheduled: Vec<ScheduledStorageEvent>,
     pub(crate) canceled: Vec<OperationId>,
     pub(crate) faults: Vec<SimFaultEvent>,
+    /// Faults a harness asked for: a targeted `EIO`, a scripted disk
+    /// failure ([`crate::SimFaultRecord::scripted`]).
+    pub(crate) scripted_faults: Vec<SimFaultEvent>,
     pub(crate) wakes: WakeBatch,
 }
 
@@ -82,6 +85,17 @@ impl StorageActions {
         self.faults.push(event);
     }
 
+    /// Record a fault a harness asked for.
+    pub(super) fn scripted_fault(&mut self, event: SimFaultEvent) {
+        self.scripted_faults.push(event);
+    }
+
+    /// Mark every fault of these actions as asked for by a harness.
+    pub(crate) fn mark_scripted(&mut self) {
+        let faults = std::mem::take(&mut self.faults);
+        self.scripted_faults.extend(faults);
+    }
+
     pub(super) fn cancel(&mut self, operation_id: OperationId) {
         self.canceled.push(operation_id);
     }
@@ -91,6 +105,7 @@ impl StorageActions {
         self.scheduled.append(&mut other.scheduled);
         self.canceled.append(&mut other.canceled);
         self.faults.append(&mut other.faults);
+        self.scripted_faults.append(&mut other.scripted_faults);
         self.wakes.append(other.wakes);
     }
 }
@@ -1198,7 +1213,7 @@ impl StorageEngine {
     /// which would mean EOF rather than a short read.
     ///
     /// On an immune machine the draws are made and the transfer stays whole.
-    fn shorten_transfer(&self, owner_ip: IpAddr, len: usize, immune: bool) -> usize {
+    fn shorten_transfer(&mut self, owner_ip: IpAddr, len: usize, immune: bool) -> usize {
         let probability = self.state.config_for(owner_ip).short_transfer_probability;
         if probability <= 0.0 || len <= 1 || sim_random::<f64>() >= probability {
             return len;
@@ -1209,6 +1224,13 @@ impl StorageEngine {
             return len;
         }
         assert_reachable!("disk: transfer moved fewer bytes than requested");
+        self.state
+            .loose_faults
+            .push(SimFaultEvent::StorageShortTransfer {
+                ip: owner_ip.to_string(),
+                requested: len as u64,
+                moved: shortened as u64,
+            });
         shortened
     }
 
@@ -1695,6 +1717,10 @@ impl StorageEngine {
                 return;
             }
             assert_reachable!("disk: a dropped mutation never reached the device");
+            actions.fault(SimFaultEvent::StorageMutationDiscarded {
+                ip: pending.owner_ip.to_string(),
+                file_id: file_id.0,
+            });
         }
         if let Some(pending) = self.take_pending(operation_id) {
             if let Some(handle) = self.state.handles.get_mut(&pending.handle_id) {
@@ -2119,8 +2145,8 @@ impl StorageEngine {
 
     /// The stall and throttle episodes entered since the last call, for the
     /// world's fault timeline.
-    pub(crate) fn take_episode_faults(&mut self) -> Vec<SimFaultEvent> {
-        std::mem::take(&mut self.state.episode_faults)
+    pub(crate) fn take_loose_faults(&mut self) -> Vec<SimFaultEvent> {
+        std::mem::take(&mut self.state.loose_faults)
     }
 
     pub(super) fn update_disk_episode(
@@ -2170,7 +2196,7 @@ impl StorageEngine {
             let ip = owner_ip.to_string();
             let duration_ms = u64::try_from(episode.expires_at.saturating_sub(now).as_millis())
                 .unwrap_or(u64::MAX);
-            self.state.episode_faults.push(match episode.kind {
+            self.state.loose_faults.push(match episode.kind {
                 DiskEpisodeKind::Stall => SimFaultEvent::DiskStall { ip, duration_ms },
                 DiskEpisodeKind::Throttle => SimFaultEvent::DiskThrottle { ip, duration_ms },
             });

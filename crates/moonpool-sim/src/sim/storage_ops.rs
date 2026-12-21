@@ -25,6 +25,7 @@ pub(crate) fn apply_storage_actions(inner: &mut SimInner, actions: StorageAction
         scheduled,
         canceled,
         faults,
+        scripted_faults,
         mut wakes,
     } = actions;
     for scheduled in scheduled {
@@ -44,10 +45,13 @@ pub(crate) fn apply_storage_actions(inner: &mut SimInner, actions: StorageAction
             inner.scheduler.cancel(schedule_id);
         }
     }
-    for fault in inner.storage.take_episode_faults() {
+    for fault in faults {
         inner.record_fault(fault);
     }
-    for fault in faults {
+    for fault in scripted_faults {
+        inner.record_scripted_fault(fault);
+    }
+    for fault in inner.storage.take_loose_faults() {
         inner.record_fault(fault);
     }
     wakes
@@ -431,7 +435,11 @@ impl SimWorld {
     /// Panics if the simulation lock is poisoned by a prior task panic.
     #[instrument(skip(self))]
     pub fn fail_disk_for_process(&self, ip: IpAddr) {
-        self.storage_transition(|inner| ((), inner.storage.fail_disk(ip)));
+        self.storage_transition(|inner| {
+            let mut actions = inner.storage.fail_disk(ip);
+            actions.mark_scripted();
+            ((), actions)
+        });
     }
 
     /// Wipe all persistent storage for a specific process.

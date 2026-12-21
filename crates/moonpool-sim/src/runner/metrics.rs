@@ -29,6 +29,8 @@ pub(crate) struct MetricsCollector {
     /// The always-assertions each failing seed's own run violated.
     seed_violations: BTreeMap<u64, Vec<String>>,
     failed_seeds: BTreeMap<u64, crate::runner::fault_summary::FailedSeedReport>,
+    /// The faults of every root seed.
+    census: crate::runner::fault_census::CampaignCensus,
     /// The seed whose successful iteration is the last entry of
     /// `individual_metrics` and whose samples are not yet folded into
     /// `app_metrics`. A second pass over the seed
@@ -53,6 +55,7 @@ impl MetricsCollector {
             failure_causes: BTreeMap::new(),
             seed_violations: BTreeMap::new(),
             failed_seeds: BTreeMap::new(),
+            census: crate::runner::fault_census::CampaignCensus::default(),
             uncommitted_success: None,
         }
     }
@@ -155,6 +158,11 @@ impl MetricsCollector {
         self.failed_seeds.insert(seed, report);
     }
 
+    /// Fold one root seed's faults into the campaign census.
+    pub(crate) fn record_census(&mut self, seed: &crate::runner::fault_census::SeedCensus) {
+        self.census.add(seed);
+    }
+
     /// Add `seed` to the failing seeds with its cause; the first cause of a
     /// seed is kept.
     fn add_faulty_seed(&mut self, seed: u64, cause: String) {
@@ -220,6 +228,8 @@ impl MetricsCollector {
             failure_causes: self.failure_causes,
             seed_violations: self.seed_violations,
             failed_seeds: self.failed_seeds,
+            fault_census: self.census.tallies(),
+            families_never_struck: self.census.never_struck(),
             assertion_results: inputs.assertion_results,
             assertion_violations: inputs.assertion_violations,
             dropped_assertion_allocations: inputs.dropped_assertion_allocations,

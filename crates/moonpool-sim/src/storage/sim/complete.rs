@@ -22,8 +22,9 @@ use crate::{
 /// What the disk decided to do with one write.
 #[derive(Debug, Clone, Copy)]
 enum WriteLanding {
-    /// The device refused it.
-    Eio,
+    /// The device refused it; `scripted` when only a harness's target
+    /// refused it.
+    Eio { scripted: bool },
     /// It was acknowledged and the bytes never reached the disk.
     Phantom,
     /// It landed at this offset — the requested one, or another entirely.
@@ -67,18 +68,15 @@ impl StorageEngine {
         }
         let sectors = sector_range(pending.offset, len);
 
-        if self.read_meets_eio((pending.file_id, owner_ip, &path), &config, sectors.clone()) {
-            assert_reachable!("disk fault: read failed with EIO");
-            self.record(&path, StorageFaultKind::EioRead, Some(sectors));
-            actions.fault(SimFaultEvent::StorageReadFault {
-                ip: owner_ip.to_string(),
-                file_id: pending.file_id.0,
-            });
-            return Err(StorageError::Os {
-                file_id: pending.file_id,
-                code: crate::storage::error::EIO,
-                message: "read failed (simulated I/O error)".to_string(),
-            });
+        if let Some(scripted) =
+            self.read_meets_eio((pending.file_id, owner_ip, &path), &config, sectors.clone())
+        {
+            return Err(self.refuse_read_eio(
+                (owner_ip, pending.file_id),
+                (&path, sectors),
+                scripted,
+                actions,
+            ));
         }
 
         // Read-time latent corruption: the sector is damaged from now on, and
@@ -133,10 +131,17 @@ impl StorageEngine {
                 message: error.to_string(),
             })?;
 
-        if read_faulted || misdirected {
+        let read_kind = match (read_faulted, misdirected) {
+            (true, true) => Some("corruption+misdirected"),
+            (true, false) => Some("corruption"),
+            (false, true) => Some("misdirected"),
+            (false, false) => None,
+        };
+        if let Some(read_kind) = read_kind {
             actions.fault(SimFaultEvent::StorageReadFault {
                 ip: owner_ip.to_string(),
                 file_id: pending.file_id.0,
+                read_kind: read_kind.to_owned(),
             });
         }
         Ok(StorageCompletion::Read(data))
@@ -262,9 +267,14 @@ impl StorageEngine {
         );
         let mut fault_kind = None;
         match landing {
-            WriteLanding::Eio => {
+            WriteLanding::Eio { scripted } => {
                 let sectors = sector_range(offset, data.len());
-                return Err(self.refuse_eio((owner_ip, pending.file_id), &path, sectors, actions));
+                return Err(self.refuse_eio(
+                    (owner_ip, pending.file_id),
+                    (&path, sectors),
+                    scripted,
+                    actions,
+                ));
             }
             WriteLanding::Phantom => {
                 // Acknowledged, never applied: the bytes never reach the disk
@@ -308,7 +318,11 @@ impl StorageEngine {
                         StorageFaultKind::WriteCorruption,
                         Some(sector_range(landed_at, data.len())),
                     );
-                    fault_kind = Some("corruption");
+                    fault_kind = Some(if fault_kind == Some("misdirected") {
+                        "corruption+misdirected"
+                    } else {
+                        "corruption"
+                    });
                 }
             }
         }
@@ -394,7 +408,9 @@ impl StorageEngine {
             && owner.is_none_or(|owner| self.state.crash_error_allowed(owner));
         if targeted || random_eio {
             assert_reachable!("disk fault: write failed with EIO");
-            return WriteLanding::Eio;
+            return WriteLanding::Eio {
+                scripted: !random_eio,
+            };
         }
 
         let phantom_roll = sim_random::<f64>();
@@ -614,7 +630,10 @@ impl StorageEngine {
         (file_id, owner_ip, path): (FileId, IpAddr, &str),
         config: &StorageConfiguration,
         sectors: Range<u64>,
-    ) -> bool {
+    ) -> Option<bool> {
+        // Answers whether the read fails with EIO, and if so whether only a
+        // harness's target failed it (`Some(true)`).
+        //
         // EIO: a targeted injection or a latent sector error fires
         // unconditionally; the random family is rolled first, then gated by
         // the sector weight, so a weight of zero never shifts the stream.
@@ -690,23 +709,57 @@ impl StorageEngine {
         if latent && !targeted && !random_hit {
             assert_reachable!("disk fault: a latent sector error failed a read again");
         }
-        targeted || latent || random_hit
+        // Only a harness's target refused it: a scripted fault.
+        (targeted || latent || random_hit).then_some(targeted && !latent && !random_hit)
+    }
+
+    /// Fail a read with an `EIO`: a harness's target (`scripted`), a latent
+    /// sector error or the random family.
+    fn refuse_read_eio(
+        &mut self,
+        (owner_ip, file_id): (IpAddr, FileId),
+        (path, sectors): (&str, Range<u64>),
+        scripted: bool,
+        actions: &mut StorageActions,
+    ) -> StorageError {
+        assert_reachable!("disk fault: read failed with EIO");
+        self.record(path, StorageFaultKind::EioRead, Some(sectors));
+        let event = SimFaultEvent::StorageReadFault {
+            ip: owner_ip.to_string(),
+            file_id: file_id.0,
+            read_kind: "eio".to_owned(),
+        };
+        if scripted {
+            actions.scripted_fault(event);
+        } else {
+            actions.fault(event);
+        }
+        StorageError::Os {
+            file_id,
+            code: crate::storage::error::EIO,
+            message: "read failed (simulated I/O error)".to_string(),
+        }
     }
 
     /// Fail a write with an injected `EIO`: nothing landed.
     fn refuse_eio(
         &mut self,
         (owner_ip, file_id): (IpAddr, FileId),
-        path: &str,
-        sectors: Range<u64>,
+        (path, sectors): (&str, Range<u64>),
+        scripted: bool,
         actions: &mut StorageActions,
     ) -> StorageError {
         self.record(path, StorageFaultKind::EioWrite, Some(sectors));
-        actions.fault(SimFaultEvent::StorageWriteFault {
+        let event = SimFaultEvent::StorageWriteFault {
             ip: owner_ip.to_string(),
             file_id: file_id.0,
             write_kind: "eio".to_string(),
-        });
+        };
+        if scripted {
+            actions.scripted_fault(event);
+        } else {
+            actions.fault(event);
+        }
         StorageError::Os {
             file_id,
             code: crate::storage::error::EIO,

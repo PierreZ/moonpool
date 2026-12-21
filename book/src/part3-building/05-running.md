@@ -118,6 +118,18 @@ Both matter. A run that never violates an invariant but never reaches an error p
 
 The report says which seeds failed and why (`report.failure_causes`: the error of a workload's `run()` or `check()`, a panic, a stall guard, a settle timeout, each violated always-assertion by its message; `report.seed_violations` lists those messages for each seed), which assertion broke, and how rare it was. Under each failing seed it tells the seed's fault story (`report.failed_seeds`, one `FailedSeedReport` per seed): when the first always-assertion broke and its message (`first_violation`), the chaos regimes the seed ran under (`regimes`: attrition, outage, CPU, gray failure, clocks, pause, custom injectors, and the network and storage families after swarm), how many faults of each kind struck (`fault_counts`, or "Faults: none struck"), and the last eight faults at or before the violation (`last_faults`). A red seed then says at once whether a fault was near it, and which. An assertion written with a detail block also printed `[ASSERTION FAILED] kv: read matches the model (seed=7891) | key=k3 server=10.0.1.2` on stderr the moment it failed, which is why the workload chapter attached the key and the server. [Debugging a Failing Seed](./20-debugging.md) takes it from here: pin seed 7891 with `set_debug_seeds(vec![7891])` and `set_iterations(1)`, raise the trace level, read backwards from the first violation.
 
+A green campaign must also show that its faults fired. The **Faults** section counts, over the root seeds, how many seeds each fault kind struck in and how often (`report.fault_census`, a `FaultTally { seeds, total }` per kind), and flags each family that some seed had on and that never struck (`report.families_never_struck`). A fault the harness asked for (a `FaultContext` or `SimWorld` injection) is counted apart, as `scripted <kind>`: it is no strike of the random family.
+
+```text
+━━━ Faults (3) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  partition_created           98 seeds  412 total
+  storage_write_fault(eio)    41 seeds  57 total
+  random_close                12 seeds  12 total
+  ○  never struck: storage: phantom_write (on in 37 seeds)
+```
+
+A family that never struck is not a failure: a low rate and a short run can miss it. It is a sign that the campaign does not test what its configuration says, so raise the rate, the run length or the seed count until it strikes.
+
 ## Stop Conditions
 
 How long should a campaign run? Any fixed count is wrong: too small misses bugs, too large burns time. The right answer is to **stop on a signal, not a count**.

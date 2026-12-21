@@ -169,6 +169,10 @@ pub enum SimFaultEvent {
         ip: String,
         /// File identifier.
         file_id: u64,
+        /// What struck the read: "eio", "corruption", "misdirected", or
+        /// "corruption+misdirected". (Named `read_kind` to avoid colliding
+        /// with the timeline's variant-discriminator `kind` field.)
+        read_kind: String,
     },
     /// Write fault injected (phantom, misdirected, or corruption).
     StorageWriteFault {
@@ -176,7 +180,8 @@ pub enum SimFaultEvent {
         ip: String,
         /// File identifier.
         file_id: u64,
-        /// Kind of write fault: "phantom", "misdirected", "corruption",
+        /// Kind of write fault: "eio", "phantom", "misdirected", "corruption",
+        /// "corruption+misdirected",
         /// "full" (a growth refused with `ENOSPC`), or "writeback" (the
         /// background writeback after the write failed, fsyncgate).
         /// (Named `write_kind` to avoid colliding with the timeline's
@@ -243,6 +248,29 @@ pub enum SimFaultEvent {
     StorageWipe {
         /// IP of the wiped process.
         ip: String,
+    },
+    /// A read or write moved fewer bytes than it asked for.
+    StorageShortTransfer {
+        /// IP of the process owning the file.
+        ip: String,
+        /// The bytes the call asked for.
+        requested: u64,
+        /// The bytes it moved.
+        moved: u64,
+    },
+    /// A crash lost a directory entry that no directory sync covered.
+    StorageDirEntryLost {
+        /// IP of the process owning the directory.
+        ip: String,
+        /// The lost entry.
+        path: String,
+    },
+    /// A dropped write, sync or `set_len` future never reached the device.
+    StorageMutationDiscarded {
+        /// IP of the process owning the file.
+        ip: String,
+        /// File identifier.
+        file_id: u64,
     },
     /// A disk entered a stall episode: its operations wait until it ends.
     DiskStall {
@@ -328,6 +356,9 @@ impl SimFaultEvent {
             Self::StorageCrashSectors { .. } => "storage_crash_sectors",
             Self::StorageWipe { .. } => "storage_wipe",
             Self::ChaosFamilies { .. } => "chaos_families",
+            Self::StorageShortTransfer { .. } => "storage_short_transfer",
+            Self::StorageDirEntryLost { .. } => "storage_dir_entry_lost",
+            Self::StorageMutationDiscarded { .. } => "storage_mutation_discarded",
             Self::DiskStall { .. } => "disk_stall",
             Self::DiskThrottle { .. } => "disk_throttle",
             Self::ConnectFailed { .. } => "connect_failed",

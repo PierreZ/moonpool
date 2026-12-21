@@ -25,6 +25,21 @@ impl SimWorld {
         inner.apply_network(actions);
     }
 
+    /// [`network_transition`](Self::network_transition) for a scripted
+    /// injection: the faults it records are
+    /// [`scripted`](crate::SimFaultRecord::scripted).
+    fn scripted_network_transition(
+        &self,
+        transition: impl FnOnce(&mut SimInner, Duration) -> NetworkActions,
+    ) {
+        let mut inner = self.inner.write();
+        let now = inner.scheduler_now();
+        let actions = transition(&mut inner, now);
+        inner.scripting = true;
+        inner.apply_network(actions);
+        inner.scripting = false;
+    }
+
     /// [`network_transition`](Self::network_transition) for a transition that
     /// also releases waiters: they are woken after the lock is released.
     fn network_transition_waking(
@@ -484,7 +499,9 @@ impl SimWorld {
     /// connection's lifetime.
     #[instrument(level = "debug", skip(self))]
     pub fn black_hole_connection(&self, id: ConnectionId, hole_send: bool, hole_recv: bool) {
-        self.network_transition(|inner, _| inner.network.black_hole(id, hole_send, hole_recv));
+        self.scripted_network_transition(|inner, _| {
+            inner.network.black_hole(id, hole_send, hole_recv)
+        });
     }
 
     /// Returns whether `id`'s sends are black-holed.
@@ -514,13 +531,15 @@ impl SimWorld {
     /// Creates a directed pair partition.
     #[instrument(level = "debug", skip(self))]
     pub fn partition_pair(&self, from: IpAddr, to: IpAddr, duration: Duration) {
-        self.network_transition(|inner, now| inner.network.partition_pair(from, to, duration, now));
+        self.scripted_network_transition(|inner, now| {
+            inner.network.partition_pair(from, to, duration, now)
+        });
     }
 
     /// Blocks all sends from an IP.
     #[instrument(level = "debug", skip(self))]
     pub fn partition_send_from(&self, ip: IpAddr, duration: Duration) {
-        self.network_transition(|inner, now| {
+        self.scripted_network_transition(|inner, now| {
             inner.network.insert_send_partition(ip, duration, now)
         });
     }
@@ -528,7 +547,7 @@ impl SimWorld {
     /// Blocks all receives to an IP.
     #[instrument(level = "debug", skip(self))]
     pub fn partition_recv_to(&self, ip: IpAddr, duration: Duration) {
-        self.network_transition(|inner, now| {
+        self.scripted_network_transition(|inner, now| {
             inner.network.insert_recv_partition(ip, duration, now)
         });
     }

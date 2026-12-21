@@ -79,6 +79,9 @@ pub(crate) struct SimInner {
     pub(crate) events_processed: u64,
     pub(crate) last_processed_event: Option<Event>,
     pub(crate) pending_faults: Vec<SimFaultRecord>,
+    /// Set while a scripted injection runs: the faults it records are
+    /// [`scripted`](SimFaultRecord::scripted).
+    pub(crate) scripting: bool,
     buggified_delay_window: BuggifiedDelayWindow,
     /// Set once [`SimWorld::enter_recovery_mode`] has run. The simulator
     /// injects no new faults from that point on.
@@ -120,6 +123,7 @@ impl SimInner {
             events_processed: 0,
             last_processed_event: None,
             pending_faults: Vec::new(),
+            scripting: false,
             system_samples: BTreeMap::new(),
             buggified_delay_window: BuggifiedDelayWindow::Unbounded,
             recovery_mode: false,
@@ -180,7 +184,19 @@ impl SimInner {
 
     pub(crate) fn record_fault(&mut self, event: SimFaultEvent) {
         let time_ms = u64::try_from(self.now().as_millis()).unwrap_or(u64::MAX);
-        self.pending_faults.push(SimFaultRecord { time_ms, event });
+        let scripted = self.scripting;
+        self.pending_faults.push(SimFaultRecord {
+            time_ms,
+            event,
+            scripted,
+        });
+    }
+
+    /// Record a fault a harness asked for (see [`SimFaultRecord::scripted`]).
+    pub(crate) fn record_scripted_fault(&mut self, event: SimFaultEvent) {
+        let scripting = std::mem::replace(&mut self.scripting, true);
+        self.record_fault(event);
+        self.scripting = scripting;
     }
 
     /// Apply the network engine's effects. The engine runs on the
@@ -205,6 +221,9 @@ pub struct SimFaultRecord {
     pub time_ms: u64,
     /// Injected fault.
     pub event: SimFaultEvent,
+    /// A harness asked for it (a [`FaultContext`](crate::FaultContext) or
+    /// `SimWorld` injection), rather than a random fault family drawing it.
+    pub scripted: bool,
 }
 
 /// The simulated world: one scheduler, one clock, and the network and

@@ -1,6 +1,7 @@
-//! A failing seed's report names its first violation with the simulated
-//! time, the regimes it had on, a count per fault kind and the last faults
-//! before the violation (#698).
+//! What the report says about faults: a failing seed's story (its first
+//! violation with the simulated time, the regimes it had on, a count per
+//! fault kind and the last faults before the violation), and the campaign's
+//! census of the faults that struck and the families that never did.
 
 use std::time::Duration;
 
@@ -75,8 +76,12 @@ fn a_red_seed_report_names_its_first_violation_and_the_faults_before_it() {
     assert_eq!(first.message, "red report: the planted violation");
     assert_eq!(first.time_ms, 2000, "the violation's simulated time");
     assert_eq!(story.regimes, ["custom injectors x1"]);
-    // `partition` cuts both directions: two events per call.
-    assert_eq!(story.fault_counts.get("partition_created"), Some(&4));
+    // `partition` cuts both directions: two events per call, both asked
+    // for by the harness.
+    assert_eq!(
+        story.fault_counts.get("scripted partition_created"),
+        Some(&4)
+    );
     assert_eq!(
         story.last_faults.len(),
         2,
@@ -90,7 +95,7 @@ fn a_red_seed_report_names_its_first_violation_and_the_faults_before_it() {
     );
     let printed = report.to_string();
     assert!(printed.contains("First violation at 2.000s: red report: the planted violation"));
-    assert!(printed.contains("Faults: partition_created x4"));
+    assert!(printed.contains("Faults: scripted partition_created x4"));
 }
 
 #[test]
@@ -240,4 +245,119 @@ fn a_red_seed_report_names_its_regimes() {
         story.regimes
     );
     assert!(story.regimes[4].starts_with("storage: "));
+}
+
+/// Sleeps through the chaos window.
+struct Idler;
+
+#[async_trait]
+impl Workload for Idler {
+    fn name(&self) -> &'static str {
+        "idler"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        ctx.time()
+            .sleep(Duration::from_secs(3))
+            .await
+            .map_err(|error| sleep_failed(&error))?;
+        Ok(())
+    }
+}
+
+/// A green campaign counts the faults that struck, seed by seed, and flags
+/// a family that was on and never struck. A harness's own partitions are
+/// counted apart: they are no strike of the random partition family.
+#[test]
+fn a_green_campaign_counts_its_faults_and_flags_silent_families() {
+    let report = SimulationBuilder::new()
+        .workload(Idler)
+        .fault_factory(|| Box::new(Cutter))
+        .enable_chaos([moonpool_sim::Chaos::Network(
+            moonpool_sim::ChaosMode::Random,
+        )])
+        .chaos_duration(Duration::from_secs(3))
+        .set_iterations(3)
+        .set_debug_seeds(vec![11, 12, 13])
+        .run()
+        .expect("simulation configuration is valid");
+    assert!(!report.is_failure(), "{report}");
+    // The injector cuts both ways twice in every seed.
+    let cuts = report.fault_census["scripted partition_created"];
+    assert_eq!((cuts.seeds, cuts.total), (3, 12), "{cuts:?}");
+    // No traffic, so no random fault struck: the random families are
+    // flagged, partition included, and a family that only shapes messages
+    // is not.
+    for family in ["network: random_close", "network: partition"] {
+        assert!(
+            report.families_never_struck.contains_key(family),
+            "{family}: {:?}",
+            report.families_never_struck
+        );
+    }
+    assert!(
+        !report
+            .families_never_struck
+            .contains_key("network: clock_drift")
+    );
+    let text = report.to_string();
+    assert!(text.contains("scripted partition_created"), "{text}");
+    assert!(
+        text.contains("never struck: network: partition (on in 3 seeds)"),
+        "{text}"
+    );
+}
+
+/// The storage families that had no timeline entry now have one: a short
+/// transfer, a lost directory entry.
+#[test]
+fn short_transfers_and_lost_entries_reach_the_timeline() {
+    use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
+    use moonpool_sim::{SimWorld, StorageConfiguration};
+
+    let ip: std::net::IpAddr = "10.0.1.1".parse().expect("valid IP");
+    let mut sim = SimWorld::new_with_seed(6);
+    let mut storage = StorageConfiguration::fast_local();
+    storage.short_transfer_probability = 1.0;
+    storage.unsynced_dir_entry_loss_probability = 1.0;
+    sim.set_storage_config(storage);
+    let provider = sim.storage_provider(ip);
+    sim.block_on(6, async {
+        let file = provider
+            .open("short.bin", OpenOptions::new().write(true).create(true))
+            .await
+            .expect("open");
+        let moved = file.write_at(0, &[1_u8; 512]).await.expect("write");
+        assert!(moved < 512, "the transfer is short");
+    });
+    sim.simulate_crash_for_process(ip, true);
+    let seen = kinds(&sim);
+    assert!(seen.contains(&"storage_short_transfer"), "{seen:?}");
+    assert!(seen.contains(&"storage_dir_entry_lost"), "{seen:?}");
+}
+
+/// A dropped write that the disk discards whole leaves a timeline entry.
+#[test]
+fn a_discarded_dropped_write_reaches_the_timeline() {
+    use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
+    use moonpool_sim::{SimWorld, StorageConfiguration};
+
+    let ip: std::net::IpAddr = "10.0.1.1".parse().expect("valid IP");
+    let mut sim = SimWorld::new_with_seed(7);
+    let mut storage = StorageConfiguration::fast_local();
+    storage.dropped_mutation_discard_probability = 1.0;
+    sim.set_storage_config(storage);
+    let provider = sim.storage_provider(ip);
+    sim.block_on(7, async {
+        let file = provider
+            .open("drop.bin", OpenOptions::new().write(true).create(true))
+            .await
+            .expect("open");
+        let write = file.write_at(0, &[1_u8; 512]);
+        // Poll the write once, so it is in flight, then drop it.
+        let mut write = std::pin::pin!(write);
+        assert!(futures::poll!(write.as_mut()).is_pending());
+    });
+    let seen = kinds(&sim);
+    assert!(seen.contains(&"storage_mutation_discarded"), "{seen:?}");
 }

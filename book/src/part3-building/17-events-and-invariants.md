@@ -167,16 +167,26 @@ The `kind` values, with their fields:
 | | `process_force_kill` | `ip`, `cause` (`grace_period_expired`, `crash`, `crash_and_wipe`, `restart_in_place`) |
 | | `process_restart` | `ip` |
 | | `process_pause` | `ip`, `duration_ms` |
+| | `slowness_changed` | `ip`, `cpu`, `disk`, `network` |
 | Network | `partition_created`, `partition_healed` | `from`, `to` |
 | | `send_partition_created`, `send_partition_healed`, `recv_partition_created`, `recv_partition_healed` | `ip` |
 | | `interface_clogged` | `ip`, `direction` (`send`, `recv`, `both`), `duration_ms` |
 | | `random_close` | `connection_id` |
 | | `black_hole` | `connection_id`, `direction` (`send`, `recv`, `both`) |
 | | `bit_flip` | `connection_id`, `flip_count` |
-| Storage | `storage_read_fault`, `storage_sync_fault` | `ip`, `file_id` |
-| | `storage_write_fault` | `ip`, `file_id`, `write_kind` (`phantom`, `misdirected`, `corruption`) |
+| | `connect_failed` | `from`, `to`, `error` |
+| | `connect_hang` | `from`, `to` |
+| Storage | `storage_read_fault` | `ip`, `file_id`, `read_kind` (`eio`, `corruption`, `misdirected`, `corruption+misdirected`) |
+| | `storage_write_fault` | `ip`, `file_id`, `write_kind` (`eio`, `phantom`, `misdirected`, `corruption`, `corruption+misdirected`, `full`, `writeback`) |
+| | `storage_sync_fault` | `ip`, `file_id` |
+| | `storage_short_transfer` | `ip`, `requested`, `moved` |
+| | `storage_dir_entry_lost` | `ip`, `path` |
+| | `storage_mutation_discarded` | `ip`, `file_id` |
+| | `disk_stall`, `disk_throttle` | `ip`, `duration_ms` |
 | | `storage_disk_failure`, `storage_crash`, `storage_wipe` | `ip` |
 | | `storage_crash_sectors` | `ip`, `path`, `kept_old`, `kept_new`, `lost`, `latent`, `shorn`, `lost_synced` (sector indexes, comma separated), `clean`, `length_reverted` |
+
+A fault a harness asked for (a `FaultContext` or `SimWorld` injection: a partition, a black hole, a targeted `EIO`, a failed disk) carries `scripted = true`, so a reader tells it from a random family's strike.
 
 `storage_crash_sectors` follows each `storage_crash`, once per file that had unsynced writes. A clean crash keeps every unsynced write: it lists them all in `kept_new` and sets `clean`. It is read-only: it reports what the crash model decided for each sector and draws nothing, so it never changes a run. A recorder can draw a file as a row of sectors with it, and an invariant can tell "my unsynced write was lost" from "my synced write was lost".
 
