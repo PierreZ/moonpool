@@ -1060,7 +1060,9 @@ impl Call {
 }
 
 /// Poll `call` on `journal` at most `polls` times, the world stepping
-/// between two polls, then drop it. The outcome when it ended first.
+/// between two polls, then drop it. The outcome when it ended first. The
+/// world finishes every I/O the call issued before the drop: a drop with
+/// I/O in flight is a crash, which the crash loops cover.
 async fn drop_after(
     sim: &mut SimWorld,
     journal: J,
@@ -1109,18 +1111,47 @@ async fn old_pairs(sim: &mut SimWorld) -> J {
     journal
 }
 
+/// Read every entry of [`old_pairs`] through `journal`, and position 20:
+/// whole, or absent unless `twenty` says a commit of it ended.
+async fn assert_old_pairs(sim: &mut SimWorld, mut journal: J, at: &str, twenty: bool) -> J {
+    for position in 1..=12 {
+        let (version, len) = old_pairs_put(position);
+        let (back, read) = read(sim, journal, position).await;
+        journal = back;
+        assert_eq!(
+            read.ok(),
+            Some(payload(position, version, len)),
+            "{at}: position {position}"
+        );
+    }
+    let (journal, found) = read(sim, journal, 20).await;
+    match found {
+        Ok(bytes) => assert_eq!(bytes, payload(20, 1, 3000), "{at}"),
+        Err(ReadError::Empty { .. }) => {
+            assert!(!twenty, "{at}: a commit that ended lost its batch");
+        }
+        Err(error) => panic!("{at}: position 20: {error}"),
+    }
+    journal
+}
+
 /// Drop `call` after one poll, then two, and so on until it ends by
 /// itself. After each drop the kept journal either refuses the next call
-/// as poisoned or still matches its disk, and a reopen finds every entry
-/// of [`old_pairs`], and position 20 whole when a commit of it ended (not
-/// at all or whole when it was dropped). The reopened journal takes writes
-/// again. At least one drop point leaves the journal poisoned.
+/// as poisoned, or serves that call and still reads every entry. A reopen
+/// then reads every entry of [`old_pairs`], and position 20 whole when a
+/// commit of it ended (whole or absent when it was dropped), and takes
+/// writes again. A commit dropped midway always poisons. A scrub runs over
+/// a damaged header copy, so its drop points poison in two windows: the
+/// metainfo scrub and the header rewrite.
 async fn a_dropped_call_poisons_until_reopen(seed: u64, call: Call) {
-    let mut poisoned = 0;
+    let mut poisoned = Vec::new();
     for polls in 1.. {
         let at = format!("{call:?} dropped after {polls} polls");
         let mut sim = sim(seed);
         let journal = old_pairs(&mut sim).await;
+        if matches!(call, Call::Scrub) {
+            flip(&mut sim, format!("{DIR}/00000000000000000001.hint"), 40).await;
+        }
         let (mut journal, ended) = drop_after(&mut sim, journal, call, polls).await;
         if let Some(outcome) = &ended {
             assert_eq!(*outcome, Outcome::Done, "{at}");
@@ -1130,45 +1161,42 @@ async fn a_dropped_call_poisons_until_reopen(seed: u64, call: Call) {
             (journal, again)
         })
         .await;
+        let commit = matches!(call, Call::Commit);
         match &again {
-            Outcome::Poisoned => {
-                assert!(ended.is_none(), "{at}: poisoned after it ended");
-                poisoned += 1;
+            Outcome::Poisoned => assert!(ended.is_none(), "{at}: poisoned after it ended"),
+            Outcome::Done => {
+                assert!(
+                    !commit || ended.is_some(),
+                    "{at}: a dropped commit did not poison"
+                );
+                // Memory still follows the disk.
+                drop(assert_old_pairs(&mut sim, back, &at, commit).await);
             }
-            Outcome::Done => {}
             Outcome::Failed(error) => panic!("{at}: the next call failed: {error}"),
         }
-        drop(back);
-        let (mut journal, _) = reopen(&mut sim).await.expect("reopen after a drop");
-        for position in 1..=12 {
-            let (version, len) = old_pairs_put(position);
-            let (back, read) = read(&mut sim, journal, position).await;
-            journal = back;
-            assert_eq!(
-                read.ok(),
-                Some(payload(position, version, len)),
-                "{at}: position {position}"
-            );
+        if ended.is_none() {
+            poisoned.push(again == Outcome::Poisoned);
         }
-        let (back, twentieth) = read(&mut sim, journal, 20).await;
-        match twentieth {
-            Ok(bytes) => assert_eq!(bytes, payload(20, 1, 3000), "{at}"),
-            Err(ReadError::Empty { .. }) => assert!(
-                !matches!(call, Call::Commit) || again == Outcome::Poisoned,
-                "{at}: a commit that ended lost its batch"
-            ),
-            Err(error) => panic!("{at}: position 20: {error}"),
-        }
-        let journal = put(&mut sim, back, &[(21, 1, 100)]).await;
+        let (journal, _) = reopen(&mut sim).await.expect("reopen after a drop");
+        let twenty = commit && again == Outcome::Done;
+        let journal = assert_old_pairs(&mut sim, journal, &at, twenty).await;
+        let journal = put(&mut sim, journal, &[(21, 1, 100)]).await;
         let (_, last) = read(&mut sim, journal, 21).await;
         assert_eq!(last.ok(), Some(payload(21, 1, 100)), "{at}");
         if ended.is_some() {
             break;
         }
     }
+    // Windows of consecutive drop points that poison.
+    let windows = poisoned
+        .iter()
+        .zip(std::iter::once(&false).chain(&poisoned))
+        .filter(|(now, before)| **now && !**before)
+        .count();
+    let want = if matches!(call, Call::Scrub) { 2 } else { 1 };
     assert!(
-        poisoned > 0,
-        "no drop point of {call:?} left the journal poisoned"
+        windows >= want,
+        "{call:?}: {windows} poisoning windows, want {want}: {poisoned:?}"
     );
 }
 
