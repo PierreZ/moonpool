@@ -59,7 +59,8 @@ export const MORE = {
     ["reboot at a named moment", "macro_rules! hint", "crates/moonpool-buggify/src/lib.rs", "A crash at the moment that the code names as dangerous, for example between a write and its sync.", "A window of a few instructions that a random crash almost never hits."],
   ],
   time: [
-    ["clocks", "Clocks(ChaosMode)", "crates/moonpool-sim/src/runner/config.rs", "Each machine has its own clock, and it runs fast or slow.", "A lease or an order of events that trusts two clocks to agree."],
+    ["clocks", "Clocks(ChaosMode)", "crates/moonpool-sim/src/runner/config.rs", "Each machine has its own clock, and it runs fast or slow. Its wall clock is off by up to a second.", "A lease or an order of events that trusts two clocks to agree."],
+    ["wall clock step", "pub fn step_wall_clock", "crates/moonpool-sim/src/sim/clock.rs", "NTP or an operator sets a machine's clock forward or back.", "An expiry, lease or certificate check against UTC. Stamps that are assumed to only grow."],
     ["cpu time", "Cpu(ChaosMode)", "crates/moonpool-sim/src/runner/config.rs", "Work takes time on the one core of a machine.", "A busy loop that starves a heartbeat. A timeout that is correct only on an idle machine."],
     ["slow cpu", "pub cpu: bool", "crates/moonpool-sim/src/runner/gray_failure.rs", "A machine that is alive and slow: its CPU does less work.", "A slow node that no failure detector removes."],
     ["slow disk", "pub disk: bool", "crates/moonpool-sim/src/runner/gray_failure.rs", "A machine that is alive and slow: its disk answers late.", "A quorum that waits for its slowest disk."],

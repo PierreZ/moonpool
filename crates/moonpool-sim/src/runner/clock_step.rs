@@ -8,8 +8,10 @@
 //! `wall_clock()` then expires early, or lives on, or a later stamp is
 //! below an earlier one.
 //!
-//! The steps stop with the chaos window and are not undone: a machine whose
-//! clock was stepped keeps that clock, as after a real correction.
+//! Each step moves the machine's steps to a new target in
+//! `± MAX_STEPPED_MS`, so the skew stays bounded however long the window.
+//! The steps stop with the chaos window, and recovery mode steps each
+//! machine back to its offset.
 
 use std::net::IpAddr;
 use std::time::Duration;
@@ -17,15 +19,18 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use super::fault_injector::{FaultContext, FaultInjector};
-use crate::sim::{sim_random_bool, sim_random_range};
+use crate::sim::sim_random_range;
 use crate::{SimulationResult, assert_reachable};
 
 /// The wait between two steps, in milliseconds.
 const INTERVAL_MS: std::ops::Range<u64> = 2_000..20_000;
 
-/// The size of a step, in milliseconds: from more than NTP's 128 ms step
-/// threshold to a few seconds.
-const STEP_MS: std::ops::Range<i64> = 200..5_000;
+/// The bound of the sum of a machine's steps, in milliseconds, either way.
+const MAX_STEPPED_MS: i64 = 5_000;
+
+/// The smallest step, in milliseconds: more than NTP's 128 ms step
+/// threshold.
+const MIN_STEP_MS: i64 = 200;
 
 /// The built-in injector that steps wall clocks.
 pub(crate) struct ClockStepInjector;
@@ -55,14 +60,16 @@ impl FaultInjector for ClockStepInjector {
                 continue;
             }
             let ip = pool[sim_random_range(0..pool.len())];
-            let size = sim_random_range(STEP_MS);
-            let delta_ms = if sim_random_bool(0.5) {
+            let target = sim_random_range(-MAX_STEPPED_MS..MAX_STEPPED_MS + 1);
+            let delta_ms = target - ctx.wall_clock_steps_ms(ip);
+            if delta_ms.abs() < MIN_STEP_MS {
+                continue;
+            }
+            if delta_ms > 0 {
                 assert_reachable!("clocks: a wall clock stepped forward");
-                size
             } else {
                 assert_reachable!("clocks: a wall clock stepped back");
-                -size
-            };
+            }
             tracing::info!(%ip, delta_ms, "clock_step: wall clock stepped");
             ctx.step_wall_clock(ip, delta_ms);
         }

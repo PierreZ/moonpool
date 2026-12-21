@@ -387,6 +387,13 @@ impl FaultContext {
         self.sim.step_wall_clock(ip, delta_ms);
     }
 
+    /// The sum of the wall-clock steps of the machine at `ip`, in
+    /// milliseconds (see [`SimWorld::wall_clock_steps_ms`]).
+    #[must_use]
+    pub fn wall_clock_steps_ms(&self, ip: std::net::IpAddr) -> i64 {
+        self.sim.wall_clock_steps_ms(ip)
+    }
+
     /// Whether the process at `ip` is paused now.
     #[must_use]
     pub fn is_paused(&self, ip: std::net::IpAddr) -> bool {

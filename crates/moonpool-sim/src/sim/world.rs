@@ -889,6 +889,8 @@ impl SimWorld {
         let now = inner.now();
         let actions = inner.network.heal_all_partitions(now);
         inner.apply_network(actions);
+        // A stepped wall clock is corrected, as NTP would.
+        inner.correct_wall_clocks();
         // A pause is chaos too: every paused process runs again.
         let resumed = inner.cpu_resume_all();
         drop(inner);

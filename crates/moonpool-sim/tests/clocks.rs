@@ -230,9 +230,8 @@ fn each_machine_has_its_wall_clock_and_a_step_moves_only_that_clock() {
     assert_eq!(steps, vec![(first.to_string(), -3_000)]);
 }
 
-const LAST_WALL: &str = "clock:last_wall";
-
-/// Stamps its wall clock every 100 ms, and notes a stamp below the last one.
+/// Stamps its wall clock every 100 ms, and notes a stamp below its own
+/// last one. Its `now()` never goes back.
 struct StampingProcess;
 
 #[async_trait]
@@ -242,12 +241,14 @@ impl Process for StampingProcess {
     }
 
     async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        let mut last: Option<(Duration, Duration)> = None;
         while !ctx.shutdown().is_cancelled() {
-            let wall = ctx.time().wall_clock();
-            if let Some(last) = ctx.state().get::<Duration>(LAST_WALL) {
-                moonpool_sim::assert_sometimes!(wall < last, "a wall-clock stamp went back");
+            let (wall, now) = (ctx.time().wall_clock(), ctx.time().now());
+            if let Some((last_wall, last_now)) = last {
+                moonpool_sim::assert_sometimes!(wall < last_wall, "a wall-clock stamp went back");
+                assert_always!(now >= last_now, "now() never goes back across a step");
             }
-            ctx.state().publish(LAST_WALL, wall);
+            last = Some((wall, now));
             if ctx.time().sleep(Duration::from_millis(100)).await.is_err() {
                 break;
             }
@@ -256,20 +257,41 @@ impl Process for StampingProcess {
     }
 }
 
-/// Waits out the chaos window.
-struct Waiter;
+const CHAOS: Duration = Duration::from_secs(60);
+
+/// Waits out the chaos window, then checks the steps: each machine's sum
+/// bounded, and after the window only the corrections that bring every
+/// machine back to its offset.
+struct StepJudge;
 
 #[async_trait]
-impl Workload for Waiter {
+impl Workload for StepJudge {
     fn name(&self) -> &'static str {
-        "waiter"
+        "step_judge"
     }
 
     async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
         ctx.time()
-            .sleep(Duration::from_secs(70))
+            .sleep(CHAOS + Duration::from_secs(10))
             .await
-            .map_err(sleep_error)
+            .map_err(sleep_error)?;
+        let mut sums: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+        for record in ctx.faults().records() {
+            if let SimFaultEvent::WallClockStep { ip, delta_ms } = record.event {
+                let chaos_ms = u64::try_from(CHAOS.as_millis()).unwrap_or(u64::MAX);
+                let sum = sums.entry(ip).or_insert(0);
+                *sum += delta_ms;
+                assert_always!(sum.abs() <= 5_000, "a machine's steps stay within 5 s");
+                if record.time_ms > chaos_ms {
+                    assert_always!(*sum == 0, "a step after the chaos window only corrects");
+                }
+            }
+        }
+        assert_always!(
+            sums.values().all(|sum| *sum == 0),
+            "recovery steps every machine back to its offset"
+        );
+        Ok(())
     }
 }
 
@@ -277,14 +299,19 @@ impl Workload for Waiter {
 fn the_clock_model_steps_wall_clocks_during_the_chaos_window() {
     let report = SimulationBuilder::new()
         .processes(2, || Box::new(StampingProcess))
-        .workload_factory(|| Box::new(Waiter))
+        .workload_factory(|| Box::new(StepJudge))
         .enable_chaos([Chaos::Clocks(ChaosMode::Random)])
-        .chaos_duration(Duration::from_secs(60))
+        .chaos_duration(CHAOS)
         .set_iterations(4)
         .set_debug_seeds(vec![1, 2, 3, 4])
         .run()
         .expect("simulation configuration is valid");
     assert_eq!(report.failed_runs, 0, "{report:?}");
+    assert!(
+        report.assertion_violations.is_empty(),
+        "{:?}",
+        report.assertion_violations
+    );
     assert!(report.reached("clocks: a wall clock stepped forward"));
     assert!(report.reached("clocks: a wall clock stepped back"));
     assert!(report.reached("a wall-clock stamp went back"));

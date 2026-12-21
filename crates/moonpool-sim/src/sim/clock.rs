@@ -25,7 +25,11 @@
 //! with world time. Under the model each machine adds its own offset in
 //! `± max_wall_offset`, and [`SimWorld::step_wall_clock`] steps it forward
 //! or back (a fault event; the runner's clock-step injector does it during
-//! the chaos window). Steps survive a reboot: they are the machine's.
+//! the chaos window). Steps survive a reboot: they are the machine's. The
+//! wall clock runs at world rate, not at the machine's rate: NTP
+//! disciplines it. [`SimWorld::enter_recovery_mode`] steps each stepped
+//! machine back to its offset, as NTP would correct it, so the quiet tail
+//! runs with bounded skew.
 //!
 //! The epochs and rates come from a hash of the model's `salt`, the address
 //! and the boot number. They make no draw from the simulation stream, so the
@@ -245,7 +249,9 @@ impl SimWorld {
     /// `moonpool_sim::sim::clock`): [`WALL_EPOCH`] plus world time, plus
     /// the machine's offset under the model and the steps it took. `None`
     /// reads the world's wall clock (a workload). Never below the epoch of
-    /// 1970.
+    /// 1970. Under the CPU model a process reads its own local time here,
+    /// which can be ahead of what another caller reads for the same
+    /// machine at the same moment.
     #[must_use]
     pub fn wall_clock(&self, ip: Option<IpAddr>) -> Duration {
         let inner = self.inner.read();
@@ -265,7 +271,9 @@ impl SimWorld {
     /// Step the wall clock of the machine at `ip` by `delta_ms`, forward
     /// (positive) or back: NTP or an operator set the clock. Its monotonic
     /// clocks (`now()`, `timer()`) do not move. Recorded as a
-    /// [`WallClockStep`](crate::SimFaultEvent::WallClockStep) fault.
+    /// [`WallClockStep`](crate::SimFaultEvent::WallClockStep) fault. It
+    /// applies with the clock model off too, and in recovery mode: a
+    /// harness that steps asks for it.
     pub fn step_wall_clock(&self, ip: IpAddr, delta_ms: i64) {
         let mut inner = self.inner.write();
         let step = inner.clocks.wall_steps.entry(ip).or_insert(0);
@@ -274,6 +282,39 @@ impl SimWorld {
             ip: ip.to_string(),
             delta_ms,
         });
+    }
+
+    /// The sum of the wall-clock steps of the machine at `ip`, in
+    /// milliseconds (rounded toward zero).
+    #[must_use]
+    pub fn wall_clock_steps_ms(&self, ip: IpAddr) -> i64 {
+        let nanos = self
+            .inner
+            .read()
+            .clocks
+            .wall_steps
+            .get(&ip)
+            .copied()
+            .unwrap_or(0);
+        i64::try_from(nanos / 1_000_000).unwrap_or(0)
+    }
+}
+
+impl super::world::SimInner {
+    /// Step every stepped machine back to its offset, as NTP corrects a
+    /// clock once it is reachable again; each correction is a
+    /// [`WallClockStep`](crate::SimFaultEvent::WallClockStep).
+    pub(crate) fn correct_wall_clocks(&mut self) {
+        let stepped: Vec<(IpAddr, i128)> = std::mem::take(&mut self.clocks.wall_steps)
+            .into_iter()
+            .filter(|(_, nanos)| *nanos != 0)
+            .collect();
+        for (ip, nanos) in stepped {
+            self.record_fault(crate::SimFaultEvent::WallClockStep {
+                ip: ip.to_string(),
+                delta_ms: i64::try_from(-nanos / 1_000_000).unwrap_or(0),
+            });
+        }
     }
 }
 

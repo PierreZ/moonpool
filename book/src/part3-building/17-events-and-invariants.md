@@ -168,6 +168,7 @@ The `kind` values, with their fields:
 | | `process_restart` | `ip` |
 | | `process_exit` | `ip`: the process's `run` returned (or panicked) by itself; not a fault |
 | | `process_pause` | `ip`, `duration_ms` |
+| | `wall_clock_step` | `ip`, `delta_ms` (signed) |
 | | `slowness_changed` | `ip`, `cpu`, `disk`, `network` |
 | Network | `partition_created`, `partition_healed` | `from`, `to` |
 | | `send_partition_created`, `send_partition_healed`, `recv_partition_created`, `recv_partition_healed` | `ip` |
