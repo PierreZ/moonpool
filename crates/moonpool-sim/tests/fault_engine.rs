@@ -787,7 +787,7 @@ impl Program {
             .engine
             .below_rule()
             .into_iter()
-            .map(|(shard, next, ..)| (si(&shard), next))
+            .map(|(shard, set, ..)| (si(&shard), set > 0))
             .collect();
         assert_eq!(
             below,

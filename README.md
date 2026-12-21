@@ -233,8 +233,10 @@ and under the simulator in its own `#[test]`.
   allows.
 - `shard!(name, keep = Keep::Majority, members = a)` names the machines
   that hold a whole copy of a piece of data and what it must keep;
-  `members = a, next = b` declares a move, and `gone` removes it. The last
-  call wins. Inert outside a simulation.
+  `members = a, next = b` declares a move, `sets = [a, b, c]` any number
+  of sets, and `gone` removes it. The last call wins, unless its `epoch`
+  is below the highest the shard saw. `run::with` keeps the code's own
+  memory for one run. Inert outside a simulation.
 - `buggify!`, `buggify_with_prob!`, `buggify_fault_with_prob!`,
   `buggify_pick!` and `buggify_range!`: two-phase activation, once per run
   and then per call. `buggify_knob!` (in `moonpool-sim`) for tunables.

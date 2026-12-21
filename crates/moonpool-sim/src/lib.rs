@@ -433,7 +433,7 @@ pub use moonpool_core::metrics::{
 // working and share the same state as direct moonpool-buggify users.
 pub use moonpool_buggify::{
     buggify, buggify_fault_with_prob, buggify_named, buggify_pick, buggify_range,
-    buggify_with_prob, cpu_charge, hint, record, set_activation, shard,
+    buggify_with_prob, cpu_charge, hint, record, run, set_activation, shard,
 };
 
 // Chaos module re-exports

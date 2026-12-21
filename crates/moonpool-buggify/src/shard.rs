@@ -11,6 +11,8 @@
 //! shard!("journal/orders", keep = Majority, members = a); // the rule once
 //! shard!("journal/orders", members = a, next = b); // a move: both sets hold
 //! shard!("journal/orders", members = b); // the move is done
+//! shard!("journal/orders", sets = [&a, &b]); // the same as members = a, next = b
+//! shard!("journal/orders", members = a, epoch = 3u64); // a leader of epoch 3
 //! shard!("journal/orders", gone); // the shard is gone
 //! // A store that repairs no damage while it runs: a damaged record loses
 //! // the copy.
@@ -24,7 +26,16 @@
 //! 1. **Each call is the whole truth for that name.** A new call overwrites
 //!    the last one, from any caller. Call `shard!` from the place that
 //!    decides the members, so that a late call does not bring back an old
-//!    set.
+//!    set. When several callers may declare one shard (a leader and the
+//!    leader that deposed it), each call gives an `epoch`, such as the
+//!    caller's ballot: the simulator drops a call whose epoch is below the
+//!    highest epoch the shard saw, also after the shard is gone. A call of
+//!    the same epoch overwrites, and a call with no epoch always does.
+//!    Epochs must only grow over the whole life of a name in a run: a new
+//!    owner whose counter starts again sees every call dropped, so give a
+//!    new incarnation a new name. `epoch` takes a `u8`, `u16`, `u32`,
+//!    `u64` or `u128`: a bare literal needs a suffix (`7u64`), and a
+//!    `usize` a cast.
 //! 2. **The shard remembers its rule.** `keep` is given once; a later call
 //!    without it keeps the rule, and a call with it changes the rule. The
 //!    first call for a name must give `keep`: a call without it is an error
@@ -45,7 +56,15 @@
 //!    and it is a loss for good.
 //!
 //! With `next`, the shard is moving: until a later call without `next`,
-//! the set `members` and the set `next` must both keep their copies.
+//! the set `members` and the set `next` must both keep their copies. With
+//! `sets`, every set of the list must keep its copies, as during a move
+//! (Matchmaker Paxos keeps each older configuration until it is retired).
+//! `members = a, next = b` is `sets = [a, b]`; a shard with more than one
+//! set is moving.
+//!
+//! Code that needs a memory across its calls (the highest leader seen, the
+//! configurations still in force) keeps it in the [`run`](crate::run)
+//! store, which lives for one run.
 //!
 //! Like [`hint!`](crate::hint!), a declaration is **inert** outside a
 //! simulation: no sink is installed, the arguments are not evaluated, and
@@ -183,11 +202,11 @@ pub struct Declaration {
     pub name: String,
     /// The rule, when the call gives one.
     pub keep: Option<Keep>,
-    /// The machines that hold a whole copy, or `None` for a shard that is
-    /// gone.
-    pub members: Option<Vec<Replica>>,
-    /// The machines a move goes to, if the shard is moving.
-    pub next: Option<Vec<Replica>>,
+    /// The sets of machines that hold a whole copy, or `None` for a shard
+    /// that is gone. The first set is the current members; each set must
+    /// keep the copies its rule needs. More than one set: the shard is
+    /// moving. Never empty: a call with no set holds one empty set.
+    pub sets: Option<Vec<Vec<Replica>>>,
     /// The call site, `file:line`.
     pub site: &'static str,
     /// Whether the code repairs damage in a copy while it runs, when the
@@ -196,6 +215,9 @@ pub struct Declaration {
     /// The shard remembers it; a shard repairs damage until a call says
     /// otherwise.
     pub repairs: Option<bool>,
+    /// The caller's epoch, when the call gives one: the simulator drops a
+    /// call below the highest epoch the shard saw.
+    pub epoch: Option<u128>,
 }
 
 /// The simulator's side of the shards, installed per thread for a run.
@@ -228,6 +250,19 @@ pub fn is_active() -> bool {
 /// The replicas of a `members` or `next` argument.
 pub fn replicas<R: Into<Replica>>(members: impl IntoIterator<Item = R>) -> Vec<Replica> {
     members.into_iter().map(Into::into).collect()
+}
+
+/// The sets of a `sets` argument. An empty list gives one empty set.
+pub fn replica_sets<S, R>(sets: impl IntoIterator<Item = S>) -> Vec<Vec<Replica>>
+where
+    S: IntoIterator<Item = R>,
+    R: Into<Replica>,
+{
+    let mut out: Vec<Vec<Replica>> = sets.into_iter().map(replicas).collect();
+    if out.is_empty() {
+        out.push(Vec::new());
+    }
+    out
 }
 
 /// Send one declaration to the sink. Use [`shard!`](crate::shard!), which
@@ -276,17 +311,37 @@ mod tests {
         crate::shard!(String::from("s"), members = &b,);
         crate::shard!("s", keep = Keep::AllBut(1), members = a, next = &b);
         crate::shard!("s", gone);
+        crate::shard!("s", sets = [&a[..], &a[1..], &a[2..]], epoch = 4u32);
+        crate::shard!(
+            "s",
+            keep = Keep::All,
+            sets = Vec::<Vec<&str>>::new(),
+            repairs = false
+        );
+        crate::shard!("s", members = a, repairs = false, epoch = 9u64);
+        crate::shard!("s", gone, epoch = 10u64);
         clear_sink();
         let seen = seen.borrow();
-        assert_eq!(seen.len(), 5);
+        assert_eq!(seen.len(), 9);
         assert_eq!(seen[0].keep, Some(Keep::Majority));
-        assert_eq!(seen[0].members, Some(replicas(a)));
+        assert_eq!(seen[0].sets, Some(vec![replicas(a)]));
         assert_eq!(seen[1].keep, None);
-        assert_eq!(seen[1].next, Some(replicas(&b)));
-        assert_eq!(seen[2].members, Some(replicas(&b)));
-        assert_eq!(seen[2].next, None);
+        assert_eq!(seen[1].sets, Some(vec![replicas(a), replicas(&b)]));
+        assert_eq!(seen[2].sets, Some(vec![replicas(&b)]));
         assert_eq!(seen[3].keep, Some(Keep::AllBut(1)));
-        assert_eq!(seen[4].members, None);
+        assert_eq!(seen[4].sets, None);
+        assert_eq!(seen[4].epoch, None);
+        assert_eq!(seen[5].sets.as_ref().map(Vec::len), Some(3));
+        assert_eq!(seen[5].epoch, Some(4));
+        assert_eq!(
+            seen[6].sets,
+            Some(vec![Vec::new()]),
+            "no set is one empty set"
+        );
+        assert_eq!(seen[6].repairs, Some(false));
+        assert_eq!(seen[7].epoch, Some(9));
+        assert_eq!(seen[7].repairs, Some(false));
+        assert_eq!((seen[8].sets.as_ref(), seen[8].epoch), (None, Some(10)));
         assert!(seen[0].site.contains("shard.rs"));
         assert_ne!(seen[0].site, seen[1].site, "the call site is recorded");
     }

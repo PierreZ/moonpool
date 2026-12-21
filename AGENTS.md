@@ -120,9 +120,11 @@ crates/
 │                            RNG per run and re-exports the macros. buggify_knob! stays in sim.
 │                            hint!("moment"): the code names a moment, the sim's HintSink decides
 │                            (reboot under the seed's attrition regime, process = task owner).
-│                            shard!(name, keep = Keep::Majority, members = a[, next = b]): the
-│                            code declares its copies; the sim's fault engine keeps each fault
-│                            within what every shard must keep. record!(shard, id, [(path,
+│                            shard!(name, keep = Keep::Majority, members = a[, next = b] |
+│                            sets = [a, b, ..][, epoch = e]): the code declares its copies; the
+│                            sim's fault engine keeps each fault within what every set must
+│                            keep, and drops a call below the shard's highest epoch.
+│                            run::with: the code's own memory for one run. record!(shard, id, [(path,
 │                            bytes)]): the next writes hold that record, so damage costs one
 │                            record, not the whole copy.
 ├── moonpool-tla/          - Model-based trace checking (pure std, ZERO deps, wasm-able): a run's

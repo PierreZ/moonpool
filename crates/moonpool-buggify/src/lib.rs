@@ -109,6 +109,7 @@
 //! 2. It enables buggify for a run with [`buggify_init`], which also clears
 //!    every activation decision.
 //! 3. It installs the [`hint::Sink`] and, with a CPU model, the [`cpu::Sink`].
+//!    [`buggify_init`] and [`buggify_reset`] also clear the [`run`] state.
 //! 4. It calls [`buggify_enter_recovery`] when the chaos window closes.
 //! 5. It disables buggify again with [`buggify_reset`].
 //!
@@ -127,6 +128,7 @@
 pub mod cpu;
 pub mod hint;
 pub mod record;
+pub mod run;
 pub mod shard;
 
 pub use cpu::cpu_charge;
@@ -196,6 +198,7 @@ pub fn buggify_init(activation_prob: f64) {
         state.active_locations.clear();
         state.activation_prob = activation_prob;
     });
+    run::clear();
 }
 
 /// Reset/disable buggify.
@@ -210,6 +213,7 @@ pub fn buggify_reset() {
         state.active_locations.clear();
         state.activation_prob = 0.0;
     });
+    run::clear();
 }
 
 /// Enter the run's recovery tail: from now until the next
@@ -403,65 +407,76 @@ macro_rules! hint {
 ///
 /// let a = ["10.0.1.1", "10.0.1.2", "10.0.1.3"];
 /// let b = ["10.0.1.2", "10.0.1.3", "10.0.1.4"];
+/// let c = ["10.0.1.3", "10.0.1.4", "10.0.1.5"];
 /// shard!("journal/orders", keep = Keep::Majority, members = a); // the rule once
 /// shard!("journal/orders", members = a, next = b); // a move: both sets hold
 /// shard!("journal/orders", members = b); // the move is done
+/// shard!("journal/orders", sets = [a, b, c]); // three sets hold
+/// shard!("journal/orders", members = c, epoch = 7u64); // a call of epoch 7
 /// shard!("journal/orders", gone); // the shard is gone
 /// ```
 ///
-/// Each call overwrites the last one for that name. `members` and `next`
-/// take any list of addresses (`&str`, `String`, `IpAddr`, `SocketAddr`,
-/// [`Replica`](shard::Replica)). Outside a simulation the arguments are not
-/// evaluated.
+/// Each call overwrites the last one for that name, unless it gives an
+/// `epoch` below the highest epoch the shard saw: the simulator drops such
+/// a call. `members` and `next` take any list of addresses (`&str`,
+/// `String`, `IpAddr`, `SocketAddr`, [`Replica`](shard::Replica)); `sets`
+/// takes a list of such lists. `epoch` takes any value that converts into
+/// a `u128` (`u8` to `u128`: a literal needs a suffix, a `usize` a cast),
+/// and must only grow over the life of the name in a run. The arguments come in this order: `keep`, then `members`
+/// (with `next`) or `sets`, then `repairs`, then `epoch`. Outside a
+/// simulation the arguments are not evaluated.
 #[macro_export]
 macro_rules! shard {
-    ($name:expr, gone $(,)?) => {
+    ($name:expr, gone $(, epoch = $epoch:expr)? $(,)?) => {
         if $crate::shard::is_active() {
             $crate::shard::declare_at($crate::shard::Declaration {
                 name: ::std::string::ToString::to_string(&$name),
                 keep: None,
-                members: None,
-                next: None,
+                sets: None,
                 site: concat!(file!(), ":", line!()),
                 repairs: None,
+                epoch: $crate::shard!(@epoch $($epoch)?),
             });
         }
     };
-    ($name:expr, keep = $keep:expr, members = $members:expr $(, next = $next:expr)? $(, repairs = $repairs:expr)? $(,)?) => {
+    ($name:expr, $(keep = $keep:expr,)? members = $members:expr $(, next = $next:expr)? $(, repairs = $repairs:expr)? $(, epoch = $epoch:expr)? $(,)?) => {
         if $crate::shard::is_active() {
             $crate::shard::declare_at($crate::shard::Declaration {
                 name: ::std::string::ToString::to_string(&$name),
-                keep: Some($keep),
-                members: Some($crate::shard::replicas($members)),
-                next: $crate::shard!(@next $($next)?),
+                keep: $crate::shard!(@some $($keep)?),
+                sets: Some(::std::vec![
+                    $crate::shard::replicas($members)
+                    $(, $crate::shard::replicas($next))?
+                ]),
                 site: concat!(file!(), ":", line!()),
-                repairs: $crate::shard!(@repairs $($repairs)?),
+                repairs: $crate::shard!(@some $($repairs)?),
+                epoch: $crate::shard!(@epoch $($epoch)?),
             });
         }
     };
-    ($name:expr, members = $members:expr $(, next = $next:expr)? $(, repairs = $repairs:expr)? $(,)?) => {
+    ($name:expr, $(keep = $keep:expr,)? sets = $sets:expr $(, repairs = $repairs:expr)? $(, epoch = $epoch:expr)? $(,)?) => {
         if $crate::shard::is_active() {
             $crate::shard::declare_at($crate::shard::Declaration {
                 name: ::std::string::ToString::to_string(&$name),
-                keep: None,
-                members: Some($crate::shard::replicas($members)),
-                next: $crate::shard!(@next $($next)?),
+                keep: $crate::shard!(@some $($keep)?),
+                sets: Some($crate::shard::replica_sets($sets)),
                 site: concat!(file!(), ":", line!()),
-                repairs: $crate::shard!(@repairs $($repairs)?),
+                repairs: $crate::shard!(@some $($repairs)?),
+                epoch: $crate::shard!(@epoch $($epoch)?),
             });
         }
     };
-    (@next) => {
+    (@some) => {
         None
     };
-    (@next $next:expr) => {
-        Some($crate::shard::replicas($next))
+    (@some $value:expr) => {
+        Some($value)
     };
-    (@repairs) => {
+    (@epoch) => {
         None
     };
-    (@repairs $repairs:expr) => {
-        Some($repairs)
+    (@epoch $epoch:expr) => {
+        Some(::core::convert::Into::<u128>::into($epoch))
     };
 }
 

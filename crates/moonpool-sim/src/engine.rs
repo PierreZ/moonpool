@@ -10,8 +10,9 @@
 //!
 //! A **machine** is one simulated process, named by its IP. A **shard** is a
 //! named piece of data that a set of machines holds, with one [`Keep`] rule:
-//! the copies it must keep. During a move a shard has two sets, `members`
-//! and `next`, and both must keep their copies.
+//! the copies it must keep. During a move a shard has more than one set
+//! (`members` and `next`, or any list of sets), and each must keep its
+//! copies.
 //!
 //! A **copy** is what one machine holds for one shard. A copy is lost when:
 //!
@@ -156,8 +157,9 @@ pub enum Refusal {
         fault: Fault,
         /// The shard whose rule would break.
         shard: String,
-        /// Whether the set that would break is the `next` set of a move.
-        next: bool,
+        /// The set that would break: 0 for the members, 1 for the `next`
+        /// set of a move, and so on in the order of the declaration.
+        set: usize,
         /// The clean copies the set would keep.
         keeps: usize,
         /// The members of the set.
@@ -181,19 +183,31 @@ impl fmt::Display for Refusal {
             Self::Rule {
                 fault,
                 shard,
-                next,
+                set,
                 keeps,
                 of,
                 needs,
             } => {
                 let copies = if *keeps == 1 { "copy" } else { "copies" };
-                let set = if *next { " in its next set" } else { "" };
+                let set = set_label(*set);
                 write!(
                     f,
                     "{fault} refused: shard `{shard}` would keep {keeps} clean {copies} of {of}{set} and needs {needs}"
                 )
             }
         }
+    }
+}
+
+/// How a message names the set `index` of a shard, after the count of its
+/// copies: nothing for the members, " in its next set" for the second set,
+/// " in its set N" after it.
+#[must_use]
+pub fn set_label(index: usize) -> String {
+    match index {
+        0 => String::new(),
+        1 => " in its next set".to_string(),
+        n => format!(" in its set {n}"),
     }
 }
 
@@ -306,8 +320,9 @@ enum Crash {
 #[derive(Debug, Clone)]
 struct Shard {
     keep: Keep,
-    members: BTreeSet<IpAddr>,
-    next: Option<BTreeSet<IpAddr>>,
+    /// The sets that must each keep their copies: the members first, then
+    /// the sets of a move. Never empty.
+    sets: Vec<BTreeSet<IpAddr>>,
     /// The state of each copy the engine was told about.
     copies: BTreeMap<IpAddr, Copy>,
     /// The machines the code listed that the disks were not read for
@@ -326,8 +341,8 @@ struct Shard {
 }
 
 impl Shard {
-    fn sets(&self) -> impl Iterator<Item = (bool, &BTreeSet<IpAddr>)> {
-        std::iter::once((false, &self.members)).chain(self.next.iter().map(|next| (true, next)))
+    fn sets(&self) -> impl Iterator<Item = (usize, &BTreeSet<IpAddr>)> {
+        self.sets.iter().enumerate()
     }
 
     fn holds(&self, ip: IpAddr) -> bool {
@@ -354,7 +369,7 @@ impl Shard {
 /// The set that would break if a copy were lost.
 #[derive(Debug, Clone, Copy)]
 struct Broken {
-    next: bool,
+    set: usize,
     keeps: usize,
     of: usize,
     needs: usize,
@@ -482,6 +497,28 @@ impl Engine {
         members: impl IntoIterator<Item = IpAddr>,
         next: Option<Vec<IpAddr>>,
     ) -> Result<(), NoRule> {
+        let sets = std::iter::once(members.into_iter().collect())
+            .chain(next.map(|next| next.into_iter().collect()))
+            .collect();
+        self.declare_sets(name, keep, sets)
+    }
+
+    /// Declare the shard `name` with any list of sets, as
+    /// [`declare`](Self::declare) does with `members` and `next`: each set
+    /// must keep the copies its rule needs. An empty list is one empty set.
+    ///
+    /// # Errors
+    ///
+    /// [`NoRule`] when `keep` is `None` and the shard has no rule yet.
+    pub fn declare_sets(
+        &mut self,
+        name: &str,
+        keep: Option<Keep>,
+        mut sets: Vec<BTreeSet<IpAddr>>,
+    ) -> Result<(), NoRule> {
+        if sets.is_empty() {
+            sets.push(BTreeSet::new());
+        }
         self.version += 1;
         let breached_before = self.breached_unexcused(name);
         let keep = match (keep, self.shards.get(name)) {
@@ -506,8 +543,7 @@ impl Engine {
             });
         let mut shard = Shard {
             keep,
-            members: members.into_iter().collect(),
-            next: next.map(|next| next.into_iter().collect()),
+            sets,
             copies,
             fresh: BTreeSet::new(),
             records,
@@ -633,7 +669,7 @@ impl Engine {
     pub fn add_member(&mut self, name: &str, ip: IpAddr) {
         self.version += 1;
         if let Some(shard) = self.shards.get_mut(name)
-            && shard.members.insert(ip)
+            && shard.sets[0].insert(ip)
         {
             shard.copies.insert(ip, Copy::default());
             shard.fresh.insert(ip);
@@ -748,17 +784,17 @@ impl Engine {
     }
 
     /// The shards with a set below its rule, as refusals of no fault:
-    /// `(shard, next, keeps, of, needs)`. Only a recorded fault can put a
+    /// `(shard, set, keeps, of, needs)`. Only a recorded fault can put a
     /// shard here.
     #[must_use]
-    pub fn below_rule(&self) -> Vec<(String, bool, usize, usize, usize)> {
+    pub fn below_rule(&self) -> Vec<(String, usize, usize, usize, usize)> {
         let mut out = Vec::new();
         for (name, shard) in &self.shards {
-            for (next, set) in shard.sets() {
+            for (index, set) in shard.sets() {
                 let keeps = self.kept(name, set);
                 let needs = shard.keep.needs(set.len());
                 if keeps < needs {
-                    out.push((name.clone(), next, keeps, set.len(), needs));
+                    out.push((name.clone(), index, keeps, set.len(), needs));
                 }
             }
         }
@@ -845,7 +881,7 @@ impl Engine {
             let lost_now = lost(live, copy);
             let mut breaks = None;
             if !lost_now {
-                for (next, set) in shard.sets() {
+                for (index, set) in shard.sets() {
                     if !set.contains(&ip) {
                         continue;
                     }
@@ -853,7 +889,7 @@ impl Engine {
                     let needs = shard.keep.needs(set.len());
                     if keeps < needs {
                         breaks = Some(Broken {
-                            next,
+                            set: index,
                             keeps,
                             of: set.len(),
                             needs,
@@ -938,7 +974,7 @@ impl Engine {
                 return Err(Refusal::Rule {
                     fault: fault.clone(),
                     shard: exposed.name.to_string(),
-                    next: broken.next,
+                    set: broken.set,
                     keeps: broken.keeps,
                     of: broken.of,
                     needs: broken.needs,
@@ -949,7 +985,7 @@ impl Engine {
             return Err(Refusal::Rule {
                 fault: fault.clone(),
                 shard: broken.0,
-                next: broken.1.next,
+                set: broken.1.set,
                 keeps: broken.1.keeps,
                 of: broken.1.of,
                 needs: broken.1.needs,
@@ -998,7 +1034,7 @@ impl Engine {
             if !shard.holds(ip) || !can_heal(shard, ip) || !strikes(name, shard) {
                 continue;
             }
-            for (next, set) in shard.sets() {
+            for (index, set) in shard.sets() {
                 if !set.contains(&ip) {
                     continue;
                 }
@@ -1011,7 +1047,7 @@ impl Engine {
                     return Some((
                         name.clone(),
                         Broken {
-                            next,
+                            set: index,
                             keeps,
                             of: set.len(),
                             needs,
@@ -1040,7 +1076,7 @@ impl Engine {
             aim.moving |= self
                 .shards
                 .get(exposed.name)
-                .is_some_and(|shard| shard.next.is_some());
+                .is_some_and(|shard| shard.sets.len() > 1);
             let (live_after, copy_after) = effect(fault, exposed.name, live, exposed.copy);
             if !exposed.lost_now && lost(live_after, copy_after) {
                 let cost = if self.room_of(exposed.name, ip) == Some(1) {
@@ -1104,7 +1140,7 @@ impl Engine {
             if before || !after {
                 continue;
             }
-            for (next, set) in shard.sets() {
+            for (index, set) in shard.sets() {
                 if !set.contains(&ip) {
                     continue;
                 }
@@ -1112,7 +1148,7 @@ impl Engine {
                 let needs = shard.keep.needs(set.len());
                 if keeps < needs {
                     return Some(Broken {
-                        next,
+                        set: index,
                         keeps,
                         of: set.len(),
                         needs,
@@ -1131,7 +1167,7 @@ impl Engine {
         if record_lost(live, shard.records.get(&ip), id) {
             return None;
         }
-        for (next, set) in shard.sets() {
+        for (index, set) in shard.sets() {
             if !set.contains(&ip) {
                 continue;
             }
@@ -1139,7 +1175,7 @@ impl Engine {
             let needs = shard.keep.needs(set.len());
             if keeps < needs {
                 return Some(Broken {
-                    next,
+                    set: index,
                     keeps,
                     of: set.len(),
                     needs,
@@ -1253,13 +1289,13 @@ impl Engine {
     }
 
     /// The sets below their rule that no fault of the code explains:
-    /// `(shard, next, keeps, of, needs)`. A fault the engine admits never
+    /// `(shard, set, keeps, of, needs)`. A fault the engine admits never
     /// puts a set there. A fault the code causes itself
     /// ([`record`](Self::record), a declaration, a copy listed empty or
     /// damaged) excuses only the copies it lost: the set is counted again
     /// as if they were kept, and a set still below its rule then is a fault
     /// that nobody judged.
-    pub fn unexplained_breaches(&mut self) -> Vec<(String, bool, usize, usize, usize)> {
+    pub fn unexplained_breaches(&mut self) -> Vec<(String, usize, usize, usize, usize)> {
         let below = self.below_rule();
         let mut excused = std::mem::take(&mut self.self_caused);
         excused.retain(|name, machines| {
@@ -1272,7 +1308,7 @@ impl Engine {
         self.self_caused = excused;
         below
             .into_iter()
-            .filter(|(name, next, _, _, needs)| self.unexcused(name, *next, *needs))
+            .filter(|(name, set, _, _, needs)| self.unexcused(name, *set, *needs))
             .collect()
     }
 
@@ -1283,19 +1319,19 @@ impl Engine {
     fn breached_unexcused(&self, name: &str) -> bool {
         self.below_rule()
             .iter()
-            .any(|(at, next, _, _, needs)| at == name && self.unexcused(name, *next, *needs))
+            .any(|(at, set, _, _, needs)| at == name && self.unexcused(name, *set, *needs))
     }
 
-    /// Whether the set `next` of the shard `name` keeps fewer than `needs`
+    /// Whether the set `index` of the shard `name` keeps fewer than `needs`
     /// copies with the copies excused now counted as kept.
-    fn unexcused(&self, name: &str, next: bool, needs: usize) -> bool {
+    fn unexcused(&self, name: &str, index: usize, needs: usize) -> bool {
         let (Some(shard), Some(machines)) = (self.shards.get(name), self.self_caused.get(name))
         else {
             return true;
         };
         shard
             .sets()
-            .find(|(is_next, _)| *is_next == next)
+            .nth(index)
             .is_none_or(|(_, set)| self.kept_excusing(shard, set, machines) < needs)
     }
 
@@ -1615,7 +1651,9 @@ impl Engine {
     pub fn remove_member(&mut self, name: &str, ip: IpAddr) {
         self.version += 1;
         if let Some(shard) = self.shards.get_mut(name) {
-            shard.members.remove(&ip);
+            for set in &mut shard.sets {
+                set.remove(&ip);
+            }
             shard.copies.remove(&ip);
             shard.records.remove(&ip);
             shard.fresh.remove(&ip);
@@ -1781,7 +1819,7 @@ mod tests {
         engine.damaged(ip(2), "s");
         assert_eq!(
             engine.unexplained_breaches(),
-            vec![("s".to_string(), false, 1, 3, 2)],
+            vec![("s".to_string(), 0, 1, 3, 2)],
             "damage nobody judged put s below its rule"
         );
         engine.repaired(ip(1), "s");
@@ -1829,7 +1867,7 @@ mod tests {
         engine.damaged(ip(3), "s");
         assert_eq!(
             engine.unexplained_breaches(),
-            vec![("s".to_string(), false, 0, 3, 2)],
+            vec![("s".to_string(), 0, 0, 3, 2)],
             "damage nobody judged on another member is not excused"
         );
     }
@@ -1859,7 +1897,7 @@ mod tests {
         engine.damaged(ip(2), "s");
         assert_eq!(
             engine.unexplained_breaches(),
-            vec![("s".to_string(), false, 1, 3, 2)],
+            vec![("s".to_string(), 0, 1, 3, 2)],
             "the paid crash is the engine's: it hides no breach"
         );
     }
@@ -2594,7 +2632,7 @@ mod tests {
         .expect("rule given");
         e.apply(&Fault::Wipe(ip(1))).expect("old set keeps 2");
         let refusal = e.check(&Fault::Wipe(ip(2))).expect_err("old set breaks");
-        assert!(matches!(refusal, Refusal::Rule { next: false, .. }));
+        assert!(matches!(refusal, Refusal::Rule { set: 0, .. }));
         e.apply(&Fault::Wipe(ip(4))).expect("new set keeps 2");
     }
 

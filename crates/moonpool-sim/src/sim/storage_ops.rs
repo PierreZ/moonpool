@@ -340,8 +340,8 @@ impl SimWorld {
         if book.read_due(now) {
             inner.storage.refresh_shard_names(None);
         }
-        for (shard, next, keeps, of, needs) in book.tick(now) {
-            let set = if next { " in its next set" } else { "" };
+        for (shard, index, keeps, of, needs) in book.tick(now) {
+            let set = crate::engine::set_label(index);
             crate::assert_always!(
                 false,
                 "fault engine: no shard goes below its rule",
@@ -362,8 +362,8 @@ impl SimWorld {
             return;
         };
         inner.storage.refresh_shard_names(None);
-        for (shard, next, keeps, of, needs) in book.below_rule() {
-            let set = if next { " in its next set" } else { "" };
+        for (shard, index, keeps, of, needs) in book.below_rule() {
+            let set = crate::engine::set_label(index);
             crate::assert_always!(
                 false,
                 "fault engine: every shard is back within its rule after the faults stop",

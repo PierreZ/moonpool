@@ -79,10 +79,14 @@ pub struct GroupConfig {
 pub struct ShardCounts {
     /// `shard!` calls recorded.
     pub declarations: u64,
-    /// Moves started (a declaration with `next` after one without).
+    /// Moves started (a declaration with more than one set after one with
+    /// one set).
     pub moves_started: u64,
-    /// Moves done (a declaration without `next` after one with).
+    /// Moves done (a declaration with one set after one with more).
     pub moves_done: u64,
+    /// Declarations dropped because their epoch was below the highest
+    /// epoch the shard saw: the calls of a deposed caller.
+    pub stale: u64,
     /// Declarations with no rule for a shard that had none: errors of the
     /// code under test, reported by the run.
     pub no_rule: u64,
@@ -171,10 +175,13 @@ pub struct ShardEvent {
     pub site: &'static str,
     /// The rule, when the call gave one.
     pub keep: Option<Keep>,
-    /// The members, or `None` for a shard that is gone.
-    pub members: Option<Vec<Replica>>,
-    /// The next members of a move.
-    pub next: Option<Vec<Replica>>,
+    /// The sets (the members first), or `None` for a shard that is gone.
+    pub sets: Option<Vec<Vec<Replica>>>,
+    /// The caller's epoch, when the call gave one.
+    pub epoch: Option<u128>,
+    /// Whether the run dropped the call: its epoch was below the highest
+    /// epoch the shard saw.
+    pub stale: bool,
 }
 
 /// A shard as the book holds it now.
@@ -182,29 +189,28 @@ pub struct ShardEvent {
 pub struct ShardState {
     /// What the shard must keep.
     pub keep: Keep,
-    /// The machines that hold a whole copy, as the code named them.
-    pub members: Vec<Replica>,
-    /// The machines a move goes to, if the shard is moving.
-    pub next: Option<Vec<Replica>>,
+    /// The sets that each keep their copies, as the code named them: the
+    /// members first, then the sets of a move. Never empty.
+    pub sets: Vec<Vec<Replica>>,
 }
 
 impl ShardState {
-    /// Whether the shard is moving.
+    /// The current members: the first set.
     #[must_use]
-    pub fn is_moving(&self) -> bool {
-        self.next.is_some()
+    pub fn members(&self) -> &[Replica] {
+        self.sets.first().map_or(&[], Vec::as_slice)
     }
 
-    /// Every replica of the shard, current and next, sorted and without
-    /// duplicates.
+    /// Whether the shard is moving: it has more than one set.
+    #[must_use]
+    pub fn is_moving(&self) -> bool {
+        self.sets.len() > 1
+    }
+
+    /// Every replica of every set, sorted and without duplicates.
     #[must_use]
     pub fn replicas(&self) -> Vec<Replica> {
-        let all: BTreeSet<Replica> = self
-            .members
-            .iter()
-            .chain(self.next.iter().flatten())
-            .cloned()
-            .collect();
+        let all: BTreeSet<Replica> = self.sets.iter().flatten().cloned().collect();
         all.into_iter().collect()
     }
 }
@@ -271,13 +277,15 @@ struct Book {
     names: Option<ScriptedResolver>,
     /// Each shard's run so far, for the report.
     reports: BTreeMap<String, ShardReport>,
+    /// The highest epoch each shard saw, kept after the shard is gone.
+    epochs: BTreeMap<String, u128>,
     /// The simulated time of the last tick.
     last_tick: Option<Duration>,
     /// Each shard's room at the last tick, and the engine's version then.
     rooms: BTreeMap<String, usize>,
     rooms_version: Option<u64>,
     /// The unexplained breaches at the last tick.
-    breaches: Vec<(String, bool, usize, usize, usize)>,
+    breaches: Vec<(String, usize, usize, usize, usize)>,
     /// The simulated time the disks were last read for the rule check.
     last_read: Option<Duration>,
     /// The world, to read the disks for a fresh answer.
@@ -391,7 +399,7 @@ impl ShardBook {
                     // The group grows: the new machines join with whole
                     // copies, and a copy a wipe erased stays erased.
                     for ip in ips {
-                        shard.members.push(Replica::from(*ip));
+                        shard.sets[0].push(Replica::from(*ip));
                         book.engine.add_member(&name, *ip);
                     }
                 } else {
@@ -404,8 +412,7 @@ impl ShardBook {
                         name,
                         ShardState {
                             keep,
-                            members,
-                            next: None,
+                            sets: vec![members],
                         },
                     );
                 }
@@ -459,40 +466,63 @@ impl ShardBook {
         let mut book = self.lock();
         let book = &mut *book;
         book.counts.declarations += 1;
+        // A call below the highest epoch the shard saw is a deposed
+        // caller's: the newer call holds the truth, so the run drops it.
+        let highest = book.epochs.get(&declaration.name).copied();
+        let stale = declaration
+            .epoch
+            .zip(highest)
+            .is_some_and(|(epoch, highest)| epoch < highest);
         book.events.push(ShardEvent {
             at,
             name: declaration.name.clone(),
             process: declarer.map(|ip| ip.to_string()),
             site: declaration.site,
             keep: declaration.keep,
-            members: declaration.members.clone(),
-            next: declaration.next.clone(),
+            sets: declaration.sets.clone(),
+            epoch: declaration.epoch,
+            stale,
         });
+        if stale {
+            book.counts.stale += 1;
+            tracing::debug!(shard = %declaration.name, epoch = ?declaration.epoch, ?highest, "shard: stale declaration dropped");
+            crate::assert_reachable!("shard: a declaration below the highest epoch is dropped");
+            return;
+        }
         let Declaration {
             name,
             keep,
-            members,
-            next,
+            sets,
             site,
             repairs,
+            epoch,
         } = declaration;
         let report = book.reports.entry(name.clone()).or_default();
         report
             .declared_by
             .insert(declarer.map_or_else(|| "outside a process".to_string(), |ip| ip.to_string()));
         report.runs_declared_by_several = u64::from(report.declared_by.len() > 1);
-        let Some(members) = members else {
+        let Some(mut sets) = sets else {
+            if let Some(epoch) = epoch {
+                book.epochs.insert(name.clone(), epoch);
+            }
             book.engine.gone(&name);
             book.shards.remove(&name);
             crate::assert_reachable!("shard: a shard is gone");
             return;
         };
-        let (member_ips, mut unknown) = book.ips(&members);
-        let next_ips = next.as_deref().map(|next| {
-            let (ips, more) = book.ips(next);
-            unknown.extend(more);
-            ips
-        });
+        if sets.is_empty() {
+            sets.push(Vec::new());
+        }
+        let mut unknown = Vec::new();
+        let set_ips: Vec<BTreeSet<IpAddr>> = sets
+            .iter()
+            .map(|set| {
+                let (ips, more) = book.ips(set);
+                unknown.extend(more);
+                ips.into_iter().collect()
+            })
+            .collect();
         // A member with no address leaves the shard with fewer copies than
         // the code declared, and the rule judged on the wrong set. The run
         // fails; the engine judges the rest of the set until it ends.
@@ -506,17 +536,9 @@ impl ShardBook {
         // on. The machines of the group that no declaration named yet keep
         // the guard, as the code may hold data there that it has not
         // declared. The guard lifts once the shard's own call is accepted.
-        let named: BTreeSet<IpAddr> = member_ips
-            .iter()
-            .chain(next_ips.iter().flatten())
-            .copied()
-            .collect();
+        let named: BTreeSet<IpAddr> = set_ips.iter().flatten().copied().collect();
         let was_moving = book.shards.get(&name).is_some_and(ShardState::is_moving);
-        if book
-            .engine
-            .declare(&name, keep, member_ips, next_ips)
-            .is_err()
-        {
+        if book.engine.declare_sets(&name, keep, set_ips).is_err() {
             book.counts.no_rule += 1;
             tracing::error!(shard = %name, site, "shard declared with no rule: its first declaration must give `keep`");
             crate::assert_always!(
@@ -527,6 +549,11 @@ impl ShardBook {
             );
             return;
         }
+        // The epoch counts once the call is accepted: a call refused for
+        // its missing rule must not hide the corrected call after it.
+        if let Some(epoch) = epoch {
+            book.epochs.insert(name.clone(), epoch);
+        }
         book.lift_guards(&named);
         if let Some(repairs) = repairs {
             book.engine.set_repairs(&name, repairs);
@@ -534,7 +561,7 @@ impl ShardBook {
         let keep = keep
             .or_else(|| book.shards.get(&name).map(|shard| shard.keep))
             .expect("the engine accepted the declaration, so the shard has a rule");
-        let moving = next.is_some();
+        let moving = sets.len() > 1;
         if moving && !was_moving {
             book.counts.moves_started += 1;
             crate::assert_reachable!("shard: a move starts");
@@ -543,14 +570,7 @@ impl ShardBook {
             book.counts.moves_done += 1;
             crate::assert_reachable!("shard: a move is done");
         }
-        book.shards.insert(
-            name,
-            ShardState {
-                keep,
-                members,
-                next,
-            },
-        );
+        book.shards.insert(name, ShardState { keep, sets });
     }
 
     /// Judge `fault` with the one rule, with no count: for a judgement
@@ -821,10 +841,10 @@ impl ShardBook {
 
     /// One step of the run at `now`: count the time since the last step at
     /// each shard's room, and answer the sets below their rule that no fault
-    /// of the code explains: `(shard, next, keeps, of, needs)`. Only a fault
+    /// of the code explains: `(shard, set, keeps, of, needs)`. Only a fault
     /// the engine never judged (damage placed past the rule, a world
     /// injection) can put a shard there.
-    pub(crate) fn tick(&self, now: Duration) -> Vec<(String, bool, usize, usize, usize)> {
+    pub(crate) fn tick(&self, now: Duration) -> Vec<(String, usize, usize, usize, usize)> {
         let mut book = self.lock();
         let book = &mut *book;
         let elapsed = book
@@ -872,9 +892,9 @@ impl ShardBook {
         for name in left {
             book.engine.remove_member(&name, ip);
             if let Some(shard) = book.shards.get_mut(&name) {
-                shard
-                    .members
-                    .retain(|replica| replica_ip(replica) != Some(ip));
+                for set in &mut shard.sets {
+                    set.retain(|replica| replica_ip(replica) != Some(ip));
+                }
             }
         }
         for guard in book.guards.values_mut() {
@@ -885,8 +905,8 @@ impl ShardBook {
     }
 
     /// The sets below their rule now, whatever the cause:
-    /// `(shard, next, keeps, of, needs)`.
-    pub(crate) fn below_rule(&self) -> Vec<(String, bool, usize, usize, usize)> {
+    /// `(shard, set, keeps, of, needs)`.
+    pub(crate) fn below_rule(&self) -> Vec<(String, usize, usize, usize, usize)> {
         let book = self.lock();
         pure(|| book.engine.below_rule())
     }
@@ -1021,7 +1041,8 @@ impl Sink for ShardSink {
             shard = %declaration.name,
             site = declaration.site,
             process = ?declarer,
-            moving = declaration.next.is_some(),
+            sets = declaration.sets.as_ref().map_or(0, Vec::len),
+            epoch = ?declaration.epoch,
             "shard declared"
         );
         let name = declaration.name.clone();
@@ -1090,8 +1111,12 @@ mod tests {
         Declaration {
             name: name.to_string(),
             keep,
-            members: Some(replicas(members)),
-            next: next.map(replicas),
+            sets: Some(
+                std::iter::once(replicas(members))
+                    .chain(next.map(replicas))
+                    .collect(),
+            ),
+            epoch: None,
             site: "test",
             repairs: None,
         }
@@ -1101,8 +1126,8 @@ mod tests {
         Declaration {
             name: name.to_string(),
             keep: None,
-            members: None,
-            next: None,
+            sets: None,
+            epoch: None,
             site: "test",
             repairs: None,
         }
@@ -1131,7 +1156,7 @@ mod tests {
         let shards = Shards::new(book.clone());
         let state = shards.get("s").expect("declared");
         assert_eq!(state.keep, Keep::Majority, "the rule is remembered");
-        assert_eq!(state.members.len(), 3);
+        assert_eq!(state.members().len(), 3);
         assert!(
             book.judge(&Fault::Wipe(ip(1))).is_ok(),
             "1 left the shard: a spare"
@@ -1141,6 +1166,126 @@ mod tests {
             book.judge(&Fault::Wipe(ip(3))).is_err(),
             "the overwrite counts"
         );
+    }
+
+    fn at_epoch(mut declaration: Declaration, epoch: u128) -> Declaration {
+        declaration.epoch = Some(epoch);
+        declaration
+    }
+
+    #[test]
+    fn a_call_below_the_highest_epoch_is_dropped() {
+        let book = book(6, GroupFaults::Dynamic);
+        let keep = Some(Keep::Majority);
+        book.declare(
+            None,
+            Duration::ZERO,
+            at_epoch(declaration("s", keep, &[1, 2, 3], None), 5),
+        );
+        // A deposed caller of epoch 4 brings back an old set: dropped.
+        book.declare(
+            None,
+            Duration::ZERO,
+            at_epoch(declaration("s", None, &[4, 5, 6], None), 4),
+        );
+        let shards = Shards::new(book.clone());
+        let first = declaration("s", None, &[1, 2, 3], None).sets.expect("sets");
+        assert_eq!(shards.get("s").map(|s| s.sets), Some(first));
+        assert!(
+            book.judge(&Fault::Wipe(ip(6))).is_err(),
+            "a dropped call lifts no guard: 6 may still hold data"
+        );
+        // The same epoch overwrites, and so does a call with no epoch.
+        book.declare(
+            None,
+            Duration::ZERO,
+            at_epoch(declaration("s", None, &[2, 3, 4], None), 5),
+        );
+        assert_eq!(shards.get("s").map(|s| s.members().len()), Some(3));
+        assert!(
+            book.judge(&Fault::Wipe(ip(1))).is_ok(),
+            "the call of epoch 5 counts"
+        );
+        book.declare(
+            None,
+            Duration::ZERO,
+            declaration("s", None, &[1, 2, 3], None),
+        );
+        assert!(
+            book.judge(&Fault::Wipe(ip(4))).is_ok(),
+            "a call with no epoch overwrites"
+        );
+        // A gone of epoch 7, then a late call of epoch 6: the shard stays
+        // gone.
+        let mut gone7 = gone("s");
+        gone7.epoch = Some(7);
+        book.declare(None, Duration::ZERO, gone7);
+        book.declare(
+            None,
+            Duration::ZERO,
+            at_epoch(declaration("s", None, &[1, 2, 3], None), 6),
+        );
+        assert!(
+            shards.get("s").is_none(),
+            "a stale call does not bring the shard back"
+        );
+        let events = shards.events();
+        assert_eq!(events.iter().filter(|e| e.stale).count(), 2);
+        assert_eq!(shards.counts().stale, 2);
+        assert_eq!(shards.counts().declarations, 6);
+    }
+
+    #[test]
+    fn a_call_refused_for_no_rule_sets_no_epoch() {
+        let book = book(3, GroupFaults::Dynamic);
+        book.declare(
+            None,
+            Duration::ZERO,
+            at_epoch(declaration("s", None, &[1, 2, 3], None), 5),
+        );
+        book.declare(
+            None,
+            Duration::ZERO,
+            at_epoch(declaration("s", Some(Keep::Majority), &[1, 2, 3], None), 4),
+        );
+        let shards = Shards::new(book);
+        assert_eq!(shards.counts().no_rule, 1);
+        assert_eq!(shards.counts().stale, 0, "the refused call set no epoch");
+        assert!(shards.get("s").is_some(), "the corrected call is declared");
+    }
+
+    #[test]
+    fn every_set_of_a_list_keeps_its_copies() {
+        let book = book(7, GroupFaults::Dynamic);
+        let mut three = declaration("s", Some(Keep::Majority), &[1, 2, 3], Some(&[3, 4, 5]));
+        three.sets.as_mut().expect("sets").push(
+            [5, 6, 7]
+                .iter()
+                .map(|last| Replica::from(ip(*last)))
+                .collect(),
+        );
+        book.declare(None, Duration::ZERO, three);
+        let shards = Shards::new(book.clone());
+        assert!(shards.get("s").is_some_and(|s| s.is_moving()));
+        assert_eq!(shards.get("s").map(|s| s.replicas().len()), Some(7));
+        assert!(
+            book.admit(&Fault::Wipe(ip(6))).is_ok(),
+            "set 2 keeps 2 of 3"
+        );
+        assert!(
+            matches!(
+                book.judge(&Fault::Wipe(ip(7))),
+                Err(Refusal::Rule { set: 2, .. })
+            ),
+            "set 2 would keep 1 of 3"
+        );
+        assert_eq!(shards.counts().moves_started, 1);
+        book.declare(
+            None,
+            Duration::ZERO,
+            declaration("s", None, &[5, 6, 7], None),
+        );
+        assert_eq!(shards.counts().moves_done, 1);
     }
 
     #[test]
@@ -1268,7 +1413,11 @@ mod tests {
             declaration("s", Some(Keep::Majority), &[1, 2], None),
         );
         let mut named = declaration("t", Some(Keep::Majority), &[1, 2], None);
-        named.next = Some(vec![Replica::from(ip(1)), Replica::new("nowhere:4500")]);
+        named
+            .sets
+            .as_mut()
+            .expect("a shard with sets")
+            .push(vec![Replica::from(ip(1)), Replica::new("nowhere:4500")]);
         book.declare(None, Duration::ZERO, named);
         assert_eq!(
             Shards::new(book).counts().unresolved,
@@ -1349,8 +1498,8 @@ mod tests {
             Declaration {
                 name: "s".to_string(),
                 keep: None,
-                members: None,
-                next: None,
+                sets: None,
+                epoch: None,
                 site: "test",
                 repairs: None,
             },
