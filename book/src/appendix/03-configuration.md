@@ -57,7 +57,7 @@ There is no builder method that takes a `NetworkConfiguration` or `StorageConfig
 | `ChaosMode` | `Random` (every family on, rates drawn per seed), `Swarm` (a per-seed subset of families) |
 | `Chaos` | `Network(ChaosMode)`, `Storage(ChaosMode)`, `Attrition { config, mode }`, `Outage { config, mode }`, `BuggifyKnobs`, `Cpu(ChaosMode)`, `Clocks(ChaosMode)`, `GrayFailure { config, mode }`, `Pause { config, mode }` |
 
-Without `Chaos::Network`, the network is **not** fault-free. It uses `NetworkConfiguration::default()`, whose `ChaosConfiguration::default()` keeps random closes, clock drift, buggified delays and probabilistic connect failures on, as FoundationDB does. Without `Chaos::Storage`, storage uses `StorageConfiguration::default()`, where every fault probability is 0.
+Without `Chaos::Network`, the network has no fault. It uses `NetworkConfiguration::without_chaos()`: the default latencies with every fault family off. FoundationDB's always-on rates (random closes, clock drift, buggified delays and probabilistic connect failures) belong to `NetworkConfiguration::default()`, whose `ChaosConfiguration::default()` keeps them on. Without `Chaos::Storage`, storage uses `StorageConfiguration::default()`, where every fault probability is 0.
 
 ### Draw Order
 

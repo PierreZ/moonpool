@@ -173,10 +173,12 @@ pub enum Chaos {
     /// [`SimulationBuilder::network_fault_mask`](super::SimulationBuilder::network_fault_mask)
     /// removes families afterward. A later entry replaces an earlier one.
     ///
-    /// Without this entry the network is not fault-free: it uses
-    /// [`NetworkConfiguration::default`](crate::NetworkConfiguration::default),
-    /// with `FoundationDB`'s always-on rates (rare random closes, clock
-    /// drift, buggified delays, buggified connects that fail or hang).
+    /// Without this entry the network has no fault: it uses
+    /// [`NetworkConfiguration::without_chaos`](crate::NetworkConfiguration::without_chaos),
+    /// the default latencies with every family off. `FoundationDB`'s
+    /// always-on rates (rare random closes, clock drift, buggified delays,
+    /// buggified connects that fail or hang) are those of
+    /// [`NetworkConfiguration::default`](crate::NetworkConfiguration::default).
     Network(ChaosMode),
     /// Storage faults: corruption, `EIO`, misdirected I/O, phantom writes,
     /// sync failures, short transfers, directory-entry loss, crash damage,
