@@ -61,17 +61,21 @@ let b = ["10.0.1.2", "10.0.1.3", "10.0.1.4"];
 shard!("journal/orders", keep = Keep::Majority, members = a); // the rule, once
 shard!("journal/orders", members = a, next = b);              // a move: both sets hold
 shard!("journal/orders", members = b);                        // the move is done
+shard!("journal/orders", sets = [&a, &b]);                    // the same as members = a, next = b
+shard!("journal/orders", members = a, epoch = 4u64);          // a call of epoch 4
 shard!("journal/orders", gone);                               // the shard is gone
 ```
 
 Four rules hold:
 
-1. **Each call is the whole truth for that name.** The last call wins and overwrites the topology, from any caller. Call `shard!` from the place that decides the members, so that a late call does not bring back an old set.
+1. **Each call is the whole truth for that name.** The last call wins and overwrites the topology, from any caller. Call `shard!` from the place that decides the members, so that a late call does not bring back an old set. When several callers can declare one shard (a leader and the leader that deposed it), each call gives an `epoch`, such as the caller's ballot: the run drops a call whose epoch is below the highest epoch the shard saw, also after the shard is gone, and counts it in `ShardCounts::stale`. A call of the same epoch overwrites, and a call with no epoch always does. `epoch` takes any value that converts into a `u128`, so a ballot `(round, node)` is `(round << 64) | node`.
 2. **The shard remembers its rule.** The first call gives `keep`. A later call without `keep` keeps the rule, and a call with it changes the rule. A first call with no rule is an error of the code under test: the run reports it as an `assert_always!` violation.
 3. **A call that adds a machine says it holds a whole copy, unless the disk can say it.** A machine that is still catching up is not a member yet. For a shard whose records the code names (`record!`), the disk is the proof: a machine a call adds holds no copy until a record of the shard lands on its disk, and a wiped machine holds a copy again as soon as one does. A machine wiped before a move added it, whose process never writes again, so stays lost. For a shard with no record, a machine wiped earlier counts as a copy again once a call adds it back (a call after one that did not list it). A call that lists it as the last call did refills nothing.
 4. **Members are addresses the simulator knows.** `members` and `next` take any iterator of items that convert into `Replica`: `&str`, `String`, `IpAddr` or `SocketAddr`. A plain IP (`"10.0.1.1"`) or an IP and a port (`"10.0.1.1:4500"`) both name the process at that IP.
 
-With `next`, the shard is moving. Until a later call without `next`, the set `members` and the set `next` must both keep their copies.
+With `next`, the shard is moving. Until a later call without `next`, the set `members` and the set `next` must both keep their copies. `sets = [a, b, c]` gives any number of sets, and each must keep its copies: Matchmaker Paxos, for one, keeps every older configuration until a garbage collection retires it. `members = a, next = b` is `sets = [a, b]`. `ShardState::sets` holds them in order, `members()` is the first, and a refusal names the set that would break (`Refusal::Rule { set, .. }`: 0 for the members, 1 for the next set).
+
+Code that needs a memory across its calls (the highest leader seen, the configurations still in force, the last set it declared) keeps it in `moonpool_buggify::run::with(|state: &mut T| ..)` (re-exported as `moonpool_sim::run`). The store holds one value per type, starts each run from `T::default()`, and is inert outside a simulation, so a seed replays alone: a `thread_local!` of the code would carry the last run's value into the next one.
 
 Outside a simulation the macro does nothing. No sink is installed, the arguments are not evaluated, and nothing is recorded, so the call can stay in production code.
 

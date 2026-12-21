@@ -268,7 +268,7 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 | `GroupFaults` | `Random` (default), `Static(Keep)` (one shard named `group <name>` over the group's machines), `Dynamic` (the code declares with `shard!`; each machine held with `Keep::All` until a declaration names it). |
 | `Kind` | `moonpool_sim::engine::Kind::{Reboot, Stop, Wipe, Damage}`, for `.only(..)`. |
 | `Keep` | `moonpool_sim::Keep`: `Majority` (`n / 2 + 1`), `AllBut(k)` (`n - k`), `All` (`n`), `AtLeast(k)` (capped at `n`). |
-| `shard!` | `shard!(name, keep = k, members = a)`, `shard!(name, members = a, next = b)`, `shard!(name, gone)`. The last call wins. `members` and `next`: iterators of `&str`, `String`, `IpAddr` or `SocketAddr`. |
+| `shard!` | `shard!(name, keep = k, members = a)`, `shard!(name, members = a, next = b)`, `shard!(name, sets = [a, b, c])`, `shard!(name, gone)`; `repairs = false` and `epoch = e` come last. The last call wins, unless its epoch is below the highest the shard saw. `members` and `next`: iterators of `&str`, `String`, `IpAddr` or `SocketAddr`. |
 | `Shards` | `ctx.shards()`, `FaultContext::shards()`: `get(name) -> Option<ShardState>`, `names()`, `events() -> Vec<ShardEvent>`, `counts() -> ShardCounts`, `slack(name) -> Option<usize>`, `resolve_names(ScriptedResolver)`. |
 | `ShardCounts` | `declarations`, `moves_started`, `moves_done`, `no_rule`, `unresolved`, `allowed` and `refused` (per `Kind`), `recorded`; `refused_total()`, `allowed_of(kind)`, `refused_of(kind)`. |
 | `SimWorld::install_shard_book(&[IpAddr])` | A shard book for a hand-driven world. Returns `Shards`. |

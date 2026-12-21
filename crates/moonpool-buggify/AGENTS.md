@@ -13,7 +13,8 @@ simulation runtime.
 | `buggify_named!("label", p)` | a site a harness switches per seed with `set_activation` |
 | `buggify_pick!(p, n)`, `buggify_range!(p, range)` | `Option<usize>` in `0..n`, `Option<u64>` in `range` |
 | `hint!("moment"[, p])` (`hint` module) | the code names a moment; the sim's `HintSink` decides (a reboot under the seed's attrition regime). Its activation is keyed by the label, so `set_activation` forces it per seed |
-| `shard!(name, current = r1[, next = r2])` (`shard` module) | the code declares its replication; the sim's shard book and gate keep faults survivable |
+| `shard!(name, members = a[, next = b])`, `shard!(name, sets = [a, b, c])`, `epoch = e` (`shard` module) | the code declares its replication; the sim's fault engine keeps faults survivable and drops a call below the shard's highest epoch |
+| `run::with(\|state: &mut T\| ..)` (`run` module) | a value of the code under test that lives for one run: `buggify_init`/`buggify_reset` empty the store; inert outside a simulation |
 | `cpu_charge(duration)` (`cpu` module) | shipped code reports work it did; a simulator with a CPU model makes it take time |
 | `set_random_source`, `clear_random_source`, `buggify_init`, `buggify_reset`, `is_simulated` | the state that moonpool-sim installs per run |
 
