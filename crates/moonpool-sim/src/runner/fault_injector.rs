@@ -369,9 +369,16 @@ impl FaultContext {
 
     /// Pause the process at `ip` for `duration` (see
     /// [`SimWorld::pause_process`]): none of its tasks runs until then. The
-    /// fault engine does not judge a pause: the process loses no byte.
-    pub fn pause(&self, ip: std::net::IpAddr, duration: Duration) {
+    /// fault engine does not judge a pause: the process loses no byte. A
+    /// process that is down is not paused, so its next boot starts awake.
+    /// Returns whether the process was paused.
+    #[must_use = "a process that is down is not paused"]
+    pub fn pause(&self, ip: std::net::IpAddr, duration: Duration) -> bool {
+        if self.is_dead(&ip.to_string()) {
+            return false;
+        }
         self.sim.pause_process(ip, duration);
+        true
     }
 
     /// Whether the process at `ip` is paused now.

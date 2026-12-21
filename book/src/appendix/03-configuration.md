@@ -129,7 +129,7 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 | `long_ms` | `1000..10_000` | Length of a long pause. |
 | `long_probability` | `0.25` | Chance that a pause is long. |
 
-`Swarm` draws one coin per seed: no pause on half the seeds. The pause coin draws last, after the clock model. Each strike draws the interval, the victim, then two draws for the length.
+`Swarm` draws one coin per seed: no pause on half the seeds. The pause coin draws last, after the clock model. Each strike draws the interval, the victim, then two draws for the length. A strike skipped for the budget or an empty pool draws only the interval.
 
 ## CPU Model
 

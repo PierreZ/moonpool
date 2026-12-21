@@ -10,7 +10,8 @@
 //!
 //! Each pause is short (a GC, [`Pause::short_ms`]) or, one time in four by
 //! default, long (a migration, [`Pause::long_ms`], longer than the usual RPC
-//! and lease timeouts), so both come up on most seeds. At most [`Pause::max_paused`] processes are paused at once.
+//! and lease timeouts), so both come up on most seeds. At most
+//! [`Pause::max_paused`] processes are paused at once.
 //!
 //! A pause costs no copy: the process loses no byte, so the fault engine
 //! does not judge it, as it does not judge a gray failure. A kill ends a
@@ -190,7 +191,7 @@ impl FaultInjector for PauseInjector {
                 duration_ms = u64::try_from(length.as_millis()).unwrap_or(u64::MAX),
                 "pause: process paused"
             );
-            ctx.pause(ip, length);
+            let _ = ctx.pause(ip, length);
         }
     }
 }

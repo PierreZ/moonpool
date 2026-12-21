@@ -467,7 +467,7 @@ fn a_pause_freezes_within_its_budget_short_and_long_and_replays() {
 }
 
 #[test]
-fn the_swarm_turns_pauses_on_and_off_and_names_only_registered_groups() {
+fn the_swarm_pauses_some_seeds_and_a_pause_names_only_registered_groups() {
     let samples: Shared<Vec<SystemSample>> = Arc::default();
     let probe: Shared<PauseProbe> = Arc::default();
     let factory_probe = probe.clone();

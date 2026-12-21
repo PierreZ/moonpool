@@ -570,11 +570,12 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         (attritions, outages)
     }
 
-    /// Resolve this seed's CPU model (installed on `sim`) and gray-failure
-    /// regimes, then build every fault injector of the timeline. The CPU
-    /// model, then the gray failures, then the clock model, then the pauses, draw last of all: a campaign without
-    /// them makes none of these draws, so opting in shifts no other surface's
-    /// sample (the draw-order contract).
+    /// Resolve this seed's CPU model (installed on `sim`), gray-failure,
+    /// clock and pause regimes, then build every fault injector of the
+    /// timeline. The CPU model, then the gray failures, then the clock model,
+    /// then the pauses draw last of all: a campaign without them makes none
+    /// of these draws, so opting in shifts no other surface's sample (the
+    /// draw-order contract).
     fn fault_injectors_for_seed(
         &self,
         sim: &crate::SimWorld,
@@ -607,7 +608,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
                 )
             })
             .collect();
-        // The clock model draws after every other surface.
+        // The clock model draws after every other surface but the pauses.
         let clock_model = self.clock_chaos.and_then(|mode| {
             ChaosMode::resolve(
                 Some(mode),

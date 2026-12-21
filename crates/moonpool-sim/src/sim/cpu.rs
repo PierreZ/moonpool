@@ -164,8 +164,8 @@ struct CpuSlot {
     start: Duration,
     free_at: Duration,
     busy_done: Duration,
-    /// The pending [`Event::CpuFree`] of this slot, if any.
-    free_event: Option<ScheduleId>,
+    /// The pending [`Event::CpuFree`] of this slot and its instant, if any.
+    free_event: Option<(ScheduleId, Duration)>,
 }
 
 impl CpuSlot {
@@ -379,31 +379,41 @@ impl SimInner {
     }
 
     /// Schedule the [`Event::CpuFree`] of `owner` at `at`, unless one is
-    /// pending already: when it fires, the parked runnables meet the gate
-    /// again and park again behind a later instant.
+    /// pending at `at` or sooner: when it fires, the parked runnables meet
+    /// the gate again and park again behind a later instant. A pending event
+    /// later than `at` (a pause that recovery mode ended early) moves to `at`.
     fn cpu_schedule_free(&mut self, owner: IpAddr, at: Duration) {
-        if self
-            .cpu
-            .slots
-            .get(&owner)
-            .is_some_and(|slot| slot.free_event.is_some())
-        {
-            return;
+        if let Some((id, pending)) = self.cpu.slots.get(&owner).and_then(|slot| slot.free_event) {
+            if pending <= at {
+                return;
+            }
+            self.scheduler.cancel(id);
         }
-        match self.schedule_effect_at(at, Event::CpuFree { ip: owner }) {
-            Ok(id) => self.cpu.slots.entry(owner).or_default().free_event = Some(id),
-            Err(error) => tracing::error!(%error, "failed to schedule CpuFree"),
-        }
+        let event = match self.schedule_effect_at(at, Event::CpuFree { ip: owner }) {
+            Ok(id) => Some((id, at)),
+            Err(error) => {
+                tracing::error!(%error, "failed to schedule CpuFree");
+                None
+            }
+        };
+        self.cpu.slots.entry(owner).or_default().free_event = event;
     }
 
     /// End every pause: the paused processes' parked runnables, to put back
-    /// on the ready queue.
+    /// on the ready queue. A `CpuFree` pending at a pause's end is dropped:
+    /// a runnable that parks behind a busy core later schedules its own.
     pub(crate) fn cpu_resume_all(&mut self) -> Vec<ExecRunnable> {
         let paused = std::mem::take(&mut self.cpu.paused);
-        paused
-            .into_keys()
-            .flat_map(|ip| self.cpu.parked.remove(&ip).unwrap_or_default())
-            .collect()
+        let mut resumed = Vec::new();
+        for ip in paused.into_keys() {
+            if let Some(slot) = self.cpu.slots.get_mut(&ip)
+                && let Some((id, _)) = slot.free_event.take()
+            {
+                self.scheduler.cancel(id);
+            }
+            resumed.extend(self.cpu.parked.remove(&ip).unwrap_or_default());
+        }
+        resumed
     }
 
     /// The poll of `owner`'s task ended: its slot is free at its local clock.
@@ -522,6 +532,11 @@ impl SimWorld {
     /// migration or a `SIGSTOP` behaves so. A pause that is still running is
     /// extended, never shortened. A kill ends the pause with the boot, and
     /// [`enter_recovery_mode`](Self::enter_recovery_mode) ends every pause.
+    /// A paused process does not see a graceful shutdown signal, so a
+    /// graceful reboot ends in the force kill after its grace period. Pause
+    /// only a process that is up: a pause of a process that is down holds its
+    /// next boot ([`FaultContext::pause`](crate::FaultContext::pause) skips
+    /// such a process).
     /// Works with the CPU model on or off. Records a
     /// [`SimFaultEvent::ProcessPause`](crate::SimFaultEvent::ProcessPause).
     ///
@@ -562,7 +577,7 @@ impl SimWorld {
             let mut inner = self.inner.write();
             inner.cpu.paused.remove(&ip);
             if let Some(slot) = inner.cpu.slots.remove(&ip)
-                && let Some(event) = slot.free_event
+                && let Some((event, _)) = slot.free_event
             {
                 inner.scheduler.cancel(event);
             }

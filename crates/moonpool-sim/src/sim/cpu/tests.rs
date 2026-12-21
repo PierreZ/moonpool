@@ -851,3 +851,41 @@ fn a_second_pause_extends_never_shortens() {
         Some(Duration::from_secs(9))
     );
 }
+
+/// 11. With the CPU model on, recovery mode ends a pause for every task of
+///     the process: a task that meets the busy core right after the pause
+///     waits for the core, not for the pause's original end.
+#[test]
+fn recovery_ends_a_pause_under_the_cpu_model() {
+    let poll_cost = Duration::from_millis(1);
+    let mut sim = world(11, CpuModel::new(poll_cost, 0, 0));
+    Executor::new(11).block_on(async {
+        let ran: Shared<Vec<u64>> = Arc::default();
+        for name in ["first", "second"] {
+            let noted = Arc::clone(&ran);
+            let time = sim.time_provider();
+            let _task = spawn_owned(name, SERVER, async move {
+                time.sleep(Duration::from_millis(100)).await.expect("sleep");
+                let now = u64::try_from(time.now().as_millis()).expect("millis fit u64");
+                lock(&noted).push(now);
+            });
+        }
+        run_until(&mut sim, Duration::from_millis(50)).await;
+        sim.pause_process(SERVER, Duration::from_secs(60));
+        run_until(&mut sim, Duration::from_millis(500)).await;
+        assert!(lock(&ran).is_empty(), "nothing runs during the pause");
+        sim.enter_recovery_mode();
+        run(&mut sim).await;
+        assert_eq!(lock(&ran).len(), 2, "both tasks ran");
+        assert!(
+            lock(&ran).iter().all(|at| *at < 1000),
+            "both tasks run right after recovery, not at the pause's end: {:?}",
+            lock(&ran)
+        );
+        assert!(
+            sim.current_time() < Duration::from_secs(1),
+            "no event of the pause is left: the world ends at {:?}",
+            sim.current_time()
+        );
+    });
+}
