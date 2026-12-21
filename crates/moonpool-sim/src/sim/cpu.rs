@@ -227,6 +227,15 @@ impl CpuState {
 }
 
 impl SimInner {
+    /// How slow the machine at `ip` is now, each factor at least 1.
+    fn slowness_of(&self, ip: IpAddr) -> Slowness {
+        Slowness {
+            cpu: self.cpu.slow_factor(ip).max(1),
+            disk: self.storage.slow_factor(ip).max(1),
+            network: self.network.slow_factor(ip).max(1),
+        }
+    }
+
     /// The scheduler's clock, whatever poll is active.
     pub(crate) fn scheduler_now(&self) -> Duration {
         self.scheduler.now()
@@ -303,6 +312,22 @@ impl SimInner {
 
     /// Make every machine healthy again (recovery mode).
     pub(crate) fn clear_slowness(&mut self) {
+        // Every slow machine is healthy again: the timeline says so.
+        let mut slow: Vec<IpAddr> = self.cpu.slow.keys().copied().collect();
+        slow.extend(self.storage.slow_ips());
+        slow.extend(self.network.slow_ips());
+        slow.sort_unstable();
+        slow.dedup();
+        for ip in slow {
+            if self.slowness_of(ip) != Slowness::HEALTHY {
+                self.record_fault(crate::SimFaultEvent::SlownessChanged {
+                    ip: ip.to_string(),
+                    cpu: 1,
+                    disk: 1,
+                    network: 1,
+                });
+            }
+        }
         self.cpu.slow.clear();
         let reprices = self.storage.clear_slow_factors(self.scheduler.now());
         self.reprice_storage(&reprices);
@@ -503,6 +528,7 @@ impl SimWorld {
     /// Panics if the simulation lock is poisoned by a prior task panic.
     pub fn set_slowness(&self, ip: IpAddr, slowness: Slowness) {
         let mut inner = self.inner.write();
+        let before = inner.slowness_of(ip);
         if slowness.cpu <= 1 {
             inner.cpu.slow.remove(&ip);
         } else {
@@ -512,6 +538,19 @@ impl SimWorld {
         let reprices = inner.storage.set_slow_factor(ip, slowness.disk, now);
         inner.reprice_storage(&reprices);
         inner.network.set_slow_factor(ip, slowness.network);
+        let after = Slowness {
+            cpu: slowness.cpu.max(1),
+            disk: slowness.disk.max(1),
+            network: slowness.network.max(1),
+        };
+        if after != before {
+            inner.record_fault(crate::SimFaultEvent::SlownessChanged {
+                ip: ip.to_string(),
+                cpu: after.cpu,
+                disk: after.disk,
+                network: after.network,
+            });
+        }
     }
 
     /// How slow the machine at `ip` is now.

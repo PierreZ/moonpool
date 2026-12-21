@@ -1248,6 +1248,11 @@ impl NetworkSimulation {
         self.state.slow_factor(ip)
     }
 
+    /// The machines with a network slowness on record.
+    pub(crate) fn slow_ips(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.state.slow_factors.keys().copied()
+    }
+
     /// Forget every network slowness.
     pub(crate) fn clear_slow_factors(&mut self) {
         self.state.slow_factors.clear();

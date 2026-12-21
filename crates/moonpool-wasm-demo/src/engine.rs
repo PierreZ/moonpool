@@ -626,7 +626,11 @@ fn take_families(raw: &mut Vec<TraceEvent>) -> Option<Families> {
         network: names(e, "network"),
         storage: names(e, "storage"),
     });
-    raw.retain(|e| !is_families(e));
+    // The seed's regimes are a fact of its setup too.
+    raw.retain(|e| {
+        let regimes = e.name == SIM_FAULT_EVENT_NAME && e.str("kind") == Some("chaos_regimes");
+        !is_families(e) && !regimes
+    });
     families
 }
 

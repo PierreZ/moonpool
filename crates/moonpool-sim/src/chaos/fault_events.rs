@@ -244,6 +244,58 @@ pub enum SimFaultEvent {
         /// IP of the wiped process.
         ip: String,
     },
+    /// A disk entered a stall episode: its operations wait until it ends.
+    DiskStall {
+        /// IP of the machine whose disk stalls.
+        ip: String,
+        /// How long the episode lasts, in milliseconds.
+        duration_ms: u64,
+    },
+    /// A disk entered a throttle episode: its IOPS and bandwidth drop.
+    DiskThrottle {
+        /// IP of the machine whose disk is throttled.
+        ip: String,
+        /// How long the episode lasts, in milliseconds.
+        duration_ms: u64,
+    },
+    // -- Connections, machines and regimes --
+    /// A connect failed at once (`ConnectionRefused` or `HostUnreachable`).
+    ConnectFailed {
+        /// IP of the process that connected.
+        from: String,
+        /// The address the connect was for.
+        to: String,
+        /// The error kind, as `io::ErrorKind` debug text.
+        error: String,
+    },
+    /// A connect hangs like an unanswered SYN, then fails with `TimedOut`.
+    ConnectHang {
+        /// IP of the process that connected.
+        from: String,
+        /// The address the connect was for.
+        to: String,
+    },
+    /// A machine's slowness changed (a gray failure starts or ends, or a
+    /// fault injector set it): each factor multiplies that resource's costs,
+    /// 1 is healthy.
+    SlownessChanged {
+        /// IP of the machine.
+        ip: String,
+        /// CPU factor.
+        cpu: u32,
+        /// Disk latency factor.
+        disk: u32,
+        /// Network latency factor.
+        network: u32,
+    },
+    /// The seed-level chaos regimes a run has on, recorded once when its
+    /// fault injectors are built: the CPU model, per-process clocks, each
+    /// gray failure with its kinds, and the attrition and outage regimes.
+    /// Read-only, it draws nothing. A comma separated list.
+    ChaosRegimes {
+        /// The regimes, comma separated, in draw order.
+        regimes: String,
+    },
 }
 
 impl SimFaultEvent {
@@ -276,6 +328,12 @@ impl SimFaultEvent {
             Self::StorageCrashSectors { .. } => "storage_crash_sectors",
             Self::StorageWipe { .. } => "storage_wipe",
             Self::ChaosFamilies { .. } => "chaos_families",
+            Self::DiskStall { .. } => "disk_stall",
+            Self::DiskThrottle { .. } => "disk_throttle",
+            Self::ConnectFailed { .. } => "connect_failed",
+            Self::ConnectHang { .. } => "connect_hang",
+            Self::SlownessChanged { .. } => "slowness_changed",
+            Self::ChaosRegimes { .. } => "chaos_regimes",
         }
     }
 

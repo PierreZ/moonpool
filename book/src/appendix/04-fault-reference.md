@@ -170,8 +170,12 @@ The engine records `SimFaultEvent`s. The runner merges them into the trace under
 | `random_close`, `black_hole`, `bit_flip` | connection faults |
 | `storage_read_fault`, `storage_write_fault`, `storage_sync_fault` | storage I/O faults |
 | `storage_disk_failure`, `storage_crash`, `storage_wipe` | disk and crash |
+| `disk_stall`, `disk_throttle` | a disk degradation episode began (`ip`, `duration_ms`) |
+| `connect_failed`, `connect_hang` | a `connect` refused (`from`, `to`, `error`) or left unanswered until the SYN timeout (`from`, `to`) |
+| `slowness_changed` | a machine's slowness factors changed (`ip`, `cpu`, `disk`, `network`): gray failure, a fault injector's `set_slowness`, a retire or recovery mode healing it |
 | `storage_crash_sectors` | the fate of each unsynced sector of one file at a crash (read-only) |
 | `chaos_families` | the network and storage families this seed has on, after swarm and masks (read-only, once per seed) |
+| `chaos_regimes` | the seed-level chaos this seed has on: `attrition(<reboot kinds with a weight>)` such as `attrition(graceful+crash)`, or `attrition(never)`, `outage`, `cpu`, `gray(<kinds in effect> max N)` (CPU slowness counts only with the CPU model on), `clocks`, `pause(max N)`, `custom injectors xN` (read-only, once per seed) |
 
 `SimWorld::take_faults()` drains them in a low-level test.
 

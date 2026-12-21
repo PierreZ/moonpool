@@ -340,7 +340,48 @@ fn write_report_faulty_seeds(w: &mut impl Write, report: &SimulationReport, colo
         if let Some(cause) = report.failure_causes.get(seed) {
             let _ = writeln!(w, "  Seed {seed}: {cause}");
         }
+        if let Some(story) = report.failed_seeds.get(seed) {
+            write_failed_seed(w, story);
+        }
         let _ = writeln!(w, "  Replay: .set_debug_seeds(vec![{seed}])");
+    }
+}
+
+/// The fault story of one failing seed, under its cause line.
+fn write_failed_seed(w: &mut impl Write, story: &crate::runner::fault_summary::FailedSeedReport) {
+    use crate::runner::fault_summary::format_ms;
+    if let Some(first) = &story.first_violation {
+        let _ = writeln!(
+            w,
+            "    First violation at {}: {}",
+            format_ms(first.time_ms),
+            first.message
+        );
+    }
+    if !story.regimes.is_empty() {
+        let _ = writeln!(w, "    Regimes: {}", story.regimes.join("; "));
+    }
+    if story.fault_counts.is_empty() {
+        let _ = writeln!(w, "    Faults: none struck");
+    } else {
+        let mut counts: Vec<(&String, &u64)> = story.fault_counts.iter().collect();
+        counts.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        let counts: Vec<String> = counts
+            .into_iter()
+            .map(|(kind, count)| format!("{kind} x{count}"))
+            .collect();
+        let _ = writeln!(w, "    Faults: {}", counts.join(", "));
+    }
+    if !story.last_faults.is_empty() {
+        let until = if story.first_violation.is_some() {
+            "before it"
+        } else {
+            "of the run"
+        };
+        let _ = writeln!(w, "    Last faults {until}:");
+        for fault in &story.last_faults {
+            let _ = writeln!(w, "      {fault}");
+        }
     }
 }
 

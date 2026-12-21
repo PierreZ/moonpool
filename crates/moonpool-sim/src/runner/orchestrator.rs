@@ -486,7 +486,10 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             ))));
         }
         if let Some(settle_err) = Self::settle_phase(sim) {
-            // Keep the workload and check errors beside the settle error.
+            // Flush the settle faults into the timeline for the seed's
+            // report, then keep the workload and check errors beside the
+            // settle error.
+            Self::pump_observability(sim, env.obs);
             results.push(Err(settle_err));
             return Ok(OrchestrateOutput {
                 workloads: final_workloads,
@@ -646,7 +649,9 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
 
         // === 6. SETTLE ===
         if let Some(settle_err) = Self::settle_phase(sim) {
-            // Keep the workload errors beside the settle error.
+            // Flush the settle faults into the timeline for the seed's
+            // report, then keep the workload errors beside the settle error.
+            Self::pump_observability(sim, env.obs);
             results.push(Err(settle_err));
             return Ok(OrchestrateOutput {
                 workloads: returned_workloads,
@@ -1322,11 +1327,19 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
     /// runs registered invariants over everything captured so far.
     fn pump_observability(sim: &SimWorld, obs: &SimulationLayerHandle) {
         obs.set_sim_time_ms(Self::sim_now_ms(sim));
+        crate::chaos::assertions::set_violation_clock_ms(Self::sim_now_ms(sim));
         for record in sim.take_faults() {
             obs.record_sim_fault(record.time_ms, &record.event);
         }
+        // A violation in a task poll happened before this drain: the faults
+        // of that same poll are now in the timeline.
+        crate::chaos::assertions::close_violation_window(crate::observability::TraceQuery::total(
+            obs,
+        ));
+        crate::chaos::assertions::set_in_checks(true);
         sim.check_shard_rule();
         obs.run_invariants();
+        crate::chaos::assertions::set_in_checks(false);
     }
 
     /// Drain remaining simulation events synchronously after all workloads

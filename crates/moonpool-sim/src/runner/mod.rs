@@ -15,6 +15,7 @@
 //! | [`deployment`] | [`Deployment`]: a workload spawns and retires processes mid-run |
 //! | [`membership`] | [`Membership`], [`DomainSpec`], [`DeploymentChanges`]: the live process set |
 //! | [`fault_injector`] | [`FaultInjector`], [`FaultContext`], the built-in attrition injector |
+//! | [`fault_summary`] | [`FailedSeedReport`], [`FirstViolation`]: a failing seed's faults |
 //! | [`outage`] | [`Outage`], [`OutageLanded`] |
 //! | [`gray_failure`] | [`GrayFailure`], [`GrayKinds`] |
 //! | [`pause`] | [`Pause`]: processes that freeze and wake up late |
@@ -35,6 +36,7 @@ pub mod context;
 pub mod deployment;
 pub mod display;
 pub mod fault_injector;
+pub mod fault_summary;
 pub mod gray_failure;
 pub mod groups;
 pub mod hint;
@@ -65,6 +67,7 @@ pub use builder::{DEFAULT_MAX_SPAWNS, IterationControl, SimulationBuilder};
 pub use context::{ProviderBundle, ProviderEnv, ProviderFactory, SelfCrash, SimContext};
 pub use deployment::Deployment;
 pub use fault_injector::{FaultContext, FaultInjector};
+pub use fault_summary::{FailedSeedReport, FirstViolation};
 pub use gray_failure::{GrayFailure, GrayKinds, GrayVictims};
 pub use groups::GroupRegistry;
 pub use live::{LiveClock, LiveSimulation, LiveStatus};

@@ -44,6 +44,9 @@ pub(crate) fn apply_storage_actions(inner: &mut SimInner, actions: StorageAction
             inner.scheduler.cancel(schedule_id);
         }
     }
+    for fault in inner.storage.take_episode_faults() {
+        inner.record_fault(fault);
+    }
     for fault in faults {
         inner.record_fault(fault);
     }
