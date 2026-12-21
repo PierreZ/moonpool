@@ -102,7 +102,7 @@ says so. A protocol that is written for a lossy, repeating, reordering network
 (Paxos messages, gossip) uses `send_datagram` instead: its contract is the
 looser one, so the simulation may bend it. Two buggify sites do: one sends the
 datagram a second time, the other holds it back for a random delay of up to
-100 ms of provider time. Both stop when the chaos window ends. `RpcStats` counts them (`injected_datagram_repeats`,
+100 ms of provider time. Both fire for the whole run, the recovery tail included: a repeat and a reorder are inside the contract, so the system must converge under them. `RpcStats` counts them (`injected_datagram_repeats`,
 `injected_datagram_delays`). Outside a simulation `send_datagram` is `send`.
 
 Reliable delivery is about connections, not deadlines. A copy goes out again

@@ -374,7 +374,7 @@ impl<P: RpcProviders> Shared<P> {
     /// A datagram: a one-way request whose contract allows zero, one or more
     /// executions in any order. Outside a simulation it is
     /// [`send_one_way`](Self::send_one_way). In a simulation two buggify
-    /// fault sites bend it within that contract during the chaos window:
+    /// fault sites bend it within that contract for the whole run:
     /// one holds the datagram back for up to [`LATE_DATAGRAM_MAX`], so
     /// later ones overtake it; the other sends it a second time.
     pub(crate) fn send_datagram(
@@ -384,9 +384,10 @@ impl<P: RpcProviders> Shared<P> {
         body: Vec<u8>,
         credentials: Option<Arc<dyn CredentialSource>>,
     ) -> Result<(), RpcError> {
-        // Both sites stop once the run entered its recovery tail, so the
-        // system converges on a quiet network after the faults stop.
-        if moonpool_buggify::buggify_fault_with_prob!(0.25) {
+        // Both sites keep firing in the recovery tail: a repeat or a
+        // reorder is inside the contract of a datagram, not a fault the
+        // system must heal from, so it converges under them.
+        if moonpool_buggify::buggify_with_prob!(0.25) {
             // A datagram that send would refuse is refused before it is
             // held: shutdown, credentials and the frame limit with them.
             let (_, metadata) = self.call_credentials(credentials.clone(), endpoint)?;
@@ -413,8 +414,8 @@ impl<P: RpcProviders> Shared<P> {
             Counters::bump(&self.counters.injected_datagram_delays);
             return Ok(());
         }
-        let repeat = moonpool_buggify::buggify_fault_with_prob!(0.25)
-            .then(|| (body.clone(), credentials.clone()));
+        let repeat =
+            moonpool_buggify::buggify_with_prob!(0.25).then(|| (body.clone(), credentials.clone()));
         self.send_one_way(endpoint, identity, body, credentials)?;
         if let Some((body, credentials)) = repeat {
             // The first copy left: the second is the fault, and its own
