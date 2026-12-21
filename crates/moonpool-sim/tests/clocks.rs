@@ -285,13 +285,7 @@ fn the_clock_model_steps_wall_clocks_during_the_chaos_window() {
         .run()
         .expect("simulation configuration is valid");
     assert_eq!(report.failed_runs, 0, "{report:?}");
-    let fired = |message: &str| {
-        report
-            .assertion_results
-            .get(message)
-            .is_some_and(|stats| stats.successes > 0)
-    };
-    assert!(fired("clocks: a wall clock stepped forward"));
-    assert!(fired("clocks: a wall clock stepped back"));
-    assert!(fired("a wall-clock stamp went back"));
+    assert!(report.reached("clocks: a wall clock stepped forward"));
+    assert!(report.reached("clocks: a wall clock stepped back"));
+    assert!(report.reached("a wall-clock stamp went back"));
 }
