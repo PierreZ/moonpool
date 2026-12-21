@@ -211,8 +211,8 @@ impl<P: RpcProviders, M: RpcMethod> ServiceClient<P, M> {
     /// A datagram: fire and forget, where the server may execute the request
     /// zero, one or more times, in any order relative to other datagrams.
     ///
-    /// Outside a simulation it is [`send`](Self::send). In a simulation two
-    /// buggify fault sites use the looser contract: one sends the request a
+    /// Outside a simulation it is [`send`](Self::send). In a simulation, until
+    /// the chaos window ends, two buggify fault sites use the looser contract: one sends the request a
     /// second time, the other holds it back for a short delay (at most
     /// 100 ms of provider time) so a later datagram overtakes it. Use it for
     /// a protocol that already survives a lossy, repeating, reordering

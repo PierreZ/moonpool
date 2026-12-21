@@ -374,9 +374,9 @@ impl<P: RpcProviders> Shared<P> {
     /// A datagram: a one-way request whose contract allows zero, one or more
     /// executions in any order. Outside a simulation it is
     /// [`send_one_way`](Self::send_one_way). In a simulation two buggify
-    /// fault sites bend it within that contract: one holds the datagram
-    /// back for up to [`LATE_DATAGRAM_MAX`], so later ones overtake it;
-    /// the other sends it a second time.
+    /// fault sites bend it within that contract during the chaos window:
+    /// one holds the datagram back for up to [`LATE_DATAGRAM_MAX`], so
+    /// later ones overtake it; the other sends it a second time.
     pub(crate) fn send_datagram(
         &self,
         endpoint: &Endpoint,
@@ -384,10 +384,17 @@ impl<P: RpcProviders> Shared<P> {
         body: Vec<u8>,
         credentials: Option<Arc<dyn CredentialSource>>,
     ) -> Result<(), RpcError> {
-        if moonpool_buggify::buggify!() {
-            // A datagram that cannot leave is refused before it is held.
-            let envelope = request_envelope_len(body.len());
-            self.precheck(&self.lock(), endpoint, envelope)?;
+        // Both sites stop once the run entered its recovery tail, so the
+        // system converges on a quiet network after the faults stop.
+        if moonpool_buggify::buggify_fault_with_prob!(0.25) {
+            // A datagram that send would refuse is refused before it is
+            // held: shutdown, credentials and the frame limit with them.
+            let (_, metadata) = self.call_credentials(credentials.clone(), endpoint)?;
+            self.precheck(
+                &self.lock(),
+                endpoint,
+                request_envelope_len(body.len()) + metadata.len(),
+            )?;
             let delay = LATE_DATAGRAM_MAX.mul_f64(self.random().random_ratio());
             let late = super::LateDatagram {
                 endpoint: *endpoint,
@@ -406,7 +413,8 @@ impl<P: RpcProviders> Shared<P> {
             Counters::bump(&self.counters.injected_datagram_delays);
             return Ok(());
         }
-        let repeat = moonpool_buggify::buggify!().then(|| (body.clone(), credentials.clone()));
+        let repeat = moonpool_buggify::buggify_fault_with_prob!(0.25)
+            .then(|| (body.clone(), credentials.clone()));
         self.send_one_way(endpoint, identity, body, credentials)?;
         if let Some((body, credentials)) = repeat {
             // The first copy left: the second is the fault, and its own
