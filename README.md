@@ -194,6 +194,8 @@ and under the simulator in its own `#[test]`.
   time at room 0, 1 and 2+.
 - `Chaos::Cpu` and `Chaos::GrayFailure`: a CPU model per process and slow
   but alive machines. Workloads read `SimContext::slowness`.
+- `Chaos::Pause`: a process freezes for 10 ms to 10 s, keeps its memory
+  and disk, and wakes up with a stale view of the world.
 - `Chaos::Clocks`: each process boot has its own `now()`, which starts
   near zero, and each machine's clock runs fast or slow, sleeps included.
 - `Chaos::BuggifyKnobs` moves network and storage knobs to extremes.

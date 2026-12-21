@@ -133,6 +133,7 @@ pub struct SimulationBuilder<P: ProviderBundle = SimProviders> {
     /// Gray-failure regimes, one injector each, with their per-seed sampling
     /// mode.
     pub(super) gray_failures: Vec<(crate::runner::gray_failure::GrayFailure, ChaosMode)>,
+    pub(super) pauses: Vec<(crate::runner::pause::Pause, ChaosMode)>,
     /// Group names a workload spawns later with
     /// [`Deployment::spawn_group`](crate::Deployment::spawn_group), declared
     /// so a gray failure or an outage may name them.
@@ -267,6 +268,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             cpu_chaos: None,
             clock_chaos: None,
             gray_failures: Vec::new(),
+            pauses: Vec::new(),
             spawnable_groups: Vec::new(),
             seeds: Vec::new(),
             declared_site_modules: Vec::new(),
@@ -1416,6 +1418,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
                 Chaos::Cpu(mode) => self.cpu_chaos = Some(mode),
                 Chaos::Clocks(mode) => self.clock_chaos = Some(mode),
                 Chaos::GrayFailure { config, mode } => self.gray_failures.push((config, mode)),
+                Chaos::Pause { config, mode } => self.pauses.push((config, mode)),
             }
         }
         self

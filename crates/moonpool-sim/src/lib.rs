@@ -203,6 +203,7 @@
 //! | [`Chaos::Outage`] | A correlated power loss of whole process groups ([`Outage`]) |
 //! | [`Chaos::Cpu`] | The CPU gate: every poll of a process costs CPU time on its one core ([`CpuModel`]) |
 //! | [`Chaos::GrayFailure`] | Machines that stay alive but slow for a long window ([`GrayFailure`], [`Slowness`]) |
+//! | [`Chaos::Pause`] | Processes that freeze, keep everything, and wake up late ([`Pause`]) |
 //! | [`Chaos::BuggifyKnobs`] | Pushes enabled network and storage knobs to extremes on some seeds |
 //!
 //! A surface that is off is not fault-free. Buggify sites fire on every
@@ -411,9 +412,9 @@ pub use runner::{
     DomainSpec, FaultContext, FaultInjector, GrayFailure, GrayKinds, GrayVictims, GroupConfig,
     GroupFaults, GroupRegistry, INSTANCE_LABEL, IterationControl, LiveClock, LiveSimulation,
     LiveStatus, LocalityConfig, MachineRegistry, Membership, MetricsHandle, OUTAGE_STATE_KEY,
-    Outage, OutageLanded, Process, ProcessTags, ProviderBundle, ProviderEnv, ProviderFactory,
-    RebootKind, SHARD_BOOK_KEY, SeedPlan, SelfCrash, ShardBook, ShardCounts, ShardEvent,
-    ShardReport, ShardState, Shards, SimContext, SimulationBuilder, SimulationMetrics,
+    Outage, OutageLanded, Pause, Process, ProcessTags, ProviderBundle, ProviderEnv,
+    ProviderFactory, RebootKind, SHARD_BOOK_KEY, SeedPlan, SelfCrash, ShardBook, ShardCounts,
+    ShardEvent, ShardReport, ShardState, Shards, SimContext, SimulationBuilder, SimulationMetrics,
     SimulationReport, TagRegistry, Workload, WorkloadCount, WorkloadTopology,
 };
 

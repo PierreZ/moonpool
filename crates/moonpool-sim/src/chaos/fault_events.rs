@@ -70,6 +70,14 @@ pub enum SimFaultEvent {
         /// Why the process was killed.
         cause: ProcessKillKind,
     },
+    /// A process paused: none of its tasks runs for `duration_ms`, and it
+    /// keeps its memory and disk.
+    ProcessPause {
+        /// IP address of the process.
+        ip: String,
+        /// How long the pause lasts, in milliseconds.
+        duration_ms: u64,
+    },
     /// Process restarted after recovery delay.
     ProcessRestart {
         /// IP address of the process.
@@ -246,6 +254,7 @@ impl SimFaultEvent {
         match self {
             Self::ProcessGracefulShutdown { .. } => "process_graceful_shutdown",
             Self::ProcessForceKill { .. } => "process_force_kill",
+            Self::ProcessPause { .. } => "process_pause",
             Self::ProcessRestart { .. } => "process_restart",
             Self::ProcessSpawn { .. } => "process_spawn",
             Self::ProcessRetire { .. } => "process_retire",

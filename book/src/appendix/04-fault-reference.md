@@ -128,13 +128,14 @@ A process whose group's `.only(..)` leaves out `Kind::Reboot` takes none of them
 
 The restart runs the process factory again: a fresh instance, the same IP, the same disk unless wiped.
 
-## CPU and Gray Failures
+## CPU, Gray Failures and Pauses
 
 | Fault | Source | What happens |
 |-------|--------|--------------|
 | CPU time | `Chaos::Cpu(mode)`, `SimWorld::set_cpu_model` | Every poll, sent byte and written byte costs simulated time on the process's one core. `cpu_charge(Duration)` adds explicit work. |
 | Process clocks | `Chaos::Clocks(mode)`, `SimWorld::set_clock_model` | Each process boot reads its own `now()` from a random epoch near zero, and each machine's clock runs up to 5 % fast or slow, sleeps included. A persisted `now()` can be larger than the `now()` after a reboot. |
 | Gray failure | `Chaos::GrayFailure { config, mode }` | Up to `max_slow` machines run slow for a long window: CPU, disk and network multipliers. |
+| Process pause | `Chaos::Pause { config, mode }`, `FaultContext::pause`, `SimWorld::pause_process` | Up to `max_paused` processes freeze for 10 ms to 10 s: no task of theirs runs, memory and disk stay, every woken task runs at once at the end. Not judged by the fault engine. A kill or recovery mode ends it. Fault kind `process_pause`. |
 | Manual slowness | `FaultContext::set_slowness(ip, Slowness)`, `SimWorld::set_slowness` | Install multipliers by hand. `SimContext::slowness(ip)` reads them. |
 
 ## Buggify Knob Spikes
@@ -162,6 +163,7 @@ The engine records `SimFaultEvent`s. The runner merges them into the trace under
 | `kind` | Family |
 |--------|--------|
 | `process_graceful_shutdown`, `process_force_kill`, `process_restart` | process lifecycle |
+| `process_pause` | a process paused (`ip`, `duration_ms`) |
 | `partition_created`, `partition_healed` | directed partitions |
 | `send_partition_created`, `send_partition_healed`, `recv_partition_created`, `recv_partition_healed` | one-sided partitions |
 | `interface_clogged` | clogs |

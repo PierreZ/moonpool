@@ -166,6 +166,7 @@ The `kind` values, with their fields:
 | Process | `process_graceful_shutdown` | `ip`, `grace_period_ms` |
 | | `process_force_kill` | `ip`, `cause` (`grace_period_expired`, `crash`, `crash_and_wipe`, `restart_in_place`) |
 | | `process_restart` | `ip` |
+| | `process_pause` | `ip`, `duration_ms` |
 | Network | `partition_created`, `partition_healed` | `from`, `to` |
 | | `send_partition_created`, `send_partition_healed`, `recv_partition_created`, `recv_partition_healed` | `ip` |
 | | `interface_clogged` | `ip`, `direction` (`send`, `recv`, `both`), `duration_ms` |

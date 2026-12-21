@@ -870,6 +870,12 @@ impl SimWorld {
         let now = inner.now();
         let actions = inner.network.heal_all_partitions(now);
         inner.apply_network(actions);
+        // A pause is chaos too: every paused process runs again.
+        let resumed = inner.cpu_resume_all();
+        drop(inner);
+        for runnable in resumed {
+            runnable.schedule();
+        }
     }
 
     /// Whether [`enter_recovery_mode`](Self::enter_recovery_mode) has run.

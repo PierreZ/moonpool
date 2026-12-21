@@ -22,6 +22,7 @@ The fix is counterintuitive. For each run, turn **off** a random subset of featu
 | `Chaos::Outage { mode: Swarm, .. }` | Two draws: no outage on half the seeds, and no straggler on half the rest. |
 | `Chaos::Cpu(Swarm)` | The CPU model on for half the seeds, with per-seed costs. |
 | `Chaos::GrayFailure { mode: Swarm, .. }` | Each kind (CPU, disk, network) masked per seed. |
+| `Chaos::Pause { mode: Swarm, .. }` | One coin: no pause on half the seeds. |
 
 Durations, cooldowns and strategies stay as sampled. They are inert once their family is off.
 
@@ -34,7 +35,7 @@ SimulationBuilder::new()
     ])
 ```
 
-Every coin comes from the one simulation stream, seeded for the iteration. Network draws first, then storage, both before the world reseeds the stream. The operation-alphabet mask comes next, then attrition regimes in registration order, then outages, the CPU model and gray failures. A coin is drawn whether or not the family wins, so the count per surface is fixed. Same seed, same subset, every time: a replay rebuilds the subset before the counted run starts, and a fork-explorer recipe never lands on a configuration draw.
+Every coin comes from the one simulation stream, seeded for the iteration. Network draws first, then storage, both before the world reseeds the stream. The operation-alphabet mask comes next, then attrition regimes in registration order, then outages, the CPU model, gray failures, the clock model and pauses. A coin is drawn whether or not the family wins, so the count per surface is fixed. Same seed, same subset, every time: a replay rebuilds the subset before the counted run starts, and a fork-explorer recipe never lands on a configuration draw.
 
 ## Caller Masks
 

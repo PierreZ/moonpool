@@ -164,8 +164,8 @@ struct CpuSlot {
     start: Duration,
     free_at: Duration,
     busy_done: Duration,
-    /// The pending [`Event::CpuFree`] of this slot, if any.
-    free_event: Option<ScheduleId>,
+    /// The pending [`Event::CpuFree`] of this slot and its instant, if any.
+    free_event: Option<(ScheduleId, Duration)>,
 }
 
 impl CpuSlot {
@@ -185,6 +185,9 @@ pub(crate) struct CpuState {
     active: Option<ActivePoll>,
     /// CPU slowness per process (absent is 1).
     slow: BTreeMap<IpAddr, u32>,
+    /// Paused processes and the instant each one resumes: no task of theirs
+    /// is polled before it (see [`SimWorld::pause_process`]).
+    paused: BTreeMap<IpAddr, Duration>,
     /// Wakes a poll caused, held until its local clock.
     deferred: BTreeMap<u64, WakeBatch>,
     next_deferred: u64,
@@ -205,6 +208,7 @@ impl std::fmt::Debug for CpuState {
             )
             .field("active", &self.active)
             .field("slow", &self.slow)
+            .field("paused", &self.paused)
             .field("deferred", &self.deferred.len())
             .field("next_deferred", &self.next_deferred)
             .finish()
@@ -338,8 +342,17 @@ impl SimInner {
         self.cpu.parked.remove(&ip).unwrap_or_default()
     }
 
-    /// Admit a poll of `owner`'s task, or park it until the slot is free.
+    /// Admit a poll of `owner`'s task, or park it until the slot is free or
+    /// the process resumes from a pause.
     fn cpu_admit(&mut self, owner: IpAddr, runnable: ExecRunnable) -> Option<ExecRunnable> {
+        if let Some(until) = self.cpu.paused.get(&owner).copied() {
+            if until > self.scheduler.now() {
+                self.cpu.parked.entry(owner).or_default().push(runnable);
+                self.cpu_schedule_free(owner, until);
+                return None;
+            }
+            self.cpu.paused.remove(&owner);
+        }
         let Some(model) = self.cpu.model else {
             return Some(runnable);
         };
@@ -352,16 +365,7 @@ impl SimInner {
         let slot = *self.cpu.slots.entry(owner).or_default();
         if slot.free_at > now {
             self.cpu.parked.entry(owner).or_default().push(runnable);
-            if slot.free_event.is_none() {
-                match self.schedule_effect_at(slot.free_at, Event::CpuFree { ip: owner }) {
-                    Ok(id) => {
-                        if let Some(slot) = self.cpu.slots.get_mut(&owner) {
-                            slot.free_event = Some(id);
-                        }
-                    }
-                    Err(error) => tracing::error!(%error, "failed to schedule CpuFree"),
-                }
-            }
+            self.cpu_schedule_free(owner, slot.free_at);
             return None;
         }
         let local = now.saturating_add(model.poll_cost.saturating_mul(factor));
@@ -372,6 +376,44 @@ impl SimInner {
         slot.free_at = local;
         self.cpu.active = Some(ActivePoll { ip: owner, local });
         Some(runnable)
+    }
+
+    /// Schedule the [`Event::CpuFree`] of `owner` at `at`, unless one is
+    /// pending at `at` or sooner: when it fires, the parked runnables meet
+    /// the gate again and park again behind a later instant. A pending event
+    /// later than `at` (a pause that recovery mode ended early) moves to `at`.
+    fn cpu_schedule_free(&mut self, owner: IpAddr, at: Duration) {
+        if let Some((id, pending)) = self.cpu.slots.get(&owner).and_then(|slot| slot.free_event) {
+            if pending <= at {
+                return;
+            }
+            self.scheduler.cancel(id);
+        }
+        let event = match self.schedule_effect_at(at, Event::CpuFree { ip: owner }) {
+            Ok(id) => Some((id, at)),
+            Err(error) => {
+                tracing::error!(%error, "failed to schedule CpuFree");
+                None
+            }
+        };
+        self.cpu.slots.entry(owner).or_default().free_event = event;
+    }
+
+    /// End every pause: the paused processes' parked runnables, to put back
+    /// on the ready queue. A `CpuFree` pending at a pause's end is dropped:
+    /// a runnable that parks behind a busy core later schedules its own.
+    pub(crate) fn cpu_resume_all(&mut self) -> Vec<ExecRunnable> {
+        let paused = std::mem::take(&mut self.cpu.paused);
+        let mut resumed = Vec::new();
+        for ip in paused.into_keys() {
+            if let Some(slot) = self.cpu.slots.get_mut(&ip)
+                && let Some((id, _)) = slot.free_event.take()
+            {
+                self.scheduler.cancel(id);
+            }
+            resumed.extend(self.cpu.parked.remove(&ip).unwrap_or_default());
+        }
+        resumed
     }
 
     /// The poll of `owner`'s task ended: its slot is free at its local clock.
@@ -421,7 +463,7 @@ impl SimWorld {
                     .collect()
             }
         };
-        if model.is_some() {
+        if model.is_some() || !self.inner.read().cpu.paused.is_empty() {
             install(self.downgrade());
         } else {
             uninstall();
@@ -483,14 +525,59 @@ impl SimWorld {
         }
     }
 
+    /// Pause the process at `ip` for `duration`: none of its tasks is polled
+    /// until then. It keeps its memory and its disk; its timers fire, its
+    /// sockets fill and its peers see no answer, and at the end every task
+    /// that woke runs at once. A process frozen by a GC pause, a VM
+    /// migration or a `SIGSTOP` behaves so. A pause that is still running is
+    /// extended, never shortened. A kill ends the pause with the boot, and
+    /// [`enter_recovery_mode`](Self::enter_recovery_mode) ends every pause.
+    /// A paused process does not see a graceful shutdown signal, so a
+    /// graceful reboot ends in the force kill after its grace period. Pause
+    /// only a process that is up: a pause of a process that is down holds its
+    /// next boot ([`FaultContext::pause`](crate::FaultContext::pause) skips
+    /// such a process).
+    /// Works with the CPU model on or off. Records a
+    /// [`SimFaultEvent::ProcessPause`](crate::SimFaultEvent::ProcessPause).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the simulation lock is poisoned by a prior task panic.
+    pub fn pause_process(&self, ip: IpAddr, duration: Duration) {
+        {
+            let mut inner = self.inner.write();
+            let until = inner.scheduler.now().saturating_add(duration);
+            let entry = inner.cpu.paused.entry(ip).or_insert(until);
+            *entry = (*entry).max(until);
+            inner.record_fault(crate::SimFaultEvent::ProcessPause {
+                ip: ip.to_string(),
+                duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+            });
+        }
+        // The gate decides every poll, also with the CPU model off.
+        install(self.downgrade());
+    }
+
+    /// Whether the process at `ip` is paused now.
+    #[must_use]
+    pub fn is_paused(&self, ip: IpAddr) -> bool {
+        let inner = self.inner.read();
+        inner
+            .cpu
+            .paused
+            .get(&ip)
+            .is_some_and(|until| *until > inner.scheduler.now())
+    }
+
     /// The process at `ip` was killed: drop its parked runnables (which
-    /// cancels those tasks) and reset its slot, so a reboot starts with a
-    /// free core and zero counters.
+    /// cancels those tasks), end its pause and reset its slot, so a reboot
+    /// starts with a free core and zero counters.
     pub(crate) fn reset_cpu_owner(&self, ip: IpAddr) {
         let parked = {
             let mut inner = self.inner.write();
+            inner.cpu.paused.remove(&ip);
             if let Some(slot) = inner.cpu.slots.remove(&ip)
-                && let Some(event) = slot.free_event
+                && let Some((event, _)) = slot.free_event
             {
                 inner.scheduler.cancel(event);
             }

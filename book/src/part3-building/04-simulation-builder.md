@@ -129,6 +129,7 @@ SimulationBuilder::new()
 | `Chaos::BuggifyKnobs` | push enabled network and storage knobs to extremes | [Buggify](./08-buggify.md) |
 | `Chaos::Cpu(mode)` | every poll costs CPU time on the process's one core | [CPU Time and Gray Failures](./26-cpu-and-gray-failure.md) |
 | `Chaos::GrayFailure { config, mode }` | machines that stay alive and slow | [CPU Time and Gray Failures](./26-cpu-and-gray-failure.md) |
+| `Chaos::Pause { config, mode }` | processes that freeze and wake up late | [CPU Time and Gray Failures](./26-cpu-and-gray-failure.md) |
 
 ## Every Builder Method
 
