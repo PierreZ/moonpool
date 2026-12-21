@@ -117,6 +117,12 @@ fn observe_injections(stats: &moonpool_rpc::RpcStats) {
     if stats.injected_spurious_wakeups > 0 {
         moonpool_sim::assert_reachable!("rpc buggify: failure-monitor wakeup with nothing changed");
     }
+    if stats.injected_datagram_repeats > 0 {
+        moonpool_sim::assert_reachable!("rpc buggify: datagram sent twice");
+    }
+    if stats.injected_datagram_delays > 0 {
+        moonpool_sim::assert_reachable!("rpc buggify: datagram held back");
+    }
 }
 
 /// Lock a campaign's shared state. Poisoning means a prior task panicked.

@@ -117,6 +117,18 @@ enum Command {
     Connect(Arc<Connection>, SocketAddr),
     /// A graceful shutdown began: stop accepting.
     StopAccepting,
+    /// Send a datagram after a delay: a buggify site holds it back so later
+    /// ones overtake it.
+    LateDatagram(LateDatagram),
+}
+
+/// A datagram a buggify site holds back, and how long.
+struct LateDatagram {
+    endpoint: Endpoint,
+    identity: CallIdentity,
+    body: Vec<u8>,
+    credentials: Option<Arc<dyn CredentialSource>>,
+    delay: std::time::Duration,
 }
 
 /// Where a pending call's reply may come from.
