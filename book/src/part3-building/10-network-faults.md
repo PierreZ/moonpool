@@ -23,7 +23,7 @@ SimulationBuilder::new()
 
 | Entry | Configuration the seed gets |
 |-------|-----------------------------|
-| none | `NetworkConfiguration::default()`: random close at 0.001%, clock drift up to 100 ms, buggified sleep delay, probabilistic connect failures. Clogs, partitions, bit flips, black holes and pair latency are off. |
+| none | `NetworkConfiguration::without_chaos()`: the default latencies with every fault family off. Buggify sites in the code under test still fire. |
 | `Chaos::Network(ChaosMode::Random)` | `NetworkConfiguration::random_for_seed()`: every family on, with per-seed probabilities, durations and a per-seed `PartitionStrategy`. |
 | `Chaos::Network(ChaosMode::Swarm)` | `swarm_for_seed()`: the Random profile, then each of the nine families is switched off with 50% probability. The all-off subset is allowed. |
 

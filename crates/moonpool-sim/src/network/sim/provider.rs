@@ -13,7 +13,7 @@ use tracing::instrument;
 
 use super::{ConnectWaiterId, ConnectionId, PendingPublish};
 
-/// Share of the buggified, unrefused connects that hang forever under
+/// Share of the buggified, unrefused connects that hang until the SYN timeout under
 /// `ConnectFailureMode::Probabilistic` (FDB hangs all of them): with buggify's
 /// 25% and a 40-60% refusal, about one connect in a hundred hangs, rare
 /// enough that a retrying client still reaches its peers.
@@ -155,8 +155,8 @@ impl NetworkProvider for SimNetworkProvider {
 
     /// Connect to a remote address.
     ///
-    /// When chaos is enabled, connection establishment can fail or hang forever
-    /// based on the `connect_failure_mode` setting (FDB ref: sim2.actor.cpp:1243-1250):
+    /// When chaos is enabled, connection establishment can fail, or hang until the SYN timeout
+    /// (127 s) fails it with `TimedOut`, based on the `connect_failure_mode` setting (FDB ref: sim2.actor.cpp:1243-1250):
     /// - Disabled: Normal operation (no failure injection)
     /// - `AlwaysFail`: Always fail with `ConnectionRefused` when buggified
     /// - Probabilistic: a buggified connect is refused with probability
