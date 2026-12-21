@@ -1329,7 +1329,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         obs.set_sim_time_ms(Self::sim_now_ms(sim));
         crate::chaos::assertions::set_violation_clock_ms(Self::sim_now_ms(sim));
         for record in sim.take_faults() {
-            obs.record_sim_fault(record.time_ms, &record.event);
+            obs.record_sim_fault_as(record.time_ms, &record.event, record.scripted);
         }
         // A violation in a task poll happened before this drain: the faults
         // of that same poll are now in the timeline.

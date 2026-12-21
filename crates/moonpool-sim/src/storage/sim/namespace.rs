@@ -287,6 +287,12 @@ impl StorageEngine {
             kind: StorageFaultKind::DirEntryLost,
             sectors: None,
         });
+        self.state
+            .loose_faults
+            .push(crate::SimFaultEvent::StorageDirEntryLost {
+                ip: name.0.to_string(),
+                path: name.1.clone(),
+            });
         let gone = self.state.path_to_file.remove(&name);
         self.state.directories.remove(&name);
         // What the disk shows for the copies it holds: an older file there

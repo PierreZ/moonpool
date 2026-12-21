@@ -1201,6 +1201,8 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             failure_causes: BTreeMap::new(),
             seed_violations: BTreeMap::new(),
             failed_seeds: BTreeMap::new(),
+            fault_census: BTreeMap::new(),
+            families_never_struck: BTreeMap::new(),
             assertion_results: BTreeMap::new(),
             assertion_violations: Vec::new(),
             dropped_assertion_allocations: 0,
@@ -1409,17 +1411,20 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             iteration_count,
             start_time,
         );
+        let census = crate::runner::fault_census::seed_census(obs_handle);
         // This run failed (not only an earlier run of the same seed).
         if state.metrics_collector.failed_run_count() > failed_before {
             state.metrics_collector.record_failed_seed(
                 seed,
                 crate::runner::fault_summary::failed_seed_report(
                     obs_handle,
+                    &census,
                     crate::chaos::assertions::first_always_violation(),
                     crate::chaos::assertions::violation_cut(),
                 ),
             );
         }
+        state.metrics_collector.record_census(&census);
         if outcome == IterationOutcome::Deadlocked {
             crate::sim::stop_determinism_canary();
             // Keep the per-seed exploration series aligned with seeds_used.

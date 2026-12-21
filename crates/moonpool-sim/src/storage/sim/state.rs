@@ -301,9 +301,10 @@ pub(crate) struct StorageState {
     pub(crate) config: StorageConfiguration,
     pub(crate) per_process_configs: BTreeMap<IpAddr, StorageConfiguration>,
     pub(crate) disk_episodes: BTreeMap<IpAddr, DiskDegradationState>,
-    /// Stall and throttle episodes entered since the world last drained
-    /// them into its fault timeline.
-    pub(crate) episode_faults: Vec<crate::SimFaultEvent>,
+    /// Faults the engine struck outside an action list (stall and throttle
+    /// episodes, short transfers, lost directory entries) since the world
+    /// last drained them into its fault timeline.
+    pub(crate) loose_faults: Vec<crate::SimFaultEvent>,
     /// Disks that failed: every later operation on them parks forever. Only a
     /// crash or wipe of the owning process removes an entry.
     pub(crate) failed_disks: BTreeSet<IpAddr>,
@@ -401,7 +402,7 @@ impl StorageState {
             config,
             per_process_configs: BTreeMap::new(),
             disk_episodes: BTreeMap::new(),
-            episode_faults: Vec::new(),
+            loose_faults: Vec::new(),
             failed_disks: BTreeSet::new(),
             files: BTreeMap::new(),
             handles: BTreeMap::new(),

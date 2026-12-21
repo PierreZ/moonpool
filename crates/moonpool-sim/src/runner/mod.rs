@@ -15,6 +15,7 @@
 //! | [`deployment`] | [`Deployment`]: a workload spawns and retires processes mid-run |
 //! | [`membership`] | [`Membership`], [`DomainSpec`], [`DeploymentChanges`]: the live process set |
 //! | [`fault_injector`] | [`FaultInjector`], [`FaultContext`], the built-in attrition injector |
+//! | [`fault_census`] | [`FaultTally`]: how often each fault struck in a campaign |
 //! | [`fault_summary`] | [`FailedSeedReport`], [`FirstViolation`]: a failing seed's faults |
 //! | [`outage`] | [`Outage`], [`OutageLanded`] |
 //! | [`gray_failure`] | [`GrayFailure`], [`GrayKinds`] |
@@ -35,6 +36,7 @@ mod config;
 pub mod context;
 pub mod deployment;
 pub mod display;
+pub mod fault_census;
 pub mod fault_injector;
 pub mod fault_summary;
 pub mod gray_failure;
@@ -66,6 +68,7 @@ pub use builder::{Chaos, ChaosMode, WorkloadCount};
 pub use builder::{DEFAULT_MAX_SPAWNS, IterationControl, SimulationBuilder};
 pub use context::{ProviderBundle, ProviderEnv, ProviderFactory, SelfCrash, SimContext};
 pub use deployment::Deployment;
+pub use fault_census::FaultTally;
 pub use fault_injector::{FaultContext, FaultInjector};
 pub use fault_summary::{FailedSeedReport, FirstViolation};
 pub use gray_failure::{GrayFailure, GrayKinds, GrayVictims};

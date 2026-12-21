@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 
 use crate::chaos::fault_events::SIM_FAULT_EVENT_NAME;
 use crate::observability::{FieldValue, TraceEvent, TraceQuery};
+use crate::runner::fault_census::{SeedCensus, census_key};
 
 /// How many faults before the first violation a failing seed's report lists.
 pub const LAST_FAULTS: usize = 8;
@@ -38,8 +39,10 @@ pub struct FailedSeedReport {
     /// ([`ChaosFamilies`](crate::SimFaultEvent::ChaosFamilies)) as
     /// `network: a, b` and `storage: c`.
     pub regimes: Vec<String>,
-    /// How many faults of each kind struck in the run, by
-    /// [`SimFaultEvent::kind`](crate::SimFaultEvent::kind).
+    /// How many faults of each kind struck in the run, by census key: the
+    /// [`SimFaultEvent::kind`](crate::SimFaultEvent::kind), with the
+    /// sub-kind of a storage read or write fault
+    /// (`storage_write_fault(eio)`).
     pub fault_counts: BTreeMap<String, u64>,
     /// The last faults at or before the first violation (or before the end
     /// of the run, without one), oldest first, at most [`LAST_FAULTS`], each
@@ -51,13 +54,14 @@ pub struct FailedSeedReport {
 /// violation.
 pub(crate) fn failed_seed_report(
     timeline: &dyn TraceQuery,
+    census: &SeedCensus,
     first_violation: Option<(String, u64)>,
     cut: Option<u64>,
 ) -> FailedSeedReport {
     let events = timeline.snapshot(SIM_FAULT_EVENT_NAME);
     let mut regimes = Vec::new();
     let mut families = Vec::new();
-    let mut fault_counts = BTreeMap::new();
+    let fault_counts = census.counts.clone();
     let mut struck: Vec<&TraceEvent> = Vec::new();
     for event in &events {
         match event.str("kind") {
@@ -76,11 +80,8 @@ pub(crate) fn failed_seed_report(
                     }
                 }
             }
-            Some(kind) => {
-                *fault_counts.entry(kind.to_owned()).or_insert(0) += 1;
-                struck.push(event);
-            }
-            None => {}
+            Some(_) if census_key(event).is_some() => struck.push(event),
+            _ => {}
         }
     }
     regimes.extend(families);
@@ -143,6 +144,7 @@ mod tests {
     use super::failed_seed_report;
     use crate::chaos::SimFaultEvent;
     use crate::observability::SimulationLayer;
+    use crate::runner::fault_census::seed_census;
 
     fn pause(ip: &str) -> SimFaultEvent {
         SimFaultEvent::ProcessPause {
@@ -161,11 +163,11 @@ mod tests {
         handle.record_sim_fault(102, &pause("10.0.1.3"));
         let violation = Some(("broken".to_owned(), 100));
 
-        let by_time = failed_seed_report(&handle, violation.clone(), None);
+        let by_time = failed_seed_report(&handle, &seed_census(&handle), violation.clone(), None);
         assert_eq!(by_time.last_faults.len(), 1);
 
         // The drain after the violation ended after the second fault.
-        let by_cut = failed_seed_report(&handle, violation, Some(2));
+        let by_cut = failed_seed_report(&handle, &seed_census(&handle), violation, Some(2));
         assert_eq!(by_cut.last_faults.len(), 2, "{:?}", by_cut.last_faults);
         assert!(by_cut.last_faults[1].contains("10.0.1.2"));
     }
@@ -177,7 +179,7 @@ mod tests {
         let (handle, _guard) = SimulationLayer::new().install();
         handle.record_sim_fault(50, &pause("10.0.1.1"));
         handle.record_sim_fault(20, &pause("10.0.1.2"));
-        let story = failed_seed_report(&handle, None, None);
+        let story = failed_seed_report(&handle, &seed_census(&handle), None, None);
         assert!(story.last_faults[0].starts_with("0.020s"), "{story:?}");
         assert!(story.last_faults[1].starts_with("0.050s"), "{story:?}");
     }

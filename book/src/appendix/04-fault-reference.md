@@ -168,7 +168,10 @@ The engine records `SimFaultEvent`s. The runner merges them into the trace under
 | `send_partition_created`, `send_partition_healed`, `recv_partition_created`, `recv_partition_healed` | one-sided partitions |
 | `interface_clogged` | clogs |
 | `random_close`, `black_hole`, `bit_flip` | connection faults |
-| `storage_read_fault`, `storage_write_fault`, `storage_sync_fault` | storage I/O faults |
+| `storage_read_fault`, `storage_write_fault`, `storage_sync_fault` | storage I/O faults; a read fault's `read_kind` is `eio`, `corruption`, `misdirected` or `corruption+misdirected`, a write fault's `write_kind` is `eio`, `corruption`, `misdirected`, `corruption+misdirected`, `phantom`, `full` or `writeback`; a scripted fault has `scripted = true` |
+| `storage_short_transfer` | a read or write moved fewer bytes than asked (`ip`, `requested`, `moved`) |
+| `storage_dir_entry_lost` | a crash lost an unsynced directory entry (`ip`, `path`) |
+| `storage_mutation_discarded` | a dropped write, sync or `set_len` never reached the device (`ip`, `file_id`) |
 | `storage_disk_failure`, `storage_crash`, `storage_wipe` | disk and crash |
 | `disk_stall`, `disk_throttle` | a disk degradation episode began (`ip`, `duration_ms`) |
 | `connect_failed`, `connect_hang` | a `connect` refused (`from`, `to`, `error`) or left unanswered until the SYN timeout (`from`, `to`) |
@@ -178,6 +181,8 @@ The engine records `SimFaultEvent`s. The runner merges them into the trace under
 | `chaos_regimes` | the seed-level chaos this seed has on: `attrition(<reboot kinds with a weight>)` such as `attrition(graceful+crash)`, or `attrition(never)`, `outage`, `cpu`, `gray(<kinds in effect> max N)` (CPU slowness counts only with the CPU model on), `clocks`, `pause(max N)`, `custom injectors xN` (read-only, once per seed) |
 
 `SimWorld::take_faults()` drains them in a low-level test.
+
+The report counts them. `report.fault_census` gives, per census key (the kind, with the sub-kind of a storage read or write fault: `storage_write_fault(eio)`; a crash that lost, tore or left latent a sector is `storage_crash_sectors(damage)`, one that only put sectors back to their durable bytes `storage_crash_sectors(rollback)`; a fault a harness asked for, with `scripted = true` on its entry, is `scripted <key>` and strikes no family), the root seed runs it struck in and its total. `report.families_never_struck` lists each family that some seed had on and that never struck, with the seeds that had it on. `clock_drift`, `buggified_delay` and `pair_latency` shape every message rather than strike a moment: they have no fault event and are never listed.
 
 ## Presets
 

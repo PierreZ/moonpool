@@ -299,8 +299,19 @@ impl SimulationLayerHandle {
     /// the fault's payload flattened into fields. `time_ms` is the sim time
     /// at which the fault occurred (stamped by the engine, not at drain time).
     pub fn record_sim_fault(&self, time_ms: u64, fault: &SimFaultEvent) {
+        self.record_sim_fault_as(time_ms, fault, false);
+    }
+
+    /// [`record_sim_fault`](Self::record_sim_fault) for a fault a harness
+    /// asked for when `scripted`: the entry gets `scripted = true`, so a
+    /// reader (the report's fault census) tells it from a random family's
+    /// strike.
+    pub fn record_sim_fault_as(&self, time_ms: u64, fault: &SimFaultEvent, scripted: bool) {
         let mut fields = fault.to_fields();
         fields.insert("kind".to_owned(), FieldValue::Str(fault.kind().to_owned()));
+        if scripted {
+            fields.insert("scripted".to_owned(), FieldValue::Bool(true));
+        }
         self.events.lock().push(
             time_ms,
             "sim".to_owned(),

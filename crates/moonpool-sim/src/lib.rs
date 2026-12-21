@@ -409,8 +409,8 @@ pub use locality::{DomainLevel, LinkClass, LocalityInfo};
 pub use engine::Keep;
 pub use runner::{
     Attrition, AttritionScope, Chaos, ChaosMode, DEFAULT_MAX_SPAWNS, Deployment, DeploymentChanges,
-    DomainSpec, FailedSeedReport, FaultContext, FaultInjector, FirstViolation, GrayFailure,
-    GrayKinds, GrayVictims, GroupConfig, GroupFaults, GroupRegistry, INSTANCE_LABEL,
+    DomainSpec, FailedSeedReport, FaultContext, FaultInjector, FaultTally, FirstViolation,
+    GrayFailure, GrayKinds, GrayVictims, GroupConfig, GroupFaults, GroupRegistry, INSTANCE_LABEL,
     IterationControl, LiveClock, LiveSimulation, LiveStatus, LocalityConfig, MachineRegistry,
     Membership, MetricsHandle, OUTAGE_STATE_KEY, Outage, OutageLanded, Pause, Process, ProcessTags,
     ProviderBundle, ProviderEnv, ProviderFactory, RebootKind, SHARD_BOOK_KEY, SeedPlan, SelfCrash,
