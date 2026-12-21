@@ -290,3 +290,75 @@ fn locality_strategies_degrade_to_random_without_topology() {
         "IsolateDatacenter without locality must behave like Random"
     );
 }
+
+/// The pairs a step's faults cut, as `(from, to)`.
+fn cut_pairs(faults: &[SimFaultEvent]) -> Vec<(IpAddr, IpAddr)> {
+    faults
+        .iter()
+        .map(|event| match event {
+            SimFaultEvent::PartitionCreated { from, to } => (
+                from.parse().expect("fault carries a valid IP"),
+                to.parse().expect("fault carries a valid IP"),
+            ),
+            other => panic!("expected only bidirectional partitions, got {other:?}"),
+        })
+        .collect()
+}
+
+/// `Bridge` splits the other nodes into two sides that cannot talk, and
+/// keeps one bridge node that talks to both: reachability is no longer
+/// transitive.
+#[test]
+fn a_bridge_keeps_one_node_that_reaches_both_sides() {
+    let (sim, faults) = run_rotation(PartitionStrategy::Bridge, BTreeMap::new());
+    let pairs = cut_pairs(&faults);
+    assert!(!pairs.is_empty(), "the bridge cut something");
+    let nodes = [ip(1), ip(2), ip(3), ip(4)];
+    let bridges: Vec<IpAddr> = nodes
+        .iter()
+        .copied()
+        .filter(|node| nodes.iter().all(|other| !sim.is_partitioned(*node, *other)))
+        .collect();
+    let [bridge] = bridges.as_slice() else {
+        panic!("exactly one node reaches every other one, got {bridges:?}");
+    };
+    // Every cut pair is cut both ways, and the bridge reaches both ends.
+    for &(a, b) in &pairs {
+        assert_cut(&sim, a, b);
+        assert_intact(&sim, *bridge, a);
+        assert_intact(&sim, *bridge, b);
+    }
+    // The other nodes form two sides: same side intact, across cut.
+    let side_of = |node: IpAddr| pairs.iter().any(|&(a, _)| a == node);
+    for &a in nodes.iter().filter(|node| *node != bridge) {
+        for &b in nodes.iter().filter(|node| **node != a && *node != bridge) {
+            if side_of(a) == side_of(b) {
+                assert_intact(&sim, a, b);
+            } else {
+                assert_cut(&sim, a, b);
+            }
+        }
+    }
+}
+
+/// `RandomPairs` cuts exactly the pairs it records, both ways, and leaves
+/// every other pair intact.
+#[test]
+fn random_pairs_cut_exactly_the_recorded_pairs() {
+    let (sim, faults) = run_rotation(PartitionStrategy::RandomPairs, BTreeMap::new());
+    let pairs = cut_pairs(&faults);
+    assert!(
+        !pairs.is_empty() && pairs.len() < 6,
+        "a partial cut: some pairs, not all six ({pairs:?})"
+    );
+    let nodes = [ip(1), ip(2), ip(3), ip(4)];
+    for (index, &a) in nodes.iter().enumerate() {
+        for &b in &nodes[index + 1..] {
+            if pairs.contains(&(a, b)) || pairs.contains(&(b, a)) {
+                assert_cut(&sim, a, b);
+            } else {
+                assert_intact(&sim, a, b);
+            }
+        }
+    }
+}

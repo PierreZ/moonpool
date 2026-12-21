@@ -36,6 +36,7 @@
 //! | Partition strategy | `partition_strategy` | Random | Different failure patterns (uniform, isolate) |
 //! | Zone / datacenter cut | `partition_strategy = IsolateZone` / `IsolateDatacenter` | Random | Rack or region loss (needs a locality topology) |
 //! | One-way cut | `partition_strategy = AsymmetricSend` / `AsymmetricRecv` | Random | Half-reachable node, failure detector confusion |
+//! | Partial cut | `partition_strategy = Bridge` / `RandomPairs` | Random | Non-transitive reachability: a bridge node, or random cut pairs |
 //!
 //! ## Data Integrity Faults
 //!
@@ -151,6 +152,19 @@ pub enum PartitionStrategy {
     /// The mirror of [`AsymmetricSend`](Self::AsymmetricSend): the node keeps
     /// sending, but hears nothing back.
     AsymmetricRecv,
+
+    /// A bridge: the nodes split into two sides that cannot reach each
+    /// other, and one bridge node still reaches both (Jepsen's `bridge`
+    /// nemesis). Reachability is no longer transitive: two nodes that cannot
+    /// talk share a peer that talks to both, so a leader may hear a majority
+    /// that does not hear each other. Needs three nodes; with fewer it
+    /// isolates one node.
+    Bridge,
+
+    /// Random pairs: each pair of nodes is cut with probability one half, in
+    /// both directions. Every node may still reach some peers, and no group
+    /// is cut cleanly from another: a partial, non-transitive partition.
+    RandomPairs,
 }
 
 /// Connection establishment failure mode for fault injection.
@@ -666,14 +680,16 @@ impl ChaosConfiguration {
             // Randomly choose partition strategy. The locality-shaped arms
             // degrade to `Random` selection when the run has no topology, so
             // they are safe to draw for every seed.
-            partition_strategy: match sim_random_range(0..7) {
+            partition_strategy: match sim_random_range(0..9) {
                 0 => PartitionStrategy::Random,
                 1 => PartitionStrategy::UniformSize,
                 2 => PartitionStrategy::IsolateSingle,
                 3 => PartitionStrategy::IsolateZone,
                 4 => PartitionStrategy::IsolateDatacenter,
                 5 => PartitionStrategy::AsymmetricSend,
-                _ => PartitionStrategy::AsymmetricRecv,
+                6 => PartitionStrategy::AsymmetricRecv,
+                7 => PartitionStrategy::Bridge,
+                _ => PartitionStrategy::RandomPairs,
             },
             // Permanent per-pair latency, randomized upper bound up to 100ms (FDB
             // buggifies MAX_CLOGGING_LATENCY to 0.1s). Kept last so existing RNG

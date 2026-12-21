@@ -68,8 +68,10 @@ A partition cuts one direction between two IPs. Random partitions arrive as a Po
 | `IsolateDatacenter` | Every process of one datacenter from the rest |
 | `AsymmetricSend` | One node's outgoing traffic only |
 | `AsymmetricRecv` | One node's incoming traffic only |
+| `Bridge` | Two sides cut from each other, and one bridge node that still reaches both |
+| `RandomPairs` | Each pair of nodes cut with probability one half, both directions |
 
-`IsolateZone` and `IsolateDatacenter` read the [`.cluster()`](27-process-groups.md) topology. Without one they fall back to `Random`, so every seed can draw them. The asymmetric pair finds the split brain where a node hears every heartbeat but nobody hears its answers. Each arm records its own fault event (`SendPartitionCreated`, `RecvPartitionCreated`) on the timeline.
+`IsolateZone` and `IsolateDatacenter` read the [`.cluster()`](27-process-groups.md) topology. Without one they fall back to `Random`, so every seed can draw them. The asymmetric pair finds the split brain where a node hears every heartbeat but nobody hears its answers. Each arm records its own fault event (`SendPartitionCreated`, `RecvPartitionCreated`) on the timeline. `Bridge` and `RandomPairs` are partial partitions: reachability is no longer transitive. Two nodes that cannot talk share a peer that talks to both, so a leader can hear a majority whose members do not hear each other (Jepsen's `bridge` nemesis). `Bridge` needs three nodes and isolates one node with fewer. A sampled profile draws each of the nine strategies on one seed in nine.
 
 A partition **stalls** bytes. It never drops them. A chunk queued or in flight on the cut direction freezes where it is and is re-timed by the length of the cut when the partition heals, with no new random draw. The peer reads the original bytes in order, or sees the connection fail. It never reads a later chunk in place of a missing one, which would corrupt the next frame of h2 on the same connection. A FIN is a chunk like any other, so the peer sees the last bytes, then EOF, never EOF first.
 

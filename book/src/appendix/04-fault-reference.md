@@ -22,7 +22,7 @@ Enabled by `Chaos::Network(mode)`, limited by `network_fault_mask`. Each family 
 
 Partial reads and writes (`partial_write_max_bytes`, `partial_read_max_bytes`) are TCP behaviour exercised through buggify. The mask does not touch them.
 
-`PartitionStrategy` picks the victims: `Random`, `UniformSize`, `IsolateSingle`, `IsolateZone`, `IsolateDatacenter`, `AsymmetricSend`, `AsymmetricRecv`. The locality strategies need `cluster(..)` topology.
+`PartitionStrategy` picks the victims: `Random`, `UniformSize`, `IsolateSingle`, `IsolateZone`, `IsolateDatacenter`, `AsymmetricSend`, `AsymmetricRecv`, `Bridge`, `RandomPairs`. The locality strategies need `cluster(..)` topology.
 
 `NetworkFaultMask::all()`, `none()`, `.with(fault)`, `.without(fault)`, `.contains(fault)`. Recovery mode (`SimWorld::enter_recovery_mode`) is the `none()` mask plus healing of held partitions.
 
