@@ -2021,6 +2021,7 @@ fn build_assertion_details(
 
             Some(AssertionDetail {
                 msg: name,
+                msg_hash: slot.msg_hash,
                 kind,
                 pass_count: slot.pass_count,
                 fail_count: slot.fail_count,

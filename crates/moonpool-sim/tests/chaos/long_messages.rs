@@ -2,7 +2,9 @@
 //! sites in the report and in the coverage rule (#464).
 //!
 //! A slot keeps only the first 63 bytes of its message, but it is identified
-//! by the hash of the full message. The report must not merge the two slots.
+//! by the hash of the full message. The report must not merge the two slots,
+//! and `SimulationReport::{site, stats, reached}` find each by its full
+//! message.
 
 use async_trait::async_trait;
 use moonpool_sim::{SimContext, SimulationBuilder, SimulationResult, Workload};
@@ -66,6 +68,24 @@ fn messages_that_share_63_bytes_stay_two_sites() {
         "the never-passing site is a coverage violation: {:?}",
         report.coverage_violations
     );
+
+    // Each site is found by its full message, whatever its report name.
+    assert!(report.reached(PASSES), "the passing site is reached");
+    assert!(
+        !report.reached(NEVER),
+        "the never-passing site is not reached"
+    );
+    let passes = report.stats(PASSES).expect("the passing site ran");
+    let never = report.stats(NEVER).expect("the never-passing site ran");
+    assert_eq!(passes.successes, passes.total_checks);
+    assert_eq!(never.successes, 0);
+    assert!(never.total_checks > 0);
+    assert_ne!(
+        report.site(PASSES).map(|site| site.msg_hash),
+        report.site(NEVER).map(|site| site.msg_hash)
+    );
+    assert!(report.site("a message no site has").is_none());
+    assert!(!report.reached("a message no site has"));
 
     // The coverage rule does not count the second site as reached.
     let saturation = report.saturation.expect("saturation is reported");

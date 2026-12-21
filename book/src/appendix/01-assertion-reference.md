@@ -99,10 +99,11 @@ Bucket a coarse vocabulary (phase, role, floor), not identifiers (node id, slot 
 | `has_always_violations()`, `reset_always_violations()` | `moonpool_sim` | the per-run always flag |
 | `validate_assertion_contracts()` | `moonpool_sim` | the rules above |
 | `AssertKind`, `AssertCmp` | `moonpool_assertions`, re-exported | the kind and comparison enums |
-| `AssertionDetail` | `moonpool_sim` report | `msg, kind, pass_count, fail_count, watermark, frontier, frontier_target, combinations_seen, status` |
+| `AssertionDetail` | `moonpool_sim` report | `msg, msg_hash, kind, pass_count, fail_count, watermark, frontier, frontier_target, combinations_seen, status` |
 | `AssertionStatus` | `moonpool_sim` report | `Fail`, `Miss`, `Pass` |
 | `BucketSiteSummary` | `moonpool_sim` report | `msg, buckets_discovered, total_hits` per `sometimes_each` site |
 | `SimulationReport.assertion_details` | report | one `AssertionDetail` per slot |
+| `SimulationReport::site(message)`, `stats(message)`, `reached(message)` | report | the slot, its `AssertionStats`, and whether it passed once, found by the hash of the full message |
 | `SimulationReport.bucket_summaries` | report | one `BucketSiteSummary` per site |
 | `SimulationReport.assertion_violations` | report | always-style violations found by validation |
 | `SimulationReport.coverage_violations` | report | sometimes-style misses |

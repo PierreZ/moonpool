@@ -337,8 +337,13 @@ pub enum AssertionStatus {
 /// Detailed information about a single assertion slot.
 #[derive(Debug, Clone)]
 pub struct AssertionDetail {
-    /// Human-readable assertion message.
+    /// Human-readable assertion message: the name in
+    /// [`SimulationReport::assertion_results`], cut to the 63 bytes a slot
+    /// keeps (with a hash suffix when two cut messages collide).
     pub msg: String,
+    /// The [`msg_hash`](moonpool_assertions::msg_hash) of the full message:
+    /// the identity of the site. [`SimulationReport::site`] looks it up.
+    pub msg_hash: u64,
     /// The kind of assertion.
     pub kind: AssertKind,
     /// Number of times the assertion passed.
@@ -463,6 +468,39 @@ pub struct SimulationReport {
 }
 
 impl SimulationReport {
+    /// The assertion site whose full message is `message`, found by the
+    /// hash of the whole message: a message longer than the 63 bytes a slot
+    /// keeps, or two messages that share those bytes, still find their own
+    /// site. `None` when the site never ran.
+    #[must_use]
+    pub fn site(&self, message: &str) -> Option<&AssertionDetail> {
+        let hash = moonpool_assertions::msg_hash(message);
+        self.assertion_details
+            .iter()
+            .find(|detail| detail.msg_hash == hash)
+    }
+
+    /// The checks of the assertion site whose full message is `message`
+    /// (see [`site`](Self::site)). `None` when the site never ran.
+    #[must_use]
+    pub fn stats(&self, message: &str) -> Option<AssertionStats> {
+        self.site(message).map(|detail| AssertionStats {
+            total_checks: usize::try_from(detail.pass_count.saturating_add(detail.fail_count))
+                .unwrap_or(usize::MAX),
+            successes: usize::try_from(detail.pass_count).unwrap_or(usize::MAX),
+        })
+    }
+
+    /// Whether the assertion site whose full message is `message` passed at
+    /// least once over the run: a `sometimes` held, a `reachable` (or an
+    /// `unreachable`) ran, an `always` held. Found by the hash of the whole
+    /// message (see [`site`](Self::site)).
+    #[must_use]
+    pub fn reached(&self, message: &str) -> bool {
+        self.site(message)
+            .is_some_and(|detail| detail.pass_count > 0)
+    }
+
     /// Whether this run found a definite failure.
     ///
     /// True when any seed failed, when an always-type assertion was violated,
