@@ -1015,31 +1015,204 @@ fn a_journal_of_another_format_version_is_unsupported() {
     });
 }
 
-#[test]
-fn a_dropped_commit_poisons_the_journal() {
-    runtime().block_on(async {
-        let mut sim = sim(21);
-        let journal = create(&mut sim).await;
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let handle = tokio::spawn(async move {
-            let mut journal = journal;
-            let mut batch = Batch::new();
-            batch.put(1, 1, id(1, 1), vec![7; 3000]);
-            let commit = journal.commit(batch);
-            // Dropped at its first await.
-            let mut commit = Box::pin(commit);
-            let _ = futures::poll!(commit.as_mut());
-            drop(commit);
-            sender.send(journal).expect("send");
-        });
-        cut_after(&mut sim, handle, 1000).await;
-        let mut journal = receiver.recv().expect("the journal");
-        let again = run(&mut sim, move |_| async move {
-            journal.commit(Batch::new()).await
+/// A journal call that a test drops midway.
+#[derive(Clone, Copy, Debug)]
+enum Call {
+    /// Commit a put of position 20, 3000 bytes.
+    Commit,
+    /// Merge with a budget that copies every live entry.
+    Merge,
+    /// Scrub with a budget that ends the pass.
+    Scrub,
+}
+
+/// How a call ended.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Done,
+    Poisoned,
+    Failed(String),
+}
+
+impl Call {
+    async fn on(self, journal: &mut J) -> Outcome {
+        let result = match self {
+            Call::Commit => {
+                let mut batch = Batch::new();
+                batch.put(20, stamp(20, 1), id(20, 1), payload(20, 1, 3000));
+                journal.commit(batch).await
+            }
+            Call::Merge => journal.merge(1 << 20).await.map(drop),
+            Call::Scrub => {
+                return match journal.scrub(1 << 20).await {
+                    Ok(_) => Outcome::Done,
+                    Err(ScrubError::Poisoned) => Outcome::Poisoned,
+                    Err(error) => Outcome::Failed(error.to_string()),
+                };
+            }
+        };
+        match result {
+            Ok(()) => Outcome::Done,
+            Err(CommitError::Poisoned) => Outcome::Poisoned,
+            Err(error) => Outcome::Failed(error.to_string()),
+        }
+    }
+}
+
+/// Poll `call` on `journal` at most `polls` times, the world stepping
+/// between two polls, then drop it. The outcome when it ended first. The
+/// world finishes every I/O the call issued before the drop: a drop with
+/// I/O in flight is a crash, which the crash loops cover.
+async fn drop_after(
+    sim: &mut SimWorld,
+    journal: J,
+    call: Call,
+    polls: usize,
+) -> (J, Option<Outcome>) {
+    run(sim, move |_| async move {
+        let mut journal = journal;
+        let mut ended = None;
+        {
+            let mut future = Box::pin(call.on(&mut journal));
+            for _ in 0..polls {
+                if let std::task::Poll::Ready(outcome) = futures::poll!(future.as_mut()) {
+                    ended = Some(outcome);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        (journal, ended)
+    })
+    .await
+}
+
+/// The version and payload size of each position of [`old_pairs`].
+fn old_pairs_put(position: u64) -> (u64, usize) {
+    if position.is_multiple_of(2) {
+        (2, 500)
+    } else {
+        (1, 3000)
+    }
+}
+
+/// Positions 1 to 12 of 3000 bytes, then the even ones written again with
+/// 500 bytes: several pairs, the old ones holding dead entries, so a merge
+/// has entries to copy and pairs to delete.
+async fn old_pairs(sim: &mut SimWorld) -> J {
+    let mut journal = create(sim).await;
+    for position in 1..=12 {
+        journal = put(sim, journal, &[(position, 1, 3000)]).await;
+    }
+    for position in (2..=12).step_by(2) {
+        journal = put(sim, journal, &[(position, 2, 500)]).await;
+    }
+    assert!(journal.pairs().len() >= 2, "{:?}", journal.pairs());
+    journal
+}
+
+/// Read every entry of [`old_pairs`] through `journal`, and position 20:
+/// whole, or absent unless `twenty` says a commit of it ended.
+async fn assert_old_pairs(sim: &mut SimWorld, mut journal: J, at: &str, twenty: bool) -> J {
+    for position in 1..=12 {
+        let (version, len) = old_pairs_put(position);
+        let (back, read) = read(sim, journal, position).await;
+        journal = back;
+        assert_eq!(
+            read.ok(),
+            Some(payload(position, version, len)),
+            "{at}: position {position}"
+        );
+    }
+    let (journal, found) = read(sim, journal, 20).await;
+    match found {
+        Ok(bytes) => assert_eq!(bytes, payload(20, 1, 3000), "{at}"),
+        Err(ReadError::Empty { .. }) => {
+            assert!(!twenty, "{at}: a commit that ended lost its batch");
+        }
+        Err(error) => panic!("{at}: position 20: {error}"),
+    }
+    journal
+}
+
+/// Drop `call` after one poll, then two, and so on until it ends by
+/// itself. After each drop the kept journal either refuses the next call
+/// as poisoned, or serves that call and still reads every entry. A reopen
+/// then reads every entry of [`old_pairs`], and position 20 whole when a
+/// commit of it ended (whole or absent when it was dropped), and takes
+/// writes again. A commit dropped midway always poisons. A scrub runs over
+/// a damaged header copy, so its drop points poison in two windows: the
+/// metainfo scrub and the header rewrite.
+async fn a_dropped_call_poisons_until_reopen(seed: u64, call: Call) {
+    let mut poisoned = Vec::new();
+    for polls in 1.. {
+        let at = format!("{call:?} dropped after {polls} polls");
+        let mut sim = sim(seed);
+        let journal = old_pairs(&mut sim).await;
+        if matches!(call, Call::Scrub) {
+            flip(&mut sim, format!("{DIR}/00000000000000000001.hint"), 40).await;
+        }
+        let (mut journal, ended) = drop_after(&mut sim, journal, call, polls).await;
+        if let Some(outcome) = &ended {
+            assert_eq!(*outcome, Outcome::Done, "{at}");
+        }
+        let (back, again) = run(&mut sim, move |_| async move {
+            let again = call.on(&mut journal).await;
+            (journal, again)
         })
         .await;
-        assert!(matches!(again, Err(CommitError::Poisoned)), "{again:?}");
-    });
+        let commit = matches!(call, Call::Commit);
+        match &again {
+            Outcome::Poisoned => assert!(ended.is_none(), "{at}: poisoned after it ended"),
+            Outcome::Done => {
+                assert!(
+                    !commit || ended.is_some(),
+                    "{at}: a dropped commit did not poison"
+                );
+                // Memory still follows the disk.
+                drop(assert_old_pairs(&mut sim, back, &at, commit).await);
+            }
+            Outcome::Failed(error) => panic!("{at}: the next call failed: {error}"),
+        }
+        if ended.is_none() {
+            poisoned.push(again == Outcome::Poisoned);
+        }
+        let (journal, _) = reopen(&mut sim).await.expect("reopen after a drop");
+        let twenty = commit && again == Outcome::Done;
+        let journal = assert_old_pairs(&mut sim, journal, &at, twenty).await;
+        let journal = put(&mut sim, journal, &[(21, 1, 100)]).await;
+        let (_, last) = read(&mut sim, journal, 21).await;
+        assert_eq!(last.ok(), Some(payload(21, 1, 100)), "{at}");
+        if ended.is_some() {
+            break;
+        }
+    }
+    // Windows of consecutive drop points that poison.
+    let windows = poisoned
+        .iter()
+        .zip(std::iter::once(&false).chain(&poisoned))
+        .filter(|(now, before)| **now && !**before)
+        .count();
+    let want = if matches!(call, Call::Scrub) { 2 } else { 1 };
+    assert!(
+        windows >= want,
+        "{call:?}: {windows} poisoning windows, want {want}: {poisoned:?}"
+    );
+}
+
+#[test]
+fn a_dropped_commit_poisons_the_journal_until_reopen() {
+    runtime().block_on(a_dropped_call_poisons_until_reopen(21, Call::Commit));
+}
+
+#[test]
+fn a_dropped_merge_poisons_the_journal_until_reopen() {
+    runtime().block_on(a_dropped_call_poisons_until_reopen(22, Call::Merge));
+}
+
+#[test]
+fn a_dropped_scrub_poisons_the_journal_until_reopen() {
+    runtime().block_on(a_dropped_call_poisons_until_reopen(23, Call::Scrub));
 }
 
 /// What a failed commit tries to write: a batch at position 2 (a `len`-byte
