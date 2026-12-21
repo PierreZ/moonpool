@@ -421,7 +421,8 @@ macro_rules! hint {
 /// a call. `members` and `next` take any list of addresses (`&str`,
 /// `String`, `IpAddr`, `SocketAddr`, [`Replica`](shard::Replica)); `sets`
 /// takes a list of such lists. `epoch` takes any value that converts into
-/// a `u128`. The arguments come in this order: `keep`, then `members`
+/// a `u128` (`u8` to `u128`: a literal needs a suffix, a `usize` a cast),
+/// and must only grow over the life of the name in a run. The arguments come in this order: `keep`, then `members`
 /// (with `next`) or `sets`, then `repairs`, then `epoch`. Outside a
 /// simulation the arguments are not evaluated.
 #[macro_export]

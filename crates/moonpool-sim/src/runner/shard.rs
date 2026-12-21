@@ -489,16 +489,13 @@ impl ShardBook {
             crate::assert_reachable!("shard: a declaration below the highest epoch is dropped");
             return;
         }
-        if let Some(epoch) = declaration.epoch {
-            book.epochs.insert(declaration.name.clone(), epoch);
-        }
         let Declaration {
             name,
             keep,
             sets,
             site,
             repairs,
-            epoch: _,
+            epoch,
         } = declaration;
         let report = book.reports.entry(name.clone()).or_default();
         report
@@ -506,6 +503,9 @@ impl ShardBook {
             .insert(declarer.map_or_else(|| "outside a process".to_string(), |ip| ip.to_string()));
         report.runs_declared_by_several = u64::from(report.declared_by.len() > 1);
         let Some(mut sets) = sets else {
+            if let Some(epoch) = epoch {
+                book.epochs.insert(name.clone(), epoch);
+            }
             book.engine.gone(&name);
             book.shards.remove(&name);
             crate::assert_reachable!("shard: a shard is gone");
@@ -548,6 +548,11 @@ impl ShardBook {
                 )
             );
             return;
+        }
+        // The epoch counts once the call is accepted: a call refused for
+        // its missing rule must not hide the corrected call after it.
+        if let Some(epoch) = epoch {
+            book.epochs.insert(name.clone(), epoch);
         }
         book.lift_guards(&named);
         if let Some(repairs) = repairs {
@@ -1228,6 +1233,25 @@ mod tests {
         assert_eq!(events.iter().filter(|e| e.stale).count(), 2);
         assert_eq!(shards.counts().stale, 2);
         assert_eq!(shards.counts().declarations, 6);
+    }
+
+    #[test]
+    fn a_call_refused_for_no_rule_sets_no_epoch() {
+        let book = book(3, GroupFaults::Dynamic);
+        book.declare(
+            None,
+            Duration::ZERO,
+            at_epoch(declaration("s", None, &[1, 2, 3], None), 5),
+        );
+        book.declare(
+            None,
+            Duration::ZERO,
+            at_epoch(declaration("s", Some(Keep::Majority), &[1, 2, 3], None), 4),
+        );
+        let shards = Shards::new(book);
+        assert_eq!(shards.counts().no_rule, 1);
+        assert_eq!(shards.counts().stale, 0, "the refused call set no epoch");
+        assert!(shards.get("s").is_some(), "the corrected call is declared");
     }
 
     #[test]

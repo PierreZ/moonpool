@@ -270,7 +270,8 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 | `Keep` | `moonpool_sim::Keep`: `Majority` (`n / 2 + 1`), `AllBut(k)` (`n - k`), `All` (`n`), `AtLeast(k)` (capped at `n`). |
 | `shard!` | `shard!(name, keep = k, members = a)`, `shard!(name, members = a, next = b)`, `shard!(name, sets = [a, b, c])`, `shard!(name, gone)`; `repairs = false` and `epoch = e` come last. The last call wins, unless its epoch is below the highest the shard saw. `members` and `next`: iterators of `&str`, `String`, `IpAddr` or `SocketAddr`. |
 | `Shards` | `ctx.shards()`, `FaultContext::shards()`: `get(name) -> Option<ShardState>`, `names()`, `events() -> Vec<ShardEvent>`, `counts() -> ShardCounts`, `slack(name) -> Option<usize>`, `resolve_names(ScriptedResolver)`. |
-| `ShardCounts` | `declarations`, `moves_started`, `moves_done`, `no_rule`, `unresolved`, `allowed` and `refused` (per `Kind`), `recorded`; `refused_total()`, `allowed_of(kind)`, `refused_of(kind)`. |
+| `ShardCounts` | `declarations`, `moves_started`, `moves_done`, `stale` (calls dropped below the shard's highest epoch), `no_rule`, `unresolved`, `allowed` and `refused` (per `Kind`), `recorded`; `refused_total()`, `allowed_of(kind)`, `refused_of(kind)`. |
+| `ShardState`, `ShardEvent` | `ShardState { keep, sets }` with `members()` (the first set), `is_moving()` (more than one set), `replicas()`. `ShardEvent { at, name, process, site, keep, sets, epoch, stale }`. A refusal names the set that would break: `Refusal::Rule { set, .. }`, 0 for the members. |
 | `SimWorld::install_shard_book(&[IpAddr])` | A shard book for a hand-driven world. Returns `Shards`. |
 
 ## Aiming Storage Faults

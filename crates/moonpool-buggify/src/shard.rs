@@ -31,6 +31,11 @@
 //!    caller's ballot: the simulator drops a call whose epoch is below the
 //!    highest epoch the shard saw, also after the shard is gone. A call of
 //!    the same epoch overwrites, and a call with no epoch always does.
+//!    Epochs must only grow over the whole life of a name in a run: a new
+//!    owner whose counter starts again sees every call dropped, so give a
+//!    new incarnation a new name. `epoch` takes a `u8`, `u16`, `u32`,
+//!    `u64` or `u128`: a bare literal needs a suffix (`7u64`), and a
+//!    `usize` a cast.
 //! 2. **The shard remembers its rule.** `keep` is given once; a later call
 //!    without it keeps the rule, and a call with it changes the rule. The
 //!    first call for a name must give `keep`: a call without it is an error

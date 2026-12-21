@@ -35,6 +35,12 @@ impl Process for Machine {
             .next()
             .and_then(|last| last.parse().ok())
             .unwrap_or_default();
+        // Machine 3 declares first and machine 1 last: the two later calls
+        // have lower epochs, so the run drops both.
+        let _ = ctx
+            .time()
+            .sleep(Duration::from_millis(100 * (4 - epoch.min(3))))
+            .await;
         shard!("log", keep = Keep::Majority, members = [me], epoch = epoch);
         ctx.shutdown().cancelled().await;
         Ok(())
@@ -76,20 +82,9 @@ impl Workload for Declarer {
         let members = shards.get("log").map(|s| s.members().to_vec());
         let declared = shards.events().len();
         let dropped = shards.counts().stale;
-        let expected_stale = shards
-            .events()
-            .iter()
-            .scan(0u128, |highest, event| {
-                let epoch = event.epoch.unwrap_or_default();
-                let dropped = epoch < *highest;
-                *highest = (*highest).max(epoch);
-                Some(dropped)
-            })
-            .filter(|dropped| *dropped)
-            .count();
-        if declared != 3 || usize::try_from(dropped).ok() != Some(expected_stale) {
+        if declared != 3 || dropped != 2 {
             return Err(Self::fail(format!(
-                "3 calls, {expected_stale} below the highest epoch; got {declared} calls, {dropped} dropped"
+                "3 calls, 2 below the highest epoch; got {declared} calls, {dropped} dropped"
             )));
         }
         let addresses: Option<Vec<String>> =
