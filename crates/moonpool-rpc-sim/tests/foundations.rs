@@ -54,13 +54,6 @@ fn assert_clean(report: &SimulationReport) {
     );
 }
 
-fn fired(report: &SimulationReport, message: &str) -> bool {
-    report
-        .assertion_results
-        .get(message)
-        .is_some_and(|stats| stats.successes > 0)
-}
-
 /// Every contract the campaign claims is observed within a fixed seed
 /// budget, under the RNG canary, with no oracle violation.
 #[test]
@@ -98,7 +91,7 @@ fn bounded_campaign_hits_every_required_scenario() {
         "rpc server crashed after a handler received a request",
     ] {
         assert!(
-            fired(&report, required),
+            report.reached(required),
             "required scenario never fired: {required}"
         );
     }
@@ -154,8 +147,5 @@ fn network_bit_flips_are_caught_by_frame_checksums() {
         checksum_failures > 0,
         "no bit flip hit an RPC frame in the seed budget"
     );
-    assert!(fired(
-        &report,
-        "rpc checksum mismatch on an established session"
-    ));
+    assert!(report.reached("rpc checksum mismatch on an established session"));
 }

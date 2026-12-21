@@ -55,13 +55,6 @@ fn assert_clean(report: &SimulationReport) {
     );
 }
 
-fn fired(report: &SimulationReport, message: &str) -> bool {
-    report
-        .assertion_results
-        .get(message)
-        .is_some_and(|stats| stats.successes > 0)
-}
-
 /// Every scenario the qualification claims, combined in one campaign: a
 /// green coverage plateau alone cannot satisfy an unobserved one.
 const REQUIRED: &[&str] = &[
@@ -142,7 +135,7 @@ fn bounded_campaign_hits_every_required_scenario() {
     let missing: Vec<&str> = REQUIRED
         .iter()
         .copied()
-        .filter(|required| !fired(&report, required))
+        .filter(|required| !report.reached(required))
         .collect();
     assert!(
         missing.is_empty(),
@@ -220,11 +213,8 @@ fn reboot_storm_returns_to_baseline() {
         .run()
         .expect("simulation configuration is valid");
     assert_clean(&report);
-    assert!(fired(&report, "rpc qual one server rebooted ten times"));
-    assert!(fired(
-        &report,
-        "rpc qual a tenth reboot still found its runtimes at baseline"
-    ));
+    assert!(report.reached("rpc qual one server rebooted ten times"));
+    assert!(report.reached("rpc qual a tenth reboot still found its runtimes at baseline"));
     for record in finished(&records) {
         assert!(record.recovered_ms.is_some() && record.baseline);
     }

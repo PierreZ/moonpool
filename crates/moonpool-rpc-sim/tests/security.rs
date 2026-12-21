@@ -43,13 +43,6 @@ fn assert_clean(report: &SimulationReport) {
     );
 }
 
-fn fired(report: &SimulationReport, message: &str) -> bool {
-    report
-        .assertion_results
-        .get(message)
-        .is_some_and(|stats| stats.successes > 0)
-}
-
 /// Every security contract the campaign claims is observed within a fixed
 /// seed budget, every seed twice under the RNG canary, with no oracle
 /// violation.
@@ -115,7 +108,7 @@ fn bounded_campaign_hits_every_required_scenario() {
         // Recovery.
         "rpc security valid token served after the faults",
     ] {
-        if !fired(&report, required) {
+        if !report.reached(required) {
             missing.push(required);
         }
     }

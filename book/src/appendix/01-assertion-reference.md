@@ -101,9 +101,9 @@ Bucket a coarse vocabulary (phase, role, floor), not identifiers (node id, slot 
 | `AssertKind`, `AssertCmp` | `moonpool_assertions`, re-exported | the kind and comparison enums |
 | `AssertionDetail` | `moonpool_sim` report | `msg, msg_hash, kind, pass_count, fail_count, watermark, frontier, frontier_target, combinations_seen, status` |
 | `AssertionStatus` | `moonpool_sim` report | `Fail`, `Miss`, `Pass` |
-| `BucketSiteSummary` | `moonpool_sim` report | `msg, buckets_discovered, total_hits` per `sometimes_each` site |
+| `BucketSiteSummary` | `moonpool_sim` report | `msg, site_hash, buckets_discovered, total_hits` per `sometimes_each` site |
 | `SimulationReport.assertion_details` | report | one `AssertionDetail` per slot |
-| `SimulationReport::site(message)`, `stats(message)`, `reached(message)` | report | the slot, its `AssertionStats`, and whether it passed once, found by the hash of the full message |
+| `SimulationReport::site(message)`, `stats(message)`, `reached(message)` | report | the slot, its `AssertionStats`, and whether the run reached the site (a coverage site satisfied, an always site evaluated; `sometimes_each` sites too), found by the hash of the full message |
 | `SimulationReport.bucket_summaries` | report | one `BucketSiteSummary` per site |
 | `SimulationReport.assertion_violations` | report | always-style violations found by validation |
 | `SimulationReport.coverage_violations` | report | sometimes-style misses |

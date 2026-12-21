@@ -19,8 +19,8 @@ use futures::io::{AsyncReadExt, AsyncWriteExt};
 use moonpool_core::{Providers, SystemProvider, SystemSample};
 use moonpool_sim::{
     Chaos, ChaosMode, FaultContext, FaultInjector, GrayFailure, NetworkProvider, Pause, Process,
-    SimContext, SimWorld, SimulationBuilder, SimulationError, SimulationReport, SimulationResult,
-    Slowness, TcpListenerTrait, TimeProvider, Workload,
+    SimContext, SimWorld, SimulationBuilder, SimulationError, SimulationResult, Slowness,
+    TcpListenerTrait, TimeProvider, Workload,
 };
 
 const CHAOS: Duration = Duration::from_secs(4);
@@ -160,13 +160,6 @@ fn campaign(
         .set_debug_seeds(seeds)
 }
 
-fn reached(report: &SimulationReport, message: &str) -> bool {
-    report
-        .assertion_results
-        .get(message)
-        .is_some_and(|stats| stats.successes > 0)
-}
-
 #[test]
 fn the_cpu_model_counts_real_cpu_time_and_replays() {
     let samples: Shared<Vec<SystemSample>> = Arc::default();
@@ -217,8 +210,8 @@ fn the_swarm_turns_the_cpu_model_on_and_off() {
     .run()
     .expect("simulation configuration is valid");
     assert_eq!(report.failed_runs, 0, "{report}");
-    assert!(reached(&report, "cpu: a seed runs with the CPU model on"));
-    assert!(reached(&report, "cpu: a seed runs with the CPU model off"));
+    assert!(report.reached("cpu: a seed runs with the CPU model on"));
+    assert!(report.reached("cpu: a seed runs with the CPU model off"));
 }
 
 /// What the probe saw: the most machines slow at once, and every machine
@@ -285,7 +278,7 @@ fn a_gray_failure_slows_within_its_budget_and_reaches_every_kind() {
     assert_eq!(probe.most_at_once, 1, "the budget is one slow machine");
     assert!(!probe.slowed.is_empty());
     for kind in ["gray: cpu slow", "gray: disk slow", "gray: network slow"] {
-        assert!(reached(&report, kind), "{kind} never reached");
+        assert!(report.reached(kind), "{kind} never reached");
     }
 }
 
@@ -303,8 +296,8 @@ fn a_gray_failure_never_slows_a_cpu_without_the_model() {
     .run()
     .expect("simulation configuration is valid");
     assert_eq!(report.failed_runs, 0, "{report}");
-    assert!(!reached(&report, "gray: cpu slow"));
-    assert!(reached(&report, "gray: disk slow"));
+    assert!(!report.reached("gray: cpu slow"));
+    assert!(report.reached("gray: disk slow"));
 }
 
 #[test]
@@ -462,7 +455,7 @@ fn a_pause_freezes_within_its_budget_short_and_long_and_replays() {
         "pause: a short pause",
         "pause: a pause outlasts a 3 s timeout",
     ] {
-        assert!(reached(&report, gate), "{gate} never reached");
+        assert!(report.reached(gate), "{gate} never reached");
     }
 }
 

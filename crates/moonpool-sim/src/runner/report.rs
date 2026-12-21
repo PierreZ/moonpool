@@ -365,8 +365,12 @@ pub struct AssertionDetail {
 /// Summary of one `assert_sometimes_each!` site (grouped by msg).
 #[derive(Debug, Clone)]
 pub struct BucketSiteSummary {
-    /// Assertion message identifying the site.
+    /// Assertion message identifying the site, cut to the 31 bytes a bucket
+    /// keeps (with a hash suffix when two cut messages collide).
     pub msg: String,
+    /// The [`msg_hash`](moonpool_assertions::msg_hash) of the full message:
+    /// the identity of the site. [`SimulationReport::reached`] looks it up.
+    pub site_hash: u64,
     /// Number of unique identity-key buckets discovered.
     pub buckets_discovered: usize,
     /// Total hit count across all buckets.
@@ -468,10 +472,13 @@ pub struct SimulationReport {
 }
 
 impl SimulationReport {
-    /// The assertion site whose full message is `message`, found by the
+    /// The assertion slot whose full message is `message`, found by the
     /// hash of the whole message: a message longer than the 63 bytes a slot
     /// keeps, or two messages that share those bytes, still find their own
-    /// site. `None` when the site never ran.
+    /// slot. `None` when the site never ran, when the slot table was full
+    /// (see [`dropped_assertion_allocations`](Self::dropped_assertion_allocations)),
+    /// or for an `assert_sometimes_each!` site, which keeps its counts in
+    /// buckets ([`bucket_summaries`](Self::bucket_summaries)).
     #[must_use]
     pub fn site(&self, message: &str) -> Option<&AssertionDetail> {
         let hash = moonpool_assertions::msg_hash(message);
@@ -480,8 +487,8 @@ impl SimulationReport {
             .find(|detail| detail.msg_hash == hash)
     }
 
-    /// The checks of the assertion site whose full message is `message`
-    /// (see [`site`](Self::site)). `None` when the site never ran.
+    /// The checks of the assertion slot whose full message is `message`
+    /// (see [`site`](Self::site), and its `None` cases).
     #[must_use]
     pub fn stats(&self, message: &str) -> Option<AssertionStats> {
         self.site(message).map(|detail| AssertionStats {
@@ -491,14 +498,38 @@ impl SimulationReport {
         })
     }
 
-    /// Whether the assertion site whose full message is `message` passed at
-    /// least once over the run: a `sometimes` held, a `reachable` (or an
-    /// `unreachable`) ran, an `always` held. Found by the hash of the whole
-    /// message (see [`site`](Self::site)).
+    /// Whether the run reached the assertion site whose full message is
+    /// `message`, found by the hash of the whole message.
+    ///
+    /// A coverage site counts once it is satisfied: a `sometimes` or a
+    /// numeric `sometimes` held, a `reachable` ran, an
+    /// `assert_sometimes_all!` had every proposition true at once, an
+    /// `assert_sometimes_each!` filled a bucket. An always-style site counts
+    /// once it was evaluated. An `assert_unreachable!` that counts was
+    /// reached, which is a failure: read [`site`](Self::site)'s `status`
+    /// for the verdict of an always-style site.
     #[must_use]
     pub fn reached(&self, message: &str) -> bool {
-        self.site(message)
-            .is_some_and(|detail| detail.pass_count > 0)
+        let hash = moonpool_assertions::msg_hash(message);
+        if let Some(detail) = self.site(message) {
+            return match detail.kind {
+                AssertKind::Sometimes | AssertKind::NumericSometimes | AssertKind::Reachable => {
+                    detail.pass_count > 0
+                }
+                AssertKind::BooleanSometimesAll => {
+                    detail.frontier_target > 0 && detail.frontier >= detail.frontier_target
+                }
+                AssertKind::Always
+                | AssertKind::AlwaysOrUnreachable
+                | AssertKind::NumericAlways
+                | AssertKind::Unreachable => {
+                    detail.pass_count.saturating_add(detail.fail_count) > 0
+                }
+            };
+        }
+        self.bucket_summaries
+            .iter()
+            .any(|summary| summary.site_hash == hash && summary.buckets_discovered > 0)
     }
 
     /// Whether this run found a definite failure.
