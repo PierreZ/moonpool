@@ -11,7 +11,7 @@ exact code. Two snapshots live side by side; **never combine behaviour across th
   (committed 2026-08-22), copied 2026-09-22.
 - Older snapshot: the simulation/storage files below predate that commit (they were
   copied earlier from a 2024-era tree and carry `.actor` names). They back moonpool's
-  existing simulator mapping (`AGENTS.md`, `docs/analysis/foundationdb/simulation.md`) and
+  existing simulator mapping (the `changing-the-world` skill, `docs/analysis/foundationdb/simulation.md`) and
   were deliberately left as they were.
 
 At `c0c44752` many files dropped the `.actor` suffix (C++20 coroutines replaced the actor
@@ -62,7 +62,7 @@ storage server interface, `NativeAPI.actor.cpp`); those are not copied here.
 ## Older snapshot kept for the simulation mapping
 
 Not refreshed; upstream has since renamed or rewritten most of them (e.g. `fdbrpc/sim2.cpp`,
-`flow/Net2.cpp`), so their line citations in `AGENTS.md` and the analyses refer to these
+`flow/Net2.cpp`), so their line citations in the `changing-the-world` skill and the analyses refer to these
 local copies, not to `c0c44752`.
 
 | Local file | Upstream path (at the time of copy) |

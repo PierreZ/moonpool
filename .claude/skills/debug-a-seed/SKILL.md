@@ -19,7 +19,7 @@ it, in a test or in an example.
   `.set_iterations(1).set_debug_seeds(vec![seed])` locally (do not commit the
   pin) and run `nix develop --command cargo nextest run -p moonpool-sim
   <test_name> --nocapture`. Low-level provider tests seed `SimWorld::new_with_seed(seed)`
-  and drive with the `drive` helper from the root `AGENTS.md`.
+  and drive with `SimWorld::drive` (`crates/moonpool-sim/src/sim/drive.rs`).
 - **An example** (`cargo xtask sim run <name>`): the binaries in
   `crates/moonpool-sim-examples/src/bin/sim/` set seeds in code, not on the
   CLI; edit the builder call the same way and rerun through xtask (sancov) or

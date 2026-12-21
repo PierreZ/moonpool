@@ -53,7 +53,9 @@ jobs:
             echo "rust=false" >> "$GITHUB_OUTPUT"
           fi
 
-  clippy:
+  # scripts/check.sh: cargo fmt, clippy and the unit tests. The Stop hook of a
+  # cloud session runs the same script (.claude/hooks/on-stop.sh).
+  checks:
     needs: scope
     if: ${{ needs.scope.outputs.rust == 'true' }}
     runs-on: ubuntu-latest
@@ -61,19 +63,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: DeterminateSystems/magic-nix-cache-action@main
-      - name: Run cargo clippy
-        run: nix develop --command cargo clippy -- --deny warnings
-
-  fmt:
-    needs: scope
-    if: ${{ needs.scope.outputs.rust == 'true' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: DeterminateSystems/nix-installer-action@main
-      - uses: DeterminateSystems/magic-nix-cache-action@main
-      - name: Run cargo fmt
-        run: nix develop --command cargo fmt --all -- --check
+      - name: Run scripts/check.sh
+        run: scripts/check.sh
 
   test:
     needs: scope
