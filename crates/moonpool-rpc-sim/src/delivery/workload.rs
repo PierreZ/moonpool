@@ -60,13 +60,10 @@ pub enum DeliveryOp {
     /// The server replies and crashes at about the same time; a single
     /// attempt.
     Race,
-    /// Two datagrams back to back: each may run zero, one or two times,
-    /// and the second may overtake the first.
-    Datagram,
 }
 
 impl DeliveryOp {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 15] = [
         Self::Single,
         Self::SingleTimeout,
         Self::Reliable,
@@ -82,15 +79,11 @@ impl DeliveryOp {
         Self::Rediscover,
         Self::Pause,
         Self::Race,
-        Self::Datagram,
     ];
 
     /// Whether the operation's calls are at most once (else reliable).
     fn single_attempt(self) -> bool {
-        !matches!(
-            self,
-            Self::Reliable | Self::LostReliable | Self::Crash | Self::Datagram
-        )
+        !matches!(self, Self::Reliable | Self::LostReliable | Self::Crash)
     }
 }
 
@@ -100,7 +93,7 @@ pub struct DeliveryConfig {
     /// Operations per run.
     pub operations: usize,
     /// Relative weight per [`DeliveryOp`], in declaration order.
-    pub weights: [u32; 16],
+    pub weights: [u32; 15],
     /// Pause between operations, in milliseconds (half-open range).
     pub gap_ms: (u64, u64),
 }
@@ -111,7 +104,7 @@ impl DeliveryConfig {
     pub fn campaign() -> Self {
         Self {
             operations: 45,
-            weights: [18, 8, 15, 7, 5, 5, 6, 6, 7, 6, 4, 5, 3, 2, 4, 6],
+            weights: [18, 8, 15, 7, 5, 5, 6, 6, 7, 6, 4, 5, 3, 2, 4],
             gap_ms: (10, 200),
         }
     }
@@ -303,21 +296,6 @@ impl DeliveryWorkload {
                 {
                     // Queued proves nothing about execution: zero or one.
                     call.class = Class::Maybe;
-                }
-            }
-            DeliveryOp::Datagram => {
-                for _ in 0..2 {
-                    let job = self.job(Mode::Datagram, 0);
-                    let outcome = client.send_datagram(&job);
-                    self.record(job.id, op, &outcome);
-                    if outcome.is_ok()
-                        && let Some(call) = self.calls.last_mut()
-                    {
-                        // Queued proves nothing: zero, one or two runs (the
-                        // simulation repeats a datagram at most once).
-                        call.class = Class::Maybe;
-                        call.resends = 1;
-                    }
                 }
             }
             DeliveryOp::NoReply => self.no_reply(&client, ctx).await,
@@ -866,9 +844,7 @@ impl Workload for DeliveryWorkload {
             if single && call.lost_in_disconnect && receipts == 1 {
                 assert_sometimes!(true, "rpc reply lost after execution is reported ambiguous");
             }
-            if call.op == DeliveryOp::Datagram {
-                assert_sometimes!(receipts == 2, "rpc datagram executed twice");
-            } else if !single && receipts > 1 {
+            if !single && receipts > 1 {
                 duplicates += 1;
             }
             // A one-way request is a single attempt: the judge keeps it to

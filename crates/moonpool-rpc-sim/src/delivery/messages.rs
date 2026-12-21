@@ -24,8 +24,6 @@ pub enum Mode {
     /// Ask the fault script to crash the server, and reply `delay_ms`
     /// later: the reply and the disconnect race.
     ReplyThenCrash = 6,
-    /// A datagram: the handler notes when it arrives behind a later one.
-    Datagram = 7,
 }
 
 impl Mode {
@@ -40,7 +38,6 @@ impl Mode {
             4 => Self::LoseReply,
             5 => Self::Crash,
             6 => Self::ReplyThenCrash,
-            7 => Self::Datagram,
             _ => return None,
         })
     }

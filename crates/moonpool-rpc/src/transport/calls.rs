@@ -4,7 +4,6 @@ use std::sync::{Arc, Weak};
 
 use crate::RpcProviders;
 use futures::channel::oneshot;
-use moonpool_core::RandomProvider;
 
 use super::connection::{CloseReason, Connection, QueueRefusal, Transmit};
 use super::{
@@ -102,9 +101,6 @@ pub(super) fn credential_section(
 pub(super) fn overloaded() -> RpcError {
     RpcError::not_admitted(ErrorReason::Overloaded)
 }
-
-/// The longest a buggify site holds a datagram back.
-pub(crate) const LATE_DATAGRAM_MAX: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl<P: RpcProviders> Shared<P> {
     /// Why a request carrying a credential must not be written on
@@ -369,60 +365,6 @@ impl<P: RpcProviders> Shared<P> {
             Err(QueueRefusal::Full) => Err(overloaded()),
             Err(QueueRefusal::Closed) => Err(RpcError::not_admitted(ErrorReason::Disconnected)),
         }
-    }
-
-    /// A datagram: a one-way request whose contract allows zero, one or more
-    /// executions in any order. Outside a simulation it is
-    /// [`send_one_way`](Self::send_one_way). In a simulation two buggify
-    /// fault sites bend it within that contract during the chaos window:
-    /// one holds the datagram back for up to [`LATE_DATAGRAM_MAX`], so
-    /// later ones overtake it; the other sends it a second time.
-    pub(crate) fn send_datagram(
-        &self,
-        endpoint: &Endpoint,
-        identity: CallIdentity,
-        body: Vec<u8>,
-        credentials: Option<Arc<dyn CredentialSource>>,
-    ) -> Result<(), RpcError> {
-        // Both sites stop once the run entered its recovery tail, so the
-        // system converges on a quiet network after the faults stop.
-        if moonpool_buggify::buggify_fault_with_prob!(0.25) {
-            // A datagram that send would refuse is refused before it is
-            // held: shutdown, credentials and the frame limit with them.
-            let (_, metadata) = self.call_credentials(credentials.clone(), endpoint)?;
-            self.precheck(
-                &self.lock(),
-                endpoint,
-                request_envelope_len(body.len()) + metadata.len(),
-            )?;
-            let delay = LATE_DATAGRAM_MAX.mul_f64(self.random().random_ratio());
-            let late = super::LateDatagram {
-                endpoint: *endpoint,
-                identity,
-                body,
-                credentials,
-                delay,
-            };
-            if self
-                .commands
-                .unbounded_send(super::Command::LateDatagram(late))
-                .is_err()
-            {
-                return Err(RpcError::not_admitted(ErrorReason::Shutdown));
-            }
-            Counters::bump(&self.counters.injected_datagram_delays);
-            return Ok(());
-        }
-        let repeat = moonpool_buggify::buggify_fault_with_prob!(0.25)
-            .then(|| (body.clone(), credentials.clone()));
-        self.send_one_way(endpoint, identity, body, credentials)?;
-        if let Some((body, credentials)) = repeat {
-            // The first copy left: the second is the fault, and its own
-            // refusal changes nothing the caller can see.
-            Counters::bump(&self.counters.injected_datagram_repeats);
-            let _ = self.send_one_way(endpoint, identity, body, credentials);
-        }
-        Ok(())
     }
 
     /// Decide whether a request frame may leave on `connection`: it must fit
