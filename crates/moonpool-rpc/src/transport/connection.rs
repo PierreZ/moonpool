@@ -189,7 +189,7 @@ struct QueueState {
     /// their replies: no new request goes on it, and it closes as
     /// [`CloseReason::Replaced`] once nothing is owed in either direction.
     draining: bool,
-    /// Frames received so far (liveness).
+    /// Socket reads that brought bytes so far (liveness).
     received: u64,
     /// When the last frame arrived.
     last_received: Duration,
@@ -642,7 +642,7 @@ impl Connection {
         self.lock().draining
     }
 
-    /// A frame arrived at `now`.
+    /// Bytes arrived at `now`, whether or not they complete a frame.
     pub(crate) fn note_received(&self, now: Duration) {
         let mut queue = self.lock();
         queue.received += 1;
@@ -655,7 +655,7 @@ impl Connection {
         queue.last_used = queue.last_used.max(now);
     }
 
-    /// Frames received so far.
+    /// How many times bytes arrived so far.
     pub(crate) fn received(&self) -> u64 {
         self.lock().received
     }
@@ -677,7 +677,7 @@ impl Connection {
 
     /// Close if idle at `now`: nothing queued to write, no reply or stream
     /// owed, and no traffic for `idle` — measured from the last request or
-    /// reply when `selected`, from the last received frame otherwise (an
+    /// reply when `selected`, from the last received bytes otherwise (an
     /// inbound session this side only serves). The caller has checked that
     /// no pending call rides on it. A draining connection closes as
     /// [`CloseReason::Replaced`]. Returns whether it closed.
@@ -967,11 +967,15 @@ where
 /// `on_frame` never waits: every frame is handled (queued, answered,
 /// refused) synchronously, so a full application queue can never stall
 /// the reader or the control frames behind it.
+///
+/// `on_read` runs once per socket read, with how many bytes it brought,
+/// before the frames that they complete.
 pub(crate) async fn read_loop<R: AsyncRead + Unpin>(
     mut reader: R,
     max_frame_bytes: u32,
     chunk_bytes: usize,
     batch: usize,
+    mut on_read: impl FnMut(usize),
     mut on_frame: impl FnMut(Vec<u8>) -> Result<(), CloseReason>,
 ) -> CloseReason {
     // Only a `Hello` is valid until the first frame passed: a small limit
@@ -999,6 +1003,7 @@ pub(crate) async fn read_loop<R: AsyncRead + Unpin>(
                 ))
             };
         }
+        on_read(read);
         decoder.feed(&chunk[..read]);
         loop {
             match decoder.next_frame() {
