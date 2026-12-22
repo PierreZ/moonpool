@@ -228,7 +228,16 @@ pub fn buggify_enter_recovery() {
     with_state(|state| state.recovering = true);
 }
 
-/// Whether [`buggify_enter_recovery`] ran since the last [`buggify_init`].
+/// Leave a recovery tail that was only a quiet gap: the disruptive sites
+/// fire again, as before [`buggify_enter_recovery`]. A simulation runtime
+/// calls this when a later chaos window of the same run starts. The sites'
+/// activation decisions stay those of the run.
+pub fn buggify_exit_recovery() {
+    with_state(|state| state.recovering = false);
+}
+
+/// Whether [`buggify_enter_recovery`] ran since the last [`buggify_init`]
+/// (or the last [`buggify_exit_recovery`]).
 #[must_use]
 pub fn buggify_is_recovering() -> bool {
     with_state(|state| state.recovering)
