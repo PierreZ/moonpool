@@ -16,6 +16,9 @@ use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_journal::{Batch, Id, Journal, OpenError, ReadError};
 use moonpool_sim::{SimStorageProvider, SimWorld, StorageConfiguration, WritebackErrorReporting};
 
+mod tools;
+pub(crate) use tools::{Rng, cut_after};
+
 use super::{DIR, JOURNAL, config, id, ip, payload, run, runtime};
 
 #[derive(Clone, Copy, Debug)]
@@ -67,21 +70,6 @@ enum Step {
     Commit(Pending),
     Merge(u64),
     Scrub(u64),
-}
-
-/// A tiny deterministic generator.
-pub(crate) struct Rng(u64);
-
-impl Rng {
-    pub(crate) fn below(&mut self, n: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 % n.max(1)
-    }
-    fn pick<T: Copy>(&mut self, options: &[T]) -> T {
-        options[usize::try_from(self.below(options.len() as u64)).expect("small")]
-    }
 }
 
 fn storage(model: CrashModel, rng: &mut Rng) -> StorageConfiguration {
@@ -169,10 +157,10 @@ type J = Journal<SimStorageProvider>;
 /// Crash a writer over and over, judging each recovery.
 pub(crate) fn crash_loop(seed: u64, model: CrashModel, tally: &mut Tally) {
     runtime().block_on(async {
-        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut rng = Rng::new(seed);
         // Its own stream for the out-of-band rot, so the batches of each
         // seed stay as they are.
-        let mut rots = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+        let mut rots = Rng::with_stride(seed, 0xD1B5_4A32_D192_ED03);
         let mut sim = SimWorld::new_with_seed(seed);
         sim.set_storage_config(storage(model, &mut rng));
         let ledger: Shared = Arc::new(Mutex::new(Ledger {
@@ -246,31 +234,6 @@ pub(crate) fn crash_loop(seed: u64, model: CrashModel, tally: &mut Tally) {
             tally.prefix_dropped += 1;
         }
     });
-}
-
-/// Step the world for `handle` at most `budget` times, then cut it off
-/// wherever it is.
-pub(crate) async fn cut_after<T>(
-    sim: &mut SimWorld,
-    handle: tokio::task::JoinHandle<T>,
-    budget: u64,
-) {
-    for _ in 0..budget {
-        if handle.is_finished() {
-            break;
-        }
-        if sim.pending_event_count() > 0 {
-            sim.step();
-        }
-        tokio::task::yield_now().await;
-    }
-    handle.abort();
-    // A check inside the task that failed fails the test.
-    if let Err(error) = handle.await
-        && error.is_panic()
-    {
-        std::panic::resume_unwind(error.into_panic());
-    }
 }
 
 /// Flip one byte of one valid hint record of a random pair, durably, whose
