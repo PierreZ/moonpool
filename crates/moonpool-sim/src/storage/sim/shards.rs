@@ -2515,7 +2515,10 @@ mod tests {
 
         // Damage nobody judged turns the rule red.
         sim.refresh_shard_copies(None);
-        assert!(book.tick(Duration::from_millis(1)).is_empty());
+        assert!(
+            book.tick(Duration::from_millis(1)).is_empty(),
+            "a whole copy is no breach"
+        );
         sim.corrupt_process_file_bytes(ip(D), "d/f", 0..512)
             .expect("corrupt");
         sim.refresh_shard_copies(None);
