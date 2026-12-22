@@ -1296,6 +1296,20 @@ impl NetworkSimulation {
             .or_insert(latency)
     }
 
+    /// The time a connect of `id` takes, `delay` the sample of the connect
+    /// latency: its SYN crosses the link and the answer comes back,
+    /// both at the pace of the slower end.
+    pub(crate) fn connect_delay(&self, id: ConnectionId, delay: Duration) -> Duration {
+        let (there, slowness) = self.link_quality(id);
+        let back = self
+            .paired(id)
+            .map_or(Duration::ZERO, |peer| self.link_quality(peer).0);
+        delay
+            .saturating_add(there)
+            .saturating_add(back)
+            .saturating_mul(slowness)
+    }
+
     fn sample_link_latency(
         &self,
         config: &LinkLatencyConfig,
@@ -1665,6 +1679,14 @@ impl NetworkSimulation {
         let paired = self.paired(id);
         if close_send && let Some(c) = self.state.connections.get_mut(&id) {
             c.flags.set_send_closed(true);
+            // A FIN that waits behind bytes this cut loses must not go out:
+            // the peer would take the stream as complete. The stream has no
+            // FIN then, and its close sends an RST.
+            if c.flags.graceful_close_pending() && !c.send_buffer.is_empty() {
+                crate::assert_reachable!("network: a cut loses the bytes before a waiting FIN");
+                c.flags.set_graceful_close_pending(false);
+                c.flags.set_fin_queued(false);
+            }
         }
         if close_send {
             self.discard_send_queue(id);

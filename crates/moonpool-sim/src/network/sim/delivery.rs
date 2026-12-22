@@ -444,28 +444,7 @@ impl NetworkSimulation {
         now: Duration,
         actions: &mut NetworkActions,
     ) {
-        let Some(snapshot) = self.connection(id).map(|connection| {
-            (
-                connection.paired_connection,
-                connection.local_ip,
-                connection.remote_ip,
-            )
-        }) else {
-            return;
-        };
-        let (paired_id, local_ip, remote_ip) = snapshot;
-        let pair_extra = local_ip
-            .zip(remote_ip)
-            .and_then(|pair| self.state.pair_latencies.get(&pair).copied())
-            .unwrap_or(Duration::ZERO);
-        let slow_factor = [local_ip, remote_ip]
-            .into_iter()
-            .flatten()
-            .map(|ip| self.state.slow_factor(ip))
-            .max()
-            .unwrap_or(1);
         let partial_max = self.state.config.chaos.partial_write_max_bytes;
-        let write_latency = self.state.config.write_latency.clone();
         let Some(connection) = self.state.connections.get_mut(&id) else {
             return;
         };
@@ -494,20 +473,15 @@ impl NetworkSimulation {
                 });
             }
         }
-        // Every chunk samples its own write latency: the chunks of a burst,
-        // the two parts of a partial write and the slices of a vectored
-        // write each cross the link. The FIFO floor in `put_in_flight` keeps
-        // a chunk with a shorter sample behind the one before it.
-        let base_delay = crate::network::sample_latency(&write_latency);
-        // A gray failure slows every chunk to or from a slow process.
-        let at = now.max(ready_at).saturating_add(
-            base_delay
-                .saturating_add(pair_extra)
-                .saturating_mul(slow_factor),
-        );
         let queue_drained = connection.send_buffer.is_empty();
         let close_pending = connection.flags.graceful_close_pending();
-        if paired_id.is_some() {
+        let paired = connection.paired_connection.is_some();
+        // Every chunk samples its own latency: the chunks of a burst, the two
+        // parts of a partial write and the slices of a vectored write each
+        // cross the link. The FIFO floor in `put_in_flight` keeps a chunk
+        // with a shorter sample behind the one before it.
+        let at = now.max(ready_at).saturating_add(self.sample_link_delay(id));
+        if paired {
             self.put_in_flight(id, InFlightPayload::Data(data), at, now, actions);
         }
         let Some(connection) = self.state.connections.get_mut(&id) else {
@@ -524,6 +498,35 @@ impl NetworkSimulation {
         }
     }
 
+    /// The time one segment that `id` sends now takes to its peer, whatever
+    /// the segment is: a chunk of data, a FIN or an RST. One draw of the
+    /// write latency, plus the fixed latency of the link, times the gray
+    /// failure of the slower end.
+    fn sample_link_delay(&self, id: ConnectionId) -> Duration {
+        let base = crate::network::sample_latency(&self.state.config.write_latency);
+        let (extra, slowness) = self.link_quality(id);
+        base.saturating_add(extra).saturating_mul(slowness)
+    }
+
+    /// The link from `id` to its peer: the fixed latency of the pair, and
+    /// the factor by which the slower of its two ends slows every segment.
+    pub(super) fn link_quality(&self, id: ConnectionId) -> (Duration, u32) {
+        let (local, remote) = self
+            .connection(id)
+            .map_or((None, None), |c| (c.local_ip, c.remote_ip));
+        let extra = local
+            .zip(remote)
+            .and_then(|pair| self.state.pair_latencies.get(&pair).copied())
+            .unwrap_or(Duration::ZERO);
+        let slowness = [local, remote]
+            .into_iter()
+            .flatten()
+            .map(|ip| self.state.slow_factor(ip))
+            .max()
+            .unwrap_or(1);
+        (extra, slowness)
+    }
+
     /// Put `id`'s FIN on the wire, behind every data chunk in flight.
     pub(super) fn put_fin_in_flight(
         &mut self,
@@ -531,19 +534,7 @@ impl NetworkSimulation {
         now: Duration,
         actions: &mut NetworkActions,
     ) {
-        if self
-            .connection(id)
-            .is_none_or(|connection| connection.paired_connection.is_none())
-        {
-            return;
-        }
-        self.put_in_flight(
-            id,
-            InFlightPayload::Fin,
-            now.saturating_add(Duration::from_nanos(1)),
-            now,
-            actions,
-        );
+        self.put_last_in_flight(id, InFlightPayload::Fin, now, actions);
     }
 
     /// Put `id`'s RST on the wire, behind every item in flight.
@@ -553,22 +544,27 @@ impl NetworkSimulation {
         now: Duration,
         actions: &mut NetworkActions,
     ) {
+        self.put_last_in_flight(id, InFlightPayload::Rst, now, actions);
+    }
+
+    /// Put the FIN or the RST that ends `id`'s stream on the wire. It crosses
+    /// the link like a chunk of data, so a peer never learns of a close or a
+    /// death sooner than the link could tell it.
+    fn put_last_in_flight(
+        &mut self,
+        id: ConnectionId,
+        payload: InFlightPayload,
+        now: Duration,
+        actions: &mut NetworkActions,
+    ) {
         if self
             .connection(id)
             .is_none_or(|connection| connection.paired_connection.is_none())
         {
             return;
         }
-        // An RST crosses the link like a data segment: it takes the link's
-        // latency, so a peer never learns of a death at the same instant.
-        let latency = crate::network::sample_latency(&self.state.config.write_latency);
-        self.put_in_flight(
-            id,
-            InFlightPayload::Rst,
-            now.saturating_add(latency.max(Duration::from_nanos(1))),
-            now,
-            actions,
-        );
+        let delay = self.sample_link_delay(id).max(Duration::from_nanos(1));
+        self.put_in_flight(id, payload, now.saturating_add(delay), now, actions);
     }
 
     /// Sample a clog duration and return the deadline at which a clog
