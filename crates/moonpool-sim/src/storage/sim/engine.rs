@@ -727,12 +727,6 @@ impl StorageEngine {
         let file = self.file_of(owner, path)?;
         let len = file.image.durable_size();
         if file.image.corrupt_bytes(bytes.clone()) {
-            if !bytes.is_empty() {
-                // Exactly these bytes: the fault engine judged them, and the
-                // end-of-run copy count must judge the same ones, not the
-                // sectors' other bytes.
-                file.image.mark_damaged_bytes(bytes);
-            }
             Ok(())
         } else {
             Err(StorageError::OutOfRange {

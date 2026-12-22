@@ -46,6 +46,11 @@ impl DamageMarks {
         self.whole.is_set(as_index(sector)) || self.spans.contains_key(&sector)
     }
 
+    /// Whether `sector` has wrong bytes that are known one by one.
+    pub(super) fn has_spans(&self, sector: u64) -> bool {
+        self.spans.contains_key(&sector)
+    }
+
     /// Whether any sector is marked.
     pub(super) fn any(&self) -> bool {
         !self.spans.is_empty() || self.whole.any_in(0..self.whole.len() as u64)
@@ -123,6 +128,32 @@ impl DamageMarks {
             }
         }
         marked
+    }
+
+    /// The marked bytes of `bytes`, all inside `sector`.
+    pub(super) fn within(&self, sector: u64, bytes: Range<u64>) -> Vec<Range<u64>> {
+        if self.whole.is_set(as_index(sector)) {
+            return vec![bytes];
+        }
+        self.spans
+            .get(&sector)
+            .into_iter()
+            .flatten()
+            .map(|span| span.start.max(bytes.start)..span.end.min(bytes.end))
+            .filter(|span| !span.is_empty())
+            .collect()
+    }
+
+    /// The file ends at `len` now: the marks on the bytes past it end.
+    pub(super) fn truncate(&mut self, len: u64) {
+        let sector = len / SECTOR;
+        let kept = self.within(sector, sector * SECTOR..len);
+        self.spans.split_off(&sector);
+        if !self.whole.is_set(as_index(sector)) {
+            for bytes in kept {
+                self.mark_bytes(sector, bytes);
+            }
+        }
     }
 
     /// Take the marks `from` has on `sector`.
