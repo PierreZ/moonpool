@@ -28,7 +28,11 @@ impl NetworkSimulation {
     /// an item is delivered only from the head, only once its `deliver_at`
     /// has passed, and never while the direction is held by a partition. A
     /// stale event (its item already delivered, or re-timed by a heal) finds
-    /// nothing to do. Faults are judged *now*, at landing, not when the
+    /// nothing to do. An event never lands an item queued after the one it
+    /// names: that item has its own event. Under the CPU model an event
+    /// fires later than its item's `deliver_at`, by the CPU time of the poll
+    /// that sent it, so the item behind (the RST of a stream closed and
+    /// dropped in one poll) can already be due. Faults are judged *now*, at landing, not when the
     /// chunk was put on the wire: a partition or black hole injected while
     /// the bytes were in flight still decides their fate.
     pub(super) fn handle_delivery(
@@ -49,7 +53,7 @@ impl NetworkSimulation {
             let Some(head) = connection.in_flight.front() else {
                 return;
             };
-            if head.deliver_at > now {
+            if head.seq > seq || head.deliver_at > now {
                 return;
             }
             // A partition that somehow reached this direction without freezing
@@ -69,10 +73,6 @@ impl NetworkSimulation {
             let Some(item) = connection.in_flight.pop_front() else {
                 return;
             };
-            debug_assert!(
-                item.seq <= seq,
-                "a delivery event never lands an item queued after the one it names"
-            );
             self.land(sender, item.payload, now, actions, wakes);
         }
     }

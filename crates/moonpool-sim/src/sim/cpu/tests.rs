@@ -889,3 +889,81 @@ fn recovery_ends_a_pause_under_the_cpu_model() {
         );
     });
 }
+
+/// A FIN and an RST put on the wire by one poll that costs more CPU time
+/// than the link's latency: the FIN's event fires when the RST is due too.
+/// Each lands on its own event, and the peer reads the end of the stream or
+/// the reset.
+#[test]
+fn a_close_and_a_reset_in_one_costly_poll_both_land() {
+    let mut sim = world(1, CpuModel::new(Duration::from_micros(5), 0, 0));
+    let mut config = zero_latency();
+    let latency = Duration::from_micros(100);
+    config.write_latency = LatencyDistribution::Uniform {
+        start: latency,
+        end: latency,
+    };
+    sim.set_network_config(config);
+    Executor::new(1).block_on(async {
+        let provider = sim.network_provider(SERVER);
+        let server = spawn_owned("server", SERVER, async move {
+            let listener = provider.bind("10.0.1.1:80").await.expect("bind");
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            // One of the two bytes stays unread, so the drop resets.
+            let mut byte = [0_u8; 1];
+            stream.read_exact(&mut byte).await.expect("one byte");
+            moonpool_buggify::cpu_charge(latency + Duration::from_micros(50));
+            stream.close().await.expect("shutdown");
+            drop(stream);
+        });
+        let provider = sim.network_provider(CLIENT);
+        let time = sim.time_provider();
+        let client = spawn("client", async move {
+            time.sleep(Duration::from_millis(1)).await.expect("sleep");
+            let mut stream = provider.connect("10.0.1.1:80").await.expect("connect");
+            stream.write_all(b"ab").await.expect("write");
+            let mut byte = [0_u8; 1];
+            let end = stream.read(&mut byte).await.map_err(|error| error.kind());
+            time.sleep(Duration::from_millis(1)).await.expect("sleep");
+            let after = stream.write_all(b"c").await.map_err(|error| error.kind());
+            (end, after)
+        });
+        run(&mut sim).await;
+        server.await.expect("server");
+        let (end, after) = client.await.expect("client");
+        assert_eq!(end, Ok(0), "the FIN lands first");
+        assert!(after.is_err(), "the RST landed behind it: {after:?}");
+    });
+}
+
+/// A panic under the world lock poisons it. The unwind then drops the
+/// executor, its parked runnables and the streams of its tasks, which all
+/// reach the world: the panic must come out as a panic, not abort the
+/// process.
+#[test]
+fn a_panic_under_the_world_lock_unwinds_and_does_not_abort() {
+    let mut sim = world(1, CpuModel::new(Duration::from_millis(1), 0, 0));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Executor::new(1).block_on(async {
+            for port in 80..83 {
+                let provider = sim.network_provider(SERVER);
+                spawn_owned("listener", SERVER, async move {
+                    let listener = provider
+                        .bind(&format!("10.0.1.1:{port}"))
+                        .await
+                        .expect("bind");
+                    listener.accept().await.expect("accept");
+                })
+                .detach();
+            }
+            run(&mut sim).await;
+            let _guard = sim.inner.write();
+            panic!("the engine is broken");
+        });
+    }));
+    let panic = outcome.expect_err("the panic comes out");
+    assert_eq!(
+        panic.downcast_ref::<&str>().copied(),
+        Some("the engine is broken")
+    );
+}
