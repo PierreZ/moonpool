@@ -16,9 +16,10 @@
 //!
 //! A record whose key is too long for it (its key is in the batch's key
 //! area) does not say its key without one more read: the walk passes it,
-//! and the keydir walk at the end of the pair finds its key, once per
-//! pair. A key area read as records decodes as nothing the keydir points
-//! at.
+//! and the keydir walk at the end of the pair finds its key. The cursor
+//! then carries the keys that walk found, so both walks happen once per
+//! pair, however many calls the copies take. A key area read as records
+//! decodes as nothing the keydir points at.
 //!
 //! A hint record can be damaged, or a block of the hint file can fail to
 //! read, while its entry is live: the open rebuilt that key from its
@@ -54,6 +55,7 @@
 
 use std::collections::BTreeSet;
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::{Journal, Located};
 use crate::batch::{Batch, Write};
@@ -71,12 +73,24 @@ use moonpool_core::LocalStorageProvider;
 /// key: a hint record, and the damaged live entries the merge passed
 /// in the pair, to report again. A live key whose hint record is
 /// before the cursor and not in that list (its record was damaged, or the
-/// medium failed to read it) is found by the keydir walk.
+/// medium failed to read it) is found by the keydir walk. Once that walk
+/// was made, `rest` holds what it found and the hint file is not read again.
 #[derive(Clone, Debug)]
 pub(super) struct Cursor<K> {
     pair: u64,
     hint_off: u64,
     damaged: Vec<K>,
+    rest: Option<Rest<K>>,
+}
+
+/// The keys of a pair that its keydir walk found, with their hint records,
+/// in hint order. Their pair is closed, so none is added later: a key only
+/// leaves, when a write moves it. The merge copies them from `next` on. The
+/// list is shared, because a failed call goes back to the cursor it had.
+#[derive(Clone, Debug)]
+struct Rest<K> {
+    keys: Arc<[(K, u64)]>,
+    next: usize,
 }
 
 /// What one [`Journal::merge`] call did.
@@ -101,10 +115,14 @@ pub struct Merge<K = u64> {
     /// merge walked the keydir for them, as a merge did before the cursor.
     /// A walk that found only keys in a key area, which the hint walk
     /// passes by design, is not counted: on a disk with no damage this
-    /// stays zero. Hints lost beside a damaged entry count until a scrub
-    /// writes them back, also once that entry is written again.
+    /// stays zero. The walk is made and counted once per pair, by the call
+    /// that reaches the end of its hint file, and once more after an open.
     pub keydir_walks: u32,
-    /// Only the active pair is left: there is nothing to merge.
+    /// Only the active pair is left: there is nothing to merge. Live data
+    /// larger than one pair never fits in the active pair, so a loop that
+    /// waits for this copies it for ever. To compact what is there now, stop
+    /// when the pairs older than the one that is active at the start are
+    /// gone from [`Journal::pairs`].
     pub done: bool,
 }
 
@@ -223,6 +241,8 @@ struct PairPass<K> {
     /// The live keys of the pair whose entry is damaged, reported by
     /// this call: the pair stays.
     damaged: Vec<K>,
+    /// What the keydir walk of the pair found, if it was made.
+    rest: Option<Rest<K>>,
 }
 
 impl<K> Default for PairPass<K> {
@@ -233,6 +253,7 @@ impl<K> Default for PairPass<K> {
             stopped: None,
             hint_end: 0,
             damaged: Vec::new(),
+            rest: None,
         }
     }
 }
@@ -247,6 +268,7 @@ impl<K> PairPass<K> {
             pair,
             hint_off: self.stopped.unwrap_or(self.hint_end),
             damaged: self.damaged,
+            rest: self.rest,
         })
     }
 }
@@ -364,7 +386,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// Copy what the batch has room for of pair `number`'s live entries:
     /// walk its hint file from the cursor and ask the keydir of each record,
     /// then walk the keydir for the pair if the hint walk did not meet every
-    /// live key.
+    /// live key. A cursor past both walks goes on with what they found.
     async fn merge_pair(
         &mut self,
         number: u64,
@@ -378,9 +400,10 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         }
         let hint_end = self.hint_end_of(number);
         pass.hint_end = hint_end;
-        let (mut at, passed) = start.map_or((BLOCK_U64, Vec::new()), |cursor| {
-            (cursor.hint_off, cursor.damaged)
+        let (mut at, passed, rest) = start.map_or((BLOCK_U64, Vec::new(), None), |cursor| {
+            (cursor.hint_off, cursor.damaged, cursor.rest)
         });
+        pass.rest = rest;
         let mut met = 0_usize;
         // The damaged entries the cursor passed, reported again while they
         // still point here: the caller has not written them again.
@@ -395,6 +418,10 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         }
         if copies.full() {
             pass.stopped = Some(at);
+            return Ok(pass);
+        }
+        if pass.rest.is_some() {
+            self.copy_rest(number, copies, &mut pass).await?;
             return Ok(pass);
         }
         let mut piece = FIRST_HINT_READ;
@@ -444,9 +471,50 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             if live.iter().any(|(_, located)| located.key_at.is_none()) {
                 copies.out.keydir_walks += 1;
             }
-            self.copy_live(number, &live, copies, &mut pass).await?;
+            pass.rest = Some(Rest {
+                keys: live
+                    .into_iter()
+                    .map(|(key, located)| (key, located.hint_at))
+                    .collect(),
+                next: 0,
+            });
+            self.copy_rest(number, copies, &mut pass).await?;
         }
         Ok(pass)
+    }
+
+    /// Copy what the batch has room for of the keys that the keydir walk of
+    /// pair `number` found. A key that no longer points at the hint record
+    /// it had then was written again, moved or cleared: it is passed.
+    async fn copy_rest(
+        &mut self,
+        number: u64,
+        copies: &mut Copies<K>,
+        pass: &mut PairPass<K>,
+    ) -> Result<(), CommitError<K>> {
+        let Some(Rest { keys, mut next }) = pass.rest.take() else {
+            return Ok(());
+        };
+        while next < keys.len() && pass.stopped.is_none() {
+            // As many as one batch can take: a call that copies a little
+            // does not look up every key that is left.
+            let end = keys.len().min(next + MAX_BATCH_RECORDS);
+            let piece = &keys[next..end];
+            let live: Vec<(K, Located)> = piece
+                .iter()
+                .filter_map(|(key, hint_at)| {
+                    let located = self.keydir.slots.get(key)?;
+                    (located.file == number && located.hint_at == *hint_at)
+                        .then(|| (key.clone(), *located))
+                })
+                .collect();
+            self.copy_live(number, &live, copies, pass).await?;
+            next = pass.stopped.map_or(end, |stopped| {
+                next + piece.partition_point(|(_, hint_at)| *hint_at < stopped)
+            });
+        }
+        pass.rest = Some(Rest { keys, next });
+        Ok(())
     }
 
     /// The key `hint` names and the keydir's record of it, if it still

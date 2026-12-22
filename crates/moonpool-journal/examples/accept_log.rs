@@ -19,7 +19,8 @@
 //! 5. **Compact.** Slots below 7 are chosen and applied, so the acceptor
 //!    raises the floor past them. Every open started a new file pair, as in
 //!    bitcask; `merge` copies the live slots of the old pairs into the
-//!    active one and deletes the old pairs, until one pair is left.
+//!    active one and deletes the old pairs, until the pairs that were old
+//!    at the start are gone.
 //! 6. **Scrub.** A hint record rots behind the journal's back while it runs.
 //!    Nothing reads it until the next open, when its entry may have rotted
 //!    too. `scrub` reads the whole journal back from the device and rebuilds
@@ -161,16 +162,16 @@ async fn main() -> Result<()> {
     batch.truncate_prefix(7);
     journal.commit(batch).await?;
     println!("  pairs before: {:?}", journal.pairs());
-    loop {
+    // Not until `merge.done`: live data larger than one pair is never in
+    // the active pair alone, and that loop would copy it for ever.
+    let active = *journal.pairs().last().ok_or("an active pair")?;
+    while journal.pairs()[0] < active {
         let merge = journal.merge(1 << 20).await?;
         println!(
             "  merge: copied {} slots ({} bytes), removed {} pairs",
             merge.copied, merge.bytes, merge.pairs_removed
         );
         assert!(merge.damaged.is_empty(), "nothing is damaged");
-        if merge.done {
-            break;
-        }
     }
     println!("  pairs after: {:?}", journal.pairs());
     assert_eq!(journal.pairs().len(), 1, "only the active pair is left");
