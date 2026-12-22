@@ -93,18 +93,9 @@ fn is_media_error(error: &io::Error) -> bool {
 }
 
 /// Read whole blocks from `first_block` into `buf`, zero-filling every block
-/// the medium fails to read. Returns the filled buffer.
-pub(crate) async fn read_blocks<F: LocalStorageFile>(
-    file: &BlockFile<F>,
-    first_block: u64,
-    buf: AlignedBuf,
-) -> io::Result<AlignedBuf> {
-    Ok(read_blocks_marked(file, first_block, buf).await?.0)
-}
-
-/// [`read_blocks`], and the indexes (from `first_block`) of the blocks the
-/// medium failed to read twice, which read as zeros.
-async fn read_blocks_marked<F: LocalStorageFile>(
+/// the medium fails to read. Returns the filled buffer and the indexes (from
+/// `first_block`) of the blocks the medium failed to read twice.
+async fn read_blocks<F: LocalStorageFile>(
     file: &BlockFile<F>,
     first_block: u64,
     buf: AlignedBuf,
@@ -228,7 +219,7 @@ pub(crate) async fn read_bytes<F: LocalStorageFile>(
     let start = offset / BLOCK_U64 * BLOCK_U64;
     let end = align_up(offset + u64_of(len), BLOCK_U64);
     let buf = file.buffer(usize_of((end - start) / BLOCK_U64))?;
-    let (buf, failed) = read_blocks_marked(file, start / BLOCK_U64, buf).await?;
+    let (buf, failed) = read_blocks(file, start / BLOCK_U64, buf).await?;
     let skip = usize_of(offset - start);
     let unreadable = failed
         .into_iter()
@@ -241,6 +232,26 @@ pub(crate) async fn read_bytes<F: LocalStorageFile>(
         len,
         unreadable,
     })
+}
+
+/// Read `len` bytes at `offset` and decode them. Bytes that do not decode are
+/// read once more before the verdict: a read can come back wrong (from
+/// another place, or through a bad cable) over a disk that is whole. Bytes
+/// the medium failed to read were read twice already.
+pub(crate) async fn read_decoded<F: LocalStorageFile, T>(
+    file: &BlockFile<F>,
+    offset: u64,
+    len: usize,
+    decode: impl Fn(&[u8]) -> Option<T>,
+) -> io::Result<(ReadBytes, Option<T>)> {
+    let bytes = read_bytes(file, offset, len).await?;
+    let decoded = decode(&bytes);
+    if decoded.is_some() || !bytes.unreadable().is_empty() {
+        return Ok((bytes, decoded));
+    }
+    let bytes = read_bytes(file, offset, len).await?;
+    let decoded = decode(&bytes);
+    Ok((bytes, decoded))
 }
 
 /// Write `buf` (a whole number of blocks) at block `first_block`, with no

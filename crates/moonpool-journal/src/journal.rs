@@ -18,7 +18,7 @@ use crate::format::{
     crc, encode_range, entry_footprint, journal_tag, key_area_len, slot_blocks, u64_of, usize_of,
 };
 use crate::io::{
-    block_buf, blocks_held, is_full, read_bytes, read_from_device, write_blocks_durable,
+    block_buf, blocks_held, is_full, read_decoded, read_from_device, write_blocks_durable,
 };
 use crate::key::{Key, MAX_KEY};
 use crate::meta::{META_NAME, MetaFile, remove_leftover};
@@ -28,7 +28,7 @@ use crate::pair::{
 use crate::records;
 use crate::recover::{Context, Fence, FileScan, Resolved, scan};
 use crate::reserve;
-use crate::runs::{Run, Want, plan, read_run};
+use crate::runs::{Want, plan, read_run};
 use crate::{CommitError, Durable, OpenError, ReadError};
 
 mod merge;
@@ -279,9 +279,8 @@ pub struct Recovery<K = u64> {
     /// File pairs deleted: below the metainfo's first pair, or left
     /// empty by a crashed creation.
     pub files_removed: u32,
-    /// File header copies found damaged (the twin served). The open repairs
-    /// those of a last pair that no batch went into; [`Journal::scrub`]
-    /// repairs every one.
+    /// File header copies found damaged (the twin served). The open writes
+    /// each one again, unless the disk is full.
     pub headers_damaged: u32,
     /// The last batch in the log.
     pub last_batch: u64,
@@ -744,8 +743,9 @@ async fn read_header<F: LocalStorageFile>(
             damaged += 1;
             continue;
         }
-        let block = read_bytes(file, 0, BLOCK).await?;
-        if let Some(header) = FileHeader::decode(&block, copy) {
+        let decode = |block: &[u8]| FileHeader::decode(block, copy);
+        let (block, header) = read_decoded(file, 0, BLOCK, decode).await?;
+        if let Some(header) = header {
             found = found.or(Some(header));
         } else {
             damaged += 1;
@@ -1023,17 +1023,32 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         if let Some(number) = unused {
             // A pair with no batch in it has no tail to fence: it stays the
             // active one. It goes on with both header copies whole, as a new
-            // pair does. A full disk may refuse the write (a crash can leave
-            // a copy with no room of its own): the twin serves then.
-            match journal.repair_headers(number).await {
-                Err(error) if is_full(&error) => journal.poisoned = false,
-                repaired => drop(repaired?),
-            }
+            // pair does.
+            journal.repair_header_copies(number).await?;
         } else {
             recovery.hints_rewritten = journal.seal_tail(rewrite, &fence_header).await?;
         }
+        if recovery.headers_damaged > 0 {
+            // The twins served. A second fault on one of them would refuse
+            // the journal, so no pair waits for a scrub.
+            let numbers: Vec<u64> = journal.pairs.keys().copied().collect();
+            for number in numbers {
+                journal.repair_header_copies(number).await?;
+            }
+        }
         journal.claim_copy();
         Ok(Some((journal, recovery)))
+    }
+
+    /// [`repair_headers`](Self::repair_headers) at open. A full disk may
+    /// refuse the write (a crash can leave a copy with no room of its own):
+    /// the twin serves then.
+    async fn repair_header_copies(&mut self, number: u64) -> std::io::Result<()> {
+        match self.repair_headers(number).await {
+            Err(error) if is_full(&error) => self.poisoned = false,
+            repaired => drop(repaired?),
+        }
+        Ok(())
     }
 
     /// Write the hints of the last pair's tail batches back, start the pair
@@ -1370,9 +1385,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         }
         let pair = self.pairs.get(&at.file).ok_or_else(empty)?;
         let want = at.want();
-        let len = usize::from(at.ident.key_len) + usize_of(u64::from(at.ident.len));
-        let bytes = read_bytes(&pair.data, at.offset, ENTRY_HEADER + len).await?;
-        let run = Run::new(at.offset, bytes);
+        // The keydir names only entries that the file holds.
+        let run = read_run(&pair.data, u64::MAX, &[want], self.tag).await?;
         let Some(entry) = run.checked(&want, self.tag) else {
             self.keydir.mark_damaged(key, &at);
             return Err(damaged());
@@ -1440,7 +1454,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             let wants: Vec<Want> = indexes.iter().map(|i| located[*i].1.want()).collect();
             let data_len = blocks_held(data).await? * BLOCK_U64;
             for run_range in plan(&wants) {
-                let run = read_run(data, data_len, &wants[run_range.clone()]).await?;
+                let run = read_run(data, data_len, &wants[run_range.clone()], self.tag).await?;
                 for (index, want) in indexes[run_range.clone()].iter().zip(&wants[run_range]) {
                     let (key, at) = &located[*index];
                     answers[*index] = if let Some(entry) = run.checked(want, self.tag) {

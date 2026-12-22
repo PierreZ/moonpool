@@ -19,7 +19,7 @@ use crate::format::{
     BLOCK, BLOCK_U64, META_BETWEEN, META_COPY, META_COPY_B_AT, META_FILE_BLOCKS, Meta, VERSION,
 };
 use crate::io::{
-    block_buf, fill, is_filled, read_blocks, read_from_device, write_blocks, write_blocks_durable,
+    block_buf, fill, is_filled, read_decoded, read_from_device, write_blocks, write_blocks_durable,
     write_filler,
 };
 use crate::{JournalId, OpenError};
@@ -207,14 +207,10 @@ impl<F: LocalStorageFile> MetaFile<F> {
     /// One copy: `Ok` when it is valid, else `Err` with the version of an
     /// intact copy of another version (`None`: damaged).
     async fn read(&self, copy: Copy) -> std::io::Result<Result<Meta, Option<u16>>> {
-        let buf = read_blocks(
-            &self.file,
-            copy.block(),
-            self.file.buffer(META_COPY / BLOCK)?,
-        )
-        .await?;
-        let block = buf.as_slice();
-        Ok(Meta::decode(block, copy as u8).ok_or_else(|| Meta::other_version(block)))
+        let decode = |block: &[u8]| Meta::decode(block, copy as u8);
+        let at = copy.block() * BLOCK_U64;
+        let (block, meta) = read_decoded(&self.file, at, META_COPY, decode).await?;
+        Ok(meta.ok_or_else(|| Meta::other_version(&block)))
     }
 
     /// Write one copy, durable on return. Only its blocks: the file must

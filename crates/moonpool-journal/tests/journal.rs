@@ -923,7 +923,16 @@ fn one_damaged_header_copy_is_served_by_its_twin() {
         assert_eq!(recovery.headers_damaged, 1);
         assert_eq!(journal.positions().count(), 5);
         drop(journal);
+        // The open wrote the damaged copy of the sealed pair again, so it
+        // serves when the other copy rots.
         flip(&mut sim, format!("{DIR}/00000000000000000001.hint"), 40).await;
+        let (journal, recovery) = reopen(&mut sim).await.expect("the data file's copy");
+        assert_eq!(recovery.headers_damaged, 1);
+        assert_eq!(journal.positions().count(), 5);
+        drop(journal);
+        for name in ["data", "hint"] {
+            flip(&mut sim, format!("{DIR}/00000000000000000001.{name}"), 40).await;
+        }
         let opened = reopen(&mut sim).await;
         assert!(
             matches!(opened, Err(OpenError::BadFile { .. })),
@@ -3302,7 +3311,8 @@ fn a_damaged_header_copy_never_locks_a_journal_on_a_full_disk() {
             eight_opens_on_a_full_disk(&mut sim, &format!("pair {damaged:?} {name}")).await;
             let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
             assert_eq!(journal.pairs(), vec![1, 2, 3]);
-            assert_eq!(recovery.headers_damaged, u32::from(damaged == Some(1)));
+            // The rewrite in place needed no room.
+            assert_eq!(recovery.headers_damaged, 0);
         }
     });
 }

@@ -649,7 +649,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             Some(len) => len,
             None => *data_len.insert(blocks_held(data).await? * BLOCK_U64),
         };
-        read_run(data, len, wants).await
+        read_run(data, len, wants, self.tag).await
     }
 
     /// A read of the merge input failed before anything was written: the

@@ -45,7 +45,7 @@ pub(crate) struct Want {
 
 impl Want {
     /// The offset past the entry's payload.
-    fn end(&self) -> u64 {
+    pub(crate) fn end(&self) -> u64 {
         self.offset + ENTRY_HEADER_U64 + u64::from(self.ident.key_len) + u64::from(self.ident.len)
     }
 }
@@ -96,30 +96,20 @@ pub(crate) struct Run {
     /// The file offset of `bytes[0]`.
     start: u64,
     bytes: ReadBytes,
+    /// The entries that only a second read found intact, by file offset.
+    again: Vec<(u64, ReadBytes)>,
 }
 
 impl Run {
-    /// The bytes `bytes`, read at `start`.
-    pub(crate) fn new(start: u64, bytes: ReadBytes) -> Self {
-        Self { start, bytes }
-    }
     /// The header, key and payload of `want`, when its entry is in this
     /// run, decodes, names `want`'s identity and header CRC, and its key and
     /// payload match their CRCs. `None`: the entry is damaged.
     pub(crate) fn checked(&self, want: &Want, tag: u32) -> Option<Checked<'_>> {
+        if let Some((_, bytes)) = self.again.iter().find(|(at, _)| *at == want.offset) {
+            return check(bytes, want, tag);
+        }
         let at = usize_of(want.offset.checked_sub(self.start)?);
-        let key_len = usize::from(want.ident.key_len);
-        let len = ENTRY_HEADER + key_len + usize_of(u64::from(want.ident.len));
-        let bytes = self.bytes.get(at..at.checked_add(len)?)?;
-        let (head, rest) = bytes.split_at(ENTRY_HEADER);
-        let (key, payload) = rest.split_at(key_len);
-        // The key is checked against its CRC: the caller knows it already.
-        let header = EntryHeader::decode(head, tag)?;
-        (header.ident == want.ident
-            && header.crc == want.entry_crc
-            && crc(key) == header.ident.key_crc
-            && crc(payload) == header.payload_crc)
-            .then_some(Checked { header, payload })
+        check(self.bytes.get(at..)?, want, tag)
     }
 
     /// Whether the padding after the payload of `want`, up to `stop` (the
@@ -132,14 +122,32 @@ impl Run {
     }
 }
 
+/// The entry of `want` at the start of `bytes`, if it checks out.
+fn check<'a>(bytes: &'a [u8], want: &Want, tag: u32) -> Option<Checked<'a>> {
+    let key_len = usize::from(want.ident.key_len);
+    let len = ENTRY_HEADER + key_len + usize_of(u64::from(want.ident.len));
+    let (head, rest) = bytes.get(..len)?.split_at(ENTRY_HEADER);
+    let (key, payload) = rest.split_at(key_len);
+    // The key is checked against its CRC: the caller knows it already.
+    let header = EntryHeader::decode(head, tag)?;
+    (header.ident == want.ident
+        && header.crc == want.entry_crc
+        && crc(key) == header.ident.key_crc
+        && crc(payload) == header.payload_crc)
+        .then_some(Checked { header, payload })
+}
+
 /// Read the run that covers `wants` (in offset order, not empty) from a data
 /// file of `data_len` bytes, to the end of its last block. What lies past
 /// `data_len` is not read: an entry that ends there is damaged, as a read of it
-/// alone would find.
+/// alone would find. An entry that does not check out is read once more on its
+/// own before it counts as damaged: one read can come back wrong over a disk
+/// that is whole.
 pub(crate) async fn read_run<F: LocalStorageFile>(
     data: &BlockFile<F>,
     data_len: u64,
     wants: &[Want],
+    tag: u32,
 ) -> std::io::Result<Run> {
     let start = wants.first().map_or(0, |want| want.offset);
     let end = wants
@@ -149,7 +157,21 @@ pub(crate) async fn read_run<F: LocalStorageFile>(
         .map_or(start, |end| align_up(end, BLOCK_U64))
         .min(data_len);
     let len = usize_of(end.saturating_sub(start));
-    Ok(Run::new(start, read_bytes(data, start, len).await?))
+    let mut run = Run {
+        start,
+        bytes: read_bytes(data, start, len).await?,
+        again: Vec::new(),
+    };
+    for want in wants {
+        if want.end() > end || run.checked(want, tag).is_some() {
+            continue;
+        }
+        let bytes = read_bytes(data, want.offset, usize_of(want.end() - want.offset)).await?;
+        if check(&bytes, want, tag).is_some() {
+            run.again.push((want.offset, bytes));
+        }
+    }
+    Ok(run)
 }
 
 #[cfg(test)]
