@@ -893,10 +893,11 @@ pub struct NetworkConfiguration {
     /// Drawn once per connection when it enters the listener's backlog, not
     /// per `accept()` call: a dropped accept future never restarts it.
     pub accept_latency: LatencyDistribution,
-    /// Latency distribution for connect operations
+    /// Latency distribution for connect operations. The fixed latency of the
+    /// link, there and back, comes on top.
     pub connect_latency: LatencyDistribution,
-    /// One-way latency of each chunk a stream puts on the wire. Every chunk
-    /// samples its own: each write, each part of a partial write and each
+    /// One-way latency of each segment a stream puts on the wire, a FIN and
+    /// an RST included. Every chunk samples its own: each write, each part of a partial write and each
     /// slice of a vectored write, so a burst of writes does not cross the
     /// link faster than one write does.
     pub write_latency: LatencyDistribution,

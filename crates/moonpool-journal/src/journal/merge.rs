@@ -61,7 +61,7 @@ use crate::format::{
     BLOCK_U64, Hint, Id, Kind, MAX_BATCH_RECORDS, MAX_OFFSET, RECORD_SIZE, RECORD_U64, Slot,
     u64_of, usize_of,
 };
-use crate::io::{blocks_held, read_bytes};
+use crate::io::{blocks_held, is_full, read_bytes};
 use crate::key::Key;
 use crate::runs::{RUN_BYTES, Run, Want, plan, read_run};
 use crate::{CommitError, Durable};
@@ -275,7 +275,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// [`CommitError::CopyChanged`] when a copy's bytes changed in memory
     /// after the merge read them: nothing of the batch was written, the
     /// journal is not poisoned, and the next call goes on from the same
-    /// cursor.
+    /// cursor; [`CommitError::NoSpace`], likewise, when the disk has no room
+    /// for the copies.
     pub async fn merge(&mut self, budget: u64) -> Result<Merge<K>, CommitError<K>> {
         if self.poisoned {
             return Err(CommitError::Poisoned);
@@ -284,11 +285,19 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             // Stale damage in the active pair: close it, so that it is an
             // input like the others.
             self.poisoned = true;
-            self.roll().await.map_err(|error| CommitError::Io {
-                error,
-                durable: Durable::Unknown,
-            })?;
-            self.poisoned = false;
+            match self.roll().await {
+                Ok(()) => self.poisoned = false,
+                Err(error) if is_full(&error) => {
+                    self.poisoned = false;
+                    return Err(CommitError::NoSpace { error });
+                }
+                Err(error) => {
+                    return Err(CommitError::Io {
+                        error,
+                        durable: Durable::Unknown,
+                    });
+                }
+            }
         }
         let mut copies = Copies {
             out: Merge::default(),
@@ -329,7 +338,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             let floor = self.floor.clone();
             match self.commit_unchecked(batch, floor, entry_bytes, true).await {
                 Ok(()) => {}
-                Err(error @ CommitError::CopyChanged { .. }) => {
+                Err(error @ (CommitError::CopyChanged { .. } | CommitError::NoSpace { .. })) => {
                     // Nothing of the batch was written: the next call
                     // starts where this one did.
                     self.merge_at = started_at;

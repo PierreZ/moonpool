@@ -15,7 +15,7 @@ use moonpool_sim::{
     NetworkConfiguration, NetworkProvider, SimWorld, TcpListenerTrait, buggify_reset,
     network::sim::SimTcpStream,
 };
-use std::{io, net::IpAddr, task::Poll};
+use std::{io, net::IpAddr, task::Poll, time::Duration};
 
 fn client_ip() -> IpAddr {
     "10.0.1.1".parse().expect("valid test IP")
@@ -146,4 +146,23 @@ fn dropping_after_received_bytes_are_drained_remains_graceful() {
         drive(&mut sim, server.read(&mut byte)).expect("graceful EOF"),
         0
     );
+}
+
+/// A cut of the send side loses the bytes that a partition held back. The
+/// FIN of the write shutdown waited behind them, and must not go out: the
+/// peer would take the cut stream as complete.
+#[test]
+fn a_cut_behind_a_write_shutdown_never_ends_the_stream_cleanly() {
+    let (mut sim, mut client, mut server) = connected();
+    let id = client.connection_id();
+    sim.partition_pair(client_ip(), server_ip(), Duration::from_millis(100));
+    drive(&mut sim, client.write_all(b"0123456789")).expect("queued under the partition");
+    drive(&mut sim, client.close()).expect("write shutdown");
+    // What a random close does when the client's next read draws one.
+    sim.close_connection_asymmetric(id, true, false);
+    drop(client);
+    let mut got = Vec::new();
+    let error = drive(&mut sim, server.read_to_end(&mut got)).expect_err("a cut stream");
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    assert!(got.is_empty(), "{got:?}");
 }

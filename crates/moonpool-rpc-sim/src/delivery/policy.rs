@@ -74,7 +74,10 @@ fn knobbed() -> RpcConfig {
     };
     RpcConfig {
         max_frame_bytes: 64 * 1024,
-        connect_timeout: millis(buggify_knob!(1000, 50..400)),
+        // Never shorter than a connect on a slow link: the pair latency (up to
+        // 100 ms each way) and the connect latency (up to 100 ms on most
+        // draws). A client whose timeout is shorter can never connect.
+        connect_timeout: millis(buggify_knob!(1000, 300..600)),
         handshake_timeout: Duration::from_secs(2),
         peer,
         ..RpcConfig::default()

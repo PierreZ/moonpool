@@ -192,14 +192,14 @@ impl FaultInjector for QualificationFaults {
                     trust.advance(ctx.random().random_range(60..900));
                     assert_reachable!("rpc qual UTC stepped past token lifetimes");
                 }
-                5 | 6 => {
+                5 | 6 | 16 | 17 => {
                     let generation = trust.rotate()?;
                     tracing::info!(line = %format!("keys rotated to {generation}"), "rpc_qual_event");
                     assert_reachable!("rpc qual key set rotated");
                     self.rotations += 1;
                     // The ring keeps two keys, so a key is retired only from
-                    // the second rotation on, and the loop rotates about once
-                    // in three seeds. Half of the first rotations are an
+                    // the second rotation on, and a run has room for few
+                    // rotations. Half of the first rotations are an
                     // emergency rotation (as after a key leak): a second
                     // rotation at once retires key 0, so the workload can
                     // present a retired key while the run goes on.

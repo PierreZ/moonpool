@@ -21,6 +21,9 @@
 //! (`journal_chain::ChainNode`): blocks at sequential positions, each naming
 //! the hash of the chain before it, judged on disk after every open.
 //!
+//! On half of the seeds of every run the disk fills up now and then
+//! (`journal_space::SmallDisk`): the journal must stay usable and open.
+//!
 //! Each seed draws what the journal is keyed by: `u64` positions or byte
 //! keys, one per position, of every length the format cares about
 //! (`journal_store`). Every put carries a stamp drawn from its id, which
@@ -47,6 +50,7 @@ use moonpool_sim_examples::journal::{
 };
 use moonpool_sim_examples::journal_chain::ChainNode;
 use moonpool_sim_examples::journal_edges;
+use moonpool_sim_examples::journal_space::SmallDisk;
 use moonpool_sim_examples::support::{
     env, finish_or_exit_on_divergence, finish_or_exit_on_failure, finish_or_exit_unless_reached,
     seed_count,
@@ -105,6 +109,7 @@ fn run(disk: Disk, writer: Writer, iterations: usize, canary: bool) -> Simulatio
         // Never a failed disk: one never answers again, so a lone node can
         // only stop. See `Disk` for the rest.
         .storage_fault_mask(disk.faults())
+        .fault_factory(|| Box::new(SmallDisk))
         .chaos_duration(Duration::from_secs(30))
         .set_iterations(iterations);
     let builder = match disk {
@@ -130,10 +135,20 @@ fn run(disk: Disk, writer: Writer, iterations: usize, canary: bool) -> Simulatio
 }
 
 /// What every run must reach, unless it replays one seed.
-const MUST_REACH: [&str; 3] = [
+const MUST_REACH: [&str; 4] = [
     "a merge deleted a pair",
     "a scrub finished a pass",
     "a merge refused a copy that changed in memory",
+    "a commit found the disk full",
+];
+
+/// What the honest runs must reach, with their hundreds of seeds: each
+/// thing the node does on a full disk.
+const FULL_DISK_MUST_REACH: [&str; 4] = [
+    "the node raised its floor on a full disk",
+    "the node restarted on a full disk",
+    "an open found less room than a new pair needs",
+    "a merge found the disk full",
 ];
 
 /// What the keyed run must reach: each kind of key strike, an open that
@@ -195,7 +210,9 @@ fn main() {
         let honest = run(Disk::Honest, Writer::Random, seeds(500), false);
         finish(&honest, Writer::Random);
         if env::<u64>("JOURNAL_SIM_SEED").is_none() {
-            finish_or_exit_unless_reached(&honest, STRANDED_KEPT);
+            for msg in FULL_DISK_MUST_REACH.into_iter().chain([STRANDED_KEPT]) {
+                finish_or_exit_unless_reached(&honest, msg);
+            }
         }
     }
     // Damage aimed by the journal's own declarations: the keys are true.
@@ -218,10 +235,13 @@ fn main() {
     }
     if wanted("chain-honest") {
         eprintln!("=== hash chain on an honest disk ===");
-        finish(
-            &run(Disk::Honest, Writer::Chain, seeds(200), false),
-            Writer::Chain,
-        );
+        let honest = run(Disk::Honest, Writer::Chain, seeds(200), false);
+        finish(&honest, Writer::Chain);
+        if env::<u64>("JOURNAL_SIM_SEED").is_none() {
+            for msg in FULL_DISK_MUST_REACH {
+                finish_or_exit_unless_reached(&honest, msg);
+            }
+        }
     }
     // Every disk and writer, a few seeds each, run twice: each draw of the
     // second run must match the first.
