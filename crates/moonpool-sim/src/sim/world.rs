@@ -725,8 +725,9 @@ impl SimWorld {
     /// [`DiskCapacity`](crate::DiskCapacity)).
     ///
     /// From then on a write or `set_len` that grows one of its files past the
-    /// limit fails with `ENOSPC` and lands nothing; deleting or shrinking a
-    /// file frees space. The limit holds across a crash or a wipe of the
+    /// limit fails with `ENOSPC` and lands nothing, or moves the part that
+    /// fits and returns its length; deleting or shrinking a file frees
+    /// space. The limit holds across a crash or a wipe of the
     /// process. In recovery mode the call does nothing:
     /// [`enter_recovery_mode`](Self::enter_recovery_mode) lifts every limit.
     /// Consumes no randomness.

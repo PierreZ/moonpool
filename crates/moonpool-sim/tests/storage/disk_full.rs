@@ -2,10 +2,11 @@
 //!
 //! A write past the end of a file, or a `set_len` that grows one, fails with
 //! `ENOSPC` (`io::ErrorKind::StorageFull`) when its growth does not fit, and
-//! none of its bytes land. A write inside a file's length needs no space.
+//! none of its bytes land, or a write moves the part that fits. A write inside a file's length needs no space.
 //! Deleting or shrinking a file frees space at once, also before the
 //! directory sync that makes a delete durable. Recovery mode lifts
-//! every capacity, and nothing here draws from the random stream.
+//! every capacity. Only the coin of a short write draws from the random
+//! stream.
 
 use std::{future::Future, io::ErrorKind, net::IpAddr, pin::pin, task::Poll};
 
@@ -311,4 +312,41 @@ fn a_crash_never_leaves_a_disk_more_than_full() {
         settle(&mut sim, new.write_at(4_096, &[2; 4_096])).expect("the freed space is there");
     }
     assert!(came_back > 0, "no crash undid the truncation");
+}
+
+/// Where a part of a write fits, the disk moves that part and returns its
+/// length, or refuses the write whole. The next write is refused.
+#[test]
+fn a_write_may_take_the_last_space_and_come_back_short() {
+    let (mut short, mut whole) = (0, 0);
+    for seed in 0..40 {
+        let mut sim = SimWorld::new_with_seed(seed);
+        sim.set_storage_config(StorageConfiguration::fast_local());
+        sim.set_disk_capacity(ip(1), Some(DiskCapacity::new(2_000)));
+        let file = open(&mut sim, ip(1), "data.bin");
+        settle(&mut sim, file.write_at(0, &[1; 512])).expect("fits");
+        // 1,488 bytes are free: two sectors and a part of one.
+        let written = match settle(&mut sim, file.write_at(512, &[2; 4_096])) {
+            Ok(written) => {
+                short += 1;
+                written
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), ErrorKind::StorageFull);
+                whole += 1;
+                0
+            }
+        };
+        assert!(written == 0 || written == 1_024, "{written} bytes");
+        let end = 512 + written as u64;
+        assert_eq!(settle(&mut sim, file.size()).expect("size"), end);
+        if written > 0 {
+            let refused = settle(&mut sim, file.write_at(end, &[2; 3_072])).expect_err("full");
+            assert_eq!(refused.kind(), ErrorKind::StorageFull);
+            let mut back = vec![0; written];
+            settle(&mut sim, file.read_at(512, &mut back)).expect("read");
+            assert_eq!(back, vec![2; written]);
+        }
+    }
+    assert!(short > 0 && whole > 0, "{short} short, {whole} whole");
 }

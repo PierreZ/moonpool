@@ -28,7 +28,8 @@ use crate::{
     },
     storage::{
         CrashOutcome, DiskCapacity, EioTarget, FileCrashReport, FileImage, StorageConfiguration,
-        StorageError, StorageFaultKind, StorageFaultRecord, StorageOperation, faults::FaultFocus,
+        StorageError, StorageFaultKind, StorageFaultRecord, StorageOperation,
+        faults::{FaultFocus, SECTOR_SIZE},
         image::SyncPoint,
     },
 };
@@ -498,8 +499,31 @@ impl StorageEngine {
             return Err(StorageError::NotFound { path });
         };
         self.retire_keys_of(file_id);
+        self.commit_name_before_delete((owner_ip, path), file_id);
         self.drop_file_if_unlinked(file_id);
         Ok(StorageActions::default())
+    }
+
+    /// A file system also commits its metadata when no one asks: at an
+    /// interval, or with a sync of another file. So the name of a file that
+    /// is deleted before any directory sync may be on the disk already, and
+    /// a crash may bring it back with what the file's own syncs covered.
+    ///
+    /// Drawn at the delete, where it first matters: a file that keeps its
+    /// name loses it to a crash as often as before. The coin is drawn only
+    /// while `unsynced_dir_entry_loss_probability` is positive.
+    fn commit_name_before_delete(&mut self, name: super::state::Name, file_id: FileId) {
+        let config = self.state.config_for(name.0);
+        if config.unsynced_dir_entry_loss_probability <= 0.0
+            || self.state.durable_paths.contains_key(&name)
+            || self.state.durable_directories.contains(&name)
+        {
+            return;
+        }
+        if sim_random::<f64>() < 0.5 {
+            assert_reachable!("disk: a name was durable before its delete, without a sync");
+            self.state.durable_paths.insert(name, file_id);
+        }
     }
 
     /// The code took away a name of `file_id`: its records are gone there
@@ -1086,6 +1110,9 @@ impl StorageEngine {
         let parks = self.parks_mutation(owner_ip);
         if !parks {
             data.truncate(self.shorten_transfer(owner_ip, data.len(), immune));
+            if !immune {
+                data.truncate(self.take_last_space((owner_ip, file_id), offset, data.len()));
+            }
         }
         let len = data.len();
         let keys = self.write_keys(file_id, offset, len);
@@ -1296,6 +1323,52 @@ impl StorageEngine {
             at: done.saturating_add(base.saturating_mul(slow)),
             gone: false,
         }
+    }
+
+    /// A write that needs more space than the disk has, when a part of it
+    /// fits: on one coin of two it moves that part and returns its length,
+    /// as a file system that allocates block by block does, and the caller's
+    /// next write meets the full disk. Otherwise it is refused whole, as
+    /// where the space of a write is reserved at once.
+    ///
+    /// The part is not a fault the engine prices: the program gets no error,
+    /// and a loop over the rest of its bytes is what a short write asks for
+    /// anyway. The coin is drawn only there, so a disk with room draws
+    /// nothing. Returns the length to write.
+    fn take_last_space(
+        &mut self,
+        (owner_ip, file_id): (IpAddr, FileId),
+        offset: u64,
+        len: usize,
+    ) -> usize {
+        let (Some(capacity), Some(file)) =
+            (self.disk_capacity(owner_ip), self.state.files.get(&file_id))
+        else {
+            return len;
+        };
+        let held = self.state.file_bytes(owner_ip);
+        let fits = |len: usize| capacity.fits(held, file.image.space_needed_for_write(offset, len));
+        if fits(len) {
+            return len;
+        }
+        // The part ends at a sector boundary of the file.
+        let first = SECTOR_SIZE - usize::try_from(offset % SECTOR_SIZE as u64).unwrap_or(0);
+        let ends: Vec<usize> = (first..len).step_by(SECTOR_SIZE).collect();
+        let Some(&moved) = ends[..ends.partition_point(|end| fits(*end))].last() else {
+            return len;
+        };
+        if sim_random::<f64>() >= 0.5 {
+            return len;
+        }
+        assert_reachable!("disk: a write took the last space of a disk");
+        self.state
+            .loose_faults
+            .push(SimFaultEvent::StorageWriteFault {
+                ip: owner_ip.to_string(),
+                file_id: file_id.0,
+                write_kind: "short_full".to_string(),
+            });
+        moved
     }
 
     /// Shorten one transfer to a deterministic prefix, the way a real

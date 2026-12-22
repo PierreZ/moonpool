@@ -680,8 +680,15 @@ pub struct StorageConfiguration {
     /// namespace and the durable one, at crash time. The names that reach one
     /// file form one unit, so a rename survives whole or is lost whole, as a
     /// journaling filesystem logs it; and a `sync_dir` of either directory of
-    /// a rename makes both of its names durable. While `0.0` (the default) a crash draws
-    /// nothing here and the whole visible namespace survives.
+    /// a rename makes both of its names durable.
+    ///
+    /// A filesystem also commits its metadata when no one asks (ext4 does
+    /// every five seconds). So a file deleted before any directory sync may
+    /// have had a durable name: one coin of two, drawn at the delete, lets a
+    /// crash bring it back too, with what its own syncs covered.
+    ///
+    /// While `0.0` (the default) no coin is drawn and the whole visible
+    /// namespace survives.
     pub unsynced_dir_entry_loss_probability: f64,
 
     /// Per-operation probability that a read or write moves *fewer* bytes than

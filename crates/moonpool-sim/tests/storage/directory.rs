@@ -464,6 +464,59 @@ fn delete_durability_needs_the_directory_sync() {
     });
 }
 
+/// A filesystem commits its metadata at an interval too. A file created and
+/// deleted with no directory sync may be back after a crash, with the bytes
+/// its own sync covered, and a directory sync after the delete rules it out.
+#[test]
+fn a_deleted_file_may_come_back_though_no_sync_saw_its_name() {
+    local_runtime().block_on(async {
+        for synced in [false, true] {
+            let mut back = 0;
+            for seed in 0..32 {
+                let mut config = StorageConfiguration::fast_local();
+                config.unsynced_dir_entry_loss_probability = 1.0;
+                let mut sim = SimWorld::new_with_seed(seed);
+                sim.set_storage_config(config);
+                run_on(&mut sim, move |provider| async move {
+                    let file = provider
+                        .open("half-made", OpenOptions::create_write())
+                        .await
+                        .expect("create");
+                    file.write_at(0, b"header").await.expect("write");
+                    file.sync_all().await.expect("sync the bytes");
+                    file.write_at(6, b"tail").await.expect("write unsynced");
+                    drop(file);
+                    provider.delete("half-made").await.expect("delete");
+                    if synced {
+                        provider.sync_dir(".").await.expect("durable delete");
+                    }
+                })
+                .await;
+                sim.simulate_crash_for_process(test_ip(), true);
+                back += run_on(&mut sim, |provider| async move {
+                    if !provider.exists("half-made").await.expect("exists") {
+                        return 0;
+                    }
+                    let file = provider
+                        .open("half-made", OpenOptions::read_only())
+                        .await
+                        .expect("open");
+                    let mut bytes = [0; 6];
+                    file.read_at(0, &mut bytes).await.expect("read");
+                    assert_eq!(&bytes, b"header");
+                    1
+                })
+                .await;
+            }
+            if synced {
+                assert_eq!(back, 0, "a synced delete was undone");
+            } else {
+                assert!((1..32).contains(&back), "back in {back} of 32 runs");
+            }
+        }
+    });
+}
+
 /// Rename is the durability trick engines rely on for atomic replacement, and
 /// it needs the directory sync just as much.
 #[test]

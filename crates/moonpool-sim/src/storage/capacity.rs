@@ -8,7 +8,10 @@
 //! `amplification`. A file is sparse, as on Linux: a `set_len` growth is a
 //! hole that uses no space and never fails for space. A write past the end
 //! of a file or into a hole fails with `ENOSPC` (`raw_os_error() ==
-//! Some(28)`) when its new sectors do not fit, and none of its bytes land.
+//! Some(28)`) when its new sectors do not fit, and none of its bytes land;
+//! or, on one coin of two and when a part of it fits, it moves the whole
+//! sectors that fit and returns their length, as `pwrite` may, and the next
+//! write fails.
 //! `allocate` reserves its range at once, or fails with `ENOSPC` and changes
 //! nothing. A write into allocated sectors never needs space, so a
 //! preallocated file stays writable on a full disk. Deleting a file or
@@ -27,7 +30,8 @@
 //! lifts every limit, so the quiet tail runs on disks with room. Setting a
 //! capacity in recovery mode does nothing. The limit belongs to the machine:
 //! it holds across a crash or a wipe of the process, whose files a wipe
-//! deletes. Nothing here draws from the random stream.
+//! deletes. Only the coin of a short write on a full disk draws from the
+//! random stream.
 
 use moonpool_core::DiskSpace;
 
