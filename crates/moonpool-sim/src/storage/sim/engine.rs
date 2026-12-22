@@ -111,6 +111,15 @@ impl StorageActions {
     }
 }
 
+/// The fault configuration of every disk, kept over a quiet gap between two
+/// chaos windows ([`StorageEngine::fault_snapshot`]).
+#[derive(Debug, Clone)]
+pub(crate) struct StorageFaults {
+    config: StorageConfiguration,
+    per_process: BTreeMap<IpAddr, StorageConfiguration>,
+    capacities: BTreeMap<IpAddr, DiskCapacity>,
+}
+
 /// Owns all deterministic simulated-storage state and waiters.
 #[derive(Debug)]
 pub struct StorageEngine {
@@ -161,6 +170,26 @@ impl StorageEngine {
             config.disable_fault_injection();
         }
         self.state.capacities.clear();
+    }
+
+    /// The fault configuration of every disk, default and per-process, and
+    /// every disk capacity: what
+    /// [`disable_fault_injection`](Self::disable_fault_injection) takes away,
+    /// kept to give back with [`restore_faults`](Self::restore_faults).
+    pub(crate) fn fault_snapshot(&self) -> StorageFaults {
+        StorageFaults {
+            config: self.state.config.clone(),
+            per_process: self.state.per_process_configs.clone(),
+            capacities: self.state.capacities.clone(),
+        }
+    }
+
+    /// Give back the fault configuration that
+    /// [`fault_snapshot`](Self::fault_snapshot) kept.
+    pub(crate) fn restore_faults(&mut self, faults: StorageFaults) {
+        self.state.config = faults.config;
+        self.state.per_process_configs = faults.per_process;
+        self.state.capacities = faults.capacities;
     }
 
     /// Give `ip`'s disk a size limit, or lift it with `None`.

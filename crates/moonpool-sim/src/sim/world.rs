@@ -96,12 +96,24 @@ pub(crate) struct SimInner {
     /// Set once [`SimWorld::enter_recovery_mode`] has run. The simulator
     /// injects no new faults from that point on.
     recovery_mode: bool,
+    /// The fault configuration that a quiet gap between two chaos windows
+    /// stopped, given back when the next window starts
+    /// ([`SimWorld::pause_chaos`]).
+    paused_chaos: Option<PausedChaos>,
     /// The CPU model: one slot per process, the parked runnables, the
     /// active poll's local clock (see `crate::sim::cpu`).
     pub(crate) cpu: CpuState,
     /// The per-process clock model and the clock of each booted process
     /// (see `crate::sim::clock`).
     pub(crate) clocks: super::clock::ClockState,
+}
+
+/// The fault configuration a quiet gap stops: the network's and every
+/// disk's, as they were when the chaos window closed.
+#[derive(Debug)]
+struct PausedChaos {
+    network: NetworkConfiguration,
+    storage: crate::storage::sim::StorageFaults,
 }
 
 /// Campaign lifetime for the global sleep-delay fault.
@@ -137,6 +149,7 @@ impl SimInner {
             system_samples: BTreeMap::new(),
             buggified_delay_window: BuggifiedDelayWindow::Unbounded,
             recovery_mode: false,
+            paused_chaos: None,
             cpu: CpuState::default(),
             clocks: super::clock::ClockState::default(),
         }
@@ -924,6 +937,44 @@ impl SimWorld {
         }
     }
 
+    /// Start a quiet gap between two chaos windows: keep the network and
+    /// storage fault configurations, then stop every fault as
+    /// [`enter_recovery_mode`](Self::enter_recovery_mode) does.
+    /// [`resume_chaos`](Self::resume_chaos) gives them back. Does nothing
+    /// once recovery mode runs.
+    pub(crate) fn pause_chaos(&mut self) {
+        {
+            let mut inner = self.inner.write();
+            if inner.recovery_mode {
+                return;
+            }
+            let paused = PausedChaos {
+                network: inner.network.config().clone(),
+                storage: inner.storage.fault_snapshot(),
+            };
+            inner.paused_chaos = Some(paused);
+        }
+        self.enter_recovery_mode();
+    }
+
+    /// End a quiet gap: leave recovery mode and give back the fault
+    /// configurations that [`pause_chaos`](Self::pause_chaos) kept, a disk's
+    /// size limit included. The damage of the last window stays, and a gray
+    /// failure, a pause or a stepped clock comes back only with the next
+    /// window's injectors. Does nothing outside a gap.
+    pub(crate) fn resume_chaos(&mut self) {
+        let network = {
+            let mut inner = self.inner.write();
+            let Some(paused) = inner.paused_chaos.take() else {
+                return;
+            };
+            inner.recovery_mode = false;
+            inner.storage.restore_faults(paused.storage);
+            paused.network
+        };
+        self.set_network_config(network);
+    }
+
     /// Whether [`enter_recovery_mode`](Self::enter_recovery_mode) has run.
     ///
     /// # Panics
@@ -1082,6 +1133,44 @@ mod tests {
         }
     }
     use futures::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn a_quiet_gap_stops_the_faults_and_the_next_window_gives_them_back() {
+        let mut sim = SimWorld::new();
+        let mut network = NetworkConfiguration::default();
+        network.chaos.partition_rate = 0.5;
+        sim.set_network_config(network);
+        let storage = crate::StorageConfiguration {
+            write_eio_probability: 0.25,
+            ..crate::StorageConfiguration::default()
+        };
+        sim.set_storage_config(storage);
+        let ip: IpAddr = "10.0.1.1".parse().expect("valid test IP");
+        sim.set_disk_capacity(ip, Some(crate::DiskCapacity::new(1 << 20)));
+
+        sim.pause_chaos();
+        assert!(sim.is_in_recovery_mode());
+        assert!(sim.with_network_config(|c| c.chaos.partition_rate).abs() < f64::EPSILON);
+        assert!(sim.with_storage_config(|c| c.write_eio_probability).abs() < f64::EPSILON);
+        assert_eq!(sim.disk_capacity(ip), None, "a gap lifts a full disk");
+
+        sim.resume_chaos();
+        assert!(!sim.is_in_recovery_mode());
+        assert!((sim.with_network_config(|c| c.chaos.partition_rate) - 0.5).abs() < f64::EPSILON);
+        assert!((sim.with_storage_config(|c| c.write_eio_probability) - 0.25).abs() < f64::EPSILON);
+        assert_eq!(
+            sim.disk_capacity(ip),
+            Some(crate::DiskCapacity::new(1 << 20))
+        );
+
+        // The end of the chaos phase is for good: no gap starts after it,
+        // and nothing comes back.
+        sim.enter_recovery_mode();
+        sim.pause_chaos();
+        sim.resume_chaos();
+        assert!(sim.is_in_recovery_mode());
+        assert!(sim.with_network_config(|c| c.chaos.partition_rate).abs() < f64::EPSILON);
+    }
 
     #[test]
     fn run_until_empty_completes_more_than_fifty_network_operations() {

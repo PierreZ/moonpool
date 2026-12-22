@@ -133,6 +133,11 @@ impl ChaosMode {
     /// 5. then (after the replicated storage fault patterns) the CPU model,
     ///    then the gray-failure regimes in registration order. Both draw
     ///    only when registered, so opting in shifts no other surface.
+    /// 6. then the clock model and the pauses, the same way;
+    /// 7. last, the chaos windows of
+    ///    [`SimulationBuilder::chaos_rounds`](super::SimulationBuilder::chaos_rounds):
+    ///    the window count, then one length per quiet gap, only with the
+    ///    option.
     ///
     /// Moving a call across the reset, or reordering two calls, shifts every
     /// seed and invalidates recorded recipes.

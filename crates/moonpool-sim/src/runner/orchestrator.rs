@@ -18,7 +18,7 @@ use crate::runner::app_metrics::{MetricsHandle, SourceFactory};
 use crate::runner::builder::WorkloadClientInfo;
 use crate::runner::context::{ProviderBundle, ProviderEnv, ProviderFactory, SimContext};
 use crate::runner::deployment::{Deployment, SpawnFactories};
-use crate::runner::fault_injector::{FaultContext, FaultInjector};
+use crate::runner::fault_injector::{FaultContext, FaultInjector, LaterWindow};
 use crate::runner::membership::Membership;
 use crate::runner::tags::ProcessTags;
 use crate::runner::topology::{TopologyFactory, TopologyInputs};
@@ -63,7 +63,11 @@ type SetupTaskOutput<P> = (Box<dyn Workload<P>>, SimContext<P>, SimulationResult
 type WorkloadsWithContexts<P> = (Vec<Box<dyn Workload<P>>>, Vec<SimContext<P>>);
 
 /// The workloads and fault injectors of one iteration.
-type Actors<P> = (Vec<Box<dyn Workload<P>>>, Vec<Box<dyn FaultInjector>>);
+type Actors<P> = (
+    Vec<Box<dyn Workload<P>>>,
+    Vec<Box<dyn FaultInjector>>,
+    Vec<LaterWindow>,
+);
 
 /// Result of a completed fault injector task.
 type InjectorResult = SimulationResult<()>;
@@ -190,9 +194,32 @@ impl PhaseStall {
     }
 }
 
+/// The chaos windows of one run
+/// ([`SimulationBuilder::chaos_rounds`](crate::SimulationBuilder::chaos_rounds)).
+struct Windows {
+    /// The token that stops the injectors of the window that runs.
+    current: CancellationToken,
+    /// The windows still to come, in order.
+    later: std::collections::VecDeque<LaterWindow>,
+    /// While the run is in a quiet gap: the injectors of the window after it.
+    gap_injectors: Option<Vec<Box<dyn FaultInjector>>>,
+}
+
+impl Windows {
+    fn new(current: CancellationToken, later: Vec<LaterWindow>) -> Self {
+        Self {
+            current,
+            later: later.into(),
+            gap_injectors: None,
+        }
+    }
+}
+
 /// Aggregated borrows needed to drive the run phase.
 struct RunPhaseInputs<'a, P: ProviderBundle> {
     chaos_shutdown: &'a CancellationToken,
+    /// The chaos windows still to run, and the token of the current one.
+    windows: Windows,
     chaos_duration: Option<Duration>,
     chaos_until_run_ends: bool,
     workload_handles: &'a mut WorkloadHandleSlots<P>,
@@ -207,8 +234,11 @@ struct RunPhaseInputs<'a, P: ProviderBundle> {
 pub(crate) struct OrchestrateInputs<'a, P: ProviderBundle> {
     /// Workloads to drive through setup/run/check.
     pub(crate) workloads: Vec<Box<dyn Workload<P>>>,
-    /// Fault injectors to spawn during the chaos phase.
+    /// Fault injectors to spawn during the chaos phase (its first window).
     pub(crate) fault_injectors: Vec<Box<dyn FaultInjector>>,
+    /// The later chaos windows of a run with
+    /// [`SimulationBuilder::chaos_rounds`](crate::SimulationBuilder::chaos_rounds).
+    pub(crate) later_windows: Vec<LaterWindow>,
     /// Shared observability handle for the simulation.
     pub(crate) obs: SimulationLayerHandle,
     /// `(name, ip)` pairs for the workloads.
@@ -301,6 +331,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         let OrchestrateInputs {
             workloads,
             fault_injectors,
+            later_windows,
             obs,
             workload_info,
             client_info,
@@ -318,6 +349,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             providers,
         } = inputs;
         crate::chaos::window::set_chaos_ended_at(None);
+        crate::chaos::window::set_chaos_window(0);
 
         Self::log_orchestration_start(&workloads, &fault_injectors, process_config.as_ref());
 
@@ -374,7 +406,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             &mut sim,
             env,
             process_config,
-            (workloads, fault_injectors),
+            (workloads, fault_injectors, later_windows),
             (chaos_duration, chaos_until_run_ends),
         )
         .await?;
@@ -396,7 +428,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         sim: &mut SimWorld,
         env: &IterationEnv<'_, P>,
         process_config: Option<ProcessConfig<'_, P>>,
-        (workloads, fault_injectors): Actors<P>,
+        (workloads, fault_injectors, later_windows): Actors<P>,
         (chaos_duration, chaos_until_run_ends): (Option<Duration>, bool),
     ) -> Result<OrchestrateOutput<P>, Deadlock> {
         let (workloads, contexts, mut process_manager) =
@@ -423,7 +455,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             &mut process_manager,
             env,
             (workloads, contexts),
-            fault_injectors,
+            (fault_injectors, later_windows),
             (chaos_duration, chaos_until_run_ends),
         )
         .await?;
@@ -576,10 +608,17 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         process_manager: &mut ProcessManager<'_, P>,
         env: &IterationEnv<'_, P>,
         (workloads, contexts): WorkloadsWithContexts<P>,
-        fault_injectors: Vec<Box<dyn FaultInjector>>,
+        (fault_injectors, later_windows): (Vec<Box<dyn FaultInjector>>, Vec<LaterWindow>),
         (chaos_duration, chaos_until_run_ends): (Option<Duration>, bool),
     ) -> Result<(CompletedWorkloads<P>, InjectorHandleSlots), Deadlock> {
         let chaos_shutdown = CancellationToken::new();
+        // Each window but the last stops its injectors with its own token, a
+        // child of the run's: the run's token still stops every window.
+        let first_window = if later_windows.is_empty() {
+            chaos_shutdown.clone()
+        } else {
+            chaos_shutdown.child_token()
+        };
         sim.start_buggified_delay_window(chaos_duration);
         let mut injector_handles = Self::start_fault_injectors(
             fault_injectors,
@@ -587,7 +626,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             sim,
             process_manager,
             env,
-            &chaos_shutdown,
+            &first_window,
         );
 
         let total_workloads = workloads.len();
@@ -606,6 +645,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             env,
             RunPhaseInputs {
                 chaos_shutdown: &chaos_shutdown,
+                windows: Windows::new(first_window, later_windows),
                 chaos_duration,
                 chaos_until_run_ends,
                 workload_handles: &mut workload_handles,
@@ -803,6 +843,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
     ) -> Result<(), Deadlock> {
         let RunPhaseInputs {
             chaos_shutdown,
+            mut windows,
             chaos_duration,
             chaos_until_run_ends,
             workload_handles,
@@ -813,7 +854,8 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         } = inputs;
 
         let run_start = sim.current_time();
-        let chaos_cutoff = chaos_duration.map(|window| run_start.saturating_add(window));
+        // The end of the chaos window that runs, or of the quiet gap after it.
+        let mut chaos_cutoff = chaos_duration.map(|window| run_start.saturating_add(window));
         // Virtual-time origin for the run-phase budget. Both this and the
         // running `sim.current_time()` are pure functions of the event
         // schedule, so the budget trip point is bit-for-bit deterministic
@@ -873,13 +915,27 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
 
             let initial_event_count = sim.pending_event_count();
 
-            if !chaos_ended && let Some(cutoff) = chaos_cutoff {
-                if sim.current_time() >= cutoff {
-                    Self::end_chaos(sim, chaos_shutdown, process_manager);
-                    chaos_ended = true;
-                } else {
+            if !chaos_ended && let (Some(cutoff), Some(window)) = (chaos_cutoff, chaos_duration) {
+                if sim.current_time() < cutoff {
                     // In a quiet run the next event may be hours away.
                     sim.stop_at_chaos_end(cutoff);
+                } else if let Some(injectors) = windows.gap_injectors.take() {
+                    Self::start_window(
+                        sim,
+                        process_manager,
+                        env,
+                        (injectors, window),
+                        (chaos_shutdown, &mut windows),
+                        injector_handles,
+                    );
+                    chaos_cutoff = Some(sim.current_time().saturating_add(window));
+                } else if let Some(next) = windows.later.pop_front() {
+                    Self::start_gap(sim, &windows.current, process_manager);
+                    windows.gap_injectors = Some(next.injectors);
+                    chaos_cutoff = Some(sim.current_time().saturating_add(next.gap_before));
+                } else {
+                    Self::end_chaos(sim, chaos_shutdown, process_manager);
+                    chaos_ended = true;
                 }
             }
 
@@ -918,6 +974,60 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         // Final pump: capture events emitted after the last step.
         Self::pump_observability(sim, env.obs);
         Ok(())
+    }
+
+    /// Start a quiet gap between two chaos windows: stop every source of new
+    /// faults as [`end_chaos`](Self::end_chaos) does, but keep the world's
+    /// fault configuration to start again with the next window
+    /// ([`SimWorld::pause_chaos`]). Only this window's injectors stop.
+    fn start_gap(
+        sim: &mut SimWorld,
+        window: &CancellationToken,
+        process_manager: &ProcessManager<'_, P>,
+    ) {
+        tracing::debug!("Quiet gap between two chaos windows");
+        window.cancel();
+        sim.pause_chaos();
+        Self::cut_pending_graces(sim, process_manager);
+        moonpool_buggify::buggify_enter_recovery();
+        moonpool_buggify::hint::clear_sink();
+        crate::chaos::window::set_chaos_ended_at(Some(sim.current_time()));
+        assert_reachable!("phase: a quiet gap between two chaos windows");
+    }
+
+    /// End a quiet gap and start the next chaos window. The fault engine
+    /// first judges the gap: every shard must be back within its rule, as
+    /// after the last quiet tail. Then every fault source starts again, with
+    /// the window's fresh injectors.
+    fn start_window(
+        sim: &mut SimWorld,
+        process_manager: &ProcessManager<'_, P>,
+        env: &IterationEnv<'_, P>,
+        (injectors, window): (Vec<Box<dyn FaultInjector>>, Duration),
+        (chaos_shutdown, windows): (&CancellationToken, &mut Windows),
+        injector_handles: &mut InjectorHandleSlots,
+    ) {
+        sim.check_shards_settled();
+        tracing::debug!("A later chaos window starts");
+        sim.resume_chaos();
+        moonpool_buggify::buggify_exit_recovery();
+        crate::chaos::window::set_chaos_ended_at(None);
+        crate::chaos::window::set_chaos_window(crate::chaos::window::chaos_window() + 1);
+        sim.start_buggified_delay_window(Some(window));
+        windows.current = if windows.later.is_empty() {
+            chaos_shutdown.clone()
+        } else {
+            chaos_shutdown.child_token()
+        };
+        injector_handles.extend(Self::start_fault_injectors(
+            injectors,
+            Some(window),
+            sim,
+            process_manager,
+            env,
+            &windows.current,
+        ));
+        assert_reachable!("phase: a later chaos window starts");
     }
 
     /// End the chaos phase. Stop the two sources of new faults together: the

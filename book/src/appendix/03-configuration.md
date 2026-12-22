@@ -19,6 +19,7 @@ Every value on this page is read from the current source. The code wins when the
 | `enable_chaos([Chaos, ..])` | no chaos | Enable chaos surfaces (table below). |
 | `chaos_duration(Duration)` | none | The fault-generation window. Required by `fault_factory`. After it, `enter_recovery_mode` turns off every configuration-driven family and heals held partitions. |
 | `chaos_until_run_ends()` | off | Chaos ends when the last workload's `run()` returns, `chaos_duration` its cap. An early `run()` stops no sibling, and `check()` runs on the live processes after the cutoff. |
+| `chaos_rounds(rounds, quiet_gap)` | off | Several chaos windows per run, each `chaos_duration` long with fresh injectors, a quiet gap after each but the last; the seed draws the count and the gaps. At the end of each gap every shard must be back within its rule. Needs `chaos_duration`; refused with `chaos_until_run_ends`. |
 | `fault_factory(\|\| Box<dyn FaultInjector>)` | | A custom injector per run. `run()` returns `InvalidConfiguration` without `chaos_duration`. |
 | `network_fault_mask(NetworkFaultMask)` | `all()` | Remove network fault families after the per-seed draw. |
 | `storage_fault_mask(StorageFaultMask)` | `all()` | Remove storage fault families after the per-seed draw. |

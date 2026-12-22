@@ -15,7 +15,7 @@ use crate::SimulationError;
 use crate::observability::{SimulationLayer, SimulationLayerHandle};
 use crate::providers::TaskPanicTracker;
 use crate::runner::context::{ProviderBundle, ProviderFactory};
-use crate::runner::fault_injector::FaultInjector;
+use crate::runner::fault_injector::{FaultInjector, LaterWindow};
 use crate::runner::groups::GroupRegistry;
 use crate::runner::locality::MachineRegistry;
 use crate::runner::process::Attrition;
@@ -38,6 +38,7 @@ pub(super) struct RunOrchestratorInputs<'a, P: ProviderBundle> {
     process_config: Option<super::process_manager::ProcessConfig<'a, P>>,
     sim: crate::sim::SimWorld,
     fault_injectors: Vec<Box<dyn FaultInjector>>,
+    later_windows: Vec<LaterWindow>,
     chaos_duration: Option<Duration>,
     chaos_until_run_ends: bool,
     obs_handle: SimulationLayerHandle,
@@ -364,6 +365,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             process_config,
             sim,
             fault_injectors,
+            later_windows,
             chaos_duration,
             chaos_until_run_ends,
             obs_handle,
@@ -376,6 +378,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             WorkloadOrchestrator::orchestrate_workloads(OrchestrateInputs {
                 workloads,
                 fault_injectors,
+                later_windows,
                 obs: obs_handle,
                 workload_info: &workload_info,
                 client_info: &client_info,
@@ -579,9 +582,9 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     fn fault_injectors_for_seed(
         &self,
         sim: &crate::SimWorld,
-        attritions: Vec<Attrition>,
-        outages: Vec<crate::runner::outage::Outage>,
-    ) -> Vec<Box<dyn FaultInjector>> {
+        attritions: &[Attrition],
+        outages: &[crate::runner::outage::Outage],
+    ) -> (Vec<Box<dyn FaultInjector>>, Vec<LaterWindow>) {
         let cpu_model = self.cpu_chaos.and_then(|mode| {
             ChaosMode::resolve(
                 Some(mode),
@@ -637,34 +640,54 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
                 )
             })
             .collect();
-        let regimes = Self::regimes_description(
-            &attritions,
-            &outages,
+        // The quiet gaps draw last of all, and only with `chaos_rounds`.
+        let gaps = self
+            .chaos_rounds
+            .as_ref()
+            .map_or_else(Vec::new, super::builder::ChaosRounds::draw_gaps);
+        let mut regimes = Self::regimes_description(
+            attritions,
+            outages,
             cpu_model.is_some(),
             &gray_failures,
             clocks_on,
             &pauses,
             self.fault_factories.len(),
         );
+        if !gaps.is_empty() {
+            regimes.push(format!("windows({})", gaps.len() + 1));
+        }
         if !regimes.is_empty() {
             sim.note_fault(crate::SimFaultEvent::ChaosRegimes {
                 regimes: regimes.join(","),
             });
         }
-        let mut injectors = Self::collect_fault_injectors(
-            &self.fault_factories,
-            attritions,
-            outages,
-            gray_failures,
-            pauses,
-            &self.spawnable_groups,
-            self.chaos_duration,
-        );
-        // The clock model steps wall clocks during the chaos window.
-        if clocks_on && self.chaos_duration.is_some() {
-            injectors.push(Box::new(crate::runner::clock_step::ClockStepInjector));
-        }
-        injectors
+        // One fresh set of injectors per chaos window, built from the same
+        // regimes: building draws nothing.
+        let window_injectors = || {
+            let mut injectors = Self::collect_fault_injectors(
+                &self.fault_factories,
+                attritions.to_vec(),
+                outages.to_vec(),
+                gray_failures.clone(),
+                pauses.clone(),
+                &self.spawnable_groups,
+                self.chaos_duration,
+            );
+            // The clock model steps wall clocks during the chaos window.
+            if clocks_on && self.chaos_duration.is_some() {
+                injectors.push(Box::new(crate::runner::clock_step::ClockStepInjector));
+            }
+            injectors
+        };
+        let later = gaps
+            .into_iter()
+            .map(|gap_before| LaterWindow {
+                gap_before,
+                injectors: window_injectors(),
+            })
+            .collect();
+        (window_injectors(), later)
     }
 
     /// The seed-level regimes a run has on, in draw order, for the
@@ -823,6 +846,26 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
                  the cap of the chaos phase and the reference length of a gray failure's window"
                     .into(),
             ));
+        }
+        if let Some(rounds) = &self.chaos_rounds {
+            if let Some(reason) = rounds.invalid() {
+                return Err(SimulationError::InvalidConfiguration(reason));
+            }
+            if self.chaos_duration.is_none() {
+                return Err(SimulationError::InvalidConfiguration(
+                    "SimulationBuilder::chaos_rounds needs SimulationBuilder::chaos_duration: \
+                     the length of each chaos window"
+                        .into(),
+                ));
+            }
+            if self.chaos_end == super::builder::ChaosEnd::WithRun {
+                return Err(SimulationError::InvalidConfiguration(
+                    "SimulationBuilder::chaos_rounds cannot go with \
+                     SimulationBuilder::chaos_until_run_ends: that chaos phase has no fixed \
+                     length to repeat"
+                        .into(),
+                ));
+            }
         }
         if self.chaos_duration.is_some() {
             return Ok(());
@@ -1686,7 +1729,8 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             sim.set_localities(config.machine_registry.locality_map());
         }
         let (attritions, outages) = self.regimes_for_seed(&plan, process_config.as_ref());
-        let fault_injectors = self.fault_injectors_for_seed(&sim, attritions, outages);
+        let (fault_injectors, later_windows) =
+            self.fault_injectors_for_seed(&sim, &attritions, &outages);
         RunOrchestratorInputs {
             seed,
             metrics_factory: self.metrics_factory.clone(),
@@ -1697,6 +1741,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             process_config,
             sim,
             fault_injectors,
+            later_windows,
             chaos_duration: self.chaos_duration,
             chaos_until_run_ends: self.chaos_end == super::builder::ChaosEnd::WithRun,
             obs_handle: obs_handle.clone(),

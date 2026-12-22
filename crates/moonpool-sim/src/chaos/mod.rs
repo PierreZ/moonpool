@@ -123,4 +123,4 @@ pub use assertions::{
 pub use buggify::{buggify_init, buggify_internal, buggify_knob_internal, buggify_reset};
 pub use fault_events::{SIM_FAULT_EVENT_NAME, SimFaultEvent, WRITE_FULL};
 pub use state_handle::StateHandle;
-pub use window::{chaos_ended_at, in_chaos};
+pub use window::{chaos_ended_at, chaos_window, in_chaos};

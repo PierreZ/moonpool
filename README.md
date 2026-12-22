@@ -224,7 +224,9 @@ and under the simulator in its own `#[test]`.
 - Custom faults: `fault_factory` with a `FaultInjector` and its
   `FaultContext`. `chaos_duration` closes the chaos window and opens a
   quiet recovery tail; `chaos_until_run_ends` keeps chaos on for the whole
-  run phase and runs `check()` on the live processes after it.
+  run phase and runs `check()` on the live processes after it;
+  `chaos_rounds` runs several windows per run with quiet gaps between them,
+  and the fault engine judges the shards at the end of each gap.
 
 ### `hint!`, buggify and swarm testing (`moonpool-buggify`)
 
