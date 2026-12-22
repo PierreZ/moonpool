@@ -10,7 +10,9 @@ use moonpool_journal::{
     Batch, COPY_FLIP, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, Merge,
     OpenError, ReadError, Recovery, Scrub, ScrubError, State,
 };
-use moonpool_sim::{SimStorageProvider, SimWorld, StorageConfiguration, WritebackErrorReporting};
+use moonpool_sim::{
+    DiskCapacity, SimStorageProvider, SimWorld, StorageConfiguration, WritebackErrorReporting,
+};
 
 mod support;
 use support::{CrashModel, crash_loop, cut_after};
@@ -281,11 +283,11 @@ fn each_open_starts_a_new_pair_and_a_big_log_rolls() {
             journal = back;
             assert_eq!(bytes.expect("intact"), payload(version, version, 3000));
         }
-        // An open with no commit after it leaves an empty pair; the next
-        // open fences it as well.
+        // An open with no commit after it leaves an empty pair, and the
+        // next open goes on with that one.
         drop(journal);
         let (journal, _) = reopen(&mut sim).await.expect("reopen");
-        assert_eq!(journal.pairs().len(), rolled + 2);
+        assert_eq!(journal.pairs().len(), rolled + 1);
         assert_eq!(journal.last_batch(), 40);
     });
 }
@@ -2776,5 +2778,154 @@ fn a_crash_in_an_open_leaves_no_hint_of_an_intact_batch_missing() {
                 assert!(matches!(journal.state(2), State::Live { .. }), "{case}");
             }
         }
+    });
+}
+
+/// Limit the disk to what it uses now and `free` bytes more.
+fn leave(sim: &SimWorld, free: u64) {
+    sim.set_disk_capacity(ip(), None);
+    sim.set_disk_capacity(ip(), Some(DiskCapacity::new(u64::MAX)));
+    let space = sim.disk_space(ip()).expect("a limited disk");
+    let used = space.total_bytes - space.free_bytes;
+    sim.set_disk_capacity(ip(), Some(DiskCapacity::new(used + free)));
+}
+
+fn one(position: u64, len: usize) -> Batch {
+    let mut batch = Batch::new();
+    batch.put(
+        position,
+        stamp(position, 1),
+        id(position, 1),
+        payload(position, 1, len),
+    );
+    batch
+}
+
+async fn try_commit(
+    sim: &mut SimWorld,
+    mut journal: J,
+    batch: Batch,
+) -> (J, Result<(), CommitError>) {
+    run(sim, move |_| async move {
+        let committed = journal.commit(batch).await;
+        (journal, committed)
+    })
+    .await
+}
+
+/// A batch of one block needs two blocks, not a whole step of zeros.
+#[test]
+fn a_small_batch_lands_while_the_disk_has_room_for_it() {
+    runtime().block_on(async {
+        let mut sim = sim(61);
+        let config = JournalConfig::default();
+        let mut journal = run(&mut sim, move |provider| async move {
+            Journal::<_>::create(provider, DIR, JOURNAL, config, b"born").await
+        })
+        .await
+        .expect("create");
+        journal = put(&mut sim, journal, &[(0, 1, 3000)]).await;
+        for position in 1..200 {
+            leave(&sim, 100 * 1024);
+            let (back, committed) = try_commit(&mut sim, journal, one(position, 3000)).await;
+            journal = back;
+            committed.unwrap_or_else(|error| panic!("position {position}: {error}"));
+        }
+    });
+}
+
+/// The disk fills up. Each batch that does not fit is refused and absent,
+/// the journal opens as often as the process restarts, with and without a
+/// power loss, and a floor raise frees the space.
+async fn fill_up_restart_and_free(seed: u64, len: usize) {
+    let at = format!("seed {seed}, payloads of {len} bytes");
+    let mut sim = sim(seed);
+    let mut journal = create(&mut sim).await;
+    sim.set_disk_capacity(ip(), Some(DiskCapacity::new((400 << 10) + seed * 4096)));
+    let mut next = 0;
+    let mut refused = 0;
+    for restart in 0..12 {
+        // Small batches after large ones: they fill what is left.
+        for len in [len, 10] {
+            loop {
+                let (back, committed) = try_commit(&mut sim, journal, one(next, len)).await;
+                journal = back;
+                match committed {
+                    Ok(()) => next += 1,
+                    Err(CommitError::NoSpace { .. }) => break,
+                    Err(error) => panic!("{at}, restart {restart}: {error}"),
+                }
+            }
+            refused += 1;
+            assert_eq!(journal.state(next), State::Empty, "{at}");
+        }
+        drop(journal);
+        if restart % 2 == 1 {
+            sim.simulate_crash_for_process(ip(), true);
+        }
+        let (back, recovery) = reopen(&mut sim)
+            .await
+            .unwrap_or_else(|error| panic!("{at}, restart {restart}: {error}"));
+        journal = back;
+        assert!(recovery.corrupt.is_empty(), "{at}: {recovery:?}");
+        assert_eq!(journal.state(next), State::Empty, "{at}");
+        let live = journal.positions().count();
+        assert_eq!(live as u64, next, "{at}: every acknowledged entry");
+    }
+    assert!(refused > 0 && next > 0, "{at}");
+
+    let mut raise = Batch::new();
+    raise.truncate_prefix(next);
+    let mut journal = commit(&mut sim, journal, raise)
+        .await
+        .unwrap_or_else(|error| panic!("{at}: the floor raise: {error}"));
+    for position in next..next + 5 {
+        journal = commit(&mut sim, journal, one(position, len))
+            .await
+            .unwrap_or_else(|error| panic!("{at}: after the floor raise: {error}"));
+    }
+    let (_, bytes) = read(&mut sim, journal, next).await;
+    assert_eq!(bytes.expect("intact"), payload(next, 1, len), "{at}");
+}
+
+#[test]
+fn a_full_disk_never_locks_the_journal() {
+    for seed in 0..8 {
+        for len in [100, 3000, 9000, 40_000] {
+            runtime().block_on(fill_up_restart_and_free(seed, len));
+        }
+    }
+}
+
+/// A crash after a batch's entries are durable leaves the open to write its
+/// hints. Their blocks are on the disk before the entries, so the open needs
+/// no room for them, however many they are.
+#[test]
+fn an_open_on_a_full_disk_writes_back_the_hints_a_crash_cut() {
+    runtime().block_on(async {
+        let mut rebuilt = 0;
+        for budget in 0..20 {
+            let mut sim = sim(budget);
+            let journal = create(&mut sim).await;
+            let mut journal = put(&mut sim, journal, &[(0, 1, 100)]).await;
+            let mut wide = Batch::new();
+            for position in 1..=200 {
+                let bytes = payload(position, 1, 10);
+                wide.put(position, stamp(position, 1), id(position, 1), bytes);
+            }
+            let handle = tokio::spawn(async move { journal.commit(wide).await });
+            cut_after(&mut sim, handle, budget).await;
+            sim.simulate_crash_for_process(ip(), true);
+            leave(&sim, 0);
+            let (journal, recovery) = reopen(&mut sim)
+                .await
+                .unwrap_or_else(|error| panic!("crash after {budget} events: {error}"));
+            rebuilt += u64::from(recovery.hints_rewritten);
+            assert!(matches!(journal.state(0), State::Live { .. }), "{budget}");
+        }
+        assert!(
+            rebuilt > 0,
+            "no crash fell between the entries and the hints"
+        );
     });
 }

@@ -99,6 +99,9 @@
 //! honest and keyed disks, the bytes of each put carry the key of its
 //! position.
 //!
+//! On half of the seeds the disk fills up now and then, on every one of the
+//! three: see [`journal_space`](crate::journal_space).
+//!
 //! The ledger lives in the iteration's [`StateHandle`](moonpool_sim::StateHandle),
 //! so it survives the reboots that the node's memory does not.
 
@@ -120,6 +123,7 @@ use moonpool_sim::{
 };
 
 use crate::journal_edges::Edges;
+use crate::journal_space::{Before, check_no_space, is_full, make_room};
 use crate::journal_store::{Keys, Ops, Store, stamp_of};
 use crate::support::{invalid_state, unless_shutdown};
 
@@ -171,7 +175,7 @@ pub(crate) fn config() -> JournalConfig {
 pub(crate) type Value = (Id, Vec<u8>);
 
 /// Values at positions.
-type Positions = Vec<(u64, Value)>;
+pub(crate) type Positions = Vec<(u64, Value)>;
 
 /// The batch in flight: any part of it may survive a crash.
 #[derive(Clone, Default)]
@@ -183,10 +187,10 @@ pub(crate) struct Pending {
     /// What a repair batch clears that nothing acknowledged: an entry
     /// reported damaged (its payload empty here) or the rest of a chain
     /// after it. Until the batch lands, each may read as before.
-    pub(crate) cleared: Vec<(u64, Value)>,
+    pub(crate) cleared: Positions,
     /// The commit failed with `Durable::No`: the journal promised that
     /// nothing of it reached the disk.
-    known_absent: bool,
+    pub(crate) known_absent: bool,
 }
 
 impl Pending {
@@ -478,6 +482,39 @@ impl Ledger {
             .expect("ledger lock poisoned: prior task panicked"))
     }
 
+    /// `pending` is in flight from here on.
+    pub(crate) fn start(&self, pending: Pending) {
+        self.with(|state| state.pending = Some(pending));
+    }
+
+    /// The commit of `pending`, in flight since [`start`](Self::start),
+    /// answered. Nothing of a batch refused for want of room landed: it is
+    /// not in flight any more. A failed commit stays in flight until the
+    /// next open, and with `Durable::No` it is known absent.
+    ///
+    /// # Errors
+    /// The answer's error.
+    pub(crate) fn finish(
+        &self,
+        pending: Pending,
+        answer: Result<(), CommitError>,
+    ) -> Result<(), CommitError> {
+        self.with(|state| match &answer {
+            Ok(()) => state.ack(pending),
+            Err(CommitError::NoSpace { .. }) => state.pending = None,
+            Err(CommitError::Io {
+                durable: Durable::No,
+                ..
+            }) => {
+                if let Some(pending) = state.pending.as_mut() {
+                    pending.known_absent = true;
+                }
+            }
+            Err(_) => {}
+        });
+        answer
+    }
+
     /// On the keyed disk, once a reconcile made the ledger hold what the
     /// disk holds (the damage an earlier open saw is adopted or repaired):
     /// only what the disk still shows may cost anything from here, so a
@@ -684,6 +721,14 @@ pub(crate) async fn react(ctx: &SimContext, ended: Ended) -> SimulationResult<()
             std::future::pending::<()>().await;
             Ok(())
         }
+        Ended::Commit(CommitError::NoSpace { .. }) => {
+            // Only a rebuild ends here: it starts over once the disk has
+            // room again.
+            assert_reachable!("a rebuild found the disk full");
+            let wait = Duration::from_millis(ctx.random().random_range(50..500));
+            let _ = ctx.time().sleep(wait).await;
+            Ok(())
+        }
         Ended::Open(error) => Err(invalid_state(format!("journal open failed: {error}"))),
         Ended::Commit(error) => Err(invalid_state(format!("journal commit failed: {error}"))),
     }
@@ -745,8 +790,23 @@ pub(crate) async fn open(ctx: &SimContext, disk: Disk) -> Opened {
             Err(error) => return Opened::Ended(Ended::Open(OpenError::Io(error))),
         }
     }
+    if is_full(ctx)
+        && provider
+            .exists(&format!("{DIR}/meta"))
+            .await
+            .unwrap_or(false)
+    {
+        assert_reachable!("an open found less room than a new pair needs");
+    }
     let opened = match Store::open(provider.clone(), (DIR, ID, config()), keys).await {
         Ok(Some(found)) => Ok(found),
+        Err(OpenError::Io(error)) if error.kind() == std::io::ErrorKind::StorageFull => {
+            // The reserve is there for this. Damage can cost it: a file
+            // header that reads as damaged makes the open fence a pair that
+            // it could have gone on with.
+            assert_always!(disk != Disk::Honest, "a journal opens on a full disk");
+            Err(OpenError::Io(error))
+        }
         Ok(None) => Store::create(provider.clone(), (DIR, ID, config()), keys, b"")
             .await
             .map(|journal| (journal, Recovery::default())),
@@ -849,13 +909,15 @@ fn check_keys(ctx: &SimContext, journal: &Store, disk: Disk, positions: &[u64]) 
 
 /// The directory holds the metainfo file and the two files of each pair the
 /// journal reads, and nothing else: a pair that went took both its files
-/// along, also when a crash cut its deletion and the open finished it.
+/// along, also when a crash cut its deletion and the open finished it. The
+/// journal's reserve comes and goes.
 async fn check_files(ctx: &SimContext, journal: &Store) -> Result<(), Ended> {
     let mut held = ctx
         .storage()
         .list_dir(DIR)
         .await
         .map_err(|error| Ended::Open(OpenError::Io(error)))?;
+    held.retain(|name| name != "reserve");
     held.sort_unstable();
     let mut named: Vec<String> = journal
         .pairs()
@@ -884,7 +946,7 @@ async fn run(
     }
     loop {
         if ctx.random().random_range(0..6) == 0 {
-            match maintain(ctx, &mut journal, ledger, disk).await {
+            match maintain(ctx, &mut journal, ledger, (disk, writer)).await {
                 Ok(Maintained::Kept) => {}
                 Ok(Maintained::Rebuild) => match rebuild(ctx, ledger).await {
                     Ok(rebuilt) => journal = rebuilt,
@@ -956,7 +1018,12 @@ pub(crate) async fn rebuild_from(
     for (position, (id, payload)) in acked {
         let mut batch = Ops::new();
         batch.put(*position, *id, payload.clone());
-        journal.commit(&batch).await.map_err(Ended::Commit)?;
+        let before = Before::a_commit(ctx);
+        let answer = journal.commit(&batch).await;
+        if matches!(answer, Err(CommitError::NoSpace { .. })) {
+            check_no_space(ctx, before, std::iter::once(payload.len()));
+        }
+        answer.map_err(Ended::Commit)?;
     }
     // The floor and the metainfo last: the metainfo records the last batch.
     let mut batch = Ops::new();
@@ -1212,7 +1279,7 @@ async fn reconcile(
         };
     });
     if !rewrite.is_empty() || !cleared.is_empty() {
-        repair(ctx, journal, ledger, (rewrite, cleared)).await?;
+        repair(ctx, journal, ledger, (writer, rewrite, cleared)).await?;
     }
     if disk == Disk::Keyed {
         ledger.adopt_damage(ctx);
@@ -1314,40 +1381,55 @@ fn check_whole_or_absent(
 
 /// Play the replication layer: write each damaged acknowledged entry again
 /// and clear each damaged entry nothing acknowledged, in one batch that the
-/// ledger records as in flight, like any other.
+/// ledger records as in flight, like any other. On a full disk the node
+/// makes room and tries again: a raised floor may take damaged entries away.
 async fn repair(
     ctx: &SimContext,
     journal: &mut Store,
     ledger: &Ledger,
-    (rewrite, cleared): (Positions, Positions),
+    (writer, mut rewrite, mut cleared): (Writer, Positions, Positions),
 ) -> Result<(), CommitError> {
-    // The metainfo records the repair batch: it is witnessed.
-    let pending = Pending {
-        puts: rewrite,
-        clears: cleared.iter().map(|(p, _)| *p..=*p).collect(),
-        floor: None,
-        meta: Some(journal.meta().to_vec()),
-        cleared,
-        known_absent: false,
-    };
-    let batch = pending.batch();
-    ledger.with(|state| {
-        state.rewriting = true;
-        state.pending = Some(pending.clone());
-    });
-    // A crash in the middle of the rewrite: the open after it must
-    // still report the damaged entry, or return the new copy, never
-    // forget the position.
-    if moonpool_sim::buggify!() {
-        let delay = Duration::from_millis(ctx.random().random_range(0..3));
-        let _ = ctx.crash_self(RebootKind::Crash, Some(delay));
+    ledger.with(|state| state.rewriting = true);
+    loop {
+        // The metainfo records the repair batch: it is witnessed.
+        let pending = Pending {
+            puts: rewrite.clone(),
+            clears: cleared.iter().map(|(p, _)| *p..=*p).collect(),
+            meta: Some(journal.meta().to_vec()),
+            cleared: cleared.clone(),
+            ..Pending::default()
+        };
+        ledger.start(pending.clone());
+        // A crash in the middle of the rewrite: the open after it must
+        // still report the damaged entry, or return the new copy, never
+        // forget the position.
+        if moonpool_sim::buggify!() {
+            let delay = Duration::from_millis(ctx.random().random_range(0..3));
+            let _ = ctx.crash_self(RebootKind::Crash, Some(delay));
+        }
+        let before = Before::a_commit(ctx);
+        let answer = journal.commit(&pending.batch()).await;
+        match ledger.finish(pending, answer) {
+            Err(CommitError::NoSpace { .. }) => {
+                assert_reachable!("a repair found the disk full");
+            }
+            Err(error) => return Err(error),
+            Ok(()) => {
+                ledger.with(|state| state.rewriting = false);
+                return Ok(());
+            }
+        }
+        check_no_space(ctx, before, rewrite.iter().map(|(_, (_, p))| p.len()));
+        // What is left to clear may still read as before.
+        ledger.start(Pending {
+            cleared: cleared.clone(),
+            ..Pending::default()
+        });
+        make_room(ctx, journal, ledger, (writer, &cleared)).await?;
+        let floor = journal.floor();
+        rewrite.retain(|(p, _)| *p >= floor);
+        cleared.retain(|(p, _)| *p >= floor);
     }
-    journal.commit(&batch).await?;
-    ledger.with(|state| {
-        state.ack(pending);
-        state.rewriting = false;
-    });
-    Ok(())
 }
 
 /// What a merge or a scrub left the node with.
@@ -1370,56 +1452,14 @@ async fn maintain(
     ctx: &SimContext,
     journal: &mut Store,
     ledger: &Ledger,
-    disk: Disk,
+    (disk, writer): (Disk, Writer),
 ) -> Result<Maintained, Ended> {
     let budget = Edges::shared(ctx).budget(ctx);
-    let before = journal.pairs();
+    let mut full = false;
     let mut damaged = if ctx.random().random_bool(0.5) {
-        let merge = match journal.merge(budget).await {
-            Ok(merge) => {
-                if budget == u64::MAX && merge.damaged.is_empty() {
-                    check_all_merged(&before, &journal.pairs());
-                }
-                merge
-            }
-            Err(CommitError::CopyChanged { key: position }) => {
-                // The merge read a live entry and a bit of its copy flipped
-                // in memory before the commit (the journal's COPY_FLIP
-                // site). The copy must be refused before anything is
-                // written: the check below finds every acknowledged entry
-                // intact, and the next commit finds the journal usable.
-                assert_reachable!("a merge refused a copy that changed in memory");
-                assert_always!(
-                    ledger.with(|state| state.acked.contains_key(&position)),
-                    "a refused merge copy names a live acknowledged position",
-                    { "position" => position }
-                );
-                Merge::default()
-            }
-            Err(error) => return Err(Ended::Commit(error)),
-        };
-        if merge.copied > 0 {
-            assert_reachable!("a merge copied live entries forward");
-        }
-        if merge.pairs_removed > 0 {
-            assert_reachable!("a merge deleted a pair");
-            // Its metainfo's high-water mark covers every batch before it:
-            // nothing acknowledged is the unwitnessed last batch any more.
-            ledger.with(|state| state.last.witnessed = true);
-        }
-        if merge.done {
-            assert_reachable!("a merge left only the active pair");
-        }
-        if merge.keydir_walks > 0 {
-            // Only a damaged hint record, or a hint block the medium failed
-            // to read, hides a live position from the walk.
-            assert_always!(
-                disk.may_hide(&ledger.allowed()),
-                "a merge's hint walk meets every live position on a disk with no damage"
-            );
-            assert_reachable!("a merge walked the keydir for a pair its hints did not cover");
-        }
-        merge.damaged
+        let merge = merge(ctx, journal, ledger, (disk, budget)).await?;
+        full = merge.is_none();
+        merge.unwrap_or_default().damaged
     } else {
         match journal.scrub(budget).await {
             Ok(scrub) => {
@@ -1443,6 +1483,11 @@ async fn maintain(
     damaged.sort_unstable_by_key(|(position, _)| *position);
     damaged.dedup();
     if damaged.is_empty() {
+        if full {
+            make_room(ctx, journal, ledger, (writer, &Vec::new()))
+                .await
+                .map_err(Ended::Commit)?;
+        }
         return Ok(Maintained::Kept);
     }
     let allowed = ledger.allowed();
@@ -1467,10 +1512,77 @@ async fn maintain(
             rewrite.push((position, value.clone()));
         }
     }
-    repair(ctx, journal, ledger, (rewrite, Vec::new()))
+    repair(ctx, journal, ledger, (writer, rewrite, Vec::new()))
         .await
         .map_err(Ended::Commit)?;
     Ok(Maintained::Kept)
+}
+
+/// One merge with `budget`, and what it promises. `None`: the disk had no
+/// room for the copies.
+async fn merge(
+    ctx: &SimContext,
+    journal: &mut Store,
+    ledger: &Ledger,
+    (disk, budget): (Disk, u64),
+) -> Result<Option<Merge>, Ended> {
+    let before = journal.pairs();
+    let size = Before::a_commit(ctx);
+    let merge = match journal.merge(budget).await {
+        Ok(merge) => {
+            if budget == u64::MAX && merge.damaged.is_empty() {
+                check_all_merged(&before, &journal.pairs());
+            }
+            merge
+        }
+        Err(CommitError::CopyChanged { key: position }) => {
+            // The merge read a live entry and a bit of its copy flipped
+            // in memory before the commit (the journal's COPY_FLIP
+            // site). The copy must be refused before anything is
+            // written: the check below finds every acknowledged entry
+            // intact, and the next commit finds the journal usable.
+            assert_reachable!("a merge refused a copy that changed in memory");
+            assert_always!(
+                ledger.with(|state| state.acked.contains_key(&position)),
+                "a refused merge copy names a live acknowledged position",
+                { "position" => position }
+            );
+            Merge::default()
+        }
+        Err(CommitError::NoSpace { .. }) => {
+            // The merge moved the copies that fit, and nothing it read
+            // is gone: the check below finds every acknowledged entry.
+            ledger.with(|state| {
+                let live = state.acked.values().map(|(_, p)| p.len());
+                check_no_space(ctx, size, live);
+            });
+            assert_reachable!("a merge found the disk full");
+            return Ok(None);
+        }
+        Err(error) => return Err(Ended::Commit(error)),
+    };
+    if merge.copied > 0 {
+        assert_reachable!("a merge copied live entries forward");
+    }
+    if merge.pairs_removed > 0 {
+        assert_reachable!("a merge deleted a pair");
+        // Its metainfo's high-water mark covers every batch before it:
+        // nothing acknowledged is the unwitnessed last batch any more.
+        ledger.with(|state| state.last.witnessed = true);
+    }
+    if merge.done {
+        assert_reachable!("a merge left only the active pair");
+    }
+    if merge.keydir_walks > 0 {
+        // Only a damaged hint record, or a hint block the medium failed
+        // to read, hides a live position from the walk.
+        assert_always!(
+            disk.may_hide(&ledger.allowed()),
+            "a merge's hint walk meets every live position on a disk with no damage"
+        );
+        assert_reachable!("a merge walked the keydir for a pair its hints did not cover");
+    }
+    Ok(Some(merge))
 }
 
 /// A merge with no limit on its budget, that met no damaged entry, copied
@@ -1648,7 +1760,7 @@ async fn step(
         },
     };
     let batch = pending.batch();
-    ledger.with(|state| state.pending = Some(pending.clone()));
+    ledger.start(pending.clone());
     let active = journal.pairs().last().copied();
     // A wide batch: random faults spare the hint files it may write while
     // it commits (the active pair's, or the next one's if it rolls), so a
@@ -1665,32 +1777,30 @@ async fn step(
         });
         let _ = ctx.storage().focus_faults(focus);
     }
-    if let Err(error) = journal.commit(&batch).await {
-        if matches!(
-            error,
-            CommitError::Io {
-                durable: Durable::No,
-                ..
+    let before = Before::a_commit(ctx);
+    match journal.commit(&batch).await {
+        Ok(()) => {}
+        Err(error @ CommitError::NoSpace { .. }) => {
+            let payloads = pending.puts.iter().map(|(_, (_, p))| p.len());
+            check_no_space(ctx, before, payloads);
+            let _ = ledger.finish(pending, Err(error));
+            let _ = ctx.storage().clear_fault_focus();
+            return make_room(ctx, journal, ledger, (writer, &Vec::new())).await;
+        }
+        Err(error) => {
+            if matches!(error, CommitError::Io { .. }) {
+                // Memory no longer matches the disk: every later commit is
+                // refused until the node opens the journal again.
+                let again = journal.commit(&Ops::new()).await;
+                assert_always!(
+                    matches!(again, Err(CommitError::Poisoned)),
+                    "a commit after a failed one is refused as Poisoned",
+                    { "answer" => format!("{again:?}") }
+                );
+                assert_reachable!("journal edge: a commit after a failed one");
             }
-        ) {
-            ledger.with(|state| {
-                if let Some(pending) = state.pending.as_mut() {
-                    pending.known_absent = true;
-                }
-            });
+            return ledger.finish(pending, Err(error));
         }
-        if matches!(error, CommitError::Io { .. }) {
-            // Memory no longer matches the disk: every later commit is
-            // refused until the node opens the journal again.
-            let again = journal.commit(&Ops::new()).await;
-            assert_always!(
-                matches!(again, Err(CommitError::Poisoned)),
-                "a commit after a failed one is refused as Poisoned",
-                { "answer" => format!("{again:?}") }
-            );
-            assert_reachable!("journal edge: a commit after a failed one");
-        }
-        return Err(error);
     }
     if journal.pairs().last().copied() != active {
         assert_reachable!("a commit rolled onto a new file pair");
@@ -1746,7 +1856,7 @@ async fn step(
     let puts: Vec<u64> = pending.puts.iter().map(|(position, _)| *position).collect();
     check_keys(ctx, journal, disk, &puts);
     // Acknowledged: the batch is durable.
-    ledger.with(|state| state.ack(pending));
+    ledger.finish(pending, Ok(()))?;
     Targets::shared(ctx.state()).set(Some(target));
     Ok(())
 }

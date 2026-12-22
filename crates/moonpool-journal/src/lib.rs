@@ -121,7 +121,8 @@
 //!   it syncs the batch's blocks alone, not the inode and the allocation
 //!   metadata too. On the bench's disk this halves the latency of a small
 //!   commit. A write of more than a quarter of a step appends instead:
-//!   zeros under it would cost about what they save.
+//!   zeros under it would cost about what they save. Hint records never
+//!   append: their blocks are on the disk before any entry is.
 //! - **Crash hints.** A commit names its moments with
 //!   [`hint!`](moonpool_buggify::hint!): the entries durable and the hints
 //!   not written, the batch durable and the metainfo stale, a new file pair
@@ -158,10 +159,11 @@
 //! <dir>/meta                       metainfo copy A (blocks 0-1) and copy B (blocks 16-17)
 //! <dir>/<N, 20 digits>.data        the entries of pair N, appended
 //! <dir>/<N, 20 digits>.hint        their hint records and key areas, appended
+//! <dir>/reserve                    zeros, given back when the disk is full
 //! ```
 //!
-//! As in bitcask, every open starts a new pair and a pair rolls to the next
-//! once its data file passes [`JournalConfig::max_file_size`]. Only the
+//! As in bitcask, every open starts a new pair (unless no batch went into
+//! the last one) and a pair rolls to the next once its data file passes [`JournalConfig::max_file_size`]. Only the
 //! newest pair is written. Block 0 of each file holds a copy of the pair's
 //! **header**: the journal, the pair's number, and the **fence** of the pair
 //! before it (its last batch and where its two files end). A sealed pair
@@ -212,6 +214,13 @@
 //! [`Durable`] whether the batch may be on disk anyway, and the caller
 //! reopens. A commit future dropped before it returns (a timeout, a losing
 //! `select!` branch) is a failed commit too.
+//!
+//! A full disk is no failure. A batch that does not fit answers
+//! [`CommitError::NoSpace`]: what was written of it is cut off again, and
+//! the journal still takes commits. A floor raise alone needs no room, and
+//! frees the pairs below it. An open needs none either: the new pair takes
+//! the space of the reserve, a file of 32 KiB, and a pair takes a batch only
+//! while the reserve is there.
 //!
 //! # Recovery
 //!
@@ -311,6 +320,7 @@ mod meta;
 mod pair;
 mod records;
 mod recover;
+mod reserve;
 mod runs;
 
 pub use batch::Batch;

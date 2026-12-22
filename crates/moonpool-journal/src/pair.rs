@@ -77,6 +77,15 @@ pub(crate) struct Pair<F> {
     pub header: FileHeader,
 }
 
+impl<F: LocalStorageFile> Pair<F> {
+    /// Whether no batch, and no growth for one, ever went into this pair:
+    /// both files hold their header and nothing else.
+    pub(crate) async fn is_unused(&self) -> io::Result<bool> {
+        Ok(self.data.get_ref().size().await? == BLOCK_U64
+            && self.hint.get_ref().size().await? == BLOCK_U64)
+    }
+}
+
 pub(crate) async fn open_file<P: LocalStorageProvider>(
     provider: &P,
     path: &str,

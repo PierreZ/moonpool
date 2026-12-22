@@ -238,6 +238,12 @@ pub(crate) async fn write_blocks_durable<F: LocalStorageFile>(
     file.write_blocks_durable_aligned(first_block, buf).await
 }
 
+/// Whether a write or an allocation failed because the disk is full. None
+/// of its bytes can be counted on, and the disk itself is healthy.
+pub(crate) fn is_full(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::StorageFull
+}
+
 #[cfg(test)]
 mod tests {
     use std::io;
