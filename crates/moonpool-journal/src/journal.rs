@@ -270,7 +270,7 @@ pub struct Recovery<K = u64> {
     /// The last batch was torn by a crash in the middle of its commit, and
     /// dropped whole.
     pub torn: bool,
-    /// Hint records rebuilt from their intact entries.
+    /// Hint records rebuilt from the headers of their entries.
     pub rebuilt: u32,
     /// Rebuilt hint records of the tail batches were written back.
     pub hints_rewritten: bool,

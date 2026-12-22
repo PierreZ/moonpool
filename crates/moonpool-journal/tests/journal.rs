@@ -1939,9 +1939,9 @@ fn an_open_writes_back_rebuilt_hints_next_to_a_damaged_entry() {
     });
 }
 
-/// The open writes the tail's hint region again, and keeps the hint record
-/// of a damaged entry as it was: the journal still holds that key, damaged,
-/// until the caller writes it again. So the rewrite declares the damaged
+/// The open writes the tail's hint region again, the hint record of a
+/// damaged entry too: the journal still holds that key, damaged, until the
+/// caller writes it again. So the rewrite declares the damaged
 /// put's record again, hint record and entry, and the simulator counts the
 /// damage that the journal reports. A rewrite that left it out would strip
 /// the key from the hint record, and the simulator would hold no copy of
@@ -1968,6 +1968,33 @@ fn an_open_rewrite_keeps_a_damaged_entry_declared() {
             assert_eq!(key_at(&sim, &record.path, at), want, "hint of 2 at {at}");
         }
         assert_eq!(key_at(&sim, &entry, entry_at), want, "entry of 2");
+        drop(journal);
+    });
+}
+
+/// A crash can lose the hint of an entry whose payload is damaged. The open
+/// reads what the entry was from its header and writes the hint again, so
+/// more damage to the same entry costs that entry, not the journal.
+#[test]
+fn an_open_writes_the_lost_hint_of_a_damaged_entry_again() {
+    runtime().block_on(async {
+        let mut sim = sim(77);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100), (3, 1, 100)]).await;
+        let ((hint, hint_at), (entry, payload_at)) = spots(&journal, 2);
+        let (_, header_at) = header_spot(&journal, 2);
+        drop(journal);
+        flip(&mut sim, hint, hint_at).await;
+        flip(&mut sim, entry.clone(), payload_at).await;
+        let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert!(recovery.hints_rewritten, "{recovery:?}");
+        assert_eq!(recovery.corrupt, vec![(2, id_of(2))]);
+        drop(journal);
+        flip(&mut sim, entry, header_at).await;
+        let (journal, recovery) = reopen(&mut sim).await.expect("the hint names the entry");
+        assert_eq!(recovery.rebuilt, 0, "{recovery:?}");
+        let (journal, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert_eq!(found.damaged, vec![(2, id_of(2))]);
         drop(journal);
     });
 }
