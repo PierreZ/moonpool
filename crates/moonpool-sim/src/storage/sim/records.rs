@@ -1040,7 +1040,7 @@ impl super::state::StorageState {
                     .get(file_id)
                     .map(|file| (path.as_str(), &file.image))
             });
-        let mut claimed: BTreeMap<String, BTreeSet<Arc<str>>> = BTreeMap::new();
+        let mut claimed = fault.claimed.clone();
         for (path, shard) in self.claimed_files(ip) {
             claimed
                 .entry(directory_of(path).to_string())
@@ -1095,7 +1095,8 @@ pub(crate) struct Hypothesis {
     /// also when no file there shows a key or a claim any more.
     pub(crate) lost_owned: BTreeMap<String, BTreeSet<Arc<str>>>,
     /// For each directory, the shards that a file present there claims
-    /// (`record::claim`): the directory belongs to those shards even while
+    /// (`record::claim`), or a file that the fault brings back there: the
+    /// directory belongs to those shards even while
     /// it holds no record, so damage with no key there costs them, never
     /// every shard on the machine (rule 2).
     pub(crate) claimed: BTreeMap<String, BTreeSet<Arc<str>>>,

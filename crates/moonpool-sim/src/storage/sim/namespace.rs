@@ -207,7 +207,19 @@ impl StorageEngine {
                 String,
                 std::collections::BTreeSet<std::sync::Arc<str>>,
             > = std::collections::BTreeMap::new();
+            // Its claims come back with it.
+            let mut claimed: std::collections::BTreeMap<
+                String,
+                std::collections::BTreeSet<std::sync::Arc<str>>,
+            > = std::collections::BTreeMap::new();
             for name in &unit {
+                if let NamespaceEntry::File(_) = self.namespace_entry(name, true) {
+                    let [shards, families] = self.state.claims_of(ip, &name.1);
+                    claimed
+                        .entry(super::records::directory_of(&name.1).to_string())
+                        .or_default()
+                        .extend(self.state.expand_families(ip, shards, &families));
+                }
                 if let NamespaceEntry::File(file_id) = self.namespace_entry(name, true)
                     && let Some(file) = self.state.files.get(&file_id)
                 {
@@ -227,6 +239,7 @@ impl StorageEngine {
                     .collect(),
                 lost: unit.iter().map(|name| name.1.clone()).collect(),
                 lost_keyed,
+                claimed,
                 ..Hypothesis::default()
             };
             if !self.state.fault_allowed(ip, &lost, true) {

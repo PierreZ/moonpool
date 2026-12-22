@@ -261,6 +261,7 @@ impl StorageState {
                 .or_default()
                 .extend(shards.iter().cloned());
         }
+        after.claimed.clone_from(&fault.claimed);
         after.rekey.clone_from(&fault.rekey);
         after.torn.extend(fault.torn.iter().copied());
         after.durable = fault.durable;
@@ -654,7 +655,12 @@ impl StorageState {
                                 .chain(self.durable_paths.values())
                                 .any(|file_id| files.contains(file_id))
                     })
-                    && self.owners_of(ip, entry).is_disjoint(&held)
+                    && {
+                        // With no owner the whole machine paid for the
+                        // entry, and no delete shows a store gone.
+                        let owners = self.owners_of(ip, entry);
+                        !owners.is_empty() && owners.is_disjoint(&held)
+                    }
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -2561,6 +2567,8 @@ mod tests {
         OtherRecord(u64),
         /// It is claimed for `s`.
         Claim,
+        /// It is claimed for `t`.
+        OtherClaim,
         /// It is claimed for the family `fam`.
         Family,
     }
@@ -2612,6 +2620,7 @@ mod tests {
                         moonpool_buggify::record!("t", *id, [(*path, 0..512)]);
                     }
                     Said::Claim => moonpool_buggify::record::claim("s", path),
+                    Said::OtherClaim => moonpool_buggify::record::claim("t", path),
                     Said::Family => moonpool_buggify::record::claim_family("fam", path),
                 }
                 file.write_at(0, &[7; 512]).await.expect("write");
@@ -2882,6 +2891,29 @@ mod tests {
                 .is_empty(),
             "the guard lost the copy it keeps"
         );
+    }
+
+    /// The whole machine paid for an entry that no shard owns: the delete
+    /// of a file claimed for a family with no shard there does not end it.
+    #[test]
+    fn a_lost_entry_with_no_owner_outlives_a_deleted_claim() {
+        let (mut sim, book) = lost_entries_on_a(LATE, &[("d/meta", Said::Family)]);
+        assert!(book.knows_damaged(ip(A), "t"));
+        delete_on_a(&mut sim, "d/meta", true);
+        assert!(book.knows_damaged(ip(A), "t"));
+    }
+
+    /// A crash that brings back a deleted file brings back its claim: the
+    /// shard it is claimed for is a part of the price, so a crash the rule
+    /// does not allow for that shard restores nothing.
+    #[test]
+    fn a_crash_pays_for_the_claim_it_brings_back() {
+        let (mut sim, book) = lost_entries_on_a(&[("e/late", Said::Record(1))], &[]);
+        write_on_a(&mut sim, &[("d/z", Said::OtherClaim)], true);
+        delete_on_a(&mut sim, "d/z", false);
+        write_on_a(&mut sim, &[("d/a", Said::Record(2))], false);
+        crash_a(&mut sim, &book);
+        only_s_pays(&book);
     }
 
     /// A write through the open handle of a deleted file puts no record in
