@@ -689,6 +689,7 @@ impl Engine {
     /// Excuse the copies of `machines` in the shard `name`: the code lost
     /// them itself.
     fn excuse(&mut self, name: &str, machines: impl IntoIterator<Item = IpAddr>) {
+        self.version += 1;
         self.self_caused
             .entry(name.to_string())
             .or_default()
@@ -1747,16 +1748,20 @@ impl Engine {
         if let Some(shard) = self.shards.get_mut(name) {
             // As for a whole copy: records damaged on the first read of a
             // copy the code listed were damaged before it listed them.
-            if !records.damaged.is_empty() && shard.fresh.remove(&ip) {
-                self.self_caused
-                    .entry(name.to_string())
-                    .or_default()
-                    .insert(ip);
-            }
-            if records.is_empty() {
-                shard.records.remove(&ip);
+            let listed_damaged = !records.damaged.is_empty() && shard.fresh.remove(&ip);
+            let changed = if records.is_empty() {
+                shard.records.remove(&ip).is_some()
             } else {
-                shard.records.insert(ip, records);
+                shard.records.get(&ip) != Some(&records) && {
+                    shard.records.insert(ip, records);
+                    true
+                }
+            };
+            if listed_damaged {
+                self.excuse(name, [ip]);
+            }
+            if changed {
+                self.version += 1;
             }
         }
     }
@@ -2944,6 +2949,38 @@ mod tests {
             1,
             "damage on a copy read since it was listed is nobody's own"
         );
+    }
+
+    /// A copy that the code drops and lists again keeps its damage, so the
+    /// first read after the call changes only who caused it. A reader that
+    /// skips its work while the version stays must see that too.
+    #[test]
+    fn a_damaged_copy_the_code_lists_again_is_a_change() {
+        type Read = fn(&mut Engine);
+        let whole: Read = |e| e.damaged(ip(1), "s");
+        let record: Read = |e| {
+            let damaged = Records {
+                damaged: [1].into(),
+                dirty: BTreeSet::new(),
+            };
+            e.set_records(ip(1), "s", damaged);
+        };
+        for read in [whole, record] {
+            let mut e = engine(2);
+            e.declare("s", Some(Keep::Majority), [ip(1), ip(2)], None)
+                .expect("rule given");
+            e.repaired(ip(1), "s");
+            read(&mut e);
+            e.declare("s", None, [ip(2)], None).expect("rule kept");
+            e.declare("s", None, [ip(1), ip(2)], None)
+                .expect("rule kept");
+            let before = e.version();
+            read(&mut e);
+            assert!(e.version() > before, "the loss is the code's now");
+            let before = e.version();
+            read(&mut e);
+            assert_eq!(e.version(), before, "the same read changes nothing");
+        }
     }
 
     #[test]
