@@ -134,8 +134,11 @@ impl StorageState {
         // keeps its old bytes, and takes the keys of the write it held when
         // it loses its bytes, is shorn or keeps a latent fault
         // (`FileImage::crash`): the crash costs the worse of the two.
-        let crash = self.disk_after_crash(ip, now);
+        let mut crash = self.disk_after_crash(ip, now);
         let with_new_keys = self.with_new_keys(ip, &crash);
+        // A crash can also undo a shrink. The damage that the shrink cut
+        // off comes back then, with the keys of the last sync.
+        crash.damage.extend(self.damage_cut_off(ip));
         let torn = self
             .record_view(ip, &crash)
             .beyond(&view)
@@ -282,6 +285,24 @@ impl StorageState {
         now.durable = true;
         now.crash = true;
         now
+    }
+
+    /// The damage on `ip`'s disk past the end of a file that shrank with no
+    /// sync since ([`FileImage::damage_past_end`]).
+    ///
+    /// [`FileImage::damage_past_end`]: crate::storage::image::FileImage::damage_past_end
+    fn damage_cut_off(&self, ip: IpAddr) -> Vec<(String, Range<u64>)> {
+        self.path_to_file
+            .range((ip, String::new())..)
+            .take_while(|((owner, _), _)| *owner == ip)
+            .filter_map(|((_, path), file_id)| Some((path, self.files.get(file_id)?)))
+            .flat_map(|(path, file)| {
+                file.image
+                    .damage_past_end()
+                    .into_iter()
+                    .map(move |bytes| (path.clone(), bytes))
+            })
+            .collect()
     }
 
     /// `crash` (see [`disk_after_crash`](Self::disk_after_crash)) with the
@@ -1575,6 +1596,81 @@ mod tests {
                     assert_eq!(file.image.allocated_bytes(), used);
                 }
             });
+    }
+
+    /// A cuts damaged bytes off its log and does not sync: its copy is whole
+    /// as long as it runs, but a crash can bring the length back, with the
+    /// damage. The engine refuses that crash while B has no copy.
+    #[test]
+    fn a_crash_pays_for_the_damage_past_an_unsynced_truncation() {
+        let (mut sim, _book) = world();
+        sim.set_storage_config(StorageConfiguration::fast_local());
+        for machine in [A, B, C] {
+            append(&mut sim, machine, 0, 1);
+            append(&mut sim, machine, 1024, 2);
+        }
+        let damaged = sim
+            .corrupt_process_file_bytes_gated(ip(A), "log", 1030..1031)
+            .expect("the log of A");
+        assert!(damaged, "the first damaged copy of three");
+        let provider = sim.storage_provider(ip(A));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let file = provider
+                .open("log", OpenOptions::read_write())
+                .await
+                .expect("open");
+            file.set_len(512).await.expect("truncate");
+        }));
+        assert!(
+            sim.admit_fault(&Fault::Wipe(ip(B))).is_ok(),
+            "A runs with a whole copy"
+        );
+        assert!(
+            is_rule(&sim.admit_fault(&Fault::Reboot(ip(A)))),
+            "the crash can bring the damaged bytes back"
+        );
+    }
+
+    /// The same with records: the crash of A can bring back the damage of
+    /// record 1 alone. It is refused while B has record 1 damaged, and
+    /// allowed while B has record 2 damaged.
+    #[test]
+    fn a_truncation_that_a_crash_undoes_costs_the_record_it_cut() {
+        for (on_b, allowed) in [(1024, false), (0, true)] {
+            let (mut sim, _book) = world();
+            sim.set_storage_config(StorageConfiguration::fast_local());
+            for machine in [A, B, C] {
+                let provider = sim.storage_provider(ip(machine));
+                crate::executor::Executor::new(0).block_on(sim.drive(async move {
+                    provider.create_dir_all("d").await.expect("mkdir");
+                    let options = OpenOptions::create_write();
+                    let file = provider.open("d/j", options).await.expect("open");
+                    moonpool_buggify::record!("s", 2, [("d/j", 0..512)]);
+                    moonpool_buggify::record!("s", 1, [("d/j", 1024..1536)]);
+                    file.write_at(0, &[2; 512]).await.expect("record 2");
+                    file.write_at(1024, &[1; 512]).await.expect("record 1");
+                    file.sync_all().await.expect("sync");
+                    provider.sync_dir("d").await.expect("sync dir");
+                }));
+            }
+            let rot = |sim: &mut SimWorld, machine: &str, at: u64| {
+                sim.corrupt_process_file_bytes_gated(ip(machine), "d/j", at..at + 1)
+                    .expect("the file")
+            };
+            assert!(rot(&mut sim, A, 1024), "record 1 of A");
+            let provider = sim.storage_provider(ip(A));
+            crate::executor::Executor::new(0).block_on(sim.drive(async move {
+                let options = OpenOptions::read_write();
+                let file = provider.open("d/j", options).await.expect("open");
+                file.set_len(512).await.expect("truncate");
+            }));
+            assert!(rot(&mut sim, B, on_b), "byte {on_b} of B");
+            assert_eq!(
+                sim.admit_fault(&Fault::Reboot(ip(A))).is_ok(),
+                allowed,
+                "byte {on_b} of B is damaged"
+            );
+        }
     }
 
     /// On `A`: `d/j` holds `zeros` synced zero bytes, then record 1 of `s`

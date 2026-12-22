@@ -75,6 +75,17 @@ impl DamageMarks {
         sectors
     }
 
+    /// The marked bytes from `at` on.
+    pub(super) fn past(&self, at: u64) -> Vec<Range<u64>> {
+        self.whole
+            .iter_ones()
+            .map(|sector| sector * SECTOR..(sector + 1) * SECTOR)
+            .chain(self.spans.values().flatten().cloned())
+            .map(|bytes| bytes.start.max(at)..bytes.end)
+            .filter(|bytes| !bytes.is_empty())
+            .collect()
+    }
+
     /// Whether a marked byte is in `bytes`.
     pub(super) fn overlaps(&self, bytes: &Range<u64>) -> bool {
         if bytes.is_empty() {
