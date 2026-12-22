@@ -399,6 +399,39 @@ impl Targets {
 #[derive(Clone, Default)]
 pub struct Ledger(Arc<Mutex<LedgerState>>);
 
+/// Whether hint records may be missing on the keyed disk.
+///
+/// Damage outlives the entry it struck: an open that finds a damaged entry
+/// in the last batch seals the pair before it writes the lost hints of that
+/// batch back, and a crash may cut that write. The hints stay missing once
+/// the entry is written again, until a scrub writes them.
+#[derive(Clone, Copy, Default)]
+struct HintDamage {
+    /// The disk showed damage, and no whole scrub pass ended clean since.
+    possible: bool,
+    /// The scrub pass under way left something damaged.
+    pass_left_some: bool,
+}
+
+impl HintDamage {
+    /// An open, on a disk that shows damage or not: the next scrub starts a
+    /// pass.
+    fn open(&mut self, damaged: bool) {
+        self.possible |= damaged;
+        self.pass_left_some = false;
+    }
+
+    /// A step of a scrub pass ended.
+    fn scrub(&mut self, scrub: &Scrub) {
+        self.pass_left_some |=
+            !scrub.damaged.is_empty() || scrub.hints_unrepaired > 0 || scrub.stale > 0;
+        if scrub.pass_done {
+            self.possible &= self.pass_left_some;
+            self.pass_left_some = false;
+        }
+    }
+}
+
 #[derive(Default)]
 struct LedgerState {
     acked: BTreeMap<u64, Value>,
@@ -415,6 +448,8 @@ struct LedgerState {
     version: u64,
     /// What the keyed disk may show as damage.
     allowed: Allowed,
+    /// What damage on the keyed disk may have left in the hint files.
+    hints: HintDamage,
 }
 
 impl LedgerState {
@@ -614,12 +649,12 @@ impl Disk {
     }
 
     /// Whether the disk may hide a live position from a hint walk: some
-    /// damage is there.
-    fn may_hide(self, allowed: &Allowed) -> bool {
+    /// damage was there, and no scrub repaired what it left.
+    fn may_hide(self, hints: HintDamage) -> bool {
         match self {
             Self::Faulty => true,
             Self::Honest => false,
-            Self::Keyed => allowed.whole || !allowed.ids.is_empty(),
+            Self::Keyed => hints.possible,
         }
     }
 }
@@ -648,6 +683,11 @@ impl Allowed {
                 .filter(|(shard, _)| shard == SHARD)
                 .map(|(_, id)| *id),
         );
+    }
+
+    /// Whether the disk showed any damage.
+    fn any(&self) -> bool {
+        self.whole || !self.ids.is_empty()
     }
 
     /// Whether the disk showed the record of `position` damaged.
@@ -786,7 +826,10 @@ pub(crate) async fn open(ctx: &SimContext, disk: Disk) -> Opened {
         // it: the open may refuse only damage that costs the whole copy,
         // and report only the records it shows damaged.
         match provider.record_damage() {
-            Ok(damage) => ledger.with(|state| state.allowed.add(&damage, keys)),
+            Ok(damage) => ledger.with(|state| {
+                state.allowed.add(&damage, keys);
+                state.hints.open(state.allowed.any());
+            }),
             Err(error) => return Opened::Ended(Ended::Open(OpenError::Io(error))),
         }
     }
@@ -819,7 +862,7 @@ pub(crate) async fn open(ctx: &SimContext, disk: Disk) -> Opened {
         Ok((journal, recovery)) => {
             if disk == Disk::Keyed {
                 let allowed = ledger.allowed();
-                if !allowed.whole && !allowed.ids.is_empty() {
+                if !allowed.whole && allowed.any() {
                     assert_reachable!("an open on the keyed disk kept the copy past a lost record");
                 }
             }
@@ -986,6 +1029,7 @@ async fn rebuild(ctx: &SimContext, ledger: &Ledger) -> Result<Store, Ended> {
     ledger.with(|state| {
         state.rebuilding = false;
         state.allowed = Allowed::default();
+        state.hints = HintDamage::default();
         state.last = LastBatch {
             witnessed: true,
             before: BTreeMap::new(),
@@ -1464,6 +1508,7 @@ async fn maintain(
         match journal.scrub(budget).await {
             Ok(scrub) => {
                 note_scrub(&scrub);
+                ledger.with(|state| state.hints.scrub(&scrub));
                 scrub.damaged
             }
             Err(ScrubError::DoubleFault { .. }) => {
@@ -1577,7 +1622,7 @@ async fn merge(
         // Only a damaged hint record, or a hint block the medium failed
         // to read, hides a live position from the walk.
         assert_always!(
-            disk.may_hide(&ledger.allowed()),
+            disk.may_hide(ledger.with(|state| state.hints)),
             "a merge's hint walk meets every live position on a disk with no damage"
         );
         assert_reachable!("a merge walked the keydir for a pair its hints did not cover");
