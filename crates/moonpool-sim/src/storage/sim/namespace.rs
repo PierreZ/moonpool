@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, net::IpAddr};
 
 use super::records::Hypothesis;
-use super::state::Name;
+use super::state::{LostEntry, Name};
 
 use super::FileId;
 use super::engine::{StorageEngine, parent_directory};
@@ -163,6 +163,7 @@ impl StorageEngine {
                 .filter(|(owner, _)| *owner == ip)
                 .cloned(),
         );
+        self.state.note_files_beside_lost_entries(ip);
     }
 
     /// Resolve each unsynced name as one complete entry type. A file replaced
@@ -318,7 +319,13 @@ impl StorageEngine {
                         .map_or_else(std::collections::BTreeSet::new, |file| {
                             self.state.records.shards_keyed_in(&file.image)
                         });
-                    self.state.lost_entries.insert(name, shards);
+                    self.state.lost_entries.insert(
+                        name,
+                        LostEntry {
+                            shards,
+                            beside: None,
+                        },
+                    );
                 }
             }
         }

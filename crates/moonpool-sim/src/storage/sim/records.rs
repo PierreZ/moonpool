@@ -140,6 +140,13 @@ pub(crate) struct RecordView {
     pub(crate) unreadable: BTreeSet<Arc<str>>,
 }
 
+impl RecordView {
+    /// Whether the disk shows no damage and no loss at all.
+    pub(crate) fn is_clean(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// The shards a declaration counts for: its own, or, for a record with no
 /// shard (an empty name), each shard claimed for the files of its store
 /// (`record::claim`, `record::claim_family`): a store that is one copy of

@@ -948,6 +948,7 @@ impl StorageEngine {
                 .filter(|(_, entry)| parent_directory(entry) == directory)
                 .cloned(),
         );
+        self.state.forget_deleted_store(owner_ip, &directory);
         (Ok(()), actions)
     }
 
