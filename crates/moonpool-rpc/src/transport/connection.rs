@@ -173,6 +173,9 @@ struct QueueState {
     /// Of those, bytes of queued requests: the only data this side's
     /// callers can add at will, so the only bytes the queue budgets refuse.
     request_bytes: u64,
+    /// Of `queued_bytes`, bytes of queued replies: over the reply budget,
+    /// admission refuses the connection's next requests.
+    reply_bytes: u64,
     /// Requests are written only once the peer's handshake was accepted, so
     /// a session refused at the handshake never carried a request.
     established: bool,
@@ -200,6 +203,17 @@ struct QueueState {
 }
 
 impl QueueState {
+    /// Give back every byte still counted (closing, or dropped).
+    fn forget_bytes(&mut self, counters: &Counters) {
+        for (bytes, counter) in [
+            (&mut self.queued_bytes, &counters.queued_bytes),
+            (&mut self.request_bytes, &counters.queued_request_bytes),
+            (&mut self.reply_bytes, &counters.queued_reply_bytes),
+        ] {
+            counter.fetch_sub(std::mem::take(bytes), Ordering::Relaxed);
+        }
+    }
+
     /// Put `source` in the writer's rotation if it is not there yet.
     fn enlist(&mut self, source: Source) {
         if !self.turns.contains(&source) {
@@ -214,6 +228,7 @@ impl QueueState {
         self.turns.clear();
         self.queued_bytes = 0;
         self.request_bytes = 0;
+        self.reply_bytes = 0;
         (
             std::mem::take(&mut self.requests),
             std::mem::take(&mut self.replies),
@@ -298,6 +313,7 @@ impl Connection {
                 server_streams: BTreeMap::new(),
                 queued_bytes: 0,
                 request_bytes: 0,
+                reply_bytes: 0,
                 established: false,
                 closed: None,
                 peer_context: None,
@@ -338,45 +354,46 @@ impl Connection {
             .expect("Mutex poisoned: prior task panicked")
     }
 
-    fn add_bytes(&self, queue: &mut QueueState, bytes: usize, request: bool) {
+    fn add_bytes(&self, queue: &mut QueueState, bytes: usize, source: Source) {
         let bytes = bytes as u64;
         queue.queued_bytes = queue.queued_bytes.saturating_add(bytes);
         self.counters
             .queued_bytes
             .fetch_add(bytes, Ordering::Relaxed);
-        if request {
-            queue.request_bytes = queue.request_bytes.saturating_add(bytes);
-            self.counters
-                .queued_request_bytes
-                .fetch_add(bytes, Ordering::Relaxed);
-        }
+        let (of_source, counter) = match source {
+            Source::Requests => (
+                &mut queue.request_bytes,
+                &self.counters.queued_request_bytes,
+            ),
+            Source::Replies => (&mut queue.reply_bytes, &self.counters.queued_reply_bytes),
+            Source::Stream(_) => return,
+        };
+        *of_source = of_source.saturating_add(bytes);
+        counter.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    fn sub_bytes(&self, queue: &mut QueueState, bytes: u64, request: bool) {
+    fn sub_bytes(&self, queue: &mut QueueState, bytes: u64, source: Source) {
         let total = bytes.min(queue.queued_bytes);
         queue.queued_bytes -= total;
         self.counters
             .queued_bytes
             .fetch_sub(total, Ordering::Relaxed);
-        if request {
-            let bytes = bytes.min(queue.request_bytes);
-            queue.request_bytes -= bytes;
-            self.counters
-                .queued_request_bytes
-                .fetch_sub(bytes, Ordering::Relaxed);
-        }
+        let (of_source, counter) = match source {
+            Source::Requests => (
+                &mut queue.request_bytes,
+                &self.counters.queued_request_bytes,
+            ),
+            Source::Replies => (&mut queue.reply_bytes, &self.counters.queued_reply_bytes),
+            Source::Stream(_) => return,
+        };
+        let bytes = bytes.min(*of_source);
+        *of_source -= bytes;
+        counter.fetch_sub(bytes, Ordering::Relaxed);
     }
 
-    /// Give back every byte still counted (closing, or dropped).
-    fn forget_bytes(&self, queue: &mut QueueState) {
-        self.counters
-            .queued_bytes
-            .fetch_sub(queue.queued_bytes, Ordering::Relaxed);
-        self.counters
-            .queued_request_bytes
-            .fetch_sub(queue.request_bytes, Ordering::Relaxed);
-        queue.queued_bytes = 0;
-        queue.request_bytes = 0;
+    /// Bytes of replies queued unwritten on this connection.
+    pub(crate) fn reply_bytes(&self) -> u64 {
+        self.lock().reply_bytes
     }
 
     /// Queue a request frame (`call_id` `None` for a one-way request),
@@ -402,7 +419,7 @@ impl Connection {
         {
             return Err(QueueRefusal::Full);
         }
-        self.add_bytes(&mut queue, frame.len(), true);
+        self.add_bytes(&mut queue, frame.len(), Source::Requests);
         queue.requests.push_back((frame, call_id));
         queue.enlist(Source::Requests);
         queue.last_used = queue.last_used.max(now);
@@ -421,7 +438,7 @@ impl Connection {
             return false;
         }
         for (frame, call_id) in moved {
-            self.add_bytes(&mut queue, frame.len(), true);
+            self.add_bytes(&mut queue, frame.len(), Source::Requests);
             queue.requests.push_back((frame, call_id));
         }
         if !queue.requests.is_empty() {
@@ -438,7 +455,7 @@ impl Connection {
         let mut queue = self.lock();
         let taken: Vec<QueuedRequest> = queue.requests.drain(..).collect();
         let bytes = taken.iter().map(|(frame, _)| frame.len() as u64).sum();
-        self.sub_bytes(&mut queue, bytes, true);
+        self.sub_bytes(&mut queue, bytes, Source::Requests);
         queue.turns.retain(|source| *source != Source::Requests);
         taken
     }
@@ -472,7 +489,7 @@ impl Connection {
         if queue.closed.is_some() {
             return Err(release);
         }
-        self.add_bytes(&mut queue, frame.len(), false);
+        self.add_bytes(&mut queue, frame.len(), Source::Replies);
         queue.replies.push_back((frame, release));
         queue.enlist(Source::Replies);
         drop(queue);
@@ -495,7 +512,7 @@ impl Connection {
         if queue.closed.is_some() {
             return Err(frame);
         }
-        self.add_bytes(&mut queue, frame.bytes.len(), false);
+        self.add_bytes(&mut queue, frame.bytes.len(), Source::Stream(call_id));
         queue
             .stream_out
             .entry(call_id)
@@ -552,7 +569,7 @@ impl Connection {
         }
         let frames: Vec<StreamFrame> = queue.stream_out.remove(&call_id).map_or_default(Vec::from);
         let bytes = frames.iter().map(|frame| frame.bytes.len() as u64).sum();
-        self.sub_bytes(&mut queue, bytes, false);
+        self.sub_bytes(&mut queue, bytes, Source::Stream(call_id));
         queue
             .turns
             .retain(|source| *source != Source::Stream(call_id));
@@ -736,7 +753,7 @@ impl Connection {
         if bytes == 0 {
             return false;
         }
-        self.sub_bytes(&mut queue, bytes, true);
+        self.sub_bytes(&mut queue, bytes, Source::Requests);
         if queue.requests.is_empty() {
             queue.turns.retain(|source| *source != Source::Requests);
         }
@@ -750,7 +767,7 @@ impl Connection {
     pub(crate) fn close(&self, reason: CloseReason) -> CloseReason {
         let mut queue = self.lock();
         let reason = queue.closed.get_or_insert(reason).clone();
-        self.forget_bytes(&mut queue);
+        queue.forget_bytes(&self.counters);
         let discarded = queue.drain_all();
         drop(queue);
         drop(discarded);
@@ -834,8 +851,7 @@ impl Connection {
             if more {
                 queue.turns.push_back(source);
             }
-            let request = matches!(kind, FrameKind::Request(_));
-            self.sub_bytes(&mut queue, bytes.len() as u64, request);
+            self.sub_bytes(&mut queue, bytes.len() as u64, source);
             return Poll::Ready(Some(Outgoing {
                 bytes,
                 kind,
@@ -863,14 +879,7 @@ impl Drop for Connection {
             .fetch_sub(1, Ordering::Relaxed);
         let counters = Arc::clone(&self.counters);
         if let Ok(queue) = self.queue.get_mut() {
-            counters
-                .queued_bytes
-                .fetch_sub(queue.queued_bytes, Ordering::Relaxed);
-            counters
-                .queued_request_bytes
-                .fetch_sub(queue.request_bytes, Ordering::Relaxed);
-            queue.queued_bytes = 0;
-            queue.request_bytes = 0;
+            queue.forget_bytes(&counters);
             // The runtime is gone: wake every producer of this connection.
             for core in std::mem::take(&mut queue.server_streams).into_values() {
                 core.terminate(Terminal::Shutdown);
