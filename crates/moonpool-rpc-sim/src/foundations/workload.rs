@@ -19,17 +19,20 @@ use moonpool_sim::{
     SimulationError, SimulationResult, TimeProvider, TraceQuery, Workload, assert_always,
     assert_sometimes,
 };
+use prost::Message;
 
 use super::messages::{
     CrashAfterReceipt, Echo, EchoForeignCodec, EchoNextSchema, Echoed, Ephemeral, ForeignBody,
-    Probe, Relay, RelayOutcome, Slow, WrongMethod,
+    Probe, Relay, RelayOutcome, Slow, WrongMethod, padding_byte,
 };
 use super::state::{
     Board, EPHEMERAL_KEY, Ledger, RELAY_REF_KEY, SERVER_BOOTS_KEY, SERVER_REFS_KEY, ServerRefs,
 };
 use super::{
-    CALL_TIMEOUT, CorruptingWire, Observations, RPC_PORT, RunRecord, report_stats, rpc_config,
+    CALL_TIMEOUT, CorruptingWire, Observations, RPC_PORT, RunRecord, limited_config, report_stats,
 };
+
+use crate::frame_limits::near_limit;
 
 /// Board label of the workload's runtime.
 const WORKLOAD_LABEL: &str = "workload";
@@ -58,10 +61,12 @@ pub enum Op {
     /// Many concurrent echo calls pipelined on one session, so corruption
     /// or a disconnect meets calls already in flight.
     Burst,
+    /// Call echo with a request that ends next to a frame limit.
+    NearLimit,
 }
 
 impl Op {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Echo,
         Self::Relay,
         Self::SlowCancel,
@@ -71,6 +76,7 @@ impl Op {
         Self::Crash,
         Self::Stale,
         Self::Burst,
+        Self::NearLimit,
     ];
 }
 
@@ -80,7 +86,7 @@ pub struct WorkloadConfig {
     /// Operations per run.
     pub operations: usize,
     /// Relative weight per [`Op`], in `Op::ALL` order; zero disables one.
-    pub weights: [u32; 9],
+    pub weights: [u32; 10],
     /// Pause between operations, in milliseconds (half-open range).
     pub gap_ms: (u64, u64),
     /// Run every session over [`CorruptingWire`], a BUGGIFY site that
@@ -95,7 +101,7 @@ impl WorkloadConfig {
     pub fn campaign() -> Self {
         Self {
             operations: 60,
-            weights: [30, 20, 8, 10, 8, 6, 2, 6, 10],
+            weights: [30, 20, 8, 10, 8, 6, 2, 6, 10, 10],
             gap_ms: (20, 250),
             corrupt_wire: true,
         }
@@ -106,7 +112,7 @@ impl WorkloadConfig {
     pub fn traffic() -> Self {
         Self {
             operations: 400,
-            weights: [3, 1, 0, 0, 0, 0, 0, 0, 0],
+            weights: [3, 1, 0, 0, 0, 0, 0, 0, 0, 0],
             gap_ms: (1, 10),
             corrupt_wire: false,
         }
@@ -241,6 +247,7 @@ impl FoundationsWorkload {
             Op::Malformed => self.malformed(id, ctx).await,
             Op::Crash => self.crash(id, &latest.crash, rpc).await,
             Op::Burst => self.burst(id, &latest.echo, ctx, rpc).await,
+            Op::NearLimit => self.near_limit(id, &latest.echo, ctx, rpc).await,
         }
     }
 
@@ -303,6 +310,34 @@ impl FoundationsWorkload {
             Self::note_corruption(rpc, corruption_before, &outcome);
             self.record(id, Op::Burst, classify(&outcome), &describe(&outcome));
         }
+    }
+
+    /// An echo just below, at or just above the smaller frame limit of this
+    /// runtime and the server's.
+    async fn near_limit(
+        &mut self,
+        id: u64,
+        bytes: &[u8],
+        ctx: &SimContext,
+        rpc: &RpcHandle<SimProviders>,
+    ) {
+        let Ok(echo) = ServiceRef::<Echo>::from_bytes(bytes) else {
+            return;
+        };
+        let near = near_limit(ctx, &echo.endpoint().address().ip().to_string());
+        let mut probe = Probe::new(id);
+        let mut padded = |bytes| {
+            probe.padding.resize(bytes, padding_byte(id));
+            probe.encoded_len()
+        };
+        let bytes = near.padding(&mut padded);
+        let body = padded(bytes);
+        let outcome = echo
+            .bind(rpc)
+            .try_get_reply_within(&probe, CALL_TIMEOUT)
+            .await;
+        near.judge(body, &outcome);
+        self.record(id, Op::NearLimit, classify(&outcome), &describe(&outcome));
     }
 
     async fn echo(&mut self, id: u64, bytes: &[u8], rpc: &RpcHandle<SimProviders>, op: Op) {
@@ -456,7 +491,7 @@ impl FoundationsWorkload {
                 // A well-formed echo body under a foreign codec id: decoding
                 // it would succeed, so only the codec check keeps it out.
                 let mut body = Vec::new();
-                let _ = Probe::new(id).encode(&mut body);
+                let _ = Wire::encode(&Probe::new(id), &mut body);
                 ServiceRef::<EchoForeignCodec>::new(endpoint, AccessClass::Public)
                     .bind(rpc)
                     .try_get_reply_within(&ForeignBody(body), CALL_TIMEOUT)
@@ -697,7 +732,7 @@ impl Workload for FoundationsWorkload {
     async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
         let wire = CorruptingWire::new(ctx.random().clone(), self.config.corrupt_wire);
         let (driver, rpc) =
-            RpcDriver::client_only_with(ctx.providers().clone(), rpc_config(), wire)
+            RpcDriver::client_only_with(ctx.providers().clone(), limited_config(ctx), wire)
                 .map_err(|error| SimulationError::InvalidState(format!("rpc config: {error}")))?;
         let probe = rpc.probe();
         let board = Board::of(ctx.state());

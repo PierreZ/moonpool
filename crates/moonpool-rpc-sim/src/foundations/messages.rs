@@ -13,6 +13,10 @@ pub struct Probe {
     /// Always [`probe_text`] of `id`.
     #[prost(string, tag = "2")]
     pub text: String,
+    /// [`padding_byte`] of `id`, repeated: it makes the request end next to
+    /// a frame limit, and is empty in every other probe.
+    #[prost(bytes = "vec", tag = "3")]
+    pub padding: Vec<u8>,
 }
 
 impl Probe {
@@ -22,13 +26,15 @@ impl Probe {
         Self {
             id,
             text: probe_text(id),
+            padding: Vec::new(),
         }
     }
 
     /// Whether the body is exactly what the workload sent for this id.
     #[must_use]
     pub fn is_intact(&self) -> bool {
-        self.text == probe_text(self.id)
+        let filler = padding_byte(self.id);
+        self.text == probe_text(self.id) && self.padding.iter().all(|byte| *byte == filler)
     }
 }
 
@@ -36,6 +42,12 @@ impl Probe {
 #[must_use]
 pub fn probe_text(id: u64) -> String {
     format!("probe-{id:016x}")
+}
+
+/// The byte that fills the padding of request `id`.
+#[must_use]
+pub fn padding_byte(id: u64) -> u8 {
+    id.to_le_bytes()[0]
 }
 
 /// A reply from a server handler.
