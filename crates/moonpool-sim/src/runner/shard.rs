@@ -915,15 +915,6 @@ impl ShardBook {
     pub(crate) fn reports(&self) -> BTreeMap<String, ShardReport> {
         self.lock().reports.clone()
     }
-
-    fn snapshot(&self) -> (BTreeMap<String, ShardState>, Vec<ShardEvent>, ShardCounts) {
-        let book = self.lock();
-        (
-            book.shards.clone(),
-            book.events.clone(),
-            book.counts.clone(),
-        )
-    }
 }
 
 /// The run's shards, read-only: what the code declared, what the engine
@@ -941,26 +932,26 @@ impl Shards {
     /// The shard `name` as the book holds it now, if it is declared.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<ShardState> {
-        self.book.snapshot().0.remove(name)
+        self.book.lock().shards.get(name).cloned()
     }
 
     /// The names of every shard declared now, sorted (a `Static` group is
     /// the shard `group <name>`).
     #[must_use]
     pub fn names(&self) -> Vec<String> {
-        self.book.snapshot().0.into_keys().collect()
+        self.book.lock().shards.keys().cloned().collect()
     }
 
     /// Every declaration of the run, oldest first.
     #[must_use]
     pub fn events(&self) -> Vec<ShardEvent> {
-        self.book.snapshot().1
+        self.book.lock().events.clone()
     }
 
     /// What the book and the engine did so far.
     #[must_use]
     pub fn counts(&self) -> ShardCounts {
-        self.book.snapshot().2
+        self.book.lock().counts.clone()
     }
 
     /// The copies the shard `name` can still lose now: over its sets, the
