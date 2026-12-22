@@ -264,6 +264,8 @@ let record = find_last_record(&image); // the format's own parsing
 ctx.corrupt_bytes(first, "data", record.start..record.start + 3)?;
 ```
 
+The damage is on the device. Where the file holds an unsynced write, reads still return that write, whole, so those bytes do not count as damaged: the sync of the write heals them, and a crash, or a failed writeback that reverts the cache, uncovers them, damaged.
+
 The engine judges this damage too. It is not placed on a machine whose group leaves out `Damage`, or when the rule refuses it. `SimWorld::corrupt_process_file_bytes(ip, path, bytes)` is the deliberate form that skips the engine, for a scenario whose outcome is known in advance. The path-global `SimWorld` methods (`corrupt_file`, `fail_file_with_eio`, `clear_file_eio`, `corrupt_durable_out_of_band`) are the test's own act too.
 
 ## Which One to Reach For

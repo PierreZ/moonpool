@@ -871,10 +871,11 @@ impl StorageEngine {
             assert_reachable!("fault engine: a failed writeback is refused");
             return;
         }
+        let weigh = self.state.weigher(owner_ip, path);
         let Some(file) = self.state.files.get_mut(&file_id) else {
             return;
         };
-        let sectors = file.image.fail_writeback(revert);
+        let sectors = file.image.fail_writeback(revert, &weigh);
         if revert {
             // The bytes are gone from the cache: the disk shows the copy
             // damaged until the store writes them again.
