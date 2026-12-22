@@ -1740,6 +1740,36 @@ fn draw(ctx: &SimContext, floor: u64, version: u64) -> Pending {
     pending
 }
 
+/// Commit `batch`; on some seeds the power goes while the journal writes it.
+///
+/// A crash that attrition draws seldom falls inside a commit, and a batch is
+/// torn only when some of its writes landed and others did not. So the node
+/// waits for a part of the time of a commit, and crashes itself when the
+/// commit is not over. The batch stays in flight in the
+/// ledger: the next open may keep it whole or drop it whole.
+async fn commit_or_lose_power(
+    ctx: &SimContext,
+    journal: &mut Store,
+    batch: &Ops,
+) -> Result<(), CommitError> {
+    if !moonpool_sim::buggify_with_prob!(0.05) {
+        return journal.commit(batch).await;
+    }
+    // Half of the commits take less than 14 ms, and the entries go first.
+    let wait = Duration::from_micros(ctx.random().random_range(0..14_000));
+    let time = ctx.time().clone();
+    let mut commit = std::pin::pin!(journal.commit(batch));
+    moonpool_sim::select! {
+        answer = &mut commit => return answer,
+        _ = time.sleep(wait) => {}
+    }
+    let delay = Duration::from_millis(ctx.random().random_range(10..200));
+    if ctx.crash_self(RebootKind::Crash, Some(delay)).is_ok() {
+        assert_reachable!("the power went in the middle of a commit");
+    }
+    commit.await
+}
+
 /// One commit of a random batch.
 async fn step(
     ctx: &SimContext,
@@ -1778,7 +1808,7 @@ async fn step(
         let _ = ctx.storage().focus_faults(focus);
     }
     let before = Before::a_commit(ctx);
-    match journal.commit(&batch).await {
+    match commit_or_lose_power(ctx, journal, &batch).await {
         Ok(()) => {}
         Err(error @ CommitError::NoSpace { .. }) => {
             let payloads = pending.puts.iter().map(|(_, (_, p))| p.len());
