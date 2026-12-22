@@ -110,6 +110,23 @@ In this mode:
 
 `moonpool_sim::chaos_ended_at()` gives the cutoff time (and `in_chaos()` whether it passed), so code that times a step from the cutoff can find it.
 
+### Several Windows per Run
+
+One window tests a fault and the recovery from it. It does not test that the recovery leaves the system ready for the next fault: a heal that leaves a node half-joined, or a rule that holds only once. `chaos_rounds(rounds, quiet_gap)` runs several windows in one run, with a quiet gap after each window but the last:
+
+```rust
+SimulationBuilder::new()
+    .enable_chaos([Chaos::Network(ChaosMode::Swarm), Chaos::Storage(ChaosMode::Swarm)])
+    .chaos_duration(Duration::from_secs(30)) // the length of each window
+    .chaos_rounds(1..=3, Duration::from_secs(60)..=Duration::from_secs(120))
+```
+
+- Each seed draws how many windows it runs, in `rounds`, and the length of each gap, in `quiet_gap`. The draws come after every other surface's, and only with this option, so opting in shifts no other sample. The workload never steers the windows.
+- Every window is a whole chaos phase of `chaos_duration`: the seed's network and storage families, and a fresh copy of every injector (attrition, outages, gray failures, pauses, the clock model, each `fault_factory`), started at the window's start. A seed that draws one window runs as before, and each later window is as strong as the first.
+- A gap stops every fault source, as the cutoff does, and keeps the world's fault configuration. At the end of each gap the fault engine asserts that every shard is back within its rule, as after the last quiet tail. So pick gaps as long as the system needs to heal. Then the next window starts every source again. A disk size limit comes back only from that window's injector, and an injector still running from an earlier window is aborted.
+- `in_chaos()` and `chaos_ended_at()` follow the windows, and `chaos_window()` gives the index of the current one, from 0.
+- `chaos_duration` is required, and `chaos_until_run_ends()` is refused with it: that chaos phase has no fixed length to repeat.
+
 ## Determinism Is Not Negotiable
 
 Every chaos decision is a draw on the one simulation stream. The same seed produces the same faults in the same order at the same times. So:

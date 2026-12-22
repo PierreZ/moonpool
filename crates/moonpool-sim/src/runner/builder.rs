@@ -190,6 +190,9 @@ pub struct SimulationBuilder<P: ProviderBundle = SimProviders> {
     pub(super) chaos_duration: Option<Duration>,
     /// When the chaos phase ends ([`Self::chaos_until_run_ends`]).
     pub(super) chaos_end: ChaosEnd,
+    /// Several chaos windows per run, with quiet gaps between them
+    /// ([`Self::chaos_rounds`]).
+    pub(super) chaos_rounds: Option<ChaosRounds>,
     pub(super) exploration_config: Option<crate::chaos::exploration_glue::ExplorationConfig>,
     /// Keep every explored timeline in the report
     /// ([`Self::record_exploration_tree`]).
@@ -293,6 +296,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             metrics_factory: None,
             chaos_duration: None,
             chaos_end: ChaosEnd::AtDuration,
+            chaos_rounds: None,
             exploration_config: None,
             #[cfg(feature = "exploration")]
             exploration_tree: ExplorationTree::Off,
@@ -1025,6 +1029,56 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         self
     }
 
+    /// Run several chaos windows in one run, with a quiet gap after each
+    /// window but the last. Each seed draws how many windows it runs, in
+    /// `rounds`, and the length of each gap, in `quiet_gap`.
+    ///
+    /// Every window is a whole chaos phase of [`Self::chaos_duration`]: the
+    /// network and storage families of the seed, and a fresh copy of every
+    /// fault injector (attrition, outages, gray failures, pauses, the clock
+    /// model and each [`Self::fault_factory`] factory, built for the
+    /// window and started at its start). So a seed that draws one window runs
+    /// one chaos phase, as a run without this option does (the draws move the
+    /// rest of the seed's random stream, unless both ranges hold one value),
+    /// and each later window is as strong as the first.
+    ///
+    /// A gap is a quiet tail inside the run: it stops every fault source as
+    /// the end of the chaos phase does
+    /// ([`SimWorld::enter_recovery_mode`](crate::SimWorld::enter_recovery_mode)),
+    /// and the damage already done stays. At the end of each gap the fault
+    /// engine asserts that every shard is back within its rule, as it does
+    /// after the last quiet tail: the system under test must converge in
+    /// every gap, so pick gaps as long as it needs to heal. Then the next
+    /// window starts every fault source again. A disk size limit comes back
+    /// only from that window's injector. An injector gets the gap after its
+    /// window to wind down; one still running when the next window starts
+    /// is aborted. [`chaos_ended_at`](crate::chaos_ended_at) and
+    /// [`in_chaos`](crate::in_chaos) follow the windows, and
+    /// [`chaos_window`](crate::chaos_window) names the current one.
+    ///
+    /// The workload never steers the windows: the seed draws them before the
+    /// run starts. The draws come after every other surface's, and only with
+    /// this option, so opting in shifts no other sample.
+    ///
+    /// This is the shape of a long-running chaos test that strikes in
+    /// waves: one window tests a fault and the recovery from it, several
+    /// test that a recovery leaves the system ready for the next fault.
+    /// [`Self::chaos_duration`] is required, and
+    /// [`Self::chaos_until_run_ends`] is refused with it: its chaos phase
+    /// has no fixed length to repeat. The windows and gaps make the run phase
+    /// longer: keep [`Self::run_time_budget`] above their sum. When the run
+    /// winds down (every workload returned, or one shut its siblings down),
+    /// no later window starts.
+    #[must_use]
+    pub fn chaos_rounds(
+        mut self,
+        rounds: std::ops::RangeInclusive<u32>,
+        quiet_gap: std::ops::RangeInclusive<Duration>,
+    ) -> Self {
+        self.chaos_rounds = Some(ChaosRounds { rounds, quiet_gap });
+        self
+    }
+
     /// Run exactly `iterations` seeds ([`IterationControl::FixedCount`]).
     ///
     /// Combine it with [`set_debug_seeds`](Self::set_debug_seeds) to replay
@@ -1534,6 +1588,55 @@ pub(super) enum ChaosEnd {
     /// When every workload's `run()` returned, capped by the duration
     /// ([`SimulationBuilder::chaos_until_run_ends`]).
     WithRun,
+}
+
+/// The windows of a run with [`SimulationBuilder::chaos_rounds`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ChaosRounds {
+    /// How many chaos windows a seed may draw, both ends included.
+    pub(super) rounds: std::ops::RangeInclusive<u32>,
+    /// How long a quiet gap between two windows may be, both ends included.
+    pub(super) quiet_gap: std::ops::RangeInclusive<Duration>,
+}
+
+impl ChaosRounds {
+    /// Why the windows can never run as asked, if they cannot.
+    pub(super) fn invalid(&self) -> Option<String> {
+        if *self.rounds.start() == 0 || self.rounds.start() > self.rounds.end() {
+            return Some(format!(
+                "SimulationBuilder::chaos_rounds needs a range of at least one window, got {:?}",
+                self.rounds
+            ));
+        }
+        if self.quiet_gap.start().is_zero() || self.quiet_gap.start() > self.quiet_gap.end() {
+            return Some(format!(
+                "SimulationBuilder::chaos_rounds needs a quiet gap range above zero, got {:?}",
+                self.quiet_gap
+            ));
+        }
+        None
+    }
+
+    /// This seed's quiet gaps, one after each window but the last: one draw
+    /// for the count, then one per gap. A range of one value draws nothing.
+    pub(super) fn draw_gaps(&self) -> Vec<Duration> {
+        let draw = |low: u64, high: u64| {
+            if low == high {
+                low
+            } else {
+                crate::sim::sim_random_range(low..high.saturating_add(1))
+            }
+        };
+        let count = draw(
+            u64::from(*self.rounds.start()),
+            u64::from(*self.rounds.end()),
+        );
+        let low = u64::try_from(self.quiet_gap.start().as_millis()).unwrap_or(u64::MAX);
+        let high = u64::try_from(self.quiet_gap.end().as_millis()).unwrap_or(u64::MAX);
+        (1..count)
+            .map(|_| Duration::from_millis(draw(low, high)))
+            .collect()
+    }
 }
 
 /// An edit of a sampled network chaos profile

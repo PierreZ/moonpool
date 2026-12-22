@@ -990,6 +990,16 @@ fn kill_cause(kind: RebootKind) -> ProcessKillKind {
 
 /// A fault injector that introduces failures during the chaos phase.
 ///
+/// A chaos window after the first one
+/// ([`SimulationBuilder::chaos_rounds`](crate::SimulationBuilder::chaos_rounds)):
+/// the quiet gap before it and its own fresh injectors.
+pub(crate) struct LaterWindow {
+    /// How long the quiet gap before the window lasts.
+    pub(crate) gap_before: Duration,
+    /// The window's injectors, started when it starts.
+    pub(crate) injectors: Vec<Box<dyn FaultInjector>>,
+}
+
 /// Fault injectors run concurrently with workloads when `chaos_duration` is set.
 /// They are signaled to stop via `ctx.chaos_shutdown()` when the chaos duration
 /// elapses. After all workloads complete, the system settles before checks run.

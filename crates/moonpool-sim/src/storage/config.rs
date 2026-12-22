@@ -1102,6 +1102,29 @@ impl StorageConfiguration {
         self.dropped_mutation_discard_probability = 0.0;
     }
 
+    /// Take back from `from` every fault probability that
+    /// [`disable_fault_injection`](Self::disable_fault_injection) turns off,
+    /// and nothing else: the performance knobs stay this configuration's.
+    /// The two lists are the same fields.
+    pub(crate) fn restore_fault_injection(&mut self, from: &Self) {
+        self.read_corruption_probability = from.read_corruption_probability;
+        self.write_corruption_probability = from.write_corruption_probability;
+        self.barrier_violation_probability = from.barrier_violation_probability;
+        self.read_eio_probability = from.read_eio_probability;
+        self.write_eio_probability = from.write_eio_probability;
+        self.misdirect_write_probability = from.misdirect_write_probability;
+        self.misdirect_read_probability = from.misdirect_read_probability;
+        self.phantom_write_probability = from.phantom_write_probability;
+        self.sync_failure_probability = from.sync_failure_probability;
+        self.writeback_error_probability = from.writeback_error_probability;
+        self.short_transfer_probability = from.short_transfer_probability;
+        self.unsynced_dir_entry_loss_probability = from.unsynced_dir_entry_loss_probability;
+        self.disk_stall_probability = from.disk_stall_probability;
+        self.disk_throttle_probability = from.disk_throttle_probability;
+        self.disk_failure_probability = from.disk_failure_probability;
+        self.dropped_mutation_discard_probability = from.dropped_mutation_discard_probability;
+    }
+
     /// Create a configuration optimized for fast local testing.
     ///
     /// Minimal latencies and no fault injection for predictable,
@@ -1326,6 +1349,96 @@ mod swarm_tests {
         assert_eq!(config.write_eio_probability.to_bits(), 0.5_f64.to_bits());
         assert!(!StorageFaultMask::of(&config).names().contains("read_eio"));
         assert!(StorageFaultMask::of(&config).contains(StorageFault::WriteEio));
+    }
+
+    #[test]
+    fn restore_fault_injection_gives_back_every_family_that_disable_turns_off() {
+        let mut faulty = StorageConfiguration::fast_local();
+        faulty.read_corruption_probability = 0.5;
+        faulty.write_corruption_probability = 0.5;
+        faulty.barrier_violation_probability = 0.5;
+        faulty.read_eio_probability = 0.5;
+        faulty.write_eio_probability = 0.5;
+        faulty.misdirect_write_probability = 0.5;
+        faulty.misdirect_read_probability = 0.5;
+        faulty.phantom_write_probability = 0.5;
+        faulty.sync_failure_probability = 0.5;
+        faulty.writeback_error_probability = 0.5;
+        faulty.short_transfer_probability = 0.5;
+        faulty.unsynced_dir_entry_loss_probability = 0.5;
+        faulty.disk_stall_probability = 0.5;
+        faulty.disk_throttle_probability = 0.5;
+        faulty.disk_failure_probability = 0.5;
+        faulty.dropped_mutation_discard_probability = 0.5;
+        let mut quiet = faulty.clone();
+        quiet.disable_fault_injection();
+        quiet.iops = 7;
+        quiet.restore_fault_injection(&faulty);
+        assert!(
+            (quiet.read_corruption_probability - 0.5).abs() < f64::EPSILON,
+            "read_corruption_probability"
+        );
+        assert!(
+            (quiet.write_corruption_probability - 0.5).abs() < f64::EPSILON,
+            "write_corruption_probability"
+        );
+        assert!(
+            (quiet.barrier_violation_probability - 0.5).abs() < f64::EPSILON,
+            "barrier_violation_probability"
+        );
+        assert!(
+            (quiet.read_eio_probability - 0.5).abs() < f64::EPSILON,
+            "read_eio_probability"
+        );
+        assert!(
+            (quiet.write_eio_probability - 0.5).abs() < f64::EPSILON,
+            "write_eio_probability"
+        );
+        assert!(
+            (quiet.misdirect_write_probability - 0.5).abs() < f64::EPSILON,
+            "misdirect_write_probability"
+        );
+        assert!(
+            (quiet.misdirect_read_probability - 0.5).abs() < f64::EPSILON,
+            "misdirect_read_probability"
+        );
+        assert!(
+            (quiet.phantom_write_probability - 0.5).abs() < f64::EPSILON,
+            "phantom_write_probability"
+        );
+        assert!(
+            (quiet.sync_failure_probability - 0.5).abs() < f64::EPSILON,
+            "sync_failure_probability"
+        );
+        assert!(
+            (quiet.writeback_error_probability - 0.5).abs() < f64::EPSILON,
+            "writeback_error_probability"
+        );
+        assert!(
+            (quiet.short_transfer_probability - 0.5).abs() < f64::EPSILON,
+            "short_transfer_probability"
+        );
+        assert!(
+            (quiet.unsynced_dir_entry_loss_probability - 0.5).abs() < f64::EPSILON,
+            "unsynced_dir_entry_loss_probability"
+        );
+        assert!(
+            (quiet.disk_stall_probability - 0.5).abs() < f64::EPSILON,
+            "disk_stall_probability"
+        );
+        assert!(
+            (quiet.disk_throttle_probability - 0.5).abs() < f64::EPSILON,
+            "disk_throttle_probability"
+        );
+        assert!(
+            (quiet.disk_failure_probability - 0.5).abs() < f64::EPSILON,
+            "disk_failure_probability"
+        );
+        assert!(
+            (quiet.dropped_mutation_discard_probability - 0.5).abs() < f64::EPSILON,
+            "dropped_mutation_discard_probability"
+        );
+        assert_eq!(quiet.iops, 7, "a performance knob stays");
     }
 
     #[test]

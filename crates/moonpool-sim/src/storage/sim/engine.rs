@@ -111,6 +111,14 @@ impl StorageActions {
     }
 }
 
+/// The fault configuration of every disk, kept over a quiet gap between two
+/// chaos windows ([`StorageEngine::fault_snapshot`]).
+#[derive(Debug, Clone)]
+pub(crate) struct StorageFaults {
+    config: StorageConfiguration,
+    per_process: BTreeMap<IpAddr, StorageConfiguration>,
+}
+
 /// Owns all deterministic simulated-storage state and waiters.
 #[derive(Debug)]
 pub struct StorageEngine {
@@ -161,6 +169,32 @@ impl StorageEngine {
             config.disable_fault_injection();
         }
         self.state.capacities.clear();
+    }
+
+    /// The fault configuration of every disk, default and per-process: what
+    /// [`disable_fault_injection`](Self::disable_fault_injection) turns off,
+    /// kept to give back with [`restore_faults`](Self::restore_faults). Disk
+    /// capacities are not kept: a size limit is the harness's choice of the
+    /// moment, and a later window's injector chooses again.
+    pub(crate) fn fault_snapshot(&self) -> StorageFaults {
+        StorageFaults {
+            config: self.state.config.clone(),
+            per_process: self.state.per_process_configs.clone(),
+        }
+    }
+
+    /// Give back the fault probabilities that
+    /// [`fault_snapshot`](Self::fault_snapshot) kept, to the default disk and
+    /// to each disk that had its own configuration then. The performance
+    /// knobs stay as they are now, and a disk configured since keeps its
+    /// configuration.
+    pub(crate) fn restore_faults(&mut self, faults: &StorageFaults) {
+        self.state.config.restore_fault_injection(&faults.config);
+        for (ip, kept) in &faults.per_process {
+            if let Some(config) = self.state.per_process_configs.get_mut(ip) {
+                config.restore_fault_injection(kept);
+            }
+        }
     }
 
     /// Give `ip`'s disk a size limit, or lift it with `None`.
