@@ -1,13 +1,9 @@
 ---
 name: changing-providers
-description: Add or change a moonpool provider trait method or a whole provider - the AFIT trait in moonpool-core (Send futures, Clone + Send + Sync + 'static), the Tokio implementation behind the tokio-providers feature in the same file, the sim implementation under crates/moonpool-sim/src/providers or the network/storage engines, the Providers bundle macro, the select! passthrough vs deterministic expansion, and the wasm / lean-tree / book gates. Use when touching TimeProvider, TaskProvider, NetworkProvider, RandomProvider, StorageProvider, block devices, or moonpool-core features.
+description: Add or change a moonpool provider trait method or a whole provider - the AFIT trait in moonpool-core (Send futures, Clone + Send + Sync + 'static), the Tokio implementation behind the tokio-providers feature in the same file, the sim implementation under crates/moonpool-sim/src/providers or the network/storage engines, the Providers bundle macro, the select! passthrough vs deterministic expansion, and the wasm / lean-tree / book gates. Use when touching TimeProvider, TaskProvider, NetworkProvider, RandomProvider, StorageProvider, BlockFile, or moonpool-core features.
 ---
 
 # Changing providers
-
-This codebase is yours: how it's built is your call, and you'll keep building
-on it. What moonpool is for stays Pierre's call (root `AGENTS.md`). Merge
-repeated code and fix what you find next to your change, in the same PR.
 
 A provider method exists three times: the trait, the tokio implementation
 and the sim implementation. The trait is the contract consumers write

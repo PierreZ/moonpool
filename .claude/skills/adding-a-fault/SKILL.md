@@ -5,10 +5,6 @@ description: Add or change a simulator fault in moonpool - a NetworkFault varian
 
 # Adding a fault
 
-This codebase is yours: how it's built is your call, and you'll keep building
-on it. What moonpool is for stays Pierre's call (root `AGENTS.md`). Merge
-repeated code and fix what you find next to your change, in the same PR.
-
 A fault in moonpool is configuration data sampled per seed, applied by an
 engine, and recorded as an event. Adding one touches all four places, and the
 swarm model only works if the new fault can be switched off independently of
@@ -47,9 +43,9 @@ and the next "only bit flips".
    another component's state; return effects and a `WakeBatch`. A storage
    fault that can damage bytes a process published for a shard, lose a
    directory entry, or fail a disk asks the fault engine first
-   (`StorageState::damage_allowed`, `entry_loss_allowed`,
-   `disk_failure_allowed` in `storage/sim/shards.rs`), and skips the immune
-   machines (a group whose `.only(..)` leaves out `Kind::Damage`). Draw the
+   (`StorageState::fault_allowed`, `disk_failure_allowed`,
+   `crash_error_allowed` in `storage/sim/shards.rs`), and skips the immune machines (a group whose
+   `.only(..)` leaves out `Kind::Damage`). Draw the
    coin **before** you ask, so the stream does not depend on the verdict. A
    new process fault (reboot, stop, wipe) goes through
    `SimWorld::admit_fault` the same way. Network faults are not judged.

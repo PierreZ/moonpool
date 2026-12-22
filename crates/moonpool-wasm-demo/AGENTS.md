@@ -93,7 +93,7 @@ rust Wasm file schema version: 0.2.X
 ```
 
 The two versions come from two different places:
-- **crate**: pinned in `Cargo.toml` → `wasm-bindgen = "=0.2.130"` (wasm32 target only)
+- **crate**: an exact pin in `Cargo.toml` (wasm32 target only)
 - **CLI**: provided by the flake from nixpkgs (`flake.nix` → `wasm-bindgen-cli`)
 
 To stop them drifting:
@@ -112,7 +112,7 @@ then match the crate to it:
 nix flake update nixpkgs
 
 # 2. Read the CLI version nixpkgs now provides
-nix develop --command wasm-bindgen --version    # e.g. "wasm-bindgen 0.2.130"
+nix develop --command wasm-bindgen --version
 
 # 3. Pin the crate to that exact version in Cargo.toml
 #    [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -122,5 +122,5 @@ nix develop --command wasm-bindgen --version    # e.g. "wasm-bindgen 0.2.130"
 nix develop --command website/site/scripts/build-wasm-demo.sh
 ```
 
-Commit `flake.lock` + `Cargo.toml` together. Update the version mentioned in the
-comments in `Cargo.toml`, `flake.nix`, and this file.
+Commit `flake.lock` + `Cargo.toml` together. Update the version in the
+comment of `Cargo.toml`.

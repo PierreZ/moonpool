@@ -81,7 +81,7 @@ A canary says **that** the runs diverged and at which draw, not why. Bisect towa
 
 The usual culprits:
 
-- A `rand::thread_rng()` or a `HashMap` iteration whose order reaches a decision.
+- A `rand::rng()` or a `HashMap` iteration whose order reaches a decision.
 - A wall-clock read (`Instant::now()`, `SystemTime::now()`) instead of `ctx.time()`.
 - A `tokio::time::sleep`, `tokio::spawn` or `tokio::select!` instead of the provider and `moonpool_sim::select!`.
 - A thread-local or `static` that survives from one seed into the next.

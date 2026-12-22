@@ -1,8 +1,7 @@
 # website/site
 
 The moonpool website. One Astro app, one style for every page, after the paros
-site (`PierreZ/paros`, `website/site/` and `website/shared/`). Pierre restarted
-it from zero on 2026-12-03 (proposal: https://claude.ai/artifact/SWCjfvxJoSEqxQF9dVXyaX).
+site (`PierreZ/paros`, `website/site/` and `website/shared/`).
 
 Build: `npm ci && npm run build` here (output in `dist/`). Preview: `npm run
 dev`. Unit tests: `npm test`. Run all of it inside `nix develop` (the flake
@@ -20,16 +19,16 @@ where other libraries hide it.
 |---|---|---|
 | `/` | `src/pages/index.astro`, `src/components/TransferRun.astro`, `public/transfer.js` | one sentence, one run (a transfer of money that is paid two times, with the bug and fixed, any seed live), one card per feature (each goes to the page that explains it), who moonpool is for with the comparison with madsim and turmoil, the first test |
 | `/simulation/`, `/how-it-works/`, `/providers/`, `/fakes/`, `/search/` | `src/lib/tour.mjs`, `src/layouts/Lesson.astro`, `src/pages/<name>/index.astro` | the tour: five pages in order, each answers one question, which is its title. What simulation is; everything is a wait and the clock jumps; the providers; your own fake; how the code guides the search. The last beat of `/search/` is a real tree of timelines of the transfer (`src/components/figures/Forks.astro`, `public/forks.js`, `public/forks-model.js`): recorded first (`src/runs/forks.json`, written by `tests/forks.rs`), then the engine's `forks` export explores another seed and `run` replays the timeline of the bug from its recipe |
-| `/search/dungeon/` | `src/pages/search/dungeon/index.astro`, `public/dungeon.js` | the explorer on the dungeon of the exploration example, in the browser (the engine's `explore` and `timeline` exports): every timeline on one chart, the path of the selected one, its floor maps, and the same count of runs with and without the explorer. Recorded first (`src/runs/dungeon*.json`, written by `tests/dungeon.rs`). Pierre asked to keep it (2026-12-03): it is the one page that an example names |
+| `/search/dungeon/` | `src/pages/search/dungeon/index.astro`, `public/dungeon.js` | the explorer on the dungeon of the exploration example, in the browser (the engine's `explore` and `timeline` exports): every timeline on one chart, the path of the selected one, its floor maps, and the same count of runs with and without the explorer. Recorded first (`src/runs/dungeon*.json`, written by `tests/dungeon.rs`). Keep it: it is the one page that an example names, by Pierre's choice |
 | `/faults/` | `src/pages/faults/index.astro`, `src/components/FaultCatalogue.astro`, `src/lib/faults.mjs` | every fault, one card each, in four groups (network, disk, machines, time and CPU): the real failure it models and the bug it finds |
-| `/extras/`, `/extras/rpc/`, `/extras/journal/`, `/extras/walk/`, `/extras/tla/` | `src/lib/extras.mjs`, `src/layouts/Extra.astro`, `src/pages/extras/` | the extras (Pierre, 2026-12-03): four crates beside the simulator (the RPC and the journal on the providers, the walk and the TLA+ check with no simulator; the page of the TLA+ check reads the counter spec and the test of `crates/moonpool-tla/tests/`). One card each on the index, then one page each. A page has the address of its crate and the title of its question; it has one drawing (or, for the journal, live parts that each run the crate), the code of the doc test of the crate, its limits, and the link to its chapter. A crate that leaves the "Extras" table of the README fails the build |
+| `/extras/`, `/extras/rpc/`, `/extras/journal/`, `/extras/walk/`, `/extras/tla/` | `src/lib/extras.mjs`, `src/layouts/Extra.astro`, `src/pages/extras/` | the extras, Pierre's choice: four crates beside the simulator (the RPC and the journal on the providers, the walk and the TLA+ check with no simulator; the page of the TLA+ check reads the counter spec and the test of `crates/moonpool-tla/tests/`). One card each on the index, then one page each. A page has the address of its crate and the title of its question; it has one drawing (or, for the journal, live parts that each run the crate), the code of the doc test of the crate, its limits, and the link to its chapter. A crate that leaves the "Extras" table of the README fails the build |
 | `/extras/journal/` | `src/pages/extras/journal/index.astro`, `src/components/JournalPart.astro`, `public/journal.js`, `public/journal-model.js` | the journal page: five live parts (the files of bitcask and the keydir, merge, a crash cut in a commit, rot named, twins repaired), each one seed of the real `moonpool-journal` on the simulated disk (the engine's `journal` export, `crates/moonpool-wasm-demo/src/journal.rs`). Recorded first (`src/runs/journal.json`, written by `tests/journal.rs`); "Run the next seed" redraws every part |
 | `/docs/` | `src/pages/docs/index.astro`, `src/lib/docs.mjs` | the door to the long text: the quick start, the chapters of the book part by part, the API, the crates of the README |
 | `/docs/quick-start/` | `src/pages/docs/quick-start/index.astro` | install, the first test, run it, read the report, replay a seed |
 | `/<part>/<chapter>.html`, `/llms.html` | `src/pages/[...slug].astro` | each chapter of `book/src/SUMMARY.md`, at its mdbook address |
 | `/embed/transfer.html` | `src/pages/embed/transfer.astro` | a live run alone, in the frame of the chapter "Simulation in the Browser" |
 
-## Rules of the pages (Pierre, 2026-12-03)
+## Rules of the pages (Pierre's)
 
 - Few words. A page of the tour has at most 300 words and no paragraph of more
   than three sentences. What does not fit is in the book: link to the chapter
@@ -143,7 +142,7 @@ tells the story of the page.
 - Flat: 1px rules, no soft shadow (a main button has the hard 2px offset of the shared `base.css`), no gradient, no radius. Mono labels in capitals,
   cards, drawings in a 1px frame.
 - The page takes the colours of the logo: navy, cream, and the blue of its
-  Earth as the accent (Pierre, 2026-12-03). One colour, one meaning: blue is
+  Earth as the accent (Pierre's choice). One colour, one meaning: blue is
   the accent, green "passed" (`--pass`), amber an injected fault, red a failed
   assertion or a dead process, violet simulated time. A mark
   never uses colour alone: it also has a glyph or a label. Each text colour
@@ -154,7 +153,7 @@ tells the story of the page.
 
 ## The mark and the links
 
-- The mark is "M1 · the module" (Pierre chose it in #420 (finish)): a module
+- The mark is "M1 · the module", Pierre's choice: a module
   on two legs on the sea floor, the sea above it, the pool in its floor.
   `src/components/Mark.astro` draws it in the top bar. `scripts/icons.mjs`
   makes `public/favicon.svg`, `favicon.ico`, `apple-touch-icon.png`,

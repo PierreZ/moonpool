@@ -39,14 +39,6 @@ order), `book/src/index.md` (the sitemap with one-line summaries), and every
 cross-reference in other chapters. Keep the `<!-- toc -->` marker directly
 after the `# Title`.
 
-## Voice, briefly
-
-Senior colleague at a whiteboard: "we", direct, concrete numbers, named
-concepts. Bold for emphasis, no italics, no em dashes, no semicolons for
-style, no "delve", "dive deep", "Let's explore", "in this chapter we will".
-Code examples go context, code, explanation, with comments that say why.
-Chapters run 400 to 1200 words. Full rules: `book/AGENTS.md`.
-
 ## Verify
 
 ```bash

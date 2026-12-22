@@ -18,7 +18,7 @@ Check, in this order, and cite file:line for every finding:
 
 1. **Determinism holes in simulated code**: `tokio::time`, `tokio::spawn`,
    `tokio::select!`, `std::thread`, `Instant::now` / `SystemTime::now`,
-   `rand::thread_rng`, `HashMap`/`HashSet` whose iteration order reaches a
+   `rand::rng()`, `HashMap`/`HashSet` whose iteration order reaches a
    decision, statics or thread-locals that survive across runs, detached
    tasks that can outlive a run.
 2. **Executor contract**: `LocalSet`, `spawn_local`, `build_local`, futures

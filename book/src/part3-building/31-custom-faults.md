@@ -143,7 +143,7 @@ The engine draws nothing, so the draw schedule does not depend on its answer.
 
 ## Rules for an Injector
 
-1. Draw randomness only from `ctx.random()` or the `sim_random_*` functions. Never from `rand::thread_rng()` or the wall clock.
+1. Draw randomness only from `ctx.random()` or the `sim_random_*` functions. Never from `rand::rng()` or the wall clock.
 2. Sleep only through `ctx.sleep()` (or `ctx.time()`). A real sleep stalls the executor.
 3. Check `ctx.chaos_shutdown()` in every loop and after every sleep, then return. An injector that keeps injecting after the window keeps the quiet tail from being quiet.
 4. Keep the draw count independent of the outcome. A resample loop makes the schedule depend on what it found, and an exploration recipe keyed on the draw count stops replaying.
