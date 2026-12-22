@@ -255,7 +255,7 @@ fn run(seed: u64) {
                 image.keep_cache("model", false);
             }
             16 => {
-                image.fail_writeback(draws.chance(50));
+                image.fail_writeback(draws.chance(50), &|_| 1.0);
             }
             17 => {
                 image.drop_cache();

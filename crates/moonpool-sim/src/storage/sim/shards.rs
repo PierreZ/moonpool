@@ -3226,7 +3226,7 @@ mod tests {
                 .get(&(ip(A), "d/f".to_string()))
                 .expect("the file");
             let image = &mut state.files.get_mut(&id).expect("the file").image;
-            assert_eq!(image.fail_writeback(false), vec![1]);
+            assert_eq!(image.fail_writeback(false, &|_| 1.0), vec![1]);
         }
         let marks = sim.inner.read().storage.state.copy_marks(ip(A));
         assert!(

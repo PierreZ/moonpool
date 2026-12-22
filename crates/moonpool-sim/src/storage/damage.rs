@@ -140,11 +140,9 @@ impl DamageMarks {
         marked
     }
 
-    /// The marked bytes of `bytes`, all inside `sector`.
-    pub(super) fn within(&self, sector: u64, bytes: Range<u64>) -> Vec<Range<u64>> {
-        if self.whole.is_set(as_index(sector)) {
-            return vec![bytes];
-        }
+    /// The wrong bytes that are known one by one in `bytes`, all inside
+    /// `sector`.
+    pub(super) fn spans_within(&self, sector: u64, bytes: Range<u64>) -> Vec<Range<u64>> {
         self.spans
             .get(&sector)
             .into_iter()
