@@ -68,6 +68,10 @@
 //! - **Process faults.** Scripted crashes (for example, right after a
 //!   handler received a request), same-address restarts and graceful
 //!   shutdowns, through each campaign's `FaultInjector`.
+//! - **Frame limits.** In the delivery and foundations campaigns each
+//!   runtime draws its own `max_frame_bytes` (1 KiB to 64 KiB), and some
+//!   requests end just below, at or just above the smaller limit of the two
+//!   runtimes.
 //! - **Runtime buggify sites.** `moonpool-rpc` carries its own buggify
 //!   points: session cuts behind a request, spurious overload refusals,
 //!   deferred stream acknowledgements and spurious failure-monitor
@@ -90,6 +94,7 @@
 pub mod carriers;
 pub mod delivery;
 pub mod foundations;
+mod frame_limits;
 pub mod interfaces;
 pub mod qualification;
 pub mod security;

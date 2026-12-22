@@ -6,6 +6,9 @@ use moonpool_rpc::{MethodId, RpcMethod, SchemaVersion, WellKnownId};
 /// The well-known id of the server's directory.
 pub const DIRECTORY_ID: WellKnownId = WellKnownId::new(1);
 
+/// The byte that fills [`Job::padding`].
+pub const PADDING: u8 = 0x5A;
+
 /// What the server's handler does with a [`Job`], as `Job::mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Mode {
@@ -55,6 +58,10 @@ pub struct Job {
     /// Delay for [`Mode::Slow`].
     #[prost(uint32, tag = "3")]
     pub delay_ms: u32,
+    /// Bytes of [`PADDING`] that make the request end next to a frame
+    /// limit; empty in every other job.
+    #[prost(bytes = "vec", tag = "4")]
+    pub padding: Vec<u8>,
 }
 
 /// The handler's answer.

@@ -36,10 +36,20 @@ impl DamageMarks {
         }
     }
 
-    /// The file has `sectors` sectors now.
-    pub(super) fn resize(&mut self, sectors: u64) {
+    /// The file has `len` bytes now: the marks past them end.
+    pub(super) fn resize(&mut self, len: u64) {
+        let sectors = len.div_ceil(SECTOR);
         self.whole.resize(as_index(sectors));
         self.spans.split_off(&sectors);
+        if let Some(mut last) = self.spans.last_entry() {
+            last.get_mut().retain_mut(|span| {
+                span.end = span.end.min(len);
+                !span.is_empty()
+            });
+            if last.get().is_empty() {
+                last.remove();
+            }
+        }
     }
 
     pub(super) fn is_marked(&self, sector: u64) -> bool {
@@ -142,18 +152,6 @@ impl DamageMarks {
             .map(|span| span.start.max(bytes.start)..span.end.min(bytes.end))
             .filter(|span| !span.is_empty())
             .collect()
-    }
-
-    /// The file ends at `len` now: the marks on the bytes past it end.
-    pub(super) fn truncate(&mut self, len: u64) {
-        let sector = len / SECTOR;
-        let kept = self.within(sector, sector * SECTOR..len);
-        self.spans.split_off(&sector);
-        if !self.whole.is_set(as_index(sector)) {
-            for bytes in kept {
-                self.mark_bytes(sector, bytes);
-            }
-        }
     }
 
     /// Take the marks `from` has on `sector`.

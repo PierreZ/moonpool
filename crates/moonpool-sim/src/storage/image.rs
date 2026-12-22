@@ -276,6 +276,9 @@ pub struct FileImage {
     /// [`allocate`](Self::allocate). A sector that `set_len` added is a hole
     /// and uses no space, as an `ftruncate` growth on Linux does.
     allocated: SectorBitSet,
+    /// The sectors of the durable image with disk space behind them: what
+    /// comes back when a crash undoes a truncation.
+    durable_allocated: SectorBitSet,
     /// The keys of the visible bytes: the record each byte holds, as the
     /// code declared it with `record!` (see [`keys`](super::keys)).
     keys: KeyMap,
@@ -336,16 +339,15 @@ impl FileImage {
             oracle: BTreeMap::new(),
             fill,
             allocated: SectorBitSet::new(0),
+            durable_allocated: SectorBitSet::new(0),
             keys: KeyMap::default(),
             durable_keys: KeyMap::default(),
             cut: None,
         };
         image.resize_visible(size, true);
-        for sector in 0..image.sectors() {
-            image.allocated.set(as_index(sector));
-        }
-        image.committed = image.visible.clone();
         // The initial image *is* the durable one.
+        image.resize_durable(image.visible.len());
+        image.allocate(size);
         image.dirty.clear_all();
         image
     }
@@ -663,14 +665,18 @@ impl FileImage {
         lied
     }
 
-    /// Resize the durable image. The bytes it gains read the fill pattern
-    /// until a flush covers them.
+    /// Resize the durable image, its marks included. The bytes it gains read
+    /// the fill pattern until a flush covers them.
     fn resize_durable(&mut self, len: usize) {
         let old_len = self.committed.len();
         self.committed.resize(len, 0);
-        self.durable_keys.truncate(len as u64);
-        self.durable_damaged.truncate(len as u64);
         fill_extension(&mut self.committed, old_len, self.fill);
+        self.durable_keys.truncate(len as u64);
+        self.durable_damaged.resize(len as u64);
+        let sectors = len.div_ceil(SECTOR_SIZE);
+        self.durable_faults.resize(sectors);
+        self.durable_unreadable.resize(sectors);
+        self.durable_allocated.resize(sectors);
     }
 
     /// Flush one sector to the durable image, or lie about it.
@@ -794,6 +800,8 @@ impl FileImage {
         copy_bit(&self.durable_faults, &mut self.faults, index);
         copy_bit(&self.durable_unreadable, &mut self.unreadable, index);
         self.damaged.copy_sector(&self.durable_damaged, sector);
+        // The durable image can be longer: a shrink not yet durable.
+        self.damaged.resize(self.visible.len() as u64);
     }
 
     /// Resolve a crash: every sector dirty at this instant lands old, new,
@@ -942,8 +950,10 @@ impl FileImage {
         self.visible.clear();
         self.visible.extend_from_slice(&self.committed);
         self.keys.clone_from(&self.durable_keys);
-        let sectors = self.sectors();
-        self.resize_bitsets(sectors);
+        self.resize_bitsets();
+        for sector in self.durable_allocated.iter_ones() {
+            self.allocated.set(as_index(sector));
+        }
         self.faults.clone_from(&self.durable_faults);
         self.unreadable.clone_from(&self.durable_unreadable);
         self.damaged.clone_from(&self.durable_damaged);
@@ -1184,7 +1194,11 @@ impl FileImage {
         for sector in sectors {
             let start = sector * SECTOR_SIZE as u64;
             let within = bytes.start.max(start)..bytes.end.min(start + SECTOR_SIZE as u64);
-            let read = within.start..within.end.min(self.unsynced_part(sector).start);
+            let read_end = self
+                .unsynced_part(sector)
+                .start
+                .min(self.visible.len() as u64);
+            let read = within.start..within.end.min(read_end);
             self.damaged.mark_bytes(sector, read);
             self.durable_damaged.mark_bytes(sector, within);
             if self.lied.is_set(as_index(sector)) {
@@ -1299,7 +1313,7 @@ impl FileImage {
         let new_len = as_index(new_len);
         self.visible.resize(new_len, 0);
         self.keys.truncate(new_len as u64);
-        self.resize_bitsets(new_len.div_ceil(SECTOR_SIZE) as u64);
+        self.resize_bitsets();
         if new_len <= old_len {
             return;
         }
@@ -1322,19 +1336,19 @@ impl FileImage {
         }
     }
 
-    fn resize_bitsets(&mut self, sectors: u64) {
-        let len = as_index(sectors);
+    /// Size the marks of the visible image by its length. The durable marks
+    /// keep the durable length ([`resize_durable`](Self::resize_durable)): a
+    /// crash may undo a truncation, and brings the marks of its bytes back.
+    fn resize_bitsets(&mut self) {
+        let len = self.visible.len().div_ceil(SECTOR_SIZE);
         self.dirty.resize(len);
         self.lied.resize(len);
         self.stranded.resize(len);
         self.faults.resize(len);
         self.unreadable.resize(len);
-        self.durable_unreadable.resize(len);
         self.eio_read.resize(len);
         self.eio_write.resize(len);
-        self.damaged.resize(sectors);
-        self.durable_faults.resize(len);
-        self.durable_damaged.resize(sectors);
+        self.damaged.resize(self.visible.len() as u64);
         self.allocated.resize(len);
     }
 
@@ -1415,6 +1429,7 @@ impl FileImage {
         }
         for sector in 0..len.div_ceil(SECTOR_SIZE as u64) {
             self.allocated.set(as_index(sector));
+            self.durable_allocated.set(as_index(sector));
         }
     }
 
@@ -1425,31 +1440,25 @@ impl FileImage {
         if self.visible.len() != self.committed.len() {
             if sim_random::<f64>() < config.length_survives_crash_probability {
                 assert_reachable!("disk crash: an unsynced length change survived");
-                let old_len = self.committed.len();
-                self.committed.resize(self.visible.len(), 0);
-                self.durable_keys.truncate(self.committed.len() as u64);
                 // Everything the file gained reads the fill pattern, the rest
                 // of a partial tail sector included: the durable image must not
                 // invent zeros where the visible one holds garbage.
-                fill_extension(&mut self.committed, old_len, self.fill);
+                self.resize_durable(self.visible.len());
             } else if let Some(partial) = self.partial_growth_length() {
                 // Writeback reached part of an unsynced growth: the file
                 // comes back at a sector boundary between the two lengths.
                 assert_reachable!("disk crash: an unsynced growth survived in part");
-                let old_len = self.committed.len();
-                self.committed.resize(partial, 0);
-                fill_extension(&mut self.committed, old_len, self.fill);
-                self.durable_keys.truncate(partial as u64);
+                self.resize_durable(partial);
                 self.visible.truncate(partial);
                 self.keys.truncate(partial as u64);
-                self.resize_bitsets(self.sectors());
+                self.resize_bitsets();
                 report.length_reverted = true;
             } else {
                 assert_reachable!("disk crash: an unsynced length change reverted");
                 let durable = self.committed.len();
                 self.visible.truncate(durable);
                 self.keys.truncate(durable as u64);
-                self.resize_bitsets(self.sectors());
+                self.resize_bitsets();
                 report.length_reverted = true;
             }
         }
@@ -1549,7 +1558,7 @@ impl FileImage {
     }
 
     /// The bytes `copied` of the sector became durable: its latent-fault and
-    /// damage marks become its durable ones. A durable byte outside `copied`
+    /// damage marks, and whether it has disk space, become its durable ones. A durable byte outside `copied`
     /// (a shrink not yet durable, a synced prefix that lost only its tail)
     /// is what it was, so it keeps its damage mark.
     fn commit_marks(&mut self, sector: u64, copied: &Range<usize>) {
@@ -1569,6 +1578,7 @@ impl FileImage {
         for bytes in kept.into_iter().flatten() {
             self.durable_damaged.mark_bytes(sector, bytes);
         }
+        copy_bit(&self.allocated, &mut self.durable_allocated, index);
     }
 
     /// A sector that kept its old bytes across a crash: its marks return to
@@ -2648,7 +2658,7 @@ mod tests {
                     7 => {
                         image.drop_cache();
                     }
-                    8 => image.set_len(at.max(image.size())),
+                    8 => image.set_len(at),
                     _ => {
                         let config = StorageConfiguration {
                             clean_crash_probability: 0.3,
@@ -2669,6 +2679,21 @@ mod tests {
             }
         }
         assert!(rotted > 0);
+    }
+
+    /// Rot past an unsynced shrink, then a writeback that reverts the cache:
+    /// the durable mark past the end is not a mark of what the file reads,
+    /// so a growth after it reads whole zeros.
+    #[test]
+    fn a_reverted_writeback_marks_no_byte_past_the_end() {
+        let mut image = synced_sector();
+        assert!(image.corrupt_bytes(200..201));
+        image.set_len(100);
+        image.set_len(150);
+        assert_eq!(image.fail_writeback(true), vec![0]);
+        image.set_len(SECTOR_SIZE as u64);
+        assert_eq!(image.visible_bytes()[200], 0);
+        assert!(!image.has_damage());
     }
 
     /// Rot in the synced part of a sector that only a growth made dirty: no
