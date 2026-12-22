@@ -81,8 +81,8 @@ kv.commit(batch).await?;
   without its metainfo, never the metainfo without its batch.
 - **Two faults are evidence, not a crash.** A hint record and its entry both
   damaged in a batch that something else proves durable (an intact hint of
-  the batch, a later batch, the next pair's header, the metainfo's
-  high-water mark) refuse the open (`DoubleFault`) instead of dropping an
+  the batch, a damaged hint that was written, a later batch, the next pair's
+  header, the metainfo's high-water mark) refuse the open (`DoubleFault`) instead of dropping an
   acknowledged entry. An entry stamped later than the metainfo proves that
   the metainfo lost an update (`MetaUpdateLost`).
 - **An open reads what the device holds.** A commit can fail because the

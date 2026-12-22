@@ -958,29 +958,48 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             stale: None,
         };
 
-        // The tail batches kept with rebuilt hints: write them back before
-        // the fence makes them part of a sealed pair.
-        if let Some((number, batches)) = rewrite {
-            for (at, bytes, writes, rebuilt) in batches {
-                journal.declare_rewrite(number, &writes, at, None);
-                let mut buf = block_buf(bytes.len());
-                buf.as_mut_slice().copy_from_slice(&bytes);
-                write_blocks_durable(&journal.pairs[&number].hint, at / BLOCK_U64, buf).await?;
-                recovery.hints_rewritten |= rebuilt;
-            }
-        }
-
-        journal.start_pair(&fence_header).await?;
-        if let Some(sealed) = journal.pairs.get(&fence_header.prev) {
-            pair::trim(
-                sealed,
-                fence_header.prev_data_end,
-                fence_header.prev_hint_end,
-            )
-            .await?;
-        }
+        recovery.hints_rewritten = journal.seal_tail(rewrite, &fence_header).await?;
         journal.claim_copy();
         Ok(Some((journal, recovery)))
+    }
+
+    /// Write the hints of the last pair's tail batches back, start the pair
+    /// whose header `fence` seals the last one, and trim that one. Returns
+    /// whether a hint written back was a rebuilt one.
+    ///
+    /// The hints go before the fence when every entry is intact: a crash
+    /// between the two then leaves a tail that the next open rebuilds again,
+    /// not a sealed pair with hints missing. Next to a damaged entry the
+    /// fence goes first: a crash that tears this write would otherwise leave
+    /// nothing that proves the batch durable, and the next open would drop
+    /// it.
+    async fn seal_tail(
+        &mut self,
+        rewrite: Option<Rewrite>,
+        fence: &FileHeader,
+    ) -> std::io::Result<bool> {
+        let (number, batches) = rewrite.unwrap_or_default();
+        let damaged = batches
+            .iter()
+            .any(|(_, _, writes, _)| writes.iter().any(|write| write.damaged));
+        if damaged {
+            self.start_pair(fence).await?;
+        }
+        let mut rewritten = false;
+        for (at, bytes, writes, rebuilt) in batches {
+            self.declare_rewrite(number, &writes, at, None);
+            let mut buf = block_buf(bytes.len());
+            buf.as_mut_slice().copy_from_slice(&bytes);
+            write_blocks_durable(&self.pairs[&number].hint, at / BLOCK_U64, buf).await?;
+            rewritten |= rebuilt;
+        }
+        if !damaged {
+            self.start_pair(fence).await?;
+        }
+        if let Some(sealed) = self.pairs.get(&fence.prev) {
+            pair::trim(sealed, fence.prev_data_end, fence.prev_hint_end).await?;
+        }
+        Ok(rewritten)
     }
 
     /// Create the pair `header` names and make it the active one. On

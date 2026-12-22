@@ -211,6 +211,14 @@ impl Hints {
         self.unreadable.iter().any(|range| range.end > from)
     }
 
+    /// Whether a slot at `from` or later holds bytes that are no valid
+    /// record: something was written there, and is damaged now.
+    fn damaged_from(&self, from: u64) -> bool {
+        (from..self.end())
+            .step_by(RECORD_SIZE)
+            .any(|at| matches!(self.slot(at), Slot::Damaged))
+    }
+
     /// Whether any byte of `range` is one the medium failed to read.
     fn unreadable_in(&self, range: std::ops::Range<u64>) -> bool {
         self.unreadable
@@ -548,13 +556,11 @@ pub(crate) async fn scan<F: LocalStorageFile>(
             // proves it was written.
             if fence.is_some()
                 || hints.later_than(hint_off, batch)
-                || hints.unreadable_from(hint_off)
+                || hints_were_written(files, &hints, (hint_off, data_off)).await?
             {
                 // A later batch exists, or the next pair's header says this
                 // one is here: its first hint and its first entry are both
-                // damaged. Or the medium failed to read a hint here or past
-                // here: a crash leaves no such thing, and the record that
-                // names this batch, or a later one, may be there.
+                // damaged. Or a hint was written here, or may have been.
                 return Err(OpenError::DoubleFault { batch, index: 0 });
             }
             if context.high_water >= batch {
@@ -570,10 +576,10 @@ pub(crate) async fn scan<F: LocalStorageFile>(
                 Slot::Valid(hint) if hint.ident.batch == batch)
         });
         let tail = fence.is_none() && !hints.later_than(slots_end, batch);
-        // A hint the medium failed to read may have been written: only a
-        // record a crash can explain lets the scan drop the tail batch.
-        let hidden = hints.unreadable_from(hint_off);
-        let witnessed = proven || !tail || hidden || context.high_water >= batch;
+        let witnessed = proven
+            || !tail
+            || context.high_water >= batch
+            || hints_were_written(files, &hints, (hint_off, data_off)).await?;
 
         let Slots {
             mut writes,
@@ -626,6 +632,33 @@ pub(crate) async fn scan<F: LocalStorageFile>(
     out.data_end = data_off;
     out.hint_end = hint_off;
     Ok(out)
+}
+
+/// Whether the last batch, at `hint_off` and `data_off`, had its hints
+/// written, or may have had, though none of them is valid.
+///
+/// The medium failed to read a hint here or past here: a crash leaves no
+/// such thing, and the record that names this batch, or a later one, may be
+/// there. Or a hint record is damaged beside an entry header that is not
+/// zeros: a commit writes its hints once its
+/// entries are durable, so a crash that tears the hints leaves every entry
+/// whole, and an entry damaged beside them is a second fault.
+///
+/// The entry header tells such a batch from a crash that tore the zeros a
+/// commit grows the hint file with: no entry of the batch is written then.
+async fn hints_were_written<F: LocalStorageFile>(
+    files: Files<'_, F>,
+    hints: &Hints,
+    (hint_off, data_off): (u64, u64),
+) -> std::io::Result<bool> {
+    if hints.unreadable_from(hint_off) {
+        return Ok(true);
+    }
+    if !hints.damaged_from(hint_off) || data_off + u64_of(ENTRY_HEADER) > files.data_len {
+        return Ok(false);
+    }
+    let head = read_bytes(files.data, data_off, ENTRY_HEADER).await?;
+    Ok(!head.unreadable().is_empty() || head.iter().any(|byte| *byte != 0))
 }
 
 /// The hint region of a tail batch with rebuilt hints, to write back: each
