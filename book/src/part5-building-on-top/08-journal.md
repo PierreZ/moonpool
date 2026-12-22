@@ -527,7 +527,10 @@ keep every acknowledged entry. After each one, in the same life, a stricter
 check runs: the journal holds exactly the acknowledged positions, each reads
 its acknowledged value, and on the faulty disk a damaged one is reported
 under its acknowledged id; on the honest disk a merge or a scrub never finds
-damage, and a scrub never finds a double fault. On some seeds the merge's
+damage, and a scrub never finds a double fault. A merge with no limit on
+its budget that met no damage must have freed every older pair, and the
+directory holds the files of the live pairs and no other, here and after
+every open. On some seeds the merge's
 `COPY_FLIP` site flips one bit of one copy before the commit, as failing
 memory would; the merge must refuse it, every run must reach "a merge
 refused a copy that changed in memory", and the check that follows finds
