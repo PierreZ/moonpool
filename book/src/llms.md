@@ -17,6 +17,8 @@ This page is a dense map of moonpool for a coding agent that adds deterministic 
 
 ## Crates and Features
 
+Every crate needs Rust 1.98 or later (`rust-version`).
+
 | Crate | Depend on it for | Features |
 |-------|------------------|----------|
 | `moonpool` | The facade. `moonpool_core::*`, `moonpool_sim::*` under `sim`, modules `prometheus`, `rpc`. | `default = ["sim", "tokio"]`, `prometheus`, `rpc`, `rpc-derive`, `rpc-tls`, `rpc-tls-pki` |

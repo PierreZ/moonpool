@@ -30,7 +30,8 @@ no `SimMachine` and no test-only hook in the product.
 A server process accepts connections. A client workload connects to it
 under swarm network chaos. Ten seeds run in milliseconds of wall time. The
 same code is the crate-level doc test of `moonpool`, so it compiles against
-the current API.
+the current API. moonpool needs Rust 1.98 or later. Add the dependencies to
+`Cargo.toml` and save the code as `tests/server.rs`.
 
 ```toml
 [dev-dependencies]
