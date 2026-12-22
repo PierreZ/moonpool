@@ -21,7 +21,7 @@ Inside the Nix shell the command is `nix develop --command cargo xtask sim run m
 | Display name | Package | `SANCOV_CRATES` | `opt-level` |
 |--------------|---------|-----------------|-------------|
 | `maze-explore`, `axum-web`, `metrics-service`, `topology`, `operator` | `moonpool-sim-examples` | `moonpool_sim_examples` | 0 |
-| `dungeon-explore` | `moonpool-sim-examples` | `moonpool_sim_examples` | 1 |
+| `dungeon-explore`, `shards` | `moonpool-sim-examples` | `moonpool_sim_examples` | 1 |
 | `frontier-explore` | `moonpool-explorer` | `moonpool_explorer` | 0 |
 | `journal`, `helix` | `moonpool-sim-examples` | `moonpool_sim_examples,moonpool_journal` | 1 |
 | `transfer` | `moonpool-wasm-demo` | none | 0 |
