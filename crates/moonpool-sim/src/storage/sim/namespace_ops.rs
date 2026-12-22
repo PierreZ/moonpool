@@ -43,7 +43,8 @@ impl StorageEngine {
     ///
     /// It waits in the disk queue for one I/O and then the configured
     /// [`namespace_latency`](crate::StorageConfiguration::namespace_latency).
-    /// On a failed disk it parks for good, as every other operation does. It
+    /// On a failed disk it parks for good, as every other operation does, and
+    /// a change parks once the kill of the machine is decided. It
     /// never rolls the disk-failure coin itself, so namespace traffic does
     /// not make disks fail more often.
     pub(crate) fn schedule_namespace(
@@ -57,7 +58,7 @@ impl StorageEngine {
         let operation_id = OperationId(self.state.next_operation_id);
         self.state.next_operation_id += 1;
         let failed = self.state.failed_disks.contains(&owner_ip);
-        let parked = failed;
+        let parked = failed || (op.is_mutation() && self.parks_mutation(owner_ip));
         let synced =
             matches!(op, NamespaceOp::SyncDir { .. }).then(|| self.state.names_of(owner_ip));
         self.state.namespace_ops.insert(
@@ -70,7 +71,9 @@ impl StorageEngine {
             },
         );
         if parked {
-            assert_reachable!("disk: a namespace operation parks on a failed disk");
+            if failed {
+                assert_reachable!("disk: a namespace operation parks on a failed disk");
+            }
             return (operation_id, actions);
         }
         let episode = self.update_disk_episode(owner_ip, now);
@@ -170,8 +173,8 @@ impl StorageEngine {
 
     /// The future waiting on namespace operation `operation_id` was
     /// dropped. A mutation is detached and still lands, with no discard
-    /// coin; a read-only open, or anything parked on a failed disk, is
-    /// cancelled. Returns whether `operation_id` was a namespace operation.
+    /// coin; a read-only open, or anything parked (a failed disk, a decided
+    /// kill), is cancelled. Returns whether `operation_id` was a namespace operation.
     pub(super) fn drop_namespace(
         &mut self,
         operation_id: OperationId,

@@ -27,7 +27,7 @@ use std::rc::Rc;
 
 use super::engine::parent_directory;
 use super::records::{Hypothesis, RecordView, Rekey, directory_of};
-use super::state::{FileId, LostEntry, Name, StorageState};
+use super::state::{FileId, LostEntry, Name, StorageState, Wait};
 use crate::engine::{Aim, Fault, Quorum, Refusal};
 use crate::runner::shard::CopyMarks;
 
@@ -234,8 +234,14 @@ impl StorageState {
         }
         // An operation in flight may still land before the kill does, and
         // the crash then tears what it wrote: a write's bytes, a length
-        // change's file, a name it adds or takes away.
-        for op in self.pending_ops.values().filter(|op| op.owner_ip == ip) {
+        // change's file, a name it adds or takes away. A parked one never
+        // lands.
+        let may_land = |owner: IpAddr, wait: Wait| owner == ip && wait != Wait::Parked;
+        for op in self
+            .pending_ops
+            .values()
+            .filter(|op| may_land(op.owner_ip, op.wait))
+        {
             let Some(file) = self.files.get(&op.file_id) else {
                 continue;
             };
@@ -250,7 +256,11 @@ impl StorageState {
                 super::state::PendingOpType::Read | super::state::PendingOpType::Sync => {}
             }
         }
-        for op in self.namespace_ops.values().filter(|op| op.owner_ip == ip) {
+        for op in self
+            .namespace_ops
+            .values()
+            .filter(|op| may_land(op.owner_ip, op.wait))
+        {
             let paths: Vec<&String> = match &op.op {
                 super::state::NamespaceOp::Open { path, options }
                     if options.is_create() || options.is_create_new() =>
