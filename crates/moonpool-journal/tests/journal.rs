@@ -3114,3 +3114,81 @@ fn an_open_on_a_full_disk_writes_back_the_hints_a_crash_cut() {
         );
     });
 }
+
+/// Reopen eight times on a full disk. Opens after the first start no pair:
+/// it left an unused one as the active pair.
+async fn eight_opens_on_a_full_disk(sim: &mut SimWorld, what: &str) {
+    leave(sim, 0);
+    let mut kept = None;
+    for round in 0..8 {
+        let (journal, _) = reopen(sim)
+            .await
+            .unwrap_or_else(|error| panic!("{what}: open {round} on the full disk: {error}"));
+        assert_eq!(journal.positions().count(), 6, "{what}: open {round}");
+        let pairs = kept.get_or_insert_with(|| journal.pairs());
+        assert_eq!(*pairs, journal.pairs(), "{what}: open {round}");
+    }
+}
+
+/// A damaged header copy, whose twin serves, costs an open no room: neither
+/// in a sealed pair, nor in an unused last one, whose copy the open repairs.
+#[test]
+fn a_damaged_header_copy_never_locks_a_journal_on_a_full_disk() {
+    runtime().block_on(async {
+        for (damaged, name) in [
+            (None, ""),
+            (Some(1), "hint"),
+            (Some(3), "hint"),
+            (Some(3), "data"),
+        ] {
+            let mut sim = sim(71);
+            drop(five(&mut sim).await);
+            // Pair 1 is sealed by this open, pair 2 by the next.
+            let (journal, _) = reopen(&mut sim).await.expect("reopen");
+            drop(put(&mut sim, journal, &[(9, 1, 100)]).await);
+            let (journal, _) = reopen(&mut sim).await.expect("reopen");
+            assert_eq!(journal.pairs(), vec![1, 2, 3]);
+            drop(journal);
+            if let Some(pair) = damaged {
+                flip(&mut sim, format!("{DIR}/{pair:020}.{name}"), 40).await;
+            }
+            eight_opens_on_a_full_disk(&mut sim, &format!("pair {damaged:?} {name}")).await;
+            let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+            assert_eq!(journal.pairs(), vec![1, 2, 3]);
+            assert_eq!(recovery.headers_damaged, u32::from(damaged == Some(1)));
+        }
+    });
+}
+
+/// The same with no rot: a power loss inside the creation of a pair, between
+/// its two header writes, leaves one torn copy.
+#[test]
+fn a_crash_in_a_pair_creation_never_locks_a_journal_on_a_full_disk() {
+    runtime().block_on(async {
+        let mut damaged = 0;
+        for budget in 10..40 {
+            for seed in 0..4 {
+                let mut sim = SimWorld::new_with_seed(1000 + seed);
+                let mut storage = StorageConfiguration::fast_local();
+                storage.garbage_fill_probability = 0.5;
+                sim.set_storage_config(storage);
+                drop(five(&mut sim).await);
+                // A power loss somewhere inside this open, which creates pair 2.
+                let handle = tokio::spawn(Journal::<_>::open(
+                    sim.storage_provider(ip()),
+                    DIR,
+                    JOURNAL,
+                    config(),
+                ));
+                cut_after(&mut sim, handle, budget).await;
+                sim.simulate_crash_for_process(ip(), true);
+                let (journal, recovery) = reopen(&mut sim).await.expect("after the crash");
+                damaged += recovery.headers_damaged;
+                drop(put(&mut sim, journal, &[(9, 1, 100)]).await);
+                let what = format!("crash after {budget} events, seed {seed}");
+                eight_opens_on_a_full_disk(&mut sim, &what).await;
+            }
+        }
+        assert!(damaged > 0, "no crash left a damaged header copy");
+    });
+}

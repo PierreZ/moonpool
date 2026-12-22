@@ -186,6 +186,8 @@ space comes from the **reserve**, a file of 32 KiB that an open or a roll
 deletes when the new pair does not fit. One rule makes this enough: a pair
 takes a batch only while the reserve is there. So an open that finds no
 reserve finds a last pair with no batch in it, and goes on with that pair.
+A damaged header copy anywhere does not change this: its twin serves, and the
+open rewrites the damaged copy of the pair it goes on with.
 An open may also have to write back the hints of a batch that a crash cut
 after its entries. Those hints need no room either, because a commit puts
 their blocks on the disk before the entries.
@@ -650,8 +652,8 @@ On half of the seeds the disk also fills up (`journal_space.rs`): now and
 then a fault injector limits it for a few seconds to what the journal uses
 and up to 256 KiB more. The node then drops the batch that got `NoSpace` from
 its ledger, so an open that finds any of it fails the run. It raises its
-floor, which must never answer `NoSpace`, or restarts first, and on the
-honest disk that open must not ask for room. The oracle can refuse the error
+floor, which must never answer `NoSpace`, or restarts first, and that open
+must not ask for room, on any of the disks. The oracle can refuse the error
 too: `NoSpace` on a disk with room for everything the commit could write
 fails the run. Four broken journals each fail it: one with no reserve, one
 that always starts a new pair, one that leaves a refused batch in the files,

@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use futures::io::{AsyncRead, AsyncWrite};
 use moonpool_rpc::{
     Acceptor, AccessClass, Connector, InboundSharing, IncomingRequest, PeerContext, RequestStream,
-    RpcDriver, RpcHandle, ServiceRef,
+    RpcConfig, RpcDriver, RpcHandle, ServiceRef,
 };
 use moonpool_sim::{
     Process, RandomProvider, SimContext, SimProviders, SimulationError, SimulationResult,
@@ -22,6 +22,7 @@ use super::policy::{delivery_config_sharing, sharing_from};
 use super::state::{GREET_IDS_KEY, GreetCalls, greet_ledger};
 use super::{RPC_PORT, report_stats};
 use crate::foundations::state::{Board, Ledger, bump};
+use crate::frame_limits::frame_limit;
 
 /// State key of a peer's greeting reference, by its IP.
 fn peer_key(ip: &str) -> String {
@@ -121,7 +122,10 @@ impl Process for DeliveryPeer {
         let (driver, rpc) = RpcDriver::listen_with(
             ctx.providers().clone(),
             &address,
-            delivery_config_sharing(Some(sharing)),
+            RpcConfig {
+                max_frame_bytes: frame_limit(ctx, &me),
+                ..delivery_config_sharing(Some(sharing))
+            },
             gate,
         )
         .await

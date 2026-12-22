@@ -270,3 +270,45 @@ fn a_crash_that_brings_a_deleted_file_back_uses_its_space_again() {
         );
     }
 }
+
+/// A crash that undoes a truncation, whose space another file took, leaves
+/// a disk that is full, not more than full: what the program frees next is
+/// there for its next write.
+#[test]
+fn a_crash_never_leaves_a_disk_more_than_full() {
+    let mut came_back = 0;
+    for seed in 0..20 {
+        let mut sim = SimWorld::new_with_seed(seed);
+        sim.set_storage_config(StorageConfiguration::fast_local());
+        sim.set_disk_capacity(ip(1), Some(DiskCapacity::new(8_192)));
+        let provider = sim.storage_provider(ip(1));
+        let old = open(&mut sim, ip(1), "old");
+        let new = open(&mut sim, ip(1), "new");
+        settle(&mut sim, old.write_at(0, &[1; 8_192])).expect("fits");
+        settle(&mut sim, old.sync_all()).expect("sync");
+        settle(&mut sim, provider.sync_dir(".")).expect("durable names");
+        settle(&mut sim, old.set_len(4_096)).expect("shrink");
+        settle(&mut sim, new.write_at(0, &[2; 4_096])).expect("takes the space");
+        settle(&mut sim, new.sync_all()).expect("sync");
+        drop((old, new));
+
+        sim.simulate_crash_for_process(ip(1), true);
+        let provider = sim.storage_provider(ip(1));
+        let old = settle(&mut sim, provider.open("old", OpenOptions::read_write())).expect("open");
+        if settle(&mut sim, old.size()).expect("size") == 4_096 {
+            continue;
+        }
+        came_back += 1;
+        assert_eq!(
+            sim.disk_space(ip(1)),
+            Some(DiskSpace {
+                total_bytes: 12_288,
+                free_bytes: 0
+            })
+        );
+        settle(&mut sim, old.set_len(4_096)).expect("shrink");
+        let new = settle(&mut sim, provider.open("new", OpenOptions::read_write())).expect("open");
+        settle(&mut sim, new.write_at(4_096, &[2; 4_096])).expect("the freed space is there");
+    }
+    assert!(came_back > 0, "no crash undid the truncation");
+}

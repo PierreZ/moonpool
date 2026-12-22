@@ -43,6 +43,7 @@ use moonpool_sim::{
     SimContext, SimProviders, SimulationBuilder, SimulationError, SimulationResult, TimeProvider,
 };
 
+use crate::frame_limits::frame_limit;
 pub use corruption::{CorruptingStream, CorruptingWire};
 pub use faults::CrashAfterReceiptInjector;
 pub use relay::RelayProcess;
@@ -66,6 +67,14 @@ pub fn rpc_config() -> RpcConfig {
     }
 }
 
+/// [`rpc_config`] with the frame limit that this process drew.
+fn limited_config(ctx: &SimContext) -> RpcConfig {
+    RpcConfig {
+        max_frame_bytes: frame_limit(ctx, ctx.my_ip()),
+        ..rpc_config()
+    }
+}
+
 /// Start a listening runtime, over the corrupting wire when asked.
 async fn listen(
     ctx: &SimContext,
@@ -76,7 +85,7 @@ async fn listen(
 )> {
     let address = format!("{}:{RPC_PORT}", ctx.my_ip());
     let wire = CorruptingWire::new(ctx.random().clone(), corrupt_wire);
-    RpcDriver::listen_with(ctx.providers().clone(), &address, rpc_config(), wire)
+    RpcDriver::listen_with(ctx.providers().clone(), &address, limited_config(ctx), wire)
         .await
         .map_err(|error| SimulationError::IoError(format!("rpc listen: {error}")))
 }
