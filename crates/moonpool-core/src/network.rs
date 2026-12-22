@@ -320,7 +320,10 @@ impl LocalNetworkProvider for CompioNetworkProvider {
 
     async fn bind(&self, addr: &str) -> io::Result<Self::TcpListener> {
         let listener = compio::net::TcpListener::bind(addr).await?;
-        Ok(CompioTcpListener { inner: listener })
+        Ok(CompioTcpListener {
+            pending: futures::lock::Mutex::new(None),
+            inner: listener,
+        })
     }
 
     async fn connect(&self, addr: &str) -> io::Result<Self::TcpStream> {
@@ -332,18 +335,40 @@ impl LocalNetworkProvider for CompioNetworkProvider {
 /// The listener [`CompioNetworkProvider::bind`](LocalNetworkProvider::bind)
 /// returns: a compio `TcpListener` whose accepted streams have `TCP_NODELAY`
 /// set.
+///
+/// A dropped `accept` loses no connection, as with Tokio. On `io_uring` the
+/// kernel can take a connection for an accept that its caller drops, for
+/// example in a `select!` against a timer. The listener therefore owns the
+/// operation in flight, and the next `accept` takes its result. Accepts that
+/// wait at the same time take turns.
 #[cfg(feature = "compio-providers")]
 #[derive(Debug)]
 pub struct CompioTcpListener {
+    /// The accept in flight, from the call that started it to the call that
+    /// takes its result.
+    pending: futures::lock::Mutex<Option<PendingAccept>>,
     inner: compio::net::TcpListener,
 }
+
+#[cfg(feature = "compio-providers")]
+type PendingAccept = std::pin::Pin<
+    Box<dyn Future<Output = io::Result<(compio::net::TcpStream, std::net::SocketAddr)>>>,
+>;
 
 #[cfg(feature = "compio-providers")]
 impl LocalTcpListener for CompioTcpListener {
     type TcpStream = CompioTcpStream;
 
     async fn accept(&self) -> io::Result<(Self::TcpStream, String)> {
-        let (stream, addr) = self.inner.accept().await?;
+        let mut pending = self.pending.lock().await;
+        let accept = pending.get_or_insert_with(|| {
+            let listener = self.inner.clone();
+            Box::pin(async move { listener.accept().await })
+        });
+        // A caller that stops here leaves the operation in the listener.
+        let accepted = accept.await;
+        *pending = None;
+        let (stream, addr) = accepted?;
         Ok((compio_stream(stream), addr.to_string()))
     }
 

@@ -333,7 +333,9 @@ impl TimeProvider for TokioTimeProvider {
 /// thread's runtime and are not `Send`. [`now`](LocalTimeProvider::now)
 /// counts from the creation of the provider, and
 /// [`timer`](LocalTimeProvider::timer) equals it. Sleeps and timeouts need a
-/// running compio runtime.
+/// running compio runtime. As with Tokio, a future that is ready wins over a
+/// timeout that is ready too, and a duration past the end of the clock waits
+/// for some decades.
 #[cfg(feature = "compio-providers")]
 #[derive(Debug, Clone)]
 pub struct CompioTimeProvider {
@@ -358,10 +360,18 @@ impl Default for CompioTimeProvider {
     }
 }
 
+/// How long a sleep lasts whose deadline the clock cannot hold: 30 years, as
+/// in Tokio.
+#[cfg(feature = "compio-providers")]
+const FAR_FUTURE: Duration = Duration::from_hours(30 * 365 * 24);
+
 #[cfg(feature = "compio-providers")]
 impl LocalTimeProvider for CompioTimeProvider {
     async fn sleep(&self, duration: Duration) -> Result<(), TimeError> {
-        compio::time::sleep(duration).await;
+        // compio adds the duration to the clock, which panics on overflow.
+        let now = std::time::Instant::now();
+        let deadline = now.checked_add(duration).unwrap_or(now + FAR_FUTURE);
+        compio::time::sleep_until(deadline).await;
         Ok(())
     }
 
@@ -377,8 +387,8 @@ impl LocalTimeProvider for CompioTimeProvider {
     where
         F: std::future::Future<Output = T>,
     {
-        compio::time::timeout(duration, future)
-            .await
-            .map_err(|_| TimeError::Elapsed)
+        // Not `compio::time::timeout`: it polls the two in a random order,
+        // so it can drop a result that is ready.
+        race_timeout(future, LocalTimeProvider::sleep(self, duration)).await
     }
 }
