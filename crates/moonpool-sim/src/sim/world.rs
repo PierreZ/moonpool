@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
-    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak},
+    sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak},
     task::{Poll, Waker},
     time::Duration,
 };
@@ -41,14 +41,24 @@ impl<T> WorldLock<T> {
     }
 
     pub(crate) fn read(&self) -> RwLockReadGuard<'_, T> {
-        self.0.read().expect("RwLock poisoned: prior task panicked")
+        self.0.read().unwrap_or_else(recover_while_panicking)
     }
 
     pub(crate) fn write(&self) -> RwLockWriteGuard<'_, T> {
-        self.0
-            .write()
-            .expect("RwLock poisoned: prior task panicked")
+        self.0.write().unwrap_or_else(recover_while_panicking)
     }
+}
+
+/// The guard of a poisoned lock while this thread unwinds: the destructors
+/// of tasks and streams reach the world, and a second panic there would abort
+/// the process and take the report of the first one with it. Anywhere else a
+/// poisoned world is a panic.
+fn recover_while_panicking<G>(poison: PoisonError<G>) -> G {
+    assert!(
+        std::thread::panicking(),
+        "RwLock poisoned: prior task panicked"
+    );
+    poison.into_inner()
 }
 
 /// How many system samples [`SimWorld::system_samples`] keeps per process.
