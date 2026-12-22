@@ -96,6 +96,7 @@ fn bounded_campaign_hits_every_required_scenario() {
         "rpc accepted session adopted as the peer connection",
         "rpc ping timeout detected a dead connection",
         "rpc idle connection closed",
+        "a watched address stays connected past its idle timeout",
         "rpc reconnect waited out the backoff",
         "rpc peers with mixed sharing kept calling each other",
         "rpc peers cut apart with one-way reachability",

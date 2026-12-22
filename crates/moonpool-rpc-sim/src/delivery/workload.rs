@@ -66,10 +66,12 @@ pub enum DeliveryOp {
     Race,
     /// A single attempt whose request ends next to a frame limit.
     NearLimit,
+    /// Call, then sit idle past the idle timeout while watching the server.
+    Watch,
 }
 
 impl DeliveryOp {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::Single,
         Self::SingleTimeout,
         Self::Reliable,
@@ -86,6 +88,7 @@ impl DeliveryOp {
         Self::Pause,
         Self::Race,
         Self::NearLimit,
+        Self::Watch,
     ];
 
     /// Whether the operation's calls are at most once (else reliable).
@@ -100,7 +103,7 @@ pub struct DeliveryConfig {
     /// Operations per run.
     pub operations: usize,
     /// Relative weight per [`DeliveryOp`], in declaration order.
-    pub weights: [u32; 16],
+    pub weights: [u32; 17],
     /// Pause between operations, in milliseconds (half-open range).
     pub gap_ms: (u64, u64),
 }
@@ -111,7 +114,7 @@ impl DeliveryConfig {
     pub fn campaign() -> Self {
         Self {
             operations: 45,
-            weights: [18, 8, 15, 7, 5, 5, 6, 6, 7, 6, 4, 5, 3, 2, 4, 6],
+            weights: [18, 8, 15, 7, 5, 5, 6, 6, 7, 6, 4, 5, 3, 2, 4, 6, 2],
             gap_ms: (10, 200),
         }
     }
@@ -130,7 +133,8 @@ type Client = moonpool_rpc::ServiceClient<SimProviders, Execute>;
 /// Deadline for calls that should normally complete.
 const LONG: Duration = Duration::from_secs(30);
 
-/// The longest [`DeliveryOp::Pause`] the workload sleeps. A longer idle
+/// The longest [`DeliveryOp::Pause`] or [`DeliveryOp::Watch`] the workload
+/// sleeps. A longer idle
 /// wait would move every later operation past the chaos window, so with
 /// such a policy the pause is a plain single attempt.
 const LONGEST_PAUSE: Duration = Duration::from_secs(4);
@@ -360,6 +364,12 @@ impl DeliveryWorkload {
                 self.dead.push(client.target().to_bytes());
                 self.record(job.id, op, &outcome);
             }
+            DeliveryOp::Watch => {
+                self.single(&client, monitor).await;
+                if self.idle <= LONGEST_PAUSE {
+                    self.watch_idle(&client, ctx, rpc, monitor).await;
+                }
+            }
             DeliveryOp::NearLimit => self.near_limit(&client, ctx).await,
             DeliveryOp::Pause => {
                 // Long enough for the idle check to see the whole timeout,
@@ -371,6 +381,37 @@ impl DeliveryWorkload {
                 }
                 self.single(&client, monitor).await;
             }
+        }
+    }
+
+    /// Sit idle past the idle timeout with a watcher of the server: its
+    /// session never closes for idleness meanwhile.
+    async fn watch_idle(
+        &mut self,
+        client: &Client,
+        ctx: &SimContext,
+        rpc: &RpcHandle<SimProviders>,
+        monitor: &FailureMonitor<SimProviders>,
+    ) {
+        let endpoint = client.target().endpoint();
+        let watcher = monitor.on_failed_for(endpoint, LONG, 0.0);
+        let stats = || {
+            rpc.stats()
+                .map_or((0, 0), |stats| (stats.connections, stats.idle_closes))
+        };
+        let (open, closes) = stats();
+        let disconnects = monitor.disconnects(endpoint.address());
+        let _ = ctx.time().timeout(self.idle, watcher).await;
+        self.paused = true;
+        assert_always!(
+            stats().1 == closes,
+            "a session with a watcher of its peer never closes for idleness"
+        );
+        if open > 0 && monitor.disconnects(endpoint.address()) == disconnects {
+            assert_sometimes!(
+                true,
+                "a watched address stays connected past its idle timeout"
+            );
         }
     }
 

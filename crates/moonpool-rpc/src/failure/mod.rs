@@ -245,7 +245,10 @@ impl<P: RpcProviders> FailureMonitor<P> {
         })
     }
 
-    /// Resolves once `address` is [`AddressState::Available`].
+    /// Resolves once `address` is [`AddressState::Available`]. While the
+    /// future is alive the runtime keeps probing a failing address, as
+    /// [`on_failed_for`](Self::on_failed_for) does, so it resolves when the
+    /// peer comes back and nobody calls it.
     ///
     /// # Errors
     ///
@@ -254,7 +257,13 @@ impl<P: RpcProviders> FailureMonitor<P> {
         &self,
         address: SocketAddr,
     ) -> impl Future<Output = Result<(), RpcError>> + 'static {
-        self.wait_until(move |monitor| monitor.address_state(address) == AddressState::Available)
+        let reference = PeerReference::new(&self.shared, address);
+        let available = self
+            .wait_until(move |monitor| monitor.address_state(address) == AddressState::Available);
+        async move {
+            let _reference = reference;
+            available.await
+        }
     }
 
     /// Resolves at the next disconnect of the endpoint's address after this
@@ -285,7 +294,10 @@ impl<P: RpcProviders> FailureMonitor<P> {
     /// it dials the address at once if it is failing and has no
     /// connection, and again after each failed dial (paced by the
     /// reconnect backoff). A probe that finds no free connection slot
-    /// starts when the next connection ends.
+    /// starts when the next connection ends. A connection to the address
+    /// stays open past [`PeerPolicy::idle_timeout`](crate::PeerPolicy::idle_timeout),
+    /// so its pings find a peer that dies in silence. An address with no
+    /// connection that is not failing is not dialed: call it once first.
     /// "Failed for a while" is an observation, never proof that the remote
     /// process is dead.
     ///
@@ -331,7 +343,8 @@ impl<P: RpcProviders> FailureMonitor<P> {
     }
 }
 
-/// Keeps an address probed while it is failing, for as long as it lives.
+/// Keeps an address watched for as long as it lives: probed while it is
+/// failing, and its connection open while it is idle.
 pub(crate) struct PeerReference<P: RpcProviders> {
     shared: Weak<Shared<P>>,
     address: SocketAddr,
