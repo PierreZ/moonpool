@@ -1716,6 +1716,13 @@ impl StorageEngine {
         }
     }
 
+    /// Mark the bytes a random fault left wrong.
+    pub(super) fn mark_damaged_bytes(&mut self, file_id: FileId, bytes: Range<u64>) {
+        if let Some(file) = self.state.files.get_mut(&file_id) {
+            file.image.mark_damaged_bytes(bytes);
+        }
+    }
+
     /// Record one injected fault against a path.
     pub(super) fn record(
         &mut self,

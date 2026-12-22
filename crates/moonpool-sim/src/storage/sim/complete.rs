@@ -293,7 +293,7 @@ impl StorageEngine {
                     StorageFaultKind::PhantomWrite,
                     Some(sector_range(offset, data.len())),
                 );
-                self.mark_damaged(pending.file_id, sector_range(offset, data.len()));
+                self.mark_damaged_bytes(pending.file_id, offset..end);
                 fault_kind = Some("phantom");
             }
             WriteLanding::At(landed_at) => {
@@ -380,18 +380,15 @@ impl StorageEngine {
             bytes: offset..end,
             keys: keys.to_vec(),
         });
-        // A phantom or misdirected write marks whole sectors damaged, so it
-        // is priced by whole sectors, not by the write's bytes.
-        let size = SECTOR_SIZE as u64;
-        let whole =
-            |bytes: Range<u64>| (bytes.start / size * size)..bytes.end.div_ceil(size) * size;
+        // A phantom or misdirected write is priced by the bytes it marks:
+        // the ones it missed, and the ones it clobbered.
         let allowed = |state: &StorageState, extra: Option<Range<u64>>| match owner {
             Some(owner) => state.fault_allowed(
                 owner,
                 &Hypothesis {
                     damage: std::iter::once(offset..end)
                         .chain(extra)
-                        .map(|bytes| (path.to_string(), whole(bytes)))
+                        .map(|bytes| (path.to_string(), bytes))
                         .collect(),
                     lost: Vec::new(),
                     rekey: rekey.clone(),
@@ -923,8 +920,9 @@ impl StorageEngine {
                 file.image.set_len(end);
             }
             // Both the bytes it clobbered and the ones it missed.
-            self.mark_damaged(file_id, sector_range(landed_at, data.len()));
-            self.mark_damaged(file_id, sector_range(offset, data.len()));
+            let landed_end = landed_at.saturating_add(data.len() as u64);
+            self.mark_damaged_bytes(file_id, landed_at..landed_end);
+            self.mark_damaged_bytes(file_id, offset..end);
         }
         Ok(())
     }
