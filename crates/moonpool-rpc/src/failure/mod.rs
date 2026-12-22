@@ -11,8 +11,9 @@
 //!   and [`Available`](AddressState::Available) again as soon as a session
 //!   with it establishes. An address never contacted is available. Two
 //!   failures further apart than one full redial cycle belong to different
-//!   runs. A peer that closes an established session cleanly, with no call
-//!   on it and no watcher of its address, causes no failure.
+//!   runs. A peer that closes an established session, with no call on it and
+//!   no watcher of its address, causes no failure, also when a frame that
+//!   crosses the close turns it into a reset.
 //! - **Disconnect events.** Every end of a connection this runtime used to
 //!   call an address is stamped at once with a runtime-wide, monotonic
 //!   sequence, even while the address still

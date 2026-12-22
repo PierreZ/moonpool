@@ -1012,14 +1012,13 @@ async fn mixed_sharing_settings_never_lock_a_peer_out() {
     }
 }
 
-/// A raw session that sends a `Hello`, claims `listen`, and stays open.
-async fn claim(address: &str, listen: &str) -> tokio::net::TcpStream {
+/// The frame of a `Hello` that claims `listen`.
+fn hello(listen: Option<&str>) -> Vec<u8> {
     use moonpool_rpc::protocol::{
         MIN_PROTOCOL_VERSION, PROTOCOL_MAGIC, PROTOCOL_VERSION, WireMessage, encode_frame,
         encode_message,
     };
-    use tokio::io::AsyncWriteExt;
-    let hello = encode_frame(
+    encode_frame(
         &encode_message(&WireMessage::Hello {
             magic: PROTOCOL_MAGIC,
             min_version: MIN_PROTOCOL_VERSION,
@@ -1027,16 +1026,71 @@ async fn claim(address: &str, listen: &str) -> tokio::net::TcpStream {
             incarnation: moonpool_rpc::Incarnation::from_raw(77),
             features: 0,
             max_frame_bytes: 1024,
-            listen: listen.parse().ok(),
+            listen: listen.and_then(|listen| listen.parse().ok()),
         }),
         1024,
     )
-    .expect("frame");
+    .expect("frame")
+}
+
+/// A raw session that sends a `Hello`, claims `listen`, and stays open.
+async fn claim(address: &str, listen: &str) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
     let mut stream = tokio::net::TcpStream::connect(address)
         .await
         .expect("connect");
-    stream.write_all(&hello).await.expect("write");
+    stream.write_all(&hello(Some(listen))).await.expect("write");
     stream
+}
+
+/// A frame that crosses the close of the peer (a ping, say) turns that close
+/// into a reset. On an idle session it is no failure either: one connect
+/// failure long after it does not mark the address failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_close_that_crosses_a_frame_is_no_failure() {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let (client, client_driver) = client_with!(fast(), moonpool_rpc::Plaintext);
+    let echo = moonpool_rpc::ServiceRef::<Echo>::new(
+        moonpool_rpc::Endpoint::new(
+            address,
+            moonpool_rpc::Incarnation::from_raw(77),
+            moonpool_rpc::EndpointToken::from_parts(0, 0),
+        ),
+        AccessClass::Public,
+    )
+    .bind(&client);
+    let attempt = echo.attempt(&Ping { id: 1 }).expect("queued");
+    let (mut peer, _) = listener.accept().await.expect("accept");
+    peer.write_all(&hello(None)).await.expect("write");
+    assert!(
+        eventually(|| attempt.transmitted() == Some(true)).await,
+        "the request leaves on an established session"
+    );
+    // Nothing is in progress on the session any more, and the peer closes it
+    // with bytes that it never read: the client gets a reset.
+    attempt.cancel();
+    peer.readable().await.expect("the bytes of the client");
+    drop(peer);
+    drop(listener);
+    assert!(
+        eventually(|| client.stats().is_some_and(|stats| stats.connections == 0)).await,
+        "{:?}",
+        client.stats()
+    );
+    // Longer than the detection delay, with no traffic.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let refused = echo.try_get_reply(&Ping { id: 2 }).await;
+    assert!(
+        matches!(outcome(&refused), Some((ErrorReason::ConnectFailed(_), _))),
+        "{refused:?}"
+    );
+    let monitor = client.failure_monitor().expect("running");
+    assert_eq!(monitor.address_state(address), AddressState::Available);
+    client_driver.abort();
 }
 
 /// Before the handshake only a `Hello` is valid, so a first frame that

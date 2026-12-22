@@ -568,9 +568,11 @@ impl<P: RpcProviders> Shared<P> {
         let carried = state.pending.on_connection(connection.id());
         // A peer that ends an established session with nothing in progress
         // on it and nobody watching its address closed an idle session: not
-        // a failure. A crash of the peer in that state has no observer; the
-        // next dial reports it.
-        let clean_close = reason == CloseReason::PeerClosed
+        // a failure. A frame of this side that crosses the close (a ping)
+        // turns it into a reset, so a socket error counts as the same close.
+        // A crash of the peer in that state has no observer; the next dial
+        // reports it.
+        let clean_close = matches!(reason, CloseReason::PeerClosed | CloseReason::Io(_))
             && established
             && carried.is_empty()
             && address.is_none_or(|address| state.monitor.references(address) == 0);
