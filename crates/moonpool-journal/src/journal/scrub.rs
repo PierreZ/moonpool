@@ -234,23 +234,34 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         self.poisoned = false;
         let numbers: Vec<u64> = self.pairs.keys().copied().collect();
         for number in numbers {
-            let pair = &self.pairs[&number];
-            for (file, copy) in [(&pair.data, DATA_COPY), (&pair.hint, HINT_COPY)] {
+            for file in [&self.pairs[&number].data, &self.pairs[&number].hint] {
                 read_from_device(file).await?;
-                if header_copy(file, copy).await? != Some(pair.header) {
-                    let mut block = block_buf(BLOCK);
-                    pair.header.encode(copy, block.as_mut_slice());
-                    if self.config.declares_unnamed() {
-                        pair::declare_header(&self.dir, number);
-                    }
-                    self.poisoned = true;
-                    write_blocks_durable(file, 0, block).await?;
-                    self.poisoned = false;
-                    out.headers_repaired += 1;
-                }
             }
+            out.headers_repaired += self.repair_headers(number).await?;
         }
         Ok(())
+    }
+
+    /// Rewrite each file header copy of pair `number` that is not the header
+    /// the pair holds, and return how many were. The files were read through
+    /// to the device before.
+    pub(super) async fn repair_headers(&mut self, number: u64) -> std::io::Result<u32> {
+        let mut repaired = 0;
+        let pair = &self.pairs[&number];
+        for (file, copy) in [(&pair.data, DATA_COPY), (&pair.hint, HINT_COPY)] {
+            if header_copy(file, copy).await? != Some(pair.header) {
+                let mut block = block_buf(BLOCK);
+                pair.header.encode(copy, block.as_mut_slice());
+                if self.config.declares_unnamed() {
+                    pair::declare_header(&self.dir, number);
+                }
+                self.poisoned = true;
+                write_blocks_durable(file, 0, block).await?;
+                self.poisoned = false;
+                repaired += 1;
+            }
+        }
+        Ok(repaired)
     }
 
     /// The first batch of pair `number`, where it starts.
