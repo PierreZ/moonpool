@@ -827,6 +827,16 @@ impl ShardBook {
             .collect()
     }
 
+    /// The guard that a `Dynamic` group holds on `ip`, while no declaration
+    /// named it.
+    pub(crate) fn guard_of(&self, ip: IpAddr) -> Option<String> {
+        self.lock()
+            .guards
+            .iter()
+            .find(|(_, ips)| ips.contains(&ip))
+            .map(|(group, _)| guard_name(group))
+    }
+
     /// Use `world` to read the disks when a view asks for a fresh answer.
     pub(crate) fn set_world(&self, world: WeakSimWorld) {
         self.lock().world = Some(world);

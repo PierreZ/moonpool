@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, net::IpAddr};
 
 use super::records::Hypothesis;
-use super::state::Name;
+use super::state::{LostEntry, Name};
 
 use super::FileId;
 use super::engine::{StorageEngine, parent_directory};
@@ -207,7 +207,19 @@ impl StorageEngine {
                 String,
                 std::collections::BTreeSet<std::sync::Arc<str>>,
             > = std::collections::BTreeMap::new();
+            // Its claims come back with it.
+            let mut claimed: std::collections::BTreeMap<
+                String,
+                std::collections::BTreeSet<std::sync::Arc<str>>,
+            > = std::collections::BTreeMap::new();
             for name in &unit {
+                if let NamespaceEntry::File(_) = self.namespace_entry(name, true) {
+                    let [shards, families] = self.state.claims_of(ip, &name.1);
+                    claimed
+                        .entry(super::records::directory_of(&name.1).to_string())
+                        .or_default()
+                        .extend(self.state.expand_families(ip, shards, &families));
+                }
                 if let NamespaceEntry::File(file_id) = self.namespace_entry(name, true)
                     && let Some(file) = self.state.files.get(&file_id)
                 {
@@ -227,6 +239,7 @@ impl StorageEngine {
                     .collect(),
                 lost: unit.iter().map(|name| name.1.clone()).collect(),
                 lost_keyed,
+                claimed,
                 ..Hypothesis::default()
             };
             if !self.state.fault_allowed(ip, &lost, true) {
@@ -313,12 +326,29 @@ impl StorageEngine {
             NamespaceEntry::Missing => {
                 if published {
                     // The shards its keys named: their copies lost it.
-                    let shards = gone
+                    let mut shards = gone
                         .and_then(|file_id| self.state.files.get(&file_id))
                         .map_or_else(std::collections::BTreeSet::new, |file| {
                             self.state.records.shards_keyed_in(&file.image)
                         });
-                    self.state.lost_entries.insert(name, shards);
+                    // Its claims name its store too, though the file that
+                    // showed them is gone.
+                    let [owners, families] = self.state.claims_of(name.0, &name.1);
+                    if !shards.is_empty() {
+                        let claimed = self
+                            .state
+                            .expand_families(name.0, owners.clone(), &families);
+                        shards.extend(claimed);
+                    }
+                    self.state.lost_entries.insert(
+                        name,
+                        LostEntry {
+                            shards,
+                            owners,
+                            families,
+                            files: None,
+                        },
+                    );
                 }
             }
         }

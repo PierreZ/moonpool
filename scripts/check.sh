@@ -43,6 +43,7 @@ dev() { nix develop --command "$@"; }
 
 run "cargo fmt" dev cargo fmt --all -- --check
 run "cargo clippy" dev cargo clippy -- --deny warnings
+run "cargo clippy, the tests of moonpool-sim" dev cargo clippy -p moonpool-sim --no-default-features --all-targets -- --deny warnings
 run "unit tests" dev cargo nextest run --lib --bins
 
 echo

@@ -140,6 +140,13 @@ pub(crate) struct RecordView {
     pub(crate) unreadable: BTreeSet<Arc<str>>,
 }
 
+impl RecordView {
+    /// Whether the disk shows no damage and no loss at all.
+    pub(crate) fn is_clean(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// The shards a declaration counts for: its own, or, for a record with no
 /// shard (an empty name), each shard claimed for the files of its store
 /// (`record::claim`, `record::claim_family`): a store that is one copy of
@@ -217,6 +224,27 @@ impl RecordBook {
             .keys()
             .runs()
             .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
+            .map(|declaration| Arc::clone(&declaration.shard))
+            .collect()
+    }
+
+    /// The shards of the declarations that `keys` name.
+    fn shards_of(&self, keys: &[(Range<u64>, Key)]) -> BTreeSet<Arc<str>> {
+        keys.iter()
+            .filter_map(|(_, key)| self.declarations.get(&split_key(*key).0))
+            .filter(|declaration| !declaration.abandoned)
+            .map(|declaration| Arc::clone(&declaration.shard))
+            .collect()
+    }
+
+    /// [`shards_keyed_in`](Self::shards_keyed_in) without the abandoned
+    /// declarations: their keys count as no key (rule 6).
+    pub(crate) fn shards_alive_in(&self, image: &FileImage) -> BTreeSet<Arc<str>> {
+        image
+            .keys()
+            .runs()
+            .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
+            .filter(|declaration| !declaration.abandoned)
             .map(|declaration| Arc::clone(&declaration.shard))
             .collect()
     }
@@ -706,6 +734,16 @@ impl RecordBook {
             view.whole.extend(shards.iter().cloned());
             view.ruined.extend(shards.iter().cloned());
         }
+        for (directory, owners) in &fault.lost_owned {
+            view.whole.extend(owners.iter().cloned());
+            view.whole.extend(
+                [keyed_dirs.get(directory), fault.claimed.get(directory)]
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .cloned(),
+            );
+        }
         self.copy_damage(&seen, fault, &mut view);
         view
     }
@@ -1002,7 +1040,7 @@ impl super::state::StorageState {
                     .get(file_id)
                     .map(|file| (path.as_str(), &file.image))
             });
-        let mut claimed: BTreeMap<String, BTreeSet<Arc<str>>> = BTreeMap::new();
+        let mut claimed = fault.claimed.clone();
         for (path, shard) in self.claimed_files(ip) {
             claimed
                 .entry(directory_of(path).to_string())
@@ -1052,8 +1090,13 @@ pub(crate) struct Hypothesis {
     /// directory entry there: their keys went with the file, but those
     /// copies lost it.
     pub(crate) lost_keyed: BTreeMap<String, BTreeSet<Arc<str>>>,
+    /// For each directory, the owners of the entries that a crash lost
+    /// there: an entry costs them, and never every shard on the machine,
+    /// also when no file there shows a key or a claim any more.
+    pub(crate) lost_owned: BTreeMap<String, BTreeSet<Arc<str>>>,
     /// For each directory, the shards that a file present there claims
-    /// (`record::claim`): the directory belongs to those shards even while
+    /// (`record::claim`), or a file that the fault brings back there: the
+    /// directory belongs to those shards even while
     /// it holds no record, so damage with no key there costs them, never
     /// every shard on the machine (rule 2).
     pub(crate) claimed: BTreeMap<String, BTreeSet<Arc<str>>>,
@@ -1318,6 +1361,7 @@ impl StorageEngine {
             .entry(normalize_path(path))
             .or_default()
             .insert(Arc::from(shard));
+        self.state.note_owners_from(owner, &normalize_path(path));
     }
 
     /// Keep a [`claim_family`](moonpool_buggify::record::claim_family) of
@@ -1331,6 +1375,7 @@ impl StorageEngine {
             .entry(normalize_path(path))
             .or_default()
             .insert(Arc::from(prefix));
+        self.state.note_owners_from(owner, &normalize_path(path));
     }
 
     /// Keep a `record!` call of a task of `owner`.
@@ -1437,6 +1482,18 @@ impl StorageEngine {
             return;
         }
         self.state.records.landed(keys);
+        if !self.state.lost_entries.is_empty()
+            && let Some(file) = self.state.files.get(&file_id)
+            && self
+                .state
+                .path_to_file
+                .get(&(file.owner_ip, file.path.clone()))
+                == Some(&file_id)
+        {
+            let owners = self.state.records.shards_of(keys);
+            let (ip, path) = (file.owner_ip, file.path.clone());
+            self.state.add_owners(ip, &path, &owners, &BTreeSet::new());
+        }
         if self.state.records.wants_sweep() {
             let images = self.state.files.values().map(|file| &file.image);
             self.state.records.sweep(images);

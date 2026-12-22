@@ -302,6 +302,7 @@ impl StorageEngine {
             // also once the code deletes it.
             self.state.lost_entries.remove(&name);
             self.state.path_to_file.insert(name, file_id);
+            self.state.note_owners_from(owner_ip, &path);
             file_id
         };
 
@@ -517,7 +518,8 @@ impl StorageEngine {
             file.path = to;
         }
         self.state.lost_entries.remove(&to_name);
-        self.state.path_to_file.insert(to_name, file_id);
+        self.state.path_to_file.insert(to_name.clone(), file_id);
+        self.state.note_owners_from(owner_ip, &to_name.1);
         Ok(StorageActions::default())
     }
 
@@ -948,6 +950,7 @@ impl StorageEngine {
                 .filter(|(_, entry)| parent_directory(entry) == directory)
                 .cloned(),
         );
+        self.state.forget_deleted_store(owner_ip, &directory);
         (Ok(()), actions)
     }
 
@@ -1958,6 +1961,7 @@ impl StorageEngine {
             .collect();
         let torn = self.state.records.torn(images);
         self.state.records.abandon(torn);
+        self.state.note_owners_of_lost_entries(ip);
 
         let mut actions = StorageActions::default();
         self.end_in_flight_io(ip, &file_ids, close_files, &mut actions);
