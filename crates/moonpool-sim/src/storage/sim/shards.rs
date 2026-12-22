@@ -106,9 +106,15 @@ impl StorageState {
             .path_to_file
             .range((ip, String::new())..)
             .take_while(|((owner, _), _)| *owner == ip)
+            .filter(|((_, path), _)| !self.is_given_up(ip, path))
             .filter_map(|(_, file_id)| self.files.get(file_id))
             .flat_map(|file| self.records.shards_keyed_in(&file.image))
-            .chain(self.claimed_on(ip))
+            .chain(
+                self.claimed_files(ip)
+                    .into_iter()
+                    .filter(|(path, _)| !self.is_given_up(ip, path))
+                    .map(|(_, shard)| shard),
+            )
             .map(|shard| shard.to_string())
             .filter(|shard| machine.contains(shard))
             .collect();
@@ -146,6 +152,22 @@ impl StorageState {
             marks.records.entry(shard).or_default().dirty = ids;
         }
         marks
+    }
+
+    /// Whether the code of `ip` gave up the store that `path` is a file of
+    /// (`record::give_up`).
+    fn is_given_up(&self, ip: IpAddr, path: &str) -> bool {
+        self.given_up.get(&ip).is_some_and(|directories| {
+            directories.contains(directory_of(&crate::storage::faults::normalize_path(path)))
+        })
+    }
+
+    /// The code of `ip` puts a file of a store at `path`: a store it gave
+    /// up there is one again.
+    pub(crate) fn holds_store_again(&mut self, ip: IpAddr, path: &str) {
+        if let Some(directories) = self.given_up.get_mut(&ip) {
+            directories.remove(directory_of(&crate::storage::faults::normalize_path(path)));
+        }
     }
 
     /// The disk of `ip` as it is: the files that lost their directory entry
@@ -2966,6 +2988,46 @@ mod tests {
         sim.refresh_shard_copies(None);
         only_s_pays(&book);
         assert!(!book.knows_damaged(ip(A), "s"), "the store is gone");
+    }
+
+    /// The code gives up a damaged store and deletes its files; a crash cuts
+    /// that after the damaged one. The rest shows no damage and still has a
+    /// claimed file, and the copy stays lost: until the code puts a store
+    /// there again, by a claim or by a record. A give-up of another
+    /// directory changes nothing.
+    #[test]
+    fn a_store_given_up_is_lost_while_a_part_of_it_is_left() {
+        for (given_up, claims_again) in [(true, true), (true, false), (false, true)] {
+            let (mut sim, book) = world();
+            write_on_a(
+                &mut sim,
+                &[("d/a", Said::Nothing), ("d/meta", Said::Claim)],
+                true,
+            );
+            sim.corrupt_process_file_bytes(ip(A), "d/a", 0..512)
+                .expect("corrupt");
+            sim.refresh_shard_copies(None);
+            assert!(book.lost("s").contains(&ip(A)), "the damage costs the copy");
+            owned(&mut sim, A, async move {
+                moonpool_buggify::record::give_up(if given_up { "./d" } else { "e" });
+            });
+            delete_on_a(&mut sim, "d/a", true);
+            crash_a(&mut sim, &book);
+            assert_eq!(
+                book.lost("s").contains(&ip(A)),
+                given_up,
+                "a part of a store is a copy only while the code did not give it up"
+            );
+            if claims_again {
+                owned(&mut sim, A, async {
+                    moonpool_buggify::record::claim("s", "d/meta");
+                });
+            } else {
+                write_on_a(&mut sim, &[("d/b", Said::Record(2))], true);
+            }
+            sim.refresh_shard_copies(None);
+            assert!(!book.lost("s").contains(&ip(A)), "A holds a store again");
+        }
     }
 
     /// A file with no key that stays in the directory does not move the

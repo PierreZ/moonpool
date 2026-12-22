@@ -673,6 +673,43 @@ async fn delete_pair<P: LocalStorageProvider>(
     Ok(())
 }
 
+/// Delete the journal in `dir`, durably, with every other file there: the
+/// caller gives this copy up, because an open refused it
+/// ([`OpenError::is_evidence`]) or because it starts from nothing.
+///
+/// A crash can cut the deletion at any point, and what is left never opens
+/// as a journal: the meta file goes first, and the other files only once
+/// that is durable. Until then [`Journal::open`] answers as before the
+/// call; after it, [`OpenError::MetaLost`] while a file pair is left, then
+/// `Ok(None)`. On [`OpenError::MetaLost`], call this again. A file pair that
+/// went first could take acknowledged batches with it, and the next open
+/// would not always know.
+///
+/// It says [`give_up`](moonpool_buggify::record::give_up) for the directory
+/// first, so a simulator counts the copy as lost from the first delete on.
+/// No journal may be open in `dir`. A directory that does not exist is no
+/// error.
+///
+/// # Errors
+/// The provider failed: call it again.
+pub async fn destroy<P: LocalStorageProvider>(provider: &P, dir: &str) -> std::io::Result<()> {
+    if !provider.exists(dir).await? {
+        return Ok(());
+    }
+    moonpool_buggify::record::give_up(dir);
+    let meta = format!("{dir}/{META_NAME}");
+    if provider.exists(&meta).await? {
+        provider.delete(&meta).await?;
+    }
+    // Also when no meta file is there: an earlier call can have deleted it
+    // with no sync, and a power loss would bring it back.
+    provider.sync_dir(dir).await?;
+    for name in provider.list_dir(dir).await? {
+        provider.delete(&format!("{dir}/{name}")).await?;
+    }
+    provider.sync_dir(dir).await
+}
+
 /// Delete the pairs of `listed` below `first`, the metainfo's first held
 /// pair: they held nothing live when it was written, and a deletion left
 /// them. Returns the pairs kept and how many were deleted.

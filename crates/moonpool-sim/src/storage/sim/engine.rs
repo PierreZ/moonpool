@@ -2093,6 +2093,7 @@ impl StorageEngine {
         self.state.records.crashed(ip);
         self.state.claims.remove(&ip);
         self.state.families.remove(&ip);
+        self.state.given_up.remove(&ip);
         self.state.disk_episodes.remove(&ip);
         self.state.busy_until.remove(&ip);
         self.state.queued.retain(|_, queued| queued.owner_ip != ip);

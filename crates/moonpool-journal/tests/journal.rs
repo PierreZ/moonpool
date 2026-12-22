@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_journal::{
     Batch, COPY_FLIP, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, Merge,
-    OpenError, ReadError, Recovery, Scrub, ScrubError, State,
+    OpenError, ReadError, Recovery, Scrub, ScrubError, State, destroy,
 };
 use moonpool_sim::{
     DiskCapacity, SimStorageProvider, SimWorld, StorageConfiguration, WritebackErrorReporting,
@@ -1606,6 +1606,79 @@ fn a_merge_stops_at_a_damaged_entry_and_goes_on_once_it_is_written_again() {
         assert!(!journal.pairs().contains(&1));
         let (_, bytes) = read(&mut sim, journal, 2).await;
         assert_eq!(bytes.expect("intact"), payload(2, 1, 100));
+    });
+}
+
+/// Keeps whether the code gave its store up.
+struct GivenUp(std::rc::Rc<std::cell::Cell<bool>>);
+
+impl moonpool_buggify::record::Sink for GivenUp {
+    fn declare(&self, _: moonpool_buggify::record::Record) {}
+
+    fn give_up(&self, directory: &str) {
+        assert_eq!(directory, DIR);
+        self.0.set(true);
+    }
+}
+
+/// A crash cuts the deletion of a journal at each step. What is left opens
+/// as the whole journal or not at all, never as a journal with fewer
+/// batches, and the code gave the store up before its first file went.
+/// Calling again finishes the deletion.
+#[test]
+fn a_crash_in_a_destroy_never_leaves_a_shorter_journal() {
+    runtime().block_on(async {
+        let (mut whole, mut cut, mut gone) = (0, 0, 0);
+        for budget in 0..60 {
+            let mut sim = sim(budget);
+            let journal = five(&mut sim).await;
+            drop(journal);
+            let (journal, _) = reopen(&mut sim).await.expect("reopen");
+            drop(journal);
+            let before = names(&mut sim).await;
+            let given_up = std::rc::Rc::new(std::cell::Cell::new(false));
+            moonpool_buggify::record::set_sink(Box::new(GivenUp(given_up.clone())));
+
+            let provider = sim.storage_provider(ip());
+            let handle = tokio::spawn(async move {
+                destroy(&provider, DIR).await.expect("destroy");
+            });
+            cut_after(&mut sim, handle, budget).await;
+            sim.simulate_crash_for_process(ip(), true);
+
+            assert!(
+                given_up.get() || names(&mut sim).await == before,
+                "budget {budget}: a file went before the store was given up"
+            );
+            match reopen_raw(&mut sim).await {
+                Ok(Some((mut journal, _))) => {
+                    whole += 1;
+                    for position in 1..=5 {
+                        let (back, bytes) = read(&mut sim, journal, position).await;
+                        journal = back;
+                        assert_eq!(
+                            bytes.expect("live"),
+                            payload(position, 1, 100),
+                            "budget {budget}"
+                        );
+                    }
+                }
+                Ok(None) => gone += 1,
+                Err(OpenError::MetaLost) => cut += 1,
+                Err(error) => panic!("budget {budget}: {error}"),
+            }
+            run(&mut sim, |provider| async move {
+                destroy(&provider, DIR).await.expect("destroy again");
+            })
+            .await;
+            assert!(names(&mut sim).await.is_empty(), "budget {budget}");
+            assert!(matches!(reopen_raw(&mut sim).await, Ok(None)));
+        }
+        moonpool_buggify::record::clear_sink();
+        assert!(
+            whole > 0 && cut > 0 && gone > 0,
+            "the cuts miss a stage: {whole} whole, {cut} cut, {gone} gone"
+        );
     });
 }
 
