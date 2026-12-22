@@ -201,9 +201,10 @@ remembered, so the next call to that reference fails without a round trip.
 Every `on_*` wait (`on_disconnect`, `on_failed`, `on_available`,
 `on_failed_for`) registers before it checks, on a versioned latch, so a
 change between the check and the wait still wakes it. While an
-`on_failed_for` wait lives, the runtime dials a failing address that has no
-connection (`RpcStats::probes`), so the verdict follows the peer when it
-comes back. A probe that finds no free connection slot waits for the next
+`on_failed_for` or `on_available` wait lives, the runtime dials a failing
+address that has no connection (`RpcStats::probes`), so the verdict follows
+the peer when it comes back. Its connection also stays open past the idle
+timeout, so its pings find a peer that dies in silence. A probe that finds no free connection slot waits for the next
 connection to end (`probes_deferred`).
 
 ## Bootstrap Names

@@ -401,14 +401,22 @@ impl<P: RpcProviders> Shared<P> {
     }
 
     /// Close `connection` if it has been idle long enough at this instant.
+    /// The selected connection to a watched address stays: its pings are
+    /// how the watcher learns that the peer died (`FoundationDB` closes an
+    /// idle peer only without peer references).
     pub(super) fn close_if_idle(&self, connection: &Connection) -> bool {
         let now = self.now();
         let state = self.lock();
-        let selected = connection.peer_address().is_some();
+        let peer = connection.peer_address();
+        let selected = peer.is_some();
         if selected && state.pending.rides(connection.id()) {
             return false;
         }
-        let idle = if connection.is_draining() {
+        let draining = connection.is_draining();
+        if !draining && peer.is_some_and(|address| state.monitor.references(address) > 0) {
+            return false;
+        }
+        let idle = if draining {
             std::time::Duration::ZERO
         } else if selected {
             self.config.peer.idle_timeout

@@ -798,6 +798,87 @@ async fn a_clean_close_is_no_failure_and_watchers_probe() {
     client_driver.abort();
 }
 
+/// A session with a watcher of its peer outlives the idle timeout, so the
+/// watcher learns that the peer died in silence. Without the watcher the
+/// same session closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watched_session_stays_open_and_finds_a_dead_peer() {
+    let (server, server_driver) = listen(fast()).await;
+    let (service, stream) = server
+        .register::<Echo>(AccessClass::Public)
+        .expect("register");
+    let _handler = serve_echo(stream);
+    let mut config = fast();
+    config.peer.idle_timeout = Duration::from_millis(150);
+    let (client, client_driver) = client_with!(config, moonpool_rpc::Plaintext);
+    let monitor = client.failure_monitor().expect("running");
+    let sustained = Duration::from_millis(200);
+    let watch = monitor.on_failed_for(service.endpoint(), sustained, 0.0);
+    service
+        .bind(&client)
+        .try_get_reply(&Ping { id: 1 })
+        .await
+        .expect("a call");
+    // Idle for many times the idle timeout.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let stats = client.stats().expect("running");
+    assert_eq!((stats.connections, stats.idle_closes), (1, 0));
+
+    server_driver.abort();
+    let _ = server_driver.await;
+    drop(server);
+    tokio::time::timeout(Duration::from_secs(5), watch)
+        .await
+        .expect("the watcher learns of the death")
+        .expect("runtime alive");
+    client_driver.abort();
+}
+
+/// A caller that waits for a failed address to come back gets its answer
+/// with no call to that address: the wait probes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wait_for_an_available_address_sees_the_peer_come_back() {
+    let (server, server_driver) = listen(fast()).await;
+    let (service, _stream) = server
+        .register::<Echo>(AccessClass::Public)
+        .expect("register");
+    let address = service.endpoint().address();
+    server_driver.abort();
+    let _ = server_driver.await;
+    drop(server);
+    let (client, client_driver) = client_with!(fast(), moonpool_rpc::Plaintext);
+    let monitor = client.failure_monitor().expect("running");
+    let echo = service.bind(&client);
+    assert!(echo.try_get_reply(&Ping { id: 1 }).await.is_err());
+    monitor
+        .on_failed_for(service.endpoint(), Duration::ZERO, 0.0)
+        .await
+        .expect("runtime alive");
+    assert!(
+        eventually(|| client.stats().is_some_and(|stats| stats.connections == 0)).await,
+        "{:?}",
+        client.stats()
+    );
+
+    // The first dials find nobody: the wait must go on dialing.
+    let wait = tokio::spawn(monitor.on_available(address));
+    let dials = client.stats().expect("running").dials;
+    assert!(
+        eventually(|| client.stats().is_some_and(|stats| stats.dials > dials + 2)).await,
+        "{:?}",
+        client.stats()
+    );
+    let (back, back_driver) = relisten(address, fast()).await;
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("the wait sees the peer")
+        .expect("no panic")
+        .expect("runtime alive");
+    drop(back);
+    back_driver.abort();
+    client_driver.abort();
+}
+
 /// A probe that finds no free connection slot waits for one: the end of
 /// the next connection starts it, so the watcher still gets its verdict
 /// (#477).
