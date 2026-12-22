@@ -76,5 +76,5 @@ Three registrations or CI never runs it: the module + `[[bin]]` in
 `crates/moonpool-sim-examples/src/bin/sim/`, `SIM_BINARIES` in
 `crates/xtask/src/main.rs` (crate name with underscores for sancov), and the
 `sim` matrix in `.github/workflows/rust.yml` (its `binaries`). An example's `main` is the
-reference shape consumers copy: `init_sim_tracing`, factories, chaos,
-`report.eprint()`, exit 1 when `seeds_failing` is non-empty.
+reference shape consumers copy: `campaign::main` with one `Run` per campaign,
+factories, chaos, and what each run must reach.

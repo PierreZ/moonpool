@@ -11,18 +11,16 @@
 //! helix turn, never find a position damaged on two nodes at once, and heal
 //! every node after the faults stop.
 //!
-//! `HELIX_SIM_SEEDS` sets another seed count (the nightly workflow raises
-//! it). `HELIX_SIM_SEED` replays one seed.
+//! The nightly workflow gives it more seeds.
 
+use std::process::ExitCode;
+
+use moonpool_sim::campaign::{self, Run};
 use moonpool_sim::{
     Attrition, AttritionScope, Chaos, ChaosMode, GrayFailure, GroupFaults, Outage, Pause,
-    SimulationBuilder, StorageFault, StorageFaultMask, campaign,
+    SimulationBuilder, SimulationReport, StorageFault, StorageFaultMask,
 };
 use moonpool_sim_examples::helix::{CHAOS, HelixNode, HelixStrike, HelixWorkload};
-use moonpool_sim_examples::support::{
-    env, finish_or_exit_on_divergence, finish_or_exit_on_failure, finish_or_exit_unless_reached,
-    seed_count,
-};
 
 /// The least share of seeds, in percent, that must reach the helix.
 /// Measured: 37% of 200 seeds (2026-12-14, a strike every 5 to 50 ms). On
@@ -30,7 +28,7 @@ use moonpool_sim_examples::support::{
 /// 500,000 runs.
 const FLOOR_PERCENT: u64 = 15;
 
-/// What the run must reach, unless it replays one seed.
+/// What the run must reach.
 const MUST_REACH: [&str; 4] = [
     "helical damage: a damaged record on every node, half damaged",
     "helix turns: a repaired record is damaged on another node",
@@ -91,34 +89,10 @@ fn simulation(seeds: usize) -> SimulationBuilder {
         .set_iterations(seeds)
 }
 
-fn main() {
-    moonpool_sim::init_sim_tracing(tracing::Level::WARN);
-    let seeds = seed_count("HELIX_SIM_SEEDS", 100);
-    let seed = env::<u64>("HELIX_SIM_SEED");
-    let report = campaign::run(campaign::cores(), || match seed {
-        Some(seed) => simulation(1).set_debug_seeds(vec![seed]),
-        None => simulation(seeds),
-    })
-    .expect("simulation configuration is valid");
-    finish_or_exit_on_failure(&report);
-    if seed.is_some() {
-        return;
-    }
-    // A few seeds run twice: each draw of the second run must match the
-    // first, over the fault engine, the shard book and `record!`.
-    let canary = seed_count("HELIX_SIM_CANARY_SEEDS", 8);
-    eprintln!("=== determinism canary ===");
-    finish_or_exit_on_divergence(
-        &campaign::run(campaign::cores(), || simulation(canary).check_determinism())
-            .expect("simulation configuration is valid"),
-    );
-    for msg in MUST_REACH {
-        finish_or_exit_unless_reached(&report, msg);
-    }
+/// Fail when too few seeds reached the helix.
+fn above_the_floor(report: &SimulationReport) -> Result<(), String> {
     let (reached, missed) = report
-        .assertion_details
-        .iter()
-        .find(|detail| detail.msg == REACHED)
+        .site(REACHED)
         .map_or((0, 0), |detail| (detail.pass_count, detail.fail_count));
     let share = reached * 100 / (reached + missed).max(1);
     eprintln!(
@@ -126,7 +100,17 @@ fn main() {
         reached + missed
     );
     if share < FLOOR_PERCENT {
-        eprintln!("ERROR: the helix was reached on {share}% of the seeds, under {FLOOR_PERCENT}%");
-        std::process::exit(1);
+        return Err(format!(
+            "the helix was reached on {share}% of the seeds, under {FLOOR_PERCENT}%"
+        ));
     }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    campaign::main([Run::new("helix", || simulation(100))
+        .must_reach(MUST_REACH)
+        .check(above_the_floor)
+        // Over the fault engine, the shard book and `record!`.
+        .canary(8)])
 }

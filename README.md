@@ -158,6 +158,9 @@ and under the simulator in its own `#[test]`.
   coverage).
 - `campaign::run` gives the seeds of a campaign to every core and returns one
   report, the same as on one thread.
+- `campaign::main` is the `main` of a simulation binary: flags for the run, the
+  seed, the seed count, the threads and the determinism canary, a JSON report,
+  and the command that replays each failing seed.
 - `check_determinism` runs each seed twice and fails it when the draw
   sequences differ.
 - `SimulationReport` with failing seeds, assertion and coverage violations,

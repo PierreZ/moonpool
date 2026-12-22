@@ -5,22 +5,15 @@
 //! swarm network chaos with bit flips. Every seed runs twice under the RNG
 //! canary.
 
-use std::process;
+use std::process::ExitCode;
 
 use moonpool_rpc_sim::tls::tls_campaign;
+use moonpool_sim::campaign::{self, Run};
 
-fn main() {
-    moonpool_sim::init_sim_tracing(tracing::Level::WARN);
-
-    let report = tls_campaign()
-        .check_determinism()
-        .until_coverage_stable(10, 1000)
-        .run()
-        .expect("simulation configuration is valid");
-
-    report.eprint();
-
-    // Fails on a failing seed, a violation, a coverage gap and an
-    // unsaturated sweep.
-    process::exit(report.exit_code());
+fn main() -> ExitCode {
+    campaign::main([Run::new("tls", || {
+        tls_campaign()
+            .check_determinism()
+            .until_coverage_stable(10, 1000)
+    })])
 }

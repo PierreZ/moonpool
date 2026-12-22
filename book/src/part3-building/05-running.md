@@ -24,28 +24,58 @@ cargo xtask sim run maze        # binaries whose name matches
 cargo xtask sim run-all         # all of them
 ```
 
-Seeds and iteration counts are builder calls, not CLI flags. A binary's `main` is short:
+A binary's `main` gives its campaigns to `campaign::main`:
 
 ```rust
-fn main() {
-    moonpool_sim::init_sim_tracing(tracing::Level::WARN);
+use std::process::ExitCode;
+use moonpool_sim::campaign::{self, Run};
 
-    let report = SimulationBuilder::new()
-        .processes(3, || Box::new(KvServer))
-        .workload(KvWorkload::new(200))
-        .enable_chaos([Chaos::Network(ChaosMode::Swarm)])
-        .set_iterations(100)
-        .run()
-        .expect("simulation configuration is valid");
-
-    report.eprint();
-    if report.is_failure() {
-        std::process::exit(1);
-    }
+fn main() -> ExitCode {
+    campaign::main([Run::new("kv", || {
+        SimulationBuilder::new()
+            .processes(3, || Box::new(KvServer))
+            .workload_factory(|| Box::new(KvWorkload::new(200)))
+            .enable_chaos([Chaos::Network(ChaosMode::Swarm)])
+            .set_iterations(100)
+    })
+    .must_reach(["kv: set failed under chaos"])
+    .canary(8)])
 }
 ```
 
-`init_sim_tracing` installs a stdout `tracing_subscriber::fmt` at the given level. There is no `RUST_LOG` plumbing. `expect` is right here: an `Err` from `run()` is a configuration mistake, not a test result. [Running Simulation Binaries with xtask](../appendix/08-xtask.md) covers registering a new binary.
+A `Run` is one campaign: a name, a closure that builds the simulation, and what the campaign must show. A binary can hold several.
+
+- `.must_reach(messages)` fails the run when one of these assertions was never reached. Use it for an assertion that the simulator or a library owns, because one that nobody reached is absent from the report.
+- `.check(|report| ..)` adds a judge of the whole report, such as a floor on the share of seeds that reach a state.
+- `.verdict(|report| ..)` replaces the default judge, `report.exit_code()`. It is for a campaign that must find a planted bug.
+- `.canary(n)` runs `n` seeds twice after the campaign ([Checking Determinism](#checking-determinism)).
+
+Every run is run and judged, also after a red one. `campaign::main` installs a stdout log at the `WARN` level, unless the binary installed a `tracing` subscriber first (`init_sim_tracing(Level::DEBUG)`). There is no `RUST_LOG` plumbing. [Running Simulation Binaries with xtask](../appendix/08-xtask.md) covers registering a new binary.
+
+### The Flags of a Simulation Binary
+
+The builder gives the defaults, and the command line changes them:
+
+| Flag | Effect |
+|------|--------|
+| `--run <name>` | Run this one alone. May be repeated. An unknown name is refused. |
+| `--seed <seed>` | Replay this seed. May be repeated. Its coverage is not judged. |
+| `--seeds <count>` | The seeds of each run. |
+| `--base-seed <seed>` | The seed that the seeds derive from. |
+| `--jobs <count>` | The threads. By default one per core, and one for a campaign that needs one thread. |
+| `--canary <count>` | The seeds that run twice after each run, 0 for none. With `--seed`, 1 runs the replayed seeds twice. |
+| `--budget <seconds>` | Stop each run after this long. |
+| `--report-json <path>` | Write the verdict of each run to this file. |
+
+With xtask, the flags come after `--`: `cargo xtask sim run journal -- --run honest --seeds 5000`.
+
+For each failing seed, the binary prints the command that replays it:
+
+```text
+ERROR: kv: 1 seeds failed, 1 assertion violations, 0 dropped assertion allocations
+  Replay: cargo run -p my-crate --bin sim-kv -- --run kv --seed 7891
+ERROR: 1 of 2 campaigns failed: kv
+```
 
 ## Seeds on Every Core
 
@@ -154,7 +184,7 @@ A family that never struck is not a failure: a low rate and a short run can miss
 
 How long should a campaign run? Any fixed count is wrong: too small misses bugs, too large burns time. The right answer is to **stop on a signal, not a count**.
 
-**`UntilCoverageStable { plateau_seeds, max_iterations }`** is the default. It stops when every observed sometimes, numeric-sometimes and reachable assertion has fired **and** coverage has not grown for `plateau_seeds` consecutive seeds. Under `cargo xtask sim run` the binary is sancov-instrumented, so the signal is **real code coverage**, the count of distinct edges exercised. Under `cargo nextest run` there is no instrumentation and it falls back to **assertion coverage**, the set of coverage messages that fired. The **Saturated** section names which signal it used. A campaign with no coverage assertion stops on the plateau alone and logs a warning. `max_iterations` is a safety cap: hitting it sets `report.convergence_timeout = true` and prints **Saturation FAILED**, so CI can fail loudly instead of treating "we ran out of seeds" as success. A simulation binary ends with `std::process::exit(report.exit_code())`: the code is 1 on a failing seed, a violation, a coverage gap or an unsaturated sweep. No fork happens unless `enable_exploration` is set.
+**`UntilCoverageStable { plateau_seeds, max_iterations }`** is the default. It stops when every observed sometimes, numeric-sometimes and reachable assertion has fired **and** coverage has not grown for `plateau_seeds` consecutive seeds. Under `cargo xtask sim run` the binary is sancov-instrumented, so the signal is **real code coverage**, the count of distinct edges exercised. Under `cargo nextest run` there is no instrumentation and it falls back to **assertion coverage**, the set of coverage messages that fired. The **Saturated** section names which signal it used. A campaign with no coverage assertion stops on the plateau alone and logs a warning. `max_iterations` is a safety cap: hitting it sets `report.convergence_timeout = true` and prints **Saturation FAILED**, so CI can fail loudly instead of treating "we ran out of seeds" as success. `report.exit_code()` is 1 on a failing seed, a violation, a coverage gap or an unsaturated sweep. No fork happens unless `enable_exploration` is set.
 
 **`FixedCount(n)`** runs exactly `n` seeds. Use it to replay, and when a budget must be predictable.
 
@@ -177,16 +207,9 @@ The same rule applies to a workload task that panics or is cancelled before it r
 
 ## Exit Codes
 
-A binary exits 0 on success and 1 on failure. Use `exit_code()`:
+`campaign::main` returns 0 when every run passed, 1 when one did not, and 2 for a wrong command line or a refused configuration.
 
-```rust
-report.eprint();
-// 1 on a failing seed, a violation, a dropped assertion slot,
-// a coverage gap or an unsaturated sweep.
-std::process::exit(report.exit_code());
-```
-
-Gating on `seeds_failing` alone lets a run with partial assertion accounting pass, and a sweep that ran out of seeds before saturation. The examples' `finish_or_exit_on_failure` helper in `crates/moonpool-sim-examples/src/support.rs` and every `sim-rpc-*` binary use it.
+A `main` of your own that calls `run()` ends with `report.eprint()` and `std::process::exit(report.exit_code())`. The code is 1 on a failing seed, a violation, a dropped assertion slot, a coverage gap or an unsaturated sweep. Gating on `seeds_failing` alone lets a run with partial assertion accounting pass, and a sweep that ran out of seeds before saturation.
 
 ## The Feedback Loop
 

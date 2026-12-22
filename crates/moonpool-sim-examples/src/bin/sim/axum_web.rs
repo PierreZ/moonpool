@@ -3,15 +3,17 @@
 //! Runs an axum web service with fault-injectable in-memory store under
 //! deterministic simulation with chaos injection.
 
-fn main() {
-    moonpool_sim::init_sim_tracing(tracing::Level::WARN);
+use std::process::ExitCode;
 
-    let report = moonpool_sim::SimulationBuilder::new()
-        .processes(1, || Box::new(moonpool_sim_examples::axum_web::WebProcess))
-        .workload(moonpool_sim_examples::axum_web::WebWorkload)
-        .set_iterations(50)
-        .run()
-        .expect("simulation configuration is valid");
+use moonpool_sim::SimulationBuilder;
+use moonpool_sim::campaign::{self, Run};
+use moonpool_sim_examples::axum_web::{WebProcess, WebWorkload};
 
-    moonpool_sim_examples::support::finish_or_exit_on_failure(&report);
+fn main() -> ExitCode {
+    campaign::main([Run::new("axum-web", || {
+        SimulationBuilder::new()
+            .processes(1, || Box::new(WebProcess))
+            .workload_factory(|| Box::new(WebWorkload))
+            .set_iterations(50)
+    })])
 }

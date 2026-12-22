@@ -5,24 +5,17 @@
 //! chaos with every peer-policy knob buggified, judged by the execution
 //! ledger. Every seed runs twice under the RNG canary.
 
-use std::process;
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use moonpool_rpc_sim::delivery::{DeliveryConfig, delivery_campaign};
+use moonpool_sim::campaign::{self, Run};
 
-fn main() {
-    moonpool_sim::init_sim_tracing(tracing::Level::WARN);
-
-    let records = Arc::new(Mutex::new(Vec::new()));
-    let report = delivery_campaign(DeliveryConfig::campaign(), &records)
-        .check_determinism()
-        .until_coverage_stable(10, 1000)
-        .run()
-        .expect("simulation configuration is valid");
-
-    report.eprint();
-
-    // Fails on a failing seed, a violation, a coverage gap and an
-    // unsaturated sweep.
-    process::exit(report.exit_code());
+fn main() -> ExitCode {
+    campaign::main([Run::new("delivery", || {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        delivery_campaign(DeliveryConfig::campaign(), &records)
+            .check_determinism()
+            .until_coverage_stable(10, 1000)
+    })])
 }

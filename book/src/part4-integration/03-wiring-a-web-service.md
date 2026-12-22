@@ -229,14 +229,14 @@ wrong, and the report says so.
 The `sim-axum-web` binary does the wiring:
 
 ```rust
-let report = SimulationBuilder::new()
-    .processes(1, || Box::new(WebProcess))
-    .workload(WebWorkload)
-    .set_iterations(50)
-    .run()
-    .expect("simulation configuration is valid");
-
-finish_or_exit_on_failure(&report);
+fn main() -> ExitCode {
+    campaign::main([Run::new("axum-web", || {
+        SimulationBuilder::new()
+            .processes(1, || Box::new(WebProcess))
+            .workload_factory(|| Box::new(WebWorkload))
+            .set_iterations(50)
+    })])
+}
 ```
 
 One web process, one workload, 50 seeds. Each iteration starts fresh: new
@@ -244,8 +244,8 @@ network, new process, new store, new buggify activation. The default network
 configuration injects latency and connection faults, so your handlers face
 network chaos and store chaos at the same time.
 
-When a seed fails, replay it with `.set_debug_seeds(vec![seed])` and
-`.set_iterations(1)`. [Reproducing with FixedCount](../part3-building/21-reproducing.md)
+When a seed fails, the binary prints the command that replays it, with
+`--seed <seed>`. [Reproducing with FixedCount](../part3-building/21-reproducing.md)
 shows the full loop.
 
 ## Going Further

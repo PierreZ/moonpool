@@ -20,10 +20,10 @@ it, in a test or in an example.
   pin) and run `nix develop --command cargo nextest run -p moonpool-sim
   <test_name> --nocapture`. Low-level provider tests seed `SimWorld::new_with_seed(seed)`
   and drive with `SimWorld::drive` (`crates/moonpool-sim/src/sim/drive.rs`).
-- **An example** (`cargo xtask sim run <name>`): the binaries in
-  `crates/moonpool-sim-examples/src/bin/sim/` set seeds in code, not on the
-  CLI; edit the builder call the same way and rerun through xtask (sancov) or
-  `cargo run --bin` (faster, coverage-blind).
+- **An example** (`cargo xtask sim run <name>`): the log ends with the command
+  that replays each failing seed (`cargo run -p <package> --bin sim-<name> --
+  --run <run> --seed <seed>`). Add `--canary 1` to run the seed twice under the
+  determinism canary.
 - **An exploration find**: the report carries `BugRecipe { seed, recipe }`;
   use `.replay_timeline(seed, recipe)` to reproduce the exact timeline.
 - Raise verbosity with `init_sim_tracing(Level::DEBUG)` and
