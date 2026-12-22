@@ -1475,20 +1475,22 @@ mod tests {
         }
     }
 
-    /// On `A`: `d/j` holds 1024 synced zero bytes, then record 1 of `s`
+    /// On `A`: `d/j` holds `zeros` synced zero bytes, then record 1 of `s`
     /// over `0..first` synced, then record 1 declared again over `0..1024`
     /// and written in place, not synced. B and C hold record 1. A crash
     /// that keeps one sector new and the other old leaves neither version:
     /// the engine must see record 1 damaged on A whenever the bytes mix.
-    fn torn_mix(first: usize) {
-        for seed in 0..64 {
+    /// Where the rewrite grows the file, its length survives the crash with
+    /// probability `length_survives`.
+    fn torn_mix(zeros: usize, first: usize, length_survives: f64) {
+        for seed in 0..200 {
             let (mut sim, _book) = world();
             sim.set_storage_config(StorageConfiguration {
                 clean_crash_probability: 0.0,
                 correlated_rollback_probability: 0.0,
                 crash_lost_probability: 0.0,
                 crash_latent_fault_probability: 0.0,
-                length_survives_crash_probability: 1.0,
+                length_survives_crash_probability: length_survives,
                 ..StorageConfiguration::fast_local()
             });
             for machine in [B, C] {
@@ -1501,7 +1503,7 @@ mod tests {
                     .open("d/j", OpenOptions::create_write())
                     .await
                     .expect("open");
-                file.write_at(0, &[0; 1024]).await.expect("zeros");
+                file.write_at(0, &vec![0; zeros]).await.expect("zeros");
                 let bytes = 0..u64::try_from(first).expect("small");
                 moonpool_buggify::record!("s", 1, [("d/j", bytes)]);
                 file.write_at(0, &vec![7; first]).await.expect("record");
@@ -1521,9 +1523,9 @@ mod tests {
                 .and_then(|id| state.files.get(id))
                 .expect("d/j");
             let bytes = file.image.durable_bytes();
-            let new = bytes[..1024].iter().all(|byte| *byte == 9);
+            let new = bytes.len() == 1024 && bytes.iter().all(|byte| *byte == 9);
             let old = bytes[..first].iter().all(|byte| *byte == 7)
-                && bytes[first..1024].iter().all(|byte| *byte == 0);
+                && bytes[first..].iter().all(|byte| *byte == 0);
             let marks = state.copy_marks(ip(A));
             let lost = marks.damaged.contains("s")
                 || marks
@@ -1541,14 +1543,24 @@ mod tests {
     /// tears with the rest of the write.
     #[test]
     fn a_record_torn_across_durable_and_fresh_sectors_costs_it() {
-        torn_mix(512);
+        torn_mix(1024, 512, 1.0);
+    }
+
+    /// A rewrite in place that grows past the durable end: the sector past
+    /// the end goes back to nothing, so only the sector that kept the write
+    /// can show that the old record is gone.
+    #[test]
+    fn a_record_torn_across_the_durable_end_costs_it() {
+        for length_survives in [0.0, 0.5, 1.0] {
+            torn_mix(512, 512, length_survives);
+        }
     }
 
     /// A rewrite in place over durable bytes: the sector kept old is what
     /// shows the record torn.
     #[test]
     fn a_record_torn_across_kept_old_and_kept_new_costs_it() {
-        torn_mix(1024);
+        torn_mix(1024, 1024, 1.0);
     }
 
     /// The control: the same write over a durable record of the shard

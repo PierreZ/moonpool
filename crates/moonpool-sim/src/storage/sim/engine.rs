@@ -10,6 +10,7 @@ use std::{
 
 use moonpool_core::{DirectIo, IoConstraints, OpenOptions};
 
+use super::records::split_key;
 use super::{
     DiskDegradationState, DiskEpisodeKind, FileId, HandleId, OperationId, StorageEvent,
     state::{
@@ -1954,6 +1955,9 @@ impl StorageEngine {
         let armed = self.state.barrier_violation_armed;
         let file_ids = self.files_owned_by(ip);
         let mut sector_events = Vec::new();
+        // Per file: the durable keys before the crash, and the sectors that
+        // keep an unsynced write.
+        let mut kept_new = Vec::new();
         // First decide which names survive so the same crash's fault mask and
         // reports use the name that actually remains on this process's disk.
         // Keep every original image until the byte-crash oracle has checked it.
@@ -1974,6 +1978,7 @@ impl StorageEngine {
             let Some(file) = self.state.files.get_mut(file_id) else {
                 continue;
             };
+            let keys_before = (!keep_cache).then(|| file.image.durable_keys().clone());
             let report = if keep_cache {
                 // The page cache lives on, and with it a writeback error no
                 // handle saw yet.
@@ -2004,6 +2009,13 @@ impl StorageEngine {
             if let Some(event) = crash_sectors_event(ip, &report) {
                 sector_events.push(event);
             }
+            if let Some(keys) = keys_before {
+                kept_new.push((
+                    *file_id,
+                    keys,
+                    sectors_kept_new(&report).collect::<Vec<_>>(),
+                ));
+            }
             self.state.crash_reports.push(report);
         }
 
@@ -2026,6 +2038,16 @@ impl StorageEngine {
             .filter_map(|(_, file_id)| self.state.files.get(file_id).map(|file| &file.image))
             .collect();
         let torn = self.state.records.torn(images);
+        // A sector that kept a torn write shows what that write replaced,
+        // damaged: neither version is on the disk.
+        for (file_id, before, sectors) in kept_new {
+            if let Some(file) = self.state.files.get_mut(&file_id) {
+                for sector in sectors {
+                    file.image
+                        .lose_replaced(sector, &before, |key| torn.contains(&split_key(key).0));
+                }
+            }
+        }
         self.state.records.abandon(torn);
         self.state.note_owners_of_lost_entries(ip);
 
@@ -2369,6 +2391,17 @@ impl Default for StorageEngine {
     }
 }
 
+/// The sectors that kept their unsynced write. A clean crash keeps every
+/// one.
+fn sectors_kept_new(report: &FileCrashReport) -> impl Iterator<Item = u64> {
+    report
+        .resolutions
+        .iter()
+        .filter(|r| r.outcome == CrashOutcome::KeptNew)
+        .map(|r| r.sector)
+        .chain(report.clean_kept.iter().copied())
+}
+
 /// The read-only [`SimFaultEvent::StorageCrashSectors`] of one file's crash
 /// report, or `None` when the crash touched no sector and no length.
 fn crash_sectors_event(ip: IpAddr, report: &FileCrashReport) -> Option<SimFaultEvent> {
@@ -2395,15 +2428,7 @@ fn crash_sectors_event(ip: IpAddr, report: &FileCrashReport) -> Option<SimFaultE
         ip: ip.to_string(),
         path: report.path.clone(),
         kept_old: of(CrashOutcome::KeptOld),
-        // A clean crash keeps every unsynced write: each one is kept new.
-        kept_new: list(
-            &mut report
-                .resolutions
-                .iter()
-                .filter(|r| r.outcome == CrashOutcome::KeptNew)
-                .map(|r| r.sector)
-                .chain(report.clean_kept.iter().copied()),
-        ),
+        kept_new: list(&mut sectors_kept_new(report)),
         clean: report.clean,
         lost: of(CrashOutcome::Lost),
         latent: of(CrashOutcome::LatentFault),

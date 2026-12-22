@@ -1506,6 +1506,31 @@ impl FileImage {
             && same(&self.durable_damaged, &self.damaged)
     }
 
+    /// After a crash: where `sector` kept the bytes of a torn write (their
+    /// key is one that `torn` names), the disk holds neither that write nor
+    /// what it replaced. Give the bytes the keys of what they held `before`,
+    /// damaged, so that what was durable there counts as lost.
+    pub(crate) fn lose_replaced(
+        &mut self,
+        sector: u64,
+        before: &KeyMap,
+        torn: impl Fn(Key) -> bool,
+    ) {
+        let bounds = self.committed_bounds(sector);
+        let replaced: Vec<(Range<u64>, Key)> = self
+            .durable_keys
+            .overlapping(bounds.start as u64..bounds.end as u64)
+            .filter(|(_, key)| torn(*key))
+            .flat_map(|(bytes, _)| before.overlapping(bytes))
+            .filter(|(_, key)| !torn(*key))
+            .collect();
+        for (bytes, key) in replaced {
+            self.keys.assign(bytes.clone(), key);
+            self.durable_keys.assign(bytes.clone(), key);
+            self.mark_damaged_bytes(bytes);
+        }
+    }
+
     /// Commit one dirty sector honestly: the visible bytes become durable.
     fn commit_sector(&mut self, sector: u64) {
         let range = self.shared_bounds(sector);
