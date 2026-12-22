@@ -231,6 +231,13 @@ impl StorageState {
                 now.damage
                     .push((path.clone(), sector * size..(sector + 1) * size));
             }
+            // A crash can undo a shrink: the damage it cut off comes back.
+            now.damage.extend(
+                file.image
+                    .damage_past_end()
+                    .into_iter()
+                    .map(|bytes| (path.clone(), bytes)),
+            );
         }
         // An operation in flight may still land before the kill does, and
         // the crash then tears what it wrote: a write's bytes, a length
@@ -1575,6 +1582,39 @@ mod tests {
                     assert_eq!(file.image.allocated_bytes(), used);
                 }
             });
+    }
+
+    /// A cuts damaged bytes off its log and does not sync: its copy is whole
+    /// as long as it runs, but a crash can bring the length back, with the
+    /// damage. The engine refuses that crash while B has no copy.
+    #[test]
+    fn a_crash_pays_for_the_damage_past_an_unsynced_truncation() {
+        let (mut sim, _book) = world();
+        sim.set_storage_config(StorageConfiguration::fast_local());
+        for machine in [A, B, C] {
+            append(&mut sim, machine, 0, 1);
+            append(&mut sim, machine, 1024, 2);
+        }
+        let damaged = sim
+            .corrupt_process_file_bytes_gated(ip(A), "log", 1030..1031)
+            .expect("the log of A");
+        assert!(damaged, "the first damaged copy of three");
+        let provider = sim.storage_provider(ip(A));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let file = provider
+                .open("log", OpenOptions::read_write())
+                .await
+                .expect("open");
+            file.set_len(512).await.expect("truncate");
+        }));
+        assert!(
+            sim.admit_fault(&Fault::Wipe(ip(B))).is_ok(),
+            "A runs with a whole copy"
+        );
+        assert!(
+            is_rule(&sim.admit_fault(&Fault::Reboot(ip(A)))),
+            "the crash can bring the damaged bytes back"
+        );
     }
 
     /// On `A`: `d/j` holds `zeros` synced zero bytes, then record 1 of `s`
