@@ -6,8 +6,8 @@ description: Change moonpool's runner layer - SimulationBuilder methods and defa
 # Changing the runner
 
 `crates/moonpool-sim/src/runner/` is where a seed becomes a run: the builder
-collects configuration, `orchestrator.rs` / `iteration.rs` drive one
-iteration per seed, `process_manager.rs` boots and reboots processes,
+collects configuration, `run_loop.rs` runs the seeds, on one thread or on several
+(`campaign.rs`), `orchestrator.rs` drives one seed, `process_manager.rs` boots and reboots processes,
 `report.rs` aggregates. Every consumer's `main` is written against the
 builder, so an addition here is public API with a book chapter, and the
 per-iteration lifecycle is where determinism is won or lost.

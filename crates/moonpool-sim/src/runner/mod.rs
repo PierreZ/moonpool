@@ -9,6 +9,7 @@
 //! | Module | Contents |
 //! |--------|----------|
 //! | [`builder`] | [`SimulationBuilder`], [`Chaos`], [`ChaosMode`], [`IterationControl`], [`WorkloadCount`] |
+//! | [`campaign`] | [`campaign::run`]: a campaign on several threads |
 //! | [`process`] | [`Process`] (the system under test), [`RebootKind`], [`Attrition`] |
 //! | [`workload`] | [`Workload`] (the test driver) |
 //! | [`context`] | [`SimContext`], [`SelfCrash`], [`ProviderEnv`] |
@@ -33,6 +34,7 @@
 
 pub mod app_metrics;
 pub mod builder;
+pub mod campaign;
 pub(crate) mod clock_step;
 mod config;
 pub mod context;

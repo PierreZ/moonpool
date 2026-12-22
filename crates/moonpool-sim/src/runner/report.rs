@@ -469,6 +469,13 @@ pub struct SimulationReport {
     /// the run id identifies the whole exploration invocation those
     /// iterations belonged to.
     pub run_id: u64,
+    /// The threads that ran the seeds: 1, or the job count of
+    /// [`campaign::run`](crate::campaign::run).
+    pub jobs: usize,
+    /// The wall-clock time of the whole campaign. The wall time in
+    /// [`metrics`](Self::metrics) is the sum over the seeds that passed, so it
+    /// is longer than this on several threads.
+    pub elapsed: Duration,
 }
 
 impl SimulationReport {
@@ -709,37 +716,14 @@ impl fmt::Display for SimulationReport {
 
 #[cfg(test)]
 mod tests {
-    use super::{SimulationMetrics, SimulationReport};
-    use std::collections::BTreeMap;
+    use super::SimulationReport;
 
     fn clean_report() -> SimulationReport {
         SimulationReport {
             iterations: 1,
             successful_runs: 1,
-            failed_runs: 0,
-            metrics: SimulationMetrics::default(),
-            individual_metrics: Vec::new(),
             seeds_used: vec![1],
-            seeds_failing: Vec::new(),
-            seeds_stalled: Vec::new(),
-            failure_causes: BTreeMap::new(),
-            seed_violations: BTreeMap::new(),
-            failed_seeds: BTreeMap::new(),
-            fault_census: BTreeMap::new(),
-            families_never_struck: BTreeMap::new(),
-            assertion_results: BTreeMap::new(),
-            assertion_violations: Vec::new(),
-            dropped_assertion_allocations: 0,
-            coverage_violations: Vec::new(),
-            exploration: None,
-            assertion_details: Vec::new(),
-            bucket_summaries: Vec::new(),
-            convergence_timeout: false,
-            wall_clock_budget_spent: false,
-            corpus_seeds: Vec::new(),
-            saturation: None,
-            app_metrics: Vec::new(),
-            run_id: 0,
+            ..SimulationReport::default()
         }
     }
 

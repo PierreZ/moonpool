@@ -101,6 +101,45 @@ pub unsafe fn install_region(table: *mut u8, buckets: *mut u8) {
     set_regions(table, buckets, false);
 }
 
+/// The regions of a thread, for other threads of the process to account into.
+///
+/// Every counter of the regions is atomic, so threads share them as forked
+/// processes do.
+#[derive(Debug, Clone, Copy)]
+pub struct RegionView {
+    table: *mut u8,
+    buckets: *mut u8,
+}
+
+// Safety: the pointers are only used through `install`, whose contract keeps
+// the regions alive, and the accounting accesses them with atomics after the
+// publication latch.
+unsafe impl Send for RegionView {}
+// Safety: as for `Send`; the view itself is never written.
+unsafe impl Sync for RegionView {}
+
+impl RegionView {
+    /// The regions this thread accounts into, or `None` when it has none.
+    #[must_use]
+    pub fn current() -> Option<Self> {
+        let (table, buckets) = (assertion_table_ptr(), each_bucket_ptr());
+        (!table.is_null()).then_some(Self { table, buckets })
+    }
+
+    /// Point the accounting of the calling thread at these regions. The
+    /// thread that made the view still owns them.
+    ///
+    /// # Safety
+    ///
+    /// Until this thread calls [`clear`] or exits, the owner must keep the
+    /// regions alive, and no thread may [`reset`] them.
+    pub unsafe fn install(self) {
+        // Safety: the regions were initialized by their owner, with the
+        // sizes and the alignment that `install_region` asks for.
+        unsafe { install_region(self.table, self.buckets) };
+    }
+}
+
 /// Drop this crate's view of the regions. Frees heap regions it owns; for
 /// installed (external) regions it only nulls the pointers — the backend frees
 /// its own memory.
@@ -157,5 +196,38 @@ mod tests {
 
         clear();
         assert!(assertion_table_ptr().is_null());
+    }
+
+    /// Threads that share a table through a view lose no count, also for a
+    /// site that all of them reach first at the same time.
+    #[test]
+    fn threads_share_one_table() {
+        const THREADS: u64 = 4;
+        const HITS: u64 = 10_000;
+        assert!(RegionView::current().is_none());
+        init();
+        let view = RegionView::current().expect("the regions were just made");
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    // Safety: the owner clears the regions after the scope,
+                    // and nothing resets them.
+                    unsafe { view.install() };
+                    start.wait();
+                    for hit in 0..HITS {
+                        assertion_bool(AssertKind::Sometimes, true, hit % 2 == 0, "shared");
+                    }
+                    clear();
+                });
+            }
+        });
+        let slots = assertion_read_all();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(
+            (slots[0].pass_count, slots[0].fail_count),
+            (THREADS * HITS / 2, THREADS * HITS / 2)
+        );
+        clear();
     }
 }

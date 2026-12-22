@@ -44,7 +44,9 @@ Every value on this page is read from the current source. The code wins when the
 | `replay_timeline(seed, recipe)` | | One seed, one iteration, the recipe installed as RNG breakpoints. |
 | `enable_exploration(ExplorationConfig)` | off | Multiverse exploration. Needs factory workloads. Panics on a zero bound. |
 | `check_determinism()` | off | Run every seed twice and fail on a diverging draw. Needs factory workloads. |
-| `run() -> SimulationResult<SimulationReport>` | | Run the campaign. |
+| `run() -> SimulationResult<SimulationReport>` | | Run the campaign on the calling thread. |
+
+`campaign::run(jobs, || builder)` runs a `FixedCount` campaign on several threads and returns the same report. See [Seeds on Every Core](../part3-building/05-running.md#seeds-on-every-core).
 
 There is no builder method that takes a `NetworkConfiguration` or `StorageConfiguration`. The runner draws both per seed. Low-level tests set them on `SimWorld` with `new_with_network_config`, `set_network_config`, `set_storage_config` and `set_process_storage_config`.
 

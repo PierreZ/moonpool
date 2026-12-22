@@ -43,6 +43,10 @@ thread_local! {
     /// assertion state that the between-seed reset already handled (a selective
     /// reset under exploration, or accumulation without it).
     static SKIP_NEXT_ASSERTION_RESET: Cell<bool> = const { Cell::new(false) };
+
+    /// Whether other threads account into this thread's assertion table
+    /// ([`share_table`]).
+    static TABLE_SHARED: Cell<bool> = const { Cell::new(false) };
     /// The first always-type violation of this iteration and the simulated
     /// time it happened at, in milliseconds.
     static FIRST_VIOLATION: RefCell<Option<(String, u64)>> = const { RefCell::new(None) };
@@ -365,7 +369,8 @@ pub fn skip_next_assertion_reset() {
 /// Reset all assertion statistics.
 ///
 /// Zeros the shared memory assertion table unless a skip was requested via
-/// [`skip_next_assertion_reset`]. Should be called before each simulation
+/// [`skip_next_assertion_reset`], or other threads account into the table
+/// ([`share_table`]). Should be called before each simulation
 /// run to ensure clean state between consecutive simulations.
 pub fn reset_assertion_results() {
     let skip = SKIP_NEXT_ASSERTION_RESET.with(|c| {
@@ -373,8 +378,25 @@ pub fn reset_assertion_results() {
         c.set(false); // always consume the flag
         v
     });
-    if !skip {
+    if !skip && !TABLE_SHARED.with(Cell::get) {
         moonpool_assertions::reset();
+    }
+}
+
+/// While it lives, the assertion table of this thread is one that several
+/// threads account into, so [`reset_assertion_results`] leaves it alone.
+#[derive(Debug)]
+pub(crate) struct SharedTable(());
+
+/// Say that several threads account into this thread's assertion table.
+pub(crate) fn share_table() -> SharedTable {
+    TABLE_SHARED.with(|shared| shared.set(true));
+    SharedTable(())
+}
+
+impl Drop for SharedTable {
+    fn drop(&mut self) {
+        TABLE_SHARED.with(|shared| shared.set(false));
     }
 }
 
@@ -1108,6 +1130,23 @@ mod tests {
                 "assertion 'quorum lost' is shared by call sites of different kinds or by a colliding message"
             ]
         );
+        moonpool_assertions::clear();
+    }
+    /// The first seed of a campaign resets the table when it makes its world.
+    /// On several threads, another seed can have counted before that.
+    #[test]
+    fn a_shared_table_survives_the_reset_of_a_run() {
+        moonpool_assertions::init();
+        moonpool_assertions::reset();
+        crate::assert_sometimes!(true, "counted by another thread");
+
+        let shared = share_table();
+        reset_assertion_results();
+        assert_eq!(assertion_results().len(), 1);
+
+        drop(shared);
+        reset_assertion_results();
+        assert!(assertion_results().is_empty());
         moonpool_assertions::clear();
     }
 }

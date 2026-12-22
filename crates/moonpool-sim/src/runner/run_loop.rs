@@ -4,15 +4,15 @@
 use super::builder::{
     ProcessEntry, SimulationBuilder, WorkloadClientInfo, WorkloadEntry, process_ip,
 };
-use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::wall_clock::Instant;
 use tracing::instrument;
 
 use crate::SimulationError;
-use crate::observability::{SimulationLayer, SimulationLayerHandle};
+use crate::observability::{InstallGuard, SimulationLayer, SimulationLayerHandle};
 use crate::providers::TaskPanicTracker;
 use crate::runner::context::{ProviderBundle, ProviderFactory};
 use crate::runner::fault_injector::{FaultInjector, LaterWindow};
@@ -23,9 +23,9 @@ use crate::runner::workload::Workload;
 
 use super::app_metrics::SourceFactory;
 use super::config::{ChaosMode, IterationControl};
-use super::iteration::IterationManager;
-use super::metrics::{GenerateReportInputs, MetricsCollector};
-use super::orchestrator::{OrchestrateInputs, OrchestrateOutput, WorkloadOrchestrator};
+use super::iteration::{Iteration, SeedSequence};
+use super::metrics::{GenerateReportInputs, SeedRun, generate_report, seeds_of};
+use super::orchestrator::{Deadlock, OrchestrateInputs, OrchestrateOutput, WorkloadOrchestrator};
 
 /// Inputs to `run_orchestrator_blocking`.
 pub(super) struct RunOrchestratorInputs<'a, P: ProviderBundle> {
@@ -56,7 +56,7 @@ impl<P: ProviderBundle> RunOrchestratorInputs<'_, P> {
 }
 
 /// Outcome of an orchestration attempt.
-pub(super) type OrchestrationOutcome<P> = Result<OrchestrateOutput<P>, (Vec<u64>, usize)>;
+pub(super) type OrchestrationOutcome<P> = Result<OrchestrateOutput<P>, Deadlock>;
 
 /// Whether an iteration let the run loop continue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +71,9 @@ enum IterationOutcome {
 
 /// Per-run outcomes passed into the final-report builder.
 struct FinalReportInputs {
+    run_id: u64,
+    jobs: usize,
+    elapsed: Duration,
     converged: bool,
     /// The run stopped on a deadlocked seed rather than its iteration cap.
     deadlocked: bool,
@@ -205,20 +208,80 @@ struct ConvergenceState<'a> {
     already_converged: bool,
 }
 
+/// What the threads of one campaign share.
+struct Campaign {
+    sequence: SeedSequence,
+    start: Instant,
+    /// Wall-clock length of the campaign
+    /// ([`SimulationBuilder::wall_clock_budget`]).
+    budget: Option<Duration>,
+    budget_spent: AtomicBool,
+}
+
+impl Campaign {
+    /// Stop the campaign once its wall-clock budget is spent.
+    fn check_budget(&self) {
+        if self
+            .budget
+            .is_some_and(|budget| self.start.elapsed() >= budget)
+            && !self.budget_spent.swap(true, Ordering::Relaxed)
+        {
+            tracing::warn!("the wall-clock budget is spent: the run stops");
+            self.sequence.stop();
+        }
+    }
+}
+
+/// Stops the campaign when its thread unwinds, so that the other threads
+/// finish their seed and the panic comes out.
+struct StopOnPanic<'a>(&'a Campaign);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.sequence.stop();
+        }
+    }
+}
+
+/// Resets every piece of per-run thread-local state on every exit path of a
+/// run (normal, early return, panic): the select! offset override (or later
+/// selects on this thread keep drawing from a stale sim stream instead of the
+/// entropy fallback), the determinism canary (or the next run on this thread
+/// records into this run's fingerprints), and buggify with its sinks and knob
+/// values (or code outside a run keeps firing faults).
+struct PerRunStateReset;
+
+impl Drop for PerRunStateReset {
+    fn drop(&mut self) {
+        crate::sim::uninstall_select_offset();
+        crate::sim::stop_determinism_canary();
+        crate::chaos::buggify_reset();
+    }
+}
+
+/// Drops this thread's assertion region on every exit path, including a
+/// panic: otherwise the next run on this thread would inherit this run's
+/// counts and discovery latches. The thread that made the region frees it.
+/// Idempotent, so the explicit cleanup in `build_final_report` is unaffected.
+struct AssertionRegionCleanup;
+
+impl Drop for AssertionRegionCleanup {
+    fn drop(&mut self) {
+        crate::chaos::exploration_glue::cleanup_assertion_region();
+    }
+}
+
+/// The stack of a thread that runs seeds: the size of the main thread's
+/// stack on Linux, so a seed has the same room on every thread.
+const THREAD_STACK: usize = 8 << 20;
+
 impl RunState {
-    /// Initialise per-run accumulators from the builder's configuration.
-    fn new<P: ProviderBundle>(builder: &SimulationBuilder<P>) -> Self {
-        let iteration_manager = IterationManager::new(
-            builder.iteration_control.clone(),
-            builder.seeds.clone(),
-            builder.base_seed,
-        );
-        let progress_milestone = std::cmp::max(iteration_manager.max_iterations() / 10, 1);
-        let run_id = iteration_manager.run_id();
+    /// Initialise the accumulators of one thread of `campaign`.
+    fn new(campaign: &Campaign) -> Self {
         Self {
-            iteration_manager,
-            metrics_collector: MetricsCollector::new(run_id),
-            progress_milestone,
+            runs: Vec::new(),
+            progress_milestone: std::cmp::max(campaign.sequence.limit() / 10, 1),
             pending_return_map: Vec::new(),
             #[cfg(feature = "exploration")]
             explorer: None,
@@ -235,10 +298,20 @@ impl RunState {
     }
 }
 
-/// Accumulated mutable state threaded through [`SimulationBuilder::run`].
+impl RunState {
+    /// Fail the iteration this thread runs, for `reason` ([`SeedRun::fail`]).
+    fn fail_current_run(&mut self, reason: &str) {
+        if let Some(run) = self.runs.last_mut() {
+            run.fail(reason);
+        }
+    }
+}
+
+/// Accumulated mutable state of one thread, threaded through
+/// [`SimulationBuilder::run`].
 struct RunState {
-    iteration_manager: IterationManager,
-    metrics_collector: MetricsCollector,
+    /// The iterations this thread ran, in order.
+    runs: Vec<SeedRun>,
     /// Iteration interval at which progress is logged.
     progress_milestone: usize,
     /// Map for routing iteration-resolved workloads back to their entry slots,
@@ -277,7 +350,7 @@ struct ResolvedEntries<P: ProviderBundle> {
     client_info: Vec<WorkloadClientInfo>,
 }
 
-use super::report::{SimulationMetrics, SimulationReport};
+use super::report::SimulationReport;
 
 impl<P: ProviderBundle> SimulationBuilder<P> {
     /// Resolve all entries into a flat workload list for one iteration.
@@ -1238,38 +1311,6 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         observed.len()
     }
 
-    /// Build the empty report returned when no workloads are registered.
-    fn empty_report() -> SimulationReport {
-        SimulationReport {
-            iterations: 0,
-            successful_runs: 0,
-            failed_runs: 0,
-            metrics: SimulationMetrics::default(),
-            individual_metrics: Vec::new(),
-            seeds_used: Vec::new(),
-            seeds_failing: Vec::new(),
-            seeds_stalled: Vec::new(),
-            failure_causes: BTreeMap::new(),
-            seed_violations: BTreeMap::new(),
-            failed_seeds: BTreeMap::new(),
-            fault_census: BTreeMap::new(),
-            families_never_struck: BTreeMap::new(),
-            assertion_results: BTreeMap::new(),
-            assertion_violations: Vec::new(),
-            dropped_assertion_allocations: 0,
-            coverage_violations: Vec::new(),
-            exploration: None,
-            assertion_details: Vec::new(),
-            bucket_summaries: Vec::new(),
-            convergence_timeout: false,
-            wall_clock_budget_spent: false,
-            corpus_seeds: Vec::new(),
-            saturation: None,
-            app_metrics: Vec::new(),
-            run_id: 0,
-        }
-    }
-
     #[instrument(skip_all)]
     /// Run the simulation and generate a report.
     ///
@@ -1293,52 +1334,36 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// Panics if a simulation invariant fails or a workload panics. Also
     /// panics when a process group draws more than 255 processes, the most its
     /// `10.0.{group}.x` range can address.
-    pub fn run(mut self) -> Result<SimulationReport, SimulationError> {
+    pub fn run(self) -> Result<SimulationReport, SimulationError> {
+        self.run_campaign(1, None)
+    }
+
+    /// [`Self::run`] on `jobs` threads: this builder on the calling thread,
+    /// and one that `build` makes on each other thread
+    /// ([`campaign::run`](crate::campaign::run), which refuses what cannot
+    /// run on several threads).
+    pub(super) fn run_on_threads(
+        self,
+        jobs: usize,
+        build: &(dyn Fn() -> Self + Sync),
+    ) -> Result<SimulationReport, SimulationError> {
+        self.run_campaign(jobs, Some(build))
+    }
+
+    fn run_campaign(
+        mut self,
+        jobs: usize,
+        build: Option<&(dyn Fn() -> Self + Sync)>,
+    ) -> Result<SimulationReport, SimulationError> {
         self.validate_rerun_lifecycle()?;
         self.validate_fault_injectors()?;
         if self.entries.is_empty() {
-            return Ok(Self::empty_report());
+            return Ok(SimulationReport::default());
         }
 
-        // Reset every piece of per-run thread-local state on every exit path
-        // (normal, early return, panic): the select! offset override (or
-        // later selects on this thread keep drawing from a stale sim stream
-        // instead of the entropy fallback), the determinism canary (or the
-        // next run on this thread records into this run's fingerprints), and
-        // buggify with its sinks and knob values (or code outside a run keeps
-        // firing faults).
-        struct PerRunStateReset;
-        impl Drop for PerRunStateReset {
-            fn drop(&mut self) {
-                crate::sim::uninstall_select_offset();
-                crate::sim::stop_determinism_canary();
-                crate::chaos::buggify_reset();
-            }
-        }
         let _per_run_reset = PerRunStateReset;
-
-        // Free the assertion region on every exit path, including a panic:
-        // otherwise the next run() on this thread would inherit this run's
-        // counts and discovery latches. Idempotent, so the normal path's
-        // explicit cleanup in build_final_report is unaffected.
-        struct AssertionRegionCleanup;
-        impl Drop for AssertionRegionCleanup {
-            fn drop(&mut self) {
-                crate::chaos::exploration_glue::cleanup_assertion_region();
-            }
-        }
         let _region_cleanup = AssertionRegionCleanup;
-
-        // Install the observability layer once for the entire run. The guard
-        // is dropped when run() returns, restoring the previous subscriber.
-        // All registered invariants live on the layer handle.
-        let layer = SimulationLayer::new()
-            .with_level(self.trace_level)
-            .with_capture(self.timeline == super::builder::TimelineCapture::On);
-        let (obs_handle, _obs_guard) = layer.install();
-        for inv in self.invariants.drain(..) {
-            obs_handle.register(inv);
-        }
+        let (obs_handle, _obs_guard) = self.install_observability();
 
         #[cfg(feature = "exploration")]
         let explorer = self.init_assertions_and_exploration();
@@ -1355,43 +1380,31 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         }
 
         let loaded_corpus = self.load_corpus();
-        let mut state = RunState::new(&self);
+        let campaign = Campaign {
+            sequence: SeedSequence::new(
+                &self.iteration_control,
+                std::mem::take(&mut self.seeds),
+                self.base_seed,
+            ),
+            start: Instant::now(),
+            budget: self.wall_clock_budget,
+            budget_spent: AtomicBool::new(false),
+        };
+        // More threads than seeds would only build a simulation each.
+        let jobs = jobs.clamp(1, campaign.sequence.limit().max(1));
+        let mut state = RunState::new(&campaign);
         #[cfg(feature = "exploration")]
         {
             state.explorer = explorer;
         }
 
-        // A deadlocked seed that lost an instance workload aborts the
-        // campaign, but the report still carries everything gathered so far
-        // (exploration, assertions, saturation).
-        let mut deadlocked = false;
-        let mut budget_spent = false;
-        let campaign_start = Instant::now();
-        while state.iteration_manager.should_continue() {
-            if self.execute_iteration(&mut state, &obs_handle) == IterationOutcome::Deadlocked {
-                deadlocked = true;
-                break;
+        let deadlocked = match build {
+            Some(build) if jobs > 1 => {
+                self.run_seeds_on_threads(jobs, build, &mut state, &obs_handle, &campaign)
             }
-            if state.converged {
-                break;
-            }
-            if self
-                .wall_clock_budget
-                .is_some_and(|budget| campaign_start.elapsed() >= budget)
-            {
-                tracing::warn!(
-                    seeds = state.iteration_manager.current_iteration(),
-                    "the wall-clock budget is spent: the run stops"
-                );
-                budget_spent = true;
-                break;
-            }
-        }
-        self.store_corpus(
-            &loaded_corpus,
-            state.iteration_manager.seeds_used(),
-            &state.corpus_seeds,
-        );
+            _ => self.run_seeds(&mut state, &obs_handle, &campaign),
+        };
+        self.store_corpus(&loaded_corpus, &seeds_of(&state.runs), &state.corpus_seeds);
 
         // Read the sancov totals while the controller (which owns the sancov
         // shared memory) is still alive, then drop it — freeing the worker
@@ -1414,13 +1427,15 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         let exploration = None;
 
         Ok(Self::build_final_report(
-            state.metrics_collector,
-            &state.iteration_manager,
+            state.runs,
             &self.iteration_control,
             FinalReportInputs {
+                run_id: campaign.sequence.run_id(),
+                jobs,
+                elapsed: campaign.start.elapsed(),
                 converged: state.converged,
                 deadlocked,
-                budget_spent,
+                budget_spent: campaign.budget_spent.load(Ordering::Relaxed),
                 corpus_seeds: state.corpus_seeds,
                 saturation: state.saturation,
                 exploration,
@@ -1428,15 +1443,115 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         ))
     }
 
-    /// Execute one iteration of the run loop. Returns
+    /// Install the observability layer on this thread, for its whole run.
+    /// All registered invariants live on the layer handle. The guard restores
+    /// the previous subscriber when it drops.
+    fn install_observability(&mut self) -> (SimulationLayerHandle, InstallGuard) {
+        let layer = SimulationLayer::new()
+            .with_level(self.trace_level)
+            .with_capture(self.timeline == super::builder::TimelineCapture::On);
+        let (obs_handle, guard) = layer.install();
+        for invariant in self.invariants.drain(..) {
+            obs_handle.register(invariant);
+        }
+        (obs_handle, guard)
+    }
+
+    /// Run seeds on this thread until the campaign gives no more. Returns
+    /// whether a deadlocked seed that lost an instance workload aborted it;
+    /// the report still carries everything gathered so far.
+    fn run_seeds(
+        &mut self,
+        state: &mut RunState,
+        obs_handle: &SimulationLayerHandle,
+        campaign: &Campaign,
+    ) -> bool {
+        while let Some(iteration) = campaign.sequence.next() {
+            let outcome =
+                self.execute_iteration(state, obs_handle, iteration, campaign.sequence.limit());
+            if outcome == IterationOutcome::Deadlocked {
+                return true;
+            }
+            if state.converged {
+                break;
+            }
+            campaign.check_budget();
+        }
+        false
+    }
+
+    /// Run the seeds of `campaign` on this thread and on `jobs - 1` helpers,
+    /// each with a builder that `build` makes, and collect every run in
+    /// `state`. Returns what [`Self::run_seeds`] returns.
+    fn run_seeds_on_threads(
+        &mut self,
+        jobs: usize,
+        build: &(dyn Fn() -> Self + Sync),
+        state: &mut RunState,
+        obs_handle: &SimulationLayerHandle,
+        campaign: &Campaign,
+    ) -> bool {
+        let table = moonpool_assertions::RegionView::current()
+            .expect("the run made its assertion region before the first seed");
+        let _shared = crate::chaos::assertions::share_table();
+        std::thread::scope(|scope| {
+            let _stop = StopOnPanic(campaign);
+            let helpers: Vec<_> = (1..jobs)
+                .map(|job| {
+                    std::thread::Builder::new()
+                        .name(format!("seeds-{job}"))
+                        .stack_size(THREAD_STACK)
+                        .spawn_scoped(scope, move || {
+                            let _stop = StopOnPanic(campaign);
+                            build().run_helper(campaign, table)
+                        })
+                        .expect("the system starts a thread for the campaign")
+                })
+                .collect();
+            let deadlocked = self.run_seeds(state, obs_handle, campaign);
+            for helper in helpers {
+                match helper.join() {
+                    Ok(runs) => state.runs.extend(runs),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            deadlocked
+        })
+    }
+
+    /// Run seeds of `campaign` on a helper thread, which accounts its
+    /// assertions into `table`.
+    fn run_helper(
+        mut self,
+        campaign: &Campaign,
+        table: moonpool_assertions::RegionView,
+    ) -> Vec<SeedRun> {
+        let _per_run_reset = PerRunStateReset;
+        let _region_cleanup = AssertionRegionCleanup;
+        // Safety: the calling thread of the campaign owns the regions. It
+        // frees them after the scope of this thread, and `share_table` on
+        // each thread keeps the per-run reset off them.
+        unsafe { table.install() };
+        let _shared = crate::chaos::assertions::share_table();
+        let (obs_handle, _obs_guard) = self.install_observability();
+        let mut state = RunState::new(campaign);
+        self.run_seeds(&mut state, &obs_handle, campaign);
+        state.runs
+    }
+
+    /// Execute one iteration of the run loop, of at most `limit`. Returns
     /// [`IterationOutcome::Deadlocked`] when the loop must stop early.
     fn execute_iteration(
         &mut self,
         state: &mut RunState,
         obs_handle: &SimulationLayerHandle,
+        iteration: Iteration,
+        limit: usize,
     ) -> IterationOutcome {
-        let seed = state.iteration_manager.next_iteration();
-        let iteration_count = state.iteration_manager.current_iteration();
+        let Iteration {
+            number: iteration_count,
+            seed,
+        } = iteration;
 
         self.prepare_iteration(obs_handle, seed, iteration_count);
 
@@ -1454,28 +1569,35 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             Err(_) => true,
         };
 
-        let failed_before = state.metrics_collector.failed_run_count();
-        let outcome = self.handle_orchestration_result(
-            state,
-            orchestration_result,
-            seed,
-            iteration_count,
-            start_time,
-        );
+        let wall_time = start_time.elapsed();
+        let (mut run, outcome) = match orchestration_result {
+            Ok(OrchestrateOutput {
+                workloads,
+                results,
+                metrics,
+            }) => {
+                self.return_entries(state, workloads);
+                let violations = crate::chaos::always_violations();
+                let run = SeedRun::completed(iteration, wall_time, &results, violations, metrics);
+                Self::log_progress_milestone(state.progress_milestone, iteration_count, limit);
+                (run, IterationOutcome::Completed)
+            }
+            Err(Deadlock) => (
+                SeedRun::lost_workload(iteration),
+                IterationOutcome::Deadlocked,
+            ),
+        };
         let census = crate::runner::fault_census::seed_census(obs_handle);
-        // This run failed (not only an earlier run of the same seed).
-        if state.metrics_collector.failed_run_count() > failed_before {
-            state.metrics_collector.record_failed_seed(
-                seed,
-                crate::runner::fault_summary::failed_seed_report(
-                    obs_handle,
-                    &census,
-                    crate::chaos::assertions::first_always_violation(),
-                    crate::chaos::assertions::violation_cut(),
-                ),
-            );
+        if run.failed() {
+            run.tell(crate::runner::fault_summary::failed_seed_report(
+                obs_handle,
+                &census,
+                crate::chaos::assertions::first_always_violation(),
+                crate::chaos::assertions::violation_cut(),
+            ));
         }
-        state.metrics_collector.record_census(&census);
+        run.count_faults(census);
+        state.runs.push(run);
         if outcome == IterationOutcome::Deadlocked {
             crate::sim::stop_determinism_canary();
             // Keep the per-seed exploration series aligned with seeds_used.
@@ -1556,14 +1678,13 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             "determinism canary: replay matched the recorded draw sequence",
             { "seed" => seed, "verdict" => detail }
         );
-        if !matched {
-            state
-                .metrics_collector
-                .mark_current_iteration_failed(seed, "determinism canary: the replay diverged");
-        } else if let Some(reason) = replay_failure {
-            state
-                .metrics_collector
-                .mark_current_iteration_failed(seed, &reason);
+        let failure = if matched {
+            replay_failure
+        } else {
+            Some("determinism canary: the replay diverged".to_string())
+        };
+        if let Some(reason) = failure {
+            state.fail_current_run(&reason);
         }
     }
 
@@ -1609,9 +1730,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             }
         });
         if explorer.seed_stats().bug_found > 0 {
-            state
-                .metrics_collector
-                .mark_current_iteration_failed(seed, "exploration found a failing timeline");
+            state.fail_current_run("exploration found a failing timeline");
         }
         state.explorer = Some(explorer);
     }
@@ -1758,48 +1877,6 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         }
     }
 
-    /// Process the orchestration outcome: route the success path back into
-    /// state, or record the deadlocked seed as failed.
-    fn handle_orchestration_result(
-        &mut self,
-        state: &mut RunState,
-        result: OrchestrationOutcome<P>,
-        seed: u64,
-        iteration_count: usize,
-        start_time: Instant,
-    ) -> IterationOutcome {
-        let max_iterations = state.iteration_manager.max_iterations();
-        match result {
-            Ok(OrchestrateOutput {
-                workloads: returned_workloads,
-                results: all_results,
-                metrics: sim_metrics,
-            }) => {
-                self.return_entries(state, returned_workloads);
-                let wall_time = start_time.elapsed();
-                state.metrics_collector.record_iteration(
-                    seed,
-                    wall_time,
-                    &all_results,
-                    crate::chaos::always_violations(),
-                    sim_metrics,
-                );
-                Self::log_progress_milestone(
-                    state.progress_milestone,
-                    iteration_count,
-                    max_iterations,
-                );
-                IterationOutcome::Completed
-            }
-            Err((deadlocked_seeds, _)) => {
-                for seed in deadlocked_seeds {
-                    state.metrics_collector.record_lost_workload(seed);
-                }
-                IterationOutcome::Deadlocked
-            }
-        }
-    }
-
     /// Run all per-iteration cleanup steps after the orchestrator finished:
     /// accumulate exploration stats, run the convergence scan, reset buggify.
     fn finish_iteration(&self, state: &mut RunState, seed: u64, iteration_count: usize) {
@@ -1848,12 +1925,14 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
 
     /// Drain shared-memory state, free it, then build the final report.
     fn build_final_report(
-        metrics_collector: MetricsCollector,
-        iteration_manager: &IterationManager,
+        runs: Vec<SeedRun>,
         iteration_control: &IterationControl,
         inputs: FinalReportInputs,
     ) -> SimulationReport {
         let FinalReportInputs {
+            run_id,
+            jobs,
+            elapsed,
             converged,
             deadlocked,
             budget_spent,
@@ -1877,7 +1956,6 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
 
         let assertion_details = build_assertion_details(&raw_assertion_slots);
         let bucket_summaries = build_bucket_summaries(&raw_each_buckets);
-        let iteration_count = iteration_manager.current_iteration();
 
         // Detect saturation timeout: the cap was hit without saturating. A
         // deadlock stopped the run before the cap, which is not a timeout.
@@ -1890,21 +1968,25 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
 
         crate::chaos::buggify_reset();
 
-        metrics_collector.generate_report(GenerateReportInputs {
-            iteration_count,
-            seeds_used: iteration_manager.seeds_used().to_vec(),
-            assertion_results,
-            assertion_violations,
-            dropped_assertion_allocations,
-            coverage_violations,
-            exploration,
-            assertion_details,
-            bucket_summaries,
-            convergence_timeout,
-            wall_clock_budget_spent: budget_spent,
-            corpus_seeds,
-            saturation,
-        })
+        generate_report(
+            runs,
+            GenerateReportInputs {
+                run_id,
+                jobs,
+                elapsed,
+                assertion_results,
+                assertion_violations,
+                dropped_assertion_allocations,
+                coverage_violations,
+                exploration,
+                assertion_details,
+                bucket_summaries,
+                convergence_timeout,
+                wall_clock_budget_spent: budget_spent,
+                corpus_seeds,
+                saturation,
+            },
+        )
     }
 }
 
