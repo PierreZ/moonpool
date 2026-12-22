@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use super::faults::{CrashOutcome, SECTOR_SIZE};
-use super::image::FileImage;
+use super::image::{FileImage, SyncPoint};
 use super::keys::{Key, KeyMap};
 use crate::sim::rng::{reset_sim_rng, set_sim_seed};
 use crate::storage::StorageConfiguration;
@@ -205,6 +205,7 @@ fn run(seed: u64) {
     let mut model = Model::default();
     let mut next_write = 1_u32;
     let mut next_key: Key = 1;
+    let mut syncs: Vec<SyncPoint> = Vec::new();
     for step in 0..400 {
         let op = draws.below(20);
         if std::env::var_os("KEYS_TRACE").is_some() {
@@ -223,30 +224,34 @@ fn run(seed: u64) {
                 keyed_write(&mut draws, &mut image, &mut model, number, &mut next_key);
             }
             9 => image.set_len(draws.below(MAX_LEN / 4 + 1) * 4),
-            10 | 11 => {
-                image.sync(&StorageConfiguration::fast_local(), &every_sector);
-            }
+            // A sync completes at once, or a few steps after it was issued.
+            10 | 11 => syncs.push(image.sync_point(None)),
             12 => {
                 let range = draws.words(image.size().max(4));
                 let len = usize::try_from(range.end - range.start).expect("a small range");
-                image.sync_range(
-                    range.start,
-                    len,
-                    &StorageConfiguration::fast_local(),
-                    &every_sector,
-                );
+                syncs.push(image.sync_point(Some((range.start, len))));
             }
             13 | 14 => {
+                // The syncs in flight die with the machine.
+                syncs.clear();
                 let config = crash_config(&mut draws);
                 let report = image.crash("model", &config, false, &every_sector);
                 for resolution in &report.resolutions {
-                    if matches!(resolution.outcome, CrashOutcome::Lost | CrashOutcome::Shorn) {
+                    // A latent fault on a sector that held nothing durable is
+                    // a torn write too: the crash drops its keys.
+                    let torn = match resolution.outcome {
+                        CrashOutcome::Lost | CrashOutcome::Shorn => true,
+                        CrashOutcome::LatentFault => !resolution.held,
+                        CrashOutcome::KeptOld | CrashOutcome::KeptNew => false,
+                    };
+                    if torn {
                         let start = resolution.sector * SECTOR_SIZE as u64;
                         model.torn.extend(start..start + SECTOR_SIZE as u64);
                     }
                 }
             }
             15 => {
+                syncs.clear();
                 image.keep_cache("model", false);
             }
             16 => {
@@ -268,6 +273,11 @@ fn run(seed: u64) {
                 }
                 model.writes.insert(number, Vec::new());
             }
+        }
+        if !syncs.is_empty() && draws.chance(60) {
+            let at = usize::try_from(draws.below(syncs.len() as u64)).expect("a small index");
+            let point = syncs.remove(at);
+            image.sync(&point, &StorageConfiguration::fast_local(), &every_sector);
         }
         model.check(image.visible_bytes(), image.keys(), &image, "visible", step);
         model.check(

@@ -548,12 +548,8 @@ impl StorageEngine {
             });
         };
         // A sync flushes what it can even when it reports a writeback error.
-        // A range sync (`len > 0`) flushes only the sectors of its range.
-        if pending.len > 0 {
-            file.image
-                .sync_range(pending.offset, pending.len, &config, &weigh);
-        } else {
-            file.image.sync(&config, &weigh);
+        if let Some(point) = &pending.sync_point {
+            file.image.sync(point, &config, &weigh);
         }
         let reporting = config.writeback_error_reporting;
         let reported = self

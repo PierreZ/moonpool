@@ -8,8 +8,8 @@
 //!
 //! A file keeps a `committed` image (the bytes as of the last successful sync)
 //! and a `visible` image (what reads observe). A write mutates the visible
-//! image and marks its sectors *dirty*; a sync copies dirty sectors into the
-//! committed image. On a crash every dirty sector resolves **independently**
+//! image and marks its sectors *dirty*; a sync copies the sectors that were
+//! dirty when it was issued ([`SyncPoint`]) into the committed image. On a crash every dirty sector resolves **independently**
 //! to one of [`CrashOutcome`]'s shapes, which is exactly the freedom a real
 //! disk reserves: writes between two syncs may land in any order, torn at
 //! sector granularity, and each sector may be old, new, lost, or damaged.
@@ -287,6 +287,30 @@ pub struct FileImage {
     keys: KeyMap,
     /// The keys of the durable bytes: what a crash brings back.
     durable_keys: KeyMap,
+    /// The length of the last whole-file sync issued while the file was
+    /// shorter than its durable bytes. When the file grows again, the
+    /// durable image takes that shrink first, so the bytes that it cut off
+    /// can never pass for the ones of the growth.
+    cut: Option<usize>,
+}
+
+/// What one sync covers, taken when it is issued
+/// ([`FileImage::sync_point`]).
+#[derive(Debug, Clone)]
+pub struct SyncPoint {
+    /// The sectors it flushes, in ascending order.
+    sectors: Vec<u64>,
+    /// The length of the file.
+    len: usize,
+    whole_file: bool,
+}
+
+impl SyncPoint {
+    /// The bytes the disk writes back for it.
+    #[must_use]
+    pub fn flushed_bytes(&self) -> u64 {
+        self.sectors.len() as u64 * SECTOR_SIZE as u64
+    }
 }
 
 impl FileImage {
@@ -321,6 +345,7 @@ impl FileImage {
             allocated: SectorBitSet::new(0),
             keys: KeyMap::default(),
             durable_keys: KeyMap::default(),
+            cut: None,
         };
         image.resize_visible(size, true);
         for sector in 0..image.sectors() {
@@ -556,52 +581,87 @@ impl FileImage {
         }
     }
 
-    /// Make every visible byte durable: the barrier.
-    ///
-    /// Returns the sectors this sync *lied* about — reported durable while
-    /// leaving them volatile (the opt-in barrier-violation family).
-    #[instrument(level = "trace", skip_all)]
-    pub fn sync(&mut self, config: &StorageConfiguration, weight: &dyn Fn(u64) -> f64) -> Vec<u64> {
-        let old_len = self.committed.len();
-        self.committed.resize(self.visible.len(), 0);
-        self.durable_keys.truncate(self.committed.len() as u64);
-        // A sector this sync does not flush honestly (stranded, or lied
-        // about) keeps the fill pattern in the durable image, never zeros.
-        fill_extension(&mut self.committed, old_len, self.fill);
-        let mut lied = Vec::new();
-        for sector in self.flushable_sectors() {
-            self.flush_sector(sector, config, weight, &mut lied);
+    /// What a sync issued now makes durable: the sectors it flushes and the
+    /// length. `range` is `None` for the whole file, or the `(offset, len)` of
+    /// a range sync (`RWF_DSYNC`), which flushes only the sectors it touches.
+    /// [`sync`](Self::sync) applies it when the disk completes the operation.
+    pub fn sync_point(&mut self, range: Option<(u64, usize)>) -> SyncPoint {
+        if range.is_none() && self.visible.len() < self.committed.len() {
+            self.cut = Some(self.visible.len());
         }
-        lied
+        let touched = range.map(|(offset, len)| super::faults::sector_range(offset, len));
+        SyncPoint {
+            sectors: self
+                .dirty
+                .iter_ones_without(&self.stranded)
+                .filter(|sector| touched.as_ref().is_none_or(|range| range.contains(sector)))
+                .collect(),
+            len: self.visible.len(),
+            whole_file: range.is_none(),
+        }
     }
 
-    /// Make the visible bytes of `[offset, offset + len)` durable, and
-    /// nothing else: the range sync of a durable write (`RWF_DSYNC`).
+    /// Make durable what was written before `point`: the barrier.
     ///
-    /// The durable length grows to cover the range (the size is metadata
-    /// that the data needs), but a dirty sector outside the range stays
-    /// volatile, and a shrink that the range does not reach stays unsynced.
-    /// Bytes between the old durable end and the range read the fill
-    /// pattern in the durable image until a sync covers them. Returns the
-    /// sectors this sync lied about.
-    #[instrument(level = "trace", skip(self, config, weight))]
-    pub fn sync_range(
+    /// A write or a growth that completed after the sync was issued stays
+    /// volatile, and a crash resolves it like any other unsynced write. One
+    /// late write is durable all the same, as the barrier allows: the bytes
+    /// it put inside a sector that this sync flushes, because the sector is
+    /// flushed as it is now.
+    ///
+    /// A whole-file sync also makes the length durable. A range sync only
+    /// grows the durable length to cover its sectors (the size is metadata
+    /// that the data needs): a dirty sector outside the range stays volatile,
+    /// and a shrink that the range does not reach stays unsynced. Bytes that
+    /// the durable length gains and that no sync flushed read the fill
+    /// pattern in the durable image, never zeros.
+    ///
+    /// Returns the sectors this sync *lied* about: reported durable while
+    /// leaving them volatile (the opt-in barrier-violation family).
+    #[instrument(level = "trace", skip_all)]
+    pub fn sync(
         &mut self,
-        offset: u64,
-        len: usize,
+        point: &SyncPoint,
         config: &StorageConfiguration,
         weight: &dyn Fn(u64) -> f64,
     ) -> Vec<u64> {
-        let sectors: Vec<u64> = super::faults::sector_range(offset, len)
-            .filter(|sector| *sector < self.sectors() && self.is_flushable(*sector))
+        let sectors: Vec<u64> = point
+            .sectors
+            .iter()
+            .copied()
+            .filter(|sector| self.is_flushable(*sector))
             .collect();
-        let end = sectors
-            .last()
-            .map_or(0, |sector| self.visible_bounds(*sector).end);
-        let old_len = self.committed.len();
-        if end > old_len {
-            self.committed.resize(end, 0);
-            fill_extension(&mut self.committed, old_len, self.fill);
+        let size = self.visible.len();
+        let len = point.len.min(size);
+        let end_of = |sector: Option<&u64>, len| sector.map_or(0, |s| clamp_sector(*s, len).end);
+        let covered = if point.whole_file {
+            self.committed.len().max(point.len)
+        } else {
+            end_of(point.sectors.last(), point.len)
+        };
+        let durable_len = if size < covered.min(self.committed.len()) {
+            // The file is shorter than what this sync covers: so is the
+            // durable image from now on.
+            size
+        } else {
+            let reached = if point.whole_file {
+                len
+            } else {
+                end_of(sectors.last(), len)
+            };
+            // A sync issued later can complete first: this one keeps the
+            // bytes past `len` that it made durable.
+            reached.max(self.committed.len())
+        };
+        if durable_len != self.committed.len() {
+            self.resize_durable(durable_len);
+        }
+        if self
+            .flushable_sectors()
+            .iter()
+            .any(|sector| point.whole_file && point.sectors.binary_search(sector).is_err())
+        {
+            assert_reachable!("disk: a write issued after a sync stayed volatile");
         }
         let mut lied = Vec::new();
         for sector in sectors {
@@ -610,7 +670,20 @@ impl FileImage {
         lied
     }
 
+    /// Resize the durable image. The bytes it gains read the fill pattern
+    /// until a flush covers them.
+    fn resize_durable(&mut self, len: usize) {
+        let old_len = self.committed.len();
+        self.committed.resize(len, 0);
+        self.durable_keys.truncate(len as u64);
+        fill_extension(&mut self.committed, old_len, self.fill);
+    }
+
     /// Flush one sector to the durable image, or lie about it.
+    ///
+    /// Only the bytes inside the durable length are flushed. When a growth
+    /// made the sector longer since, it stays dirty, with the flushed prefix
+    /// stamped, as after a growth of a synced file.
     fn flush_sector(
         &mut self,
         sector: u64,
@@ -618,11 +691,14 @@ impl FileImage {
         weight: &dyn Fn(u64) -> f64,
         lied: &mut Vec<u64>,
     ) {
+        let range = self.shared_bounds(sector);
+        if range.is_empty() {
+            return;
+        }
         let index = as_index(sector);
         let lie_probability = config.barrier_violation_probability;
         let lie = lie_probability > 0.0
             && sim_random::<f64>() < weighted(lie_probability, weight(sector));
-        let range = self.visible_bounds(sector);
         self.oracle.insert(
             sector,
             (crc32c::crc32c(&self.visible[range.clone()]), range.len()),
@@ -632,11 +708,12 @@ impl FileImage {
             self.lied.set(index);
             lied.push(sector);
         } else {
-            let bytes = self.visible[range.clone()].to_vec();
-            self.committed[range].copy_from_slice(&bytes);
+            self.committed[range.clone()].copy_from_slice(&self.visible[range.clone()]);
             self.commit_keys(sector);
             self.commit_marks(index);
-            self.dirty.clear(index);
+            if range == self.visible_bounds(sector) {
+                self.dirty.clear(index);
+            }
             self.lied.clear(index);
         }
     }
@@ -875,6 +952,7 @@ impl FileImage {
         self.dirty.clear_all();
         self.lied.clear_all();
         self.stranded.clear_all();
+        self.cut = None;
 
         report.lost_synced = self.oracle_sweep(path, &lied, barrier_violation_armed);
         for sector in &report.lost_synced {
@@ -934,11 +1012,9 @@ impl FileImage {
             ..FileCrashReport::default()
         };
         if self.visible.len() != self.committed.len() {
-            let old_len = self.committed.len();
-            self.committed.resize(self.visible.len(), 0);
-            self.durable_keys.truncate(self.committed.len() as u64);
-            fill_extension(&mut self.committed, old_len, self.fill);
+            self.resize_durable(self.visible.len());
         }
+        self.cut = None;
         // A sector a sync lied about and a writeback then stranded keeps
         // its lie with its place in the cache.
         let lied: Vec<u64> = self.lied.iter_ones_without(&self.stranded).collect();
@@ -1178,17 +1254,6 @@ impl FileImage {
         self.dirty.iter_ones_without(&self.stranded).collect()
     }
 
-    /// How many sectors in `sectors` a sync would flush now: the bytes a sync
-    /// of that range pays for in the disk queue.
-    pub(crate) fn flushable_in(&self, sectors: Range<u64>) -> u64 {
-        let count = self
-            .dirty
-            .iter_ones_without(&self.stranded)
-            .filter(|sector| sectors.contains(sector))
-            .count();
-        u64::try_from(count).unwrap_or(u64::MAX)
-    }
-
     /// Bytes at the start of `sector` that the last sync reported durable and
     /// no write has touched since: the prefix a crash must leave alone.
     ///
@@ -1252,6 +1317,11 @@ impl FileImage {
         self.resize_bitsets(new_len.div_ceil(SECTOR_SIZE) as u64);
         if new_len <= old_len {
             return;
+        }
+        if let Some(cut) = self.cut.take()
+            && cut < self.committed.len()
+        {
+            self.resize_durable(cut);
         }
         if fill {
             fill_extension(&mut self.visible, old_len, self.fill);
@@ -1881,6 +1951,12 @@ mod tests {
         }
     }
 
+    /// A sync with nothing issued while it runs.
+    fn sync_now(image: &mut FileImage, config: &StorageConfiguration) -> Vec<u64> {
+        let point = image.sync_point(None);
+        image.sync(&point, config, &always_eligible)
+    }
+
     fn always_eligible(_sector: u64) -> f64 {
         1.0
     }
@@ -1902,7 +1978,7 @@ mod tests {
             seeded(seed);
             let mut image = image(0);
             image.write(0, b"a");
-            image.sync(&config, &always_eligible);
+            sync_now(&mut image, &config);
             image.write(0, b"b");
 
             let report = image.crash("f", &config, false, &always_eligible);
@@ -1939,7 +2015,7 @@ mod tests {
                 seeded(seed);
                 let mut image = image(size);
                 image.write(0, &[0; SECTOR_SIZE]);
-                image.sync(&config, &always_eligible);
+                sync_now(&mut image, &config);
                 image.write(0, &[bytes; SECTOR_SIZE]);
                 image.rekey(0..size, &[(0..size, 7)]);
 
@@ -1974,7 +2050,7 @@ mod tests {
             seeded(seed);
             let mut image = image(SECTOR_SIZE as u64);
             image.write(0, &[5; SECTOR_SIZE]);
-            image.sync(&config, &always_eligible);
+            sync_now(&mut image, &config);
             image.corrupt(0..1);
             image.mark_damaged(0..1);
             image.write(0, &[5; SECTOR_SIZE]);
@@ -1998,11 +2074,11 @@ mod tests {
         let size = SECTOR_SIZE as u64;
         let mut image = image(3 * size);
         image.write(0, &[1; SECTOR_SIZE]);
-        image.sync(&config, &always_eligible);
+        sync_now(&mut image, &config);
         image.write(0, &[2; SECTOR_SIZE]);
         image.write(size, &[3; SECTOR_SIZE]);
         assert_eq!(image.fail_writeback(false), vec![0, 1]);
-        image.sync(&config, &always_eligible);
+        sync_now(&mut image, &config);
         image.write(size, &[4; SECTOR_SIZE]);
 
         assert_eq!(image.drop_cache(), vec![0], "a sector written again stays");
@@ -2034,7 +2110,7 @@ mod tests {
         let mut image = image(0);
         image.write(0, b"durable");
         assert!(
-            image.sync(&config, &always_eligible).is_empty(),
+            sync_now(&mut image, &config).is_empty(),
             "a sync with no barrier violation armed lies about no sector"
         );
         assert_eq!(image.durable_size(), 7);
@@ -2057,7 +2133,7 @@ mod tests {
             seeded(seed);
             let mut image = image(0);
             image.write(0, b"SYNCED|");
-            image.sync(&config, &always_eligible);
+            sync_now(&mut image, &config);
             image.write(7, b"UNSYNCED");
 
             image.crash("f", &config, false, &always_eligible);
@@ -2106,7 +2182,7 @@ mod tests {
         let config = StorageConfiguration::fast_local();
         let mut image = image(0);
         image.write(0, &vec![0x11; 2 * SECTOR_SIZE]);
-        image.sync(&config, &always_eligible);
+        sync_now(&mut image, &config);
         image.make_unreadable(1);
         assert!(image.unreadable_in(1..2) && image.unreadable_in(0..2));
         assert!(!image.unreadable_in(0..1), "only the planted sector fails");
@@ -2116,7 +2192,7 @@ mod tests {
         // A write remaps it, and that heal is durable once synced.
         image.write(SECTOR_SIZE as u64, &vec![0x22; SECTOR_SIZE]);
         assert!(!image.unreadable_in(1..2));
-        image.sync(&config, &always_eligible);
+        sync_now(&mut image, &config);
         image.crash("f", &config, false, &always_eligible);
         assert!(!image.unreadable_in(1..2), "the remap survives a crash");
     }
@@ -2249,10 +2325,10 @@ mod tests {
         let size = SECTOR_SIZE as u64;
         let mut image = FileImage::new(0, 42, true);
         image.write(0, &[1; SECTOR_SIZE]);
-        image.sync(&config, &always_eligible);
+        sync_now(&mut image, &config);
         image.write(size, &[2; SECTOR_SIZE]);
         assert_eq!(image.fail_writeback(false), vec![1]);
-        image.sync(&config, &always_eligible);
+        sync_now(&mut image, &config);
         let fill = image.fill.sector(1).to_vec();
         assert_eq!(durable_sector(&image, 1), fill, "the grown durable tail");
 
@@ -2272,7 +2348,7 @@ mod tests {
         let size = SECTOR_SIZE as u64;
         let mut image = FileImage::new(0, 42, true);
         image.write(0, &[1; 2 * SECTOR_SIZE]);
-        image.sync(&config, &always_eligible);
+        sync_now(&mut image, &config);
         image.write(0, &[2; SECTOR_SIZE]);
         assert_eq!(image.fail_writeback(false), vec![0]);
         image.write(size, &[3; SECTOR_SIZE]);
@@ -2304,9 +2380,9 @@ mod tests {
         };
         let mut image = FileImage::new(0, 42, true);
         image.write(0, &[1; SECTOR_SIZE]);
-        image.sync(&honest, &always_eligible);
+        sync_now(&mut image, &honest);
         image.write(0, &[2; SECTOR_SIZE]);
-        image.sync(&lying, &always_eligible);
+        sync_now(&mut image, &lying);
         assert_eq!(image.fail_writeback(true), vec![0], "a lied sector strands");
 
         let report = image.keep_cache("f", true);
@@ -2332,7 +2408,7 @@ mod tests {
             seeded(seed);
             let mut image = FileImage::new(0, 42, true);
             image.write(0, &[3; SECTOR_SIZE]);
-            assert_eq!(image.sync(&config, &always_eligible), vec![0]);
+            assert_eq!(sync_now(&mut image, &config), vec![0]);
             let fill = image.fill.sector(0).to_vec();
             assert_eq!(durable_sector(&image, 0), fill, "seed {seed}");
             image.crash("f", &config, true, &always_eligible);
@@ -2351,7 +2427,7 @@ mod tests {
         let config = StorageConfiguration::fast_local();
         let mut image = image(0);
         image.write(0, &[1; SECTOR_SIZE]);
-        image.sync(&config, &always_eligible);
+        sync_now(&mut image, &config);
         assert!(image.corrupt_bytes(46..47));
         image.mark_damaged_bytes(46..47);
         image.write(0, &[1; SECTOR_SIZE]);
@@ -2382,7 +2458,7 @@ mod tests {
             seeded(seed);
             let mut image = FileImage::new(0, 42, true);
             image.write(0, &[3; SECTOR_SIZE]);
-            image.sync(&config, &always_eligible);
+            sync_now(&mut image, &config);
             image.write(sector, &[4; SECTOR_SIZE]);
             image.rekey(sector..2 * sector, &[(sector..2 * sector, 7)]);
             image.crash("f", &config, false, &always_eligible);
@@ -2443,7 +2519,7 @@ mod tests {
             seeded(10);
             let mut image = image(SECTOR_SIZE as u64);
             image.write(0, &[5; SECTOR_SIZE]);
-            image.sync(&config, &always_eligible);
+            sync_now(&mut image, &config);
             image.corrupt(0..1);
             image.mark_damaged(0..1);
             image.write(0, &[6; SECTOR_SIZE]);
@@ -2470,7 +2546,7 @@ mod tests {
         let mut image = image(SECTOR_SIZE as u64);
         image.write(0, &[7; SECTOR_SIZE]);
         image.corrupt(0..1);
-        image.sync(&config, &always_eligible);
+        sync_now(&mut image, &config);
         image.crash("f", &config, false, &always_eligible);
         assert!(image.is_corrupt(0), "the fault is on the durable bytes");
     }
@@ -2517,5 +2593,111 @@ mod tests {
             !image.damage_overlaps(size - 4..size),
             "the old span is gone"
         );
+    }
+
+    /// Syncs that overlap writes, length changes and each other keep the
+    /// barrier: once a sync completed, every byte it covers holds, in the
+    /// durable image, a value that reads saw when the sync was issued or
+    /// later, and so does the length.
+    #[test]
+    fn overlapping_syncs_keep_the_barrier() {
+        const MAX_LEN: usize = 6 * SECTOR_SIZE;
+        let config = StorageConfiguration::fast_local();
+        for seed in 0..200_u64 {
+            let mut rng = <rand_chacha::ChaCha8Rng as rand::SeedableRng>::seed_from_u64(seed);
+            let mut draw = |bound: usize| rand::RngExt::random_range(&mut rng, 0..bound);
+            let mut image = FileImage::new(0, seed, false);
+            // What reads saw after each step, and the syncs in flight with
+            // the step and the bytes each one covers.
+            let mut seen: Vec<Vec<u8>> = vec![Vec::new()];
+            let mut syncs = Vec::new();
+            // For each byte, and for the length, the newest step that a
+            // completed sync covers.
+            let mut floor = vec![0_usize; MAX_LEN];
+            let mut length_floor = 0;
+            for step in 1..=200_usize {
+                let now = seen.len() - 1;
+                let visible = image.visible_bytes().len();
+                match draw(10) {
+                    0..=3 => {
+                        let start = draw(MAX_LEN);
+                        let len = 1 + draw((MAX_LEN - start).min(900));
+                        let value = u8::try_from(step).expect("a small step");
+                        image.write(start as u64, &vec![value; len]);
+                    }
+                    4 => {
+                        image.set_len(draw(MAX_LEN + 1) as u64);
+                    }
+                    5 | 6 => syncs.push((now, 0..visible, true, image.sync_point(None))),
+                    7 if visible > 0 => {
+                        let start = draw(visible);
+                        let len = 1 + draw(visible - start);
+                        let point = image.sync_point(Some((start as u64, len)));
+                        syncs.push((now, start..start + len, false, point));
+                    }
+                    _ if !syncs.is_empty() => {
+                        let (issued, bytes, whole, point) = syncs.remove(draw(syncs.len()));
+                        image.sync(&point, &config, &always_eligible);
+                        for at in &mut floor[bytes] {
+                            *at = issued.max(*at);
+                        }
+                        if whole {
+                            length_floor = issued.max(length_floor);
+                        }
+                    }
+                    _ => {}
+                }
+                seen.push(image.visible_bytes().to_vec());
+
+                let durable = image.durable_bytes();
+                let lengths = seen[length_floor..].iter().map(Vec::len);
+                assert!(
+                    lengths.clone().min() <= Some(durable.len())
+                        && Some(durable.len()) <= lengths.max(),
+                    "seed {seed} step {step}: a durable length of {}",
+                    durable.len()
+                );
+                for (at, since) in floor.iter().enumerate().step_by(61) {
+                    let since = (*since).max(length_floor);
+                    let held = durable.get(at);
+                    assert!(
+                        seen[since..].iter().any(|then| then.get(at) == held)
+                            // A hole that no sync flushed reads the fill.
+                            || held == Some(&0)
+                                && seen[since..].iter().any(|then| at >= then.len()),
+                        "seed {seed} step {step}: byte {at} is durably {held:?}, not since {since}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The bytes and the length that arrive while a sync runs stay volatile.
+    #[test]
+    fn a_sync_leaves_later_writes_volatile() {
+        reset_sim_rng();
+        let config = StorageConfiguration::fast_local();
+        let mut image = FileImage::new(0, 7, false);
+        image.write(0, &[1; 700]);
+        let point = image.sync_point(None);
+        assert_eq!(point.flushed_bytes(), 1024);
+        image.write(700, &[2; 1000]);
+        assert_eq!(
+            image.sync(&point, &config, &always_eligible),
+            Vec::<u64>::new()
+        );
+        assert_eq!(image.durable_bytes(), [1; 700]);
+        assert_eq!(image.dirty_sectors(), [1, 2, 3], "sector 1 grew");
+        // The late write is lost in the crash; the synced bytes are not.
+        let lossy = StorageConfiguration {
+            clean_crash_probability: 0.0,
+            crash_lost_probability: 1.0,
+            length_survives_crash_probability: 0.0,
+            ..config
+        };
+        let report = image.crash("f", &lossy, false, &always_eligible);
+        assert_eq!(report.lost_synced, Vec::<u64>::new());
+        assert_eq!(image.visible_bytes()[..700], [1; 700]);
+        assert!(!image.visible_bytes().contains(&2));
     }
 }

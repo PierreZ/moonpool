@@ -189,6 +189,8 @@ pub(crate) struct PendingStorageOp {
     /// [`RecordBook::keys_for_write`](super::records::RecordBook::keys_for_write)),
     /// which its bytes take when it lands.
     pub(crate) keys: Vec<(std::ops::Range<u64>, crate::storage::keys::Key)>,
+    /// For a sync: what it covers, taken when it was issued.
+    pub(crate) sync_point: Option<crate::storage::image::SyncPoint>,
 }
 
 /// A namespace operation the engine applies when its completion runs.
@@ -216,6 +218,16 @@ pub(crate) struct PendingNamespaceOp {
     /// detached and still lands, as a real `rename(2)` that a dropped
     /// future started still does.
     pub(crate) wait: Wait,
+    /// For a directory sync: the process's names when it was issued.
+    pub(crate) synced: Option<SyncedNames>,
+}
+
+/// The names one process sees at one moment: what a directory sync issued
+/// then makes durable, in its directory.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SyncedNames {
+    pub(crate) files: BTreeMap<Name, FileId>,
+    pub(crate) directories: BTreeSet<Name>,
 }
 
 /// How an in-flight operation ends.
@@ -456,6 +468,25 @@ impl StorageState {
             .values()
             .filter(|handle| !handle.is_closed || !handle.pending_ops.is_empty())
             .map(|handle| handle.file_id)
+    }
+
+    /// The names `ip` sees now.
+    pub(crate) fn names_of(&self, ip: IpAddr) -> SyncedNames {
+        let first = (ip, String::new());
+        SyncedNames {
+            files: self
+                .path_to_file
+                .range(first.clone()..)
+                .take_while(|((owner, _), _)| *owner == ip)
+                .map(|(name, file_id)| (name.clone(), *file_id))
+                .collect(),
+            directories: self
+                .directories
+                .range(first..)
+                .take_while(|(owner, _)| *owner == ip)
+                .cloned()
+                .collect(),
+        }
     }
 
     pub(crate) fn config_for(&self, ip: IpAddr) -> &StorageConfiguration {
