@@ -5,13 +5,9 @@ description: Change moonpool's simulated world safely - SimWorld and the single 
 
 # Changing the world
 
-This codebase is yours: how it's built is your call, and you'll keep building
-on it. What moonpool is for stays Pierre's call (root `AGENTS.md`). Merge
-repeated code and fix what you find next to your change, in the same PR.
-
-The simulated world is split by **ownership**, and every determinism bug in
-this repository's history came from blurring one of the lines below or from a
-draw taken outside the one stream. Read the FoundationDB material first:
+The simulated world is split by **ownership**. A determinism bug comes from
+blurring one of the lines below, or from a draw taken outside the one stream.
+Read the FoundationDB material first:
 `docs/analysis/foundationdb/layer-1-flow-runtime.md` before anything in
 `actor.cpp`, `docs/analysis/foundationdb/simulation.md` for the sim2 model
 (virtual time, the event queue, `Sim2Conn`, connection close, the
@@ -44,9 +40,9 @@ Where our types come from, in the local copies under `docs/references/`:
 
 Components return **ordered scheduling and cancellation effects** and
 `WakeBatch`es to the coordinator; the coordinator applies them and wakes
-after the lock is released. Two rules are absolute: never move component
-state or wakers back into `SimInner`, and never invoke a waker while holding
-the world lock (a woken task may re-enter the world on the same thread).
+after the lock is released. Component state and wakers stay out of
+`SimInner`, and no waker is invoked while the world lock is held: a woken task
+may re-enter the world on the same thread.
 
 ## Randomness
 
@@ -58,7 +54,7 @@ anywhere shifts everything after it. When you add a decision, draw it from
 the stream, draw it a **fixed** number of times regardless of outcome
 (`sim_random_bool` is always one draw; a resample loop is not), and expect the
 canary tests (`tests/determinism_canary.rs`, `tests/determinism.rs`) to be the
-first thing that tells you if you got it wrong. `rand::thread_rng`,
+first thing that tells you if you got it wrong. `rand::rng()`,
 `HashMap` iteration, `Instant::now` and statics that outlive
 `reset_per_iteration_state` are the four ways a draw escapes.
 

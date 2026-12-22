@@ -54,7 +54,7 @@ Then a draw left the single stream. Run the canary tests
 diverging draw (`DeterminismViolation::Diverged { index, .. }`, or
 `ExtraDraws` / `Unconsumed`). Bisect toward that index with
 `rng_call_count()` and `set_rng_breakpoints`. In the runtime the culprits are:
-a `rand::thread_rng()` or `HashMap` iteration inside an engine, a wall-clock
+a `rand::rng()` or `HashMap` iteration inside an engine, a wall-clock
 read in `runner/wall_clock.rs` leaking into a decision, a thread-local or
 static not reset in `reset_per_iteration_state`, a detached task from a
 previous iteration, or a `select!` not routed through `install_select_offset`.

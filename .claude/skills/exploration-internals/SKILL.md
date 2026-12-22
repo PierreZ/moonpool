@@ -5,10 +5,6 @@ description: Work on moonpool-explorer, the fork-based frontier exploration - co
 
 # Exploration internals
 
-This codebase is yours: how it's built is your call, and you'll keep building
-on it. What moonpool is for stays Pierre's call (root `AGENTS.md`). Merge
-repeated code and fix what you find next to your change, in the same PR.
-
 `crates/moonpool-explorer` turns runs into accumulated knowledge: a timeline
 that reaches a globally new interesting state is remembered as a **recipe**,
 a controller schedules bounded continuations from it, and timelines that find

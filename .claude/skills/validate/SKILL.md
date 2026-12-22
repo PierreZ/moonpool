@@ -53,19 +53,10 @@ nix develop --command bash -c 'cd website/site && npm ci && npm run build'
 nix develop --command bash -c 'cd website/site && npm test'
 ```
 
-## Rules that decide how to fix a failure
+## When something fails
 
-- **Clippy pedantic is on and `#[allow(clippy::...)]` is never the fix.** A
-  warning is telling you the function is too long, the type too wide or the
-  name misleading; refactor. An allow attribute hides the signal and the next
-  reader inherits the debt.
-- **A failing assertion is a bug, not a flaky test.** Never delete or weaken an
-  `assert_always!`/`assert_sometimes!` to get green. Stop, read the trace, find
-  the root cause (`/debug-a-seed`).
-- **`unwrap()` is not accepted.** Return `Result` with `?`; for lock poisoning
-  use `.expect("RwLock poisoned: prior task panicked")`.
-- **Every public item is documented.** Missing docs fail clippy in this
-  workspace.
+The root `AGENTS.md` says how to fix a lint (*Environment*) and a failed
+assertion (*Testing*). To find the cause of a red seed, use `/debug-a-seed`.
 
 ## Remote sessions
 

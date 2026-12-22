@@ -1,7 +1,6 @@
 ---
 name: commit-and-release
 description: Write moonpool commits and understand its release flow - Conventional Commits with the crate as scope (<type>(<crate>): <description>), release-plz with one version_group across the published crates and a CHANGELOG.md per crate, draft release PRs labelled release, the no-backward-compatibility and no-deprecation policy, and which crates publish. Use when committing, when asked what the commit message should be, when a change removes or renames a public API, or when a release PR appears.
-disable-model-invocation: false
 ---
 
 # Commit and release
@@ -15,10 +14,8 @@ Conventional Commits with the crate as the scope:
 ```
 
 Types: `fix`, `feat`, `build`, `chore`, `ci`, `docs`, `style`, `refactor`,
-`perf`, `test`. The scope is the crate short name (`moonpool-sim`,
-`moonpool-core`, `moonpool-explorer`, `moonpool-assertions`,
-`moonpool-buggify`, `moonpool-prometheus`, `xtask`,
-`book`); a workspace-wide change may omit it. release-plz parses the type to
+`perf`, `test`. The scope is the name of a folder of `crates/`, or `book`; a
+workspace-wide change may omit it. release-plz parses the type to
 group the changelog and to pick the bump (`features_always_increment_minor`:
 a `feat` bumps the minor even at 0.x), so the type is not decoration.
 
@@ -36,10 +33,9 @@ identifier in a commit or PR.
 
 ## Compatibility policy
 
-The library is not in external use beyond the projects that pin it by git
-rev. Prefer replacing code over maintaining backward compatibility, and
-delete old APIs when replacing them; there is no deprecation cycle. A
-removed or renamed public item still needs its book mentions updated
+Replace an API and delete the old one: there is no deprecation cycle (root
+`AGENTS.md`). A removed or renamed public item still needs its book mentions
+updated
 (`grep -rn <name> book/src`) and a changelog-visible commit type.
 
 ## Release flow (`release-plz.toml`)
