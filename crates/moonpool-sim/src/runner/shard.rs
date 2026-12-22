@@ -1141,6 +1141,48 @@ mod tests {
         book
     }
 
+    /// The step check keeps its answer while the engine does not change, so
+    /// a loss of records alone, with no whole copy lost, must count as a
+    /// change, and so must their repair.
+    #[test]
+    fn the_step_check_sees_records_lost_and_repaired() {
+        let book = book(3, GroupFaults::Dynamic);
+        book.declare(
+            None,
+            Duration::ZERO,
+            declaration("s", Some(Keep::Majority), &[1, 2, 3], None),
+        );
+        let shows = |damaged: &'static [u64]| {
+            move |_: IpAddr| {
+                let mut marks = CopyMarks::default();
+                marks.keyed.insert("s".to_string());
+                if !damaged.is_empty() {
+                    marks.records.insert(
+                        "s".to_string(),
+                        crate::engine::Records {
+                            damaged: damaged.iter().copied().collect(),
+                            dirty: BTreeSet::new(),
+                        },
+                    );
+                }
+                marks
+            }
+        };
+        let mut now = 0;
+        let mut step = |damaged| {
+            now += 1;
+            book.refresh((None, None), &shows(damaged));
+            book.tick(Duration::from_millis(now))
+        };
+        assert_eq!(step(&[]), Vec::new(), "every record is whole");
+        assert_eq!(
+            step(&[1]),
+            vec![("s".to_string(), 0, 0, 3, 2)],
+            "no copy keeps record 1, and no fault was judged"
+        );
+        assert_eq!(step(&[]), Vec::new(), "record 1 is written again");
+    }
+
     #[test]
     fn a_new_call_overwrites_and_the_rule_is_remembered() {
         let book = book(4, GroupFaults::Dynamic);
