@@ -566,6 +566,7 @@ impl StorageEngine {
                 message: "sync failed: writeback error (simulated)".to_string(),
             });
         }
+        self.state.end_fenced_cuts(owner_ip);
         Ok(())
     }
 
@@ -875,6 +876,7 @@ impl StorageEngine {
         let Some(file) = self.state.files.get_mut(&file_id) else {
             return;
         };
+        let before = file.image.keys().clone();
         let sectors = file.image.fail_writeback(revert, &weigh);
         if revert {
             // The bytes are gone from the cache: the disk shows the copy
@@ -884,6 +886,7 @@ impl StorageEngine {
             }
         }
         file.writeback.count += 1;
+        self.state.note_taken_from(owner_ip, file_id, &before);
         if revert {
             assert_reachable!("disk fault: failed writeback reverted the cache");
         } else {

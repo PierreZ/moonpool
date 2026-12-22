@@ -719,6 +719,31 @@ fn a_torn_last_batch_is_dropped_whole() {
     });
 }
 
+/// A crash tore the last batch before its hints were written, and a fault
+/// then damages the zeros where they would go. The journal cannot tell this
+/// from an acknowledged batch with a damaged hint and a damaged entry, so it
+/// refuses: the simulator must price the damage that way.
+#[test]
+fn damage_on_the_empty_hints_of_a_torn_last_batch_refuses_to_open() {
+    runtime().block_on(async {
+        let mut sim = sim(13);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+        let journal = put(&mut sim, journal, &[(2, 1, 100)]).await;
+        let hints = journal.layout(2).expect("live").record;
+        let (entry, entry_at) = header_spot(&journal, 2);
+        drop(journal);
+        zero(&mut sim, hints.path.clone(), hints.bytes.start, 4096).await;
+        flip(&mut sim, entry, entry_at).await;
+        flip(&mut sim, hints.path, hints.bytes.start).await;
+        let opened = reopen(&mut sim).await;
+        assert!(
+            matches!(opened, Err(OpenError::DoubleFault { batch: 2, index: 0 })),
+            "{opened:?}"
+        );
+    });
+}
+
 #[test]
 fn a_witnessed_last_batch_with_two_faults_refuses_to_open() {
     runtime().block_on(async {

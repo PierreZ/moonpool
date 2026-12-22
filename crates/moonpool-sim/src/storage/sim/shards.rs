@@ -24,12 +24,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::engine::parent_directory;
-use super::records::{Hypothesis, RecordView, Rekey, directory_of};
-use super::state::{FileId, LostEntry, Name, StorageState, Wait};
+use super::records::{Hypothesis, RecordView, Rekey, directory_of, split_key};
+use super::state::{FileId, HandleId, LostEntry, Name, StorageState, Wait};
 use crate::engine::{Aim, Fault, Quorum, Refusal};
 use crate::runner::shard::CopyMarks;
+use crate::storage::faults::normalize_path;
+use crate::storage::image::FileImage;
+use crate::storage::keys::{Key, KeyMap};
 
 /// What the disks showed during one question to the rule.
 ///
@@ -160,9 +164,9 @@ impl StorageState {
     /// Whether the code of `ip` gave up the store that `path` is a file of
     /// (`record::give_up`).
     fn is_given_up(&self, ip: IpAddr, path: &str) -> bool {
-        self.given_up.get(&ip).is_some_and(|directories| {
-            directories.contains(directory_of(&crate::storage::faults::normalize_path(path)))
-        })
+        self.given_up
+            .get(&ip)
+            .is_some_and(|directories| directories.contains(directory_of(&normalize_path(path))))
     }
 
     /// The code of `ip` renamed the file at `from` to `to`. A file with a
@@ -185,7 +189,7 @@ impl StorageState {
     /// up there is one again.
     pub(crate) fn holds_store_again(&mut self, ip: IpAddr, path: &str) {
         if let Some(directories) = self.given_up.get_mut(&ip) {
-            directories.remove(directory_of(&crate::storage::faults::normalize_path(path)));
+            directories.remove(directory_of(&normalize_path(path)));
         }
     }
 
@@ -313,7 +317,7 @@ impl StorageState {
                 _ => Vec::new(),
             };
             for path in paths {
-                let path = crate::storage::faults::normalize_path(path);
+                let path = normalize_path(path);
                 now.damage.push((path.clone(), 0..u64::MAX));
                 now.lost.push(path);
             }
@@ -371,6 +375,164 @@ impl StorageState {
             damage,
             durable: false,
             ..crash.clone()
+        }
+    }
+
+    /// The images of the files that have a name on `ip`'s disk.
+    fn images_of(&self, ip: IpAddr) -> impl Iterator<Item = (&str, FileId, &FileImage)> {
+        self.path_to_file
+            .range((ip, String::new())..)
+            .take_while(move |((owner, _), _)| *owner == ip)
+            .filter_map(|((_, path), file_id)| {
+                let file = self.files.get(file_id)?;
+                Some((path.as_str(), *file_id, &file.image))
+            })
+    }
+
+    /// The files of `ip` where wrong bytes that hold no record stand beside
+    /// a cut record, now or with `fault` ([`Hypothesis::cut`]). Empty when
+    /// each shard of the machine repairs damage: the cut costs those
+    /// nothing more.
+    pub(super) fn cut_files_of(&self, ip: IpAddr, fault: &Hypothesis) -> BTreeSet<Arc<str>> {
+        if self
+            .machine_shards(ip)
+            .iter()
+            .all(|shard| self.repairs_of(shard))
+        {
+            return BTreeSet::new();
+        }
+        // Only damage makes the answer count, and the walk over the keys
+        // is long.
+        let damaged = || {
+            !fault.damage.is_empty()
+                || self
+                    .images_of(ip)
+                    .any(|(_, _, image)| !image.damaged_sectors().is_empty())
+        };
+        let mut would_cut = BTreeSet::new();
+        if (fault.crash || fault.exit) && damaged() {
+            let mut numbers = self.records.pending_of(ip);
+            if fault.crash {
+                let images = || self.images_of(ip).map(|(_, _, image)| image);
+                numbers.extend(self.records.taken(
+                    images().map(FileImage::keys),
+                    images().map(FileImage::durable_keys),
+                ));
+            }
+            would_cut = self.records.files_beside(&numbers);
+        }
+        if would_cut.is_empty() && self.cut_files.is_empty() {
+            return would_cut;
+        }
+        // By the name each file has on the disk. A file made after the cut
+        // may have taken the name.
+        self.images_of(ip)
+            .filter(|(path, file_id, _)| {
+                let name: Arc<str> = normalize_path(path).into();
+                would_cut.contains(&name)
+                    || self
+                        .cut_files
+                        .get(&(ip, name))
+                        .is_some_and(|next| file_id < next)
+            })
+            .map(|(path, _, _)| path.into())
+            .collect()
+    }
+
+    /// The records on `ip`'s disk, before the device takes some of their
+    /// bytes back (see [`note_taken`](Self::note_taken)).
+    pub(super) fn keys_on(&self, ip: IpAddr) -> Vec<KeyMap> {
+        self.images_of(ip)
+            .map(|(_, _, image)| image.keys().clone())
+            .collect()
+    }
+
+    /// A crash took back bytes that `ip` had written: the records of
+    /// `before` that lost some of their bytes are cut.
+    pub(super) fn note_taken(&mut self, ip: IpAddr, before: &[KeyMap]) {
+        let cut = self
+            .records
+            .taken(before, self.images_of(ip).map(|(_, _, image)| image.keys()));
+        self.note_cut(ip, &cut);
+    }
+
+    /// The device took back bytes of one file of `ip` while its process
+    /// runs (a failed writeback, the cache dropped after one), as in
+    /// [`note_taken`](Self::note_taken): the process can open its store
+    /// again and read the torn batch before any crash.
+    pub(super) fn note_taken_from(&mut self, ip: IpAddr, file_id: FileId, before: &KeyMap) {
+        let after = self.files.get(&file_id).map(|file| file.image.keys());
+        let cut = self.records.taken([before], after);
+        self.note_cut(ip, &cut);
+    }
+
+    /// The disk refused a write of `ip` that carried `keys`: the records
+    /// there are cut, as in [`note_taken_from`](Self::note_taken_from).
+    pub(super) fn note_refused(&mut self, (ip, keys): &(IpAddr, Vec<(Range<u64>, Key)>)) {
+        let cut = keys.iter().map(|(_, key)| split_key(*key).0).collect();
+        self.note_cut(*ip, &cut);
+    }
+
+    /// The program closed `handle_id`: a record it was still writing in the
+    /// file is cut (a commit whose future was dropped halfway), as in
+    /// [`note_taken_from`](Self::note_taken_from).
+    pub(super) fn note_closed(&mut self, handle_id: HandleId) {
+        let file = self
+            .handles
+            .get(&handle_id)
+            .and_then(|handle| self.files.get(&handle.file_id));
+        if let Some((ip, path)) = file.map(|file| (file.owner_ip, normalize_path(&file.path))) {
+            let cut = self.records.pending_in(ip, &path);
+            self.note_cut(ip, &cut);
+        }
+    }
+
+    /// The boot of `ip` ends: the records it was still writing are cut.
+    pub(super) fn note_pending_cut(&mut self, ip: IpAddr) {
+        let cut = self.records.pending_of(ip);
+        self.note_cut(ip, &cut);
+    }
+
+    /// Keep the files beside the declarations `numbers` of `ip`, which are
+    /// cut ([`files_beside`](super::records::RecordBook::files_beside)),
+    /// until [`end_fenced_cuts`](Self::end_fenced_cuts).
+    pub(super) fn note_cut(&mut self, ip: IpAddr, numbers: &BTreeSet<u64>) {
+        let next = FileId(self.next_file_id);
+        for path in self.records.files_beside(numbers) {
+            self.cut_files.insert((ip, path), next);
+        }
+    }
+
+    /// Forget the cuts of `ip` that a later record fenced: one that is
+    /// durable and whole in files made after the cut, in the same
+    /// directory. A journal starts a new pair of files at each open, and
+    /// never reads the torn batch again once the header of that pair (or a
+    /// first batch in it) is there. A record in an older file proves
+    /// nothing, nor does one that a crash can still take.
+    pub(super) fn end_fenced_cuts(&mut self, ip: IpAddr) {
+        if !self.cut_files.keys().any(|(owner, _)| *owner == ip) {
+            return;
+        }
+        let fenced: Vec<(IpAddr, Arc<str>)> = self
+            .cut_files
+            .iter()
+            .filter(|((owner, _), _)| *owner == ip)
+            .filter(|((_, cut), next)| {
+                self.records.any_whole(
+                    self.images_of(ip)
+                        .filter(|(path, file_id, _)| {
+                            file_id >= *next
+                                && directory_of(&normalize_path(path)) == directory_of(cut)
+                                && self.durable_paths.get(&(ip, (*path).to_string()))
+                                    == Some(file_id)
+                        })
+                        .map(|(_, _, image)| image.durable_keys()),
+                )
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in fenced {
+            self.cut_files.remove(&name);
         }
     }
 
@@ -675,7 +837,7 @@ impl StorageState {
     /// The claims on the file `path` of `ip`: the shards, and the prefixes
     /// of the families.
     pub(crate) fn claims_of(&self, ip: IpAddr, path: &str) -> [BTreeSet<std::sync::Arc<str>>; 2] {
-        let path = crate::storage::faults::normalize_path(path);
+        let path = normalize_path(path);
         [&self.claims, &self.families]
             .map(|book| book.get(&ip).and_then(|files| files.get(&path)).cloned())
             .map(Option::unwrap_or_default)
@@ -2739,6 +2901,217 @@ mod tests {
             !state.fault_allowed(ip(A), &unreadable, true),
             "a sector it cannot read costs A's copy, and B alone is too few"
         );
+    }
+
+    /// On A, a store of `s` that repairs nothing: a pair of files with one
+    /// header record in both, record 1 durable in `d/data`, and zeros with
+    /// no record in `d/hint`. An older pair, `d/old.data` and `d/old.hint`,
+    /// holds a header alone.
+    fn pairs() -> SimWorld {
+        let (mut sim, book) = world();
+        book.declare(
+            Some(ip(A)),
+            Duration::ZERO,
+            Declaration {
+                name: "s".to_string(),
+                keep: None,
+                sets: Some(vec![replicas([A, B, C])]),
+                epoch: None,
+                site: "test",
+                repairs: Some(false),
+            },
+        );
+        for owner in [B, C] {
+            write_record(&mut sim, owner, "d/data", Some(1), true);
+        }
+        write_pair(&mut sim, 10, ["d/old.data", "d/old.hint"]);
+        write_pair(&mut sim, 11, ["d/data", "d/hint"]);
+        write_in(&mut sim, "d/data", 1, 512, true);
+        sim
+    }
+
+    /// [`pairs`], then A writes record 2 to `d/data` with no sync, and C is
+    /// wiped.
+    fn cut_store() -> SimWorld {
+        let mut sim = pairs();
+        write_in(&mut sim, "d/data", 2, 1024, false);
+        sim.refresh_shard_copies(None);
+        assert!(sim.admit_fault(&Fault::Wipe(ip(C))).is_ok(), "A and B stay");
+        sim
+    }
+
+    /// The files beside a cut record on A.
+    fn cut_files(sim: &SimWorld) -> Vec<String> {
+        let world = sim.inner.read();
+        let cut = world
+            .storage
+            .state
+            .cut_files_of(ip(A), &Hypothesis::default());
+        cut.iter().map(ToString::to_string).collect()
+    }
+
+    /// Create the two files of a pair on A, durable: one header record in
+    /// block 0 of both, and a block of zeros with no record.
+    fn write_pair(sim: &mut SimWorld, id: u64, paths: [&'static str; 2]) {
+        let provider = sim.storage_provider(ip(A));
+        owned(sim, A, async move {
+            provider.create_dir_all("d").await.expect("mkdir");
+            moonpool_buggify::record!("s", id, paths.map(|path| (path, 0..512)));
+            for path in paths {
+                let options = OpenOptions::create_write();
+                let file = provider.open(path, options).await.expect("open");
+                let mut bytes = [0; 1024];
+                bytes[..512].fill(9);
+                file.write_at(0, &bytes).await.expect("write");
+                file.sync_all().await.expect("sync");
+            }
+            provider.sync_dir("d").await.expect("sync dir");
+        });
+    }
+
+    /// Write record `id` in the sector at `at` of `path` on A.
+    fn write_in(sim: &mut SimWorld, path: &'static str, id: u64, at: u64, sync: bool) {
+        let provider = sim.storage_provider(ip(A));
+        owned(sim, A, async move {
+            let options = OpenOptions::read_write();
+            let file = provider.open(path, options).await.expect("open");
+            moonpool_buggify::record!("s", id, [(path, at..at + 512)]);
+            file.write_at(at, &[7; 512]).await.expect("write");
+            if sync {
+                file.sync_all().await.expect("sync");
+            }
+        });
+    }
+
+    /// Whether the rule allows wrong bytes in the zeros of `path` on A.
+    fn rot_allowed(sim: &SimWorld, path: &str) -> bool {
+        let rot = Hypothesis::damage(path, 512..1024);
+        let world = sim.inner.read();
+        world.storage.state.fault_allowed(ip(A), &rot, true)
+    }
+
+    /// A crash cut the last write of a store that repairs nothing. Wrong
+    /// bytes in the zeros where its hints would go then look like a second
+    /// fault in a batch that was acknowledged, and a journal refuses to
+    /// open. So they cost the copy, until the header of a new pair is
+    /// durable: the open that writes it fences the torn batch. (#793, seed
+    /// 563200878865253723 of the paros journal, level top.)
+    #[test]
+    fn damage_beside_a_write_a_crash_cut_costs_a_store_that_repairs_nothing() {
+        let mut sim = cut_store();
+        assert!(rot_allowed(&sim, "d/hint"), "no crash yet: the store runs");
+        sim.simulate_crash_for_process(ip(A), true);
+        assert!(!rot_allowed(&sim, "d/hint"), "beside the torn write");
+        assert!(rot_allowed(&sim, "d/old.hint"), "no torn write there");
+
+        write_in(&mut sim, "d/old.data", 9, 512, true);
+        assert!(!rot_allowed(&sim, "d/hint"), "an older file fences nothing");
+        write_pair(&mut sim, 12, ["d/new.data", "d/new.hint"]);
+        assert!(rot_allowed(&sim, "d/hint"), "the new pair fences the batch");
+    }
+
+    /// A writeback fails, and the process drops its cache (an open of the
+    /// store reads from the device) while it runs: the same cut, with no
+    /// crash and no end of a boot.
+    #[test]
+    fn a_write_the_device_took_back_is_cut_before_any_crash() {
+        let mut sim = pairs();
+        let failing = crate::StorageConfiguration {
+            writeback_error_probability: 1.0,
+            writeback_error_revert_probability: 0.0,
+            ..crate::StorageConfiguration::fast_local()
+        };
+        sim.set_process_storage_config(ip(A), failing);
+        write_in(&mut sim, "d/data", 2, 1024, false);
+        sim.set_process_storage_config(ip(A), crate::StorageConfiguration::fast_local());
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let options = OpenOptions::read_write();
+            let file = provider.open("d/data", options).await.expect("open");
+            file.drop_cache().await.expect("drop the cache");
+        });
+        assert_eq!(cut_files(&sim), ["d/hint"], "beside record 2");
+    }
+
+    /// A commit dropped halfway closes its files with half a record written,
+    /// over zeros made durable before it: the record is cut. With no damage
+    /// beside it, a crash there costs the copy nothing: it takes back a
+    /// write nobody was told of.
+    #[test]
+    fn a_dropped_commit_is_cut_and_a_crash_over_it_is_free() {
+        for path in ["d/data", "d/hint"] {
+            let mut sim = pairs();
+            let provider = sim.storage_provider(ip(A));
+            // The write covers half the record.
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let file = provider.open(path, options).await.expect("open");
+                file.write_at(1024, &[0; 1024]).await.expect("grow");
+                file.sync_all().await.expect("sync");
+                moonpool_buggify::record!("s", 2, [(path, 1024..2048)]);
+                file.write_at(1024, &[7; 512]).await.expect("write");
+            });
+            let beside = if path == "d/data" { "d/hint" } else { "d/data" };
+            assert_eq!(cut_files(&sim), [beside], "the commit was dropped");
+            sim.refresh_shard_copies(None);
+            assert!(sim.admit_fault(&Fault::Wipe(ip(C))).is_ok(), "A and B stay");
+            assert!(sim.admit_fault(&Fault::Reboot(ip(A))).is_ok(), "{path}");
+        }
+    }
+
+    /// A crash that tears the rewrite of a twin cuts nothing: the code reads
+    /// the other copy.
+    #[test]
+    fn a_torn_twin_is_not_a_cut_record() {
+        let mut sim = pairs();
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            moonpool_buggify::record!("s", 11, [("d/data", 0..512), ("d/hint", 0..512)]);
+            let options = OpenOptions::read_write();
+            let file = provider.open("d/data", options).await.expect("open");
+            file.write_at(0, &[8; 512]).await.expect("the first copy");
+        });
+        sim.simulate_crash_for_process(ip(A), true);
+        assert!(cut_files(&sim).is_empty(), "{:?}", cut_files(&sim));
+    }
+
+    /// The disk refuses the write of a record: the process can open its
+    /// store again and read what the batch left, before any crash.
+    #[test]
+    fn a_record_the_disk_refused_is_cut_before_any_crash() {
+        let mut sim = pairs();
+        let failing = crate::StorageConfiguration {
+            write_eio_probability: 1.0,
+            ..crate::StorageConfiguration::fast_local()
+        };
+        sim.set_process_storage_config(ip(A), failing);
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let options = OpenOptions::read_write();
+            let file = provider.open("d/data", options).await.expect("open");
+            moonpool_buggify::record!("s", 2, [("d/data", 1024..1536)]);
+            assert!(file.write_at(1024, &[7; 512]).await.is_err(), "refused");
+        });
+        sim.set_process_storage_config(ip(A), crate::StorageConfiguration::fast_local());
+        assert_eq!(cut_files(&sim), ["d/hint"], "beside record 2");
+    }
+
+    /// The same two faults in the other order: the crash that would cut the
+    /// write pays for the damage that is there already.
+    #[test]
+    fn a_crash_that_cuts_a_write_pays_for_the_damage_beside_it() {
+        for (rotted, allowed) in [("d/old.hint", true), ("d/hint", false)] {
+            let sim = cut_store();
+            let placed = sim
+                .corrupt_process_file_bytes_gated(ip(A), rotted, 600..601)
+                .expect("the hint file");
+            assert!(placed, "the store runs: it reads around the damage");
+            assert_eq!(
+                sim.admit_fault(&Fault::Reboot(ip(A))).is_ok(),
+                allowed,
+                "damage in {rotted}"
+            );
+        }
     }
 
     /// The end of a boot with no crash physics (a kill that keeps the page

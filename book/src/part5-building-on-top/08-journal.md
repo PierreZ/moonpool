@@ -453,7 +453,12 @@ the data file and of the hint file (identifier `u64::MAX - 1 - n` for pair
 `n`), declared when the pair is created and when a scrub rewrites a copy.
 A store that repairs nothing (`shard!(.., repairs = false)`) reads around
 damage with no key, so only these records tell the simulator that damage
-on both copies of a twin loses the store. Outside a simulation nothing is
+on both copies of a twin loses the store. Beside a last batch that a crash tore, damage with no key in the hint file
+costs the store too, until the header of the next pair is durable: the empty
+hint blocks of that batch, once damaged, look like the hints of an
+acknowledged one, and the open refuses with a double fault. A journal that
+names its shard declares no header, so there the simulator does not see
+this. Outside a simulation nothing is
 declared and the arguments are never built.
 
 ## Testing It Under Chaos::Storage

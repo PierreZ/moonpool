@@ -194,6 +194,7 @@ fn cost_bare(
         } else {
             // A store reads around wrong bytes with no record, never
             // around a sector it cannot read (`bare_unreadable_in`).
+            // Nor beside a record a crash cut (`Hypothesis::cut`).
             if *unreadable {
                 view.unreadable.extend(shards.iter().map(|s| Arc::clone(s)));
             }
@@ -573,9 +574,114 @@ impl RecordBook {
     /// The declarations keyed on `images` that a location does not hold
     /// though the code did not take it away: the ones a crash tore.
     pub(crate) fn torn<'a>(&self, images: impl IntoIterator<Item = &'a FileImage>) -> Vec<u64> {
+        self.carried(images.into_iter().map(FileImage::keys))
+            .into_iter()
+            .filter(|(number, locations)| self.is_torn(*number, locations))
+            .map(|(number, _)| number)
+            .collect()
+    }
+
+    /// The declarations that carry their key on fewer bytes in `after` than
+    /// in `before`.
+    pub(crate) fn taken<'a>(
+        &self,
+        before: impl IntoIterator<Item = &'a KeyMap>,
+        after: impl IntoIterator<Item = &'a KeyMap>,
+    ) -> BTreeSet<u64> {
+        let after = self.carried(after);
+        self.carried(before)
+            .into_iter()
+            .filter(|(number, locations)| {
+                locations.iter().any(|(index, bytes)| {
+                    let kept = after.get(number).and_then(|kept| kept.get(index));
+                    kept.is_none_or(|kept| kept < bytes)
+                })
+            })
+            .map(|(number, _)| number)
+            .collect()
+    }
+
+    /// The declarations that the process at `ip` still writes.
+    pub(crate) fn pending_of(&self, ip: IpAddr) -> BTreeSet<u64> {
+        self.pending
+            .iter()
+            .copied()
+            .filter(|number| {
+                self.declarations
+                    .get(number)
+                    .is_some_and(|declaration| declaration.owner == Some(ip))
+            })
+            .collect()
+    }
+
+    /// The files that share a declaration with a file of the declarations
+    /// `numbers`, and hold none of those: the hint file beside the data file
+    /// of an entry, which the header of the pair names. The files of a cut
+    /// record are not among them: more damage on a record that is torn
+    /// already changes nothing, and a twin (both copies are its locations)
+    /// is read from its other copy.
+    pub(crate) fn files_beside(&self, numbers: &BTreeSet<u64>) -> BTreeSet<Arc<str>> {
+        let held: BTreeSet<(Option<IpAddr>, &Arc<str>)> = numbers
+            .iter()
+            .filter_map(|number| self.declarations.get(number))
+            .flat_map(|cut| cut.locations.iter().map(|at| (cut.owner, &at.path)))
+            .collect();
+        if held.is_empty() {
+            return BTreeSet::new();
+        }
+        let holds = |owner, path| held.contains(&(owner, path));
+        self.declarations
+            .values()
+            .filter(|beside| {
+                let mut locations = beside.locations.iter();
+                locations.any(|at| holds(beside.owner, &at.path))
+            })
+            .flat_map(|beside| beside.locations.iter().map(|at| (beside.owner, &at.path)))
+            .filter(|(owner, path)| !holds(*owner, path))
+            .map(|(_, path)| Arc::clone(path))
+            .collect()
+    }
+
+    /// The declarations still being written that hold a location in `path`.
+    pub(crate) fn pending_in(&self, ip: IpAddr, path: &str) -> BTreeSet<u64> {
+        let mut pending = self.pending_of(ip);
+        pending.retain(|number| {
+            self.declarations
+                .get(number)
+                .is_some_and(|cut| cut.locations.iter().any(|at| *at.path == *path))
+        });
+        pending
+    }
+
+    /// Whether `maps` hold a declaration whole that is neither pending nor
+    /// abandoned.
+    pub(crate) fn any_whole<'a>(&self, maps: impl IntoIterator<Item = &'a KeyMap>) -> bool {
+        self.carried(maps).iter().any(|(number, locations)| {
+            !self.pending.contains(number)
+                && !self.is_torn(*number, locations)
+                && self
+                    .declarations
+                    .get(number)
+                    .is_some_and(|declaration| !declaration.abandoned)
+        })
+    }
+
+    /// Whether a location of declaration `number` does not hold its record,
+    /// when `locations` says how many of its bytes carry its key.
+    fn is_torn(&self, number: u64, locations: &BTreeMap<u16, u64>) -> bool {
+        self.declarations.get(&number).is_some_and(|declaration| {
+            declaration.tears(|index| locations.get(&index).copied().unwrap_or_default())
+        })
+    }
+
+    /// How many bytes of each location of each declaration carry its key.
+    fn carried<'a>(
+        &self,
+        maps: impl IntoIterator<Item = &'a KeyMap>,
+    ) -> BTreeMap<u64, BTreeMap<u16, u64>> {
         let mut carried: BTreeMap<u64, BTreeMap<u16, u64>> = BTreeMap::new();
-        for image in images {
-            for (bytes, key) in image.keys().runs() {
+        for map in maps {
+            for (bytes, key) in map.runs() {
                 let (number, index) = split_key(key);
                 let inside = self
                     .declarations
@@ -586,14 +692,6 @@ impl RecordBook {
             }
         }
         carried
-            .into_iter()
-            .filter(|(number, locations)| {
-                self.declarations.get(number).is_some_and(|declaration| {
-                    declaration.tears(|index| locations.get(&index).copied().unwrap_or_default())
-                })
-            })
-            .map(|(number, _)| number)
-            .collect()
     }
 
     /// Abandon the declarations `numbers` (see [`Declaration::abandoned`]).
@@ -713,8 +811,7 @@ impl RecordBook {
                 })
                 .cloned()
                 .collect();
-            let unreadable = fault.bare_unreadable_in(path, image, &kept);
-            if unreadable || fault.bare_damage_in(path, image, &kept) {
+            if let Some(unreadable) = fault.bare_in(path, image, &kept) {
                 *bare_damage
                     .entry(directory_of(path).to_string())
                     .or_default() |= unreadable;
@@ -1047,11 +1144,13 @@ impl super::state::StorageState {
                 .or_default()
                 .insert(shard);
         }
-        if claimed.is_empty() {
+        let cut = self.cut_files_of(ip, fault);
+        if claimed.is_empty() && cut.is_empty() {
             return self.records.view(files, fault);
         }
         let fault = Hypothesis {
             claimed,
+            cut,
             ..fault.clone()
         };
         self.records.view(files, &fault)
@@ -1108,6 +1207,15 @@ pub(crate) struct Hypothesis {
     /// loses some sectors of a write and keeps others abandons the
     /// declaration, so its keys on the bytes kept count as no key.
     pub(crate) torn: BTreeSet<u64>,
+    /// The files beside a record that a crash or the end of a boot cut, now
+    /// or with this fault ([`StorageState::cut_files_of`] fills it in). A
+    /// journal reads its last batch without knowing if it was acknowledged:
+    /// damage beside a torn entry, also on bytes that hold no record (the
+    /// zeros where its hints would go), looks like a second fault in an
+    /// acknowledged batch, and even a store that repairs nothing refuses.
+    ///
+    /// [`StorageState::cut_files_of`]: super::state::StorageState::cut_files_of
+    pub(crate) cut: BTreeSet<Arc<str>>,
 }
 
 /// A write as the record book prices it: its normalized path, its bytes,
@@ -1164,6 +1272,17 @@ impl Hypothesis {
 
     /// Whether a damaged byte of `path` (marked on `image`, or struck by
     /// the fault) carries none of `runs`.
+    /// Whether bytes of `path` with no key are damaged, and then whether a
+    /// store that repairs nothing refuses them too: they do not read, or
+    /// they stand beside a record that a crash cut ([`Self::cut`]).
+    fn bare_in(&self, path: &str, image: &FileImage, runs: &[(Range<u64>, Key)]) -> Option<bool> {
+        if self.bare_unreadable_in(path, image, runs) {
+            return Some(true);
+        }
+        self.bare_damage_in(path, image, runs)
+            .then(|| self.cut.contains(path))
+    }
+
     /// Whether a sector of `path` that does not read (a latent sector error,
     /// or one this fault plants) holds bytes with no key. A store reads
     /// around wrong bytes that hold no record, but what a sector it cannot

@@ -169,6 +169,7 @@ impl StorageEngine {
         for file_id in synced.files.into_values() {
             self.drop_file_if_unlinked(file_id);
         }
+        self.state.end_fenced_cuts(ip);
     }
 
     /// The future waiting on namespace operation `operation_id` was
