@@ -68,5 +68,9 @@ path = "src/bin/sim/journal.rs"
 name = "sim-helix"
 path = "src/bin/sim/helix.rs"
 
+[[bin]]
+name = "sim-shards"
+path = "src/bin/sim/shards.rs"
+
 [lints]
 workspace = true

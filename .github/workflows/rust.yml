@@ -334,7 +334,7 @@ jobs:
         # checks that every binary runs in exactly one job.
         include:
           - name: examples
-            binaries: maze axum-web metrics-service topology operator
+            binaries: maze axum-web metrics-service topology operator shards
           - name: rpc
             binaries: rpc
           - name: dungeon-explore
