@@ -25,7 +25,7 @@ use std::ops::Range;
 
 use super::engine::parent_directory;
 use super::records::{Hypothesis, RecordView, Rekey, directory_of};
-use super::state::{FileId, LosingStore, LostEntry, Name, StorageState};
+use super::state::{FileId, LostEntry, Name, StorageState};
 use crate::engine::{Aim, Fault, Quorum, Refusal};
 use crate::runner::shard::CopyMarks;
 
@@ -51,15 +51,17 @@ impl StorageState {
             .collect();
         let now = self.disk_now(ip);
         let view = self.record_view(ip, &now);
+        let (whole, records) = self.costs_on(ip, &view, &machine);
+        marks.ruined = whole
+            .iter()
+            .filter(|shard| view.ruined.iter().any(|ruined| **ruined == ***shard))
+            .cloned()
+            .collect();
         if self.failed_disks.contains(&ip) {
+            // No copy answers until the reboot that ends the failure. A copy
+            // with nothing to rebuild it from is still ruined after it.
             marks.damaged = machine.iter().cloned().collect();
         } else {
-            let (whole, records) = self.costs_on(ip, &view, &machine);
-            marks.ruined = whole
-                .iter()
-                .filter(|shard| view.ruined.iter().any(|ruined| **ruined == ***shard))
-                .cloned()
-                .collect();
             marks.damaged = whole;
             for (shard, ids) in records {
                 marks.records.entry(shard).or_default().damaged = ids;
@@ -93,15 +95,17 @@ impl StorageState {
             .filter(|(name, _)| name.0 == ip && !self.path_to_file.contains_key(*name))
             .collect();
         let mut lost_keyed: BTreeMap<String, BTreeSet<std::sync::Arc<str>>> = BTreeMap::new();
-        let mut unpriced = Vec::new();
-        let mut lost_copies = LosingStore::default();
+        let mut unowned = Vec::new();
+        let mut lost_owned: BTreeMap<String, BTreeSet<std::sync::Arc<str>>> = BTreeMap::new();
         for (name, entry) in lost {
-            if let Some(store) = &entry.store {
-                lost_copies.shards.extend(store.shards.iter().cloned());
-                lost_copies.ruined.extend(store.ruined.iter().cloned());
-                continue;
+            if entry.owners.is_empty() && entry.families.is_empty() {
+                unowned.push(name.1.clone());
+            } else {
+                lost_owned
+                    .entry(directory_of(&name.1).to_string())
+                    .or_default()
+                    .extend(self.owners_of(ip, entry));
             }
-            unpriced.push(name.1.clone());
             lost_keyed
                 .entry(directory_of(&name.1).to_string())
                 .or_default()
@@ -128,9 +132,9 @@ impl StorageState {
             .collect();
         Hypothesis {
             damage,
-            lost: unpriced,
+            lost: unowned,
             lost_keyed,
-            lost_copies,
+            lost_owned,
             ..Hypothesis::default()
         }
     }
@@ -482,96 +486,143 @@ impl StorageState {
         (whole, records)
     }
 
-    /// The crash of `ip` is resolved: fix the price of each entry it lost
-    /// ([`LosingStore`]), with the keys and the claims that the store holds
-    /// now.
-    pub(crate) fn price_lost_entries(&mut self, ip: IpAddr) {
-        let open: Vec<Name> = self
+    /// The shards that `entry`, lost on `ip`, belongs to: those the engine
+    /// noted, and each shard of the machine in a family it noted.
+    fn owners_of(&self, ip: IpAddr, entry: &LostEntry) -> BTreeSet<std::sync::Arc<str>> {
+        let mut owners = entry.owners.clone();
+        if !entry.families.is_empty() {
+            owners.extend(
+                self.machine_shards(ip)
+                    .into_iter()
+                    .filter(|shard| {
+                        entry
+                            .families
+                            .iter()
+                            .any(|prefix| shard.starts_with(&**prefix))
+                    })
+                    .map(std::sync::Arc::from),
+            );
+        }
+        owners
+    }
+
+    /// The claims on the file `path` of `ip`: the shards, and the prefixes
+    /// of the families.
+    pub(crate) fn claims_of(&self, ip: IpAddr, path: &str) -> [BTreeSet<std::sync::Arc<str>>; 2] {
+        let path = crate::storage::faults::normalize_path(path);
+        [&self.claims, &self.families]
+            .map(|book| book.get(&ip).and_then(|files| files.get(&path)).cloned())
+            .map(Option::unwrap_or_default)
+    }
+
+    /// The crash of `ip` is resolved: note whose store each entry it lost
+    /// belongs to, from the records and the claims that the directory holds
+    /// now, and from the other entries lost there.
+    pub(crate) fn note_owners_of_lost_entries(&mut self, ip: IpAddr) {
+        let directories: BTreeSet<String> = self
             .lost_entries
-            .iter()
-            .filter(|((owner, _), entry)| *owner == ip && entry.store.is_none())
-            .map(|(name, _)| name.clone())
+            .keys()
+            .filter(|(owner, _)| *owner == ip)
+            .map(|(_, path)| directory_of(path).to_string())
             .collect();
-        for name in open {
-            let store = self.losing_store(&name);
-            if let Some(entry) = self.lost_entries.get_mut(&name)
-                && !store.shards.is_empty()
-            {
-                entry.store = Some(store);
+        for directory in directories {
+            let here = |(owner, path): &Name| *owner == ip && directory_of(path) == directory;
+            let mut keyed = BTreeSet::new();
+            let mut claimed = BTreeSet::new();
+            let mut families = BTreeSet::new();
+            let mut files = BTreeSet::new();
+            for (name, file_id) in self.path_to_file.iter().filter(|(name, _)| here(name)) {
+                let [claims, prefixes] = self.claims_of(ip, &name.1);
+                let keys = self.files.get(file_id).map_or_else(BTreeSet::new, |file| {
+                    self.records.shards_alive_in(&file.image)
+                });
+                if !(claims.is_empty() && prefixes.is_empty() && keys.is_empty()) {
+                    files.insert(*file_id);
+                }
+                claimed.extend(claims);
+                families.extend(prefixes);
+                keyed.extend(keys);
+            }
+            for (_, entry) in self.lost_entries.iter().filter(|(name, _)| here(name)) {
+                keyed.extend(entry.shards.iter().cloned());
+                claimed.extend(entry.owners.iter().cloned());
+                families.extend(entry.families.iter().cloned());
+            }
+            let claimed = self.owners_of(
+                ip,
+                &LostEntry {
+                    owners: claimed,
+                    families: families.clone(),
+                    ..LostEntry::default()
+                },
+            );
+            // A record with no shard names the shards claimed beside it.
+            keyed.remove("");
+            for (_, entry) in self.lost_entries.iter_mut().filter(|(name, _)| here(name)) {
+                entry.owners.extend(keyed.iter().chain(&claimed).cloned());
+                entry.families.extend(families.iter().cloned());
+                if entry.files.is_none() {
+                    entry.files = Some(files.clone());
+                    // The store misses a file of its keys: each shard
+                    // claimed there loses its copy as the shards of those
+                    // keys do.
+                    if !entry.shards.is_empty() {
+                        entry.shards.extend(claimed.iter().cloned());
+                    }
+                }
             }
         }
     }
 
-    /// The store in the directory of the lost entry `name`.
-    fn losing_store(&self, name: &Name) -> LosingStore {
-        let (ip, path) = name;
-        let directory = directory_of(path);
-        let mut store = LosingStore::default();
-        let mut claimed = BTreeSet::new();
-        for (file, shard) in self.claimed_files(*ip) {
-            if directory_of(file) == directory {
-                claimed.insert(shard);
-                store
-                    .files
-                    .extend(self.path_to_file.get(&(*ip, file.to_string())));
-            }
+    /// The code added `path` on `ip`, or gave it a claim: its shards own the
+    /// entries lost in its directory from now on, also once the code
+    /// deletes it.
+    pub(crate) fn note_owners_from(&mut self, ip: IpAddr, path: &str) {
+        if !self.lost_entries.keys().any(|(owner, _)| *owner == ip) {
+            return;
         }
-        // A record with no shard names the shards claimed in its directory.
-        let owners = |keyed: BTreeSet<std::sync::Arc<str>>| -> BTreeSet<std::sync::Arc<str>> {
-            keyed
-                .into_iter()
-                .filter(|shard| !shard.is_empty())
-                .collect()
+        let Some(file_id) = self.path_to_file.get(&(ip, path.to_string())) else {
+            return;
         };
-        for ((_, file), file_id) in self
-            .path_to_file
-            .range((*ip, String::new())..)
-            .take_while(|((owner, _), _)| owner == ip)
-        {
-            if directory_of(file) == directory
-                && let Some(file) = self.files.get(file_id)
-            {
-                let keyed = self.records.shards_alive_in(&file.image);
-                if !keyed.is_empty() {
-                    store.files.insert(*file_id);
-                }
-                store.shards.extend(owners(keyed));
+        let [mut owners, families] = self.claims_of(ip, path);
+        if let Some(file) = self.files.get(file_id) {
+            owners.extend(self.records.shards_alive_in(&file.image));
+        }
+        self.add_owners(ip, path, &owners, &families);
+    }
+
+    /// Add `owners` and `families` to each entry lost beside `path`.
+    pub(crate) fn add_owners(
+        &mut self,
+        ip: IpAddr,
+        path: &str,
+        owners: &BTreeSet<std::sync::Arc<str>>,
+        families: &BTreeSet<std::sync::Arc<str>>,
+    ) {
+        for ((owner, lost), entry) in &mut self.lost_entries {
+            if *owner == ip && directory_of(lost) == directory_of(path) {
+                entry
+                    .owners
+                    .extend(owners.iter().filter(|shard| !shard.is_empty()).cloned());
+                entry.families.extend(families.iter().cloned());
             }
         }
-        store.shards.extend(claimed.iter().cloned());
-        let lost = self
-            .lost_entries
-            .get(name)
-            .map_or_else(BTreeSet::new, |entry| entry.shards.clone());
-        if !lost.is_empty() {
-            // The store misses a file of its keys: each shard claimed in
-            // the directory loses its copy too.
-            store.ruined = owners(lost);
-            store.ruined.extend(claimed);
-            store.shards.extend(store.ruined.iter().cloned());
-        }
-        store
     }
 
     /// The code synced `directory` of `ip`. A lost entry there ends when
     /// its store is gone by the code's own act: the code deleted every file
-    /// with a key or a claim that the crash left, the directory holds no
-    /// file, and the disk holds no other key or claim of the store's shards.
-    /// Those copies then read empty ([`Engine::unkeyed`]), so they stay
-    /// lost. A crash that left no such file left nothing to delete: that
-    /// loss stays.
+    /// with a record or a claim that the crash left, the directory holds no
+    /// file, and the disk holds no other record or claim of the store's
+    /// shards. Those copies then read empty ([`Engine::unkeyed`]), so they
+    /// stay lost. A crash that left no such file left nothing to delete:
+    /// that loss stays.
     ///
     /// [`Engine::unkeyed`]: crate::engine::Engine::unkeyed
     pub(crate) fn forget_deleted_store(&mut self, ip: IpAddr, directory: &str) {
-        let named = |names: &BTreeMap<Name, FileId>| {
-            names
-                .keys()
-                .any(|(owner, path)| *owner == ip && parent_directory(path) == directory)
-        };
         let here = |(owner, path): &Name| *owner == ip && parent_directory(path) == directory;
         if !self.lost_entries.keys().any(here)
-            || named(&self.path_to_file)
-            || named(&self.durable_paths)
+            || self.path_to_file.keys().any(here)
+            || self.durable_paths.keys().any(here)
         {
             return;
         }
@@ -585,22 +636,27 @@ impl StorageState {
                 held.extend(self.records.shards_keyed_in(&file.image));
             }
         }
-        let (visible, durable) = (&self.path_to_file, &self.durable_paths);
-        self.lost_entries.retain(|name, entry| {
-            let deleted = here(name)
-                && entry.store.as_ref().is_some_and(|store| {
-                    !store.files.is_empty()
-                        && store.shards.is_disjoint(&held)
-                        && !visible
-                            .values()
-                            .chain(durable.values())
-                            .any(|file_id| store.files.contains(file_id))
-                });
-            if deleted {
-                crate::assert_reachable!("disk: a deleted store takes its lost entries with it");
-            }
-            !deleted
-        });
+        let deleted: Vec<Name> = self
+            .lost_entries
+            .iter()
+            .filter(|(name, entry)| {
+                here(name)
+                    && entry.files.as_ref().is_some_and(|files| {
+                        !files.is_empty()
+                            && !self
+                                .path_to_file
+                                .values()
+                                .chain(self.durable_paths.values())
+                                .any(|file_id| files.contains(file_id))
+                    })
+                    && self.owners_of(ip, entry).is_disjoint(&held)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in deleted {
+            crate::assert_reachable!("disk: a deleted store takes its lost entries with it");
+            self.lost_entries.remove(&name);
+        }
     }
 
     /// Whether the code of `shard` repairs damage in its copies
@@ -1923,6 +1979,14 @@ mod tests {
             ),
             "B can heal from its twin, A cannot: a wipe of B leaves only C"
         );
+        // The failure of A's disk hides nothing: the reboot that ends it
+        // brings back the same bytes, with nothing to heal from.
+        sim.fail_disk_for_process(ip(A));
+        sim.refresh_shard_copies(None);
+        assert!(
+            book.check(&Fault::Wipe(ip(B))).is_err(),
+            "A is ruined under its failed disk: a wipe of B leaves only C"
+        );
     }
 
     /// A store that repairs no damage (`repairs = false`, paros's
@@ -2481,16 +2545,83 @@ mod tests {
         assert!(sim.admit_fault(&Fault::Reboot(ip(D))).is_ok());
     }
 
-    /// The record of `s` that a file holds, if it holds one.
-    type Held = Option<u64>;
+    /// What the code said of a file.
+    #[derive(Clone, Copy)]
+    enum Said {
+        /// Nothing: no key and no claim.
+        Nothing,
+        /// It holds this record of `s`.
+        Record(u64),
+        /// It is claimed for `s`.
+        Claim,
+        /// It is claimed for the family `fam`.
+        Family,
+    }
 
-    /// Declares the shard `t`, which must keep its one copy, on A, then has
-    /// A lose the directory entry of `d/late` in a crash. `d/late` holds the
-    /// record `late`, and each file of `durable` is safe on the disk with
-    /// its own record.
-    fn lost_entry_on_a(
-        late: Held,
-        durable: &'static [(&'static str, Held)],
+    /// A file of the test, and what the code said of it.
+    type TestFile = (&'static str, Said);
+
+    /// Declares the shard `name`, which must keep its one copy, on A.
+    fn declare_on_a(book: &ShardBook, name: &str) {
+        book.declare(
+            Some(ip(A)),
+            Duration::ZERO,
+            Declaration {
+                name: name.to_string(),
+                keep: Some(Keep::All),
+                sets: Some(vec![replicas([A])]),
+                epoch: None,
+                site: "test:3",
+                repairs: None,
+            },
+        );
+    }
+
+    /// The code of A writes and syncs each file; it syncs their directories
+    /// when `named`.
+    fn write_on_a(sim: &mut SimWorld, files: &'static [TestFile], named: bool) {
+        let provider = sim.storage_provider(ip(A));
+        owned(sim, A, async move {
+            for (path, said) in files {
+                let file = provider
+                    .open(path, OpenOptions::create_write())
+                    .await
+                    .expect("open");
+                match said {
+                    Said::Nothing => {}
+                    Said::Record(id) => {
+                        moonpool_buggify::record!("s", *id, [(*path, 0..512)]);
+                    }
+                    Said::Claim => moonpool_buggify::record::claim("s", path),
+                    Said::Family => moonpool_buggify::record::claim_family("fam", path),
+                }
+                file.write_at(0, &[7; 512]).await.expect("write");
+                file.sync_all().await.expect("sync");
+                if named {
+                    provider
+                        .sync_dir(parent_directory(path))
+                        .await
+                        .expect("sync dir");
+                }
+            }
+        });
+    }
+
+    /// A loses power, with every directory entry it did not sync.
+    fn crash_a(sim: &mut SimWorld, book: &ShardBook) {
+        sim.record_fault(&Fault::Reboot(ip(A)));
+        sim.simulate_crash_for_process(ip(A), true);
+        sim.crash_landed_in_shards(ip(A));
+        book.restarted(ip(A));
+        sim.refresh_shard_copies(None);
+    }
+
+    /// The shard `t`, which must keep its one copy, has a record on A in
+    /// `t/f`. Then A loses the directory entries of the files `unsynced` in
+    /// a crash, and keeps the files `durable`.
+    fn lost_entries_on_a(
+        unsynced: &'static [TestFile],
+        durable: &'static [TestFile],
     ) -> (SimWorld, ShardBook) {
         let (mut sim, book) = world();
         sim.set_storage_config(StorageConfiguration {
@@ -2511,55 +2642,20 @@ mod tests {
             other.write_at(0, &[5; 512]).await.expect("write");
             other.sync_all().await.expect("sync");
             provider.sync_dir("t").await.expect("sync dir");
-            for (path, held) in durable {
-                let file = provider
-                    .open(path, OpenOptions::create_write())
-                    .await
-                    .expect("open");
-                if let Some(id) = held {
-                    moonpool_buggify::record!("s", *id, [(*path, 0..512)]);
-                }
-                file.write_at(0, &[7; 512]).await.expect("write");
-                file.sync_all().await.expect("sync");
-                provider
-                    .sync_dir(parent_directory(path))
-                    .await
-                    .expect("sync dir");
-            }
-            // The entry of `d/late` is not synced: a crash may lose it.
-            let file = provider
-                .open("d/late", OpenOptions::create_write())
-                .await
-                .expect("open");
-            if let Some(id) = late {
-                moonpool_buggify::record!("s", id, [("d/late", 0..512)]);
-            }
-            file.write_at(0, &[8; 512]).await.expect("write");
-            file.sync_all().await.expect("sync");
         });
-        book.declare(
-            Some(ip(A)),
-            Duration::ZERO,
-            Declaration {
-                name: "t".to_string(),
-                keep: Some(Keep::All),
-                sets: Some(vec![replicas([A])]),
-                epoch: None,
-                site: "test:3",
-                repairs: None,
-            },
-        );
-        sim.record_fault(&Fault::Reboot(ip(A)));
-        sim.simulate_crash_for_process(ip(A), true);
-        sim.crash_landed_in_shards(ip(A));
-        book.restarted(ip(A));
-        sim.refresh_shard_copies(None);
+        write_on_a(&mut sim, durable, true);
+        write_on_a(&mut sim, unsynced, false);
+        declare_on_a(&book, "t");
+        crash_a(&mut sim, &book);
         assert!(
             book.knows_damaged(ip(A), "s"),
             "the lost entry damages A's copy of `s`"
         );
         (sim, book)
     }
+
+    /// A file that says nothing of the store it is for.
+    const LATE: &[TestFile] = &[("d/late", Said::Nothing)];
 
     /// The code of A deletes `path` and, when `sync`, syncs its directory;
     /// then the book reads the disks.
@@ -2594,7 +2690,7 @@ mod tests {
     /// store's own shard is still lost: it is empty, not damaged.
     #[test]
     fn a_deleted_store_takes_its_lost_entries_with_it() {
-        let (mut sim, book) = lost_entry_on_a(None, &[("d/f", Some(1))]);
+        let (mut sim, book) = lost_entries_on_a(LATE, &[("d/f", Said::Record(1))]);
         only_s_pays(&book);
         delete_on_a(&mut sim, "d/f", false);
         only_s_pays(&book);
@@ -2615,7 +2711,8 @@ mod tests {
     /// price of the lost entry to the other shards of the machine.
     #[test]
     fn a_lost_entry_costs_only_its_store_while_a_lock_file_stays() {
-        let (mut sim, book) = lost_entry_on_a(None, &[("d/f", Some(1)), ("d/lock", None)]);
+        let (mut sim, book) =
+            lost_entries_on_a(LATE, &[("d/f", Said::Record(1)), ("d/lock", Said::Nothing)]);
         delete_on_a(&mut sim, "d/f", true);
         only_s_pays(&book);
         assert!(book.knows_damaged(ip(A), "s"), "the directory is not empty");
@@ -2625,7 +2722,8 @@ mod tests {
     /// make the copy whole.
     #[test]
     fn a_store_with_records_elsewhere_keeps_its_lost_entry() {
-        let (mut sim, book) = lost_entry_on_a(None, &[("d/f", Some(1)), ("e/f", Some(2))]);
+        let (mut sim, book) =
+            lost_entries_on_a(LATE, &[("d/f", Said::Record(1)), ("e/f", Said::Record(2))]);
         delete_on_a(&mut sim, "d/f", true);
         only_s_pays(&book);
         assert!(book.knows_damaged(ip(A), "s"));
@@ -2636,7 +2734,7 @@ mod tests {
     /// file does not show that the code dropped its copy.
     #[test]
     fn a_lost_entry_of_no_known_store_stays() {
-        let (mut sim, book) = lost_entry_on_a(None, &[("d/tmp", None)]);
+        let (mut sim, book) = lost_entries_on_a(LATE, &[("d/tmp", Said::Nothing)]);
         assert!(book.knows_damaged(ip(A), "t"));
         delete_on_a(&mut sim, "d/tmp", true);
         assert!(book.knows_damaged(ip(A), "t"));
@@ -2646,7 +2744,7 @@ mod tests {
     /// that clears its own temporary file there does not hide it.
     #[test]
     fn a_store_lost_whole_stays_lost() {
-        let (mut sim, book) = lost_entry_on_a(Some(2), &[]);
+        let (mut sim, book) = lost_entries_on_a(&[("d/late", Said::Record(2))], &[]);
         let provider = sim.storage_provider(ip(A));
         owned(&mut sim, A, async move {
             provider
@@ -2657,6 +2755,63 @@ mod tests {
         delete_on_a(&mut sim, "d/tmp", true);
         only_s_pays(&book);
         assert!(book.knows_damaged(ip(A), "s"));
+    }
+
+    /// One crash loses two files of a store, one with a record: the other
+    /// one belongs to the same store.
+    #[test]
+    fn entries_lost_together_belong_to_one_store() {
+        let (mut sim, book) =
+            lost_entries_on_a(&[("d/a", Said::Record(1)), ("d/late", Said::Nothing)], &[]);
+        only_s_pays(&book);
+        // The first name is in use again, and says nothing any more.
+        write_on_a(&mut sim, &[("d/a", Said::Nothing)], true);
+        sim.refresh_shard_copies(None);
+        only_s_pays(&book);
+    }
+
+    /// A lost file that the code had claimed belongs to the shard of its
+    /// claim.
+    #[test]
+    fn a_lost_claimed_file_costs_the_shard_of_its_claim() {
+        let (_sim, book) = lost_entries_on_a(&[("d/a", Said::Claim)], &[]);
+        only_s_pays(&book);
+    }
+
+    /// Nothing says whose store the lost file was until the code writes a
+    /// record of `s` beside it. From then on the loss is one of `s`, also
+    /// after a second crash and after the code deletes that record: the
+    /// crash that lost the entry left no store to delete.
+    #[test]
+    fn a_lost_entry_keeps_the_owner_it_got_later() {
+        for second_crash in [false, true] {
+            let (mut sim, book) = lost_entries_on_a(LATE, &[]);
+            assert!(book.knows_damaged(ip(A), "t"));
+            write_on_a(&mut sim, &[("d/f", Said::Record(1))], true);
+            if second_crash {
+                crash_a(&mut sim, &book);
+            }
+            sim.refresh_shard_copies(None);
+            only_s_pays(&book);
+            delete_on_a(&mut sim, "d/f", true);
+            only_s_pays(&book);
+            assert!(book.knows_damaged(ip(A), "s"));
+        }
+    }
+
+    /// A family's claim covers a shard declared later: a loss in the
+    /// store costs it too, also once the claimed file is gone.
+    #[test]
+    fn a_lost_entry_costs_a_shard_of_the_family_declared_later() {
+        let (mut sim, book) =
+            lost_entries_on_a(LATE, &[("d/f", Said::Record(1)), ("d/meta", Said::Family)]);
+        declare_on_a(&book, "fam-1");
+        sim.refresh_shard_copies(None);
+        assert!(book.knows_damaged(ip(A), "fam-1"));
+        assert!(!book.knows_damaged(ip(A), "t"));
+        delete_on_a(&mut sim, "d/meta", true);
+        assert!(book.knows_damaged(ip(A), "fam-1"));
+        assert!(!book.knows_damaged(ip(A), "t"));
     }
 
     /// A crash the code causes is judged on the disk as it is with the

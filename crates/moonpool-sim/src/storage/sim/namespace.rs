@@ -318,11 +318,16 @@ impl StorageEngine {
                         .map_or_else(std::collections::BTreeSet::new, |file| {
                             self.state.records.shards_keyed_in(&file.image)
                         });
+                    // Its claims name its store too, though the file that
+                    // showed them is gone.
+                    let [owners, families] = self.state.claims_of(name.0, &name.1);
                     self.state.lost_entries.insert(
                         name,
                         LostEntry {
                             shards,
-                            store: None,
+                            owners,
+                            families,
+                            files: None,
                         },
                     );
                 }

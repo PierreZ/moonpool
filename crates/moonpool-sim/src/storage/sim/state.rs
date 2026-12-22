@@ -307,26 +307,20 @@ pub(crate) type Name = (IpAddr, String);
 /// A directory entry that a crash lost.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LostEntry {
-    /// The shards that the keys of the lost file named.
+    /// The shards that the keys of the lost file named: they have nothing
+    /// to rebuild their copy from.
     pub(crate) shards: BTreeSet<Arc<str>>,
-    /// What the store that lost the entry holds, once the crash is
-    /// resolved: `None` until then, and for a directory with no record and
-    /// no claim, whose loss costs every shard on the machine.
-    pub(crate) store: Option<LosingStore>,
-}
-
-/// The store that lost a directory entry, as the crash left it. The entry
-/// costs these shards for as long as it is lost: what the code writes or
-/// deletes in the directory later does not change the price of the loss.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct LosingStore {
-    /// The shards that lose their copy.
-    pub(crate) shards: BTreeSet<Arc<str>>,
-    /// Among them, the shards that have nothing to rebuild it from: the
-    /// lost file held their keys.
-    pub(crate) ruined: BTreeSet<Arc<str>>,
-    /// The files with a key or a claim that the crash left there.
-    pub(crate) files: BTreeSet<FileId>,
+    /// Each shard that the entry's directory belonged to at some time since
+    /// the loss (`StorageState::note_owners_of_lost_entries`), the claims of
+    /// the lost file included. The entry costs them their copy. With no
+    /// owner and no family, it costs every shard on the machine.
+    pub(crate) owners: BTreeSet<Arc<str>>,
+    /// The same, for the families that a file there is claimed for: the
+    /// entry also costs a shard of the family declared later.
+    pub(crate) families: BTreeSet<Arc<str>>,
+    /// The files with a key or a claim that the crash left in the directory
+    /// (`None` until the crash is resolved).
+    pub(crate) files: Option<BTreeSet<FileId>>,
 }
 
 /// Mutable storage data owned by [`super::StorageEngine`].
