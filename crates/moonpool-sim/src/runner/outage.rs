@@ -38,8 +38,8 @@ pub const OUTAGE_STATE_KEY: &str = "moonpool.outage";
 ///
 /// At most one outage per run, inside the chaos window: with probability
 /// `probability`, at a time drawn from `start` (measured from the chaos
-/// window's opening), every live process of `groups` crashes at the same
-/// instant. Each one restarts after its own delay drawn from `down`, except
+/// window's opening), every running process of `groups` crashes at the same
+/// instant, one in the grace period of a graceful reboot included. Each one restarts after its own delay drawn from `down`, except
 /// one **straggler** (when `straggler` is set), drawn from `straggler`.
 ///
 /// Every runtime draw is made from the simulation stream, the probability
@@ -134,9 +134,10 @@ impl Outage {
 pub struct OutageLanded {
     /// The simulated time the kills were decided; each ran one tick later.
     pub at: Duration,
-    /// The victims, in ascending IP order. A process already dead at the
-    /// outage instant is not one: it comes back on its own schedule. Nor is
-    /// one the fault engine may not reboot at all.
+    /// The victims, in ascending IP order. A process already down at the
+    /// outage instant is not one: it comes back on its own schedule. One
+    /// still shutting down gracefully is. A process the fault engine may
+    /// not reboot at all is not.
     pub victims: Vec<String>,
     /// Each victim's time down, parallel to `victims`.
     pub down: Vec<Duration>,
@@ -154,7 +155,9 @@ impl OutageInjector {
         Self { config }
     }
 
-    /// The live processes of every configured group, in ascending IP order.
+    /// The running processes of every configured group, in ascending IP
+    /// order. One in the grace period of a graceful reboot still runs, so it
+    /// loses power like the rest.
     fn victims(&self, ctx: &FaultContext) -> Vec<IpAddr> {
         let mut ips: Vec<IpAddr> = self
             .config
@@ -165,9 +168,9 @@ impl OutageInjector {
         ips.sort_unstable();
         ips.dedup();
         let live = ips.len();
-        ips.retain(|ip| !ctx.is_dead(&ip.to_string()));
+        ips.retain(|ip| !ctx.is_down(*ip));
         if ips.len() < live {
-            assert_reachable!("outage: a victim already dead is left to its own restart");
+            assert_reachable!("outage: a victim already down is left to its own restart");
         }
         ips
     }

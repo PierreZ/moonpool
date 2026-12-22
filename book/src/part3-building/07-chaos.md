@@ -81,7 +81,7 @@ Swarm is the mode we recommend. [Swarm Testing: Masks and Budgets](28-swarm-test
 
 Every surface runs inside the window `chaos_duration` sets. The builder refuses a campaign that registers attrition, an outage, a gray failure or a `fault_factory` without one: `run()` returns `SimulationError::InvalidConfiguration` instead of never running the injector.
 
-When the window closes, the runner ends chaos in one step:
+The window closes at its exact time, also when the run has no event near it. The runner then ends chaos in one step:
 
 1. It cancels `FaultContext::chaos_shutdown`, so injector loops wind down.
 2. It calls `SimWorld::enter_recovery_mode`, which turns off every configuration-driven network, storage and block-device fault family and heals the partitions it holds.

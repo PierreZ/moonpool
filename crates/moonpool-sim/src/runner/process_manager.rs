@@ -1,6 +1,6 @@
 //! Process lifecycle state for simulation runs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 
@@ -13,7 +13,7 @@ use crate::providers::{SimTaskProvider, TaskPanicTracker, panic_message};
 use crate::runner::app_metrics::MetricsHandle;
 use crate::runner::context::{ProviderBundle, ProviderEnv, ProviderFactory, SimContext};
 use crate::runner::deployment::{Deployment, SpawnFactories};
-use crate::runner::fault_injector::{DeadSet, ProcessInfo};
+use crate::runner::fault_injector::{DeadSet, Death, ProcessInfo};
 use crate::runner::groups::GroupRegistry;
 use crate::runner::locality::MachineRegistry;
 use crate::runner::membership::{GroupPlan, Membership};
@@ -190,8 +190,7 @@ pub(crate) struct ProcessManager<'a, P: ProviderBundle> {
     task_panics: TaskPanicTracker,
     /// The graceful reboots whose grace period runs: per process, the
     /// generation the reboot was decided in and its recovery delay. The
-    /// force kill that ends the grace takes the entry; a second force kill
-    /// for the same grace finds none and is dropped.
+    /// kill that ends the grace takes the entry.
     graces: BTreeMap<std::net::IpAddr, PendingGrace>,
 }
 
@@ -219,7 +218,7 @@ impl<'a, P: ProviderBundle> ProcessManager<'a, P> {
             ips: Vec::new(),
             membership,
             all_entities,
-            dead: Arc::new(Mutex::new(BTreeSet::new())),
+            dead: Arc::default(),
             panics: Arc::default(),
             task_panics,
             graces: BTreeMap::new(),
@@ -242,7 +241,7 @@ impl<'a, P: ProviderBundle> ProcessManager<'a, P> {
             ips,
             membership,
             all_entities,
-            dead: Arc::new(Mutex::new(BTreeSet::new())),
+            dead: Arc::default(),
             panics: ProcessPanics::default(),
             task_panics,
             graces: BTreeMap::new(),
@@ -289,6 +288,7 @@ impl<'a, P: ProviderBundle> ProcessManager<'a, P> {
             boot.kill();
         }
         self.process_tokens[index] = None;
+        self.graces.remove(&ip);
         self.dead
             .lock()
             .expect("Mutex poisoned: prior task panicked")
@@ -334,7 +334,7 @@ impl<'a, P: ProviderBundle> ProcessManager<'a, P> {
                     .dead
                     .lock()
                     .expect("Mutex poisoned: prior task panicked");
-                dead.insert(ip);
+                dead.entry(ip).or_insert(Death::Draining);
                 dead.len()
             };
             assert_always_less_than_or_equal_to!(
@@ -347,33 +347,32 @@ impl<'a, P: ProviderBundle> ProcessManager<'a, P> {
         }
     }
 
-    /// Note that the process at `ip` entered a grace period: a force kill
-    /// of `grace.generation` ends it.
+    /// Note that the process at `ip` entered a grace period: the next kill
+    /// ends it.
     pub(crate) fn begin_grace(&mut self, ip: std::net::IpAddr, grace: PendingGrace) {
         self.graces.insert(ip, grace);
     }
 
-    /// End the grace period of `ip` for a force kill of `generation`.
-    /// Returns `false` when no grace of that generation is pending: an
-    /// earlier force kill already ended it (the chaos end cut it short, or
-    /// a crash came first).
-    pub(crate) fn end_grace(&mut self, ip: std::net::IpAddr, generation: u64) -> bool {
-        if self
-            .graces
-            .get(&ip)
-            .is_some_and(|grace| grace.generation == generation)
-        {
-            self.graces.remove(&ip);
-            return true;
-        }
-        false
+    /// Whether the process at `ip` still waits out a grace period: no kill
+    /// ended it, and none is decided.
+    pub(crate) fn is_draining(&self, ip: std::net::IpAddr) -> bool {
+        self.graces.contains_key(&ip)
+            && self
+                .dead
+                .lock()
+                .expect("Mutex poisoned: prior task panicked")
+                .get(&ip)
+                == Some(&Death::Draining)
     }
 
     /// The graceful reboots whose grace period still runs, in IP order.
     pub(crate) fn pending_graces(
         &self,
     ) -> impl Iterator<Item = (std::net::IpAddr, PendingGrace)> + '_ {
-        self.graces.iter().map(|(ip, grace)| (*ip, *grace))
+        self.graces
+            .iter()
+            .filter(|(ip, _)| self.is_draining(**ip))
+            .map(|(ip, grace)| (*ip, *grace))
     }
 
     /// Whether a boot of the process at `ip` is live (neither killed nor
@@ -396,13 +395,14 @@ impl<'a, P: ProviderBundle> ProcessManager<'a, P> {
             tracing::info!(%ip, index, "force-killed process");
         }
         self.process_tokens[index] = None;
+        self.graces.remove(&ip);
         // Dead until restarted, whoever decided the kill: a fault injector
         // marks it at the decision already, a process crashing itself
         // (`SimContext::crash_self`) does not.
         self.dead
             .lock()
             .expect("Mutex poisoned: prior task panicked")
-            .insert(ip);
+            .insert(ip, Death::Down);
     }
 
     /// Whether `ip` was retired: it never boots again.

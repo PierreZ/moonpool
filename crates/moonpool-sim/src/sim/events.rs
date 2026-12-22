@@ -29,6 +29,9 @@ pub enum Event {
     Storage(StorageEvent),
     /// Shutdown event to wake all tasks for graceful termination.
     Shutdown,
+    /// The chaos window closes. The event only makes the clock stop at the
+    /// cutoff, where the runner ends the chaos.
+    ChaosEnd,
     /// The CPU slot of the process at `ip` is free: its parked runnables go
     /// back on the ready queue (see [`SimWorld::set_cpu_model`](crate::SimWorld::set_cpu_model)).
     CpuFree {
@@ -126,7 +129,7 @@ impl Event {
     #[must_use]
     pub fn is_infrastructure_event(&self) -> bool {
         matches!(self, Event::Network(event) if event.is_infrastructure())
-            || matches!(self, Event::ProcessRestart { .. })
+            || matches!(self, Event::ChaosEnd | Event::ProcessRestart { .. })
     }
 
     /// Returns whether the event acts on a process's lifecycle: a boot, a
@@ -353,6 +356,18 @@ impl<E> Scheduler<E> {
         Some(scheduled)
     }
 
+    /// Returns when the next live item is due. Tombstones ahead of it are
+    /// dropped on the way.
+    pub fn next_time(&mut self) -> Option<Duration> {
+        while let Some(scheduled) = self.heap.peek() {
+            if self.live.contains(&scheduled.id) {
+                return Some(scheduled.time);
+            }
+            self.heap.pop();
+        }
+        None
+    }
+
     /// Moves live items to new times, in one pass over the queue.
     ///
     /// `new_time` answers for each live item from its identifier and its
@@ -408,6 +423,23 @@ impl<E> Default for Scheduler<E> {
 mod tests {
     use super::{ScheduleError, Scheduled, Scheduler};
     use std::time::Duration;
+
+    #[test]
+    fn next_time_skips_a_cancelled_item() {
+        let mut scheduler = Scheduler::new();
+        assert_eq!(scheduler.next_time(), None);
+        let first = scheduler
+            .schedule_at(Duration::from_secs(1), "first")
+            .expect("first item should schedule");
+        scheduler
+            .schedule_at(Duration::from_secs(2), "second")
+            .expect("second item should schedule");
+        assert_eq!(scheduler.next_time(), Some(Duration::from_secs(1)));
+        assert!(scheduler.cancel(first));
+        assert_eq!(scheduler.next_time(), Some(Duration::from_secs(2)));
+        assert_eq!(scheduler.now(), Duration::ZERO, "a look moves no time");
+        assert_eq!(scheduler.pop().map(Scheduled::into_value), Some("second"));
+    }
 
     #[test]
     fn same_time_items_are_fifo() {

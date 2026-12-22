@@ -33,7 +33,7 @@ SimulationBuilder::new()
 
 | Field | Meaning |
 |-------|---------|
-| `groups` | The groups whose live processes crash together. Must name registered groups. |
+| `groups` | The groups whose running processes crash together. Must name registered groups. |
 | `probability` | Whether a seed has an outage at all. In `0..=1`. |
 | `start` | When the outage strikes, measured from the opening of the chaos window. A draw past the window's end means no outage. |
 | `down` | How long each victim stays down, drawn per victim. |
@@ -41,7 +41,7 @@ SimulationBuilder::new()
 
 The builder validates the regime before the first seed. An unregistered group (declare a group spawned mid-run with `SimulationBuilder::spawnable_group`), a probability outside `0..=1`, a range that ends before it starts, or a straggler range inside `down` returns `SimulationError::InvalidConfiguration` from `run()`. So does an outage registered without `chaos_duration`.
 
-At most once per run, with `probability`, at a time drawn from `start`, every live process of the named groups crashes in the same tick. Each one restarts after its own draw from `down`. With a `straggler` range, one victim, picked at random, is held down for a draw from that range instead. A process already dead at the outage instant is not a victim: it comes back on its own schedule. A `.cluster()` group whose per-seed count drew zero has no live victim, so the outage lands on no one and the run goes on.
+At most once per run, with `probability`, at a time drawn from `start`, every running process of the named groups crashes in the same tick. Each one restarts after its own draw from `down`. With a `straggler` range, one victim, picked at random, is held down for a draw from that range instead. A process already down at the outage instant is not a victim: it comes back on its own schedule. A process in the grace period of a graceful reboot still runs, so it is a victim: its grace ends at the outage instant, and it restarts after the outage's delay instead of its reboot's. A `.cluster()` group whose per-seed count drew zero has no live victim, so the outage lands on no one and the run goes on.
 
 `ChaosMode::Random` keeps the outage on every seed, still subject to `probability`. `ChaosMode::Swarm` drops the outage on half the seeds and the straggler on half the rest, in two draws made whether or not the outage survives.
 

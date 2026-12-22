@@ -5,7 +5,8 @@
 //! its own drawn delay with the straggler last (after the chaos window has
 //! closed), the dead set drains back to empty before the run ends, and the
 //! same seed replays the same kill and restart schedule. A victim whose
-//! crash the fault engine refuses still goes down, keeping its page cache.
+//! crash the fault engine refuses still goes down, keeping its page cache. A
+//! victim still shutting down gracefully goes down with the rest.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,7 +15,7 @@ use async_trait::async_trait;
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_sim::{
     Chaos, ChaosMode, FaultContext, FaultInjector, GroupFaults, Keep, NetworkProvider,
-    OUTAGE_STATE_KEY, Outage, OutageLanded, Process, SimContext, SimulationBuilder,
+    OUTAGE_STATE_KEY, Outage, OutageLanded, Process, RebootKind, SimContext, SimulationBuilder,
     SimulationError, SimulationResult, TcpListenerTrait, TimeProvider, Workload,
 };
 
@@ -405,6 +406,117 @@ fn an_outage_downs_a_victim_whose_crash_the_engine_refuses() {
         let boots = lock(&boots).clone();
         for ip in &landed.victims {
             assert_eq!(boots_of(&boots, ip).len(), 2, "seed {seed}: {ip} boots");
+        }
+    }
+}
+
+/// Logs each boot and each 100 ms of life, and ignores its shutdown signal.
+struct Stubborn {
+    boots: Boots,
+    ticks: Boots,
+}
+
+#[async_trait]
+impl Process for Stubborn {
+    fn name(&self) -> &'static str {
+        "acceptor"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        let now = || (ctx.my_ip().to_string(), ctx.time().now());
+        lock(&self.boots).push(now());
+        loop {
+            ctx.time()
+                .sleep(Duration::from_millis(100))
+                .await
+                .map_err(|e| SimulationError::InvalidState(e.to_string()))?;
+            lock(&self.ticks).push(now());
+        }
+    }
+}
+
+/// Reboots the first process gracefully at one second, with a grace period
+/// of `grace_ms` and a recovery delay of 100 ms.
+struct GracefulFirst {
+    grace_ms: usize,
+}
+
+#[async_trait]
+impl FaultInjector for GracefulFirst {
+    fn name(&self) -> &'static str {
+        "graceful_first"
+    }
+
+    async fn inject(&mut self, ctx: &FaultContext) -> SimulationResult<()> {
+        ctx.sleep(Duration::from_secs(1)).await?;
+        let ip = ctx.process_ips()[0].clone();
+        let grace = self.grace_ms..self.grace_ms + 1;
+        ctx.reboot_with_delays(&ip, RebootKind::Graceful, &(100..101), &grace)
+    }
+}
+
+/// An outage strikes a process in the grace period of a graceful reboot: it
+/// goes down at the outage instant with the rest of its group, and boots
+/// again once, after the outage's delay. The grace ends well after the
+/// outage, at the outage instant itself, and past the chaos window.
+#[test]
+fn an_outage_downs_a_process_that_is_shutting_down() {
+    let strikes = Duration::from_secs(2);
+    let down = Duration::from_secs(5);
+    for grace_ms in [3_000, 1_000, 60_000] {
+        for seed in [1, 2, 3] {
+            let boots: Boots = Arc::default();
+            let ticks: Boots = Arc::default();
+            let probe: Shared<Probe> = Arc::default();
+            let factory_probe = probe.clone();
+            let (node_boots, node_ticks) = (boots.clone(), ticks.clone());
+            let report = SimulationBuilder::new()
+                .processes(3, move || {
+                    Box::new(Stubborn {
+                        boots: node_boots.clone(),
+                        ticks: node_ticks.clone(),
+                    })
+                })
+                .workload(Patience)
+                .enable_chaos([Chaos::Outage {
+                    config: Outage {
+                        start: strikes..strikes,
+                        down: down..down,
+                        ..Outage::groups(["acceptor"])
+                    },
+                    mode: ChaosMode::Random,
+                }])
+                .fault_factory(move || Box::new(GracefulFirst { grace_ms }))
+                .fault_factory(move || Box::new(ProbeInjector(factory_probe.clone())))
+                .chaos_duration(CHAOS)
+                .set_iterations(1)
+                .set_debug_seeds(vec![seed])
+                .run()
+                .expect("simulation configuration is valid");
+            let case = format!("grace {grace_ms} ms, seed {seed}");
+            assert_eq!(report.failed_runs, 0, "{case}: {report}");
+            let landed = lock(&probe).landed.clone().expect("the outage landed");
+            let boots = lock(&boots).clone();
+            for ip in ["10.0.1.1", "10.0.1.2", "10.0.1.3"] {
+                let boots = boots_of(&boots, ip);
+                // The grace that ends with the outage may end just before
+                // it: the process is then down on its own schedule.
+                if grace_ms == 1_000 && !landed.victims.iter().any(|victim| victim == ip) {
+                    assert_eq!(ip, "10.0.1.1", "{case}: only the rebooted one");
+                    assert_eq!(boots.len(), 2, "{case}: {ip} boots once more");
+                    continue;
+                }
+                let ran = lock(&ticks)
+                    .iter()
+                    .filter(|(at, time)| at == ip && *time > landed.at && time < boots[1])
+                    .count();
+                assert_eq!(ran, 0, "{case}: {ip} ran after losing power");
+                assert_eq!(boots.len(), 2, "{case}: {ip} boots once more: {boots:?}");
+                assert!(
+                    *boots[1] >= landed.at + down,
+                    "{case}: {ip} is down for the outage's delay: {boots:?}"
+                );
+            }
         }
     }
 }
