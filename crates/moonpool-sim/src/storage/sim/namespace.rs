@@ -163,7 +163,6 @@ impl StorageEngine {
                 .filter(|(owner, _)| *owner == ip)
                 .cloned(),
         );
-        self.state.note_files_beside_lost_entries(ip);
     }
 
     /// Resolve each unsynced name as one complete entry type. A file replaced
@@ -323,7 +322,7 @@ impl StorageEngine {
                         name,
                         LostEntry {
                             shards,
-                            beside: None,
+                            store: None,
                         },
                     );
                 }

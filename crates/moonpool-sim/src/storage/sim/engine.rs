@@ -1959,6 +1959,7 @@ impl StorageEngine {
             .collect();
         let torn = self.state.records.torn(images);
         self.state.records.abandon(torn);
+        self.state.price_lost_entries(ip);
 
         let mut actions = StorageActions::default();
         self.end_in_flight_io(ip, &file_ids, close_files, &mut actions);

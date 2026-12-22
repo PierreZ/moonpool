@@ -23,7 +23,7 @@ use std::sync::Arc;
 use moonpool_buggify::record::Record;
 
 use super::engine::StorageEngine;
-use super::state::FileId;
+use super::state::{FileId, LosingStore};
 use crate::storage::faults::normalize_path;
 use crate::storage::image::FileImage;
 use crate::storage::keys::{Key, KeyMap};
@@ -224,6 +224,18 @@ impl RecordBook {
             .keys()
             .runs()
             .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
+            .map(|declaration| Arc::clone(&declaration.shard))
+            .collect()
+    }
+
+    /// [`shards_keyed_in`](Self::shards_keyed_in) without the abandoned
+    /// declarations: their keys count as no key (rule 6).
+    pub(crate) fn shards_alive_in(&self, image: &FileImage) -> BTreeSet<Arc<str>> {
+        image
+            .keys()
+            .runs()
+            .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
+            .filter(|declaration| !declaration.abandoned)
             .map(|declaration| Arc::clone(&declaration.shard))
             .collect()
     }
@@ -713,6 +725,8 @@ impl RecordBook {
             view.whole.extend(shards.iter().cloned());
             view.ruined.extend(shards.iter().cloned());
         }
+        view.whole.extend(fault.lost_copies.shards.iter().cloned());
+        view.ruined.extend(fault.lost_copies.ruined.iter().cloned());
         self.copy_damage(&seen, fault, &mut view);
         view
     }
@@ -1059,6 +1073,9 @@ pub(crate) struct Hypothesis {
     /// directory entry there: their keys went with the file, but those
     /// copies lost it.
     pub(crate) lost_keyed: BTreeMap<String, BTreeSet<Arc<str>>>,
+    /// The copies that the directory entries lost in a crash cost, at the
+    /// price that the crash fixed.
+    pub(crate) lost_copies: LosingStore,
     /// For each directory, the shards that a file present there claims
     /// (`record::claim`): the directory belongs to those shards even while
     /// it holds no record, so damage with no key there costs them, never

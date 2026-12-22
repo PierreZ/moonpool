@@ -309,9 +309,24 @@ pub(crate) type Name = (IpAddr, String);
 pub(crate) struct LostEntry {
     /// The shards that the keys of the lost file named.
     pub(crate) shards: BTreeSet<Arc<str>>,
-    /// The files that the crash left in the directory: the rest of the
-    /// store that lost the entry. `None` until the crash is resolved.
-    pub(crate) beside: Option<BTreeSet<FileId>>,
+    /// What the store that lost the entry holds, once the crash is
+    /// resolved: `None` until then, and for a directory with no record and
+    /// no claim, whose loss costs every shard on the machine.
+    pub(crate) store: Option<LosingStore>,
+}
+
+/// The store that lost a directory entry, as the crash left it. The entry
+/// costs these shards for as long as it is lost: what the code writes or
+/// deletes in the directory later does not change the price of the loss.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LosingStore {
+    /// The shards that lose their copy.
+    pub(crate) shards: BTreeSet<Arc<str>>,
+    /// Among them, the shards that have nothing to rebuild it from: the
+    /// lost file held their keys.
+    pub(crate) ruined: BTreeSet<Arc<str>>,
+    /// The files with a key or a claim that the crash left there.
+    pub(crate) files: BTreeSet<FileId>,
 }
 
 /// Mutable storage data owned by [`super::StorageEngine`].
