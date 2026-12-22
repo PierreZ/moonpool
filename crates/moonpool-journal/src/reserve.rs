@@ -6,11 +6,12 @@
 //! commit that rolls, so both need space first. They take it from the
 //! reserve ([`release`]) when the disk has none left.
 //!
-//! The rule that keeps a full journal openable: a pair takes a batch only
-//! while the reserve is there ([`fill`] runs before a pair's files grow
-//! past their headers). An open that finds no reserve therefore finds an
-//! active pair with no batch in it, and goes on with that pair, which needs
-//! no space.
+//! The rule that keeps a full journal openable: a creation writes the
+//! reserve before the metainfo that makes the directory a journal, and a
+//! pair takes a batch only while the reserve is there ([`fill`] runs before
+//! a pair's files grow past their headers). An open that finds no reserve
+//! therefore finds an active pair with no batch in it, and goes on with that
+//! pair, which needs no space.
 
 use std::io;
 

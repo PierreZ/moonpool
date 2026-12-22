@@ -16,16 +16,37 @@
 //!   flipped length bit cannot silently re-frame the stream into different
 //!   messages.
 //!
+//! # Length guard
+//!
+//! From protocol version 3 ([`LENGTH_GUARD_VERSION`](super::LENGTH_GUARD_VERSION)),
+//! every frame after the `Hello` has a guard in front of it:
+//!
+//! ```text
+//! +---------------------+---------------------------+
+//! | guard: u32 LE       | frame, as above           |
+//! +---------------------+---------------------------+
+//!   low half of XXH3-64 over the four `length` bytes
+//! ```
+//!
+//! The checksum proves a length only once the whole payload is in. A flipped
+//! bit that makes the length larger, and still below the limit, would let the
+//! frame swallow every frame behind it, pings included, until that many bytes
+//! came. The bytes keep coming, so the session looks alive meanwhile and
+//! delivers nothing. The guard refuses such a length from the header alone.
+//! A version 1 or 2 session has no guard, and keeps that window.
+//!
+//! # `FoundationDB`
+//!
 //! This mirrors FDB `FlowTransport` (`scanPackets`): a packet length, an
 //! XXH3-64 checksum, `PACKET_LIMIT` checked before waiting for the body, the
 //! checksum verified before anything is delivered, and `checksum_failed`
 //! tearing the connection down. Unlike FDB, the checksum also covers the
-//! length and is always on, TLS sessions included: making it optional
+//! length (which also has the guard) and is always on, TLS sessions included: making it optional
 //! where the record layer already authenticates every byte would need one
 //! more negotiated capability for the cost of one hash per frame, so it
 //! stays on.
 //!
-//! Until the checksum is verified, `length` is used for exactly two things:
+//! Until the checksum is verified, a `length` that passed its guard is used for exactly two things:
 //! rejecting a frame larger than the configured maximum (without buffering
 //! it, so a corrupt or hostile length cannot allocate more than
 //! `HEADER_LEN + max_frame_bytes` plus one read chunk) and knowing how many
@@ -37,6 +58,10 @@ use thiserror::Error;
 
 /// Bytes in a frame header: payload length plus checksum.
 pub const HEADER_LEN: usize = 12;
+
+/// Bytes of the length guard in front of a frame (protocol version 3 and
+/// up, never in front of a `Hello`). [`HEADER_LEN`] does not count it.
+pub const GUARD_LEN: usize = 4;
 
 /// A frame the parser or the encoder refused.
 ///
@@ -63,6 +88,15 @@ pub enum FrameError {
         expected: u64,
         /// The checksum of the bytes actually received.
         computed: u64,
+    },
+    /// The length does not match its guard: corruption, found before the
+    /// payload arrived.
+    #[error("frame length guard mismatch (carried {expected:#010x}, computed {computed:#010x})")]
+    Guard {
+        /// The guard carried in front of the frame.
+        expected: u32,
+        /// The guard of the length actually received.
+        computed: u32,
     },
 }
 
@@ -95,6 +129,23 @@ pub fn encode_frame(payload: &[u8], max_frame_bytes: u32) -> Result<Vec<u8>, Fra
     Ok(frame)
 }
 
+/// Put the length guard in front of a frame of [`encode_frame`], for a
+/// session of protocol version 3 or up.
+#[must_use]
+pub fn guard_frame(frame: &[u8]) -> Vec<u8> {
+    let mut guarded = Vec::with_capacity(GUARD_LEN + frame.len());
+    let length = frame.first_chunk::<4>().copied().unwrap_or_default();
+    guarded.extend_from_slice(&guard(length).to_le_bytes());
+    guarded.extend_from_slice(frame);
+    guarded
+}
+
+/// The low half of XXH3-64 over the length bytes.
+fn guard(length: [u8; 4]) -> u32 {
+    let [a, b, c, d, ..] = xxhash_rust::xxh3::xxh3_64(&length).to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
+}
+
 /// XXH3-64 over the length bytes followed by the payload.
 fn checksum(length: [u8; 4], payload: &[u8]) -> u64 {
     let mut hasher = xxhash_rust::xxh3::Xxh3::new();
@@ -119,6 +170,8 @@ pub struct FrameDecoder {
     /// Start of the unconsumed bytes in `buffer`.
     start: usize,
     max_frame_bytes: u32,
+    /// Whether a length guard stands in front of each frame.
+    guarded: bool,
     retained_capacity: usize,
     failed: Option<FrameError>,
 }
@@ -135,6 +188,7 @@ impl FrameDecoder {
             buffer: Vec::new(),
             start: 0,
             max_frame_bytes,
+            guarded: false,
             retained_capacity: DEFAULT_RETAINED_CAPACITY,
             failed: None,
         }
@@ -154,6 +208,13 @@ impl FrameDecoder {
     /// the handshake) and raises it once the handshake frame passed.
     pub fn set_max_frame_bytes(&mut self, max_frame_bytes: u32) {
         self.max_frame_bytes = max_frame_bytes;
+    }
+
+    /// Whether the next frames carry a length guard. A session starts
+    /// without (its `Hello` has none) and sets it once the handshake
+    /// negotiated version 3 or up.
+    pub fn set_guarded(&mut self, guarded: bool) {
+        self.guarded = guarded;
     }
 
     /// The buffer's capacity, in bytes.
@@ -205,10 +266,28 @@ impl FrameDecoder {
         if let Some(error) = &self.failed {
             return Err(error.clone());
         }
-        let pending = &self.buffer[self.start..];
+        let mut pending = &self.buffer[self.start..];
+        let mut carried = None;
+        if self.guarded {
+            let Some((guard, frame)) = pending.split_first_chunk::<GUARD_LEN>() else {
+                return Ok(None);
+            };
+            carried = Some(u32::from_le_bytes(*guard));
+            pending = frame;
+        }
         let Some(length_bytes) = pending.first_chunk::<4>().copied() else {
             return Ok(None);
         };
+        // Before any use of the length: a flipped one is refused here, not
+        // after the bytes it asks for.
+        let computed = guard(length_bytes);
+        if let Some(expected) = carried
+            && expected != computed
+        {
+            let error = FrameError::Guard { expected, computed };
+            self.failed = Some(error.clone());
+            return Err(error);
+        }
         let length = u32::from_le_bytes(length_bytes);
         // Bounded before the checksum can be checked: the only use of an
         // unverified length is to refuse it or to wait for that many bytes.
@@ -250,7 +329,7 @@ impl FrameDecoder {
             return Err(error);
         }
         let payload = payload.to_vec();
-        self.start += total;
+        self.start += total + carried.map_or(0, |_| GUARD_LEN);
         if self.start == self.buffer.len() {
             self.buffer.clear();
             self.start = 0;
@@ -262,7 +341,9 @@ impl FrameDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameDecoder, FrameError, HEADER_LEN, checksum, encode_frame};
+    use super::{
+        FrameDecoder, FrameError, GUARD_LEN, HEADER_LEN, checksum, encode_frame, guard_frame,
+    };
 
     fn frames() -> Vec<Vec<u8>> {
         vec![b"a".to_vec(), vec![7; 300], b"hello world".to_vec()]
@@ -396,6 +477,50 @@ mod tests {
                     "flip at length byte {byte} bit {bit} delivered a frame"
                 );
             }
+        }
+    }
+
+    /// A flipped bit of the length or of its guard is refused from the
+    /// first eight bytes, even when the length stays below the limit: the
+    /// frame never waits for bytes that belong to the frames behind it.
+    #[test]
+    fn a_guarded_length_flip_is_refused_before_the_payload() {
+        let frame = guard_frame(&encode_frame(b"a beat", u32::MAX).expect("encodes"));
+        for byte in 0..GUARD_LEN + 4 {
+            for bit in 0..8 {
+                let mut corrupt = frame.clone();
+                corrupt[byte] ^= 1 << bit;
+                let mut decoder = FrameDecoder::new(u32::MAX);
+                decoder.set_guarded(true);
+                decoder.feed(&corrupt[..GUARD_LEN + 4]);
+                assert!(
+                    matches!(decoder.next_frame(), Err(FrameError::Guard { .. })),
+                    "flip at byte {byte} bit {bit} waits for a payload"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_frames_follow_a_bare_hello_at_any_split() {
+        let payloads = frames();
+        let mut bytes = encode_frame(b"hello", 1024).expect("encodes");
+        for payload in &payloads {
+            bytes.extend(guard_frame(&encode_frame(payload, 1024).expect("encodes")));
+        }
+        for split in 0..=bytes.len() {
+            let mut decoder = FrameDecoder::new(1024);
+            let mut out = Vec::new();
+            for part in [&bytes[..split], &bytes[split..]] {
+                decoder.feed(part);
+                while let Some(payload) = decoder.next_frame().expect("valid stream") {
+                    decoder.set_guarded(true);
+                    out.push(payload);
+                }
+            }
+            assert_eq!(out[0], b"hello", "split at {split}");
+            assert_eq!(out[1..], payloads, "split at {split}");
+            assert!(decoder.is_idle());
         }
     }
 

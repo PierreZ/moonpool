@@ -87,9 +87,11 @@
 //! |---|---|
 //! | 1 | everything above except what version 2 adds: handshake, requests, replies, liveness, reply streams (stream frames, flag and statuses 13–15 were added to version 1 in place by #216, before any release) |
 //! | 2 | the metadata section carries credentials ([`metadata`](super::metadata)) and the server verifies them; statuses 16–18 |
+//! | 3 | a guard of the length in front of every frame but the `Hello` ([`frame`](super::frame)): a corrupt length is refused at once |
 //!
-//! Every frame layout is identical in both versions: version 2 changes
-//! what the metadata section means and adds status codes. The rule that
+//! Every envelope layout is identical in all versions: version 2 changes
+//! what the metadata section means and adds status codes, and version 3
+//! changes only what stands in front of a frame. The rule that
 //! keeps an older peer safe: **nothing introduced after the negotiated
 //! version is ever sent**. A rejection a version 1 peer cannot decode is
 //! sent as the version 1 status that proves the same about execution
@@ -97,13 +99,14 @@
 //! `FoundationDB`'s unauthorized-endpoint notice marks the endpoint failed
 //! for its caller; shutting down becomes "overloaded"), and a version 1
 //! session ignores credentials, as version 1 specifies. A server that
-//! verifies credentials speaks only version 2, so an older client is
+//! verifies credentials speaks version 2 and up, so an older client is
 //! refused at the handshake rather than let through without one. The
 //! decoder is version-aware too ([`decode_message_at`]): a status newer
 //! than the session's version is a protocol violation, never guessed at.
 //!
-//! The golden vectors of both versions are in `tests/fixtures/wire-v1.txt`
-//! and `tests/fixtures/wire-v2.txt`. Changing a layout, a kind or a status
+//! The golden vectors of the envelopes are in `tests/fixtures/wire-v1.txt`
+//! and `tests/fixtures/wire-v2.txt`, and a guarded frame of version 3 is in
+//! `tests/versions.rs`. Changing a layout, a kind or a status
 //! code requires a new [`PROTOCOL_VERSION`].
 
 use thiserror::Error;
@@ -119,7 +122,7 @@ use crate::security::CredentialError;
 pub const PROTOCOL_MAGIC: u32 = 0x4d50_5243;
 
 /// The newest envelope version this build speaks.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// The oldest envelope version this build speaks: the supported window
 /// for rolling upgrades is `MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION`.
@@ -131,6 +134,10 @@ pub const MIN_PROTOCOL_VERSION: u16 = 1;
 
 /// The first version whose sessions carry verified credentials.
 pub const CREDENTIALS_VERSION: u16 = 2;
+
+/// The version that puts a guard of the length in front of every frame but
+/// the `Hello` ([`guard_frame`](super::guard_frame)).
+pub const LENGTH_GUARD_VERSION: u16 = 3;
 
 /// The highest version both ranges contain, if any.
 #[must_use]
@@ -971,8 +978,8 @@ mod tests {
     /// protocol version bump, not a fixture update.
     #[test]
     fn golden_encodings() {
-        // Versions 1..=2: the layout is version 1's, only the range grew.
-        let mut expected = vec![0x01, 0x43, 0x52, 0x50, 0x4d, 1, 0, 2, 0, 1];
+        // Versions 1..=3: the layout is version 1's, only the range grew.
+        let mut expected = vec![0x01, 0x43, 0x52, 0x50, 0x4d, 1, 0, 3, 0, 1];
         expected.extend([0; 15]);
         expected.extend([0; 8]);
         expected.extend([0, 0, 1, 0]);

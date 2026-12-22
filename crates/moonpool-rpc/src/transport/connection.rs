@@ -12,7 +12,9 @@ use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use futures::task::AtomicWaker;
 
 use super::upgrade::PeerContext;
-use crate::protocol::{WireMessage, encode_frame, encode_message};
+use crate::protocol::{
+    FrameError, LENGTH_GUARD_VERSION, WireMessage, encode_frame, encode_message, guard_frame,
+};
 use crate::stats::Counters;
 use crate::stream::producer::{StreamCore, Terminal};
 
@@ -617,6 +619,12 @@ impl Connection {
         self.lock().peer_hello
     }
 
+    /// Whether the frames after each side's `Hello` carry a length guard.
+    pub(crate) fn is_guarded(&self) -> bool {
+        self.peer_hello()
+            .is_some_and(|hello| hello.version >= LENGTH_GUARD_VERSION)
+    }
+
     pub(crate) fn is_established(&self) -> bool {
         self.lock().established
     }
@@ -906,6 +914,9 @@ where
     B: std::future::Future<Output = ()>,
 {
     let mut written = 0usize;
+    // The first frame is this side's `Hello`, bare in every version. The
+    // peer's `Hello` may already be in when it leaves.
+    let mut hello = true;
     loop {
         let next = futures::future::poll_fn(|cx| connection.poll_next(cx)).await;
         let Some(outgoing) = next else {
@@ -926,10 +937,17 @@ where
             FrameKind::Control | FrameKind::Data => Transmit::Send,
             FrameKind::Request(call_id) => admit_transmit(call_id, &outgoing.bytes),
         };
-        if transmit != Transmit::Skip
-            && let Err(error) = writer.write_all(&outgoing.bytes).await
-        {
-            return CloseReason::Io(error.to_string());
+        if transmit != Transmit::Skip {
+            // Only the `Hello` leaves before the peer's is accepted, so
+            // every later frame knows the version of the session.
+            let bytes = if !std::mem::take(&mut hello) && connection.is_guarded() {
+                guard_frame(&outgoing.bytes)
+            } else {
+                outgoing.bytes
+            };
+            if let Err(error) = writer.write_all(&bytes).await {
+                return CloseReason::Io(error.to_string());
+            }
         }
         // The frame left the queue: release what its admission reserved.
         drop(outgoing.release);
@@ -969,12 +987,15 @@ where
 /// the reader or the control frames behind it.
 ///
 /// `on_read` runs once per socket read, with how many bytes it brought,
-/// before the frames that they complete.
+/// before the frames that they complete. `guarded` says, once the first
+/// frame (the peer's `Hello`) was handled, whether the next ones carry a
+/// length guard.
 pub(crate) async fn read_loop<R: AsyncRead + Unpin>(
     mut reader: R,
     max_frame_bytes: u32,
     chunk_bytes: usize,
     batch: usize,
+    guarded: impl Fn() -> bool,
     mut on_read: impl FnMut(usize),
     mut on_frame: impl FnMut(Vec<u8>) -> Result<(), CloseReason>,
 ) -> CloseReason {
@@ -1014,6 +1035,7 @@ pub(crate) async fn read_loop<R: AsyncRead + Unpin>(
                     if handshake {
                         handshake = false;
                         decoder.set_max_frame_bytes(max_frame_bytes);
+                        decoder.set_guarded(guarded());
                     }
                     handled += 1;
                     if handled >= batch.max(1) {
@@ -1022,7 +1044,7 @@ pub(crate) async fn read_loop<R: AsyncRead + Unpin>(
                     }
                 }
                 Ok(None) => break,
-                Err(error @ crate::protocol::FrameError::Checksum { .. }) => {
+                Err(error @ (FrameError::Checksum { .. } | FrameError::Guard { .. })) => {
                     return CloseReason::Checksum(error.to_string());
                 }
                 Err(error) => return CloseReason::Protocol(error.to_string()),
