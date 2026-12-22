@@ -321,46 +321,48 @@ jobs:
           retention-days: 14
 
   sim:
+    name: sim (${{ matrix.name }})
     needs: scope
     if: ${{ needs.scope.outputs.rust == 'true' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        sim:
-          - maze-explore
-          - dungeon-explore
-          - frontier-explore
-          - axum-web
-          - metrics-service
-          - topology
-          - operator
-          - journal
-          - helix
-          - transfer
-          - rpc-foundations
-          - rpc-delivery
-          - rpc-interfaces
-          - rpc-streams
-          - rpc-security
-          - rpc-tls
-          - rpc-qualification
+        # `binaries` are the filters of `cargo xtask sim run`. The short
+        # campaigns that share a build share a job: each job pays for its own
+        # build, which costs more than their simulations. A test of xtask
+        # checks that every binary runs in exactly one job.
+        include:
+          - name: examples
+            binaries: maze axum-web metrics-service topology operator
+          - name: rpc
+            binaries: rpc
+          - name: dungeon-explore
+            binaries: dungeon-explore
+          - name: frontier-explore
+            binaries: frontier-explore
+          - name: journal
+            binaries: journal
+          - name: helix
+            binaries: helix
+          - name: transfer
+            binaries: transfer
     steps:
       - uses: actions/checkout@v7
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: DeterminateSystems/magic-nix-cache-action@main
-      - name: Run simulation ${{ matrix.sim }}
+      - name: Run the simulations
         run: |
           set -o pipefail
           mkdir -p target/ci-traces
-          nix develop --command cargo xtask sim run ${{ matrix.sim }} 2>&1 | tee target/ci-traces/sim-${{ matrix.sim }}.log
+          nix develop --command cargo xtask sim run ${{ matrix.binaries }} 2>&1 | tee target/ci-traces/sim-${{ matrix.name }}.log
       # The runner's report (failing seeds, violated assertions, coverage) is
       # in the log above; upload it on failure beside the rest.
       - name: Upload failure traces
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: traces-sim-${{ matrix.sim }}
+          name: traces-sim-${{ matrix.name }}
           path: target/ci-traces/
           if-no-files-found: ignore
           retention-days: 14
