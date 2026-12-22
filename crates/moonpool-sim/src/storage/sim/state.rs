@@ -235,7 +235,8 @@ pub(crate) struct SyncedNames {
 pub(crate) enum Wait {
     /// Its completion is scheduled and its future waits for the result.
     Awaited,
-    /// Parked on a failed disk: it has no scheduled completion and never
+    /// Parked on a failed disk, or a change submitted once the kill of its
+    /// machine was decided: it has no scheduled completion and never
     /// completes.
     Parked,
     /// Its future was dropped and the mutation still lands: the completion
@@ -339,6 +340,10 @@ pub(crate) struct StorageState {
     /// Disks that failed: every later operation on them parks forever. Only a
     /// crash or wipe of the owning process removes an entry.
     pub(crate) failed_disks: BTreeSet<IpAddr>,
+    /// Machines whose kill is decided and lands a scheduler tick later: a
+    /// change to their disk submitted from now on parks, so the kill costs
+    /// what it was judged on. The kill removes the entry.
+    pub(crate) kill_decided: BTreeSet<IpAddr>,
     pub(crate) files: BTreeMap<FileId, FileState>,
     pub(crate) handles: BTreeMap<HandleId, HandleState>,
     /// The namespace as it is now, one per process: a name is a path *on a
@@ -436,6 +441,7 @@ impl StorageState {
             disk_episodes: BTreeMap::new(),
             loose_faults: Vec::new(),
             failed_disks: BTreeSet::new(),
+            kill_decided: BTreeSet::new(),
             files: BTreeMap::new(),
             handles: BTreeMap::new(),
             path_to_file: BTreeMap::new(),

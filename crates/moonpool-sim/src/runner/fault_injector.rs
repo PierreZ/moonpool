@@ -216,7 +216,12 @@ impl FaultContext {
 
     /// Record `ip` as dead: the kill has been scheduled, so it counts against
     /// every injector's budget from this instant, not from when the event runs.
+    /// A machine that goes down with no grace changes its disk no more: the
+    /// kill was judged on the disk of this instant.
     fn mark_dead(&self, ip: std::net::IpAddr, death: Death) {
+        if death == Death::Down {
+            self.sim.decide_kill(ip);
+        }
         self.process_info
             .dead
             .lock()

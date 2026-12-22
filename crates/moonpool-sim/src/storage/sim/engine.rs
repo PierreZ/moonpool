@@ -1030,6 +1030,9 @@ impl StorageEngine {
             keys,
             sync_point: None,
         };
+        if self.parks_mutation(owner_ip) {
+            return self.park_operation(pending, StorageActions::default());
+        }
         if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
             return self.park_operation(pending, actions);
         }
@@ -1150,6 +1153,9 @@ impl StorageEngine {
             keys: Vec::new(),
             sync_point: None,
         };
+        if self.parks_mutation(owner_ip) {
+            return self.park_operation(pending, StorageActions::default());
+        }
         if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
             return self.park_operation(pending, actions);
         }
@@ -1294,6 +1300,25 @@ impl StorageEngine {
         }
         assert_reachable!("disk: failed, every later I/O parks forever");
         Some(self.fail_disk(owner_ip))
+    }
+
+    /// The kill of `ip` is decided, and lands a scheduler tick later: from
+    /// now on the process changes nothing on its disk (see
+    /// [`parks_mutation`](Self::parks_mutation)).
+    pub(crate) fn decide_kill(&mut self, ip: IpAddr) {
+        self.state.kill_decided.insert(ip);
+    }
+
+    /// Whether a change to `ip`'s disk submitted now parks because the kill
+    /// of the machine is decided. The kill was judged on the disk of that
+    /// moment: a change that counted after it would cost a copy that nobody
+    /// judged.
+    pub(super) fn parks_mutation(&self, ip: IpAddr) -> bool {
+        let parks = self.state.kill_decided.contains(&ip);
+        if parks {
+            assert_reachable!("disk: a change after a decided kill never reaches the disk");
+        }
+        parks
     }
 
     /// Register `pending` as in flight without scheduling its completion.
@@ -1846,6 +1871,7 @@ impl StorageEngine {
     pub(crate) fn simulate_exit(&mut self, ip: IpAddr) -> StorageActions {
         let file_ids = self.files_owned_by(ip);
         let mut actions = StorageActions::default();
+        self.state.kill_decided.remove(&ip);
         // The boot ends: the writes its declarations wait for never come.
         self.state.records.crashed(ip);
         self.end_in_flight_io(ip, &file_ids, true, &mut actions);
@@ -1884,6 +1910,7 @@ impl StorageEngine {
         // The reboot replaces a failed disk; the operations it parked are
         // failed below with the rest of the process's in-flight I/O.
         self.state.failed_disks.remove(&ip);
+        self.state.kill_decided.remove(&ip);
         let config = self.state.config_for(ip).clone();
         let armed = self.state.barrier_violation_armed;
         let file_ids = self.files_owned_by(ip);
@@ -1980,6 +2007,7 @@ impl StorageEngine {
     /// episode — see [`simulate_crash`](Self::simulate_crash)).
     pub(crate) fn wipe_process(&mut self, ip: IpAddr) -> StorageActions {
         self.state.failed_disks.remove(&ip);
+        self.state.kill_decided.remove(&ip);
         self.state.records.crashed(ip);
         self.state.claims.remove(&ip);
         self.state.families.remove(&ip);
