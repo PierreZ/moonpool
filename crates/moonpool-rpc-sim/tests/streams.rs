@@ -86,6 +86,7 @@ fn bounded_campaign_hits_every_required_scenario() {
         "rpc streams resumed in order after a clog",
         // Admission budgets.
         "rpc request refused overloaded before admission",
+        "rpc request refused for the reply bytes its connection owes",
         "rpc stream refused overloaded before admission",
         // Peer reboot and shutdown.
         "rpc stream producer crashed mid-stream",

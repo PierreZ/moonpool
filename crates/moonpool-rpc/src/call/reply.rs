@@ -83,6 +83,15 @@ impl Outstanding {
         self.on_connection > limits.max_inflight_per_connection
             || self.in_runtime > limits.max_inflight_requests
     }
+
+    /// Whether the replies queued unwritten, on this request's connection
+    /// or in the runtime, are over a reply byte budget.
+    pub(crate) fn over_reply_bytes(&self, limits: &ResourceLimits) -> bool {
+        let connection = self.connection.as_ref().and_then(Weak::upgrade);
+        connection.is_some_and(|connection| {
+            connection.reply_bytes() > limits.max_reply_bytes_per_connection
+        }) || self.counters.queued_reply_bytes.load(Ordering::Relaxed) > limits.max_reply_bytes
+    }
 }
 
 impl Drop for Outstanding {
