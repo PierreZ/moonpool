@@ -405,6 +405,11 @@ pub(crate) struct StorageState {
     /// holds a copy, until the code declares or claims one there again. A
     /// crash keeps them, a wipe forgets them.
     pub(crate) given_up: BTreeMap<IpAddr, BTreeSet<String>>,
+    /// The files beside a record that the device or the end of a boot cut
+    /// ([`note_cut`](Self::note_cut)), each with the number of the next
+    /// file then: a record made durable in a later file ends the cut
+    /// ([`end_fenced_cuts`](Self::end_fenced_cuts)).
+    pub(crate) cut_files: BTreeMap<(IpAddr, Arc<str>), FileId>,
     /// Names whose directory entry a crash lost: a machine that holds a
     /// copy shows it damaged until a file is there again, or until the code
     /// deleted the whole store ([`forget_deleted_store`](Self::forget_deleted_store)).
@@ -467,6 +472,7 @@ impl StorageState {
             claims: BTreeMap::new(),
             families: BTreeMap::new(),
             given_up: BTreeMap::new(),
+            cut_files: BTreeMap::new(),
             lost_entries: BTreeMap::new(),
             immune: BTreeSet::new(),
             fault_records: Vec::new(),

@@ -1695,7 +1695,23 @@ impl StorageEngine {
                 self.complete_read(&pending, &mut actions)
             }
             (PendingOpType::Write, StorageOperation::WriteComplete { .. }) => {
-                self.complete_write(event.operation_id(), pending, &mut actions)
+                let written = (pending.owner_ip, pending.keys.clone());
+                let result = self.complete_write(event.operation_id(), pending, &mut actions);
+                // A full disk took nothing, and the program trims what the
+                // batch left.
+                let full = |error: &StorageError| {
+                    matches!(
+                        error,
+                        StorageError::Os {
+                            code: crate::storage::error::ENOSPC,
+                            ..
+                        }
+                    )
+                };
+                if result.as_ref().is_err_and(|error| !full(error)) {
+                    self.state.note_refused(&written);
+                }
+                result
             }
             (PendingOpType::Sync, StorageOperation::SyncComplete) => self
                 .complete_sync(&pending, &mut actions)
@@ -1883,7 +1899,10 @@ impl StorageEngine {
             .files
             .get_mut(&file_id)
             .ok_or(StorageError::InvalidFileHandle { handle_id })?;
+        let owner_ip = file.owner_ip;
+        let before = file.image.keys().clone();
         file.image.drop_cache();
+        self.state.note_taken_from(owner_ip, file_id, &before);
         Ok(())
     }
 
@@ -1912,6 +1931,7 @@ impl StorageEngine {
             actions.wakes.push(self.wakers.take(&operation_id));
             self.drop_operation(operation_id, &mut actions);
         }
+        self.state.note_closed(handle_id);
         // The last handle on an unlinked file frees its image.
         self.release_closed_handle(handle_id);
         actions
@@ -1957,6 +1977,7 @@ impl StorageEngine {
         let mut actions = StorageActions::default();
         self.state.kill_decided.remove(&ip);
         // The boot ends: the writes its declarations wait for never come.
+        self.state.note_pending_cut(ip);
         self.state.records.crashed(ip);
         self.end_in_flight_io(ip, &file_ids, true, &mut actions);
         actions
@@ -1998,6 +2019,7 @@ impl StorageEngine {
         let config = self.state.config_for(ip).clone();
         let armed = self.state.barrier_violation_armed;
         let file_ids = self.files_owned_by(ip);
+        let written = self.state.keys_on(ip);
         let mut sector_events = Vec::new();
         // Per file: the durable keys before the crash, and the sectors that
         // keep an unsynced write.
@@ -2071,6 +2093,8 @@ impl StorageEngine {
         // to come (priced with its decision). A declaration abandoned
         // first would make the cache's bytes past the durable end, which
         // the crash drops, read as damage with no key.
+        self.state.note_taken(ip, &written);
+        self.state.note_pending_cut(ip);
         self.state.records.crashed(ip);
         // What the crash tore, the boot never finished writing: those
         // declarations are abandoned.
@@ -2117,6 +2141,7 @@ impl StorageEngine {
         self.state.claims.remove(&ip);
         self.state.families.remove(&ip);
         self.state.given_up.remove(&ip);
+        self.state.cut_files.retain(|(owner, _), _| *owner != ip);
         self.state.disk_episodes.remove(&ip);
         self.state.busy_until.remove(&ip);
         self.state.queued.retain(|_, queued| queued.owner_ip != ip);

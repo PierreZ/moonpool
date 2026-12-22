@@ -1799,7 +1799,8 @@ impl Engine {
     /// once one of its records does not read). The shard remembers it. The
     /// disk reports such a copy damaged when a record is damaged or the
     /// copy is ruined, never for bytes that hold no record (the store reads
-    /// around them; the storage side prices it so). A damaged copy of a
+    /// around them, but for a store where a crash cut a write; the storage
+    /// side prices it so). A damaged copy of a
     /// shard that repairs nothing is ruined: it does not count as a copy
     /// that can heal, and a damage that strikes a copy that can heal is
     /// judged as a loss for good, as a wipe is. Damage on one record costs
