@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_journal::{
     Batch, COPY_FLIP, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, Merge,
-    OpenError, ReadError, Recovery, Scrub, ScrubError, State,
+    OpenError, ReadError, Recovery, Scrub, ScrubError, State, destroy,
 };
 use moonpool_sim::{
     DiskCapacity, SimStorageProvider, SimWorld, StorageConfiguration, WritebackErrorReporting,
@@ -1609,6 +1609,92 @@ fn a_merge_stops_at_a_damaged_entry_and_goes_on_once_it_is_written_again() {
     });
 }
 
+/// Keeps whether the code gave its store up.
+struct GivenUp(std::rc::Rc<std::cell::Cell<bool>>);
+
+impl moonpool_buggify::record::Sink for GivenUp {
+    fn declare(&self, _: moonpool_buggify::record::Record) {}
+
+    fn give_up(&self, directory: &str) {
+        assert_eq!(directory, DIR);
+        self.0.set(true);
+    }
+}
+
+/// Cut a [`destroy`] of the journal after `budget` steps, in a crash that
+/// may undo each delete that was not synced.
+async fn cut_destroy(sim: &mut SimWorld, budget: u64) {
+    let before = names(sim).await;
+    let given_up = std::rc::Rc::new(std::cell::Cell::new(false));
+    moonpool_buggify::record::set_sink(Box::new(GivenUp(given_up.clone())));
+    let provider = sim.storage_provider(ip());
+    let handle = tokio::spawn(async move {
+        destroy(&provider, DIR).await.expect("destroy");
+    });
+    cut_after(sim, handle, budget).await;
+    moonpool_buggify::record::clear_sink();
+    assert!(
+        given_up.get() || names(sim).await == before,
+        "a file went before the store was given up"
+    );
+    sim.simulate_crash_for_process(ip(), true);
+}
+
+/// Two crashes cut the deletion of a journal, at each step and again, and can
+/// bring back what no sync covers. What is left opens as the whole journal
+/// or not at all, never as a journal with fewer batches, and the code gave
+/// the store up before its first file went. Calling again finishes the
+/// deletion.
+#[test]
+fn a_crash_in_a_destroy_never_leaves_a_shorter_journal() {
+    runtime().block_on(async {
+        let (mut whole, mut cut, mut gone) = (0, 0, 0);
+        for first in 0..24 {
+            for second in (0..24).step_by(3) {
+                let mut sim = sim(first * 24 + second);
+                sim.set_storage_config(StorageConfiguration {
+                    unsynced_dir_entry_loss_probability: 0.5,
+                    ..StorageConfiguration::fast_local()
+                });
+                let journal = five(&mut sim).await;
+                drop(journal);
+                let (journal, _) = reopen(&mut sim).await.expect("reopen");
+                drop(journal);
+
+                cut_destroy(&mut sim, first).await;
+                cut_destroy(&mut sim, second).await;
+                match reopen_raw(&mut sim).await {
+                    Ok(Some((mut journal, _))) => {
+                        whole += 1;
+                        for position in 1..=5 {
+                            let (back, bytes) = read(&mut sim, journal, position).await;
+                            journal = back;
+                            assert_eq!(
+                                bytes.expect("live"),
+                                payload(position, 1, 100),
+                                "cut at {first}, then {second}"
+                            );
+                        }
+                    }
+                    Ok(None) => gone += 1,
+                    Err(OpenError::MetaLost) => cut += 1,
+                    Err(error) => panic!("cut at {first}, then {second}: {error}"),
+                }
+                run(&mut sim, |provider| async move {
+                    destroy(&provider, DIR).await.expect("destroy again");
+                })
+                .await;
+                assert!(names(&mut sim).await.is_empty(), "{first}, {second}");
+                assert!(matches!(reopen_raw(&mut sim).await, Ok(None)));
+            }
+        }
+        assert!(
+            whole > 0 && cut > 0 && gone > 0,
+            "the cuts miss a stage: {whole} whole, {cut} cut, {gone} gone"
+        );
+    });
+}
+
 #[test]
 fn a_crash_after_the_merge_batch_and_before_the_metainfo_keeps_every_entry() {
     runtime().block_on(async {
@@ -3026,5 +3112,83 @@ fn an_open_on_a_full_disk_writes_back_the_hints_a_crash_cut() {
             rebuilt > 0,
             "no crash fell between the entries and the hints"
         );
+    });
+}
+
+/// Reopen eight times on a full disk. Opens after the first start no pair:
+/// it left an unused one as the active pair.
+async fn eight_opens_on_a_full_disk(sim: &mut SimWorld, what: &str) {
+    leave(sim, 0);
+    let mut kept = None;
+    for round in 0..8 {
+        let (journal, _) = reopen(sim)
+            .await
+            .unwrap_or_else(|error| panic!("{what}: open {round} on the full disk: {error}"));
+        assert_eq!(journal.positions().count(), 6, "{what}: open {round}");
+        let pairs = kept.get_or_insert_with(|| journal.pairs());
+        assert_eq!(*pairs, journal.pairs(), "{what}: open {round}");
+    }
+}
+
+/// A damaged header copy, whose twin serves, costs an open no room: neither
+/// in a sealed pair, nor in an unused last one, whose copy the open repairs.
+#[test]
+fn a_damaged_header_copy_never_locks_a_journal_on_a_full_disk() {
+    runtime().block_on(async {
+        for (damaged, name) in [
+            (None, ""),
+            (Some(1), "hint"),
+            (Some(3), "hint"),
+            (Some(3), "data"),
+        ] {
+            let mut sim = sim(71);
+            drop(five(&mut sim).await);
+            // Pair 1 is sealed by this open, pair 2 by the next.
+            let (journal, _) = reopen(&mut sim).await.expect("reopen");
+            drop(put(&mut sim, journal, &[(9, 1, 100)]).await);
+            let (journal, _) = reopen(&mut sim).await.expect("reopen");
+            assert_eq!(journal.pairs(), vec![1, 2, 3]);
+            drop(journal);
+            if let Some(pair) = damaged {
+                flip(&mut sim, format!("{DIR}/{pair:020}.{name}"), 40).await;
+            }
+            eight_opens_on_a_full_disk(&mut sim, &format!("pair {damaged:?} {name}")).await;
+            let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+            assert_eq!(journal.pairs(), vec![1, 2, 3]);
+            assert_eq!(recovery.headers_damaged, u32::from(damaged == Some(1)));
+        }
+    });
+}
+
+/// The same with no rot: a power loss inside the creation of a pair, between
+/// its two header writes, leaves one torn copy.
+#[test]
+fn a_crash_in_a_pair_creation_never_locks_a_journal_on_a_full_disk() {
+    runtime().block_on(async {
+        let mut damaged = 0;
+        for budget in 10..40 {
+            for seed in 0..4 {
+                let mut sim = SimWorld::new_with_seed(1000 + seed);
+                let mut storage = StorageConfiguration::fast_local();
+                storage.garbage_fill_probability = 0.5;
+                sim.set_storage_config(storage);
+                drop(five(&mut sim).await);
+                // A power loss somewhere inside this open, which creates pair 2.
+                let handle = tokio::spawn(Journal::<_>::open(
+                    sim.storage_provider(ip()),
+                    DIR,
+                    JOURNAL,
+                    config(),
+                ));
+                cut_after(&mut sim, handle, budget).await;
+                sim.simulate_crash_for_process(ip(), true);
+                let (journal, recovery) = reopen(&mut sim).await.expect("after the crash");
+                damaged += recovery.headers_damaged;
+                drop(put(&mut sim, journal, &[(9, 1, 100)]).await);
+                let what = format!("crash after {budget} events, seed {seed}");
+                eight_opens_on_a_full_disk(&mut sim, &what).await;
+            }
+        }
+        assert!(damaged > 0, "no crash left a damaged header copy");
     });
 }

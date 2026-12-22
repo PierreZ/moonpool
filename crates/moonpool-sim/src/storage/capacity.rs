@@ -19,7 +19,10 @@
 //! a declared shard, `ENOSPC` is an error the program may answer with a
 //! crash of its own, so the fault engine judges it like a failed write: it
 //! lands only when the engine admits a reboot of the machine, and otherwise
-//! the growth fits. Recovery mode
+//! the growth fits. A disk is never more than full: when such a growth, or
+//! a crash that undoes a delete or a truncation, needs more than the size,
+//! the size becomes what the files then use. So space that a program gives
+//! back is there for its next write. Recovery mode
 //! ([`SimWorld::enter_recovery_mode`](crate::SimWorld::enter_recovery_mode))
 //! lifts every limit, so the quiet tail runs on disks with room. Setting a
 //! capacity in recovery mode does nothing. The limit belongs to the machine:

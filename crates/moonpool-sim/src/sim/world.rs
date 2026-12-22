@@ -1079,6 +1079,14 @@ impl moonpool_buggify::record::Sink for RecordSink {
             inner.write().storage.claim_family(owner, prefix, path);
         }
     }
+
+    fn give_up(&self, directory: &str) {
+        if let Some(inner) = self.0.upgrade()
+            && let Some(owner) = crate::executor::current_owner()
+        {
+            inner.write().storage.give_up_store(owner, directory);
+        }
+    }
 }
 
 /// Non-owning handle to a simulation world.
