@@ -263,7 +263,7 @@ impl NetworkProvider for SimNetworkProvider {
         let _ = sim.connection_base_latency(client_id);
         let _ = sim.connection_base_latency(server_id);
 
-        sim.network_delay(delay)
+        sim.network_delay(sim.connect_delay(client_id, delay))
             .map_err(io::Error::other)?
             .await
             .map_err(io::Error::other)?;

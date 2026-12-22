@@ -123,6 +123,9 @@ pub struct RpcConfig {
     pub reserved_control_frames: usize,
     /// Budget for connecting and upgrading one outbound connection, on
     /// provider time.
+    ///
+    /// Longer than the slowest round trip to a peer: with a shorter budget a
+    /// client never connects to that peer, however often it tries.
     pub connect_timeout: Duration,
     /// Budget for upgrading an accepted connection, and for either peer's
     /// `Hello` to arrive once a session runs.

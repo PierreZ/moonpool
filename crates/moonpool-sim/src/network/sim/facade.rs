@@ -410,6 +410,10 @@ impl SimWorld {
         self.inner.write().network.connection_base_latency(id)
     }
 
+    pub(crate) fn connect_delay(&self, id: ConnectionId, delay: Duration) -> Duration {
+        self.inner.read().network.connect_delay(id, delay)
+    }
+
     /// Returns whether a connection is closed.
     #[must_use]
     pub fn is_connection_closed(&self, id: ConnectionId) -> bool {

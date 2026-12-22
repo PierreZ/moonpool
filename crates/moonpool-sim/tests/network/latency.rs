@@ -1,8 +1,9 @@
 use crate::runtime::local_runtime;
-use futures::io::AsyncWriteExt;
+use crate::sync_drive::drive;
+use futures::io::{AsyncReadExt, AsyncWriteExt};
 use moonpool_sim::{
-    ChaosConfiguration, LatencyDistribution, LinkLatencyConfig, LocalityInfo, NetworkConfiguration,
-    NetworkProvider, SimWorld, TcpListenerTrait,
+    ChaosConfiguration, DeathNotice, LatencyDistribution, LinkLatencyConfig, LocalityInfo,
+    NetworkConfiguration, NetworkProvider, SimWorld, TcpListenerTrait,
 };
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -483,4 +484,50 @@ fn link_latency_is_inert_without_locality() {
         Some(Duration::ZERO),
         "a pair with one unlocalized endpoint must get no distance latency"
     );
+}
+
+/// Every segment crosses the link: a chunk of data, the FIN of a close, the
+/// RST of an abort and of a dead process each take the write latency, the
+/// fixed latency of the pair and the slowness of an end. A connect takes the
+/// link there and back.
+#[test]
+fn every_kind_of_segment_takes_the_latency_of_the_link() {
+    let client_ip: IpAddr = "10.0.1.1".parse().expect("valid IP");
+    let server_ip: IpAddr = "10.0.1.2".parse().expect("valid IP");
+    let one = Duration::from_millis(1);
+    let pair = Duration::from_millis(50);
+    for slowness in [1, 3] {
+        for kind in ["data", "fin", "abort", "kill"] {
+            let mut config = NetworkConfiguration::fast_local();
+            config.write_latency = uniform(one, one);
+            config.connect_latency = uniform(one, one);
+            config.chaos.max_pair_latency = pair..pair;
+            let mut sim = SimWorld::new_with_network_config(config);
+            let slow = moonpool_sim::Slowness {
+                network: slowness,
+                ..moonpool_sim::Slowness::HEALTHY
+            };
+            sim.set_slowness(server_ip, slow);
+            let provider = sim.network_provider(server_ip);
+            let listener = drive(&mut sim, provider.bind("10.0.1.2:80")).expect("bind");
+            let provider = sim.network_provider(client_ip);
+            let start = sim.current_time();
+            let mut client = drive(&mut sim, provider.connect("10.0.1.2:80")).expect("connect");
+            let connected = sim.current_time().saturating_sub(start);
+            assert_eq!(connected, (one + 2 * pair) * slowness, "connect");
+            let (mut server, _) = drive(&mut sim, listener.accept()).expect("accept");
+
+            let start = sim.current_time();
+            let id = client.connection_id();
+            match kind {
+                "data" => drive(&mut sim, client.write_all(b"x")).expect("write"),
+                "fin" => drop(client),
+                "abort" => sim.close_connection_abort(id),
+                _ => sim.kill_connections_for_ip(client_ip, DeathNotice::Reset),
+            }
+            let _ = drive(&mut sim, server.read(&mut [0; 1]));
+            let took = sim.current_time().saturating_sub(start);
+            assert_eq!(took, (one + pair) * slowness, "{kind}, slowness {slowness}");
+        }
+    }
 }

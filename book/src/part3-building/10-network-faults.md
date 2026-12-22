@@ -40,7 +40,7 @@ Each family is one `NetworkFault` variant, one bit of the swarm mask, and a few 
 | `Clog` | `clog_rate` (clogs per simulated second), `clog_duration` (100 to 300 ms) | Code that assumes a write lands promptly. One IP's sends, receives or both stall on every connection, then resume in order (FoundationDB's `RandomClogging`). |
 | `Partition` | `partition_rate` (partitions per simulated second), `partition_duration`, `partition_strategy` | Split brain, quorum loss, failure detectors. See below. |
 | `BitFlip` | `bit_flip_probability`, `bit_flip_min_bits`/`max_bits` (1 to 32), `bit_flip_cooldown` | Missing checksums. The flip count follows a power law. |
-| `RandomClose` | `random_close_probability`, `random_close_cooldown`, `random_close_explicit_ratio` (30%) | Reconnection and redelivery. 30% of closes return an error, 70% go silent, FoundationDB's ratio. A close that cuts the receive side discards the unread bytes, so the next read fails with `ConnectionReset`, never a clean EOF: a protocol that frames by EOF must not take a cut message as complete. A close that cuts the send side puts nothing on the wire; when the application then closes the stream, the close sends an RST, never a FIN, for the same reason. |
+| `RandomClose` | `random_close_probability`, `random_close_cooldown`, `random_close_explicit_ratio` (30%) | Reconnection and redelivery. 30% of closes return an error, 70% go silent, FoundationDB's ratio. A close that cuts the receive side discards the unread bytes, so the next read fails with `ConnectionReset`, never a clean EOF: a protocol that frames by EOF must not take a cut message as complete. A close that cuts the send side puts nothing on the wire; when the application then closes the stream, the close sends an RST, never a FIN, for the same reason, and a FIN that still waited behind the lost bytes does not go out. |
 | `ConnectFailure` | `connect_failure_mode` (`Disabled`, `AlwaysFail`, `Probabilistic`), `connect_failure_probability` | Missing connect timeouts. In `Probabilistic` mode a buggified connect fails with `ConnectionRefused` (or, one time in five, `HostUnreachable`). A small share of the others (one in ten) hangs like an unanswered SYN: after 127 simulated seconds it fails with `TimedOut`, as Linux does. |
 | `ClockDrift` | `clock_drift_enabled`, `clock_drift_max` (100 ms) | Leases, TTLs, anything that compares clocks across nodes. |
 | `BuggifiedDelay` | `buggified_delay_enabled`, `buggified_delay_max`, `buggified_delay_probability` (25%) | Timeouts. `TimeProvider::sleep` stretches by a power-law delay, only inside the chaos window. |
@@ -101,6 +101,10 @@ config.chaos.black_hole_cooldown = Duration::from_secs(5);
 A black hole is permanent for its connection. The only way out is a new connection. A process kill still resets its connections, so a hung peer is never mistaken for a dead one. `SimWorld::black_hole_connection(id, hole_send, hole_recv)` is the scripted form.
 
 The coin above fires only on I/O, so it cannot reach a connection that carries no traffic. The **idle drop** can. While the family is on, a Poisson process in simulated time (`idle_drop_rate`, 0.05 per second by default) picks one idle connection (nothing queued, nothing in flight, nothing unread) and black-holes both of its directions, as a NAT or a load balancer forgets a pooled connection. The next request on it hangs until its deadline. With the family off, the idle drop draws nothing.
+
+## The Time a Segment Takes
+
+A chunk of data, a FIN and an RST cross the link the same way: one sample of `write_latency`, plus the fixed latency of the pair (`max_pair_latency` and `link_latency`), times the gray failure of the slower end. So a peer never learns of a close or a death sooner than the link could tell it. A `connect()` takes one sample of `connect_latency` plus the fixed latency there and back, times the same factor.
 
 ## Closing a Connection
 
