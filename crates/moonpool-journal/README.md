@@ -108,7 +108,8 @@ kv.commit(batch).await?;
   entry is reported and keeps its pair.
 - **Scrub.** `scrub(budget)` reads the journal back from the device in
   steps: it rewrites a damaged metainfo or file header copy from the value
-  the open holds, rebuilds a damaged hint record from its entry, and reports
+  the open holds, writes a damaged reserve again, rebuilds a damaged hint
+  record from its entry, and reports
   a damaged live entry, before a second fault on the same twin makes the
   next open refuse.
 
@@ -118,7 +119,7 @@ kv.commit(batch).await?;
 <dir>/meta                   metainfo copy A (blocks 0-1) and copy B (blocks 16-17)
 <dir>/<N, 20 digits>.data    the entries of pair N (72-byte header, key, payload), appended
 <dir>/<N, 20 digits>.hint    their 128-byte hint records, then each batch's key area, appended
-<dir>/reserve                32 KiB of zeros, given back when the disk is full
+<dir>/reserve                32 KiB of filler, given back when the disk is full
 ```
 
 As in bitcask, each open starts a new pair (unless no batch went into the

@@ -512,6 +512,7 @@ impl Store {
             hints_unrepaired: scrub.hints_unrepaired,
             meta_repaired: scrub.meta_repaired,
             headers_repaired: scrub.headers_repaired,
+            reserve_repaired: scrub.reserve_repaired,
             stale: scrub.stale,
             padding_repaired: scrub.padding_repaired,
         }))

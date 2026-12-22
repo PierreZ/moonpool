@@ -1408,6 +1408,7 @@ async fn scrub_pass(sim: &mut SimWorld, mut journal: J, budget: u64) -> (J, Scru
         total.hints_unrepaired += found.hints_unrepaired;
         total.meta_repaired += found.meta_repaired;
         total.headers_repaired += found.headers_repaired;
+        total.reserve_repaired |= found.reserve_repaired;
         total.stale += found.stale;
         total.padding_repaired += found.padding_repaired;
         if found.pass_done {
@@ -1725,6 +1726,21 @@ fn a_scrub_rewrites_metainfo_and_header_copies_even_both_metainfo_copies() {
         assert!(!recovery.meta_repaired);
         assert_eq!(recovery.headers_damaged, 0);
         assert_eq!(journal.meta(), b"born");
+    });
+}
+
+#[test]
+fn a_scrub_rewrites_a_damaged_reserve() {
+    runtime().block_on(async {
+        let mut sim = sim(48);
+        let journal = five(&mut sim).await;
+        let (journal, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert!(!found.reserve_repaired, "{found:?}");
+        flip(&mut sim, format!("{DIR}/reserve"), 28 * 512 + 9).await;
+        let (journal, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert!(found.reserve_repaired, "{found:?}");
+        let (_, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert!(!found.reserve_repaired, "{found:?}");
     });
 }
 

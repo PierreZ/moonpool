@@ -141,8 +141,8 @@
 //!   ([`CommitError::CopyChanged`]).
 //! - **Scrub.** [`Journal::scrub`] reads the journal back from the device,
 //!   a byte budget per call: it rewrites a damaged metainfo or file header
-//!   copy from the value the open holds, rebuilds a damaged hint record
-//!   from its entry, and reports a damaged live entry ([`Scrub::damaged`]),
+//!   copy from the value the open holds, writes a damaged reserve again,
+//!   rebuilds a damaged hint record from its entry, and reports a damaged live entry ([`Scrub::damaged`]),
 //!   before a second fault on the same twin makes the next open refuse.
 //!
 //! # Feature flags
@@ -159,7 +159,7 @@
 //! <dir>/meta                       metainfo copy A (blocks 0-1) and copy B (blocks 16-17)
 //! <dir>/<N, 20 digits>.data        the entries of pair N, appended
 //! <dir>/<N, 20 digits>.hint        their hint records and key areas, appended
-//! <dir>/reserve                    zeros, given back when the disk is full
+//! <dir>/reserve                    filler, given back when the disk is full
 //! ```
 //!
 //! As in bitcask, every open starts a new pair (unless no batch went into
