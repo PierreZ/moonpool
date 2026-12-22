@@ -62,7 +62,9 @@
 //!   item boundary. Cumulative, so only the latest one matters.
 //! - `STREAM_CANCEL` (caller to server): the caller abandoned the stream.
 //! - PING / PONG: connection liveness. A PING is answered with a PONG
-//!   carrying the same nonce; any received byte counts as liveness.
+//!   carrying the same nonce; any received byte counts as liveness. A PONG
+//!   that answers no PING (nonce 0) tells a peer that keeps sending that its
+//!   bytes arrive, while its PING waits behind them.
 //!
 //! Reply status codes: `0` ok, `1` endpoint not found, `2` stale incarnation,
 //! `3` method mismatch (detail: registered method), `4` schema mismatch
@@ -219,9 +221,10 @@ pub enum WireMessage {
         /// Echoed back in the pong.
         nonce: u64,
     },
-    /// Answer to a [`WireMessage::Ping`].
+    /// Answer to a [`WireMessage::Ping`], or unasked to a peer that keeps
+    /// sending.
     Pong {
-        /// The ping's nonce.
+        /// The ping's nonce, 0 when unasked.
         nonce: u64,
     },
     /// One item of a reply stream.

@@ -38,7 +38,6 @@ impl<P: RpcProviders> Shared<P> {
         message: WireMessage,
     ) -> Result<(), CloseReason> {
         let now = self.now();
-        connection.note_received(now);
         let established = connection.is_established();
         match message {
             WireMessage::Hello {
@@ -76,12 +75,10 @@ impl<P: RpcProviders> Shared<P> {
                 Ok(())
             }
             WireMessage::Ping { nonce } => {
-                let pong = encode_frame(&encode_message(&WireMessage::Pong { nonce }), u32::MAX)
-                    .unwrap_or_default();
-                let _ = connection.push_control(pong);
+                pong(connection, nonce);
                 Ok(())
             }
-            // Any frame is liveness; the pong carries nothing else.
+            // Any byte is liveness; the pong carries nothing else.
             WireMessage::Pong { .. } => Ok(()),
             stream => {
                 self.on_stream_frame(connection, stream, now);
@@ -436,4 +433,12 @@ impl<P: RpcProviders> Shared<P> {
             Counters::bump(&self.counters.pings_sent);
         }
     }
+}
+
+/// Queue a pong: the answer to a ping, or with nonce 0 the unasked one that
+/// the reader sends to a peer that is busy sending.
+pub(super) fn pong(connection: &Connection, nonce: u64) {
+    let frame =
+        encode_frame(&encode_message(&WireMessage::Pong { nonce }), u32::MAX).unwrap_or_default();
+    let _ = connection.push_control(frame);
 }

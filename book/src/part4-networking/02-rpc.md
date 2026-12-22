@@ -166,8 +166,11 @@ is no resumption: carrying on is a new stream the application opens.
 Every remote address has one **selected connection**, dialed on demand. When
 it ends, the next dial waits out a jittered backoff that grows while
 connections keep failing, FoundationDB's `connectionKeeper`. While a
-connection lives, the dialing side pings it. Nothing within the ping timeout
-means the connection is dead. That is how a black-holed peer, which TCP alone
+connection lives, the dialing side pings it. Not one byte within the ping
+timeout means the connection is dead. Bytes count, not frames, so a large
+frame on a slow link keeps its session. The sender of that frame needs an
+answer too, but its ping waits in the socket behind the frame. So a runtime
+that keeps receiving sends a pong of its own once per ping interval. That is how a black-holed peer, which TCP alone
 never reports, becomes an ordinary disconnect. A served session that falls
 silent while replies are still owed is probed too, because a consumer that
 gave up during a partition once left its producer blocked on credit forever.

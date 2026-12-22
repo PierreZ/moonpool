@@ -20,6 +20,7 @@ use crate::RpcProviders;
 use super::connection::{CloseReason, Connection, read_loop, write_loop};
 use super::handle::RpcHandle;
 use super::peer::jittered;
+use super::sessions::pong;
 use super::upgrade::{Acceptor, Connector, Plaintext};
 use super::wake_set::WakeSet;
 use super::{Command, Listener, SessionUpgrade, Shared, Stream};
@@ -401,11 +402,13 @@ where
     Counters::bump(&shared.counters.connections_opened);
     let (reader, writer) = stream.split();
     let batch = shared.config.limits.max_frames_per_batch;
+    let mut arrivals = Arrivals::default();
     let read = read_loop(
         reader,
         shared.config.max_frame_bytes,
         shared.config.read_chunk_bytes,
         batch,
+        |bytes| arrivals.note(shared, connection, bytes),
         |payload| {
             // Before the handshake only a Hello is valid, whose layout every
             // version shares; after it, the negotiated version decides.
@@ -465,6 +468,46 @@ where
     .await
 }
 
+/// The bytes that bring no unasked pong when no more than these arrive in a
+/// ping interval. Pings and pongs alone stay far below it, so two idle
+/// runtimes do not answer each other's pongs.
+const QUIET_BYTES: usize = 1024;
+
+/// What the reader does for liveness on both sides of the session.
+///
+/// Every byte that arrives proves the peer alive to this side. The peer
+/// needs the same proof while *it* sends: its ping waits behind the bytes
+/// that it already gave to the socket, so nothing answers it before a slow
+/// link has carried them all. So while a peer sends more than
+/// [`QUIET_BYTES`] per `ping_interval`, it gets one pong per interval that it
+/// did not ask for. (`FoundationDB` counts the received bytes in the same
+/// way, `Peer::bytesReceived`, and has no answer for the sending side.)
+#[derive(Default)]
+struct Arrivals {
+    /// When the current interval began.
+    since: Duration,
+    /// The bytes that arrived in it.
+    bytes: usize,
+}
+
+impl Arrivals {
+    fn note<P: RpcProviders>(&mut self, shared: &Shared<P>, connection: &Connection, bytes: usize) {
+        let now = shared.now();
+        connection.note_received(now);
+        self.bytes = self.bytes.saturating_add(bytes);
+        if now.saturating_sub(self.since) < shared.config.peer.ping_interval {
+            return;
+        }
+        if self.bytes > QUIET_BYTES && connection.is_established() {
+            pong(connection, 0);
+        }
+        *self = Self {
+            since: now,
+            bytes: 0,
+        };
+    }
+}
+
 /// Resolves only if the peer's `Hello` has not arrived within `timeout`.
 async fn handshake_deadline<P: RpcProviders>(
     shared: &Arc<Shared<P>>,
@@ -481,7 +524,9 @@ async fn handshake_deadline<P: RpcProviders>(
 /// The session's liveness and idleness (`FoundationDB`'s
 /// `connectionMonitor`): every jittered ping interval, close the session
 /// if it sat idle long enough; on a selected connection, send a ping and
-/// fail the session if nothing at all arrives within the ping timeout.
+/// fail the session if not one byte arrives within the ping timeout. A
+/// frame larger than the link carries in that time keeps its session: its
+/// bytes count as they arrive.
 async fn monitor<P: RpcProviders>(
     shared: &Arc<Shared<P>>,
     connection: &Arc<Connection>,

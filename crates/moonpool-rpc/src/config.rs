@@ -375,10 +375,12 @@ pub struct PeerPolicy {
     /// Every pause and liveness interval is scaled by a random factor in
     /// `1 ± jitter_percent / 100`.
     pub jitter_percent: u32,
-    /// Interval between liveness pings on a peer connection.
+    /// Interval between liveness pings on a peer connection. A runtime
+    /// also tells a peer that keeps sending to it that it is alive, once per
+    /// interval, so keep it below the `ping_timeout` of every peer.
     pub ping_interval: Duration,
-    /// A peer connection that received nothing for this long after a ping
-    /// is failed.
+    /// A peer connection that received nothing, not one byte, for this long
+    /// after a ping is failed. A slow link that still carries bytes is not.
     pub ping_timeout: Duration,
     /// A peer connection carrying no call, queued frame or outstanding
     /// reply for this long is closed (not a failure).

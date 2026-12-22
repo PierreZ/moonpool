@@ -96,9 +96,11 @@ a hand-written, versioned envelope (kind, reply route, incarnation, token,
 interface, method, schema, codec, metadata) followed by the opaque body.
 Each session opens with a `Hello` that carries the supported version range.
 The session runs at the highest common version (`RpcConfig::protocol_versions`).
-`PING` and `PONG` carry liveness. `STREAM_ITEM`, `STREAM_END`, `STREAM_ACK`
-and `STREAM_CANCEL` carry reply streams. See the `protocol`, `stream` and
-`codec` module docs.
+`PING` and `PONG` carry liveness: every received byte proves a peer alive,
+and a runtime sends an unasked `PONG` once per ping interval to a peer that
+keeps sending, whose own ping waits behind its data. `STREAM_ITEM`,
+`STREAM_END`, `STREAM_ACK` and `STREAM_CANCEL` carry reply streams. See the
+`protocol`, `stream` and `codec` module docs.
 
 ## Simulation
 
