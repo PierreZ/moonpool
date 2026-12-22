@@ -323,6 +323,21 @@ impl StorageState {
     /// answer in the report: a judgement that decides a fault by itself
     /// counts; a check that only steers a draw does not.
     pub(crate) fn fault_allowed(&self, ip: IpAddr, fault: &Hypothesis, count: bool) -> bool {
+        self.allowed_beside(ip, fault, count, &mut BTreeSet::new())
+    }
+
+    /// [`fault_allowed`](Self::fault_allowed), in a run of judgements with
+    /// no change of a disk between them. `read` holds the shards that the
+    /// run already read off every disk: a judgement adds the ones it reads,
+    /// and reads none a second time, since the engine still holds what the
+    /// disks show.
+    fn allowed_beside(
+        &self,
+        ip: IpAddr,
+        fault: &Hypothesis,
+        count: bool,
+        read: &mut BTreeSet<String>,
+    ) -> bool {
         if self.immune(ip) {
             return false;
         }
@@ -337,10 +352,8 @@ impl StorageState {
             ids.into_iter()
                 .map(move |id| Fault::Record(ip, shard.clone(), id))
         });
-        // Nothing changes a disk between the faults of one price, so each
-        // shard is read off the disks once, before its first fault, not
-        // once for each record.
-        let mut read = BTreeSet::new();
+        // Each shard is read off the disks before its first fault, not once
+        // for each record.
         for fault in wholes.chain(records) {
             if let Fault::Damage(_, shard) | Fault::Record(_, shard, _) = &fault
                 && !read.contains(shard)
@@ -409,6 +422,8 @@ impl StorageState {
             let unit = unit(sector);
             unit.start * size..unit.end * size
         };
+        // The search changes no disk, so its judgements share one read.
+        let mut read = BTreeSet::new();
         let fault = |taken: &[u64]| Hypothesis {
             damage: taken
                 .iter()
@@ -418,7 +433,7 @@ impl StorageState {
             rekey: rekey.cloned(),
             ..Hypothesis::default()
         };
-        if self.fault_allowed(owner, &fault(&sectors), false) {
+        if self.allowed_beside(owner, &fault(&sectors), false, &mut read) {
             return sectors.into_iter().collect();
         }
         // The walk takes the sectors in order. When the rule allows a whole
@@ -436,7 +451,7 @@ impl StorageState {
         while let Some(run) = runs.pop() {
             let before = taken.len();
             taken.extend(&run);
-            if self.fault_allowed(owner, &fault(&taken), false) {
+            if self.allowed_beside(owner, &fault(&taken), false, &mut read) {
                 continue;
             }
             taken.truncate(before);
