@@ -555,9 +555,6 @@ impl SelfCrash {
     /// The fault engine records the crash and never refuses it: the code
     /// decided it. A wipe empties every copy the process holds, and a crash
     /// with no `recovery_delay` loses them until the restart.
-    /// One crash is softened: it answers a disk error that the engine
-    /// admitted, and a declaration made since needs the copy it would tear.
-    /// It keeps the page cache.
     ///
     /// Call it, then keep awaiting the work it interrupts: the kill lands
     /// before that work's next storage completion.

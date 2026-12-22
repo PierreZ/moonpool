@@ -199,9 +199,15 @@ async fn call_other(
                 .try_get_reply_within(&Greeting { seq }, Duration::from_secs(2))
                 .await
         } else {
-            client
-                .get_reply_unless_failed_for(&Greeting { seq }, Duration::from_secs(1), 0.1)
-                .await
+            crate::reply_unless_failed_for(
+                ctx,
+                rpc,
+                &client,
+                &Greeting { seq },
+                Duration::from_secs(1),
+                0.1,
+            )
+            .await
         };
         if let Ok(reply) = &outcome {
             assert_always!(reply.seq == seq, "a peer's reply matches its greeting");

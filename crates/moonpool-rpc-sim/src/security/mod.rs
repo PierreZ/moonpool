@@ -33,7 +33,7 @@
 //! cryptographic interoperability (TLS, key types) is tested separately on
 //! real TCP; this campaign's evidence is the trust policy's.
 //!
-//! **Faults.** Swarm network chaos with knob spikes (bit flips masked: [`crate::without_corruption`]) and a script ([`SecurityFaults`]) that
+//! **Faults.** The shared faults ([`crate::faults`]) with knob spikes (bit flips masked: [`crate::without_corruption`]) and a script ([`SecurityFaults`]) that
 //! advances the UTC (steps and jumps), rotates keys, makes the server lose
 //! the time, and crashes or gracefully reboots the server.
 
@@ -49,7 +49,7 @@ pub(crate) mod workload;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use moonpool_sim::{Chaos, ChaosMode, SimulationBuilder};
+use moonpool_sim::SimulationBuilder;
 
 pub use faults::SecurityFaults;
 pub use legacy::LegacyServer;
@@ -80,7 +80,7 @@ pub fn security_campaign(config: SecurityConfig, records: &SecurityRecords) -> S
             Box::new(SecurityWorkload::new(config.clone(), Arc::clone(&records)))
         })
         .fault_factory(|| Box::new(SecurityFaults::default()))
-        .enable_chaos([Chaos::Network(ChaosMode::Swarm), Chaos::BuggifyKnobs])
+        .enable_chaos(crate::faults())
         .network_fault_mask(crate::without_corruption())
         .chaos_duration(Duration::from_secs(8))
 }

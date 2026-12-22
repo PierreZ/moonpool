@@ -36,7 +36,7 @@
 //! happened (the clog scenario reads the producer's reported queue only to
 //! know that its writer really backed up).
 //!
-//! **Faults.** Swarm network chaos (bit flips masked: [`crate::without_corruption`]) with knob spikes, the delivery
+//! **Faults.** The shared faults ([`crate::faults`]) (bit flips masked: [`crate::without_corruption`]) with knob spikes, the delivery
 //! campaign's buggified peer policy, squeezed admission and stream budgets
 //! ([`streams_config`]), and a script ([`StreamsFaults`]) that crashes the
 //! producer or shuts it down gracefully when the workload asks, mid-stream.
@@ -52,7 +52,7 @@ mod workload;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use moonpool_sim::{Chaos, ChaosMode, SimulationBuilder};
+use moonpool_sim::SimulationBuilder;
 
 pub use faults::StreamsFaults;
 pub use policy::streams_config;
@@ -94,7 +94,7 @@ pub fn streams_campaign(config: StreamsConfig, records: &StreamsRecords) -> Simu
             Box::new(StreamsWorkload::new(config.clone(), Arc::clone(&records)))
         })
         .fault_factory(|| Box::new(StreamsFaults::default()))
-        .enable_chaos([Chaos::Network(ChaosMode::Swarm), Chaos::BuggifyKnobs])
+        .enable_chaos(crate::faults())
         .network_fault_mask(crate::without_corruption())
         .chaos_duration(Duration::from_secs(8))
 }

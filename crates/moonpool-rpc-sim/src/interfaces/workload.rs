@@ -467,7 +467,14 @@ impl InterfacesWorkload {
         let outcome = match RoleClient::bind(role, rpc) {
             Ok(client) => {
                 let status = client.status();
-                let call = status.get_reply_unless_failed_for(&probe, Duration::from_secs(4), 0.0);
+                let call = crate::reply_unless_failed_for(
+                    ctx,
+                    rpc,
+                    &status,
+                    &probe,
+                    Duration::from_secs(4),
+                    0.0,
+                );
                 ctx.time()
                     .timeout(RELIABLE_TIMEOUT, call)
                     .await

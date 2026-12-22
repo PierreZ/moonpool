@@ -24,7 +24,7 @@
 //! delivers a single greeting twice fails the run. After the fault script
 //! is done, the server must answer a fresh call again.
 //!
-//! **Faults.** Swarm network chaos (bit flips masked: [`crate::without_corruption`]) with knob spikes, every
+//! **Faults.** The shared faults ([`crate::faults`]) (bit flips masked: [`crate::without_corruption`]) with knob spikes, every
 //! [`PeerPolicy`](moonpool_rpc::PeerPolicy) field a `buggify_knob!`, and a
 //! scripted injector ([`DeliveryFaults`]): the bootstrap name is missing,
 //! then points nowhere, then at the server; a lost-reply job partitions
@@ -44,7 +44,7 @@ mod workload;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use moonpool_sim::{Chaos, ChaosMode, SimulationBuilder};
+use moonpool_sim::SimulationBuilder;
 
 pub use faults::DeliveryFaults;
 pub use peer::DeliveryPeer;
@@ -79,7 +79,7 @@ pub fn delivery_campaign(config: DeliveryConfig, records: &DeliveryRecords) -> S
             Box::new(DeliveryWorkload::new(config.clone(), Arc::clone(&records)))
         })
         .fault_factory(|| Box::new(DeliveryFaults::default()))
-        .enable_chaos([Chaos::Network(ChaosMode::Swarm), Chaos::BuggifyKnobs])
+        .enable_chaos(crate::faults())
         .network_fault_mask(crate::without_corruption())
         .chaos_duration(Duration::from_secs(8))
 }

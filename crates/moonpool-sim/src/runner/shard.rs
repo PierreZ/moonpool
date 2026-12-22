@@ -693,12 +693,6 @@ impl ShardBook {
         })
     }
 
-    /// Whether the crash decided for `ip` lands as a kill that keeps the
-    /// page cache (see [`Engine::crash_keeps_cache`]).
-    pub(crate) fn crash_keeps_cache(&self, ip: IpAddr) -> bool {
-        self.lock().engine.crash_keeps_cache(ip)
-    }
-
     /// A crash or a wipe decided for `ip` landed.
     pub(crate) fn crash_landed(&self, ip: IpAddr) {
         self.lock().engine.crash_landed(ip);

@@ -20,7 +20,7 @@
 //! session and the server stayed up, the counter must go up and the session
 //! must close.
 //!
-//! **Faults.** Network chaos (swarm per seed, bit flips included, knob
+//! **Faults.** The shared faults ([`crate::faults`]: network chaos in swarm mode, bit flips included, knob
 //! extremes under `Chaos::BuggifyKnobs`), a
 //! scripted crash of the server right after a handler received a request,
 //! raw malformed sessions, forged references (wrong method, schema, codec),
@@ -40,8 +40,7 @@ use std::time::Duration;
 
 use moonpool_rpc::{RpcConfig, RpcDriver, RpcHandle};
 use moonpool_sim::{
-    Chaos, ChaosMode, SimContext, SimProviders, SimulationBuilder, SimulationError,
-    SimulationResult, TimeProvider,
+    SimContext, SimProviders, SimulationBuilder, SimulationError, SimulationResult, TimeProvider,
 };
 
 pub use corruption::{CorruptingStream, CorruptingWire};
@@ -161,6 +160,6 @@ pub fn campaign(config: WorkloadConfig, observations: &Observations) -> Simulati
             ))
         })
         .fault_factory(|| Box::new(CrashAfterReceiptInjector::default()))
-        .enable_chaos([Chaos::Network(ChaosMode::Swarm), Chaos::BuggifyKnobs])
+        .enable_chaos(crate::faults())
         .chaos_duration(Duration::from_secs(8))
 }
