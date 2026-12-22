@@ -1522,6 +1522,61 @@ mod tests {
         assert!(!damaged, "a second damaged copy of three");
     }
 
+    /// The disk of A loses a rewrite, then A cuts the file and crashes
+    /// before a sync: the crash brings the old bytes back, with their damage
+    /// and the space they use.
+    #[test]
+    fn a_truncation_that_a_crash_undoes_keeps_the_damage() {
+        let (mut sim, book) = world();
+        let honest = StorageConfiguration {
+            clean_crash_probability: 0.0,
+            length_survives_crash_probability: 0.0,
+            ..StorageConfiguration::fast_local()
+        };
+        sim.set_storage_config(honest.clone());
+        for machine in [A, B, C] {
+            append(&mut sim, machine, 0, 1);
+        }
+        sim.set_storage_config(StorageConfiguration {
+            phantom_write_probability: 1.0,
+            ..honest.clone()
+        });
+        append(&mut sim, A, 0, 2);
+        sim.set_storage_config(honest);
+        sim.refresh_shard_copies(None);
+        assert!(book.lost("s").contains(&ip(A)), "the disk lost the rewrite");
+        let used = sim
+            .process_file_durable_bytes(ip(A), "log")
+            .expect("the log of A")
+            .len() as u64;
+        let provider = sim.storage_provider(ip(A));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let file = provider
+                .open("log", OpenOptions::read_write())
+                .await
+                .expect("open");
+            file.set_len(0).await.expect("truncate");
+        }));
+        sim.simulate_crash_for_process(ip(A), true);
+        sim.refresh_shard_copies(None);
+        let held = sim
+            .process_file_durable_bytes(ip(A), "log")
+            .expect("the log of A");
+        assert_eq!(held, [1; 100], "the crash undid the truncation");
+        assert!(book.lost("s").contains(&ip(A)), "the bytes are still wrong");
+        sim.inner
+            .read()
+            .storage
+            .state
+            .files
+            .values()
+            .for_each(|file| {
+                if file.owner_ip == ip(A) {
+                    assert_eq!(file.image.allocated_bytes(), used);
+                }
+            });
+    }
+
     /// On `A`: `d/j` holds `zeros` synced zero bytes, then record 1 of `s`
     /// over `0..first` synced, then record 1 declared again over `0..1024`
     /// and written in place, not synced. B and C hold record 1. A crash
