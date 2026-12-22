@@ -13,8 +13,8 @@ use moonpool_core::{DirectIo, IoConstraints, OpenOptions};
 use super::{
     DiskDegradationState, DiskEpisodeKind, FileId, HandleId, OperationId, StorageEvent,
     state::{
-        FileState, HandleState, Name, PendingOpType, PendingStorageOp, Queued, StorageState, Wait,
-        WritebackErrors,
+        FileState, HandleState, PendingOpType, PendingStorageOp, Queued, StorageState, SyncedNames,
+        Wait, WritebackErrors,
     },
 };
 use crate::{
@@ -28,6 +28,7 @@ use crate::{
     storage::{
         CrashOutcome, DiskCapacity, EioTarget, FileCrashReport, FileImage, StorageConfiguration,
         StorageError, StorageFaultKind, StorageFaultRecord, StorageOperation, faults::FaultFocus,
+        image::SyncPoint,
     },
 };
 
@@ -452,18 +453,26 @@ impl StorageEngine {
     }
 
     /// Forget a file's contents once nothing reaches it any more: no name,
-    /// visible or durable, and no open handle. A file whose only remaining
+    /// visible or durable, no open handle, and no directory sync in flight
+    /// that will make a name of it durable. A file whose only remaining
     /// link is the durable one is still in memory: a crash before the
     /// directory sync brings it back. Its disk space is free already
     /// ([`StorageState::file_bytes`] counts only a file with a visible name
     /// or an open handle). A file whose only remaining link is an open
     /// handle is an unlinked-but-open file, freed when that handle closes.
-    fn drop_file_if_unlinked(&mut self, file_id: FileId) {
+    pub(super) fn drop_file_if_unlinked(&mut self, file_id: FileId) {
         let named = self
             .state
             .path_to_file
             .values()
             .chain(self.state.durable_paths.values())
+            .chain(
+                self.state
+                    .namespace_ops
+                    .values()
+                    .filter_map(|pending| pending.synced.as_ref())
+                    .flat_map(|synced| synced.files.values()),
+            )
             .any(|id| *id == file_id);
         let open = self.state.open_files().any(|id| id == file_id);
         if !named && !open {
@@ -839,10 +848,14 @@ impl StorageEngine {
         Ok(names.into_iter().collect())
     }
 
+    /// Make the entries of one directory durable as `synced` has them: the
+    /// process's names when the sync was issued. A name that changed since
+    /// stays unsynced.
     pub(crate) fn sync_dir(
         &mut self,
         path: &str,
         owner_ip: IpAddr,
+        synced: &SyncedNames,
     ) -> (Result<(), StorageError>, StorageActions) {
         let mut actions = StorageActions::default();
         let directory = match self.resolve_path(owner_ip, path, false) {
@@ -887,9 +900,8 @@ impl StorageEngine {
             .filter(|((owner, entry), _)| in_directory(owner, entry))
             .map(|((_, entry), file_id)| (entry.clone(), *file_id))
             .collect();
-        let after: BTreeSet<(String, FileId)> = self
-            .state
-            .path_to_file
+        let after: BTreeSet<(String, FileId)> = synced
+            .files
             .iter()
             .filter(|((owner, entry), _)| in_directory(owner, entry))
             .map(|((_, entry), file_id)| (entry.clone(), *file_id))
@@ -904,7 +916,7 @@ impl StorageEngine {
         }
         // A rename is one journal transaction: committing one side of it
         // commits the other side too, in whichever directory it is. So every
-        // file whose entry changed here gets its full visible set of names.
+        // file whose entry changed here gets its full set of synced names.
         let touched: BTreeSet<FileId> = before
             .symmetric_difference(&after)
             .map(|(_, file_id)| *file_id)
@@ -913,14 +925,13 @@ impl StorageEngine {
             self.state
                 .durable_paths
                 .retain(|(owner, _), file_id| *owner != owner_ip || !touched.contains(file_id));
-            let visible: Vec<(Name, FileId)> = self
-                .state
-                .path_to_file
-                .iter()
-                .filter(|((owner, _), file_id)| *owner == owner_ip && touched.contains(file_id))
-                .map(|(name, file_id)| (name.clone(), *file_id))
-                .collect();
-            self.state.durable_paths.extend(visible);
+            self.state.durable_paths.extend(
+                synced
+                    .files
+                    .iter()
+                    .filter(|(_, file_id)| touched.contains(file_id))
+                    .map(|(name, file_id)| (name.clone(), *file_id)),
+            );
             // A file that lost its last durable name here, with no visible
             // name and no open handle, is gone.
             for file_id in touched {
@@ -930,13 +941,13 @@ impl StorageEngine {
         self.state
             .durable_directories
             .retain(|(owner, entry)| *owner != owner_ip || parent_directory(entry) != directory);
-        for (owner, entry) in &self.state.directories {
-            if *owner == owner_ip && parent_directory(entry) == directory {
-                self.state
-                    .durable_directories
-                    .insert((*owner, entry.clone()));
-            }
-        }
+        self.state.durable_directories.extend(
+            synced
+                .directories
+                .iter()
+                .filter(|(_, entry)| parent_directory(entry) == directory)
+                .cloned(),
+        );
         (Ok(()), actions)
     }
 
@@ -973,6 +984,7 @@ impl StorageEngine {
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
             keys: Vec::new(),
+            sync_point: None,
         };
         if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
             return self.park_operation(pending, actions);
@@ -1013,6 +1025,7 @@ impl StorageEngine {
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
             keys,
+            sync_point: None,
         };
         if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
             return self.park_operation(pending, actions);
@@ -1040,6 +1053,14 @@ impl StorageEngine {
         let file_id = self.open_file_id(handle_id)?;
         let owner_ip = self.owner_ip(file_id)?;
         let immune = self.file_immune(file_id);
+        let point = self
+            .state
+            .files
+            .get_mut(&file_id)
+            .map(|file| file.image.sync_point(range));
+        // A sync pays for the bytes it flushes: the disk is busy writing
+        // them back before the flush itself.
+        let flushed = point.as_ref().map_or(0, SyncPoint::flushed_bytes);
         let (offset, len) = range.unwrap_or((0, 0));
         let pending = PendingStorageOp {
             handle_id,
@@ -1052,20 +1073,11 @@ impl StorageEngine {
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
             keys: Vec::new(),
+            sync_point: point,
         };
         if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
             return self.park_operation(pending, actions);
         }
-        // A sync pays for the bytes it flushes: the disk is busy writing
-        // them back before the flush itself.
-        let flushed = self.state.files.get(&file_id).map_or(0, |file| {
-            let sector = crate::storage::SECTOR_SIZE as u64;
-            let sectors = match range {
-                Some((offset, len)) => offset / sector..(offset + len as u64).div_ceil(sector),
-                None => 0..u64::MAX,
-            };
-            file.image.flushable_in(sectors).saturating_mul(sector)
-        });
         let episode = self.update_disk_episode(owner_ip, now);
         let config = self.state.config_for(owner_ip);
         let base = sample_latency(&config.sync_latency);
@@ -1133,6 +1145,7 @@ impl StorageEngine {
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
             keys: Vec::new(),
+            sync_point: None,
         };
         if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
             return self.park_operation(pending, actions);

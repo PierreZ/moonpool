@@ -767,3 +767,153 @@ fn a_crash_resolves_only_the_crashing_processs_namespace() {
         );
     });
 }
+
+/// Poll `future` once: its operation is in the disk's queue from here on.
+async fn submit<F: Future + Unpin>(future: &mut F) {
+    std::future::poll_fn(|context| {
+        assert!(
+            std::pin::Pin::new(&mut *future).poll(context).is_pending(),
+            "the operation waits for the disk"
+        );
+        std::task::Poll::Ready(())
+    })
+    .await;
+}
+
+/// A world where a sync takes much longer than any other operation, so the
+/// operations issued after it complete first, and where a crash loses
+/// everything unsynced.
+fn slow_sync_sim() -> SimWorld {
+    let slow = std::time::Duration::from_millis(50);
+    let mut sim = SimWorld::new_with_seed(3);
+    sim.set_storage_config(StorageConfiguration {
+        sync_latency: moonpool_sim::LatencyDistribution::Uniform {
+            start: slow,
+            end: slow,
+        },
+        unsynced_dir_entry_loss_probability: 1.0,
+        clean_crash_probability: 0.0,
+        crash_lost_probability: 1.0,
+        length_survives_crash_probability: 0.0,
+        ..StorageConfiguration::fast_local()
+    });
+    sim
+}
+
+/// A world where namespace operations overtake each other on some seeds, and
+/// where a crash loses every unsynced name.
+fn uneven_namespace_sim(seed: u64) -> SimWorld {
+    let mut sim = SimWorld::new_with_seed(seed);
+    sim.set_storage_config(StorageConfiguration {
+        namespace_latency: moonpool_sim::LatencyDistribution::Uniform {
+            start: std::time::Duration::from_micros(1),
+            end: std::time::Duration::from_millis(5),
+        },
+        unsynced_dir_entry_loss_probability: 1.0,
+        ..StorageConfiguration::fast_local()
+    });
+    sim
+}
+
+/// `fsync` promises the writes completed before the call. One that completes
+/// while the sync runs is not covered: a crash can lose it.
+#[test]
+fn a_file_sync_does_not_cover_a_write_issued_after_it() {
+    let mut sim = slow_sync_sim();
+    let provider = sim.storage_provider(test_ip());
+    drive_on(&mut sim, async move {
+        let file = provider
+            .open("log", OpenOptions::create_write())
+            .await
+            .expect("create");
+        provider.sync_dir(".").await.expect("durable name");
+        file.write_at(0, &[1; SECTOR_SIZE]).await.expect("write");
+        let mut sync = Box::pin(file.sync_all());
+        submit(&mut sync).await;
+        file.write_at(SECTOR_SIZE as u64, &[2; SECTOR_SIZE])
+            .await
+            .expect("late write");
+        sync.await.expect("sync");
+    });
+    sim.simulate_crash_for_process(test_ip(), true);
+    let bytes = sim
+        .process_file_durable_bytes(test_ip(), "log")
+        .expect("the log survives");
+    assert_eq!(bytes[..SECTOR_SIZE], [1; SECTOR_SIZE], "covered");
+    assert!(!bytes.contains(&2), "the late write was never synced");
+}
+
+/// The same for names: a directory sync covers the entries of the moment it
+/// was issued. A file replaced by a late rename is still there after a crash,
+/// also when nothing else held it.
+#[test]
+fn a_directory_sync_does_not_cover_a_name_changed_after_it() {
+    let mut found_late = false;
+    // The namespace operations share one latency: draw it wide, and look for
+    // the seeds where the late rename completed first.
+    for seed in 0..64 {
+        let mut sim = uneven_namespace_sim(seed);
+        let provider = sim.storage_provider(test_ip());
+        let late = drive_on(&mut sim, async move {
+            for (name, byte) in [("current", 1), ("next", 2)] {
+                let file = provider
+                    .open(name, OpenOptions::create_write())
+                    .await
+                    .expect("create");
+                file.write_at(0, &[byte; 8]).await.expect("write");
+                file.sync_all().await.expect("sync");
+            }
+            let mut sync = Box::pin(provider.sync_dir("."));
+            submit(&mut sync).await;
+            provider.rename("next", "current").await.expect("rename");
+            let late = futures::poll!(&mut sync).is_pending();
+            if late {
+                sync.await.expect("sync dir");
+            }
+            late
+        });
+        if !late {
+            continue;
+        }
+        found_late = true;
+        sim.simulate_crash_for_process(test_ip(), true);
+        for (name, byte) in [("current", 1), ("next", 2)] {
+            let bytes = sim
+                .process_file_durable_bytes(test_ip(), name)
+                .unwrap_or_else(|error| panic!("seed {seed}: {name}: {error}"));
+            assert_eq!(bytes, [byte; 8], "seed {seed}: {name}");
+        }
+    }
+    assert!(found_late, "no rename overtook the sync");
+}
+
+/// Two directory syncs that complete in the other order: the older one does
+/// not put back the names of its own time over the newer durable ones.
+#[test]
+fn an_older_directory_sync_does_not_undo_a_newer_one() {
+    let mut overtaken = false;
+    for seed in 0..64 {
+        let mut sim = uneven_namespace_sim(seed);
+        let provider = sim.storage_provider(test_ip());
+        overtaken |= drive_on(&mut sim, async move {
+            provider
+                .open("a", OpenOptions::create_write())
+                .await
+                .expect("create");
+            let mut older = Box::pin(provider.sync_dir("."));
+            submit(&mut older).await;
+            provider.rename("a", "b").await.expect("rename");
+            provider.sync_dir(".").await.expect("newer sync");
+            let overtaken = futures::poll!(&mut older).is_pending();
+            if overtaken {
+                older.await.expect("older sync");
+            }
+            overtaken
+        });
+        sim.simulate_crash_for_process(test_ip(), true);
+        let provider = sim.storage_provider(test_ip());
+        let names = drive_on(&mut sim, provider.list_dir(".")).expect("list");
+        assert_eq!(names, ["b"], "seed {seed}");
+    }
+    assert!(overtaken, "no sync overtook the older one");
+}

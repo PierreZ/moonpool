@@ -92,7 +92,7 @@ Steady state is a SATA SSD by default: 25,000 IOPS, 150 MB/s, reads at 50 to 200
 
 Each disk has a **queue**. The disk serves one operation at a time, for one I/O at `iops` plus its bytes at `bandwidth`, and the operation completes its sampled latency after that. So 10,000 parallel writes finish one after the other, not together, and a slow disk builds a backlog. A sync pays for the bytes it flushes: an `fsync` after 100 MB of writes takes longer than an `fsync` of a clean file. FoundationDB's `waitUntilDiskReady` uses the same "busy until" time per disk.
 
-What about `open`, `rename` and `sync_dir`? They are **disk operations too**. `open`, `delete`, `rename`, `create_dir_all` and `sync_dir` wait in the queue, take `namespace_latency`, and take effect when they complete, as FoundationDB delays `open`, `deleteFile` and `renameFile`. A stall delays them and a failed disk hangs them. A crash can land between a `rename` and its `sync_dir`, and a crash before a `rename` completes fails it with `BrokenPipe` and leaves the old name. A dropped `rename`, `delete`, create, `create_dir_all` or `sync_dir` future still lands, like a dropped write. `exists` and `list_dir` read the cached namespace and take no time.
+What about `open`, `rename` and `sync_dir`? They are **disk operations too**. `open`, `delete`, `rename`, `create_dir_all` and `sync_dir` wait in the queue, take `namespace_latency`, and take effect when they complete, as FoundationDB delays `open`, `deleteFile` and `renameFile`. A `sync_dir` makes durable the names of the moment it was issued. A stall delays them and a failed disk hangs them. A crash can land between a `rename` and its `sync_dir`, and a crash before a `rename` completes fails it with `BrokenPipe` and leaves the old name. A dropped `rename`, `delete`, create, `create_dir_all` or `sync_dir` future still lands, like a dropped write. `exists` and `list_dir` read the cached namespace and take no time.
 
 Real disks degrade in **episodes**, which FoundationDB models with its `DiskFailureInjector`. A **stall** freezes a disk for `disk_stall_duration`. A **throttle** divides IOPS and bandwidth by the two multipliers for `disk_throttle_duration`. An episode is keyed by the owning process, not the file, so one garbage-collection pause stalls every file the machine owns at once, and the burst of completions when it lifts is the backpressure spike that overflows real queues.
 
@@ -106,7 +106,9 @@ A **full disk** refuses growth. `SimWorld::set_disk_capacity(ip, Some(DiskCapaci
 
 A sync is the only barrier a file has. Everything written since the last one is up for grabs.
 
-Every simulated file keeps two images: the **durable** bytes as of the last successful sync, and the **visible** bytes reads observe. A write dirties sectors (512 bytes, `SECTOR_SIZE`) in the visible image. A sync commits them. On a crash each dirty sector resolves **independently**:
+A sync covers what completed **before you called it**, and nothing more. A write, a growth or a rename that completes while the sync still runs stays unsynced, and the next crash can lose it. So a group commit that appends to the log during an `fsync` must not acknowledge the late entries with it. `sync_dir` follows the same rule for names. Two late changes can become durable all the same, as on a real disk: bytes written into a sector that the sync already had to flush, and a truncation.
+
+Every simulated file keeps two images: the **durable** bytes as of the last successful sync, and the **visible** bytes reads observe. A write dirties sectors (512 bytes, `SECTOR_SIZE`) in the visible image. A sync commits the ones that were dirty when it was issued. On a crash each dirty sector resolves **independently**:
 
 | `CrashOutcome` | The sector afterwards |
 |----------------|-----------------------|

@@ -4,7 +4,8 @@
 //! disk queue like any other operation and take effect when their completion
 //! runs, as the `FoundationDB` simulator delays `open`, `deleteFile` and
 //! `renameFile`. So a crash can land between a `rename` and its `sync_dir`,
-//! a failed disk hangs them, and a stall delays them. `exists` and `list_dir`
+//! a failed disk hangs them, and a stall delays them. A `sync_dir` makes
+//! durable the names of the moment it was issued, not of its completion. `exists` and `list_dir`
 //! read the cached namespace and stay immediate.
 
 use std::{net::IpAddr, time::Duration};
@@ -12,7 +13,7 @@ use std::{net::IpAddr, time::Duration};
 use super::{
     OperationId, StorageEvent,
     engine::{StorageActions, StorageCompletion, StorageEngine, service_time},
-    state::{NamespaceOp, PendingNamespaceOp, Wait},
+    state::{NamespaceOp, PendingNamespaceOp, SyncedNames, Wait},
 };
 use crate::{
     assert_reachable,
@@ -57,11 +58,14 @@ impl StorageEngine {
         self.state.next_operation_id += 1;
         let failed = self.state.failed_disks.contains(&owner_ip);
         let parked = failed;
+        let synced =
+            matches!(op, NamespaceOp::SyncDir { .. }).then(|| self.state.names_of(owner_ip));
         self.state.namespace_ops.insert(
             operation_id,
             PendingNamespaceOp {
                 owner_ip,
                 op,
+                synced,
                 wait: if parked { Wait::Parked } else { Wait::Awaited },
             },
         );
@@ -119,8 +123,10 @@ impl StorageEngine {
                 StorageCompletion::Unit
             }),
             NamespaceOp::SyncDir { path } => {
-                let (result, effects) = self.sync_dir(&path, ip);
+                let synced = pending.synced.unwrap_or_default();
+                let (result, effects) = self.sync_dir(&path, ip, &synced);
                 actions.absorb(effects);
+                self.finish_directory_sync(operation_id, ip, synced, result.is_ok());
                 result.map(|()| StorageCompletion::Unit)
             }
         };
@@ -136,6 +142,30 @@ impl StorageEngine {
         }
         actions.wakes.push(self.wakers.take(&operation_id));
         actions
+    }
+
+    /// A directory sync is over. One issued before it, still in flight,
+    /// takes its names: it must not put back an older entry over the newer
+    /// durable one. A file that only this sync still held is gone.
+    fn finish_directory_sync(
+        &mut self,
+        operation_id: OperationId,
+        ip: IpAddr,
+        synced: SyncedNames,
+        landed: bool,
+    ) {
+        if landed {
+            for (_, older) in self.state.namespace_ops.range_mut(..operation_id) {
+                if older.owner_ip == ip
+                    && let Some(names) = &mut older.synced
+                {
+                    names.clone_from(&synced);
+                }
+            }
+        }
+        for file_id in synced.files.into_values() {
+            self.drop_file_if_unlinked(file_id);
+        }
     }
 
     /// The future waiting on namespace operation `operation_id` was
