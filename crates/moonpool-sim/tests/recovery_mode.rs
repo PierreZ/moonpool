@@ -26,7 +26,7 @@ use moonpool_sim::{
     Event, FaultContext, FaultInjector, LatencyDistribution, NetworkConfiguration, NetworkEvent,
     NetworkFaultMask, NetworkProvider, PartitionStrategy, Process, SECTOR_SIZE, SimContext,
     SimWorld, SimulationBuilder, SimulationError, SimulationResult, StorageConfiguration,
-    TcpListenerTrait, TimeProvider, Workload,
+    TcpListenerTrait, TimeProvider, Workload, chaos_ended_at,
 };
 
 #[path = "common/drive.rs"]
@@ -965,4 +965,44 @@ fn a_campaign_heals_its_partitions_at_the_chaos_cutoff() {
         report.failed_runs, 0,
         "the request must complete once the cutoff heals the cut:\n{report}"
     );
+}
+
+/// Sleeps half an hour in one go, then checks when the chaos ended.
+struct LongSleep;
+
+#[async_trait]
+impl Workload for LongSleep {
+    fn name(&self) -> &'static str {
+        "long_sleep"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        ctx.time()
+            .sleep(Duration::from_mins(30))
+            .await
+            .map_err(|e| SimulationError::InvalidState(e.to_string()))?;
+        let ended = chaos_ended_at();
+        if ended != Some(QUIET_WINDOW) {
+            return Err(SimulationError::InvalidState(format!(
+                "the chaos ended at {ended:?}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+const QUIET_WINDOW: Duration = Duration::from_secs(10);
+
+/// The chaos ends at its cutoff also when the run schedules nothing near
+/// it: the next event here is half an hour away.
+#[test]
+fn a_quiet_run_ends_its_chaos_on_time() {
+    let report = SimulationBuilder::new()
+        .workload(LongSleep)
+        .chaos_duration(QUIET_WINDOW)
+        .set_iterations(1)
+        .set_debug_seeds(vec![1])
+        .run()
+        .expect("simulation configuration is valid");
+    assert_eq!(report.failed_runs, 0, "{report}");
 }

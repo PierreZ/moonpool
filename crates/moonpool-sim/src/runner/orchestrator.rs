@@ -812,7 +812,8 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             injector_errors,
         } = inputs;
 
-        let chaos_start = sim.current_time();
+        let run_start = sim.current_time();
+        let chaos_cutoff = chaos_duration.map(|window| run_start.saturating_add(window));
         // Virtual-time origin for the run-phase budget. Both this and the
         // running `sim.current_time()` are pure functions of the event
         // schedule, so the budget trip point is bit-for-bit deterministic
@@ -872,9 +873,14 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
 
             let initial_event_count = sim.pending_event_count();
 
-            if !chaos_ended && Self::should_end_chaos(sim, chaos_start, chaos_duration) {
-                Self::end_chaos(sim, chaos_shutdown, process_manager);
-                chaos_ended = true;
+            if !chaos_ended && let Some(cutoff) = chaos_cutoff {
+                if sim.current_time() >= cutoff {
+                    Self::end_chaos(sim, chaos_shutdown, process_manager);
+                    chaos_ended = true;
+                } else {
+                    // In a quiet run the next event may be hours away.
+                    sim.stop_at_chaos_end(cutoff);
+                }
             }
 
             Self::step_and_pump(sim, Some(&mut *process_manager), env);
@@ -1107,17 +1113,6 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             contexts.push(ctx);
         }
         Ok(contexts)
-    }
-
-    /// Returns `true` once enough simulation time has elapsed to end the
-    /// chaos phase, given the chaos start time and configured duration.
-    fn should_end_chaos(
-        sim: &SimWorld,
-        chaos_start: Duration,
-        chaos_duration: Option<Duration>,
-    ) -> bool {
-        let elapsed = sim.current_time().saturating_sub(chaos_start);
-        chaos_duration.is_some_and(|cd| elapsed >= cd)
     }
 
     /// Move every finished workload handle out of `workload_handles` into
@@ -1508,10 +1503,10 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
                     return;
                 }
                 // Any kill ends a pending grace of this boot. The grace's
-                // own kill is dropped when an earlier kill ended it: the
-                // chaos end cut the grace short, or a crash came first.
-                if !process_manager.end_grace(ip, generation)
-                    && cause == ProcessKillKind::GracePeriodExpired
+                // own kill is dropped when another kill ended it or is
+                // decided: the chaos end cut the grace short, or a crash
+                // came first.
+                if cause == ProcessKillKind::GracePeriodExpired && !process_manager.is_draining(ip)
                 {
                     tracing::debug!(%ip, generation, "dropped the kill of a grace already ended");
                     return;

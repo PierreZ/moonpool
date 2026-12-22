@@ -422,7 +422,8 @@ impl SimWorld {
                         storage_actions,
                     ));
                 }
-                Event::ProcessRestart { .. }
+                Event::ChaosEnd
+                | Event::ProcessRestart { .. }
                 | Event::ProcessSpawn { .. }
                 | Event::ProcessRetire { .. }
                 | Event::ProcessGracefulShutdown { .. }
@@ -442,7 +443,7 @@ impl SimWorld {
     /// Processes queued workload events until stalled.
     ///
     /// It stops early when only infrastructure events remain (partition
-    /// heals, restarts), unless a partition holds bytes in flight: its heal
+    /// heals, restarts, the chaos cutoff), unless a partition holds bytes in flight: its heal
     /// releases them, so it is not inert.
     #[instrument(level = "debug", skip(self))]
     pub fn run_until_empty(&mut self) {
@@ -455,7 +456,7 @@ impl SimWorld {
     }
 
     /// Whether every pending event only maintains infrastructure (partition
-    /// heals, restarts) and no partition holds bytes in flight: stepping
+    /// heals, restarts, the chaos cutoff) and no partition holds bytes in flight: stepping
     /// the rest moves time, but releases no work.
     pub(crate) fn only_infrastructure_events_remain(&self) -> bool {
         let inner = self.inner.read();
@@ -536,6 +537,20 @@ impl SimWorld {
     #[instrument(level = "trace", skip(self))]
     pub fn schedule_event_at(&self, event: Event, time: Duration) {
         self.inner.write().schedule_at(event, time);
+    }
+
+    /// Makes the clock stop at `cutoff`, the end of the chaos window, when
+    /// the next event would jump past it. An empty queue schedules nothing,
+    /// so a run with no event left is still seen as stalled.
+    pub(crate) fn stop_at_chaos_end(&self, cutoff: Duration) {
+        let mut inner = self.inner.write();
+        if inner
+            .scheduler
+            .next_time()
+            .is_some_and(|next| next > cutoff)
+        {
+            inner.schedule_at(Event::ChaosEnd, cutoff);
+        }
     }
 
     /// Returns a non-owning simulation handle.

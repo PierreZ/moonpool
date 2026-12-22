@@ -67,7 +67,7 @@ first thing that tells you if you got it wrong. `rand::thread_rng`,
 Logical time only moves inside `Scheduler`; nothing else reads a clock.
 Same-time events run in scheduling order (the sequence number), so reordering
 two `schedule_at` calls is a behaviour change that every seed will show.
-Infrastructure-only events (partition expiry) let a run terminate early
+Infrastructure-only events (partition expiry, a restart, the chaos cutoff) let a run terminate early
 (`Event::is_infrastructure_event`); a new event kind must say which side of
 that line it is on. Simulator-injected faults are recorded as
 `SimFaultRecord`s and surface in the timeline as `sim_fault` events.

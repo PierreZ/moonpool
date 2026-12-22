@@ -194,9 +194,7 @@ impl Process for TimedIdle {
     }
 }
 
-/// Ticks every 100 ms for 30 s, then returns: the run goes on long past
-/// the chaos end, and the chaos end check runs close to its time (it runs
-/// between steps, so a run with no event near it would jump past it).
+/// Sleeps 30 s, then returns: the run goes on long past the chaos end.
 struct ThirtySeconds;
 
 #[async_trait]
@@ -206,13 +204,10 @@ impl Workload for ThirtySeconds {
     }
 
     async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
-        for _ in 0..300 {
-            ctx.time()
-                .sleep(Duration::from_millis(100))
-                .await
-                .map_err(|error| SimulationError::InvalidState(error.to_string()))?;
-        }
-        Ok(())
+        ctx.time()
+            .sleep(Duration::from_secs(30))
+            .await
+            .map_err(|error| SimulationError::InvalidState(error.to_string()))
     }
 }
 

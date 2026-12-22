@@ -65,7 +65,7 @@
 //!     .chaos_duration(Duration::from_secs(60));
 //! ```
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -94,12 +94,23 @@ pub struct ProcessInfo {
     pub dead: DeadSet,
 }
 
-/// The set of currently dead process IPs, shared between the process manager
-/// (which records kills and restarts) and every fault context (which reads
-/// it to budget kills). A set rather than a counter so a budget can be
-/// scoped to one victim pool — "at most one dead acceptor" — and so a
-/// second kill of an already-dead process cannot skew the count.
-pub type DeadSet = Arc<Mutex<BTreeSet<std::net::IpAddr>>>;
+/// The currently dead processes and how far gone each one is, shared
+/// between the process manager (which records kills and restarts) and every
+/// fault context (which reads it to budget kills). Keyed by IP rather than a
+/// counter so a budget can be scoped to one victim pool — "at most one dead
+/// acceptor" — and so a second kill of an already-dead process cannot skew
+/// the count.
+pub type DeadSet = Arc<Mutex<BTreeMap<std::net::IpAddr, Death>>>;
+
+/// How far gone a dead process is. Both count against every kill budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Death {
+    /// A graceful reboot was decided: the process still runs, until its
+    /// grace period ends or a power loss cuts it short.
+    Draining,
+    /// The kill is decided: the process runs no more once it lands.
+    Down,
+}
 
 /// Context for fault injectors: the fault primitives of the
 /// [`SimWorld`].
@@ -172,8 +183,10 @@ impl FaultContext {
             .len()
     }
 
-    /// Whether the process at `ip` is currently dead (killed but not yet
-    /// restarted). An unparsable IP is never dead.
+    /// Whether the process at `ip` is currently dead (a reboot or a kill is
+    /// decided, the restart has not run). It counts from the decision, so a
+    /// process in the grace period of a graceful reboot is dead and still
+    /// runs. An unparsable IP is never dead.
     ///
     /// # Panics
     ///
@@ -185,18 +198,30 @@ impl FaultContext {
                 .dead
                 .lock()
                 .expect("Mutex poisoned: prior task panicked")
-                .contains(&ip)
+                .contains_key(&ip)
         })
     }
 
-    /// Record `ip` as dead: the kill has been scheduled, so it counts against
-    /// every injector's budget from this instant, not from when the event runs.
-    fn mark_dead(&self, ip: std::net::IpAddr) {
+    /// Whether a kill of the process at `ip` is decided and its restart not
+    /// yet run. Unlike [`is_dead`](Self::is_dead), `false` for a process
+    /// still running in the grace period of a graceful reboot.
+    pub(crate) fn is_down(&self, ip: std::net::IpAddr) -> bool {
         self.process_info
             .dead
             .lock()
             .expect("Mutex poisoned: prior task panicked")
-            .insert(ip);
+            .get(&ip)
+            == Some(&Death::Down)
+    }
+
+    /// Record `ip` as dead: the kill has been scheduled, so it counts against
+    /// every injector's budget from this instant, not from when the event runs.
+    fn mark_dead(&self, ip: std::net::IpAddr, death: Death) {
+        self.process_info
+            .dead
+            .lock()
+            .expect("Mutex poisoned: prior task panicked")
+            .insert(ip, death);
     }
 
     /// Create a bidirectional network partition between two IPs.
@@ -578,7 +603,7 @@ impl FaultContext {
                 // Dead from the decision, like the crash path: the shutdown
                 // event runs a tick later, and a budget checked in between
                 // must already count this process.
-                self.mark_dead(ip_addr);
+                self.mark_dead(ip_addr, Death::Draining);
                 let grace_ms = crate::sim::sim_random_range(grace_period_range_ms.clone()) as u64;
                 let recovery_ms =
                     crate::sim::sim_random_range(recovery_delay_range_ms.clone()) as u64;
@@ -600,7 +625,7 @@ impl FaultContext {
             }
             RebootKind::Crash | RebootKind::CrashAndWipe | RebootKind::KillKeepCache => {
                 assert_reachable!("reboot: crash path");
-                self.mark_dead(ip_addr);
+                self.mark_dead(ip_addr, Death::Down);
                 let delay_ms = crate::sim::sim_random_range(recovery_delay_range_ms.clone()) as u64;
                 let cause = match kind {
                     RebootKind::CrashAndWipe => ProcessKillKind::CrashAndWipe,
@@ -668,7 +693,7 @@ impl FaultContext {
         }
         let kind = RebootKind::Crash;
         assert_reachable!("crash: hold-down path");
-        self.mark_dead(ip_addr);
+        self.mark_dead(ip_addr, Death::Down);
         // A hold-down starts a new generation: a restart still pending from
         // an earlier reboot, or the kill of a grace period, must not end it.
         let generation = self.sim.advance_process_generation(ip_addr);
@@ -687,8 +712,12 @@ impl FaultContext {
 
     /// Crash a process now and restart it after exactly `down`: no draw is
     /// made, and the restart is a scheduled event, so it runs even once the
-    /// chaos window has closed and this injector is gone. A process already
-    /// dead is left alone (see [`reboot`](Self::reboot)).
+    /// chaos window has closed and this injector is gone.
+    ///
+    /// A process that already went down is left to its own restart. One that
+    /// still runs in the grace period of a graceful reboot loses power now:
+    /// the crash ends its grace, and `down` replaces the reboot's own
+    /// recovery delay.
     ///
     /// # Errors
     ///
@@ -708,8 +737,8 @@ impl FaultContext {
         if self.retired(ip_addr) {
             return Ok(false);
         }
-        if self.is_dead(ip) {
-            assert_reachable!("crash_for: target already dead, skipped");
+        if self.is_down(ip_addr) {
+            assert_reachable!("crash_for: target already down, skipped");
             return Ok(false);
         }
         let Some(kind) = self.admit_reboot(ip_addr, RebootKind::Crash) else {
@@ -719,7 +748,10 @@ impl FaultContext {
         if kind == RebootKind::KillKeepCache {
             assert_reachable!("fault engine: a timed crash keeps the page cache");
         }
-        self.mark_dead(ip_addr);
+        if self.is_dead(ip) {
+            assert_reachable!("crash_for: a crash cuts a grace period short");
+        }
+        self.mark_dead(ip_addr, Death::Down);
         self.sim.schedule_event(
             crate::sim::Event::ProcessForceKill {
                 ip: ip_addr,
