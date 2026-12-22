@@ -232,6 +232,7 @@ impl RecordBook {
     fn shards_of(&self, keys: &[(Range<u64>, Key)]) -> BTreeSet<Arc<str>> {
         keys.iter()
             .filter_map(|(_, key)| self.declarations.get(&split_key(*key).0))
+            .filter(|declaration| !declaration.abandoned)
             .map(|declaration| Arc::clone(&declaration.shard))
             .collect()
     }
@@ -1482,6 +1483,11 @@ impl StorageEngine {
         self.state.records.landed(keys);
         if !self.state.lost_entries.is_empty()
             && let Some(file) = self.state.files.get(&file_id)
+            && self
+                .state
+                .path_to_file
+                .get(&(file.owner_ip, file.path.clone()))
+                == Some(&file_id)
         {
             let owners = self.state.records.shards_of(keys);
             let (ip, path) = (file.owner_ip, file.path.clone());

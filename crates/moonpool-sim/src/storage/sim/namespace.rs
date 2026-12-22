@@ -313,7 +313,7 @@ impl StorageEngine {
             NamespaceEntry::Missing => {
                 if published {
                     // The shards its keys named: their copies lost it.
-                    let shards = gone
+                    let mut shards = gone
                         .and_then(|file_id| self.state.files.get(&file_id))
                         .map_or_else(std::collections::BTreeSet::new, |file| {
                             self.state.records.shards_keyed_in(&file.image)
@@ -321,6 +321,12 @@ impl StorageEngine {
                     // Its claims name its store too, though the file that
                     // showed them is gone.
                     let [owners, families] = self.state.claims_of(name.0, &name.1);
+                    if !shards.is_empty() {
+                        let claimed = self
+                            .state
+                            .expand_families(name.0, owners.clone(), &families);
+                        shards.extend(claimed);
+                    }
                     self.state.lost_entries.insert(
                         name,
                         LostEntry {
