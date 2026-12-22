@@ -227,8 +227,10 @@
 //! checked then).
 //!
 //! A batch is **witnessed** when something other than its own damaged parts
-//! proves it durable: an intact hint record of it, a later batch, the fence
-//! of the next pair, or the metainfo's high-water mark. A crash in a commit
+//! proves it durable: an intact hint record of it, a damaged one beside an
+//! entry header that was written (a commit writes its hints once its entries
+//! are durable), a later batch, the fence of the next pair, or the
+//! metainfo's high-water mark. A crash in a commit
 //! can damage only the last batch, before anything witnesses it.
 //!
 //! | Entry | Hint record | Verdict |
@@ -253,8 +255,9 @@
 //! covers the version field.
 //!
 //! The one batch that may still be dropped after it was acknowledged is the
-//! last one, when its hints are all damaged and nothing else witnesses it:
-//! its bytes then look exactly like a commit that a crash cut.
+//! last one, when all its hints read back as zeros, one of its entries is
+//! damaged and nothing else witnesses it: its bytes then look exactly like a
+//! commit that a crash cut before it wrote the hints.
 //!
 //! # From bitcask
 //!

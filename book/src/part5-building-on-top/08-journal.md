@@ -198,8 +198,11 @@ touch it are damaged. Bitcask folds a file the same way, in chunks
 or the hint records say which entries to read.
 
 A batch is **witnessed** when something other than its own damaged parts
-proves it durable: an intact hint of it, a later batch, the fence in the next
-pair's header, or the high-water mark. A crash in a commit can damage only
+proves it durable: an intact hint of it, a damaged hint beside an entry
+header that was written, a later batch, the fence in the next pair's header,
+or the high-water mark. A damaged hint is a witness because a commit writes
+its hints only once its entries are durable: a crash that tears the hints
+leaves every entry whole. A crash in a commit can damage only
 the last batch, before anything witnesses it. So the verdicts are:
 
 | Entry | Hint record | Verdict |
@@ -220,8 +223,9 @@ or `OpenError::MetaLost`, and an intact header of another format version is
 verdicts from an I/O error.
 
 One acknowledged batch can still be dropped: the last one, when every hint
-of it is damaged and nothing else witnesses it. Its bytes then look exactly
-like a commit that a crash cut. A caller that must not lose it sets the
+of it reads back as zeros, an entry of it is damaged and nothing else
+witnesses it. Its bytes then look exactly like a commit that a crash cut
+before it wrote the hints. A caller that must not lose it sets the
 metainfo in its commit, which records the batch as the high-water mark.
 
 ## Merging: The Oldest Pairs Forward

@@ -2662,3 +2662,119 @@ fn a_journal_of_claimed_copies_declares_each_pair_header_as_one_record() {
         drop(journal);
     });
 }
+
+/// A flipped bit in the last batch's only hint record and one in its entry:
+/// two faults on an acknowledged batch that nothing after it names. The
+/// damaged hint proves the batch durable, since hints follow durable
+/// entries. The open refuses when the entry header is gone, reports the
+/// entry when only its payload is, and never drops the batch in silence.
+#[test]
+fn a_damaged_hint_witnesses_the_last_batch() {
+    runtime().block_on(async {
+        for header in [true, false] {
+            let mut sim = sim(80);
+            let journal = five(&mut sim).await;
+            let ((hint, hint_at), payload) = spots(&journal, 5);
+            let (entry, entry_at) = if header {
+                header_spot(&journal, 5)
+            } else {
+                payload
+            };
+            drop(journal);
+            flip(&mut sim, hint, hint_at).await;
+            flip(&mut sim, entry, entry_at).await;
+            match reopen(&mut sim).await {
+                Err(OpenError::DoubleFault { batch: 5, index: 0 }) if header => {}
+                Ok((_, recovery)) if !header => {
+                    assert_eq!(recovery.corrupt, vec![(5, id_of(5))]);
+                    assert!(!recovery.torn, "{recovery:?}");
+                }
+                other => panic!("header {header}: {:?}", other.map(|(_, r)| r)),
+            }
+        }
+    });
+}
+
+/// A disk that loses most of what a crash leaves unsynced, as garbage or as
+/// the old bytes.
+fn harsh_crash(garbage: bool) -> StorageConfiguration {
+    let mut config = StorageConfiguration::fast_local();
+    config.clean_crash_probability = 0.0;
+    config.crash_lost_probability = 0.9;
+    config.garbage_fill_probability = f64::from(u8::from(garbage));
+    config
+}
+
+/// Cut an open after `budget` events with a crash, on the harsh disk.
+async fn crash_an_open(sim: &mut SimWorld, budget: u64, garbage: bool) {
+    sim.set_storage_config(harsh_crash(garbage));
+    let open = Journal::<_>::open(sim.storage_provider(ip()), DIR, JOURNAL, config());
+    let handle = tokio::spawn(open);
+    cut_after(sim, handle, budget).await;
+    sim.simulate_crash_for_process(ip(), true);
+    sim.set_storage_config(StorageConfiguration::fast_local());
+}
+
+/// The open writes the rebuilt hints of the last batch back next to a
+/// damaged entry. A crash that tears this write loses no entry: the fence
+/// is durable first, so the batch stays witnessed.
+#[test]
+fn a_crash_in_the_opens_hint_rewrite_drops_no_batch_with_a_damaged_entry() {
+    runtime().block_on(async {
+        for seed in 0..10 {
+            for budget in 0..60 {
+                let mut sim = sim(seed);
+                let journal = create(&mut sim).await;
+                let journal =
+                    put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100), (3, 1, 100)]).await;
+                let ((hint, hint_at), _) = spots(&journal, 1);
+                let (_, (entry, entry_at)) = spots(&journal, 2);
+                drop(journal);
+                flip(&mut sim, hint, hint_at).await;
+                flip(&mut sim, entry, entry_at).await;
+                crash_an_open(&mut sim, budget, seed % 2 == 0).await;
+                let case = format!("seed {seed}, crash after {budget} events");
+                let (journal, recovery) = reopen(&mut sim).await.expect(&case);
+                assert!(!recovery.torn, "{case}: {recovery:?}");
+                for position in [1, 3] {
+                    let state = journal.state(position);
+                    assert!(matches!(state, State::Live { .. }), "{case}: {state:?}");
+                }
+                // Reported by this open, or found by the read when the cut
+                // open already fenced the batch.
+                let (_, bytes) = read(&mut sim, journal, 2).await;
+                assert!(
+                    matches!(bytes, Err(ReadError::Damaged { key: 2, .. })),
+                    "{case}: {bytes:?}"
+                );
+            }
+        }
+    });
+}
+
+/// The other order holds for an intact batch: a crash of an open that
+/// rebuilds its hints never leaves them missing in a sealed pair, where one
+/// more fault would refuse the journal.
+#[test]
+fn a_crash_in_an_open_leaves_no_hint_of_an_intact_batch_missing() {
+    runtime().block_on(async {
+        for seed in 0..4 {
+            for budget in 0..80 {
+                let mut sim = sim(seed);
+                let journal = create(&mut sim).await;
+                let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+                let journal = put(&mut sim, journal, &[(2, 1, 100)]).await;
+                let record = journal.layout(2).expect("live").record;
+                drop(journal);
+                // A crash cut the commit before its hints.
+                zero(&mut sim, record.path, record.bytes.start, 4096).await;
+                crash_an_open(&mut sim, budget, seed % 2 == 0).await;
+                let case = format!("seed {seed}, crash after {budget} events");
+                drop(reopen(&mut sim).await.expect(&case));
+                let (journal, recovery) = reopen(&mut sim).await.expect(&case);
+                assert_eq!(recovery.rebuilt, 0, "{case}: {recovery:?}");
+                assert!(matches!(journal.state(2), State::Live { .. }), "{case}");
+            }
+        }
+    });
+}
