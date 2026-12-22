@@ -279,7 +279,9 @@ pub struct Recovery<K = u64> {
     /// File pairs deleted: below the metainfo's first pair, or left
     /// empty by a crashed creation.
     pub files_removed: u32,
-    /// File header copies found damaged (the twin served).
+    /// File header copies found damaged (the twin served). The open repairs
+    /// those of a last pair that no batch went into; [`Journal::scrub`]
+    /// repairs every one.
     pub headers_damaged: u32,
     /// The last batch in the log.
     pub last_batch: u64,
@@ -673,6 +675,44 @@ async fn delete_pair<P: LocalStorageProvider>(
     Ok(())
 }
 
+/// Delete the journal in `dir`, durably, with every other file there: the
+/// caller gives this copy up, because an open refused it
+/// ([`OpenError::is_evidence`]) or because it starts from nothing.
+///
+/// A crash can cut the deletion at any point, and what is left never opens
+/// as a journal: the meta file goes first, and the other files only once
+/// that is durable. Until then [`Journal::open`] answers as before the
+/// call; after it, [`OpenError::MetaLost`] while a file pair is left, then
+/// `Ok(None)`. On [`OpenError::MetaLost`], call this again. A file pair that
+/// went first could take acknowledged batches with it, and the next open
+/// would not always know.
+///
+/// It says [`give_up`](moonpool_buggify::record::give_up) for the directory
+/// first, so a simulator counts the copy as lost from the first delete on.
+/// No journal may be open in `dir`, and `dir` holds no other directory. A
+/// `dir` that does not exist is no error.
+///
+/// # Errors
+/// The provider failed: call it again. It fails each time while a directory
+/// is in `dir`.
+pub async fn destroy<P: LocalStorageProvider>(provider: &P, dir: &str) -> std::io::Result<()> {
+    if !provider.exists(dir).await? {
+        return Ok(());
+    }
+    moonpool_buggify::record::give_up(dir);
+    let meta = format!("{dir}/{META_NAME}");
+    if provider.exists(&meta).await? {
+        provider.delete(&meta).await?;
+    }
+    // Also when no meta file is there: an earlier call can have deleted it
+    // with no sync, and a power loss would bring it back.
+    provider.sync_dir(dir).await?;
+    for name in provider.list_dir(dir).await? {
+        provider.delete(&format!("{dir}/{name}")).await?;
+    }
+    provider.sync_dir(dir).await
+}
+
 /// Delete the pairs of `listed` below `first`, the metainfo's first held
 /// pair: they held nothing live when it was written, and a deletion left
 /// them. Returns the pairs kept and how many were deleted.
@@ -856,7 +896,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// pair, as bitcask starts a fresh write file at each open: the new
     /// pair's header fences the tail of the one before, so no later open
     /// judges that tail again. A last pair that no batch went into has no
-    /// tail, and stays the active one.
+    /// tail, and stays the active one; a damaged header copy of it is
+    /// rewritten from its twin.
     ///
     /// A full disk does not stop an open: the new pair takes the space of
     /// the journal's reserve, a file of 32 KiB kept for this.
@@ -943,11 +984,10 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             None => (BLOCK_U64, BLOCK_U64),
         };
         let (last_batch, fence_header, rewrite) = next_pair(id, meta.first_file, last);
-        let unused = recovery.headers_damaged == 0
-            && match pairs.values().next_back() {
-                Some(pair) => pair.is_unused().await?,
-                None => false,
-            };
+        let unused = match pairs.last_key_value() {
+            Some((&number, pair)) if pair.is_unused().await? => Some(number),
+            _ => None,
+        };
         if last_batch < meta.high_water {
             return Err(OpenError::LostBatch {
                 batch: last_batch + 1,
@@ -980,9 +1020,16 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             stale: None,
         };
 
-        // A pair with no batch in it has no tail to fence: it stays the
-        // active one.
-        if !unused {
+        if let Some(number) = unused {
+            // A pair with no batch in it has no tail to fence: it stays the
+            // active one. It goes on with both header copies whole, as a new
+            // pair does. A full disk may refuse the write (a crash can leave
+            // a copy with no room of its own): the twin serves then.
+            match journal.repair_headers(number).await {
+                Err(error) if is_full(&error) => journal.poisoned = false,
+                repaired => drop(repaired?),
+            }
+        } else {
             recovery.hints_rewritten = journal.seal_tail(rewrite, &fence_header).await?;
         }
         journal.claim_copy();

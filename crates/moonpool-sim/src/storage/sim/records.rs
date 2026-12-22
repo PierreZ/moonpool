@@ -1361,6 +1361,7 @@ impl StorageEngine {
             .entry(normalize_path(path))
             .or_default()
             .insert(Arc::from(shard));
+        self.state.holds_store_again(owner, path);
         self.state.note_owners_from(owner, &normalize_path(path));
     }
 
@@ -1375,11 +1376,29 @@ impl StorageEngine {
             .entry(normalize_path(path))
             .or_default()
             .insert(Arc::from(prefix));
+        self.state.holds_store_again(owner, path);
         self.state.note_owners_from(owner, &normalize_path(path));
+    }
+
+    /// Keep a [`give_up`](moonpool_buggify::record::give_up) of a task of
+    /// `owner`: no file in `directory` on its disk holds a copy.
+    pub(crate) fn give_up_store(&mut self, owner: IpAddr, directory: &str) {
+        // The root is the empty name, as `directory_of` gives it.
+        let directory = normalize_path(directory);
+        self.state
+            .given_up
+            .entry(owner)
+            .or_default()
+            .insert(directory.trim_end_matches('/').to_string());
     }
 
     /// Keep a `record!` call of a task of `owner`.
     pub(crate) fn declare_record(&mut self, owner: Option<IpAddr>, record: Record) {
+        if let Some(ip) = owner {
+            for location in &record.locations {
+                self.state.holds_store_again(ip, &location.path);
+            }
+        }
         let number = self.state.records.declare(owner, record);
         if let Some(ip) = owner {
             self.adopt(ip, number);

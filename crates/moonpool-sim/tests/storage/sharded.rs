@@ -332,6 +332,65 @@ fn a_full_disk_refuses_growth_only_where_its_crash_may() {
     }
 }
 
+/// A growth that fits because the engine refused its crash, or because its
+/// future was dropped, leaves a disk that is full, not more than full: a
+/// sector given back makes room for a sector.
+#[test]
+fn a_disk_is_never_more_than_full() {
+    for dropped in [false, true] {
+        let nodes = ips(3);
+        let mut sim = SimWorld::new_with_seed(7);
+        sim.set_storage_config(StorageConfiguration::fast_local());
+        let _shards = sim.install_shard_book(&nodes);
+        moonpool_sim::shard!(
+            "s",
+            keep = Keep::Majority,
+            members = nodes.iter().map(ToString::to_string)
+        );
+        for ip in &nodes {
+            write_copy(&mut sim, *ip, "registry");
+        }
+        // The last copy the shard needs: the engine refuses each crash.
+        sim.corrupt_process_file_bytes(nodes[1], "registry", 0..SECTOR)
+            .expect("corrupt");
+        sim.set_disk_capacity(nodes[0], Some(DiskCapacity::new(4 * SECTOR)));
+        local_runtime().block_on(async {
+            run_as(&mut sim, nodes[0], move |provider| async move {
+                let file = provider
+                    .open("registry", OpenOptions::read_write())
+                    .await
+                    .expect("open");
+                let data = vec![0xA5; 3 * SECTOR_SIZE];
+                if dropped {
+                    let mut write = Box::pin(file.write_at(4 * SECTOR, &data));
+                    assert!(futures::poll!(write.as_mut()).is_pending());
+                    drop(write);
+                    // The sync lands after the write it covers.
+                    file.sync_all().await.expect("sync");
+                } else {
+                    file.write_at(4 * SECTOR, &data).await.expect("it fits");
+                }
+            })
+            .await;
+        });
+        let space = sim.disk_space(nodes[0]).expect("a size");
+        assert_eq!((space.total_bytes, space.free_bytes), (7 * SECTOR, 0));
+        local_runtime().block_on(async {
+            run_as(&mut sim, nodes[0], move |provider| async move {
+                let file = provider
+                    .open("registry", OpenOptions::read_write())
+                    .await
+                    .expect("open");
+                file.set_len(6 * SECTOR).await.expect("shrink");
+            })
+            .await;
+        });
+        let space = sim.disk_space(nodes[0]).expect("a size");
+        assert_eq!(space.free_bytes, SECTOR, "dropped: {dropped}");
+        moonpool_sim::shard::clear_sink();
+    }
+}
+
 /// Write and sync three whole copies of `s` in a file whose directory
 /// entry is never synced, damage the second out of band when `damage_one`,
 /// then crash the first with every unsynced entry lost. Returns whether

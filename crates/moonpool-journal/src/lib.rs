@@ -103,6 +103,8 @@
 //!   the evidence variants of [`OpenError`] ([`OpenError::is_evidence`])
 //!   report damage with the identity of the lost entry. [`Recovery`] lists
 //!   what opening found and repaired.
+//! - **Giving a journal up.** [`destroy`] deletes a journal so that a crash
+//!   in the middle never leaves one that opens with fewer batches.
 //! - **Fault aiming.** [`Journal::layout`] gives the file and the byte
 //!   range of a key's hint record, its copy in the key area if it is long,
 //!   and its entry. A test uses them to aim
@@ -328,6 +330,6 @@ pub use error::{CommitError, Durable, OpenError, ReadError};
 pub use format::{BLOCK, ID_SIZE, INLINE_KEY, Id, MAX_BATCH_RECORDS, META_MAX, RECORD_SIZE};
 pub use journal::{
     COPY_FLIP, Entry, Journal, JournalConfig, JournalId, Layout, Merge, Recovery, Region, Scrub,
-    ScrubError, State,
+    ScrubError, State, destroy,
 };
 pub use key::{Key, MAX_KEY};
