@@ -62,7 +62,7 @@
 //! |---|---|---|
 //! | [`maze`] | `sim-maze-explore` | Four locks behind nested probability gates: found only with frontier exploration |
 //! | [`dungeon`] | `sim-dungeon-explore` | A 10-floor roguelike: exploration climbs floor by floor from each discovery |
-//! | [`journal`], [`journal_chain`] | `sim-journal` | A `moonpool-journal` node under crash attrition and storage chaos, with a ledger of acknowledged writes, then a hash chain that a lost, repeated or moved block breaks |
+//! | [`journal`], [`journal_chain`], [`journal_space`] | `sim-journal` | A `moonpool-journal` node under crash attrition and storage chaos, with a ledger of acknowledged writes, then a hash chain that a lost, repeated or moved block breaks; the disk fills up now and then |
 //! | [`axum_web`] | `sim-axum-web` | An axum router served over simulated TCP through hyper. hyper is not deterministic: this is an example only |
 //! | [`metrics_service`] | `sim-metrics-service` | A key/value service instrumented with `prometheus`, reported through `moonpool-prometheus` |
 //! | [`topology`] | `sim-topology` | A 3 datacenter, 3 zone, 3 machine cluster under machine-scoped attrition |
@@ -90,6 +90,7 @@ pub mod helix;
 pub mod journal;
 pub mod journal_chain;
 pub mod journal_edges;
+pub mod journal_space;
 pub mod journal_store;
 pub mod maze;
 pub mod metrics_service;

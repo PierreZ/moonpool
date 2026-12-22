@@ -96,6 +96,7 @@ and makes the hint record CLSTORE's persist record:
 wal/meta                       metainfo copy A (blocks 0-1) and copy B (blocks 16-17)
 wal/00000000000000000003.data  entries: a 72-byte header, the key, then the payload
 wal/00000000000000000003.hint  one 128-byte hint record per entry, then the batch's key area
+wal/reserve                    32 KiB of zeros, given back when the disk is full
 ```
 
 A **hint record** holds the entry's kind, the key's length and CRC, the
@@ -113,8 +114,8 @@ key lost in both copies is a double fault. A **tombstone** is a hint record
 and an entry whose key bytes are the range's start and its end, with a flag
 per bound.
 
-As in bitcask, each open starts a new pair of files, and a pair **rolls** to
-the next once its data file passes `JournalConfig::max_file_size` (64 MiB by
+As in bitcask, each open starts a new pair of files (unless no batch ever
+went into the last one), and a pair **rolls** to the next once its data file passes `JournalConfig::max_file_size` (64 MiB by
 default; `JournalConfig::small()` rolls at 64 KiB for tests). Block 0 of both
 files holds a copy of the pair's **header**. Besides the pair's number, it
 **fences** the pair before it: the last batch of that pair and where its two
@@ -161,13 +162,37 @@ nothing at open: no hint record or entry header decodes from them. The step
 doubles from an eighth of `grow_step` up to all of it, stops at `max_file_size` (a batch that crosses it appends),
 and a roll or an open trims the zeros no batch reached. A write of more than
 a quarter of a step appends instead, as bitcask does: zeros under it would
-cost about as much as the sync they save. On the
+cost about as much as the sync they save. Hint records never append: their
+blocks are on the disk before any entry is. On the
 cloud disk of the bench this halved the latency of a small commit
 ([journal-numbers.md](https://github.com/PierreZ/moonpool/blob/main/docs/benchmarks/journal-numbers.md)).
 
 A commit encodes its entries and hints in place, in block-aligned
 `AlignedBuf`s, and hands them to the zero-copy `BlockFile` writes: the
 kernel reads the journal's own buffer, and a direct-I/O file never copies it.
+
+### When the Disk Is Full
+
+A batch that does not fit answers `CommitError::NoSpace`. The journal cuts
+off what it wrote of the batch, durably, so the batch is absent now and after
+every later open. The journal is not poisoned. A merge answers the same when
+its copies do not fit. The caller frees space, then commits again. Raising
+the floor is one way, and a batch of a floor raise alone needs no room: it
+overwrites a metainfo copy in place, then deletes the pairs that hold nothing
+live.
+
+For that the journal must be open, and an open starts a new file pair. The
+space comes from the **reserve**, a file of 32 KiB that an open or a roll
+deletes when the new pair does not fit. One rule makes this enough: a pair
+takes a batch only while the reserve is there. So an open that finds no
+reserve finds a last pair with no batch in it, and goes on with that pair.
+An open may also have to write back the hints of a batch that a crash cut
+after its entries. Those hints need no room either, because a commit puts
+their blocks on the disk before the entries.
+
+A process that shares the disk can still take the reserve's space in the
+moment between its deletion and the new pair. No journal can prevent that:
+the open then fails with an I/O error and works once there is room.
 
 ### Hints Inside a Commit
 
@@ -610,6 +635,18 @@ the stamp its put gave it"). A byte journal also gets a key of
 `MAX_KEY + 1` bytes, refused as `KeyTooLarge`. On the keyed disk, a
 long key's copy in the key area is a third location for the strikes to
 rot.
+
+On half of the seeds the disk also fills up (`journal_space.rs`): now and
+then a fault injector limits it for a few seconds to what the journal uses
+and up to 256 KiB more. The node then drops the batch that got `NoSpace` from
+its ledger, so an open that finds any of it fails the run. It raises its
+floor, which must never answer `NoSpace`, or restarts first, and on the
+honest disk that open must not ask for room. The oracle can refuse the error
+too: `NoSpace` on a disk with room for everything the commit could write
+fails the run. Four broken journals each fail it: one with no reserve, one
+that always starts a new pair, one that leaves a refused batch in the files,
+and one that reports a full disk for no reason. The run also found that an
+open could need room for the hints of a cut batch, on one seed in 1,200.
 
 The keyed run found a bug in the open when hint records grew to 128 bytes:
 a crash in an unsynced growth can leave a hint file that ends inside a

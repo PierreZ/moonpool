@@ -9,7 +9,7 @@ use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::ops::{Bound, Range, RangeBounds};
 
-use moonpool_core::{BlockFile, DirectIo, LocalStorageFile, LocalStorageProvider};
+use moonpool_core::{AlignedBuf, BlockFile, DirectIo, LocalStorageFile, LocalStorageProvider};
 
 use crate::batch::{Batch, Write, holds_nothing};
 use crate::format::{
@@ -17,7 +17,9 @@ use crate::format::{
     Ident, Kind, MAX_BATCH_RECORDS, MAX_OFFSET, META_MAX, Meta, RECORD_SIZE, RECORD_U64, align_up,
     crc, encode_range, entry_footprint, journal_tag, key_area_len, slot_blocks, u64_of, usize_of,
 };
-use crate::io::{block_buf, blocks_held, read_bytes, read_from_device, write_blocks_durable};
+use crate::io::{
+    block_buf, blocks_held, is_full, read_bytes, read_from_device, write_blocks_durable,
+};
 use crate::key::{Key, MAX_KEY};
 use crate::meta::{META_NAME, MetaFile, remove_leftover};
 use crate::pair::{
@@ -25,6 +27,7 @@ use crate::pair::{
 };
 use crate::records;
 use crate::recover::{Context, Fence, FileScan, Resolved, scan};
+use crate::reserve;
 use crate::runs::{Run, Want, plan, read_run};
 use crate::{CommitError, Durable, OpenError, ReadError};
 
@@ -502,6 +505,9 @@ pub struct Journal<P: LocalStorageProvider, K: Key = u64> {
     /// A commit failed, or was dropped while it wrote: memory may not match
     /// the disk.
     poisoned: bool,
+    /// The [`reserve`] is on the disk, as far as this process knows: false
+    /// from the open until the first growth writes it again.
+    reserved: bool,
     /// Where the next [`Journal::scrub`] goes on; `None` starts a pass.
     scrub_at: Option<scrub::Cursor>,
     /// Where the next [`Journal::merge`] goes on in the oldest pair's hint
@@ -813,6 +819,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             last_batch: 0,
             keydir: Keydir::default(),
             poisoned: false,
+            reserved: false,
             scrub_at: None,
             merge_at: None,
             stale: None,
@@ -843,7 +850,11 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// last batch, judges what it reads ([`Recovery`]), then starts a new
     /// pair, as bitcask starts a fresh write file at each open: the new
     /// pair's header fences the tail of the one before, so no later open
-    /// judges that tail again.
+    /// judges that tail again. A last pair that no batch went into has no
+    /// tail, and stays the active one.
+    ///
+    /// A full disk does not stop an open: the new pair takes the space of
+    /// the journal's reserve, a file of 32 KiB kept for this.
     ///
     /// Everything opening reports is what the device holds. A process that
     /// restarted without a power loss finds its predecessor's writes in the
@@ -927,6 +938,11 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             None => (BLOCK_U64, BLOCK_U64),
         };
         let (last_batch, fence_header, rewrite) = next_pair(id, meta.first_file, last);
+        let unused = recovery.headers_damaged == 0
+            && match pairs.values().next_back() {
+                Some(pair) => pair.is_unused().await?,
+                None => false,
+            };
         if last_batch < meta.high_water {
             return Err(OpenError::LostBatch {
                 batch: last_batch + 1,
@@ -953,12 +969,17 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             last_batch,
             keydir,
             poisoned: false,
+            reserved: false,
             scrub_at: None,
             merge_at: None,
             stale: None,
         };
 
-        recovery.hints_rewritten = journal.seal_tail(rewrite, &fence_header).await?;
+        // A pair with no batch in it has no tail to fence: it stays the
+        // active one.
+        if !unused {
+            recovery.hints_rewritten = journal.seal_tail(rewrite, &fence_header).await?;
+        }
         journal.claim_copy();
         Ok(Some((journal, recovery)))
     }
@@ -1002,23 +1023,39 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         Ok(rewritten)
     }
 
-    /// Create the pair `header` names and make it the active one. On
-    /// failure the next open deletes the half-made pair (a crashed
-    /// creation).
+    /// Create the pair `header` names and make it the active one. When the
+    /// disk is full, the space comes from the [`reserve`].
+    ///
+    /// On an [`is_full`] error nothing is left of the pair, durably, so the
+    /// journal may go on without it. On any other error the next open
+    /// deletes the half-made pair (a crashed creation).
     async fn start_pair(&mut self, header: &FileHeader) -> std::io::Result<()> {
-        let pair = pair::create(
-            &self.provider,
-            &self.dir,
-            header,
-            (self.config.direct_io, self.config.declares_unnamed()),
-        )
-        .await?;
-        self.pairs.insert(header.number, pair);
+        let options = (self.config.direct_io, self.config.declares_unnamed());
+        let mut created = pair::create(&self.provider, &self.dir, header, options).await;
+        if created.as_ref().is_err_and(is_full) {
+            self.drop_half_made(header.number).await?;
+            self.reserved = false;
+            if reserve::release(&self.provider, &self.dir).await? {
+                created = pair::create(&self.provider, &self.dir, header, options).await;
+                if created.as_ref().is_err_and(is_full) {
+                    self.drop_half_made(header.number).await?;
+                }
+            }
+        }
+        self.pairs.insert(header.number, created?);
         self.data_end = BLOCK_U64;
         self.hint_end = BLOCK_U64;
         self.data_grown = BLOCK_U64;
         self.hint_grown = BLOCK_U64;
         Ok(())
+    }
+
+    /// Delete what a failed creation left of pair `number`, durably: were it
+    /// to come back after a crash, its header would fence the active pair
+    /// before the batches committed since.
+    async fn drop_half_made(&self, number: u64) -> std::io::Result<()> {
+        delete_pair(&self.provider, &self.dir, number).await?;
+        self.provider.sync_dir(&self.dir).await
     }
 
     /// Open every listed pair, read through to the device, and its header.
@@ -1395,9 +1432,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// # Errors
     /// [`CommitError::BelowFloor`], [`CommitError::KeyTooLarge`],
     /// [`CommitError::MetaTooLarge`] and [`CommitError::BatchTooLarge`]
-    /// before anything is written; [`CommitError::Io`] (the journal is then
-    /// poisoned: reopen); [`CommitError::Poisoned`] after an earlier
-    /// failure.
+    /// before anything is written; [`CommitError::NoSpace`], with nothing of
+    /// the batch left on the disk; [`CommitError::Io`] (the journal is then poisoned: reopen);
+    /// [`CommitError::Poisoned`] after an earlier failure.
     pub async fn commit(&mut self, batch: Batch<K>) -> Result<(), CommitError<K>> {
         if self.poisoned {
             return Err(CommitError::Poisoned);
@@ -1486,6 +1523,12 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                     self.poisoned = false;
                     Err(CommitError::CopyChanged { key })
                 }
+                None if !issued && is_full(&error) => {
+                    // The files may hold more zeros, and a roll may have
+                    // started a new, empty pair, which memory records.
+                    self.poisoned = false;
+                    Err(CommitError::NoSpace { error })
+                }
                 None => Err(CommitError::Io {
                     error,
                     durable: if issued {
@@ -1510,8 +1553,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             {
                 self.roll().await?;
             }
-            *issued = true;
-            self.write_batch(&batch.writes).await?;
+            self.write_batch(&batch.writes, issued).await?;
         }
         let releases = release && self.first_live_pair() > self.first_pair();
         if raises_floor || batch.meta.is_some() || releases {
@@ -1604,7 +1646,11 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// area, durable: bitcask's `bitcask_fileops:write/4`, which appends the
     /// entry to the data file and its hint to the hint file, with the hints
     /// written only once the entries are synced.
-    async fn write_batch(&mut self, writes: &[Write<K>]) -> std::io::Result<()> {
+    ///
+    /// `issued` is set once a byte may be on the disk. When the disk is full
+    /// in the middle of the batch, what was written of it is cut off again,
+    /// and `issued` is false.
+    async fn write_batch(&mut self, writes: &[Write<K>], issued: &mut bool) -> std::io::Result<()> {
         let number = self.last_batch + 1;
         let count = u16::try_from(writes.len()).expect("bounded by MAX_BATCH_RECORDS");
         let seq_stamp = self.meta.seq_stamp();
@@ -1654,33 +1700,69 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             });
         }
         let data_end = self.data_end + align_up(entries_len, BLOCK_U64);
-        self.grow(
-            active,
-            (self.data_end, data_end),
-            (self.hint_end, self.hint_end + hint_len),
-        )
-        .await?;
-        // After the grow: its zeros cover the same bytes and would land the
-        // declarations on themselves.
-        self.declare_batch(
-            active,
-            (writes, &located),
-            (slots_end, self.hint_end + hint_len, data_end),
-        );
-        let pair = &self.pairs[&active];
-        write_blocks_durable(&pair.data, self.data_end / BLOCK_U64, entries).await?;
-        // The entries are durable and no hint names them yet: a power loss
-        // here keeps the batch only if every entry reads back whole.
-        moonpool_buggify::hint!("journal: entries durable, hints not written", HINT_PROB).await;
-        write_blocks_durable(&pair.hint, self.hint_end / BLOCK_U64, hints).await?;
+        let hint_end = self.hint_end + hint_len;
+        *issued = true;
+        let written = self
+            .write_files(
+                active,
+                (writes, &located),
+                (entries, hints),
+                (slots_end, hint_end, data_end),
+            )
+            .await;
+        if let Err(error) = written {
+            if is_full(&error) {
+                self.cut_back(active).await?;
+                *issued = false;
+            }
+            return Err(error);
+        }
         self.data_end = data_end;
-        self.hint_end += hint_len;
+        self.hint_end = hint_end;
         self.last_batch = number;
         for (at, key) in located.into_iter().zip(&keys) {
             self.keydir
                 .apply(at, key)
                 .map_err(|_| std::io::Error::other("the journal wrote a key it cannot read"))?;
         }
+        Ok(())
+    }
+
+    /// The two durable writes of a batch at the ends of pair `active`, once
+    /// its files are grown for them: the entries, then the hints, up to
+    /// `(slots_end, hint_end, data_end)`.
+    async fn write_files(
+        &mut self,
+        active: u64,
+        (writes, located): (&[Write<K>], &[Located]),
+        (entries, hints): (AlignedBuf, AlignedBuf),
+        (slots_end, hint_end, data_end): (u64, u64, u64),
+    ) -> std::io::Result<()> {
+        self.grow(active, (self.data_end, data_end), (self.hint_end, hint_end))
+            .await?;
+        // After the grow: its zeros cover the same bytes and would land the
+        // declarations on themselves.
+        self.declare_batch(active, (writes, located), (slots_end, hint_end, data_end));
+        let pair = &self.pairs[&active];
+        write_blocks_durable(&pair.data, self.data_end / BLOCK_U64, entries).await?;
+        // The entries are durable and no hint names them yet: a power loss
+        // here keeps the batch only if every entry reads back whole.
+        moonpool_buggify::hint!("journal: entries durable, hints not written", HINT_PROB).await;
+        write_blocks_durable(&pair.hint, self.hint_end / BLOCK_U64, hints).await?;
+        Ok(())
+    }
+
+    /// Cut the files of pair `active` at the end of its last batch, durably:
+    /// the batch the disk had no room for is then absent, whatever part of
+    /// it was written, and no later open finds any of it. A cut needs no
+    /// space, so an error here is never an [`is_full`] one.
+    async fn cut_back(&mut self, active: u64) -> std::io::Result<()> {
+        let pair = &self.pairs[&active];
+        pair::trim(pair, self.data_end, self.hint_end).await?;
+        pair.data.get_ref().sync_all().await?;
+        pair.hint.get_ref().sync_all().await?;
+        self.data_grown = self.data_end;
+        self.hint_grown = self.hint_end;
         Ok(())
     }
 
@@ -1744,8 +1826,13 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// [`JournalConfig::grow_step`] up to all of it,
     /// from where each file ends, and no further than `max_file_size` unless the batch needs it.
     /// A file that holds them already is left alone, and a write of more
-    /// than a quarter of `grow_step` appends instead. The roll trims the
-    /// zeros no batch reached ([`pair::trim`]).
+    /// than a quarter of `grow_step` appends instead, as does one whose step
+    /// of zeros does not fit on the disk; hints then get zeros for their own
+    /// blocks alone. The roll trims the zeros no batch reached
+    /// ([`pair::trim`]).
+    ///
+    /// The files hold more than their headers from here on, so the
+    /// [`reserve`] is written first.
     ///
     /// Bitcask appends: each write moves the file's size, and a sync of it
     /// writes the inode and the block allocation too (a file system journal
@@ -1763,19 +1850,17 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         // A pair rolls once its data passes `max_file_size`: a step past it
         // would hold zeros no batch ever reaches.
         let cap = align_up(self.config.max_file_size, BLOCK_U64);
+        if !self.reserved && (data.1 > self.data_grown || hint.1 > self.hint_grown) {
+            reserve::fill(&self.provider, &self.dir).await?;
+            self.reserved = true;
+        }
         let pair = &self.pairs[&active];
         let mut grown = false;
-        for (file, end, (from, to)) in [
-            (&pair.data, &mut self.data_grown, data),
-            (&pair.hint, &mut self.hint_grown, hint),
+        for (file, end, (from, to), hints) in [
+            (&pair.data, &mut self.data_grown, data, false),
+            (&pair.hint, &mut self.hint_grown, hint, true),
         ] {
             if to <= *end {
-                continue;
-            }
-            if to - from > step / 4 {
-                // A large write: zeros under it would cost as much again as
-                // the sync of the file's size they save. It appends.
-                *end = to;
                 continue;
             }
             // The step doubles from an eighth of `grow_step` up to
@@ -1784,16 +1869,31 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             // step it does not use.
             let step = step.min((*end).max(align_up(step / 8, BLOCK_U64)));
             let target = (*end + align_up(to - *end, step)).min(cap);
-            if target <= to {
-                // At the cap: zeros would end where the batch ends, an
-                // append of their own. The batch appends.
-                *end = to;
-                continue;
+            // A large write appends: zeros under it would cost as much again
+            // as the sync of the file's size they save. So does one at the
+            // cap, where zeros would end where the batch ends.
+            let large = to - from > self.config.grow_step / 4;
+            if !large && target > to {
+                let zeros = block_buf(usize_of(target - *end));
+                match write_blocks_durable(file, *end / BLOCK_U64, zeros).await {
+                    Ok(_) => {
+                        *end = target;
+                        grown = true;
+                        continue;
+                    }
+                    Err(error) if is_full(&error) => {}
+                    Err(error) => return Err(error),
+                }
             }
-            write_blocks_durable(file, *end / BLOCK_U64, block_buf(usize_of(target - *end)))
-                .await?;
-            *end = target;
-            grown = true;
+            if hints {
+                // Hints never append. A crash after the entries leaves the
+                // next open to write these hints, and the disk may be full
+                // by then: they get their blocks before any entry lands.
+                let zeros = block_buf(usize_of(to - *end));
+                write_blocks_durable(file, *end / BLOCK_U64, zeros).await?;
+                grown = true;
+            }
+            *end = to;
         }
         if grown {
             // The files hold zeros past the last batch and the batch is not

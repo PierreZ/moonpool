@@ -129,9 +129,9 @@ pub enum Durable {
     Unknown,
 }
 
-/// Why a commit failed. A failure after a write was issued
-/// ([`Io`](Self::Io)) poisons the journal; the others are refused before
-/// anything is written.
+/// Why a commit failed. A failure of the storage ([`Io`](Self::Io)) poisons
+/// the journal; after any other, nothing of the batch is on the disk and
+/// the journal goes on.
 #[derive(Debug, thiserror::Error)]
 pub enum CommitError<K: std::fmt::Debug = u64> {
     /// A key below the floor (after this batch's own truncation).
@@ -159,6 +159,17 @@ pub enum CommitError<K: std::fmt::Debug = u64> {
     /// writes, or more bytes than a file can address.
     #[error("the batch is too large")]
     BatchTooLarge,
+    /// The disk has no room for the batch. What was written of it is cut off
+    /// again, so the batch is absent and stays absent after a reopen, and the
+    /// journal is not poisoned: free space, then commit again. A batch of a
+    /// floor raise alone
+    /// ([`Batch::truncate_prefix`](crate::Batch::truncate_prefix)) needs no
+    /// room, and deletes the pairs that hold nothing above the floor.
+    #[error("the disk has no room for the batch: {error}")]
+    NoSpace {
+        /// The provider's error.
+        error: io::Error,
+    },
     /// The storage provider failed.
     #[error("journal write failed ({durable:?}): {error}")]
     Io {

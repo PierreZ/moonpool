@@ -323,7 +323,9 @@ and under the simulator in its own `#[test]`.
   It is written against the local provider traits, so it runs on compio as
   well as Tokio and the simulator, and stays `Send` over a `Send` provider.
   Batches, headers and metainfo are encoded in place in aligned buffers and
-  written with no copy. `merge` copies the live entries of the oldest pairs
+  written with no copy. A full disk refuses a batch (`CommitError::NoSpace`)
+  and leaves the journal usable: a floor raise and an open need no room.
+  `merge` copies the live entries of the oldest pairs
   forward and deletes them (bitcask's merge); `scrub` reads the journal
   back from the device and repairs a damaged copy from its twin before a
   second fault. Measured numbers (syncs and bytes per commit, merge write

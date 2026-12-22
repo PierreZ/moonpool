@@ -92,6 +92,10 @@ kv.commit(batch).await?;
 - **Durable writes, no copy.** Each commit is two durable writes
   (`pwritev2(RWF_DSYNC)` on Linux): the entries, then their hint records,
   each from a block-aligned buffer the commit encoded in place.
+- **A full disk is not a failure.** A batch that does not fit answers
+  `CommitError::NoSpace`: it is absent, and the journal still takes commits.
+  A floor raise alone needs no room and frees some, and an open needs none:
+  a file of 32 KiB, the reserve, pays for the new pair.
 - **Crash hints.** A commit names its moments with `moonpool_buggify::hint!`.
   They are no-ops in production; in a simulation the simulator may reboot
   the process at one of them.
@@ -114,10 +118,11 @@ kv.commit(batch).await?;
 <dir>/meta                   metainfo copy A (blocks 0-1) and copy B (blocks 16-17)
 <dir>/<N, 20 digits>.data    the entries of pair N (72-byte header, key, payload), appended
 <dir>/<N, 20 digits>.hint    their 128-byte hint records, then each batch's key area, appended
+<dir>/reserve                32 KiB of zeros, given back when the disk is full
 ```
 
-As in bitcask, each open starts a new pair, and a pair rolls once its data
-file passes `max_file_size`. Block 0 of both files holds a copy of the pair's
+As in bitcask, each open starts a new pair (unless no batch went into the
+last one), and a pair rolls once its data file passes `max_file_size`. Block 0 of both files holds a copy of the pair's
 header, which fences the pair before it: its last batch and where its two
 files end. Every batch starts on a fresh 4 KiB block in both files, so a
 commit never writes a sector that holds acknowledged data. The active
@@ -222,7 +227,7 @@ cargo run --release -p moonpool-journal --features compio-providers \
 simulation, with one node crashed over and over by attrition, on a faulty
 disk (damage must be reported, never hidden) and on an honest disk (no
 damage may be reported at all), and a hash chain that a lost, repeated or
-reordered entry breaks:
+reordered entry breaks. On half of the seeds the disk fills up now and then:
 
 ```sh
 cargo xtask sim run journal

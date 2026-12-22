@@ -294,6 +294,7 @@ fn commit_error<K: SimKey>(error: CommitError<K>) -> CommitError {
         CommitError::KeyTooLarge { len } => CommitError::KeyTooLarge { len },
         CommitError::MetaTooLarge { len } => CommitError::MetaTooLarge { len },
         CommitError::BatchTooLarge => CommitError::BatchTooLarge,
+        CommitError::NoSpace { error } => CommitError::NoSpace { error },
         CommitError::Io { error, durable } => CommitError::Io { error, durable },
         CommitError::CopyChanged { key } => CommitError::CopyChanged {
             key: key.position(),
