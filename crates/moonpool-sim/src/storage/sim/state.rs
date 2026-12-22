@@ -304,6 +304,25 @@ impl DiskActivity {
 /// A name in a process's namespace: the owning process and the path.
 pub(crate) type Name = (IpAddr, String);
 
+/// A directory entry that a crash lost.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LostEntry {
+    /// The shards that the keys of the lost file named: they have nothing
+    /// to rebuild their copy from.
+    pub(crate) shards: BTreeSet<Arc<str>>,
+    /// Each shard that the entry's directory belonged to at some time since
+    /// the loss (`StorageState::note_owners_of_lost_entries`), the claims of
+    /// the lost file included. The entry costs them their copy. With no
+    /// owner and no family, it costs every shard on the machine.
+    pub(crate) owners: BTreeSet<Arc<str>>,
+    /// The same, for the families that a file there is claimed for: the
+    /// entry also costs a shard of the family declared later.
+    pub(crate) families: BTreeSet<Arc<str>>,
+    /// The files with a key or a claim that the crash left in the directory
+    /// (`None` until the crash is resolved).
+    pub(crate) files: Option<BTreeSet<FileId>>,
+}
+
 /// Mutable storage data owned by [`super::StorageEngine`].
 #[derive(Debug)]
 pub(crate) struct StorageState {
@@ -377,8 +396,9 @@ pub(crate) struct StorageState {
     /// starts with one of them. A wipe forgets them.
     pub(crate) families: BTreeMap<IpAddr, BTreeMap<String, BTreeSet<Arc<str>>>>,
     /// Names whose directory entry a crash lost: a machine that holds a
-    /// copy shows it damaged until a file is there again.
-    pub(crate) lost_entries: BTreeMap<Name, BTreeSet<Arc<str>>>,
+    /// copy shows it damaged until a file is there again, or until the code
+    /// deleted the whole store ([`forget_deleted_store`](Self::forget_deleted_store)).
+    pub(crate) lost_entries: BTreeMap<Name, LostEntry>,
     /// Machines no storage fault may touch (see [`immune`](Self::immune)).
     pub(crate) immune: BTreeSet<IpAddr>,
     /// Every fault the disk has injected, oldest first, drained by the caller.
