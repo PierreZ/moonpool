@@ -81,6 +81,9 @@ const HEADER_CRC_AT: usize = BLOCK - 4;
 /// Copy B of the metainfo: far from copy A, so one fault on a run of
 /// blocks reaches one copy at most.
 pub(crate) const META_COPY_B_AT: u64 = 16 * BLOCK_U64;
+/// The bytes between the two copies: filler, no data.
+pub(crate) const META_BETWEEN: usize = 14 * BLOCK;
+const _: () = assert!(META_COPY_B_AT == (META_COPY + META_BETWEEN) as u64);
 /// The meta file's size in blocks.
 pub(crate) const META_FILE_BLOCKS: u64 = 18;
 

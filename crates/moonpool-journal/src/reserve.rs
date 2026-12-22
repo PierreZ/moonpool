@@ -18,7 +18,7 @@ use std::io;
 use moonpool_core::{BlockFile, LocalStorageFile, LocalStorageProvider, OpenOptions};
 
 use crate::format::{BLOCK, u64_of};
-use crate::io::{block_buf, is_full, read_bytes, read_from_device, write_blocks_durable};
+use crate::io::{is_filled, is_full, read_from_device, write_filler};
 
 /// The name of the reserve in the journal's directory.
 const RESERVE_NAME: &str = "reserve";
@@ -26,10 +26,6 @@ const RESERVE_NAME: &str = "reserve";
 /// The bytes the reserve holds: the two headers of a pair, and as much again
 /// three times for what the file system writes to create its files.
 pub(crate) const RESERVE: usize = 8 * BLOCK;
-
-/// The byte that fills the reserve. Not zero: a write that the device lost
-/// reads as zeros, and must not pass for a whole reserve.
-const FILLER: u8 = 0xA5;
 
 /// Open the reserve of the journal in `dir`, and create it when it is not
 /// there. The space of one that is there stays with it: a full disk may not
@@ -45,7 +41,7 @@ async fn open<P: LocalStorageProvider>(provider: &P, dir: &str) -> io::Result<Bl
 /// Write the reserve of the journal in `dir`, durable: over what a crash or
 /// a fault may have left of one.
 pub(crate) async fn fill<P: LocalStorageProvider>(provider: &P, dir: &str) -> io::Result<()> {
-    write(&open(provider, dir).await?).await?;
+    write_filler(&open(provider, dir).await?, 0, RESERVE).await?;
     provider.sync_dir(dir).await
 }
 
@@ -55,15 +51,7 @@ async fn is_whole<F: LocalStorageFile>(file: &BlockFile<F>) -> io::Result<bool> 
         return Ok(false);
     }
     read_from_device(file).await?;
-    let held = read_bytes(file, 0, RESERVE).await?;
-    Ok(held.iter().all(|byte| *byte == FILLER))
-}
-
-async fn write<F: LocalStorageFile>(file: &BlockFile<F>) -> io::Result<()> {
-    let mut filler = block_buf(RESERVE);
-    filler.as_mut_slice().fill(FILLER);
-    write_blocks_durable(file, 0, filler).await?;
-    Ok(())
+    is_filled(file, 0, RESERVE).await
 }
 
 /// Check the reserve of the journal in `dir`, when there is one, and write
@@ -77,7 +65,7 @@ pub(crate) async fn scrub<P: LocalStorageProvider>(provider: &P, dir: &str) -> i
     if is_whole(&file).await? {
         return Ok(false);
     }
-    match write(&file).await {
+    match write_filler(&file, 0, RESERVE).await {
         Err(error) if is_full(&error) => Ok(false),
         written => written.map(|()| true),
     }
