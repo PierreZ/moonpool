@@ -321,13 +321,20 @@ impl StorageState {
             ids.into_iter()
                 .map(move |id| Fault::Record(ip, shard.clone(), id))
         });
-        if !wholes
-            .chain(records)
-            .collect::<Vec<_>>()
-            .iter()
-            .all(|fault| self.fault_ok(fault, count))
-        {
-            return false;
+        // Nothing changes a disk between the faults of one price, so each
+        // shard is read off the disks once, before its first fault, not
+        // once for each record.
+        let mut read = BTreeSet::new();
+        for fault in wholes.chain(records) {
+            if let Fault::Damage(_, shard) | Fault::Record(_, shard, _) = &fault
+                && !read.contains(shard)
+            {
+                self.refresh_shards(Some(std::slice::from_ref(shard)));
+                read.insert(shard.clone());
+            }
+            if !self.fault_ok(&fault, count) {
+                return false;
+            }
         }
         // Damage on a copy that is damaged whole costs it nothing new, so
         // the price leaves it out. It can still leave the copy nothing to
@@ -398,11 +405,27 @@ impl StorageState {
         if self.fault_allowed(owner, &fault(&sectors), false) {
             return sectors.into_iter().collect();
         }
-        let mut taken = Vec::new();
-        for sector in sectors {
-            taken.push(sector);
-            if !self.fault_allowed(owner, &fault(&taken), false) {
-                taken.pop();
+        // The walk takes the sectors in order. When the rule allows a whole
+        // run of them beside the ones taken, it allows each in turn, so only
+        // a refused run is halved, down to the sectors that cost too much.
+        let mut taken: Vec<u64> = Vec::new();
+        let halves = |run: &[u64]| {
+            let (first, second) = run.split_at(run.len() / 2);
+            [second.to_vec(), first.to_vec()]
+        };
+        let mut runs: Vec<Vec<u64>> = Vec::new();
+        if sectors.len() > 1 {
+            runs.extend(halves(&sectors));
+        }
+        while let Some(run) = runs.pop() {
+            let before = taken.len();
+            taken.extend(&run);
+            if self.fault_allowed(owner, &fault(&taken), false) {
+                continue;
+            }
+            taken.truncate(before);
+            if run.len() > 1 {
+                runs.extend(halves(&run));
             }
         }
         taken.into_iter().collect()
@@ -493,18 +516,14 @@ impl StorageState {
         book.admit(fault)
     }
 
-    /// Whether the rule allows `fault`, a damage, now. `count` counts the
-    /// answer in the report: a judgement that decides a fault by itself
-    /// counts; a check that only steers a draw does not.
+    /// Whether the rule allows `fault`, a damage, as the shards were last
+    /// read off the disks. `count` counts the answer in the report: a
+    /// judgement that decides a fault by itself counts; a check that only
+    /// steers a draw does not.
     fn fault_ok(&self, fault: &Fault, count: bool) -> bool {
         let Some(book) = &self.shards else {
             return true;
         };
-        let shard = match fault {
-            Fault::Damage(_, shard) | Fault::Record(_, shard, _) => shard.clone(),
-            _ => return book.check(fault).is_ok(),
-        };
-        self.refresh_shards(Some(&[shard]));
         if count {
             book.judge(fault).is_ok()
         } else {
@@ -523,9 +542,10 @@ impl StorageState {
         if !book.allows_kind(ip, crate::engine::Kind::Reboot) {
             return false;
         }
-        book.shards_of(ip)
-            .iter()
-            .all(|shard| self.fault_ok(&Fault::Damage(ip, shard.clone()), true))
+        book.shards_of(ip).into_iter().all(|shard| {
+            self.refresh_shards(Some(std::slice::from_ref(&shard)));
+            self.fault_ok(&Fault::Damage(ip, shard), true)
+        })
     }
 
     /// The dirty sectors of `ip`'s files, below each file's durable end,

@@ -10,6 +10,9 @@
 //! five rules of `record!` that shares no code with it, one key and one
 //! damage flag for each sector. The two answers must agree on every case.
 //!
+//! The sectors a range of a file may lose together are checked too, against
+//! a walk that asks for one sector at a time.
+//!
 //! Many seeds are judged; no seed is pinned.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -529,6 +532,27 @@ fn step(sim: &mut SimWorld, rng: &mut Rng, decls: &mut Vec<Decl>, disks: &mut [D
     }
 }
 
+/// The sectors of a file a fault may damage together
+/// ([`StorageState::allowed_sectors`]) are those of a walk that takes each
+/// sector in order while the rule allows it beside the ones taken.
+fn check_range(sim: &SimWorld, m: usize, path: &'static str, case: &str) {
+    let inner = sim.inner.read();
+    let state = &inner.storage.state;
+    let mut walked = Hypothesis::default();
+    let mut expected = BTreeSet::new();
+    for sector in 0..SECTORS {
+        let bytes = sector * SECTOR..(sector + 1) * SECTOR;
+        walked.damage.push((path.to_string(), bytes));
+        if state.fault_allowed(ip(m), &walked, false) {
+            expected.insert(sector);
+        } else {
+            walked.damage.pop();
+        }
+    }
+    let got = state.allowed_sectors(ip(m), path, 0..SECTORS, None, &|s| s..s + 1);
+    assert_eq!(got, expected, "{case}: {path} on machine {m}");
+}
+
 fn run(seed: u64) {
     let mut sim = world(seed);
     let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
@@ -584,6 +608,10 @@ fn run(seed: u64) {
                 );
                 refused += usize::from(!got);
             }
+        }
+        let case = format!("seed {seed} step {at}");
+        for path in FILES {
+            check_range(&sim, at % MACHINES, path, &case);
         }
     }
     assert!(refused > 0, "seed {seed}: no case was refused");
