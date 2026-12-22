@@ -179,6 +179,12 @@ pub struct RpcStats {
     /// Of `queued_bytes`, the bytes of queued requests (what the queue
     /// budgets refuse).
     pub queued_request_bytes: u64,
+    /// Of `queued_bytes`, the bytes of queued replies (what the reply
+    /// budgets compare).
+    pub queued_reply_bytes: u64,
+    /// Requests refused because the queued replies of their connection, or
+    /// of the runtime, were over a reply budget. Of `overload_refusals`.
+    pub reply_byte_refusals: u64,
     /// Requests whose credential verified into a principal.
     pub requests_authenticated: u64,
     /// Requests refused as unauthenticated (every [`CredentialError`](crate::security::CredentialError)).
@@ -267,6 +273,8 @@ pub(crate) struct Counters {
     pub(crate) stream_window_reserved: AtomicU64,
     pub(crate) producer_window_reserved: AtomicU64,
     pub(crate) queued_request_bytes: AtomicU64,
+    pub(crate) queued_reply_bytes: AtomicU64,
+    pub(crate) reply_byte_refusals: AtomicU64,
     pub(crate) live_tasks: AtomicUsize,
     pub(crate) live_connections: AtomicUsize,
     pub(crate) requests_authenticated: AtomicU64,
@@ -390,6 +398,8 @@ impl Counters {
             stream_window_reserved: self.stream_window_reserved.load(Ordering::Relaxed),
             producer_window_reserved: self.producer_window_reserved.load(Ordering::Relaxed),
             queued_request_bytes: self.queued_request_bytes.load(Ordering::Relaxed),
+            queued_reply_bytes: self.queued_reply_bytes.load(Ordering::Relaxed),
+            reply_byte_refusals: load(&self.reply_byte_refusals),
             requests_authenticated: load(&self.requests_authenticated),
             requests_unauthenticated: self.denials_by_reason.iter().map(load).sum(),
             requests_permission_denied: load(&self.requests_permission_denied),
@@ -503,6 +513,7 @@ impl ResourceProbe {
             producing_streams: counters.live_server_streams.load(Ordering::Relaxed),
             queued_bytes: counters.queued_bytes.load(Ordering::Relaxed),
             queued_request_bytes: counters.queued_request_bytes.load(Ordering::Relaxed),
+            queued_reply_bytes: counters.queued_reply_bytes.load(Ordering::Relaxed),
             stream_window_reserved: counters.stream_window_reserved.load(Ordering::Relaxed),
             producer_window_reserved: counters.producer_window_reserved.load(Ordering::Relaxed),
             stream_buffered_bytes: counters.stream_buffered_bytes.load(Ordering::Relaxed),
@@ -543,6 +554,8 @@ pub struct Outstanding {
     pub queued_bytes: u64,
     /// Of `queued_bytes`, the bytes of queued requests.
     pub queued_request_bytes: u64,
+    /// Of `queued_bytes`, the bytes of queued replies.
+    pub queued_reply_bytes: u64,
     /// Windows of the streams consumed, as reserved from their budgets.
     pub stream_window_reserved: u64,
     /// Windows of the streams produced, as reserved from their budgets.

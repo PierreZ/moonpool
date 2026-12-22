@@ -149,6 +149,7 @@ impl MetricsSource for RpcMetrics {
             gauge("streams_consuming", count(stats.streams_consuming)),
             gauge("streams_producing", count(stats.streams_producing)),
             gauge("queued_bytes", float(stats.queued_bytes)),
+            gauge("queued_reply_bytes", float(stats.queued_reply_bytes)),
             gauge("stream_buffered_bytes", float(stats.stream_buffered_bytes)),
         ];
         let denied = |reason: &str, value: u64| {

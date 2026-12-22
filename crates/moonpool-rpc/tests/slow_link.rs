@@ -1,7 +1,8 @@
 //! Real TCP through a proxy that carries a fixed number of bytes per second.
 //! A transfer longer than the ping timeout keeps its session, in both
 //! directions, as one large frame and as many small ones, and a link that
-//! goes dead in the middle of one is still found.
+//! goes dead in the middle of one is still found. A server behind such a
+//! link queues no more replies than its budget allows.
 //!
 //! `moonpool-rpc-sim` has the same contract under simulation, where a write
 //! waits for the one before it. Here the kernel's socket buffers hold the
@@ -17,8 +18,8 @@ use std::time::{Duration, Instant};
 use moonpool_core::TokioProviders;
 use moonpool_rpc::security::SecurityConfig;
 use moonpool_rpc::{
-    AccessClass, ErrorReason, IncomingRequest, MethodId, PeerPolicy, RpcConfig, RpcDriver,
-    RpcMethod, SchemaVersion,
+    AccessClass, ErrorReason, Execution, IncomingRequest, MethodId, PeerPolicy, RpcConfig,
+    RpcDriver, RpcHandle, RpcMethod, SchemaVersion, ServiceRef,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -61,12 +62,13 @@ fn config() -> RpcConfig {
     }
 }
 
-/// Carry one direction at [`BYTES_PER_SECOND`] until `dead`, then hold the
+/// Carry one direction at `bytes_per_second` until `dead`, then hold the
 /// sockets open and carry nothing.
 async fn carry(
     mut from: tokio::net::tcp::OwnedReadHalf,
     mut to: tokio::net::tcp::OwnedWriteHalf,
     dead: Arc<AtomicBool>,
+    bytes_per_second: u32,
 ) {
     let mut chunk = vec![0; 20_000];
     let mut free_at = tokio::time::Instant::now();
@@ -78,14 +80,14 @@ async fn carry(
             return;
         }
         let bytes = u32::try_from(read).expect("a chunk is small");
-        let cost = Duration::from_secs(1) * bytes / BYTES_PER_SECOND;
+        let cost = Duration::from_secs(1) * bytes / bytes_per_second;
         free_at = free_at.max(tokio::time::Instant::now()) + cost;
         tokio::time::sleep_until(free_at).await;
     }
 }
 
 /// A slow link in front of `to`, and its address.
-async fn slow_link(to: SocketAddr, dead: Arc<AtomicBool>) -> SocketAddr {
+async fn slow_link(to: SocketAddr, dead: Arc<AtomicBool>, bytes_per_second: u32) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("bound");
     tokio::spawn(async move {
@@ -95,8 +97,8 @@ async fn slow_link(to: SocketAddr, dead: Arc<AtomicBool>) -> SocketAddr {
             };
             let (near_read, near_write) = near.into_split();
             let (far_read, far_write) = far.into_split();
-            tokio::spawn(carry(near_read, far_write, dead.clone()));
-            tokio::spawn(carry(far_read, near_write, dead.clone()));
+            tokio::spawn(carry(near_read, far_write, dead.clone(), bytes_per_second));
+            tokio::spawn(carry(far_read, near_write, dead.clone(), bytes_per_second));
         }
     });
     address
@@ -114,17 +116,25 @@ struct Case {
     dies_after: Option<Duration>,
 }
 
-async fn run(case: Case) {
+/// A server behind a slow link that answers each request with the bytes it
+/// wants.
+async fn serve(
+    config: RpcConfig,
+    dead: Arc<AtomicBool>,
+    bytes_per_second: u32,
+) -> (
+    RpcHandle<TokioProviders>,
+    tokio::task::JoinHandle<std::io::Error>,
+    ServiceRef<Transfer>,
+) {
     // The server advertises the link, so its address is needed first.
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let server_address = reserved.local_addr().expect("bound");
     drop(reserved);
-    let dead = Arc::new(AtomicBool::new(false));
-    let link = slow_link(server_address, dead.clone()).await;
-
+    let link = slow_link(server_address, dead, bytes_per_second).await;
     let server_config = RpcConfig {
         advertised_address: Some(link),
-        ..config()
+        ..config
     };
     let (driver, server) = RpcDriver::listen(
         TokioProviders::new(),
@@ -134,15 +144,6 @@ async fn run(case: Case) {
     .await
     .expect("listen");
     let server_driver = tokio::spawn(driver.run());
-    let (driver, client) = if case.client_listens {
-        RpcDriver::listen(TokioProviders::new(), "127.0.0.1:0", config())
-            .await
-            .expect("listen")
-    } else {
-        RpcDriver::client_only(TokioProviders::new(), config()).expect("valid config")
-    };
-    let client_driver = tokio::spawn(driver.run());
-
     let (service, mut requests) = server
         .register::<Transfer>(AccessClass::Public)
         .expect("register");
@@ -155,6 +156,20 @@ async fn run(case: Case) {
             });
         }
     });
+    (server, server_driver, service)
+}
+
+async fn run(case: Case) {
+    let dead = Arc::new(AtomicBool::new(false));
+    let (server, server_driver, service) = serve(config(), dead.clone(), BYTES_PER_SECOND).await;
+    let (driver, client) = if case.client_listens {
+        RpcDriver::listen(TokioProviders::new(), "127.0.0.1:0", config())
+            .await
+            .expect("listen")
+    } else {
+        RpcDriver::client_only(TokioProviders::new(), config()).expect("valid config")
+    };
+    let client_driver = tokio::spawn(driver.run());
 
     let size = TRANSFER / case.calls;
     let blob = Blob {
@@ -235,4 +250,67 @@ async fn a_link_that_dies_inside_a_frame_is_found() {
         dies_after: Some(Duration::from_millis(1_500)),
     }))
     .await;
+}
+
+/// A caller that asks faster than its link carries the replies does not make
+/// the server hold them all: over the reply budget its next requests are
+/// refused, and never run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_replies_stay_near_their_budget() {
+    const REPLY: u64 = 1_000_000;
+    const BUDGET: u64 = 4 * REPLY;
+    const CALLS: usize = 60;
+    let mut limited = config();
+    limited.limits.max_reply_bytes_per_connection = BUDGET;
+    let (server, _server_driver, service) =
+        serve(limited, Arc::new(AtomicBool::new(false)), 20_000_000).await;
+    let (driver, client) =
+        RpcDriver::client_only(TokioProviders::new(), config()).expect("valid config");
+    tokio::spawn(driver.run());
+
+    let bound = service.bind(&client);
+    let mut calls = JoinSet::new();
+    let mut most = 0;
+    for call in 1..=CALLS {
+        let bound = bound.clone();
+        calls.spawn(async move {
+            let blob = Blob {
+                want: REPLY,
+                data: Vec::new(),
+            };
+            bound.try_get_reply(&blob).await
+        });
+        // The next request comes once this one is answered or refused, so
+        // at most one reply can go over the budget.
+        let stats = loop {
+            let stats = server.stats().expect("running");
+            if stats.replies_sent == call as u64 {
+                break stats;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        most = most.max(stats.queued_reply_bytes);
+    }
+    let outcomes = tokio::time::timeout(Duration::from_secs(30), calls.join_all())
+        .await
+        .expect("every call ends");
+
+    // Whole frames count, so a reply is a little larger than its data. The
+    // refusals wait in the same queue.
+    assert!(
+        most <= BUDGET + REPLY + 10_000,
+        "{most} bytes of replies queued"
+    );
+    let refused = outcomes.iter().filter_map(|outcome| outcome.as_ref().err());
+    let mut refusals = 0;
+    for error in refused {
+        assert_eq!(*error.reason(), ErrorReason::Overloaded);
+        assert_eq!(error.execution(), Execution::NotAdmitted);
+        refusals += 1;
+    }
+    assert!(refusals > 0, "no request was refused");
+    assert!(refusals < CALLS, "every request was refused");
+    let stats = server.stats().expect("running");
+    assert_eq!(stats.reply_byte_refusals, refusals as u64);
+    assert_eq!(stats.queued_reply_bytes, 0, "every reply left");
 }

@@ -931,7 +931,9 @@ impl StreamsWorkload {
     }
 
     /// A unary request during the clog: it runs while the clog lasts; the
-    /// clog then clears (`stalled` dropped) and its reply arrives.
+    /// clog then clears (`stalled` dropped) and its reply arrives. On some
+    /// draws a second request comes while that reply is still queued, so a
+    /// producer with a small reply budget refuses it.
     async fn clog_probe(
         &mut self,
         ctx: &SimContext,
@@ -944,6 +946,11 @@ impl StreamsWorkload {
             id: self.id(),
             hold_ms: 0,
         };
+        let late = Probe {
+            id: self.id(),
+            hold_ms: 0,
+        };
+        let send_late = ctx.random().random_bool(0.5);
         let client = ping.bind(rpc);
         let ledger = &self.ledger;
         let watch = async {
@@ -957,10 +964,21 @@ impl StreamsWorkload {
                     break;
                 }
             }
-            drop(stalled);
-            ran
+            let clear = async {
+                if send_late {
+                    let _ = pause(ctx, Duration::from_millis(50)).await;
+                }
+                drop(stalled);
+            };
+            if !send_late {
+                clear.await;
+                return (ran, None);
+            }
+            let (reply, ()) = futures::join!(client.try_get_reply_within(&late, LONG), clear);
+            (ran, Some(reply))
         };
-        let (reply, ran) = futures::join!(client.try_get_reply_within(&probe, LONG), watch);
+        let (reply, (ran, late_reply)) =
+            futures::join!(client.try_get_reply_within(&probe, LONG), watch);
         match reply {
             Ok(_) if ran && backed_up => {
                 assert_sometimes!(true, "rpc unary call ran during a clog, replied after");
@@ -969,6 +987,11 @@ impl StreamsWorkload {
                 self.refused_probes.push(RefusedProbe { id: probe.id });
             }
             _ => {}
+        }
+        if let Some(Err(error)) = late_reply
+            && *error.reason() == ErrorReason::Overloaded
+        {
+            self.refused_probes.push(RefusedProbe { id: late.id });
         }
     }
 
@@ -1242,6 +1265,12 @@ impl Workload for StreamsWorkload {
         assert_sometimes!(
             producers.iter().any(|(_, stats)| stats.ping_timeouts > 0),
             "rpc producer probed a silent caller and failed its session"
+        );
+        assert_sometimes!(
+            producers
+                .iter()
+                .any(|(_, stats)| stats.reply_byte_refusals > 0),
+            "rpc request refused for the reply bytes its connection owes"
         );
         if let Some((_, producer)) = board
             .stats_with_prefix(&format!("{PRODUCER_LABEL}{boots}"))

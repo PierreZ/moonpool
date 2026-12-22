@@ -33,6 +33,7 @@ handler. Nothing already admitted is ever dropped to make room.
 | `RpcConfig::endpoint_queue_capacity`, `ResourceLimits::endpoint_queue_bytes` | endpoint | 256 requests, 16 MiB |
 | `ResourceLimits::max_inflight_per_connection`, `max_inflight_requests` | connection, runtime | 1024, 16384 |
 | `RpcConfig::max_queued_requests`, `ResourceLimits::max_queued_bytes_per_connection` | connection | 1024, 16 MiB |
+| `ResourceLimits::max_reply_bytes_per_connection`, `max_reply_bytes` | connection, runtime | 64 MiB, 512 MiB of queued replies |
 | `ResourceLimits::max_retained_bytes` | runtime | 64 MiB of reliable request bodies |
 | `StreamPolicy::window_bytes`, `max_buffered_bytes` | stream, consuming runtime | 1 MiB, 256 MiB |
 | `StreamPolicy::max_producer_bytes_per_connection`, `max_producer_bytes` | connection, producing runtime | 64 MiB, 1 GiB |
@@ -53,6 +54,15 @@ was stuck could fill that queue and get the whole session closed. Now each
 admitted request reserves the room of its reply, and beyond the in-flight
 budget new requests are refused before admission. A slow writer pushes back
 instead of disconnecting.
+
+A count is not enough when replies are large: 1024 replies of 1 MiB hold a
+gibibyte for one caller that reads slowly. So the bytes of the queued
+replies have a budget too, per connection and for the runtime. While they
+are over it, new requests are refused `Overloaded`. The budget is **soft**:
+the size of a reply is known only when its handler answers, so the requests
+already admitted can go over it. No reply is ever dropped, and one reply
+larger than the budget is sent. `RpcStats::queued_reply_bytes` and
+`reply_byte_refusals` show it at work.
 
 Progress under saturation comes from ordering, not from a scheduler. The
 writer sends control frames first (handshake, pings, rejections), then the

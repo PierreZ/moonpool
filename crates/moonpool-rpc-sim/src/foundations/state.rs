@@ -126,6 +126,7 @@ impl Board {
             last.stream_buffered_bytes = previous.stream_buffered_bytes;
             last.queued_bytes = previous.queued_bytes;
             last.queued_request_bytes = previous.queued_request_bytes;
+            last.queued_reply_bytes = previous.queued_reply_bytes;
             last.inflight_requests = previous.inflight_requests;
             last.stream_window_reserved = previous.stream_window_reserved;
             last.producer_window_reserved = previous.producer_window_reserved;

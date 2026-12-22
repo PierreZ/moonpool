@@ -179,6 +179,8 @@ pub struct RpcConfig {
 /// | [`StreamPolicy::max_producer_bytes_per_connection`], [`StreamPolicy::max_producer_bytes`] | connection, runtime | a stream request is admitted (its window is reserved) | refused `Overloaded` |
 /// | [`RpcConfig::max_queued_requests`], [`max_queued_bytes_per_connection`](Self::max_queued_bytes_per_connection) | connection | a caller queues a request | the call fails `Overloaded` |
 /// | [`max_queued_bytes`](Self::max_queued_bytes) | runtime | same | same |
+/// | [`max_reply_bytes_per_connection`](Self::max_reply_bytes_per_connection) | connection | a two-way or stream request is admitted | refused `Overloaded` while the queued replies are over it |
+/// | [`max_reply_bytes`](Self::max_reply_bytes) | runtime | same | same |
 /// | [`RpcConfig::max_pending_calls`] | runtime | a call or stream starts | fails `Overloaded` |
 /// | [`max_retained_bytes`](Self::max_retained_bytes) | runtime | a reliable call starts | fails `Overloaded` |
 /// | [`StreamPolicy::max_buffered_bytes`] | runtime | a caller opens a stream | fails `Overloaded` |
@@ -190,6 +192,11 @@ pub struct RpcConfig {
 /// stream's window bounds its items. A slow writer therefore pushes back
 /// on admission (new requests are refused, `NotAdmitted`) instead of
 /// closing the session and failing unrelated calls.
+///
+/// The two reply byte budgets are therefore **soft**: nobody knows the size
+/// of a reply before its handler answers, so the requests already admitted
+/// can go over the budget by their own replies. A single reply larger than
+/// the budget is sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceLimits {
     /// Admitted requests (two-way and streams) arriving on one connection
@@ -199,12 +206,19 @@ pub struct ResourceLimits {
     pub max_inflight_requests: usize,
     /// Bytes (whole frames) of requests queued unwritten on one connection
     /// above which new outgoing requests on it are refused. Replies and
-    /// stream items are not counted: they are bounded by the in-flight
-    /// budgets and the reserved stream windows, and a stream backlog to one
-    /// slow peer never refuses calls to another.
+    /// stream items are not counted: they are bounded by the reply budgets
+    /// and the reserved stream windows, and a backlog to one slow peer
+    /// never refuses calls to another.
     pub max_queued_bytes_per_connection: u64,
     /// The same over every connection.
     pub max_queued_bytes: u64,
+    /// Bytes (whole frames) of replies queued unwritten on one connection
+    /// above which new requests arriving on it are refused: a caller that
+    /// reads slowly stops getting more work done for it. Soft, see above.
+    pub max_reply_bytes_per_connection: u64,
+    /// The same over every connection: above it, every new request that
+    /// wants a reply is refused.
+    pub max_reply_bytes: u64,
     /// Request bodies retained for retransmission by reliable calls, in
     /// bytes, over the whole runtime.
     pub max_retained_bytes: u64,
@@ -226,6 +240,8 @@ impl Default for ResourceLimits {
             max_inflight_requests: 16 * 1024,
             max_queued_bytes_per_connection: 16 << 20,
             max_queued_bytes: 256 << 20,
+            max_reply_bytes_per_connection: 64 << 20,
+            max_reply_bytes: 512 << 20,
             max_retained_bytes: 64 << 20,
             endpoint_queue_bytes: 16 << 20,
             max_frames_per_batch: 64,
@@ -249,6 +265,11 @@ impl ResourceLimits {
                 self.max_queued_bytes_per_connection,
             ),
             ("limits.max_queued_bytes", self.max_queued_bytes),
+            (
+                "limits.max_reply_bytes_per_connection",
+                self.max_reply_bytes_per_connection,
+            ),
+            ("limits.max_reply_bytes", self.max_reply_bytes),
             ("limits.max_retained_bytes", self.max_retained_bytes),
             ("limits.endpoint_queue_bytes", self.endpoint_queue_bytes),
         ];

@@ -603,6 +603,16 @@ impl<P: RpcProviders> Shared<P> {
                     // handler sees it.
                     Counters::bump(&self.counters.overload_refusals);
                     WireError::Overloaded
+                } else if context
+                    .outstanding
+                    .as_ref()
+                    .is_some_and(|owed| owed.over_reply_bytes(&self.config.limits))
+                {
+                    // The caller does not read its replies as fast as it
+                    // asks: more of them would only wait in memory.
+                    Counters::bump(&self.counters.overload_refusals);
+                    Counters::bump(&self.counters.reply_byte_refusals);
+                    WireError::Overloaded
                 } else if let Some(window) = request.stream_window
                     && let Err(refusal) = self.open_stream(&mut context, window)
                 {
