@@ -343,9 +343,15 @@ impl QualificationWorkload {
             let reply = async {
                 if bounded {
                     let sustained = Duration::from_millis(ctx.random().random_range(300..2000));
-                    client
-                        .get_reply_unless_failed_for(&request, sustained, 0.1)
-                        .await
+                    crate::reply_unless_failed_for(
+                        ctx,
+                        &runtimes.rpc,
+                        &client,
+                        &request,
+                        sustained,
+                        0.1,
+                    )
+                    .await
                 } else {
                     client.get_reply(&request).await
                 }

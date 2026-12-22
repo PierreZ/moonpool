@@ -61,6 +61,10 @@
 //!   corruption is its own explicit suite, never arbitrary loss on healthy
 //!   TCP. Under TLS a flipped bit is an authentication failure that ends
 //!   the session, so the tls campaign keeps them.
+//! - **Slow and frozen machines, and clocks.** [`faults`] adds, each on
+//!   some seeds only, the CPU model, one slow machine (its CPU or its
+//!   network), one process that a pause freezes for up to 10 s, and
+//!   processes whose clocks disagree.
 //! - **Process faults.** Scripted crashes (for example, right after a
 //!   handler received a request), same-address restarts and graceful
 //!   shutdowns, through each campaign's `FaultInjector`.
@@ -92,7 +96,13 @@ pub mod security;
 pub mod streams;
 pub mod tls;
 
-use moonpool_sim::{NetworkFault, NetworkFaultMask};
+use std::time::Duration;
+
+use moonpool_rpc::{ErrorReason, RpcError, RpcHandle, RpcMethod, ServiceClient};
+use moonpool_sim::{
+    Chaos, ChaosMode, GrayFailure, NetworkFault, NetworkFaultMask, Pause, SimContext, SimProviders,
+    TimeProvider, assert_always,
+};
 
 /// Record which of `moonpool-rpc`'s own buggify sites fired in a runtime, one
 /// reachable per site, from the counters it exposes for them. A site is a
@@ -136,4 +146,57 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[must_use]
 pub fn without_corruption() -> NetworkFaultMask {
     NetworkFaultMask::all().without(NetworkFault::BitFlip)
+}
+
+/// The faults every campaign runs on, beside its own script: the network
+/// and its knobs, the CPU model, one slow machine, one paused process, and
+/// clocks that disagree. Each one but the knobs is in swarm mode, so a seed
+/// runs with some of them and without the others.
+#[must_use]
+pub fn faults() -> [Chaos; 6] {
+    [
+        Chaos::Network(ChaosMode::Swarm),
+        Chaos::BuggifyKnobs,
+        Chaos::Cpu(ChaosMode::Swarm),
+        Chaos::GrayFailure {
+            config: GrayFailure::new(1),
+            mode: ChaosMode::Swarm,
+        },
+        Chaos::Pause {
+            config: Pause::new(1),
+            mode: ChaosMode::Swarm,
+        },
+        Chaos::Clocks(ChaosMode::Swarm),
+    ]
+}
+
+/// Make a reliable call bounded by sustained failure, and judge a give-up:
+/// unless the endpoint failed for good, the call gave the peer at least
+/// `sustained` on the caller's own clock.
+async fn reply_unless_failed_for<M: RpcMethod>(
+    ctx: &SimContext,
+    rpc: &RpcHandle<SimProviders>,
+    client: &ServiceClient<SimProviders, M>,
+    request: &M::Request,
+    sustained: Duration,
+    slope: f64,
+) -> Result<M::Reply, RpcError> {
+    let start = ctx.time().now();
+    let outcome = client
+        .get_reply_unless_failed_for(request, sustained, slope)
+        .await;
+    if matches!(&outcome, Err(error) if *error.reason() == ErrorReason::PeerFailed) {
+        let waited = ctx.time().now().saturating_sub(start);
+        let gone = rpc.failure_monitor().is_some_and(|monitor| {
+            monitor
+                .endpoint_state(&client.target().endpoint())
+                .is_permanent()
+        });
+        assert_always!(
+            gone || waited >= sustained,
+            "a reliable call never gives up on a peer before its time",
+            { "waited" => format!("{waited:?}"), "sustained" => format!("{sustained:?}") }
+        );
+    }
+    outcome
 }

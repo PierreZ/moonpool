@@ -47,7 +47,7 @@ mod workload;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use moonpool_sim::{Chaos, ChaosMode, SimulationBuilder};
+use moonpool_sim::SimulationBuilder;
 
 pub use faults::InterfaceFaults;
 pub use participant::Participant;
@@ -83,7 +83,7 @@ pub fn interfaces_campaign(
             ))
         })
         .fault_factory(|| Box::new(InterfaceFaults))
-        .enable_chaos([Chaos::Network(ChaosMode::Swarm), Chaos::BuggifyKnobs])
+        .enable_chaos(crate::faults())
         .network_fault_mask(crate::without_corruption())
         .chaos_duration(Duration::from_secs(8))
 }

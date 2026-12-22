@@ -283,7 +283,7 @@ impl DeliveryWorkload {
         match op {
             DeliveryOp::Single => self.single(&client, monitor).await,
             DeliveryOp::SingleTimeout => self.single_timeout(&client, ctx).await,
-            DeliveryOp::Reliable => self.reliable(&client, ctx).await,
+            DeliveryOp::Reliable => self.reliable(&client, ctx, rpc).await,
             DeliveryOp::OneWay => {
                 let job = self.job(Mode::Reply, 0);
                 let outcome = client.send(&job);
@@ -312,9 +312,15 @@ impl DeliveryWorkload {
             DeliveryOp::Late => self.late(&client, ctx).await,
             DeliveryOp::LostReliable => {
                 let job = self.job(Mode::LoseReply, 0);
-                let outcome = client
-                    .get_reply_unless_failed_for(&job, Duration::from_secs(10), 0.1)
-                    .await;
+                let outcome = crate::reply_unless_failed_for(
+                    ctx,
+                    rpc,
+                    &client,
+                    &job,
+                    Duration::from_secs(10),
+                    0.1,
+                )
+                .await;
                 judge_reply(&job, &outcome);
                 self.record(job.id, op, &outcome);
             }
@@ -324,8 +330,8 @@ impl DeliveryWorkload {
                 judge_reply(&job, &outcome);
                 self.record(job.id, op, &outcome);
             }
-            DeliveryOp::Crash => self.crash(&client, ctx).await,
-            DeliveryOp::Stale => self.stale(rpc, monitor).await,
+            DeliveryOp::Crash => self.crash(&client, ctx, rpc).await,
+            DeliveryOp::Stale => self.stale(ctx, rpc, monitor).await,
             DeliveryOp::Rediscover => {}
             DeliveryOp::Race => {
                 let delay = ctx.random().random_range(0..40);
@@ -386,12 +392,10 @@ impl DeliveryWorkload {
         self.record(job.id, DeliveryOp::SingleTimeout, &outcome);
     }
 
-    async fn reliable(&mut self, client: &Client, ctx: &SimContext) {
+    async fn reliable(&mut self, client: &Client, ctx: &SimContext, rpc: &RpcHandle<SimProviders>) {
         let job = self.job(Mode::Reply, 0);
         let sustained = Duration::from_millis(ctx.random().random_range(0..3000));
-        let outcome = client
-            .get_reply_unless_failed_for(&job, sustained, 0.1)
-            .await;
+        let outcome = crate::reply_unless_failed_for(ctx, rpc, client, &job, sustained, 0.1).await;
         if matches!(&outcome, Err(error) if *error.reason() == ErrorReason::PeerFailed) {
             assert_sometimes!(true, "rpc reliable call bounded by sustained failure");
         }
@@ -475,14 +479,14 @@ impl DeliveryWorkload {
 
     /// The server crashes after executing; a reliable call must end at the
     /// dead incarnation, never reach the new one.
-    async fn crash(&mut self, client: &Client, ctx: &SimContext) {
+    async fn crash(&mut self, client: &Client, ctx: &SimContext, rpc: &RpcHandle<SimProviders>) {
         let job = self.job(Mode::Crash, 0);
         // Bounded by sustained failure: a long enough outage ends it as
         // failed, a short one at the restarted (stale) incarnation. A crash
         // request that raced the end of the fault script is never served:
         // the caller's own deadline (a drop) bounds that case.
         let sustained = Duration::from_millis(ctx.random().random_range(0..2000));
-        let bounded = client.get_reply_unless_failed_for(&job, sustained, 0.0);
+        let bounded = crate::reply_unless_failed_for(ctx, rpc, client, &job, sustained, 0.0);
         let outcome = ctx.time().timeout(LONG, bounded).await.unwrap_or_else(|_| {
             Err(RpcError::new(
                 ErrorReason::Timeout,
@@ -512,13 +516,18 @@ impl DeliveryWorkload {
             self.dead.push(client.target().to_bytes());
         }
         self.record(job.id, DeliveryOp::Crash, &outcome);
-        self.directory_while_down(client, ctx).await;
+        self.directory_while_down(ctx, client, rpc).await;
     }
 
     /// While the crashed server may still be down, ask its well-known
     /// directory reliably, bounded by sustained failure: it either answers
     /// from the new incarnation at the same token or gives up as failed.
-    async fn directory_while_down(&mut self, client: &Client, ctx: &SimContext) {
+    async fn directory_while_down(
+        &mut self,
+        ctx: &SimContext,
+        client: &Client,
+        rpc: &RpcHandle<SimProviders>,
+    ) {
         let address = client.target().endpoint().address();
         let directory = WellKnownRef::<Directory>::new(
             BootstrapAddress::Resolved(address),
@@ -526,14 +535,16 @@ impl DeliveryWorkload {
             AccessClass::Public,
         )
         .at(address);
-        let Some(rpc) = self.rpc.clone() else {
-            return;
-        };
         let sustained = Duration::from_millis(ctx.random().random_range(0..1500));
-        let outcome = directory
-            .bind(&rpc)
-            .get_reply_unless_failed_for(&Lookup {}, sustained, 0.0)
-            .await;
+        let outcome = crate::reply_unless_failed_for(
+            ctx,
+            rpc,
+            &directory.bind(rpc),
+            &Lookup {},
+            sustained,
+            0.0,
+        )
+        .await;
         match &outcome {
             Ok(_) => assert_sometimes!(true, "rpc well-known endpoint recovered a reliable call"),
             Err(error) if *error.reason() == ErrorReason::PeerFailed => {
@@ -549,6 +560,7 @@ impl DeliveryWorkload {
     /// terminally, and once known, fail without a round trip.
     async fn stale(
         &mut self,
+        ctx: &SimContext,
         rpc: &RpcHandle<SimProviders>,
         monitor: &FailureMonitor<SimProviders>,
     ) {
@@ -564,10 +576,15 @@ impl DeliveryWorkload {
         let job = self.job(Mode::Reply, 0);
         let fast_before = rpc.stats().map_or(0, |stats| stats.calls_failed_fast);
         let known = monitor.endpoint_state(&old.endpoint()).is_permanent();
-        let outcome = old
-            .bind(rpc)
-            .get_reply_unless_failed_for(&job, Duration::from_secs(10), 0.1)
-            .await;
+        let outcome = crate::reply_unless_failed_for(
+            ctx,
+            rpc,
+            &old.bind(rpc),
+            &job,
+            Duration::from_secs(10),
+            0.1,
+        )
+        .await;
         assert_always!(
             outcome.is_err(),
             "a reference from an earlier incarnation never reaches the new one"

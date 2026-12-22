@@ -43,7 +43,7 @@
 use std::time::Duration;
 
 use moonpool_sim::{
-    Attrition, AttritionScope, Chaos, ChaosMode, SimulationBuilder, SimulationReport,
+    Attrition, AttritionScope, Chaos, ChaosMode, Outage, SimulationBuilder, SimulationReport,
 };
 use moonpool_sim_examples::journal::{
     Disk, JournalNode, JournalStrike, JournalWorkload, KeyStrike,
@@ -105,6 +105,15 @@ fn run(disk: Disk, writer: Writer, iterations: usize, canary: bool) -> Simulatio
             // Spikes the rare rates on some seeds, failed writebacks among
             // them: at the base rate one seed in thirty sees one.
             Chaos::BuggifyKnobs,
+            // One power loss longer than a reboot of the attrition, which
+            // may also land while the node shuts down.
+            Chaos::Outage {
+                config: Outage::groups([match writer {
+                    Writer::Random => "journal_node",
+                    Writer::Chain => "journal_chain_node",
+                }]),
+                mode: ChaosMode::Swarm,
+            },
         ])
         // Never a failed disk: one never answers again, so a lone node can
         // only stop. See `Disk` for the rest.

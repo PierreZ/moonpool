@@ -503,6 +503,7 @@ impl FoundationsWorkload {
         };
         let (kind, bytes) = malformed_input(ctx.random().random_range(0..4), id);
         let faults_before = ctx.observability().len(SIM_FAULT_EVENT_NAME);
+        let opened = ctx.time().now();
         let address = format!("{server}:{RPC_PORT}");
         let connect = ctx.network().connect(&address);
         let Ok(Ok(mut stream)) = ctx.time().timeout(Duration::from_secs(1), connect).await else {
@@ -539,7 +540,7 @@ impl FoundationsWorkload {
             (before, after),
             (Some((boot, earlier)), Some((later_boot, later))) if boot == later_boot && later > earlier
         );
-        let quiet = quiet_window(ctx, faults_before, ctx.my_ip(), &server);
+        let quiet = quiet_window(ctx, faults_before, opened, &server);
         if quiet && before.is_some() {
             // Nothing touched the session and the server stayed up: the
             // server must refuse the frame itself and close the session.
@@ -598,27 +599,45 @@ fn server_refusals(ctx: &SimContext, kind: &str) -> Option<(u64, u64)> {
     Some((boot, count))
 }
 
-/// Whether no simulated fault could have touched a raw session between the
-/// workload at `me` and the server at `server`: no fault event of any kind
-/// since `faults_before`, and no partition or clog that names either
-/// address in the whole run (one may still hold from before the window).
-fn quiet_window(ctx: &SimContext, faults_before: usize, me: &str, server: &str) -> bool {
+/// Whether no simulated fault could have touched a raw session that the
+/// workload `opened` to the server at `server`: no fault event of any kind
+/// since `faults_before`, and none from before that may still hold. A
+/// partition or a clog that names either address counts for the whole run, a
+/// pause of the server until its end, and a slow server until it is healthy
+/// again.
+fn quiet_window(ctx: &SimContext, faults_before: usize, opened: Duration, server: &str) -> bool {
     let faults = ctx.observability().snapshot(SIM_FAULT_EVENT_NAME);
     if faults.len() > faults_before {
         return false;
     }
-    faults.iter().all(|fault| {
-        let lasting = matches!(
-            fault.str("kind"),
-            Some(kind) if kind.contains("partition") || kind.contains("clog")
-        );
+    let mut slow = false;
+    for fault in &faults {
         let names = |ip: &str| {
             ["ip", "from", "to"]
                 .iter()
                 .any(|key| fault.str(key) == Some(ip))
         };
-        !(lasting && (names(me) || names(server)))
-    })
+        match fault.str("kind") {
+            Some(kind) if kind.contains("partition") || kind.contains("clog") => {
+                if names(ctx.my_ip()) || names(server) {
+                    return false;
+                }
+            }
+            Some("process_pause") if names(server) => {
+                let end = fault.time_ms + fault.u64("duration_ms").unwrap_or(0);
+                if Duration::from_millis(end + 1) >= opened {
+                    return false;
+                }
+            }
+            Some("slowness_changed") if names(server) => {
+                slow = ["cpu", "network"]
+                    .iter()
+                    .any(|key| fault.u64(key).is_some_and(|factor| factor > 1));
+            }
+            _ => {}
+        }
+    }
+    !slow
 }
 
 /// One malformed opening for a raw session.

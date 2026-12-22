@@ -51,7 +51,7 @@
 //! ([`ResourceProbe::is_at_baseline`](moonpool_rpc::ResourceProbe::is_at_baseline)),
 //! and the end of the run checks them all.
 //!
-//! **Faults.** Swarm network chaos without bit flips (corruption is its own
+//! **Faults.** The shared faults ([`crate::faults`]) without bit flips (corruption is its own
 //! campaign: [`crate::without_corruption`]) and knob spikes, plus a script
 //! ([`QualificationFaults`]) of crashes, in-place and graceful reboots,
 //! cuts, UTC steps and losses, key rotations; the reboot-storm variant
@@ -81,8 +81,7 @@ use std::time::Duration;
 
 use moonpool_rpc::RpcConfig;
 use moonpool_sim::{
-    Chaos, ChaosMode, Invariant, SimulationBuilder, TraceQuery, WorkloadCount, assert_always,
-    assert_reachable,
+    Invariant, SimulationBuilder, TraceQuery, WorkloadCount, assert_always, assert_reachable,
 };
 
 pub use faults::QualificationFaults;
@@ -294,7 +293,7 @@ pub fn qualification_campaign(
             seen: Cell::default(),
             sink: trace,
         })
-        .enable_chaos([Chaos::Network(ChaosMode::Swarm), Chaos::BuggifyKnobs])
+        .enable_chaos(crate::faults())
         .network_fault_mask(crate::without_corruption())
         .chaos_duration(CHAOS)
 }
