@@ -2897,6 +2897,35 @@ fn a_full_disk_never_locks_the_journal() {
     }
 }
 
+/// A creation that the full disk stops leaves no journal, or an empty one
+/// that opens while the disk is still full.
+#[test]
+fn a_creation_on_a_full_disk_leaves_a_journal_that_opens() {
+    runtime().block_on(async {
+        let (mut stopped, mut opened) = (0, 0);
+        for blocks in 0..40 {
+            for crash in [false, true] {
+                let mut sim = sim(blocks);
+                sim.set_disk_capacity(ip(), Some(DiskCapacity::new(blocks * 4096)));
+                let created = run(&mut sim, move |provider| async move {
+                    Journal::<_>::create(provider, DIR, JOURNAL, config(), b"born").await
+                })
+                .await;
+                stopped += u64::from(created.is_err());
+                drop(created);
+                if crash {
+                    sim.simulate_crash_for_process(ip(), true);
+                }
+                let found = reopen_raw(&mut sim)
+                    .await
+                    .unwrap_or_else(|error| panic!("{blocks} blocks, crash {crash}: {error}"));
+                opened += u64::from(found.is_some());
+            }
+        }
+        assert!(stopped > 0 && opened > 0, "{stopped} {opened}");
+    });
+}
+
 /// A crash after a batch's entries are durable leaves the open to write its
 /// hints. Their blocks are on the disk before the entries, so the open needs
 /// no room for them, however many they are.

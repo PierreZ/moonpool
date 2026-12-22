@@ -753,7 +753,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     ///
     /// # Errors
     /// [`OpenError::AlreadyExists`] if `dir` holds a meta file or a file
-    /// pair; any I/O error.
+    /// pair; any I/O error. After an I/O error [`open`](Self::open) finds
+    /// either no journal or an empty one, also while the disk is full.
     pub async fn create(
         provider: P,
         dir: &str,
@@ -793,6 +794,10 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             first_file: 1,
             bytes: meta.to_vec(),
         };
+        // The reserve goes first: once the metainfo is there, an open starts
+        // the first pair when this call does not get that far, and it must
+        // find the space for it.
+        reserve::fill(&provider, dir).await?;
         let meta_file = MetaFile::create(&provider, dir, &first, config.declares_unnamed()).await?;
         let header = FileHeader {
             journal: id,
@@ -819,7 +824,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             last_batch: 0,
             keydir: Keydir::default(),
             poisoned: false,
-            reserved: false,
+            reserved: true,
             scrub_at: None,
             merge_at: None,
             stale: None,
