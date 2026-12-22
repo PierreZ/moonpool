@@ -484,6 +484,19 @@ async fn an_impostor_claiming_a_peer_address_gets_nothing() {
         "nothing (and no token) reached the impostor: {m_stats:?}"
     );
     assert_eq!(b.stats().expect("running").adopted_connections, 0);
+
+    // C has a certificate but no TLS client, so it cannot dial A. It must
+    // not use the impostor's session in place of its own dial.
+    let (chain, key) = authority.leaf();
+    let c_tls = Tls::server(TlsServer::new(chain, key, clock(JUNE_2030)).expect("server"));
+    let (c, c_driver) = listen(c_tls, RpcConfig::default()).await;
+    let (c_service, c_stream) = c.register::<Echo>(AccessClass::Public).expect("reg");
+    let c_handler = serve(c_stream, &Arc::new(AtomicU32::new(0)));
+    assert!(call(&m, &c_service).await.is_ok(), "M reached C over TLS");
+    assert!(connect_failed(&call(&c, &a_service).await));
+    assert_eq!(c.stats().expect("running").adopted_connections, 0);
+    c_driver.abort();
+    c_handler.abort();
     for driver in [a_driver, b_driver, m_driver] {
         driver.abort();
     }

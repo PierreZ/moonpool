@@ -7,8 +7,8 @@ use std::sync::{Arc, Weak};
 
 use crate::RpcProviders;
 
-use super::calls::{RequestKind, overloaded, request_frame};
-use super::connection::{Connection, QueueRefusal};
+use super::calls::{NewCall, RequestKind, overloaded, request_frame};
+use super::connection::Connection;
 use super::{
     Admission, Completion, Origin, PendingCall, Shared, StreamCompletion, permanent_failure,
 };
@@ -16,7 +16,7 @@ use crate::call::client::CallGuard;
 use crate::call::reply::{LocalSink, Outstanding, ReplyContext, ReplyRoute};
 use crate::codec::CodecId;
 use crate::endpoint::Endpoint;
-use crate::error::{CallIdentity, ErrorReason, RpcError};
+use crate::error::{CallIdentity, RpcError};
 use crate::protocol::{
     HEADER_LEN, REQUEST_FLAG_STREAM, WireError, stream_item_frame_len, stream_request_envelope_len,
 };
@@ -42,15 +42,12 @@ impl<P: RpcProviders> Shared<P> {
     ) -> Result<StartedStream, RpcError> {
         let (_, metadata) = self.call_credentials(credentials, endpoint)?;
         let local = self.address == Some(endpoint.address());
-        let mut state = self.lock();
-        self.precheck(
-            &state,
+        let new = NewCall {
             endpoint,
-            stream_request_envelope_len(body.len()) + metadata.len(),
-        )?;
-        if state.pending.len() >= self.config.max_pending_calls {
-            return Err(overloaded());
-        }
+            envelope_len: stream_request_envelope_len(body.len()) + metadata.len(),
+            retained_len: None,
+        };
+        let (mut state, call_id) = self.open_call(&new)?;
         // The window is memory this runtime promises to hold: reserve it
         // from the buffer budget (released when the consumer is dropped).
         let before = self
@@ -64,9 +61,7 @@ impl<P: RpcProviders> Shared<P> {
             Counters::bump(&self.counters.overload_refusals);
             return Err(overloaded());
         }
-        let call_id = state.next_call_id;
         let consumer = ConsumerCore::new(call_id, window, &self.counters);
-        state.next_call_id = call_id.checked_add(1).ok_or_else(overloaded)?;
         let completion = || Completion::Stream(StreamCompletion(Arc::clone(&consumer)));
 
         if local {
@@ -107,6 +102,7 @@ impl<P: RpcProviders> Shared<P> {
             return Ok((consumer, guard));
         }
 
+        drop(state);
         let frame = request_frame(
             call_id,
             endpoint,
@@ -119,28 +115,16 @@ impl<P: RpcProviders> Shared<P> {
             body,
             self.config.max_frame_bytes,
         )?;
-        let connection = self.peer_connection(&mut state, endpoint.address())?;
-        match connection.push_request(frame, Some(call_id), self.now()) {
-            Ok(()) => {}
-            Err(QueueRefusal::Full) => return Err(overloaded()),
-            Err(QueueRefusal::Closed) => {
-                return Err(RpcError::not_admitted(ErrorReason::Disconnected));
-            }
-        }
-        state.pending.insert(
-            call_id,
-            PendingCall {
-                origin: Origin::Connection(connection.id()),
-                endpoint: *endpoint,
-                identity,
-                transmitted: false,
-                earlier_transmitted: false,
-                retained: None,
-                credentials: None,
-                completion: completion(),
-            },
-        );
-        drop(state);
+        self.queue_call(&new, call_id, frame, |origin| PendingCall {
+            origin,
+            endpoint: *endpoint,
+            identity,
+            transmitted: false,
+            earlier_transmitted: false,
+            retained: None,
+            credentials: None,
+            completion: completion(),
+        })?;
         let guard = self.call_guard(call_id);
         Counters::bump(&self.counters.streams_opened);
         Ok((consumer, guard))

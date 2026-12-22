@@ -391,6 +391,8 @@ fn definitions(service: &Service, names: &Names, methods: &[Method]) -> TokenStr
         }
     });
     let ids = methods.iter().map(|method| &method.id);
+    let zero_message =
+        format!("service {name} has interface id 0, which means \"no interface\" on the wire");
     let duplicate_message = format!("duplicate method id in service {name}");
     quote! {
         #(#attrs)*
@@ -409,8 +411,11 @@ fn definitions(service: &Service, names: &Names, methods: &[Method]) -> TokenStr
 
         #(#markers)*
 
-        // Method ids given as constants are checked here, at compile time.
+        // Ids given as constants are checked here, at compile time.
         const _: () = {
+            if <#interface as #rpc::RpcInterface>::INTERFACE.get() == 0 {
+                ::core::panic!(#zero_message);
+            }
             let ids: [::core::primitive::u32; #count] = [#(#ids),*];
             let mut first = 0;
             while first < #count {

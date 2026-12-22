@@ -1,11 +1,12 @@
 //! Starting, completing, abandoning and retransmitting calls.
 
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, MutexGuard, Weak};
 
 use crate::RpcProviders;
 use futures::channel::oneshot;
 
-use super::connection::{CloseReason, Connection, QueueRefusal, Transmit};
+use super::connection::{CloseReason, Connection, QueueRefusal, Transmit, over_budget};
+use super::peer::Peer;
 use super::{
     Admission, Completion, Delivery, Origin, PendingCall, ReplyBytes, Shared, State,
     permanent_failure, permanent_reason,
@@ -29,6 +30,15 @@ pub(super) type Source = Option<Arc<dyn CredentialSource>>;
 
 /// A started call: its single completion and the guard that releases it.
 pub(crate) type Started = (oneshot::Receiver<Result<ReplyBytes, RpcError>>, CallGuard);
+
+/// What the checks of a new call read (see [`Shared::open_call`]).
+pub(super) struct NewCall<'a> {
+    pub(super) endpoint: &'a Endpoint,
+    /// The size of its request, without the frame header.
+    pub(super) envelope_len: usize,
+    /// The body bytes a reliable call retains.
+    pub(super) retained_len: Option<usize>,
+}
 
 /// The flags and stream window of one request frame.
 #[derive(Debug, Clone, Copy)]
@@ -100,6 +110,14 @@ pub(super) fn credential_section(
 
 pub(super) fn overloaded() -> RpcError {
     RpcError::not_admitted(ErrorReason::Overloaded)
+}
+
+/// The outcome of a request that its connection did not queue.
+fn queue_refused(refusal: QueueRefusal) -> RpcError {
+    match refusal {
+        QueueRefusal::Full => overloaded(),
+        QueueRefusal::Closed => RpcError::not_admitted(ErrorReason::Disconnected),
+    }
 }
 
 impl<P: RpcProviders> Shared<P> {
@@ -178,14 +196,60 @@ impl<P: RpcProviders> Shared<P> {
         Ok((source, section))
     }
 
-    /// Refuse a reliable call whose body would exceed the retained-bytes
-    /// budget.
-    fn check_retention(&self, state: &State, body_len: usize) -> Result<(), RpcError> {
-        let retained = state.pending.retained_bytes();
-        if retained.saturating_add(body_len as u64) > self.config.limits.max_retained_bytes {
+    /// Whether a new call may start now: [`Self::precheck`], then the
+    /// pending-call bound and, for a reliable call, the retained-bytes
+    /// budget (which admits one body of any size while it holds nothing).
+    fn check_call(&self, state: &State, new: &NewCall<'_>) -> Result<(), RpcError> {
+        self.precheck(state, new.endpoint, new.envelope_len)?;
+        if state.pending.len() >= self.config.max_pending_calls {
+            return Err(overloaded());
+        }
+        if let Some(len) = new.retained_len
+            && over_budget(
+                state.pending.retained_bytes(),
+                len as u64,
+                self.config.limits.max_retained_bytes,
+            )
+        {
             Counters::bump(&self.counters.overload_refusals);
             return Err(overloaded());
         }
+        Ok(())
+    }
+
+    /// Check a new call and take its id. The state stays locked, for a local
+    /// call to become pending at once.
+    pub(super) fn open_call(
+        &self,
+        new: &NewCall<'_>,
+    ) -> Result<(MutexGuard<'_, State>, u64), RpcError> {
+        let mut state = self.lock();
+        self.check_call(&state, new)?;
+        let call_id = state.next_call_id;
+        state.next_call_id = call_id.checked_add(1).ok_or_else(overloaded)?;
+        Ok((state, call_id))
+    }
+
+    /// Queue `frame`, the request of `call_id`, to its server and make the
+    /// call pending. The frame was built with the state unlocked (a large
+    /// body takes long to encode and checksum), so everything is checked
+    /// again.
+    pub(super) fn queue_call(
+        &self,
+        new: &NewCall<'_>,
+        call_id: u64,
+        frame: Vec<u8>,
+        call: impl FnOnce(Origin) -> PendingCall,
+    ) -> Result<(), RpcError> {
+        let mut state = self.lock();
+        self.check_call(&state, new)?;
+        let connection = self.peer_connection(&mut state, new.endpoint.address())?;
+        connection
+            .push_request(frame, Some(call_id), self.now())
+            .map_err(queue_refused)?;
+        state
+            .pending
+            .insert(call_id, call(Origin::Connection(connection.id())));
         Ok(())
     }
 
@@ -201,20 +265,12 @@ impl<P: RpcProviders> Shared<P> {
         let (credentials, metadata) = self.call_credentials(credentials, endpoint)?;
         let local = self.address == Some(endpoint.address());
         let (sender, receiver) = oneshot::channel();
-        let mut state = self.lock();
-        self.precheck(
-            &state,
+        let new = NewCall {
             endpoint,
-            request_envelope_len(body.len()) + metadata.len(),
-        )?;
-        if state.pending.len() >= self.config.max_pending_calls {
-            return Err(overloaded());
-        }
-        if delivery == Delivery::Reliable {
-            self.check_retention(&state, body.len())?;
-        }
-        let call_id = state.next_call_id;
-        state.next_call_id = call_id.checked_add(1).ok_or_else(overloaded)?;
+            envelope_len: request_envelope_len(body.len()) + metadata.len(),
+            retained_len: (delivery == Delivery::Reliable).then_some(body.len()),
+        };
+        let (mut state, call_id) = self.open_call(&new)?;
         // The call's guard is created only once the call is registered and
         // the state lock released: a guard dropped by an early error return
         // would abandon the call by locking the state it is still holding.
@@ -263,6 +319,7 @@ impl<P: RpcProviders> Shared<P> {
             return Ok((receiver, guard));
         }
 
+        drop(state);
         let retained = (delivery == Delivery::Reliable).then(|| body.clone());
         let frame = request_frame(
             call_id,
@@ -273,28 +330,16 @@ impl<P: RpcProviders> Shared<P> {
             body,
             self.config.max_frame_bytes,
         )?;
-        let connection = self.peer_connection(&mut state, endpoint.address())?;
-        match connection.push_request(frame, Some(call_id), self.now()) {
-            Ok(()) => {}
-            Err(QueueRefusal::Full) => return Err(overloaded()),
-            Err(QueueRefusal::Closed) => {
-                return Err(RpcError::not_admitted(ErrorReason::Disconnected));
-            }
-        }
-        state.pending.insert(
-            call_id,
-            PendingCall {
-                origin: Origin::Connection(connection.id()),
-                endpoint: *endpoint,
-                identity,
-                transmitted: false,
-                earlier_transmitted: false,
-                retained,
-                credentials: credentials.filter(|_| delivery == Delivery::Reliable),
-                completion: Completion::Reply(sender),
-            },
-        );
-        drop(state);
+        self.queue_call(&new, call_id, frame, |origin| PendingCall {
+            origin,
+            endpoint: *endpoint,
+            identity,
+            transmitted: false,
+            earlier_transmitted: false,
+            retained,
+            credentials: credentials.filter(|_| delivery == Delivery::Reliable),
+            completion: Completion::Reply(sender),
+        })?;
         let guard = self.call_guard(call_id);
         Counters::bump(&self.counters.calls_started);
         if delivery == Delivery::Reliable {
@@ -321,14 +366,9 @@ impl<P: RpcProviders> Shared<P> {
     ) -> Result<(), RpcError> {
         let (_, metadata) = self.call_credentials(credentials, endpoint)?;
         let local = self.address == Some(endpoint.address());
-        let mut state = self.lock();
-        self.precheck(
-            &state,
-            endpoint,
-            request_envelope_len(body.len()) + metadata.len(),
-        )?;
+        let envelope_len = request_envelope_len(body.len()) + metadata.len();
+        self.precheck(&self.lock(), endpoint, envelope_len)?;
         if local {
-            drop(state);
             Counters::bump(&self.counters.one_way_sent);
             let context = self.context(ReplyRoute::Discard, None, None);
             self.admit(
@@ -354,17 +394,15 @@ impl<P: RpcProviders> Shared<P> {
             body,
             self.config.max_frame_bytes,
         )?;
-        let connection = self.peer_connection(&mut state, endpoint.address())?;
-        let queued = connection.push_request(frame, None, self.now());
+        // Built with the state unlocked, so checked again.
+        let mut state = self.lock();
+        self.precheck(&state, endpoint, envelope_len)?;
+        self.peer_connection(&mut state, endpoint.address())?
+            .push_request(frame, None, self.now())
+            .map_err(queue_refused)?;
         drop(state);
-        match queued {
-            Ok(()) => {
-                Counters::bump(&self.counters.one_way_sent);
-                Ok(())
-            }
-            Err(QueueRefusal::Full) => Err(overloaded()),
-            Err(QueueRefusal::Closed) => Err(RpcError::not_admitted(ErrorReason::Disconnected)),
-        }
+        Counters::bump(&self.counters.one_way_sent);
+        Ok(())
     }
 
     /// Decide whether a request frame may leave on `connection`: it must fit
@@ -576,7 +614,14 @@ impl<P: RpcProviders> Shared<P> {
             && established
             && carried.is_empty()
             && address.is_none_or(|address| state.monitor.references(address) == 0);
-        let failure = reason.is_failure() && !clean_close;
+        // A connection that ends after another one took its place says
+        // nothing about the peer, which answers on the selected one. (This
+        // one is closed by now, so it is never the live one.)
+        let superseded = address
+            .and_then(|address| state.peers.get(&address))
+            .and_then(Peer::live)
+            .is_some_and(|selected| selected.is_established());
+        let failure = reason.is_failure() && !clean_close && !superseded;
         let mut notify = false;
         if let Some(address) = address {
             if let Some(peer) = state.peers.get_mut(&address)
@@ -588,8 +633,8 @@ impl<P: RpcProviders> Shared<P> {
                 peer.current = None;
                 peer.session_ended(now, &self.config.peer);
             }
-            // Every end of a selected connection is a disconnect event; only
-            // failures extend the address's failure run.
+            // Every end of a connection to the peer is a disconnect event;
+            // only failures extend the address's failure run.
             state.monitor.disconnected(address, failure, now);
             notify = true;
         }
@@ -913,5 +958,69 @@ impl<P: RpcProviders> CallOwner for Shared<P> {
 impl<P: RpcProviders> LocalSink for Shared<P> {
     fn complete_local(&self, call_id: u64, outcome: WireOutcome) {
         self.complete(Origin::Local, call_id, outcome);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    use futures::channel::mpsc;
+    use moonpool_core::TokioProviders;
+
+    use super::super::connection::{Direction, PeerHello};
+    use super::{CloseReason, Shared};
+    use crate::config::{PeerPolicy, RpcConfig};
+    use crate::endpoint::Incarnation;
+    use crate::failure::AddressState;
+
+    /// The session that this side's dial was replaced by works: the late
+    /// ping timeout of the replaced connection says nothing about the peer. The
+    /// same end of the selected connection is a failure.
+    #[test]
+    fn only_the_selected_connection_fails_its_peer() {
+        let config = RpcConfig {
+            peer: PeerPolicy {
+                failure_detection_delay: Duration::ZERO,
+                ..PeerPolicy::default()
+            },
+            ..RpcConfig::default()
+        };
+        let (commands, _driver) = mpsc::unbounded();
+        let shared = Shared::new(TokioProviders::new(), config, None, commands, false);
+        let peer: SocketAddr = "127.0.0.1:4500".parse().expect("address");
+        let mut state = shared.lock();
+        let replaced = shared
+            .peer_connection(&mut state, peer)
+            .expect("a first dial");
+        let adopted = shared.new_connection(&mut state, peer.to_string(), Direction::Inbound);
+        // The replaced connection still owes a reply, so it drains.
+        shared.adopt(&mut state, peer, &adopted, None, Duration::ZERO);
+        adopted.establish(
+            PeerHello {
+                version: 1,
+                incarnation: Incarnation::from_raw(1),
+                max_frame_bytes: 1 << 20,
+            },
+            Duration::ZERO,
+        );
+        drop(state);
+
+        shared.close_connection(&replaced, CloseReason::PingTimeout);
+        let state = shared.lock();
+        assert_eq!(state.monitor.disconnects(peer), 1, "still a disconnect");
+        assert_eq!(
+            state.monitor.address_state(peer),
+            AddressState::Available,
+            "the peer answers on the selected connection"
+        );
+        drop(state);
+
+        shared.close_connection(&adopted, CloseReason::PingTimeout);
+        assert_eq!(
+            shared.lock().monitor.address_state(peer),
+            AddressState::Failed
+        );
     }
 }

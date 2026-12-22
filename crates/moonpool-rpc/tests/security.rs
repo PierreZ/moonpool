@@ -6,6 +6,7 @@
 
 #![cfg(feature = "prost")]
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -548,16 +549,17 @@ async fn stream_requests_are_checked_before_a_producer_exists() {
     handler.abort();
 }
 
-/// A writer the redaction test captures traces into.
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
+thread_local! {
+    /// The traces of the test that runs on this thread.
+    static CAPTURED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Writes the traces of each thread to its own [`CAPTURED`].
+struct Captured;
 
 impl std::io::Write for Captured {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .expect("Mutex poisoned: prior task panicked")
-            .extend_from_slice(bytes);
+        CAPTURED.with_borrow_mut(|captured| captured.extend_from_slice(bytes));
         Ok(bytes.len())
     }
 
@@ -566,26 +568,27 @@ impl std::io::Write for Captured {
     }
 }
 
-impl Captured {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().expect("Mutex poisoned: prior task panicked"))
-            .into_owned()
-    }
+/// Capture the traces of every thread of this test process.
+///
+/// The subscriber is the process default, not one of this thread only:
+/// tracing decides once per process if anyone listens to a callsite, and
+/// asks the thread that reaches it first. A parallel test without a
+/// subscriber would turn the callsite off for the test that captures.
+fn capture_traces() {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(|| Captured)
+        .init();
+    // Callsites that other tests reached before the line above.
+    tracing::callsite::rebuild_interest_cache();
 }
 
 /// Denials are audited with the endpoint, peer and reason, never the
 /// credential; metrics have a fixed label set whatever the traffic.
 #[tokio::test(flavor = "current_thread")]
 async fn denials_are_audited_and_credentials_never_leak() {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-
+    capture_traces();
     let forged = "forged-Zm9vYmFy-secret-material";
     let security = SecurityConfig::enforced(Tokens).accept_credentials_over_plaintext();
     let (server, server_driver) = server(security).await;
@@ -605,7 +608,7 @@ async fn denials_are_audited_and_credentials_never_leak() {
         assert_eq!(denied(&call(&remote, &private, Some(SECRET)).await), None);
         clients.push((remote, driver));
     }
-    let logs = captured.text();
+    let logs = CAPTURED.with_borrow(|captured| String::from_utf8_lossy(captured).into_owned());
     assert!(logs.contains("rpc_request_denied"), "audited: {logs}");
     assert!(logs.contains("bad_signature"));
     assert!(

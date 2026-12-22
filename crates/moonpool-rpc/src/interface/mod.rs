@@ -102,7 +102,22 @@ impl std::fmt::Display for InterfaceId {
 /// }
 /// ```
 pub trait RpcInterface: Send + Sync + 'static {
-    /// The stable identity of the interface.
+    /// The stable identity of the interface. Not 0, which is the wire's
+    /// "no interface" value: a group of such an interface does not compile.
+    ///
+    /// ```compile_fail
+    /// # use moonpool_rpc::*;
+    /// # struct Zero;
+    /// # impl RpcInterface for Zero {
+    /// const INTERFACE: InterfaceId = InterfaceId::new(0);
+    /// #     const VERSION: SchemaVersion = SchemaVersion::new(1);
+    /// #     const NAME: &'static str = "zero";
+    /// # }
+    /// # let (_driver, rpc) =
+    /// #     RpcDriver::client_only(moonpool_core::TokioProviders::new(), RpcConfig::default())
+    /// #         .expect("valid");
+    /// let _ = rpc.register_group::<Zero>(AccessClass::Public);
+    /// ```
     const INTERFACE: InterfaceId;
     /// The version of the interface as a whole; a reference to another
     /// version is refused by [`InterfaceRef::check`]. Evolve methods

@@ -690,8 +690,10 @@ where
 {
     type Stream = futures_rustls::client::TlsStream<S>;
 
+    /// Always: without a client configuration this runtime cannot dial at
+    /// all, and a peer that dials it must not stand in for that dial.
     fn authenticates_server(&self) -> bool {
-        self.client.is_some()
+        true
     }
 
     async fn connect(&self, stream: S, peer: &str) -> io::Result<(Self::Stream, PeerContext)> {

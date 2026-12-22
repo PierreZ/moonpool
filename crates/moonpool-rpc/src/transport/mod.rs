@@ -292,22 +292,13 @@ pub(crate) struct Shared<P: RpcProviders> {
     /// How accepted sessions may be shared: the configured mode, or
     /// `Disabled` when the session upgrade authenticates servers.
     inbound_sharing: crate::config::InboundSharing,
-    /// [`RUNNING`], [`DRAINING`] or [`TERMINATED`] (graceful shutdown).
-    lifecycle: std::sync::atomic::AtomicU8,
-    /// The graceful shutdown's outcome, once it finished: every other
-    /// caller of `shutdown` gets this one.
-    shutdown_report: Mutex<Option<ShutdownReport>>,
+    /// A graceful shutdown began: nothing new is admitted, started, dialed
+    /// or accepted; admitted work may finish.
+    closing: std::sync::atomic::AtomicBool,
+    /// How far the graceful shutdown got.
+    shutdown: Mutex<shutdown::Progress>,
     this: Weak<Shared<P>>,
 }
-
-/// The runtime admits and starts work.
-const RUNNING: u8 = 0;
-/// A graceful shutdown began: nothing new is admitted, started, dialed or
-/// accepted; admitted work may finish.
-const DRAINING: u8 = 1;
-/// The drain ended: every remaining call was failed and every connection
-/// closed.
-const TERMINATED: u8 = 2;
 
 impl<P: RpcProviders> Drop for Shared<P> {
     fn drop(&mut self) {
@@ -365,8 +356,8 @@ impl<P: RpcProviders> Shared<P> {
             watch: Arc::new(Watch::default()),
             alive: Arc::new(()),
             inbound_sharing,
-            lifecycle: std::sync::atomic::AtomicU8::new(RUNNING),
-            shutdown_report: Mutex::new(None),
+            closing: std::sync::atomic::AtomicBool::new(false),
+            shutdown: Mutex::new(shutdown::Progress::Running),
             this: this.clone(),
         })
     }
@@ -417,7 +408,7 @@ impl<P: RpcProviders> Shared<P> {
 
     /// Whether a graceful shutdown began: nothing new may start.
     pub(crate) fn is_closing(&self) -> bool {
-        self.lifecycle.load(std::sync::atomic::Ordering::Acquire) != RUNNING
+        self.closing.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The refusal of new work once a graceful shutdown began.
@@ -490,6 +481,12 @@ impl<P: RpcProviders> Shared<P> {
         &self,
         access: AccessClass,
     ) -> Result<ServiceGroup<I>, RpcError> {
+        const {
+            assert!(
+                I::INTERFACE.get() != 0,
+                "interface id 0 is the wire's \"no interface\" value"
+            );
+        }
         self.refuse_if_closing()?;
         let address = self
             .address

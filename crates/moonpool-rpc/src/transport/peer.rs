@@ -20,7 +20,12 @@ use crate::config::PeerPolicy;
 pub(crate) fn jittered(duration: Duration, jitter_percent: u32, draw: f64) -> Duration {
     let spread = f64::from(jitter_percent.min(99)) / 100.0;
     let factor = 1.0 - spread + 2.0 * spread * draw.clamp(0.0, 1.0);
-    duration.mul_f64(factor)
+    scaled(duration, factor)
+}
+
+/// `duration` times `factor` (not negative), at most [`Duration::MAX`].
+pub(crate) fn scaled(duration: Duration, factor: f64) -> Duration {
+    Duration::try_from_secs_f64(duration.as_secs_f64() * factor).unwrap_or(Duration::MAX)
 }
 
 /// See the module docs.
@@ -70,10 +75,11 @@ impl Peer {
     /// happening then. `draw` is a uniform jitter draw.
     pub(crate) fn next_dial(&mut self, now: Duration, policy: &PeerPolicy, draw: f64) -> Duration {
         let wait = self.last_connect.map_or(Duration::ZERO, |last| {
-            (last + self.reconnect_delay).saturating_sub(now)
+            last.saturating_add(self.reconnect_delay)
+                .saturating_sub(now)
         });
         let wait = jittered(wait, policy.jitter_percent, draw);
-        self.last_connect = Some(now + wait);
+        self.last_connect = Some(now.saturating_add(wait));
         self.unestablished_since.get_or_insert(now);
         wait
     }
@@ -105,9 +111,8 @@ impl Peer {
         self.reconnect_delay = if stable {
             policy.initial_reconnect_delay
         } else {
-            let grown = self
-                .reconnect_delay
-                .mul_f64(f64::from(policy.reconnect_growth_percent) / 100.0);
+            let growth = f64::from(policy.reconnect_growth_percent) / 100.0;
+            let grown = scaled(self.reconnect_delay, growth);
             grown.min(policy.max_reconnect_delay)
         };
     }
@@ -186,6 +191,23 @@ mod tests {
         assert!(peer.dialing_stalled(second, second));
         peer.established();
         assert!(!peer.dialing_stalled(Duration::from_secs(5), second));
+    }
+
+    #[test]
+    fn the_longest_delays_saturate() {
+        let policy = PeerPolicy {
+            initial_reconnect_delay: Duration::MAX,
+            max_reconnect_delay: Duration::MAX,
+            jitter_percent: 50,
+            ..policy()
+        };
+        let mut peer = Peer::new(&policy);
+        let second = Duration::from_secs(1);
+        assert_eq!(peer.next_dial(second, &policy, 1.0), Duration::ZERO);
+        peer.session_ended(second, &policy);
+        assert_eq!(peer.delay(), Duration::MAX);
+        assert_eq!(peer.next_dial(2 * second, &policy, 1.0), Duration::MAX);
+        assert_eq!(peer.next_dial(3 * second, &policy, 1.0), Duration::MAX);
     }
 
     #[test]

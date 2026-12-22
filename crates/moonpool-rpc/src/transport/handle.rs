@@ -203,6 +203,10 @@ impl<P: RpcProviders> RpcHandle<P> {
     /// 4. Waits (at most [`RpcConfig::handshake_timeout`](crate::RpcConfig::handshake_timeout))
     ///    for every connection's driver to finish.
     ///
+    /// The first call sets the deadline. Later calls (their `grace` is not
+    /// used) report the same outcome, and finish the shutdown when the first
+    /// future was dropped. Nothing moves while no caller polls.
+    ///
     /// The driver must keep being polled meanwhile (poll this future next to
     /// [`RpcDriver::run`](crate::RpcDriver::run)); drop the driver once it
     /// resolves. Dropping the driver instead is the abrupt shutdown: it

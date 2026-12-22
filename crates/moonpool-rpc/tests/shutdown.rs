@@ -383,6 +383,40 @@ async fn concurrent_shutdowns_share_one_termination() {
     server_driver.abort();
 }
 
+/// The caller of the first shutdown gives up on it (its future is dropped):
+/// the next caller finishes the shutdown, at the first deadline, instead of
+/// waiting for an outcome that nobody produces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abandoned_shutdown_is_finished_by_the_next_caller() {
+    let (server, server_driver) = server(trusted()).await;
+    let (service, mut stream) = server.register::<Slow>(AccessClass::Private).expect("reg");
+    let local = service.bind(&server);
+    let owed = tokio::spawn(async move { local.try_get_reply_within(&text("hi"), CALL).await });
+    let held = stream.recv().await.expect("admitted");
+    let abandoned = tokio::time::timeout(
+        Duration::from_millis(50),
+        server.shutdown(Duration::from_millis(400)),
+    )
+    .await;
+    assert!(abandoned.is_err(), "the reply is still owed");
+    let started = std::time::Instant::now();
+    let report = tokio::time::timeout(CALL, server.shutdown(Duration::ZERO))
+        .await
+        .expect("the second caller finishes the shutdown");
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "the first deadline still governs"
+    );
+    assert!(!report.drained, "{report:?}");
+    assert_eq!(report.calls_ended, 1, "{report:?}");
+    assert!(report.closed_cleanly, "{report:?}");
+    let error = owed.await.expect("join").expect_err("ended");
+    assert_eq!(error.reason(), &ErrorReason::Shutdown);
+    assert_eq!(server.shutdown(Duration::ZERO).await, report, "one outcome");
+    drop(held);
+    server_driver.abort();
+}
+
 /// Streams: a stream that finishes within the grace drains; one still
 /// producing at the deadline ends on both sides, after every item that
 /// arrived.

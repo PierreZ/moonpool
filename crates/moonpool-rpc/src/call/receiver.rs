@@ -14,6 +14,7 @@ use crate::endpoint::EndpointToken;
 use crate::error::ErrorReason;
 use crate::interface::ServiceRef;
 use crate::protocol::{MethodId, RpcMethod, SchemaVersion, WireError};
+use crate::transport::connection::over_budget;
 
 /// Why a mailbox refused an item.
 enum MailboxRefusal {
@@ -64,8 +65,7 @@ impl<T> Mailbox<T> {
         }
         // The byte budget always admits one request into an empty queue:
         // a request larger than the budget is slow, never refused forever.
-        if state.items.len() >= self.capacity
-            || (!state.items.is_empty() && state.bytes.saturating_add(bytes) > self.byte_capacity)
+        if state.items.len() >= self.capacity || over_budget(state.bytes, bytes, self.byte_capacity)
         {
             return Err((item, MailboxRefusal::Full));
         }

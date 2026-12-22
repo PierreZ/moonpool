@@ -160,4 +160,6 @@ A few fields to watch:
   simulation campaigns take their last report this way.
 
 `ShutdownReport` says whether a graceful shutdown drained, how many calls it
-ended and how many replies it abandoned at the deadline.
+ended and how many replies it abandoned at the deadline. The shutdown belongs
+to the runtime, not to the future that began it: when that future is dropped,
+the next call of `shutdown` finishes it, at the first deadline.

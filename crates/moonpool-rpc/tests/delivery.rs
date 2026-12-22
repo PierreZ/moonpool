@@ -20,8 +20,8 @@ use moonpool_core::{Resolver, TokioProviders};
 use moonpool_rpc::{
     Acceptor, AccessClass, AddressState, BootstrapAddress, BootstrapClient, Connector,
     EndpointState, ErrorReason, Execution, InboundSharing, IncomingRequest, MethodId, PeerContext,
-    PeerPolicy, RequestStream, RetryPolicy, RpcConfig, RpcDriver, RpcError, RpcHandle, RpcMethod,
-    SchemaVersion, WellKnownId, WellKnownRef,
+    PeerPolicy, RequestStream, ResourceLimits, RetryPolicy, RpcConfig, RpcDriver, RpcError,
+    RpcHandle, RpcMethod, SchemaVersion, WellKnownId, WellKnownRef,
 };
 use tokio::sync::mpsc;
 
@@ -1385,4 +1385,55 @@ async fn retransmission_is_not_bounded_by_the_request_queue() {
     assert!(stats.retransmissions >= calls, "{stats:?}");
     server_driver.abort();
     client_driver.abort();
+}
+
+/// Byte budgets smaller than one request: an idle runtime still sends it,
+/// at-most-once and reliable. A request above a budget is slow, never
+/// refused for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_above_the_byte_budgets_leaves_an_idle_runtime() {
+    let (server, server_driver) = listen(fast()).await;
+    let (service, stream) = server.register::<Echo>(AccessClass::Public).expect("reg");
+    let handler = serve_echo(stream);
+    let budgets: [fn(&mut ResourceLimits); 3] = [
+        |limits| limits.max_queued_bytes_per_connection = 1,
+        |limits| limits.max_queued_bytes = 1,
+        |limits| limits.max_retained_bytes = 1,
+    ];
+    for shrink in budgets {
+        let mut config = fast();
+        shrink(&mut config.limits);
+        let limits = config.limits.clone();
+        let (driver, client) = RpcDriver::client_only(TokioProviders::new(), config).expect("ok");
+        let driver = tokio::spawn(driver.run());
+        let bound = service.bind(&client);
+        for id in 1..=3 {
+            let once = bound.try_get_reply(&Ping { id }).await;
+            assert_eq!(once.map(|pong| pong.id), Ok(id), "{limits:?}");
+            let reliable = bound.get_reply(&Ping { id }).await;
+            assert_eq!(reliable.map(|pong| pong.id), Ok(id), "{limits:?}");
+        }
+        driver.abort();
+    }
+    server_driver.abort();
+    handler.abort();
+}
+
+/// Every duration that `validate` accepts builds a runtime that dials.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_longest_durations_overflow_nothing() {
+    let (server, server_driver) = listen(fast()).await;
+    let (service, stream) = server.register::<Echo>(AccessClass::Public).expect("reg");
+    let handler = serve_echo(stream);
+    let mut config = fast();
+    config.peer.initial_reconnect_delay = Duration::MAX;
+    config.peer.max_reconnect_delay = Duration::MAX;
+    config.peer.failure_detection_delay = Duration::MAX;
+    let (driver, client) = RpcDriver::client_only(TokioProviders::new(), config).expect("valid");
+    let driver = tokio::spawn(driver.run());
+    let reply = service.bind(&client).try_get_reply(&Ping { id: 1 }).await;
+    assert_eq!(reply.map(|pong| pong.id), Ok(1));
+    driver.abort();
+    server_driver.abort();
+    handler.abort();
 }

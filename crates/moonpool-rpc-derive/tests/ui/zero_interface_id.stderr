@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: service Kv has interface id 0, which means "no interface" on the wire
+ --> tests/ui/zero_interface_id.rs:1:1
+  |
+1 | #[moonpool_rpc::service(id = 0, version = 1)]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed here

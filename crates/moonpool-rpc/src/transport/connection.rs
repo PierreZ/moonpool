@@ -95,6 +95,13 @@ pub(crate) struct Outgoing {
     pub(crate) release: Option<Release>,
 }
 
+/// Whether `more` bytes do not fit a budget of `limit` that holds `held`. A
+/// budget that holds nothing admits one item of any size: an item larger
+/// than the budget is slow, never refused forever.
+pub(crate) fn over_budget(held: u64, more: u64, limit: u64) -> bool {
+    held > 0 && held.saturating_add(more) > limit
+}
+
 /// Why a frame could not be queued.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QueueRefusal {
@@ -400,7 +407,9 @@ impl Connection {
     /// within the request count and the connection's and runtime's queued
     /// request byte budgets. Replies and stream items do not count against
     /// these budgets (their own admission bounds them), so a backlog of
-    /// streams to one slow peer never refuses calls to another.
+    /// streams to one slow peer never refuses calls to another. A byte
+    /// budget that holds nothing admits one request of any size: a request
+    /// larger than the budget is slow, never refused forever.
     pub(crate) fn push_request(
         &self,
         frame: Vec<u8>,
@@ -414,8 +423,8 @@ impl Connection {
         let len = frame.len() as u64;
         let runtime = self.counters.queued_request_bytes.load(Ordering::Relaxed);
         if queue.requests.len() >= self.limits.requests
-            || queue.request_bytes.saturating_add(len) > self.limits.bytes
-            || runtime.saturating_add(len) > self.limits.runtime_bytes
+            || over_budget(queue.request_bytes, len, self.limits.bytes)
+            || over_budget(runtime, len, self.limits.runtime_bytes)
         {
             return Err(QueueRefusal::Full);
         }
