@@ -179,8 +179,11 @@ mod dungeon_game {
         if level < target_level && rooms.len() > 2 {
             let potion_room_idx = rng.random_range(1..rooms.len() - 1);
             let potion_pos = rooms[potion_room_idx].center();
-            if key_pos != Some(potion_pos) {
-                grid[potion_pos.1 * WIDTH + potion_pos.0] = Tile::Potion;
+            let potion = potion_pos.1 * WIDTH + potion_pos.0;
+            // Rooms overlap, so this center can be the one of the last room:
+            // a potion on the stairs would leave a floor with no way down.
+            if key_pos != Some(potion_pos) && grid[potion] == Tile::Floor {
+                grid[potion] = Tile::Potion;
             }
         }
 
@@ -495,6 +498,28 @@ mod dungeon_game {
         /// Where the hidden key of this floor is, if it has one.
         pub fn key_pos(&self) -> Option<Pos> {
             self.key_pos
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::SimRngAdapter;
+        use super::{Tile, generate_level};
+
+        /// Every floor above the last has stairs down, and the last one has
+        /// the treasure: a floor without them ends the exploration there.
+        #[test]
+        fn every_floor_has_its_way_on() {
+            for seed in 0..5_000 {
+                moonpool_sim::set_sim_seed(seed);
+                for (level, way_on) in [(1, Tile::StairsDown), (2, Tile::Treasure)] {
+                    let (grid, ..) = generate_level(&mut SimRngAdapter, level, 2);
+                    assert!(
+                        grid.contains(&way_on),
+                        "seed {seed}: floor {level} has no {way_on:?}"
+                    );
+                }
+            }
         }
     }
 }
