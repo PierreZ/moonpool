@@ -388,7 +388,8 @@ pub(crate) struct Slots {
     pub both_damaged: Option<u16>,
     /// Some slot's entry has an intact header over a damaged payload.
     pub header_only: bool,
-    /// Hint records and key area copies rebuilt from intact entries.
+    /// Hint records and key area copies rebuilt from entries: a header
+    /// says it all, also over a damaged payload.
     pub rebuilt: u32,
 }
 
@@ -491,7 +492,7 @@ pub(crate) async fn resolve<F: LocalStorageFile>(
                 out.header_only |= damaged;
                 // A valid record whose key area copy failed keeps its
                 // record: only the key area is rebuilt.
-                out.rebuilt += u32::from(!damaged || hint.is_some());
+                out.rebuilt += 1;
                 out.writes.push(Resolved {
                     ident: header.ident,
                     key,
@@ -614,8 +615,7 @@ pub(crate) async fn scan<F: LocalStorageFile>(
         }
         let region = slots_end - hint_off + key_area_len(writes.iter().map(|w| &w.ident));
         if tail
-            && let Some(rewrite) =
-                tail_rewrite(&writes, &read, (hint_off, region), rebuilt, context.tag)
+            && let Some(rewrite) = tail_rewrite(&writes, (hint_off, region), rebuilt, context.tag)
         {
             out.rewrite.push(rewrite);
         }
@@ -659,22 +659,6 @@ async fn hints_were_written<F: LocalStorageFile>(
     }
     let head = read_bytes(files.data, data_off, ENTRY_HEADER).await?;
     Ok(!head.unreadable().is_empty() || head.iter().any(|byte| *byte != 0))
-}
-
-/// The hint region of a tail batch with rebuilt hints, to write back: each
-/// write's record and key encoded again, but a damaged entry keeps the
-/// hint record that `read` (the hint file from offset 0) holds.
-fn rewrite_of(writes: &[Resolved], read: &[u8], tag: u32) -> Vec<u8> {
-    let mut bytes = encode_hints(writes, tag);
-    for (index, write) in writes.iter().enumerate() {
-        let at = usize_of(write.hint_at);
-        if write.damaged
-            && let Some(was) = read.get(at..at + RECORD_SIZE)
-        {
-            bytes[index * RECORD_SIZE..][..RECORD_SIZE].copy_from_slice(was);
-        }
-    }
-    bytes
 }
 
 /// The tail batch of the last pair: read each entry whose hint record is
@@ -736,23 +720,22 @@ pub(crate) fn encode_hints(writes: &[Resolved], tag: u32) -> Vec<u8> {
 /// if any. The rebuilt hints of a tail batch go back to the hint file, also
 /// when an entry of the batch is damaged: a merge walks the hint file to
 /// find what is live. Several batches in turn can be the tail: a crash lost
-/// the hints of each. A damaged entry keeps the hint record that was there:
-/// a valid record is not taken away, and an empty or damaged one makes the
-/// next open read the entry again and find it damaged. When nothing was
-/// rebuilt, the region goes back still when every entry of the batch is
-/// intact: a crash may have torn the rest of the last hint block while every
-/// hint record survived, and no read checks those bytes (a torn sector can
-/// even read as the zeros it held). Next to a damaged entry it does not: a
-/// crash of this write could tear the records of the intact entries, and the
-/// next open would then drop the batch or refuse it.
+/// the hints of each. A damaged entry gets its record back too: this open
+/// knows what the entry was, and once more damage reaches its header, the
+/// record is all that says so. When nothing was rebuilt, the region goes
+/// back still when every entry of the batch is intact: a crash may have torn
+/// the rest of the last hint block while every hint record survived, and no
+/// read checks those bytes (a torn sector can even read as the zeros it
+/// held). Next to a damaged entry it does not: a crash of this write could
+/// tear the records of the intact entries, and the next open would then drop
+/// the batch or refuse it.
 fn tail_rewrite(
     writes: &[Resolved],
-    read: &[u8],
     (hint_off, region): (u64, u64),
     rebuilt: u32,
     tag: u32,
 ) -> Option<(u64, Vec<u8>, Vec<Resolved>, bool)> {
-    let bytes = rewrite_of(writes, read, tag);
+    let bytes = encode_hints(writes, tag);
     debug_assert_eq!(u64_of(bytes.len()), region, "the batch's hint region");
     let intact = writes.iter().all(|write| !write.damaged);
     (rebuilt > 0 || intact).then(|| (hint_off, bytes, writes.to_vec(), rebuilt > 0))

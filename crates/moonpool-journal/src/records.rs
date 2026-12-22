@@ -126,7 +126,7 @@ pub(crate) fn declare_puts(
 /// the copy of their key the journal reads: each gets its hint record, its
 /// key and its entry, and the paddings it owns. A write with a damaged
 /// entry is declared too: the journal still holds its key, damaged, and the
-/// rewrite keeps its hint record, so the new declaration carries the damage
+/// rewrite holds its hint record, so the new declaration carries the damage
 /// that the journal reports. The entries are not written again, so they keep
 /// the padding the commit declared.
 pub(crate) fn declare_rewrite<K: Key>(
