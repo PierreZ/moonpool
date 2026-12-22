@@ -233,14 +233,38 @@ impl StorageEngine {
     /// write: when the engine refuses that crash, the growth fits. A
     /// `detached` operation (its future was dropped) has nobody to see the
     /// error, so it pays no crash: its growth fits.
-    pub(super) fn meets_full_disk(&self, owner_ip: IpAddr, growth: u64, detached: bool) -> bool {
-        if growth == 0 || detached {
+    /// The disk's size then becomes what its files use
+    /// ([`Self::size_holds`]).
+    pub(super) fn meets_full_disk(
+        &mut self,
+        owner_ip: IpAddr,
+        growth: u64,
+        detached: bool,
+    ) -> bool {
+        if growth == 0 {
             return false;
         }
+        let held = self.state.file_bytes(owner_ip);
         let full = self
             .disk_capacity(owner_ip)
-            .is_some_and(|capacity| !capacity.fits(self.state.file_bytes(owner_ip), growth));
-        full && self.state.crash_error_allowed(owner_ip)
+            .is_some_and(|capacity| !capacity.fits(held, growth));
+        if !full {
+            return false;
+        }
+        if !detached && self.state.crash_error_allowed(owner_ip) {
+            return true;
+        }
+        self.size_holds(owner_ip, held.saturating_add(growth));
+        false
+    }
+
+    /// Make `ip`'s disk at least as large as `file_bytes` of file data need.
+    /// A disk is never more than full: otherwise space that a program gives
+    /// back would not be there for its next write, which no real disk does.
+    fn size_holds(&mut self, ip: IpAddr, file_bytes: u64) {
+        if let Some(capacity) = self.state.capacities.get_mut(&ip) {
+            capacity.bytes = capacity.bytes.max(capacity.used_by(file_bytes));
+        }
     }
 
     pub(crate) fn disk_episode_for(&self, ip: IpAddr) -> Option<DiskDegradationState> {
@@ -1908,7 +1932,10 @@ impl StorageEngine {
     /// permanent partition rather than a fault. A wipe
     /// ([`wipe_process`](Self::wipe_process)) replaces the disk and clears both.
     pub(crate) fn simulate_crash(&mut self, ip: IpAddr, close_files: bool) -> StorageActions {
-        self.crash_process(ip, close_files, false)
+        let actions = self.crash_process(ip, close_files, false);
+        // A delete or a truncation that the crash undid uses its space again.
+        self.size_holds(ip, self.state.file_bytes(ip));
+        actions
     }
 
     /// A kill that keeps the page cache: the process dies, the machine does
