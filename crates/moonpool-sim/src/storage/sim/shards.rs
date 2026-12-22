@@ -1475,6 +1475,53 @@ mod tests {
         }
     }
 
+    /// Append `value` at `at` of `log` on `machine`, a record with no key
+    /// shorter than a sector, durable.
+    fn append(sim: &mut SimWorld, machine: &str, at: u64, value: u8) {
+        let provider = sim.storage_provider(ip(machine));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let options = OpenOptions::read_write().create(true);
+            let file = provider.open("log", options).await.expect("open");
+            file.write_at(at, &[value; 100]).await.expect("append");
+            file.sync_all().await.expect("sync");
+            provider.sync_dir(".").await.expect("sync dir");
+        }));
+    }
+
+    /// The disk of A loses the append of a record. The next record goes to
+    /// the same sector: the lost one stays damage, so the engine refuses to
+    /// damage a second copy of three.
+    #[test]
+    fn an_append_beside_a_lost_write_does_not_hide_it() {
+        let (mut sim, _book) = world();
+        let honest = StorageConfiguration::fast_local();
+        sim.set_storage_config(honest.clone());
+        for machine in [A, B, C] {
+            append(&mut sim, machine, 0, 1);
+        }
+        sim.set_storage_config(StorageConfiguration {
+            phantom_write_probability: 1.0,
+            ..honest.clone()
+        });
+        append(&mut sim, A, 100, 2);
+        sim.set_storage_config(honest);
+        for machine in [B, C] {
+            append(&mut sim, machine, 100, 2);
+        }
+        for machine in [A, B, C] {
+            append(&mut sim, machine, 200, 3);
+        }
+        sim.refresh_shard_copies(None);
+        let held = sim
+            .process_file_durable_bytes(ip(A), "log")
+            .expect("the log of A");
+        assert_ne!(held[100..200], [2; 100], "the disk lost record 2 of A");
+        let damaged = sim
+            .corrupt_process_file_bytes_gated(ip(B), "log", 0..1)
+            .expect("the log of B");
+        assert!(!damaged, "a second damaged copy of three");
+    }
+
     /// On `A`: `d/j` holds `zeros` synced zero bytes, then record 1 of `s`
     /// over `0..first` synced, then record 1 declared again over `0..1024`
     /// and written in place, not synced. B and C hold record 1. A crash

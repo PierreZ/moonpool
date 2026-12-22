@@ -60,6 +60,9 @@
 /// Disk capacity: a simulated disk that fills up.
 pub mod capacity;
 
+/// The damage marks of a file image.
+mod damage;
+
 /// Storage configuration and settings
 pub mod config;
 
