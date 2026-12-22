@@ -31,6 +31,10 @@ homepage = "https://pierrez.github.io/moonpool/"
 keywords = ["simulation", "testing", "distributed-systems", "deterministic", "chaos"]
 categories = ["development-tools::testing"]
 edition = "2024"
+# The oldest Rust that builds the published crates. The `minimum-rust` job of CI
+# builds them and the quick start of the README with it. rust-toolchain.toml pins
+# the newer version that this repository is developed with.
+rust-version = "1.98"
 
 [workspace.lints.rust]
 async_fn_in_trait = "allow"

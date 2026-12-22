@@ -33,6 +33,15 @@ nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-si
 nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-wasm-demo
 ```
 
+The published crates and the quick start of the README must also build with the
+oldest Rust that `Cargo.toml` declares (`rust-version`). When a change needs a
+newer standard library, raise that version and the one in the README and
+`book/src/llms.md`. This script uses rustup, not Nix:
+
+```bash
+scripts/ci/minimum-rust.sh
+```
+
 CI also asserts that the lean production tree (`moonpool` with
 `--no-default-features --features tokio`) pulls in none of sim, explorer, hyper
 or prometheus. If you added a dependency edge, check it with

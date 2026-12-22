@@ -99,6 +99,19 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # The published crates and the quick start of the README, built with the
+  # oldest Rust that Cargo.toml declares, as a new user would. No Nix here:
+  # the flake holds only the pinned toolchain, and the runner has rustup.
+  minimum-rust:
+    needs: scope
+    if: ${{ needs.scope.outputs.rust == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build with the minimum Rust version
+        run: scripts/ci/minimum-rust.sh
+
   # moonpool-rpc over real localhost TCP on both Tokio flavors: open-loop
   # unary load, reply streams, an overload burst and its recovery, every
   # runtime back at its resource baseline. The smoke mode checks invariants,
