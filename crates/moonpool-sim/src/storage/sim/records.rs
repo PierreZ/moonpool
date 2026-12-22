@@ -173,10 +173,12 @@ fn claimed_in(declaration: &Declaration, fault: &Hypothesis) -> Vec<Arc<str>> {
 
 /// Mark in `view` the shards of each directory with damage on bytes with no
 /// key (`bare`, with whether some of them do not read): those keyed there,
-/// lost there, or claimed there, or the whole machine when there are none.
+/// lost there, or claimed there. When there are none, the shards of the
+/// `abandoned` keys there: the store is no copy, and its keys still say
+/// whose it is. The whole machine when there are none of those either.
 fn cost_bare(
     bare: &BTreeMap<String, bool>,
-    keyed_dirs: &BTreeMap<String, BTreeSet<Arc<str>>>,
+    (keyed_dirs, abandoned): (&Directories, &Directories),
     lost_keyed: &BTreeMap<&str, BTreeSet<Arc<str>>>,
     fault: &Hypothesis,
     view: &mut RecordView,
@@ -189,6 +191,11 @@ fn cost_bare(
             .chain(fault.claimed.get(directory))
             .flatten()
             .collect();
+        let shards = if shards.is_empty() {
+            abandoned.get(directory).into_iter().flatten().collect()
+        } else {
+            shards
+        };
         if shards.is_empty() {
             view.machine = true;
         } else {
@@ -202,6 +209,9 @@ fn cost_bare(
         }
     }
 }
+
+/// The shards of the keys in each directory.
+type Directories = BTreeMap<String, BTreeSet<Arc<str>>>;
 
 /// The copy of one record: the number of its declaration, whether it is
 /// damaged, and whether every location of it is.
@@ -725,6 +735,35 @@ impl RecordBook {
         self.swept_at = self.declarations.len();
     }
 
+    /// The shards of the keys in each directory of `files`: of the keys that
+    /// count, and of the `abandoned` ones, which count as no key (rule 6).
+    /// A record with no shard keys the shards claimed in its directory.
+    fn directories_of(
+        &self,
+        files: &[(&str, &FileImage, KeyRuns)],
+        abandoned: &BTreeSet<u64>,
+        fault: &Hypothesis,
+    ) -> [Directories; 2] {
+        let mut dirs = [Directories::new(), Directories::new()];
+        for (path, _, runs) in files {
+            for (_, key) in runs {
+                let number = split_key(*key).0;
+                if let Some(declaration) = self.declarations.get(&number) {
+                    dirs[usize::from(abandoned.contains(&number))]
+                        .entry(directory_of(path).to_string())
+                        .or_default()
+                        .insert(Arc::clone(&declaration.shard));
+                }
+            }
+        }
+        for (directory, shards) in dirs.iter_mut().flatten() {
+            if shards.remove("") {
+                shards.extend(fault.claimed.get(directory).into_iter().flatten().cloned());
+            }
+        }
+        dirs
+    }
+
     /// What the disk of one machine shows: its files, by normalized path,
     /// read with the damage marks and the keys that they carry, changed as
     /// `fault` says (see [`Hypothesis`]).
@@ -788,21 +827,7 @@ impl RecordBook {
             .iter()
             .map(|path| (directory_of(path).to_string(), false))
             .collect();
-        let mut keyed_dirs: BTreeMap<String, BTreeSet<Arc<str>>> = BTreeMap::new();
         for (path, image, runs) in &files {
-            for (_, key) in runs {
-                let number = split_key(*key).0;
-                if abandoned.contains(&number) {
-                    // Rule 6: an abandoned key counts as no key.
-                    continue;
-                }
-                if let Some(declaration) = self.declarations.get(&number) {
-                    keyed_dirs
-                        .entry(directory_of(path).to_string())
-                        .or_default()
-                        .insert(Arc::clone(&declaration.shard));
-                }
-            }
             let kept: Vec<(Range<u64>, Key)> = runs
                 .iter()
                 .filter(|(_, key)| {
@@ -817,14 +842,10 @@ impl RecordBook {
                     .or_default() |= unreadable;
             }
         }
-        // A record with no shard keys the shards claimed in its directory.
-        for (directory, shards) in &mut keyed_dirs {
-            if shards.remove("") {
-                shards.extend(fault.claimed.get(directory).into_iter().flatten().cloned());
-            }
-        }
+        let [keyed_dirs, abandoned_dirs] = self.directories_of(&files, &abandoned, fault);
         let lost_keyed = self.lost_keyed(&files, fault);
-        cost_bare(&bare_damage, &keyed_dirs, &lost_keyed, fault, &mut view);
+        let dirs = (&keyed_dirs, &abandoned_dirs);
+        cost_bare(&bare_damage, dirs, &lost_keyed, fault, &mut view);
         // A file that held keys and lost its directory entry: every record
         // it held is gone, with nothing in the copy to rebuild it from.
         for shards in lost_keyed.values() {

@@ -29,6 +29,8 @@
 //!    no key counts against the whole copy of each shard that has a key in
 //!    the same directory, or of every shard on the machine when the
 //!    directory has no key at all. A key that the code forgets is safe.
+//!    In a directory whose keys are all abandoned (rule 6), it counts
+//!    against the shards of those keys.
 //! 3. **A record is all its locations.** A record is damaged when one of
 //!    its locations is damaged, or when one of them did not land while
 //!    another did. A second damaged location of the same declaration costs
