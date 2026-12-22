@@ -2606,20 +2606,24 @@ mod tests {
         assert!(book.knows_damaged(ip(A), "s"), "both twins are gone");
     }
 
-    /// On A: a store with one record of `s` and no shard (record 1 in
-    /// `d/data`, which also holds 4 KiB no record names, so a read can be
-    /// served from elsewhere), claimed for `s`; B and C hold record 1 too.
+    /// `s` on `machines`. On A: a store with one record of `s` and no shard
+    /// (record 1 in `d/data`, which also holds 4 KiB no record names, so a
+    /// read can be served from elsewhere), claimed for `s`; B and C hold
+    /// record 1 too.
     /// Then A reads record 1 while every read is misdirected, and the
     /// disks are read back.
-    fn misdirected_read_of_a_record(repairs: Option<bool>) -> (SimWorld, ShardBook) {
+    fn misdirected_read_of_a_record(
+        machines: [&str; 3],
+        repairs: Option<bool>,
+    ) -> (SimWorld, ShardBook) {
         let (mut sim, book) = world();
         book.declare(
-            Some(ip(A)),
+            Some(ip(machines[0])),
             Duration::ZERO,
             Declaration {
                 name: "s".to_string(),
                 keep: None,
-                sets: Some(vec![replicas([A, B, C])]),
+                sets: Some(vec![replicas(machines)]),
                 epoch: None,
                 site: "test",
                 repairs,
@@ -2672,7 +2676,7 @@ mod tests {
     /// matchmaker 5 and left the pool one copy short with no spare.)
     #[test]
     fn a_misdirected_read_costs_a_store_that_repairs_nothing_its_copy() {
-        let (sim, book) = misdirected_read_of_a_record(Some(false));
+        let (sim, book) = misdirected_read_of_a_record([A, B, C], Some(false));
         assert!(book.knows_damaged(ip(A), "s"), "A refuses its copy");
         assert!(
             is_rule(&book.check(&Fault::Wipe(ip(B)))),
@@ -2689,8 +2693,24 @@ mod tests {
     /// offset, marked it faulty, and the engine read the disk clean.)
     #[test]
     fn a_misdirected_read_costs_a_store_that_repairs_its_record() {
-        let (sim, book) = misdirected_read_of_a_record(None);
+        let (sim, book) = misdirected_read_of_a_record([A, B, C], None);
         assert!(!book.knows_damaged(ip(A), "s"), "the copy can heal");
+        let damage = sim.record_damage(ip(A));
+        assert!(
+            damage.damaged.contains(&("s".to_string(), 1)),
+            "record 1 counts damaged: {damage:?}"
+        );
+        drop(sim);
+    }
+
+    /// The same on a machine that no shard names: its store holds the
+    /// record and reads it, so the disk shows the record damaged there too.
+    /// (paros journal-sim, top seed 4985204371758359887: a node outside
+    /// every declared set read three learned records from the wrong offset
+    /// at its boot, and the engine read its disk clean.)
+    #[test]
+    fn a_misdirected_read_leaves_its_mark_on_a_machine_outside_every_shard() {
+        let (sim, _book) = misdirected_read_of_a_record([B, C, D], None);
         let damage = sim.record_damage(ip(A));
         assert!(
             damage.damaged.contains(&("s".to_string(), 1)),
