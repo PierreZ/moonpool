@@ -513,7 +513,7 @@ fn every_kind_of_segment_takes_the_latency_of_the_link() {
             let provider = sim.network_provider(client_ip);
             let start = sim.current_time();
             let mut client = drive(&mut sim, provider.connect("10.0.1.2:80")).expect("connect");
-            let connected = sim.current_time() - start;
+            let connected = sim.current_time().saturating_sub(start);
             assert_eq!(connected, (one + 2 * pair) * slowness, "connect");
             let (mut server, _) = drive(&mut sim, listener.accept()).expect("accept");
 
@@ -526,7 +526,7 @@ fn every_kind_of_segment_takes_the_latency_of_the_link() {
                 _ => sim.kill_connections_for_ip(client_ip, DeathNotice::Reset),
             }
             let _ = drive(&mut sim, server.read(&mut [0; 1]));
-            let took = sim.current_time() - start;
+            let took = sim.current_time().saturating_sub(start);
             assert_eq!(took, (one + pair) * slowness, "{kind}, slowness {slowness}");
         }
     }
