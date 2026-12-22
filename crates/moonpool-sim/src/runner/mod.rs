@@ -9,7 +9,7 @@
 //! | Module | Contents |
 //! |--------|----------|
 //! | [`builder`] | [`SimulationBuilder`], [`Chaos`], [`ChaosMode`], [`IterationControl`], [`WorkloadCount`] |
-//! | [`campaign`] | [`campaign::run`]: a campaign on several threads |
+//! | [`campaign`] | [`campaign::run`]: a campaign on several threads, and [`campaign::main`]: the entry point of a simulation binary |
 //! | [`process`] | [`Process`] (the system under test), [`RebootKind`], [`Attrition`] |
 //! | [`workload`] | [`Workload`] (the test driver) |
 //! | [`context`] | [`SimContext`], [`SelfCrash`], [`ProviderEnv`] |

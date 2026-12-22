@@ -1,11 +1,10 @@
 //! Plumbing shared by the examples and their `sim-*` binaries.
 //!
 //! Nothing here is part of what an example demonstrates: it is the error
-//! wrapping, shutdown racing, attrition preset and exit-code handling that
-//! every example would otherwise repeat verbatim.
+//! wrapping, shutdown racing, attrition preset and exploration report that
+//! several examples would otherwise repeat verbatim.
 
 use std::future::Future;
-use std::process;
 
 use moonpool_sim::{
     Attrition, AttritionScope, Chaos, ChaosMode, ExplorationReport, SimContext, SimulationError,
@@ -57,170 +56,17 @@ pub fn reboot_attrition(scope: AttritionScope) -> Chaos {
     }
 }
 
-/// The number in the environment variable `name`, if it is set. A value
-/// that is set but is not a number stops the run: falling back to the
-/// default would run other seeds than the ones asked for, in silence.
-#[must_use]
-pub fn env<T: std::str::FromStr>(name: &str) -> Option<T> {
-    let value = std::env::var(name).ok()?;
-    if let Ok(number) = value.trim().parse() {
-        return Some(number);
-    }
-    eprintln!("{name}={value:?} is not a number");
-    process::exit(2);
-}
-
-/// The seed count in the environment variable `name`, or `default`. Zero
-/// stops the run: zero seeds would pass without running anything.
-#[must_use]
-pub fn seed_count(name: &str, default: usize) -> usize {
-    let seeds = env(name).unwrap_or(default);
-    if seeds == 0 {
-        eprintln!("{name}=0 runs nothing: ask for at least one seed");
-        process::exit(2);
-    }
-    seeds
-}
-
-/// The always-assertion the determinism canary fires on each replay.
-const CANARY_MATCHED: &str = "determinism canary: replay matched the recorded draw sequence";
-
-/// Print `report` and exit with status 1 when a seed failed or an always
-/// assertion broke, the determinism canary's among them, or when no seed
-/// was replayed at all. Coverage is not
-/// judged: a canary campaign runs a few seeds twice to prove they replay,
-/// and the main campaign of the same binary judges what they reach.
-pub fn finish_or_exit_on_divergence(report: &SimulationReport) {
-    report.eprint();
-    eprintln!("(a canary campaign judges replays, not coverage)");
-    if report.is_failure() {
-        eprintln!(
-            "ERROR: canary campaign: {} seeds failed {:?}, {} assertion violations, {} dropped assertion allocations",
-            report.seeds_failing.len(),
-            report.seeds_failing,
-            report.assertion_violations.len(),
-            report.dropped_assertion_allocations,
-        );
-        process::exit(1);
-    }
-    finish_or_exit_unless_reached(report, CANARY_MATCHED);
-}
-
-/// Print the report and exit non-zero when the run did not pass.
+/// The exploration section of `report`.
 ///
-/// Gates on [`SimulationReport::exit_code`], not on `seeds_failing` alone: an
-/// always-violation, an assertion-table overflow, a coverage gap and an
-/// unsaturated sweep are recorded at run level and may fail no individual
-/// seed.
-pub fn finish_or_exit_on_failure(report: &SimulationReport) {
-    report.eprint();
-
-    let code = report.exit_code();
-    if code != 0 {
-        eprintln!(
-            "ERROR: {} seeds failed {:?}, {} assertion violations, {} dropped assertion allocations, {} coverage violations, convergence timeout: {}",
-            report.seeds_failing.len(),
-            report.seeds_failing,
-            report.assertion_violations.len(),
-            report.dropped_assertion_allocations,
-            report.coverage_violations.len(),
-            report.convergence_timeout
-        );
-        process::exit(code);
-    }
-}
-
-/// Exit non-zero unless the run reached the assertion `msg` at least once.
+/// # Errors
 ///
-/// For a `reachable` assertion that lives in the simulator, not in the
-/// example: one never reached is absent from the report and fails nothing,
-/// so a run that stopped exercising the path would stay green.
-///
-/// # Panics
-///
-/// When `msg` is longer than the 63 bytes the assertion table keeps of a
-/// message: such a message could never be found reached.
-pub fn finish_or_exit_unless_reached(report: &SimulationReport, msg: &str) {
-    // The assertion table keeps 63 bytes of a message: a longer one is
-    // stored cut and never matches here, so the run would fail as unreached.
-    assert!(
-        msg.len() <= 63,
-        "the must-reach message {msg:?} is longer than the 63 bytes the assertion table keeps"
-    );
-    let reached = report
-        .assertion_details
-        .iter()
-        .any(|detail| detail.msg == msg && detail.pass_count > 0);
-    if !reached {
-        eprintln!("ERROR: the run never reached \"{msg}\"");
-        process::exit(1);
-    }
-}
-
-/// Print the report and exit non-zero unless exploration found the planted
-/// bug.
-///
-/// For a planted-bug example (maze) whose seeds are *expected* to fail.
-/// Running a timeline is not enough: an exploration that expands one level
-/// and stalls, or never reaches the bug, must not exit 0.
-pub fn finish_or_exit_unless_bug_found(report: &SimulationReport) {
-    report.eprint();
-
-    let exploration = explored(report);
-    if exploration.bugs_found == 0 {
-        eprintln!(
-            "ERROR: exploration ran {} timelines but never reached the planted bug",
-            exploration.total_timelines
-        );
-        process::exit(1);
-    }
-}
-
-/// Print the report and exit non-zero unless exploration either found the
-/// planted bug or drove the numeric assertion `msg` to a watermark of at least
-/// `floor`.
-///
-/// For a planted-bug example (dungeon) whose bug is deep enough that a CI
-/// budget does not reliably reach it: the depth the exploration did reach is
-/// then the regression signal, so a stall at a shallow level fails the run.
-pub fn finish_or_exit_below_watermark(report: &SimulationReport, msg: &str, floor: i64) {
-    report.eprint();
-
-    let exploration = explored(report);
-    if exploration.bugs_found > 0 {
-        return;
-    }
-    let watermark = report
-        .assertion_details
-        .iter()
-        .find(|detail| detail.msg == msg)
-        .map(|detail| detail.watermark);
-    match watermark {
-        Some(watermark) if watermark >= floor => {}
-        Some(watermark) => {
-            eprintln!(
-                "ERROR: exploration ran {} timelines, found no bug, and drove \"{msg}\" only to {watermark} (floor {floor})",
-                exploration.total_timelines
-            );
-            process::exit(1);
+/// When exploration did not run, or ran no timeline.
+pub fn explored(report: &SimulationReport) -> Result<&ExplorationReport, String> {
+    match report.exploration.as_ref() {
+        None => Err("exploration did not run".into()),
+        Some(exploration) if exploration.total_timelines == 0 => {
+            Err("no timelines explored".into())
         }
-        None => {
-            eprintln!("ERROR: exploration never evaluated \"{msg}\"");
-            process::exit(1);
-        }
+        Some(exploration) => Ok(exploration),
     }
-}
-
-/// The exploration section of `report`, exiting non-zero when exploration did
-/// not run or ran no timeline.
-fn explored(report: &SimulationReport) -> &ExplorationReport {
-    let Some(exploration) = report.exploration.as_ref() else {
-        eprintln!("ERROR: exploration did not run");
-        process::exit(1);
-    };
-    if exploration.total_timelines == 0 {
-        eprintln!("ERROR: no timelines explored");
-        process::exit(1);
-    }
-    exploration
 }

@@ -5,12 +5,10 @@ name: Nightly simulation
 # hundreds or thousands of seeds: the 50 to 500 seeds of each run in the `sim` job of
 # rust.yml see it only by luck. The binary has five runs (the random writer
 # on a faulty, an honest and a keyed disk, the hash chain on a faulty and an
-# honest disk), so the seed count is per run. Its sixth run, the
-# determinism canary, runs on every pull request and is left out here. Each
-# run is its own job (JOURNAL_SIM_RUN), so a red one does not hide the
-# others; the seeds of a run use every core of its runner. A red run here is a real
-# failing seed, named in the log: replay it with JOURNAL_SIM_RUN and
-# JOURNAL_SIM_SEED.
+# honest disk), so the seed count is per run. The determinism canary runs on
+# every pull request and is left out here. Each run is its own job, and its
+# seeds use every core of the runner. A red run here is a real failing seed:
+# the log ends with the command that replays it.
 
 on:
   schedule:
@@ -45,12 +43,11 @@ jobs:
       - uses: DeterminateSystems/magic-nix-cache-action@main
       - name: Journal simulation, many seeds
         env:
-          JOURNAL_SIM_SEEDS: ${{ inputs.seeds || '7500' }}
-          JOURNAL_SIM_RUN: ${{ matrix.run }}
+          SEEDS: ${{ inputs.seeds || '7500' }}
         run: |
           set -o pipefail
           mkdir -p target/ci-traces
-          nix develop --command cargo run --release -p moonpool-sim-examples --bin sim-journal 2>&1 | grep -v '^  #' | tee target/ci-traces/nightly-sim-journal-${{ matrix.run }}.log
+          nix develop --command cargo run --release -p moonpool-sim-examples --bin sim-journal -- --run ${{ matrix.run }} --seeds "$SEEDS" --canary 0 2>&1 | grep -v '^  #' | tee target/ci-traces/nightly-sim-journal-${{ matrix.run }}.log
       - name: Upload the report
         if: failure()
         uses: actions/upload-artifact@v7
@@ -63,7 +60,7 @@ jobs:
   # The helical damage simulation on many more seeds than the `sim` job of
   # rust.yml. It fails when its must-reach marks go unreached, when the share
   # of seeds that reach the helix falls under its floor, or on any failing
-  # seed: replay it with HELIX_SIM_SEED.
+  # seed: the log ends with the command that replays it.
   helix:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -72,12 +69,10 @@ jobs:
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: DeterminateSystems/magic-nix-cache-action@main
       - name: Helix simulation, many seeds
-        env:
-          HELIX_SIM_SEEDS: "2000"
         run: |
           set -o pipefail
           mkdir -p target/ci-traces
-          nix develop --command cargo run --release -p moonpool-sim-examples --bin sim-helix 2>&1 | grep -v '^  #' | tee target/ci-traces/nightly-sim-helix.log
+          nix develop --command cargo run --release -p moonpool-sim-examples --bin sim-helix -- --seeds 2000 2>&1 | grep -v '^  #' | tee target/ci-traces/nightly-sim-helix.log
       - name: Upload the report
         if: failure()
         uses: actions/upload-artifact@v7

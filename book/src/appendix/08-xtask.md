@@ -54,10 +54,9 @@ Without the wrapper (plain `cargo run`), the binary still runs. It only loses th
 
 ## Adding a Binary
 
-1. Add a `[[bin]]` named `sim-<name>` to the package, with its `main` calling `SimulationBuilder::run()` and `report.eprint()`.
-2. Exit non-zero when `report.is_failure()` is true.
-3. Add a `SimBinary` entry to `SIM_BINARIES` in `crates/xtask/src/main.rs`: `SimBinary::example("sim-<name>")` for `moonpool-sim-examples`, `SimBinary::rpc(..)` for `moonpool-rpc-sim`, or `SimBinary::new(name, package, sancov_crates)` otherwise. Add `.optimized()` when its seeds take minutes.
-4. Make one entry of the `sim` matrix in `.github/workflows/rust.yml` run it: add the name to the `binaries` of a job that shares its build, or add an entry. A test of xtask fails when a binary runs in no job or in two.
+1. Add a `[[bin]]` named `sim-<name>` to the package, with its `main` calling [`campaign::main`](../part3-building/05-running.md#two-ways-to-run), which reads the flags, prints the reports and gives the exit code.
+2. Add a `SimBinary` entry to `SIM_BINARIES` in `crates/xtask/src/main.rs`: `SimBinary::example("sim-<name>")` for `moonpool-sim-examples`, `SimBinary::rpc(..)` for `moonpool-rpc-sim`, or `SimBinary::new(name, package, sancov_crates)` otherwise. Add `.optimized()` when its seeds take minutes.
+3. Make one entry of the `sim` matrix in `.github/workflows/rust.yml` run it: add the name to the `binaries` of a job that shares its build, or add an entry. A test of xtask fails when a binary runs in no job or in two.
 5. Run `cargo xtask sim list <name>` and `cargo xtask sim run <name>` once locally.
 
 A binary that needs a flag (a seed, a mode) reads it from `std::env::args()` and gets it through `cargo xtask sim run <name> -- <flag>`.

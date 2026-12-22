@@ -672,11 +672,11 @@ before that end read as never written. Under a rotted entry the open then
 refused a double fault that the simulator counted as one lost record. The
 open now reads such a file to its end, then zeros.
 
-`JOURNAL_SIM_SEEDS` raises the seed count of each run, `JOURNAL_SIM_SEED`
-replays one seed, and `JOURNAL_SIM_RUN` (`faulty`, `honest`, `keyed`,
-`chain-faulty`, `chain-honest`, `canary`) runs one run alone. The
-`canary` run replays `JOURNAL_SIM_CANARY_SEEDS` seeds (8 by default) of
-each of the five others under the determinism canary.
+The five runs are `faulty`, `honest`, `keyed`, `chain-faulty` and
+`chain-honest`, and 8 seeds of each run twice under the determinism canary.
+`cargo xtask sim run journal -- --run honest --seeds 5000` runs one of them on
+more seeds, and `--seed <seed>` replays one seed
+([the flags](../part3-building/05-running.md#the-flags-of-a-simulation-binary)).
 
 ## On a Real Disk
 

@@ -24,7 +24,6 @@
 //!     Attrition, AttritionScope, Chaos, ChaosMode, SimulationBuilder,
 //! };
 //! use moonpool_sim_examples::journal::{Disk, JournalNode, JournalWorkload};
-//! use moonpool_sim_examples::support::finish_or_exit_on_failure;
 //!
 //! let report = SimulationBuilder::new()
 //!     .processes(1, || Box::new(JournalNode(Disk::Honest)))
@@ -53,7 +52,8 @@
 //!     .set_iterations(1)
 //!     .run()
 //!     .expect("simulation configuration is valid");
-//! finish_or_exit_on_failure(&report);
+//! report.eprint();
+//! assert_eq!(report.exit_code(), 0);
 //! ```
 //!
 //! # Examples
@@ -66,7 +66,7 @@
 //! | [`axum_web`] | `sim-axum-web` | An axum router served over simulated TCP through hyper. hyper is not deterministic: this is an example only |
 //! | [`metrics_service`] | `sim-metrics-service` | A key/value service instrumented with `prometheus`, reported through `moonpool-prometheus` |
 //! | [`topology`] | `sim-topology` | A 3 datacenter, 3 zone, 3 machine cluster under machine-scoped attrition |
-//! | [`support`] | | Shared plumbing: error helpers, an attrition preset, exit-code handling |
+//! | [`support`] | | Shared plumbing: error helpers, an attrition preset, the exploration report |
 //!
 //! Run one example, or every example:
 //!

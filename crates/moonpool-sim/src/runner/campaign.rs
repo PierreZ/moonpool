@@ -13,6 +13,13 @@
 //!
 //! So the seeds, the verdict of each one and the counts of the report do not
 //! depend on the number of threads.
+//!
+//! [`main`] is the entry point of a simulation binary: it reads the command
+//! line, gives each campaign to [`run`] and judges its report.
+
+mod entry;
+
+pub use entry::{Run, main};
 
 use super::builder::{IterationControl, SimulationBuilder, WorkloadEntry};
 use super::context::ProviderBundle;
