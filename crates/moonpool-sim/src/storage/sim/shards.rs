@@ -50,15 +50,17 @@ impl StorageState {
             .collect();
         let now = self.disk_now(ip);
         let view = self.record_view(ip, &now);
+        let (whole, records) = costs(&view, &machine, &|shard| self.repairs_of(shard));
+        marks.ruined = whole
+            .iter()
+            .filter(|shard| view.ruined.iter().any(|ruined| **ruined == ***shard))
+            .cloned()
+            .collect();
         if self.failed_disks.contains(&ip) {
+            // No copy answers until the reboot that ends the failure. A copy
+            // with nothing to rebuild it from is still ruined after it.
             marks.damaged = machine.iter().cloned().collect();
         } else {
-            let (whole, records) = costs(&view, &machine, &|shard| self.repairs_of(shard));
-            marks.ruined = whole
-                .iter()
-                .filter(|shard| view.ruined.iter().any(|ruined| **ruined == ***shard))
-                .cloned()
-                .collect();
             marks.damaged = whole;
             for (shard, ids) in records {
                 marks.records.entry(shard).or_default().damaged = ids;
@@ -1770,6 +1772,14 @@ mod tests {
                     .to_string()
             ),
             "B can heal from its twin, A cannot: a wipe of B leaves only C"
+        );
+        // The failure of A's disk hides nothing: the reboot that ends it
+        // brings back the same bytes, with nothing to heal from.
+        sim.fail_disk_for_process(ip(A));
+        sim.refresh_shard_copies(None);
+        assert!(
+            book.check(&Fault::Wipe(ip(B))).is_err(),
+            "A is ruined under its failed disk: a wipe of B leaves only C"
         );
     }
 
