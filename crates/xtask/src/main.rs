@@ -8,6 +8,7 @@ struct SimBinary {
     name: &'static str,
     package: &'static str,
     sancov_crates: &'static str,
+    optimized: bool,
 }
 
 impl SimBinary {
@@ -16,7 +17,17 @@ impl SimBinary {
             name,
             package,
             sancov_crates,
+            optimized: false,
         }
+    }
+
+    /// Build with `opt-level = 1`: the build takes about a minute longer and
+    /// the seeds run several times faster, so it pays off for a campaign that
+    /// simulates for minutes, not for one that simulates for seconds. Debug
+    /// assertions and overflow checks stay on, and a seed gives the same run.
+    const fn optimized(mut self) -> Self {
+        self.optimized = true;
+        self
     }
 
     /// A binary of the `moonpool-sim-examples` package, instrumenting that crate.
@@ -24,9 +35,11 @@ impl SimBinary {
         Self::new(name, SIM_EXAMPLES_PACKAGE, SIM_EXAMPLES_CRATE)
     }
 
-    /// A binary of the `moonpool-rpc-sim` package, instrumenting the RPC crates.
+    /// A binary of the `moonpool-rpc-sim` package, instrumenting the RPC
+    /// crates. All of them are optimized, for the long qualification campaign:
+    /// they run in one CI job and share one build.
     const fn rpc(name: &'static str) -> Self {
-        Self::new(name, "moonpool-rpc-sim", "moonpool_rpc,moonpool_rpc_sim")
+        Self::new(name, "moonpool-rpc-sim", "moonpool_rpc,moonpool_rpc_sim").optimized()
     }
 
     /// Display name without the `sim-` prefix.
@@ -41,7 +54,7 @@ const WORKSPACE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 const SIM_BINARIES: &[SimBinary] = &[
     SimBinary::example("sim-maze-explore"),
-    SimBinary::example("sim-dungeon-explore"),
+    SimBinary::example("sim-dungeon-explore").optimized(),
     SimBinary::new(
         "sim-frontier-explore",
         "moonpool-explorer",
@@ -55,12 +68,14 @@ const SIM_BINARIES: &[SimBinary] = &[
         "sim-journal",
         SIM_EXAMPLES_PACKAGE,
         "moonpool_sim_examples,moonpool_journal",
-    ),
+    )
+    .optimized(),
     SimBinary::new(
         "sim-helix",
         SIM_EXAMPLES_PACKAGE,
         "moonpool_sim_examples,moonpool_journal",
-    ),
+    )
+    .optimized(),
     // The site's small system. Its crate builds moonpool-sim without the
     // explorer (it compiles to wasm), so nothing provides the sancov hooks:
     // no instrumentation, the coverage signal is the assertions.
@@ -238,6 +253,9 @@ fn simulation_command(binary: &SimBinary, extra_args: &[String]) -> Command {
             &target_dir,
         ])
         .env("SANCOV_CRATES", binary.sancov_crates);
+    if binary.optimized {
+        command.env("CARGO_PROFILE_DEV_OPT_LEVEL", "1");
+    }
     if !extra_args.is_empty() {
         command.arg("--").args(extra_args);
     }
@@ -333,6 +351,46 @@ mod tests {
             "target/sancov/moonpool-journal-moonpool-sim-examples"
         );
         assert_ne!(sancov_target_dir("a"), sancov_target_dir("b"));
+    }
+
+    #[test]
+    fn only_an_optimized_binary_raises_the_optimization_level() {
+        for binary in SIM_BINARIES {
+            let command = simulation_command(binary, &[]);
+            let level = command
+                .get_envs()
+                .find(|(key, _)| *key == "CARGO_PROFILE_DEV_OPT_LEVEL")
+                .and_then(|(_, value)| value);
+            let expected = binary.optimized.then_some(std::ffi::OsStr::new("1"));
+            assert_eq!(level, expected, "{}", binary.name);
+        }
+    }
+
+    #[test]
+    fn each_binary_runs_in_exactly_one_ci_job() {
+        let workflow =
+            std::fs::read_to_string(format!("{WORKSPACE_ROOT}/.github/workflows/rust.yml"))
+                .expect("rust.yml is in the repository");
+        let jobs: Vec<Vec<String>> = workflow
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("binaries: "))
+            .map(|filters| filters.split_whitespace().map(str::to_owned).collect())
+            .collect();
+        for binary in SIM_BINARIES {
+            let count = jobs
+                .iter()
+                .filter(|filters| {
+                    filter_binaries(filters)
+                        .iter()
+                        .any(|b| b.name == binary.name)
+                })
+                .count();
+            assert_eq!(
+                count, 1,
+                "CI jobs of the `sim` matrix that run {}",
+                binary.name
+            );
+        }
     }
 
     #[test]

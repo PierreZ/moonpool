@@ -18,16 +18,14 @@ Inside the Nix shell the command is `nix develop --command cargo xtask sim run m
 
 ## Registered Binaries
 
-| Display name | Package | `SANCOV_CRATES` |
-|--------------|---------|-----------------|
-| `maze-explore` | `moonpool-sim-examples` | `moonpool_sim_examples` |
-| `dungeon-explore` | `moonpool-sim-examples` | `moonpool_sim_examples` |
-| `frontier-explore` | `moonpool-explorer` | `moonpool_explorer` |
-| `axum-web` | `moonpool-sim-examples` | `moonpool_sim_examples` |
-| `metrics-service` | `moonpool-sim-examples` | `moonpool_sim_examples` |
-| `topology` | `moonpool-sim-examples` | `moonpool_sim_examples` |
-| `journal` | `moonpool-sim-examples` | `moonpool_sim_examples,moonpool_journal` |
-| `rpc-foundations`, `rpc-delivery`, `rpc-interfaces`, `rpc-streams`, `rpc-security`, `rpc-qualification` | `moonpool-rpc-sim` | `moonpool_rpc,moonpool_rpc_sim` |
+| Display name | Package | `SANCOV_CRATES` | `opt-level` |
+|--------------|---------|-----------------|-------------|
+| `maze-explore`, `axum-web`, `metrics-service`, `topology`, `operator` | `moonpool-sim-examples` | `moonpool_sim_examples` | 0 |
+| `dungeon-explore` | `moonpool-sim-examples` | `moonpool_sim_examples` | 1 |
+| `frontier-explore` | `moonpool-explorer` | `moonpool_explorer` | 0 |
+| `journal`, `helix` | `moonpool-sim-examples` | `moonpool_sim_examples,moonpool_journal` | 1 |
+| `transfer` | `moonpool-wasm-demo` | none | 0 |
+| `rpc-foundations`, `rpc-delivery`, `rpc-interfaces`, `rpc-streams`, `rpc-security`, `rpc-tls`, `rpc-qualification` | `moonpool-rpc-sim` | `moonpool_rpc,moonpool_rpc_sim` | 1 |
 
 The list is the `SIM_BINARIES` constant in `crates/xtask/src/main.rs`.
 
@@ -44,6 +42,8 @@ Two details matter:
 1. **A target directory per crate set.** `SANCOV_CRATES` is not part of cargo's fingerprint. In a shared directory, cargo would serve a crate built with the instrumentation of the previous binary, or with none. So each set of instrumented crates builds in its own `target/sancov/<crates>`.
 2. **The RUSTC_WRAPPER.** The Nix shell exports `RUSTC_WRAPPER=scripts/sancov-rustc.sh`. The wrapper reads `SANCOV_CRATES` and adds, for the listed crates only, `-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=3 -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Ccodegen-units=1`. It never instruments build scripts or proc macros. With `SANCOV_CRATES` unset it passes through to rustc unchanged.
 
+A campaign that simulates for minutes is marked `.optimized()`: xtask builds it with `CARGO_PROFILE_DEV_OPT_LEVEL=1`. The build takes about a minute longer and the seeds run several times faster. Debug assertions and overflow checks stay on, and a seed gives the same run. LLVM merges branches, so the instrumented edge count is lower than at level 0.
+
 Only the crates in `SANCOV_CRATES` get counters. Instrument the crate under test and the library whose branches the campaign exercises (`moonpool_journal` for the journal campaign), not the whole framework. More instrumented edges make the plateau slower to reach.
 
 ## What Coverage Changes
@@ -56,12 +56,12 @@ Without the wrapper (plain `cargo run`), the binary still runs. It only loses th
 
 1. Add a `[[bin]]` named `sim-<name>` to the package, with its `main` calling `SimulationBuilder::run()` and `report.eprint()`.
 2. Exit non-zero when `report.is_failure()` is true.
-3. Add a `SimBinary` entry to `SIM_BINARIES` in `crates/xtask/src/main.rs`: `SimBinary::example("sim-<name>")` for `moonpool-sim-examples`, `SimBinary::rpc(..)` for `moonpool-rpc-sim`, or `SimBinary::new(name, package, sancov_crates)` otherwise.
-4. Add the display name to the `sim` matrix in `.github/workflows/rust.yml`.
+3. Add a `SimBinary` entry to `SIM_BINARIES` in `crates/xtask/src/main.rs`: `SimBinary::example("sim-<name>")` for `moonpool-sim-examples`, `SimBinary::rpc(..)` for `moonpool-rpc-sim`, or `SimBinary::new(name, package, sancov_crates)` otherwise. Add `.optimized()` when its seeds take minutes.
+4. Make one entry of the `sim` matrix in `.github/workflows/rust.yml` run it: add the name to the `binaries` of a job that shares its build, or add an entry. A test of xtask fails when a binary runs in no job or in two.
 5. Run `cargo xtask sim list <name>` and `cargo xtask sim run <name>` once locally.
 
 A binary that needs a flag (a seed, a mode) reads it from `std::env::args()` and gets it through `cargo xtask sim run <name> -- <flag>`.
 
 ## In CI
 
-The `sim` job runs each registered binary as one matrix entry with `nix develop --command cargo xtask sim run <name>`, with `fail-fast: false`, and uploads the log on failure. The `macos` job runs `cargo xtask sim run frontier-explore` as well, because the explorer's `fork`, `waitpid` and `MAP_SHARED` usage and the Mach-O sancov sections must keep working on Darwin.
+The `sim` job runs `nix develop --command cargo xtask sim run <binaries>` for each entry of its matrix, with `fail-fast: false`, and uploads the log on failure. The short example campaigns share one entry and the RPC campaigns share another, because each entry pays for its own build. xtask runs every binary of an entry even when one fails, and its summary names the failures. The `macos` job runs `cargo xtask sim run frontier-explore` as well, because the explorer's `fork`, `waitpid` and `MAP_SHARED` usage and the Mach-O sancov sections must keep working on Darwin.
