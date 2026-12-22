@@ -413,6 +413,12 @@ impl SimWorld {
         self.inner.read().storage.fault_kind_allowed(ip, kind)
     }
 
+    /// The kill of `ip` is decided, and lands a scheduler tick later: what
+    /// the process still does to its disk in that tick never reaches it.
+    pub(crate) fn decide_kill(&self, ip: IpAddr) {
+        self.inner.write().storage.decide_kill(ip);
+    }
+
     /// Record `fault` in the fault engine with no judgement: a fault the
     /// code caused itself. The copies are read off the disks first, so the
     /// copies a crash tears count as they are now.

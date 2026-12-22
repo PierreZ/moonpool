@@ -221,7 +221,7 @@ impl FaultInjector for Partitioner {
 
 | Group | Methods |
 |-------|---------|
-| Reboots | `reboot(ip, kind)`, `reboot_with_delays(..)`, `crash(ip)`, `crash_for(ip, down)`, `restart(ip)`, `reboot_random(kind)`, `reboot_tagged(..)`, `reboot_machine(..)`, `reboot_domain(..)`, `dead_count()`, `is_dead(ip)` |
+| Reboots | `reboot(ip, kind)`, `reboot_with_delays(..)`, `crash(ip)`, `crash_for(ip, down)`, `restart(ip)`, `reboot_random(kind)`, `reboot_tagged(..)`, `reboot_machine(..)`, `reboot_domain(..)`, `dead_count()`, `is_dead(ip)`. A kill with no grace lands one scheduler tick after its decision; a change to the disk that the process submits in that tick parks and never lands. |
 | Network | `partition(a, b)`, `heal_partition(a, b)`, `is_partitioned(a, b)` |
 | Storage | `durable_bytes(ip, path)`, `corrupt_bytes(..)`, `fail_file_with_eio(..)`, `clear_file_eio(..)`, `set_disk_capacity(ip, Option<DiskCapacity>)`, `disk_space(ip)` |
 | Slowness | `set_slowness(ip, Slowness)`, `slowness(ip)`, `cpu_model()` |

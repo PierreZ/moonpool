@@ -1014,7 +1014,10 @@ impl StorageEngine {
         let file_id = self.open_file_id(handle_id)?;
         let owner_ip = self.owner_ip(file_id)?;
         let immune = self.file_immune(file_id);
-        data.truncate(self.shorten_transfer(owner_ip, data.len(), immune));
+        let parks = self.parks_mutation(owner_ip);
+        if !parks {
+            data.truncate(self.shorten_transfer(owner_ip, data.len(), immune));
+        }
         let len = data.len();
         let keys = self.write_keys(file_id, offset, len);
         let pending = PendingStorageOp {
@@ -1030,6 +1033,9 @@ impl StorageEngine {
             keys,
             sync_point: None,
         };
+        if parks {
+            return self.park_operation(pending, StorageActions::default());
+        }
         if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
             return self.park_operation(pending, actions);
         }
@@ -1150,6 +1156,9 @@ impl StorageEngine {
             keys: Vec::new(),
             sync_point: None,
         };
+        if self.parks_mutation(owner_ip) {
+            return self.park_operation(pending, StorageActions::default());
+        }
         if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
             return self.park_operation(pending, actions);
         }
@@ -1294,6 +1303,26 @@ impl StorageEngine {
         }
         assert_reachable!("disk: failed, every later I/O parks forever");
         Some(self.fail_disk(owner_ip))
+    }
+
+    /// The kill of `ip` is decided, and lands a scheduler tick later: from
+    /// now on the process changes nothing on its disk (see
+    /// [`parks_mutation`](Self::parks_mutation)).
+    pub(crate) fn decide_kill(&mut self, ip: IpAddr) {
+        self.state.kill_decided.insert(ip);
+    }
+
+    /// Whether a change to `ip`'s disk submitted now parks because the kill
+    /// of the machine is decided. The kill was judged on the disk of that
+    /// moment: a change that counted after it would cost a copy that nobody
+    /// judged. A sync of a file does not park: it can only make bytes durable
+    /// that the kill was judged to lose.
+    pub(super) fn parks_mutation(&self, ip: IpAddr) -> bool {
+        let parks = self.state.kill_decided.contains(&ip);
+        if parks {
+            assert_reachable!("disk: a change after a decided kill never reaches the disk");
+        }
+        parks
     }
 
     /// Register `pending` as in flight without scheduling its completion.
@@ -1691,8 +1720,9 @@ impl StorageEngine {
     /// as on every real backend: it is detached and its completion applies
     /// the effect at its scheduled time, unless the
     /// [`dropped_mutation_discard_probability`] coin says it never reached
-    /// the device. A mutation parked on a failed disk never completes either
-    /// way, so it is removed like a read.
+    /// the device. A mutation parked on a failed disk, or after the kill of its
+    /// machine was decided, never completes either way, so it is removed like
+    /// a read.
     ///
     /// [`dropped_mutation_discard_probability`]: StorageConfiguration::dropped_mutation_discard_probability
     pub(crate) fn cancel_operation(&mut self, operation_id: OperationId) -> StorageActions {
@@ -1846,6 +1876,7 @@ impl StorageEngine {
     pub(crate) fn simulate_exit(&mut self, ip: IpAddr) -> StorageActions {
         let file_ids = self.files_owned_by(ip);
         let mut actions = StorageActions::default();
+        self.state.kill_decided.remove(&ip);
         // The boot ends: the writes its declarations wait for never come.
         self.state.records.crashed(ip);
         self.end_in_flight_io(ip, &file_ids, true, &mut actions);
@@ -1884,6 +1915,7 @@ impl StorageEngine {
         // The reboot replaces a failed disk; the operations it parked are
         // failed below with the rest of the process's in-flight I/O.
         self.state.failed_disks.remove(&ip);
+        self.state.kill_decided.remove(&ip);
         let config = self.state.config_for(ip).clone();
         let armed = self.state.barrier_violation_armed;
         let file_ids = self.files_owned_by(ip);
@@ -1980,6 +2012,7 @@ impl StorageEngine {
     /// episode — see [`simulate_crash`](Self::simulate_crash)).
     pub(crate) fn wipe_process(&mut self, ip: IpAddr) -> StorageActions {
         self.state.failed_disks.remove(&ip);
+        self.state.kill_decided.remove(&ip);
         self.state.records.crashed(ip);
         self.state.claims.remove(&ip);
         self.state.families.remove(&ip);
