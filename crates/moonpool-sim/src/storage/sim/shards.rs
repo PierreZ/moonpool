@@ -3351,4 +3351,91 @@ mod tests {
             "B's disk holds damage: A's copy must stay whole"
         );
     }
+
+    /// Declare `name` on the three machines.
+    fn declare_on_all(book: &ShardBook, name: &str, keep: Keep, repairs: Option<bool>) {
+        book.declare(
+            Some(ip(A)),
+            Duration::ZERO,
+            Declaration {
+                name: name.to_string(),
+                keep: Some(keep),
+                sets: Some(vec![replicas([A, B, C])]),
+                epoch: None,
+                site: "test:all",
+                repairs,
+            },
+        );
+    }
+
+    fn at(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn judged_damage_that_shows_for_a_later_shard_stays_judged() {
+        let (mut sim, book) = world();
+        declare_on_all(&book, "t", Keep::Majority, None);
+        for machine in [A, B, C] {
+            write_on(&mut sim, machine, &[("d/a", Said::Claim)], true);
+        }
+        sim.refresh_shard_copies(None);
+        assert!(
+            sim.corrupt_process_file_bytes_gated(ip(A), "d/a", 0..512)
+                .expect("the file is there")
+        );
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("t"), BTreeSet::new(), "t names nothing yet");
+        for machine in [A, B, C] {
+            sim.inner
+                .write()
+                .storage
+                .claim_file(ip(machine), "t", "d/a");
+        }
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("t"), BTreeSet::from([ip(A)]));
+        declare_on_all(&book, "t", Keep::All, None);
+        assert_eq!(book.tick(at(1)), Vec::new(), "the call did it");
+    }
+
+    #[test]
+    fn judged_damage_that_shows_once_the_code_repairs_stays_judged() {
+        let (mut sim, book) = world();
+        declare_on_all(&book, "s", Keep::Majority, Some(false));
+        let files = &[("d/a", Said::Record(1)), ("d/b", Said::Nothing)];
+        for machine in [A, B, C] {
+            write_on(&mut sim, machine, files, true);
+        }
+        sim.refresh_shard_copies(None);
+        assert!(
+            sim.corrupt_process_file_bytes_gated(ip(A), "d/b", 0..512)
+                .expect("the file is there")
+        );
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::new(), "no record is there");
+        declare_on_all(&book, "s", Keep::Majority, Some(true));
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]));
+        declare_on_all(&book, "s", Keep::All, Some(true));
+        assert_eq!(book.tick(at(1)), Vec::new(), "the call did it");
+    }
+
+    #[test]
+    fn unjudged_damage_does_not_hide_behind_a_crash_of_the_code() {
+        let (mut sim, book) = world();
+        for machine in [A, B, C] {
+            write_on(&mut sim, machine, &[("d/a", Said::Nothing)], true);
+        }
+        assert!(
+            sim.corrupt_process_file_bytes_gated(ip(A), "d/a", 0..512)
+                .expect("the file is there")
+        );
+        sim.record_fault(&Fault::Reboot(ip(B)));
+        sim.simulate_crash_for_process(ip(B), true);
+        sim.crash_landed_in_shards(ip(B));
+        assert_eq!(book.tick(at(1)), Vec::new(), "nothing was torn");
+        sim.corrupt_process_file_bytes(ip(B), "d/a", 0..512)
+            .expect("the file is there");
+        assert_eq!(book.tick(at(2)).len(), 1, "nobody judged it");
+    }
 }

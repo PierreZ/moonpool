@@ -663,6 +663,20 @@ impl StorageEngine {
         std::mem::take(&mut self.state.crash_reports)
     }
 
+    /// Run `damage`, which places damage that nobody judged. The disks are
+    /// read before it and after it, so the fault engine knows this damage
+    /// from the damage that it judged.
+    pub(crate) fn unjudged<T>(&mut self, damage: impl FnOnce(&mut Self) -> T) -> T {
+        self.refresh_shards();
+        let placed = damage(self);
+        if let Some(book) = self.shard_book() {
+            book.reading_unjudged(true);
+            self.refresh_shards();
+            book.reading_unjudged(false);
+        }
+        placed
+    }
+
     /// Plant a latent read fault on `sectors` of `path`.
     pub(crate) fn corrupt_file(
         &mut self,

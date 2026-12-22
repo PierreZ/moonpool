@@ -262,6 +262,9 @@ struct Book {
     shards: BTreeMap<String, ShardState>,
     events: Vec<ShardEvent>,
     counts: ShardCounts,
+    /// The disks are read for damage that nobody judged
+    /// ([`ShardBook::reading_unjudged`]).
+    unjudged: bool,
     /// The machines of each dynamic group that no declaration named yet:
     /// they hold the group's guard.
     guards: BTreeMap<String, BTreeSet<IpAddr>>,
@@ -759,7 +762,11 @@ impl ShardBook {
         // judged once every disk of this read told whether the shard is
         // keyed: a later disk may be the first to show it.
         let mut unkeyed: Vec<(IpAddr, String)> = Vec::new();
+        let judged = !book.unjudged;
         for (ip, held, mut marks) in marks {
+            if judged {
+                book.engine.expect_damage(ip);
+            }
             for name in held {
                 // The records first: a fresh copy's first read judges them.
                 let records = marks.records.remove(&name).unwrap_or_default();
@@ -780,9 +787,18 @@ impl ShardBook {
                 }
             }
         }
+        book.engine.expect_nothing();
         for (ip, name) in unkeyed {
             book.engine.unkeyed(ip, &name);
         }
+    }
+
+    /// The next reads show damage that a scenario placed with no judgement
+    /// (`true`), so it is lost by nobody; or are ordinary reads again. An
+    /// ordinary read shows only damage that the engine judged, or that the
+    /// kill of the machine tore.
+    pub(crate) fn reading_unjudged(&self, unjudged: bool) {
+        self.lock().unjudged = unjudged;
     }
 
     /// Whether the code of `name` repairs damage in its copies

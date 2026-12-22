@@ -547,7 +547,10 @@ impl SimWorld {
         path: &str,
         sectors: std::ops::Range<u64>,
     ) -> Result<(), StorageError> {
-        self.inner.write().storage.corrupt_file(path, sectors)
+        self.inner
+            .write()
+            .storage
+            .unjudged(|storage| storage.corrupt_file(path, sectors))
     }
 
     /// Make reads and/or writes touching `sectors` of `path` fail with an I/O
@@ -600,7 +603,10 @@ impl SimWorld {
         path: &str,
         bytes: std::ops::Range<u64>,
     ) -> Result<(), StorageError> {
-        self.inner.write().storage.corrupt_bytes(ip, path, bytes)
+        self.inner
+            .write()
+            .storage
+            .unjudged(|storage| storage.corrupt_bytes(ip, path, bytes))
     }
 
     /// [`corrupt_process_file_bytes`](Self::corrupt_process_file_bytes),
@@ -798,7 +804,7 @@ impl SimWorld {
         self.inner
             .write()
             .storage
-            .corrupt_durable_out_of_band(path, sector)
+            .unjudged(|storage| storage.corrupt_durable_out_of_band(path, sector))
     }
 
     /// Set storage configuration for a specific process.
