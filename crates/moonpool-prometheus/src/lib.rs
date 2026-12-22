@@ -133,7 +133,9 @@
 //! get-or-register: a process that boots a second time looks its metrics up
 //! instead of failing with `AlreadyReg`. The lookup checks the label names
 //! and the histogram buckets: a second registration of a name with another
-//! shape is an error, not the first metric.
+//! shape is an error, not the first metric. Two histograms with one name in
+//! two namespaces or subsystems, or with other constant labels, are two
+//! metrics.
 //!
 //! ## Examples
 //!
@@ -149,7 +151,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use moonpool_core::metrics::{
-    HistogramValue, MetricClock, MetricPoint, MetricSample, MetricValue, MetricsSource,
+    HistogramValue, MetricClock, MetricPoint, MetricSample, MetricValue, MetricsSource, SeriesKey,
     SeriesRecorder,
 };
 use prometheus::core::Collector;
@@ -170,9 +172,9 @@ pub use handles::{
 pub struct PrometheusSource {
     registry: Registry,
     recorder: SeriesRecorder,
-    /// Every metric registered through this source, by name, kept so a
-    /// rebooted process can look it up, with the shape it was registered
-    /// with.
+    /// Every metric registered through this source, by its [`identity`],
+    /// kept so a rebooted process can look it up, with the shape it was
+    /// registered with.
     cache: Mutex<BTreeMap<String, Cached>>,
 }
 
@@ -322,7 +324,7 @@ impl PrometheusSource {
     ///
     /// As [`histogram_with_buckets`](Self::histogram_with_buckets).
     pub fn histogram_with_opts(&self, opts: HistogramOpts) -> prometheus::Result<SimHistogram> {
-        let name = opts.common_opts.name.clone();
+        let name = identity(&opts.common_opts).to_string();
         let shape = Shape::histogram(&opts, &[]);
         let histogram = self.get_or_register(&name, "histogram", shape, || {
             self.register(Histogram::with_opts(opts)?)
@@ -347,7 +349,7 @@ impl PrometheusSource {
         })?;
         Ok(SimCounterVec::new(
             family,
-            name.to_owned(),
+            SeriesKey::new(name, Vec::new()),
             shape.labels,
             self.recorder.clone(),
         ))
@@ -370,7 +372,7 @@ impl PrometheusSource {
         })?;
         Ok(SimGaugeVec::new(
             family,
-            name.to_owned(),
+            SeriesKey::new(name, Vec::new()),
             shape.labels,
             self.recorder.clone(),
         ))
@@ -386,14 +388,17 @@ impl PrometheusSource {
         opts: HistogramOpts,
         labels: &[&str],
     ) -> prometheus::Result<SimHistogramVec> {
-        let name = opts.common_opts.name.clone();
+        let identity = identity(&opts.common_opts);
         let shape = Shape::histogram(&opts, labels);
-        let family = self.get_or_register(&name, "histogram vec", shape.clone(), || {
-            self.register(HistogramVec::new(opts, labels)?)
-        })?;
+        let family = self.get_or_register(
+            &identity.to_string(),
+            "histogram vec",
+            shape.clone(),
+            || self.register(HistogramVec::new(opts, labels)?),
+        )?;
         Ok(SimHistogramVec::new(
             family,
-            name,
+            identity,
             shape.labels,
             self.recorder.clone(),
         ))
@@ -405,7 +410,7 @@ impl PrometheusSource {
         Ok(collector)
     }
 
-    /// Look a metric up by name, registering it on first use.
+    /// Look a metric up by its [`identity`], registering it on first use.
     ///
     /// The cache is what makes reboots work: a process that boots again finds
     /// its metrics already registered rather than hitting `AlreadyReg`. A name
@@ -492,6 +497,18 @@ impl MetricsSource for PrometheusSource {
     }
 }
 
+/// What tells one metric from another in a registry: the full name
+/// (namespace, subsystem and name) and the constant labels, sorted. The
+/// scrape names the series in the same way.
+fn identity(opts: &Opts) -> SeriesKey {
+    let labels = opts
+        .const_labels
+        .iter()
+        .map(|(label, value)| (label.clone(), value.clone()))
+        .collect();
+    SeriesKey::new(opts.fq_name(), labels)
+}
+
 /// Map one `prometheus` metric onto the registry-agnostic value model.
 ///
 /// A summary degrades to a histogram carrying only count and sum: its
@@ -563,6 +580,91 @@ mod tests {
             panic!("other label names must be refused");
         };
         assert!(error.to_string().contains("already registered with labels"));
+    }
+
+    struct Frozen;
+    impl MetricClock for Frozen {
+        fn now_ms(&self) -> u64 {
+            1
+        }
+    }
+
+    /// A source with a clock, so it records series.
+    fn clocked() -> PrometheusSource {
+        let source = PrometheusSource::default();
+        source.set_clock(Arc::new(Frozen));
+        source
+    }
+
+    /// Observe 1.0 in one histogram and 2.0 in the other, and give the
+    /// series of both the scrape and the recorder.
+    fn observe_apart(first: HistogramOpts, second: HistogramOpts) -> [Vec<String>; 2] {
+        let source = clocked();
+        let first = source.histogram_with_opts(first).expect("first");
+        let second = source.histogram_with_opts(second).expect("second");
+        first.observe(1.0);
+        second.observe(2.0);
+        assert_eq!((first.count(), second.count()), (1, 1));
+        let scraped = source
+            .collect()
+            .iter()
+            .map(MetricSample::sort_key)
+            .collect();
+        [scraped, source.series().into_keys().collect()]
+    }
+
+    #[test]
+    fn two_namespaces_are_two_metrics() {
+        let latency = |namespace: &str| HistogramOpts::new("latency", "h").namespace(namespace);
+        let [scraped, recorded] = observe_apart(latency("reads"), latency("writes"));
+        assert_eq!(scraped, ["reads_latency", "writes_latency"]);
+        assert_eq!(recorded, scraped);
+    }
+
+    #[test]
+    fn two_constant_labels_are_two_metrics() {
+        let latency = |op: &str| {
+            HistogramOpts::new("latency", "h")
+                .const_label("op", op)
+                .const_label("node", "a")
+        };
+        let [scraped, recorded] = observe_apart(latency("read"), latency("write"));
+        assert_eq!(
+            scraped,
+            [
+                r#"latency{node="a",op="read"}"#,
+                r#"latency{node="a",op="write"}"#
+            ]
+        );
+        assert_eq!(recorded, scraped);
+    }
+
+    #[test]
+    fn a_family_keeps_its_namespace_and_constant_labels() {
+        let source = clocked();
+        for namespace in ["reads", "writes"] {
+            let opts = HistogramOpts::new("latency", "h")
+                .namespace(namespace)
+                .const_label("zone", "z");
+            let family = source.histogram_vec(opts, &["node"]).expect("a family");
+            let child = family.with_label_values(&["a"]).expect("one label");
+            child.observe(1.0);
+            assert_eq!(child.count(), 1);
+        }
+        let recorded: Vec<String> = source.series().into_keys().collect();
+        assert_eq!(
+            recorded,
+            [
+                r#"reads_latency{node="a",zone="z"}"#,
+                r#"writes_latency{node="a",zone="z"}"#
+            ]
+        );
+        let scraped: Vec<String> = source
+            .collect()
+            .iter()
+            .map(MetricSample::sort_key)
+            .collect();
+        assert_eq!(scraped, recorded);
     }
 
     #[test]

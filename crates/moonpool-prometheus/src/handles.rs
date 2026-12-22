@@ -298,7 +298,8 @@ macro_rules! labelled_family {
         #[derive(Clone)]
         pub struct $name {
             inner: $inner,
-            name: String,
+            /// The full name and the constant labels.
+            identity: SeriesKey,
             labels: Vec<String>,
             recorder: SeriesRecorder,
         }
@@ -306,13 +307,13 @@ macro_rules! labelled_family {
         impl $name {
             pub(crate) fn new(
                 inner: $inner,
-                name: String,
+                identity: SeriesKey,
                 labels: Vec<String>,
                 recorder: SeriesRecorder,
             ) -> Self {
                 Self {
                     inner,
-                    name,
+                    identity,
                     labels,
                     recorder,
                 }
@@ -327,7 +328,7 @@ macro_rules! labelled_family {
                 let child = self.inner.get_metric_with_label_values(values)?;
                 Ok($child::new(
                     child,
-                    series_key(&self.name, &self.labels, values),
+                    series_key(&self.identity, &self.labels, values),
                     self.recorder.clone(),
                 ))
             }
@@ -360,12 +361,13 @@ labelled_family!(
     "Get the histogram for one label combination."
 );
 
-/// Build the series identity for a labelled child: `name{key="value",...}`.
+/// Build the series identity for a labelled child of the family `identity`:
+/// `name{key="value",...}`, its constant labels included.
 ///
 /// Goes through [`SeriesKey`] so the key is the one a scraped `MetricSample`
 /// produces for the same series (pairs sorted by label name), letting the
 /// recorded series and the final scrape line up.
-fn series_key(name: &str, label_names: &[String], values: &[&str]) -> String {
+fn series_key(identity: &SeriesKey, label_names: &[String], values: &[&str]) -> String {
     debug_assert_eq!(
         label_names.len(),
         values.len(),
@@ -375,22 +377,27 @@ fn series_key(name: &str, label_names: &[String], values: &[&str]) -> String {
         .iter()
         .zip(values)
         .map(|(k, v)| (k.clone(), (*v).to_owned()))
+        .chain(identity.labels.iter().cloned())
         .collect();
-    SeriesKey::new(name, pairs).to_string()
+    SeriesKey::new(&identity.metric, pairs).to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn plain(name: &str) -> SeriesKey {
+        SeriesKey::new(name, Vec::new())
+    }
+
     #[test]
     fn series_key_sorts_labels() {
         let names = vec!["method".to_owned(), "code".to_owned()];
         assert_eq!(
-            series_key("requests_total", &names, &["GET", "200"]),
+            series_key(&plain("requests_total"), &names, &["GET", "200"]),
             r#"requests_total{code="200",method="GET"}"#
         );
-        assert_eq!(series_key("uptime", &[], &[]), "uptime");
+        assert_eq!(series_key(&plain("uptime"), &[], &[]), "uptime");
     }
 
     #[test]
@@ -399,7 +406,7 @@ mod tests {
         // (`2` < `=`); the scrape sorts by label name.
         let names = vec!["code2".to_owned(), "code".to_owned()];
         assert_eq!(
-            series_key("requests_total", &names, &["b", "a"]),
+            series_key(&plain("requests_total"), &names, &["b", "a"]),
             r#"requests_total{code="a",code2="b"}"#
         );
     }
