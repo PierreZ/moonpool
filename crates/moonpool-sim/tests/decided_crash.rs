@@ -69,11 +69,18 @@ impl Machine {
         panic!("the crash is decided: {:?} never answers", self.late);
     }
 
+    /// Reads what the crash left, and writes again: the disk of the new boot
+    /// takes changes.
     async fn second_boot(&self, ctx: &SimContext) -> std::io::Result<()> {
-        let file = ctx.storage().open("data", OpenOptions::read_only()).await?;
+        let file = ctx
+            .storage()
+            .open("data", OpenOptions::read_write())
+            .await?;
         let mut bytes = vec![0; SECTOR * SECTORS];
         let read = file.read_at(0, &mut bytes).await?;
         let whole = read == bytes.len() && bytes.iter().all(|byte| *byte == OLD);
+        file.write_at(0, &[NEW; SECTOR * SECTORS]).await?;
+        file.sync_all().await?;
         self.kept.lock().expect("kept lock").push(whole);
         Ok(())
     }

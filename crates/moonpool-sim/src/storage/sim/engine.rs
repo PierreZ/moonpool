@@ -1014,7 +1014,10 @@ impl StorageEngine {
         let file_id = self.open_file_id(handle_id)?;
         let owner_ip = self.owner_ip(file_id)?;
         let immune = self.file_immune(file_id);
-        data.truncate(self.shorten_transfer(owner_ip, data.len(), immune));
+        let parks = self.parks_mutation(owner_ip);
+        if !parks {
+            data.truncate(self.shorten_transfer(owner_ip, data.len(), immune));
+        }
         let len = data.len();
         let keys = self.write_keys(file_id, offset, len);
         let pending = PendingStorageOp {
@@ -1030,7 +1033,7 @@ impl StorageEngine {
             keys,
             sync_point: None,
         };
-        if self.parks_mutation(owner_ip) {
+        if parks {
             return self.park_operation(pending, StorageActions::default());
         }
         if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
@@ -1312,7 +1315,8 @@ impl StorageEngine {
     /// Whether a change to `ip`'s disk submitted now parks because the kill
     /// of the machine is decided. The kill was judged on the disk of that
     /// moment: a change that counted after it would cost a copy that nobody
-    /// judged.
+    /// judged. A sync of a file does not park: it can only make bytes durable
+    /// that the kill was judged to lose.
     pub(super) fn parks_mutation(&self, ip: IpAddr) -> bool {
         let parks = self.state.kill_decided.contains(&ip);
         if parks {
@@ -1716,8 +1720,9 @@ impl StorageEngine {
     /// as on every real backend: it is detached and its completion applies
     /// the effect at its scheduled time, unless the
     /// [`dropped_mutation_discard_probability`] coin says it never reached
-    /// the device. A mutation parked on a failed disk never completes either
-    /// way, so it is removed like a read.
+    /// the device. A mutation parked on a failed disk, or after the kill of its
+    /// machine was decided, never completes either way, so it is removed like
+    /// a read.
     ///
     /// [`dropped_mutation_discard_probability`]: StorageConfiguration::dropped_mutation_discard_probability
     pub(crate) fn cancel_operation(&mut self, operation_id: OperationId) -> StorageActions {

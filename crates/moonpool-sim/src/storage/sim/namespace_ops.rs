@@ -173,8 +173,8 @@ impl StorageEngine {
 
     /// The future waiting on namespace operation `operation_id` was
     /// dropped. A mutation is detached and still lands, with no discard
-    /// coin; a read-only open, or anything parked on a failed disk, is
-    /// cancelled. Returns whether `operation_id` was a namespace operation.
+    /// coin; a read-only open, or anything parked (a failed disk, a decided
+    /// kill), is cancelled. Returns whether `operation_id` was a namespace operation.
     pub(super) fn drop_namespace(
         &mut self,
         operation_id: OperationId,
