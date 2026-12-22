@@ -43,7 +43,10 @@
 //! exception is added: a crash anywhere in them must keep every
 //! acknowledged entry. After each, in the same life, the journal must hold
 //! exactly the acknowledged positions, each read as its value or, on the
-//! faulty disk, reported damaged under its acknowledged id.
+//! faulty disk, reported damaged under its acknowledged id. A merge must also
+//! free what it promises: with no limit on its budget and no damage it leaves
+//! none of the old pairs, and the directory then, as after every open, holds
+//! the files of the live pairs and no other.
 //!
 //! On every seed the journal's [`COPY_FLIP`](moonpool_journal::COPY_FLIP)
 //! site flips one bit of one merge copy between the merge's read and its
@@ -844,6 +847,31 @@ fn check_keys(ctx: &SimContext, journal: &Store, disk: Disk, positions: &[u64]) 
     }
 }
 
+/// The directory holds the metainfo file and the two files of each pair the
+/// journal reads, and nothing else: a pair that went took both its files
+/// along, also when a crash cut its deletion and the open finished it.
+async fn check_files(ctx: &SimContext, journal: &Store) -> Result<(), Ended> {
+    let mut held = ctx
+        .storage()
+        .list_dir(DIR)
+        .await
+        .map_err(|error| Ended::Open(OpenError::Io(error)))?;
+    held.sort_unstable();
+    let mut named: Vec<String> = journal
+        .pairs()
+        .iter()
+        .flat_map(|pair| [format!("{pair:020}.data"), format!("{pair:020}.hint")])
+        .chain(["meta".to_string()])
+        .collect();
+    named.sort_unstable();
+    assert_always!(
+        held == named,
+        "the directory holds the files of the live pairs and no other",
+        { "held" => format!("{held:?}"), "named" => format!("{named:?}") }
+    );
+    Ok(())
+}
+
 /// Commit until an error ends it; now and then merge or scrub instead.
 async fn run(
     ctx: &SimContext,
@@ -851,6 +879,9 @@ async fn run(
     ledger: &Ledger,
     (disk, writer): (Disk, Writer),
 ) -> Ended {
+    if let Err(ended) = check_files(ctx, &journal).await {
+        return ended;
+    }
     loop {
         if ctx.random().random_range(0..6) == 0 {
             match maintain(ctx, &mut journal, ledger, disk).await {
@@ -1342,9 +1373,15 @@ async fn maintain(
     disk: Disk,
 ) -> Result<Maintained, Ended> {
     let budget = Edges::shared(ctx).budget(ctx);
+    let before = journal.pairs();
     let mut damaged = if ctx.random().random_bool(0.5) {
         let merge = match journal.merge(budget).await {
-            Ok(merge) => merge,
+            Ok(merge) => {
+                if budget == u64::MAX && merge.damaged.is_empty() {
+                    check_all_merged(&before, &journal.pairs());
+                }
+                merge
+            }
             Err(CommitError::CopyChanged { key: position }) => {
                 // The merge read a live entry and a bit of its copy flipped
                 // in memory before the commit (the journal's COPY_FLIP
@@ -1401,6 +1438,7 @@ async fn maintain(
             Err(ScrubError::Poisoned) => return Err(Ended::Commit(CommitError::Poisoned)),
         }
     };
+    check_files(ctx, journal).await?;
     damaged.extend(check_live(journal, ledger, disk).await?);
     damaged.sort_unstable_by_key(|(position, _)| *position);
     damaged.dedup();
@@ -1433,6 +1471,21 @@ async fn maintain(
         .await
         .map_err(Ended::Commit)?;
     Ok(Maintained::Kept)
+}
+
+/// A merge with no limit on its budget, that met no damaged entry, copied
+/// everything live out of the pairs held before it: only the pair that was
+/// active then, and those after it, are left.
+fn check_all_merged(before: &[u64], after: &[u64]) {
+    if before.len() < 2 {
+        return;
+    }
+    assert_reachable!("a merge with no budget limit had old pairs to free");
+    assert_always!(
+        after.first() >= before.last(),
+        "a merge with no budget limit and no damage frees every old pair",
+        { "before" => format!("{before:?}"), "after" => format!("{after:?}") }
+    );
 }
 
 /// Record what a scrub exercised.
