@@ -1383,11 +1383,13 @@ impl StorageEngine {
     /// Keep a [`give_up`](moonpool_buggify::record::give_up) of a task of
     /// `owner`: no file in `directory` on its disk holds a copy.
     pub(crate) fn give_up_store(&mut self, owner: IpAddr, directory: &str) {
+        // The root is the empty name, as `directory_of` gives it.
+        let directory = normalize_path(directory);
         self.state
             .given_up
             .entry(owner)
             .or_default()
-            .insert(normalize_path(directory));
+            .insert(directory.trim_end_matches('/').to_string());
     }
 
     /// Keep a `record!` call of a task of `owner`.

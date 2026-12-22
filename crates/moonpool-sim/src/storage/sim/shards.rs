@@ -162,6 +162,22 @@ impl StorageState {
         })
     }
 
+    /// The code of `ip` renamed the file at `from` to `to`. A file with a
+    /// record that comes from another directory brings a store: one the code
+    /// gave up at `to` is one again.
+    pub(crate) fn note_store_moved_in(&mut self, ip: IpAddr, from: &str, to: &str) {
+        let brings_record = directory_of(from) != directory_of(to)
+            && !self.is_given_up(ip, from)
+            && self
+                .path_to_file
+                .get(&(ip, to.to_string()))
+                .and_then(|file_id| self.files.get(file_id))
+                .is_some_and(|file| !self.records.shards_alive_in(&file.image).is_empty());
+        if brings_record {
+            self.holds_store_again(ip, to);
+        }
+    }
+
     /// The code of `ip` puts a file of a store at `path`: a store it gave
     /// up there is one again.
     pub(crate) fn holds_store_again(&mut self, ip: IpAddr, path: &str) {
@@ -2990,14 +3006,34 @@ mod tests {
         assert!(!book.knows_damaged(ip(A), "s"), "the store is gone");
     }
 
+    /// How the code of A puts a store in `d` again after it gave one up.
+    #[derive(Debug, Clone, Copy)]
+    enum Again {
+        Claim,
+        Family,
+        Record,
+        Rename,
+        Wipe,
+    }
+
     /// The code gives up a damaged store and deletes its files; a crash cuts
     /// that after the damaged one. The rest shows no damage and still has a
     /// claimed file, and the copy stays lost: until the code puts a store
-    /// there again, by a claim or by a record. A give-up of another
-    /// directory changes nothing.
+    /// there again. A give-up of another directory changes nothing.
     #[test]
     fn a_store_given_up_is_lost_while_a_part_of_it_is_left() {
-        for (given_up, claims_again) in [(true, true), (true, false), (false, true)] {
+        let ways = [
+            Again::Claim,
+            Again::Family,
+            Again::Record,
+            Again::Rename,
+            Again::Wipe,
+        ];
+        for (directory, again) in ways.map(|way| ("./d", way)).into_iter().chain([
+            ("d/", Again::Claim),
+            ("e", Again::Claim),
+            ("/", Again::Claim),
+        ]) {
             let (mut sim, book) = world();
             write_on_a(
                 &mut sim,
@@ -3009,25 +3045,71 @@ mod tests {
             sim.refresh_shard_copies(None);
             assert!(book.lost("s").contains(&ip(A)), "the damage costs the copy");
             owned(&mut sim, A, async move {
-                moonpool_buggify::record::give_up(if given_up { "./d" } else { "e" });
+                moonpool_buggify::record::give_up(directory);
             });
             delete_on_a(&mut sim, "d/a", true);
             crash_a(&mut sim, &book);
             assert_eq!(
                 book.lost("s").contains(&ip(A)),
-                given_up,
-                "a part of a store is a copy only while the code did not give it up"
+                directory.contains('d'),
+                "a part of a store is a copy only while the code did not give {directory} up"
             );
-            if claims_again {
-                owned(&mut sim, A, async {
+            match again {
+                Again::Claim => owned(&mut sim, A, async {
                     moonpool_buggify::record::claim("s", "d/meta");
-                });
-            } else {
-                write_on_a(&mut sim, &[("d/b", Said::Record(2))], true);
+                }),
+                Again::Family => owned(&mut sim, A, async {
+                    moonpool_buggify::record::claim_family("s", "d/meta");
+                }),
+                Again::Record => write_on_a(&mut sim, &[("d/b", Said::Record(2))], true),
+                Again::Rename => {
+                    // In the same directory it is a part of the old store.
+                    let provider = sim.storage_provider(ip(A));
+                    owned(&mut sim, A, async move {
+                        provider.rename("d/meta", "d/m").await.expect("rename");
+                        provider.rename("d/m", "d/meta").await.expect("rename");
+                    });
+                    write_on_a(&mut sim, &[("e/b", Said::Record(2))], true);
+                    delete_on_a(&mut sim, "d/meta", true);
+                    let provider = sim.storage_provider(ip(A));
+                    owned(&mut sim, A, async move {
+                        provider.rename("e/b", "d/b").await.expect("rename");
+                    });
+                }
+                Again::Wipe => {
+                    assert!(sim.admit_fault(&Fault::Wipe(ip(A))).is_ok());
+                    sim.simulate_crash_for_process(ip(A), false);
+                    sim.wipe_storage_for_process(ip(A));
+                    book.crash_landed(ip(A));
+                    book.restarted(ip(A));
+                    let inner = sim.inner.read();
+                    assert!(
+                        inner.storage.state.given_up.is_empty(),
+                        "a wipe forgets the give-up with the store"
+                    );
+                    continue;
+                }
             }
             sim.refresh_shard_copies(None);
-            assert!(!book.lost("s").contains(&ip(A)), "A holds a store again");
+            assert!(
+                !book.lost("s").contains(&ip(A)),
+                "A holds a store again: {again:?}"
+            );
         }
+    }
+
+    /// A store at the root of the disk can be given up as any other.
+    #[test]
+    fn a_store_at_the_root_can_be_given_up() {
+        let (mut sim, book) = world();
+        write_on_a(&mut sim, &[("/meta", Said::Claim)], true);
+        sim.refresh_shard_copies(None);
+        assert!(!book.lost("s").contains(&ip(A)));
+        owned(&mut sim, A, async {
+            moonpool_buggify::record::give_up("/");
+        });
+        sim.refresh_shard_copies(None);
+        assert!(book.lost("s").contains(&ip(A)));
     }
 
     /// A file with no key that stays in the directory does not move the

@@ -687,11 +687,12 @@ async fn delete_pair<P: LocalStorageProvider>(
 ///
 /// It says [`give_up`](moonpool_buggify::record::give_up) for the directory
 /// first, so a simulator counts the copy as lost from the first delete on.
-/// No journal may be open in `dir`. A directory that does not exist is no
-/// error.
+/// No journal may be open in `dir`, and `dir` holds no other directory. A
+/// `dir` that does not exist is no error.
 ///
 /// # Errors
-/// The provider failed: call it again.
+/// The provider failed: call it again. It fails each time while a directory
+/// is in `dir`.
 pub async fn destroy<P: LocalStorageProvider>(provider: &P, dir: &str) -> std::io::Result<()> {
     if !provider.exists(dir).await? {
         return Ok(());

@@ -1048,14 +1048,9 @@ pub(crate) async fn rebuild_from(
 ) -> Result<Store, Ended> {
     let provider = ctx.storage().clone();
     let io = |error: std::io::Error| Ended::Open(OpenError::Io(error));
-    if provider.exists(DIR).await.map_err(io)? {
-        for name in provider.list_dir(DIR).await.map_err(io)? {
-            provider
-                .delete(&format!("{DIR}/{name}"))
-                .await
-                .map_err(io)?;
-        }
-    }
+    moonpool_journal::destroy(&provider, DIR)
+        .await
+        .map_err(io)?;
     let mut journal = Store::create(provider, (DIR, ID, config()), Keys::shared(ctx), meta)
         .await
         .map_err(Ended::Open)?;

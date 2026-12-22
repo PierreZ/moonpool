@@ -349,11 +349,7 @@ async fn rebuild(
     if lost {
         cluster.with(|state| state.found_bad(&me, 0..POSITIONS));
     }
-    if provider.exists(DIR).await? {
-        for name in provider.list_dir(DIR).await? {
-            provider.delete(&format!("{DIR}/{name}")).await?;
-        }
-    }
+    moonpool_journal::destroy(&provider, DIR).await?;
     let mut journal = Journal::<_>::create(provider.clone(), DIR, ID, config(), b"").await?;
     // The node holds nothing until the commit lands: every position stays
     // counted damaged on it until the commit returns. It is out of the
