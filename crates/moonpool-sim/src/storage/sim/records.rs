@@ -210,9 +210,12 @@ type CopyState = (u64, bool, bool);
 /// Key runs of one file: the bytes and the key they carry.
 type KeyRuns = Vec<(Range<u64>, Key)>;
 
+/// The declarations one disk shows, by number.
+pub(crate) type SeenDeclarations = BTreeMap<u64, Seen>;
+
 /// What one declaration shows on one disk.
 #[derive(Debug, Default)]
-struct Seen {
+pub(crate) struct Seen {
     /// For each location: the bytes that carry its key, and whether any of
     /// them is damaged.
     locations: BTreeMap<u16, (u64, bool)>,
@@ -727,12 +730,13 @@ impl RecordBook {
 
     /// What the disk of one machine shows: its files, by normalized path,
     /// read with the damage marks and the keys that they carry, changed as
-    /// `fault` says (see [`Hypothesis`]).
+    /// `fault` says (see [`Hypothesis`]). With it, the declarations the view
+    /// counts.
     pub(crate) fn view<'a>(
         &self,
         files: impl IntoIterator<Item = (&'a str, &'a FileImage)>,
         fault: &Hypothesis,
-    ) -> RecordView {
+    ) -> (RecordView, SeenDeclarations) {
         let mut view = RecordView::default();
         // With `durable`, every file is read with its keys of the last
         // sync, as a sector a crash keeps old holds them. Without it, the
@@ -750,7 +754,7 @@ impl RecordBook {
                 (path, image, runs)
             })
             .collect();
-        let mut seen: BTreeMap<u64, Seen> = BTreeMap::new();
+        let mut seen = SeenDeclarations::new();
         for (path, image, runs) in &files {
             let struck = |bytes: &Range<u64>| {
                 fault
@@ -842,7 +846,22 @@ impl RecordBook {
             );
         }
         self.copy_damage(&seen, fault, &mut view);
-        view
+        (view, seen)
+    }
+
+    /// Whether a crash abandons a declaration of `seen` (rule 6): one a
+    /// process still writes, or one with a part of its bytes gone.
+    pub(crate) fn crash_abandons_any(&self, seen: &SeenDeclarations) -> bool {
+        seen.iter().any(|(number, seen)| {
+            self.declarations
+                .get(number)
+                .is_some_and(|declaration| self.crash_abandons(*number, declaration, seen))
+        })
+    }
+
+    fn crash_abandons(&self, number: u64, declaration: &Declaration, seen: &Seen) -> bool {
+        self.pending.contains(&number)
+            || declaration.tears(|index| seen.locations.get(&index).map_or(0, |at| at.0))
     }
 
     /// The files that lost their directory entry and held keys, per
@@ -896,7 +915,7 @@ impl RecordBook {
     /// The declarations of `seen` whose keys count as no key (rule 6):
     /// abandoned already, or, under a crash or the end of a boot, still
     /// being written by a process, or torn by the crash.
-    fn abandoned_in(&self, seen: &BTreeMap<u64, Seen>, fault: &Hypothesis) -> BTreeSet<u64> {
+    fn abandoned_in(&self, seen: &SeenDeclarations, fault: &Hypothesis) -> BTreeSet<u64> {
         seen.iter()
             .filter(|(number, seen)| {
                 self.declarations.get(number).is_some_and(|declaration| {
@@ -905,11 +924,7 @@ impl RecordBook {
                         || (fault.exit
                             && declaration.owner.is_some()
                             && self.pending.contains(number))
-                        || (fault.crash
-                            && (self.pending.contains(number)
-                                || declaration.tears(|index| {
-                                    seen.locations.get(&index).map_or(0, |at| at.0)
-                                })))
+                        || (fault.crash && self.crash_abandons(**number, declaration, seen))
                 })
             })
             .map(|(number, _)| *number)
@@ -919,7 +934,7 @@ impl RecordBook {
     /// Mark in `view` the records whose copy is damaged: the last complete
     /// declaration of each record in each store, and a declaration that
     /// holds two bad locations costs the whole copy.
-    fn copy_damage(&self, seen: &BTreeMap<u64, Seen>, fault: &Hypothesis, view: &mut RecordView) {
+    fn copy_damage(&self, seen: &SeenDeclarations, fault: &Hypothesis, view: &mut RecordView) {
         // The last complete declaration of each record in each store.
         // Per record: the number of its copy, damaged, damaged everywhere.
         let mut copies: BTreeMap<(Arc<str>, &str, u64), CopyState> = BTreeMap::new();
@@ -1128,6 +1143,16 @@ impl super::state::StorageState {
     /// as `fault` says. Only the files that have a name count: an unlinked
     /// file is gone from the disk for every later open.
     pub(crate) fn record_view(&self, ip: IpAddr, fault: &Hypothesis) -> RecordView {
+        self.read_records(ip, fault).0
+    }
+
+    /// The [`record_view`](Self::record_view), and the declarations it
+    /// counts.
+    pub(crate) fn read_records(
+        &self,
+        ip: IpAddr,
+        fault: &Hypothesis,
+    ) -> (RecordView, SeenDeclarations) {
         let files = self
             .path_to_file
             .range((ip, String::new())..)
