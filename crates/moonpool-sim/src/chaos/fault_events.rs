@@ -201,7 +201,9 @@ pub enum SimFaultEvent {
         file_id: u64,
         /// Kind of write fault: "eio", "phantom", "misdirected", "corruption",
         /// "corruption+misdirected",
-        /// "full" (a growth refused with `ENOSPC`), or "writeback" (the
+        /// "full" (a growth refused with `ENOSPC`), `"short_full"` (a write
+        /// that took the last space of the disk and moved only the part
+        /// that fits), or "writeback" (the
         /// background writeback after the write failed, fsyncgate).
         /// (Named `write_kind` to avoid colliding with the timeline's
         /// variant-discriminator `kind` field.)

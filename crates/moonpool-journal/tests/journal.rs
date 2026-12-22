@@ -856,6 +856,37 @@ fn a_lost_batch_in_the_middle_is_refused_not_read_as_the_end() {
     });
 }
 
+/// The whole last batch is gone, hints and entries, so nothing in the pair
+/// says that the log was longer. The metainfo written after it does.
+#[test]
+fn a_lost_last_batch_is_refused_when_the_metainfo_proves_it() {
+    runtime().block_on(async {
+        for with_meta in [true, false] {
+            let mut sim = sim(16);
+            let journal = five(&mut sim).await;
+            let mut batch = one(6, 100);
+            if with_meta {
+                batch.set_meta(b"after batch 6".to_vec());
+            }
+            let journal = commit(&mut sim, journal, batch).await.expect("commit");
+            let layout = journal.layout(6).expect("live");
+            drop(journal);
+            for (path, at) in [
+                (layout.record.path, layout.record.bytes.start),
+                (layout.entry.path, layout.entry.bytes.start),
+            ] {
+                zero(&mut sim, path, at, 4096).await;
+            }
+            match reopen(&mut sim).await {
+                Err(OpenError::LostBatch { batch: 6 }) if with_meta => {}
+                // Two faults that no evidence tells from the end of the log.
+                Ok((journal, _)) if !with_meta => assert_eq!(journal.positions().count(), 5),
+                other => panic!("metainfo {with_meta}: {:?}", other.map(|(_, r)| r)),
+            }
+        }
+    });
+}
+
 #[test]
 fn a_missing_pair_is_refused() {
     runtime().block_on(async {
@@ -2888,7 +2919,9 @@ fn harsh_crash(garbage: bool) -> StorageConfiguration {
     config
 }
 
-/// Cut an open after `budget` events with a crash, on the harsh disk.
+/// Cut an open after `budget` events with a crash, on the harsh disk. What
+/// the lost sectors of a file read is drawn when the file is created: create
+/// the journal on [`harsh_crash`] too.
 async fn crash_an_open(sim: &mut SimWorld, budget: u64, garbage: bool) {
     sim.set_storage_config(harsh_crash(garbage));
     let open = Journal::<_>::open(sim.storage_provider(ip()), DIR, JOURNAL, config());
@@ -2907,6 +2940,7 @@ fn a_crash_in_the_opens_hint_rewrite_drops_no_batch_with_a_damaged_entry() {
         for seed in 0..10 {
             for budget in 0..60 {
                 let mut sim = sim(seed);
+                sim.set_storage_config(harsh_crash(seed % 2 == 0));
                 let journal = create(&mut sim).await;
                 let journal =
                     put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100), (3, 1, 100)]).await;
@@ -2944,6 +2978,7 @@ fn a_crash_in_an_open_leaves_no_hint_of_an_intact_batch_missing() {
         for seed in 0..4 {
             for budget in 0..80 {
                 let mut sim = sim(seed);
+                sim.set_storage_config(harsh_crash(seed % 2 == 0));
                 let journal = create(&mut sim).await;
                 let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
                 let journal = put(&mut sim, journal, &[(2, 1, 100)]).await;
@@ -2962,13 +2997,65 @@ fn a_crash_in_an_open_leaves_no_hint_of_an_intact_batch_missing() {
     });
 }
 
-/// Limit the disk to what it uses now and `free` bytes more.
-fn leave(sim: &SimWorld, free: u64) {
-    sim.set_disk_capacity(ip(), None);
+/// The bytes the disk uses.
+fn used(sim: &SimWorld) -> u64 {
     sim.set_disk_capacity(ip(), Some(DiskCapacity::new(u64::MAX)));
     let space = sim.disk_space(ip()).expect("a limited disk");
-    let used = space.total_bytes - space.free_bytes;
+    space.total_bytes - space.free_bytes
+}
+
+/// Limit the disk to what it uses now and `free` bytes more.
+fn leave(sim: &SimWorld, free: u64) {
+    let used = used(sim);
     sim.set_disk_capacity(ip(), Some(DiskCapacity::new(used + free)));
+}
+
+/// A merge closes an active pair that holds stale damage, and the disk
+/// refuses the second file of the new pair: another program took the space
+/// the reserve gave back. The journal goes on in the old pair. A crash may
+/// undo a delete that no directory sync covered, and the header of the half
+/// pair must not come back to fence the batches committed since.
+#[test]
+fn a_refused_pair_does_not_come_back_over_later_batches() {
+    runtime().block_on(async {
+        for seed in 0..40 {
+            let at = format!("seed {seed}");
+            let mut sim = sim(seed);
+            let mut storage = StorageConfiguration::fast_local();
+            storage.unsynced_dir_entry_loss_probability = 1.0;
+            sim.set_storage_config(storage);
+            let journal = five(&mut sim).await;
+            let entry = journal.layout(3).expect("live").entry;
+            flip(&mut sim, entry.path, entry.bytes.end + 10).await;
+            let (mut journal, _) = scrub_pass(&mut sim, journal, 0).await;
+            assert!(journal.holds_stale_damage(), "{at}");
+            let pairs = journal.pairs();
+
+            // The reserve gives eight blocks back, and all but one are gone.
+            let limit = used(&sim) - 7 * 4096;
+            sim.set_disk_capacity(ip(), Some(DiskCapacity::new(limit)));
+            let (back, merged) = run(&mut sim, move |_| async move {
+                let merged = journal.merge(u64::MAX).await;
+                (journal, merged)
+            })
+            .await;
+            journal = back;
+            assert!(
+                matches!(merged, Err(CommitError::NoSpace { .. })),
+                "{at}: {merged:?}"
+            );
+            assert_eq!(journal.pairs(), pairs, "{at}");
+
+            sim.set_disk_capacity(ip(), None);
+            journal = put(&mut sim, journal, &[(6, 1, 100)]).await;
+            assert_eq!(journal.pairs(), pairs, "{at}: the batch is in the old pair");
+            drop(journal);
+            sim.simulate_crash_for_process(ip(), true);
+            let (journal, recovery) = reopen(&mut sim).await.expect(&at);
+            assert!(recovery.corrupt.is_empty(), "{at}: {recovery:?}");
+            assert_eq!(journal.positions().count(), 6, "{at}: {recovery:?}");
+        }
+    });
 }
 
 fn one(position: u64, len: usize) -> Batch {
@@ -3022,7 +3109,12 @@ async fn fill_up_restart_and_free(seed: u64, len: usize) {
     let at = format!("seed {seed}, payloads of {len} bytes");
     let mut sim = sim(seed);
     let mut journal = create(&mut sim).await;
-    sim.set_disk_capacity(ip(), Some(DiskCapacity::new((400 << 10) + seed * 4096)));
+    // The space left is not whole blocks: a write that takes the last sectors
+    // may hold a whole entry that ends in the first sector of its last block.
+    sim.set_disk_capacity(
+        ip(),
+        Some(DiskCapacity::new((400 << 10) + seed * (4096 + 512))),
+    );
     let mut next = 0;
     let mut refused = 0;
     for restart in 0..12 {
