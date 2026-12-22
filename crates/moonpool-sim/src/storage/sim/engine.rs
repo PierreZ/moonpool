@@ -578,6 +578,8 @@ impl StorageEngine {
         }
         self.state.lost_entries.remove(&to_name);
         self.state.path_to_file.insert(to_name.clone(), file_id);
+        self.state
+            .note_store_moved_in(owner_ip, &from_name.1, &to_name.1);
         self.state.note_owners_from(owner_ip, &to_name.1);
         Ok(StorageActions::default())
     }
@@ -2120,6 +2122,7 @@ impl StorageEngine {
         self.state.records.crashed(ip);
         self.state.claims.remove(&ip);
         self.state.families.remove(&ip);
+        self.state.given_up.remove(&ip);
         self.state.disk_episodes.remove(&ip);
         self.state.busy_until.remove(&ip);
         self.state.queued.retain(|_, queued| queued.owner_ip != ip);

@@ -50,6 +50,10 @@
 //! a record lands on it or its code claims a file again, so a copy that
 //! the code lists on a machine where it never runs again stays lost.
 //!
+//! [`give_up`] says that the code drops the store of a directory for good,
+//! before it deletes the first file: the files left there hold no copy, also
+//! when a crash cuts the deletion.
+//!
 //! A store that is one copy of several shards, and names none of them,
 //! declares its records with no shard (an empty name): such a record
 //! counts for each shard that a file of its directory is claimed for
@@ -114,6 +118,12 @@ pub trait Sink {
     /// caller's copy of every shard whose name starts with `prefix`.
     fn claim_family(&self, prefix: &str, path: &str) {
         let _ = (prefix, path);
+    }
+
+    /// A [`give_up`] call ran: no file in `directory` holds a copy of a
+    /// shard on the caller's machine any more.
+    fn give_up(&self, directory: &str) {
+        let _ = directory;
     }
 }
 
@@ -181,6 +191,25 @@ pub fn claim_family(prefix: &str, path: impl AsRef<Path>) {
     SINK.with(|slot| {
         if let Some(sink) = slot.borrow().as_ref() {
             sink.claim_family(prefix, &path.as_ref().to_string_lossy());
+        }
+    });
+}
+
+/// The code of this machine gives up the store in `directory`: from now on
+/// no file there holds a copy of a shard. Say it before the first delete.
+///
+/// A store is deleted file by file, and a crash can cut that in half. The
+/// damage that made the code drop the store can go with the first file, and
+/// what is left then looks like a whole copy with no damage. After this call
+/// the machine's copy counts as lost whatever is left, until the code puts a
+/// store there again: the next [`claim`], [`claim_family`] or
+/// [`record!`](crate::record!) of a file in `directory` ends it, and so does
+/// the rename of a file with a record into it from another directory. Inert
+/// outside a simulation.
+pub fn give_up(directory: impl AsRef<Path>) {
+    SINK.with(|slot| {
+        if let Some(sink) = slot.borrow().as_ref() {
+            sink.give_up(&directory.as_ref().to_string_lossy());
         }
     });
 }

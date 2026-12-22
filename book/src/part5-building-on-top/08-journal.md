@@ -255,6 +255,14 @@ witnesses it. Its bytes then look exactly like a commit that a crash cut
 before it wrote the hints. A caller that must not lose it sets the
 metainfo in its commit, which records the batch as the high-water mark.
 
+A caller that gives a refused journal up deletes it with
+`moonpool_journal::destroy(&provider, dir)`. A crash can cut a deletion in
+half, and a journal that lost only some of its files must not open: `destroy`
+deletes the meta file first, makes that durable, then deletes the rest. What a
+crash leaves is then the whole journal, `OpenError::MetaLost` (call `destroy`
+again) or no journal. In a simulation it also says `record::give_up`, so the
+copy counts as lost from the first delete on.
+
 ## Merging: The Oldest Pairs Forward
 
 An overwrite or a tombstone leaves a dead entry behind, and a pair with one

@@ -62,6 +62,7 @@ kv.commit(batch).await?;
 | `State` / `Entry` / `Recovery` | What a key holds (`Live`, `Corrupt`, each with its stamp); an entry read back (key, stamp, id, payload); what opening found and repaired |
 | `Journal::layout` / `Layout` / `Region` | The file and byte range of a key's hint record, its copy in the key area (long keys), and its entry, for diagnostics |
 | `Journal::pairs` | The numbers of the file pairs on disk |
+| `destroy` | Deletes a journal that the caller gives up. A crash that cuts the deletion leaves the whole journal, `OpenError::MetaLost` or nothing, never a shorter journal |
 | `OpenError` / `CommitError` / `ReadError` / `Durable` | Operating errors versus evidence of damage (`OpenError::is_evidence`) |
 
 - **Keys in any order.** An entry is a key, a stamp and an opaque `Id`,
