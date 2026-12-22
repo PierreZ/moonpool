@@ -241,17 +241,22 @@ exercise the same trust decisions.
 ## Protocol Versions and Rolling Upgrades
 
 Each runtime announces the versions it speaks (`RpcConfig::protocol_versions`,
-`1..=2` by default). A session runs at the highest version both sides
+`1..=3` by default). A session runs at the highest version both sides
 speak, and a peer with none in common is refused at the handshake
 (`version_rejections` counts them). Version 2 changes no frame layout: it
 gives the request's metadata section its credential meaning and adds three
-reply statuses. **Nothing newer than the negotiated version is ever sent or
+reply statuses. Version 3 changes no envelope either: it puts a guard of the
+length in front of every frame but the `Hello`. The frame checksum proves a
+length only once the whole payload is in, so without the guard a flipped bit
+in a length makes one frame swallow every frame behind it. Bytes keep
+arriving, so the session looks alive, and it delivers nothing. With the guard
+the session closes at once and the peer dials again. **Nothing newer than the negotiated version is ever sent or
 decoded.** A refusal a version 1 peer cannot decode reaches it as the
 version 1 status that proves the same thing: endpoint not found. A server
-that verifies credentials speaks version 2 only, so an old client is refused
+that verifies credentials speaks version 2 and up, so an old client is refused
 at the handshake instead of being let in anonymously. Golden hex fixtures
-(`tests/fixtures/wire-v1.txt`, `wire-v2.txt`) pin every envelope of both
-versions. To pin a build during an upgrade, narrow the range to `1..=1`.
+(`tests/fixtures/wire-v1.txt`, `wire-v2.txt`) pin every envelope of the
+first two versions, and a test pins the guard of the third. To pin a build during an upgrade, narrow the range to `1..=1`.
 
 ## Generated Interfaces
 

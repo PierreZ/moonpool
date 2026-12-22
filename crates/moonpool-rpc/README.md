@@ -91,7 +91,10 @@ security policy core is always compiled.
 
 ## Wire format
 
-`u32 LE length | u64 LE XXH3-64(length ‖ payload) | payload`. The payload is
+`u32 LE length | u64 LE XXH3-64(length ‖ payload) | payload`. From protocol
+version 3, a `u32 LE` guard (the low half of `XXH3-64(length)`) stands in front
+of every frame but the `Hello`, so a corrupt length ends the session at once
+and never swallows the frames behind it. The payload is
 a hand-written, versioned envelope (kind, reply route, incarnation, token,
 interface, method, schema, codec, metadata) followed by the opaque body.
 Each session opens with a `Hello` that carries the supported version range.

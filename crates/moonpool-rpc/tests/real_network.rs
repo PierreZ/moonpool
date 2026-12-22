@@ -672,8 +672,9 @@ async fn malformed_oversized_and_corrupt_input_close_the_session_observably() {
     let mut oversized = Vec::new();
     oversized.extend_from_slice(&(1_000_000u32).to_le_bytes());
     oversized.extend_from_slice(&[0; 8]);
-    let garbage_envelope =
-        moonpool_rpc::protocol::encode_frame(&[0x7F, 1, 2, 3], 1024).expect("frame");
+    let garbage_envelope = moonpool_rpc::protocol::guard_frame(
+        &moonpool_rpc::protocol::encode_frame(&[0x7F, 1, 2, 3], 1024).expect("frame"),
+    );
     let wrong_version = raw_hello(900, 999);
 
     let cases: [(&str, Vec<u8>); 4] = [

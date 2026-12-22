@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use futures::{AsyncReadExt, AsyncWriteExt};
 use moonpool_rpc::protocol::{
     MIN_PROTOCOL_VERSION, PROTOCOL_MAGIC, PROTOCOL_VERSION, WireMessage, encode_frame,
-    encode_message,
+    encode_message, guard_frame,
 };
 use moonpool_rpc::{
     AccessClass, ErrorReason, Execution, Incarnation, RpcDriver, RpcError, RpcHandle, ServiceRef,
@@ -672,7 +672,9 @@ fn malformed_input(kind: u64, id: u64) -> (&'static str, Vec<u8>) {
         }
         2 => {
             let mut garbled = hello(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION);
-            garbled.extend(encode_frame(&[0x7F, 1, 2, 3], 1024).unwrap_or_default());
+            garbled.extend(guard_frame(
+                &encode_frame(&[0x7F, 1, 2, 3], 1024).unwrap_or_default(),
+            ));
             ("envelope", garbled)
         }
         _ => ("version", hello(900, 999)),

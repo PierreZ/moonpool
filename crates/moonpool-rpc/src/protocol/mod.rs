@@ -3,7 +3,8 @@
 //! Three layers, each validated before the next is looked at:
 //!
 //! 1. **Frame** ([`frame`]): `u32 LE length | u64 LE XXH3-64(length bytes ‖
-//!    payload) | payload`. The length is bounded by
+//!    payload) | payload`, with a `u32` guard of the length in front from
+//!    version 3 on. The length is bounded by
 //!    [`RpcConfig::max_frame_bytes`](crate::RpcConfig::max_frame_bytes)
 //!    before the payload is buffered; the checksum is verified before the
 //!    payload is parsed.
@@ -39,14 +40,17 @@ pub mod metadata;
 mod schema;
 pub mod wire;
 
-pub use frame::{DEFAULT_RETAINED_CAPACITY, FrameDecoder, FrameError, HEADER_LEN, encode_frame};
+pub use frame::{
+    DEFAULT_RETAINED_CAPACITY, FrameDecoder, FrameError, GUARD_LEN, HEADER_LEN, encode_frame,
+    guard_frame,
+};
 pub use schema::{MethodId, RpcMethod, SchemaVersion};
 pub use wire::{
     CREDENTIALS_VERSION, EnvelopeError, HANDSHAKE_MAX_FRAME_BYTES, HELLO_ENVELOPE_LEN,
-    LIVENESS_ENVELOPE_LEN, MIN_PROTOCOL_VERSION, PROTOCOL_MAGIC, PROTOCOL_VERSION,
-    REJECTION_ENVELOPE_LEN, REQUEST_FLAG_ONE_WAY, REQUEST_FLAG_STREAM, STREAM_ACK_ENVELOPE_LEN,
-    STREAM_END_ENVELOPE_LEN, WireError, WireMessage, WireOutcome, decode_message,
-    decode_message_at, encode_message, negotiate, reply_envelope_len, request_envelope_len,
-    request_metadata_len, stream_item_envelope_len, stream_item_frame_len,
+    LENGTH_GUARD_VERSION, LIVENESS_ENVELOPE_LEN, MIN_PROTOCOL_VERSION, PROTOCOL_MAGIC,
+    PROTOCOL_VERSION, REJECTION_ENVELOPE_LEN, REQUEST_FLAG_ONE_WAY, REQUEST_FLAG_STREAM,
+    STREAM_ACK_ENVELOPE_LEN, STREAM_END_ENVELOPE_LEN, WireError, WireMessage, WireOutcome,
+    decode_message, decode_message_at, encode_message, negotiate, reply_envelope_len,
+    request_envelope_len, request_metadata_len, stream_item_envelope_len, stream_item_frame_len,
     stream_request_envelope_len,
 };

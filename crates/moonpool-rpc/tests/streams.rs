@@ -16,7 +16,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use moonpool_core::TokioProviders;
 use moonpool_rpc::protocol::{
-    PROTOCOL_MAGIC, PROTOCOL_VERSION, WireMessage, encode_frame, encode_message,
+    CREDENTIALS_VERSION, PROTOCOL_MAGIC, WireMessage, encode_frame, encode_message,
     stream_item_frame_len,
 };
 use moonpool_rpc::stream::SendError;
@@ -691,8 +691,8 @@ async fn a_peer_that_stops_reading_is_pushed_back_not_disconnected() {
         .expect("connect");
     let hello = WireMessage::Hello {
         magic: PROTOCOL_MAGIC,
-        min_version: PROTOCOL_VERSION,
-        max_version: PROTOCOL_VERSION,
+        min_version: CREDENTIALS_VERSION,
+        max_version: CREDENTIALS_VERSION,
         incarnation: moonpool_rpc::Incarnation::from_raw(7),
         features: 0,
         max_frame_bytes: 1 << 20,
@@ -908,8 +908,8 @@ async fn a_full_request_queue_refuses_calls_instead_of_stalling() {
 fn raw_stream_opening(target: &ServiceRef<ScanMethod>, request: &Scan, window: u64) -> Vec<u8> {
     let hello = WireMessage::Hello {
         magic: PROTOCOL_MAGIC,
-        min_version: PROTOCOL_VERSION,
-        max_version: PROTOCOL_VERSION,
+        min_version: CREDENTIALS_VERSION,
+        max_version: CREDENTIALS_VERSION,
         incarnation: moonpool_rpc::Incarnation::from_raw(9),
         features: 0,
         max_frame_bytes: 1 << 20,

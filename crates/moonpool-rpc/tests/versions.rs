@@ -15,7 +15,7 @@ use moonpool_core::TokioProviders;
 use moonpool_rpc::protocol::metadata::encode_bearer;
 use moonpool_rpc::protocol::{
     EnvelopeError, PROTOCOL_MAGIC, REQUEST_FLAG_ONE_WAY, REQUEST_FLAG_STREAM, WireError,
-    WireMessage, WireOutcome, decode_message_at, encode_frame, encode_message,
+    WireMessage, WireOutcome, decode_message_at, encode_frame, encode_message, guard_frame,
 };
 use moonpool_rpc::security::{
     AccessRequest, Credential, CredentialError, Principal, RequestVerifier, SecurityConfig,
@@ -261,7 +261,7 @@ fn version_one_frames_are_pinned_and_decode_at_every_version() {
     for (name, message) in messages {
         let bytes = fixture(V1, name);
         assert_eq!(encode_message(&message), bytes, "{name} encoding changed");
-        for version in [1, 2] {
+        for version in [1, 2, 3] {
             assert_eq!(
                 decode_message_at(&bytes, version).as_ref(),
                 Ok(&message),
@@ -338,7 +338,7 @@ fn malformed_envelopes_and_frames_are_refused() {
         ),
     ];
     for (bytes, expected) in cases {
-        for version in [1, 2] {
+        for version in [1, 2, 3] {
             assert_eq!(decode_message_at(&bytes, version), Err(expected.clone()));
         }
     }
@@ -526,7 +526,7 @@ async fn new_client_old_server_multi_thread() {
 }
 
 /// Downgrade rejection: a server that verifies credentials speaks version 2
-/// only, so a version 1 client (which could not carry a credential) is
+/// and up, so a version 1 client (which could not carry a credential) is
 /// refused at the handshake, observably, instead of being admitted
 /// anonymously. A version 2 client with a valid credential gets through.
 async fn a_verifying_server_refuses_version_one_clients() {
@@ -535,7 +535,7 @@ async fn a_verifying_server_refuses_version_one_clients() {
         security,
         ..RpcConfig::default()
     };
-    assert_eq!(config.advertised_versions(), (2, 2));
+    assert_eq!(config.advertised_versions(), (2, 3));
     let (server, server_driver) = server(config).await;
     let (service, stream) = server.register::<Echo>(AccessClass::Private).expect("reg");
     let handler = serve(stream);
@@ -601,7 +601,7 @@ async fn unknown_versions_are_refused_at_the_handshake() {
     let mut raw = tokio::net::TcpStream::connect(&address)
         .await
         .expect("connect");
-    let hello = encode_frame(&encode_message(&hello(3, 4, None)), u32::MAX).expect("frame");
+    let hello = encode_frame(&encode_message(&hello(4, 5, None)), u32::MAX).expect("frame");
     raw.write_all(&hello).await.expect("write");
     let closed = tokio::time::timeout(CALL, async {
         let mut sink = [0; 512];
@@ -628,7 +628,7 @@ async fn unknown_versions_are_refused_at_the_handshake() {
 #[test]
 fn version_ranges_are_validated() {
     let backwards = std::ops::RangeInclusive::new(2, 1);
-    for range in [0..=2, 1..=3, backwards] {
+    for range in [0..=2, 1..=4, backwards] {
         let config = RpcConfig {
             protocol_versions: range.clone(),
             ..RpcConfig::default()
@@ -644,5 +644,69 @@ fn version_ranges_are_validated() {
         verifying_v1.validate().is_err(),
         "verifying credentials needs version 2"
     );
-    assert_eq!(RpcConfig::default().advertised_versions(), (1, 2));
+    assert_eq!(RpcConfig::default().advertised_versions(), (1, 3));
+}
+
+/// The next frame that `socket` brings within five seconds, decoded; `None`
+/// once the peer closed the session.
+async fn next_message(
+    socket: &mut tokio::net::TcpStream,
+    decoder: &mut moonpool_rpc::protocol::FrameDecoder,
+) -> Option<WireMessage> {
+    tokio::time::timeout(CALL, async {
+        let mut chunk = [0; 1024];
+        loop {
+            if let Some(payload) = decoder.next_frame().expect("the server frames correctly") {
+                return Some(decode_message_at(&payload, 3).expect("an envelope"));
+            }
+            match socket.read(&mut chunk).await {
+                Ok(0) | Err(_) => return None,
+                Ok(read) => decoder.feed(&chunk[..read]),
+            }
+        }
+    })
+    .await
+    .expect("the server answers or closes")
+}
+
+/// Version 3 guards the length of every frame but the `Hello`. A flipped bit
+/// that makes a length larger, below the frame limit, ends the session at
+/// once. Without the guard the frame would swallow every frame behind it, for
+/// as long as the bytes that it asks for do not come.
+#[tokio::test(flavor = "current_thread")]
+async fn a_corrupt_length_ends_a_version_three_session_at_once() {
+    let ping = encode_frame(&encode_message(&WireMessage::Ping { nonce: 9 }), 64).expect("frame");
+    let guarded = guard_frame(&ping);
+    // Pinned: a new guard is a new protocol version.
+    assert_eq!(guarded[..8], [0x54, 0x95, 0xa8, 0x0b, 9, 0, 0, 0]);
+    assert_eq!(guarded[4..], ping, "the frame itself is version 1's");
+
+    let (server, server_driver) = server(RpcConfig::default()).await;
+    let mut socket = tokio::net::TcpStream::connect(server.address().expect("listening"))
+        .await
+        .expect("connect");
+    let hello = encode_frame(&encode_message(&hello(1, 3, None)), 1024).expect("frame");
+    socket.write_all(&hello).await.expect("write");
+    socket.write_all(&guarded).await.expect("write");
+    let mut decoder = moonpool_rpc::protocol::FrameDecoder::new(1 << 20);
+    assert!(matches!(
+        next_message(&mut socket, &mut decoder).await,
+        Some(WireMessage::Hello { max_version: 3, .. })
+    ));
+    decoder.set_guarded(true);
+    assert_eq!(
+        next_message(&mut socket, &mut decoder).await,
+        Some(WireMessage::Pong { nonce: 9 }),
+        "a guarded session works"
+    );
+
+    // Bit 19: a length of half a megabyte.
+    let mut corrupt = guarded.clone();
+    corrupt[6] ^= 1 << 3;
+    socket.write_all(&corrupt).await.expect("write");
+    let _ = socket.write_all(&guarded).await;
+    assert_eq!(next_message(&mut socket, &mut decoder).await, None);
+    let stats = server.stats().expect("running");
+    assert_eq!(stats.checksum_failures, 1, "{stats:?}");
+    server_driver.abort();
 }

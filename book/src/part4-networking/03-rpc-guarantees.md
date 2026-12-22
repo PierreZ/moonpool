@@ -113,7 +113,9 @@ runtime alone and the bounded qualification suite run on seeds 1 to 30:
 
 Only the foundations campaign draws the simulator's bit flips. Corruption is
 one explicit experiment, whose contract is that a checksum catches it and
-closes the session. Every other campaign runs
+closes the session. `corrupt_length.rs` aims at the one flip that a checksum
+finds too late, a frame length that grew: calls must complete again within
+five seconds. Every other campaign runs
 `NetworkFaultMask::all().without(NetworkFault::BitFlip)` on partitions,
 clogs, random closes, connect failures, black holes, latency and clock drift,
 so none of them mistakes corruption for message loss on healthy TCP.

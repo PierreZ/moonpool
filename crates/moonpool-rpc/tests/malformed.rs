@@ -17,8 +17,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use moonpool_rpc::protocol::metadata::bearer;
 use moonpool_rpc::protocol::{
-    FrameDecoder, HEADER_LEN, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, decode_message_at,
-    encode_frame, encode_message, negotiate,
+    FrameDecoder, GUARD_LEN, HEADER_LEN, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, decode_message_at,
+    encode_frame, encode_message, guard_frame, negotiate,
 };
 use moonpool_rpc::{MethodId, RpcMethod, SchemaVersion, ServiceRef};
 
@@ -162,11 +162,16 @@ const FRAME_LIMIT: u32 = 64 * 1024;
 fn random_frames_never_panic_or_overallocate() {
     let mut rng = Rng::new(0x5eed_0001);
     let payloads: Vec<Vec<u8>> = fixtures(WIRE_V1).into_iter().map(|(_, b)| b).collect();
-    for _ in 0..3000 {
+    for round in 0..3000 {
+        // Every other stream is one of a version 3 session.
+        let guarded = round % 2 == 1;
         let mut stream = Vec::new();
         for _ in 0..=rng.below(4) {
             let payload = payloads[rng.below(payloads.len())].clone();
-            let frame = encode_frame(&payload, FRAME_LIMIT).expect("fixture fits");
+            let mut frame = encode_frame(&payload, FRAME_LIMIT).expect("fixture fits");
+            if guarded {
+                frame = guard_frame(&frame);
+            }
             match rng.below(4) {
                 0 => {
                     let len = rng.below(64);
@@ -177,6 +182,7 @@ fn random_frames_never_panic_or_overallocate() {
             }
         }
         let mut decoder = FrameDecoder::new(FRAME_LIMIT);
+        decoder.set_guarded(guarded);
         let mut offset = 0;
         let mut received = Vec::new();
         let mut failed = false;
@@ -200,7 +206,7 @@ fn random_frames_never_panic_or_overallocate() {
             }
             if !failed {
                 assert!(
-                    decoder.buffered() <= HEADER_LEN + FRAME_LIMIT as usize,
+                    decoder.buffered() <= GUARD_LEN + HEADER_LEN + FRAME_LIMIT as usize,
                     "at most one bounded frame is buffered"
                 );
             }

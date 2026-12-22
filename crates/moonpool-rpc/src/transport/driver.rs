@@ -408,6 +408,7 @@ where
         shared.config.max_frame_bytes,
         shared.config.read_chunk_bytes,
         batch,
+        || connection.is_guarded(),
         |bytes| arrivals.note(shared, connection, bytes),
         |payload| {
             // Before the handshake only a Hello is valid, whose layout every
