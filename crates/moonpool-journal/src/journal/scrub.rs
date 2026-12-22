@@ -13,7 +13,8 @@
 //! - a key in the key area and the key after its entry's header.
 //!
 //! An entry has no twin on this node: a damaged live entry is reported, for
-//! the caller to fetch from a peer.
+//! the caller to fetch from a peer. For the same reason a scrub never writes a
+//! data block again: a power loss could tear the entries in it.
 //!
 //! The walk is the open's, batch by batch through both files
 //! ([`recover`](crate::recover)), with a cursor that survives between calls.
@@ -33,7 +34,7 @@ use crate::pair::{self, DATA_COPY, HINT_COPY};
 use crate::recover::{
     Context, Files, Hints, Resolved, Slots, batch_size, encode_hints, hint_at, resolve,
 };
-use crate::runs::{Run, Want, plan, read_run};
+use crate::runs::{Want, plan, read_run};
 
 /// Where the scrub goes on: the next batch to check, and where it starts.
 #[derive(Clone, Copy, Debug)]
@@ -77,11 +78,14 @@ pub struct Scrub<K = u64> {
     /// Damaged entries that no key points at any more: nothing reads them
     /// and nothing can repair them, but the open still reads their batch.
     /// The journal then [holds stale damage](Journal::holds_stale_damage)
-    /// until a merge removes their pair. A damaged padding that only a dead
-    /// record owns counts here too.
+    /// until a merge removes their pair. A damaged padding counts here too
+    /// when it follows a batch's last entry, or when only a dead record owns
+    /// it.
     pub stale: u32,
-    /// Paddings (the zeros after a batch's last hint record or last entry)
-    /// that did not read as zeros and were written again.
+    /// Paddings of hint blocks (the zeros after a batch's last hint record)
+    /// that did not read as zeros and were written again. The padding after
+    /// a batch's last entry is never written again: see
+    /// [`stale`](Self::stale).
     pub padding_repaired: u32,
     /// This call ended a pass over every batch of every pair. The next call
     /// starts a new pass, with the metainfo and the file headers.
@@ -351,13 +355,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 out,
             )
             .await?;
-            self.repair_padding(
-                (number, hint_off, offset),
-                &writes,
-                (&slot_bad, &entry_intact),
-                out,
-            )
-            .await?;
+            self.check_data_padding(number, offset, (&writes, &entry_intact), out)
+                .await?;
         }
 
         self.mark_corrupt(number, &writes, &entry_intact, out);
@@ -369,22 +368,20 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         })
     }
 
-    /// Write the last data block of a batch again when its padding (the
-    /// zeros after the batch's last entry, up to `entries_end` aligned up)
-    /// does not read as zeros: nothing reads it, so nothing else would
-    /// repair it, and the simulator counts it to the batch's last record.
-    /// The block is written whole, with the bytes of the entries in it as
-    /// they read: every entry in it must be intact, and its last write the
-    /// copy of its key the journal reads; else the pair holds stale damage
-    /// and waits for a merge. It waits while an entry of the block has an
-    /// unsound hint record or key copy (a torn rewrite would leave it
-    /// nothing to come back from) or a damaged live entry (the caller
-    /// writes it again).
-    async fn repair_padding(
+    /// Check the padding of a batch's last data block (the zeros after its
+    /// last entry, up to `entries_end` aligned up): nothing else reads it,
+    /// and the simulator counts it to the batch's last record. The block
+    /// always holds entry bytes too, and an entry has no twin here: a power
+    /// loss that tears a rewrite of the block would lose a durable entry.
+    /// So the block is never written again: damage there is stale, and a
+    /// merge copies the entries out. While a live entry in the block is
+    /// damaged, the caller writes that entry again first, because a merge
+    /// cannot remove the pair before.
+    async fn check_data_padding(
         &mut self,
-        (number, hint_off, entries_end): (u64, u64, u64),
-        writes: &[Resolved],
-        (slot_bad, entry_intact): (&[bool], &[bool]),
+        number: u64,
+        entries_end: u64,
+        (writes, entry_intact): (&[Resolved], &[bool]),
         out: &mut Scrub<K>,
     ) -> std::io::Result<()> {
         let pad_end = align_up(entries_end, BLOCK_U64);
@@ -392,77 +389,23 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             return Ok(());
         }
         let first = pad_end - BLOCK_U64;
-        let in_block = |write: &Resolved| write.offset + write.ident.footprint() > first;
-        // One read covers every entry of the block and its padding: the
-        // block is written back from these bytes, so the entries in it are
-        // checked on these bytes too, never on an earlier read.
-        let start = writes
-            .iter()
-            .filter(|write| in_block(write))
-            .map(|write| write.offset)
-            .min()
-            .unwrap_or(first)
-            .min(first);
-        let data = &self.pairs[&number].data;
-        let run = Run::new(
-            start,
-            read_bytes(data, start, usize_of(pad_end - start)).await?,
-        );
-        let block = &run.bytes()[usize_of(first - start)..];
-        let pad = usize_of(entries_end - first)..BLOCK;
+        let block = read_bytes(&self.pairs[&number].data, first, BLOCK).await?;
         // An unreadable block holds an entry too: the entry check reports it.
-        if !run.bytes().unreadable().is_empty() || block[pad.clone()].iter().all(|byte| *byte == 0)
+        if !block.unreadable().is_empty()
+            || block[usize_of(entries_end - first)..]
+                .iter()
+                .all(|byte| *byte == 0)
         {
             return Ok(());
         }
-        // An entry of the block that this read does not hold intact (a
-        // misdirected read, or damage since the entry check): the block is
-        // not written from these bytes, and the next pass sees it again.
-        let read_intact = writes
-            .iter()
-            .all(|write| !in_block(write) || run.checked(&write.want(), self.tag).is_some());
-        if !read_intact {
-            return Ok(());
-        }
-        // A torn rewrite of the block tears its entries: each must have a
-        // sound hint record (and key copy) to come back from at the next
-        // open. A hint the scrub just repaired reads sound at the next pass.
-        let twins = writes
-            .iter()
-            .zip(slot_bad)
-            .all(|(write, bad)| !in_block(write) || (!*bad && !write.key_rebuilt));
-        if !twins {
-            return Ok(());
-        }
-        // A damaged live entry in the block is corrupt: the caller writes
-        // it again, and the next pass sees the block once more.
-        let damaged_live = writes
-            .iter()
-            .zip(entry_intact)
-            .any(|(write, intact)| !*intact && in_block(write) && self.is_live(number, write));
-        if damaged_live {
-            return Ok(());
-        }
-        let whole = writes
-            .iter()
-            .zip(entry_intact)
-            .all(|(write, intact)| *intact || !in_block(write));
-        let owner_live = writes
-            .last()
-            .is_some_and(|last| last.ident.kind == Kind::Put && self.is_live(number, last));
-        if !whole || !owner_live {
+        let damaged_live = writes.iter().zip(entry_intact).any(|(write, intact)| {
+            !*intact
+                && write.offset + write.ident.footprint() > first
+                && self.is_live(number, write)
+        });
+        if !damaged_live {
             self.note_stale(number, out);
-            return Ok(());
         }
-        let mut buf = block_buf(BLOCK);
-        buf.as_mut_slice()[..pad.start].copy_from_slice(&block[..pad.start]);
-        // Every live put of the batch is declared again, a damaged one too:
-        // its new declaration adopts its damaged entry and keeps the damage.
-        self.declare_rewrite_to(number, writes, hint_off, None, Some(pad_end));
-        self.poisoned = true;
-        write_blocks_durable(&self.pairs[&number].data, first / BLOCK_U64, buf).await?;
-        self.poisoned = false;
-        out.padding_repaired += 1;
         Ok(())
     }
 

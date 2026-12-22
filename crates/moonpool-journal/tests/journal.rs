@@ -2435,10 +2435,11 @@ async fn byte_at(sim: &mut SimWorld, path: String, offset: u64) -> u8 {
     .expect("read one byte")
 }
 
-/// No read checks the padding of a batch, so rot there stays until a
-/// scrub writes the block again with the bytes a commit writes.
+/// No read checks the padding of a batch, so rot there stays until a scrub.
+/// A hint block is written again; a data block holds entries, which have no
+/// second copy, so it waits for a merge.
 #[test]
-fn a_scrub_writes_again_the_padding_of_a_batch_that_rotted() {
+fn a_scrub_clears_the_padding_of_a_batch_that_rotted() {
     runtime().block_on(async {
         let mut sim = sim(76);
         let journal = five(&mut sim).await;
@@ -2448,16 +2449,57 @@ fn a_scrub_writes_again_the_padding_of_a_batch_that_rotted() {
         flip(&mut sim, data.0.clone(), data.1).await;
         flip(&mut sim, hint.0.clone(), hint.1).await;
         let (journal, found) = scrub_pass(&mut sim, journal, 0).await;
-        assert!(found.padding_repaired >= 1, "{found:?}");
+        assert_eq!(found.padding_repaired, 1, "{found:?}");
         assert_eq!(found.damaged, Vec::new());
-        assert_eq!(found.stale, 0, "{found:?}");
-        assert_eq!(byte_at(&mut sim, data.0, data.1).await, 0);
+        assert_eq!(found.stale, 1, "{found:?}");
         assert_eq!(byte_at(&mut sim, hint.0, hint.1).await, 0);
+        assert_ne!(
+            byte_at(&mut sim, data.0, data.1).await,
+            0,
+            "the scrub wrote a block that holds an entry"
+        );
+        assert!(journal.holds_stale_damage());
+        let (journal, _) = merge(&mut sim, journal, u64::MAX).await;
+        assert!(!journal.holds_stale_damage());
         let (journal, again) = scrub_pass(&mut sim, journal, 1 << 20).await;
-        assert_eq!(again.padding_repaired, 0, "{again:?}");
-        assert_eq!(again.hints_repaired, 0, "{again:?}");
+        assert_eq!((again.padding_repaired, again.stale), (0, 0), "{again:?}");
         let (_, bytes) = read(&mut sim, journal, 3).await;
         assert_eq!(bytes.expect("read").len(), 100);
+    });
+}
+
+/// A power loss at any point of a scrub loses no durable entry, also when
+/// the padding after the entry is damaged. A scrub that wrote the block
+/// again, entry included, lost the entry when the crash tore that write.
+#[test]
+fn a_crash_during_a_scrub_keeps_an_entry_whose_padding_rotted() {
+    runtime().block_on(async {
+        for seed in 0..40 {
+            for budget in 0..60 {
+                let mut sim = sim(seed);
+                let journal = create(&mut sim).await;
+                let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+                let journal = put(&mut sim, journal, &[(2, 1, 39)]).await;
+                let entry = journal.layout(2).expect("live").entry;
+                let mut journal = put(&mut sim, journal, &[(3, 1, 100)]).await;
+                flip(&mut sim, entry.path, entry.bytes.end + 2000).await;
+                let mut harsh = StorageConfiguration::fast_local();
+                harsh.clean_crash_probability = 0.0;
+                harsh.crash_lost_probability = 0.3;
+                sim.set_storage_config(harsh);
+                let scrub = tokio::spawn(async move { journal.scrub(1 << 20).await.map(drop) });
+                cut_after(&mut sim, scrub, budget).await;
+                sim.simulate_crash_for_process(ip(), true);
+                sim.set_storage_config(StorageConfiguration::fast_local());
+                let (journal, _) = reopen(&mut sim).await.expect("reopen");
+                let (_, bytes) = read(&mut sim, journal, 2).await;
+                assert_eq!(
+                    bytes.expect("intact"),
+                    payload(2, 1, 39),
+                    "seed {seed}, crash after {budget} steps"
+                );
+            }
+        }
     });
 }
 
@@ -2517,70 +2559,6 @@ fn an_open_leaves_the_hint_padding_of_a_tail_batch_with_a_damaged_entry() {
             0,
             "the open left it"
         );
-    });
-}
-
-/// The scrub writes the last block of a batch back from the bytes it read
-/// for it, so it checks the entries of the block on those bytes: a
-/// misdirected read of the block, after the entries read intact, must not
-/// write foreign bytes over a live entry.
-#[test]
-fn a_scrub_never_writes_back_a_padding_block_it_misread() {
-    runtime().block_on(async {
-        for seed in 0..64 {
-            let mut sim = sim(seed);
-            let journal = five(&mut sim).await;
-            let layout = journal.layout(3).expect("live");
-            flip(
-                &mut sim,
-                layout.entry.path.clone(),
-                layout.entry.bytes.end + 10,
-            )
-            .await;
-            let mut misreads = StorageConfiguration::fast_local();
-            misreads.misdirect_read_probability = 0.5;
-            sim.set_storage_config(misreads);
-            // A misread can make a scrub call refuse (two bad locations of
-            // one record): the scrub stops there, as a caller would.
-            let mut journal = journal;
-            loop {
-                let (back, found) = scrub(&mut sim, journal, 0).await;
-                journal = back;
-                if found.map_or(true, |found| found.pass_done) {
-                    break;
-                }
-            }
-            sim.set_storage_config(StorageConfiguration::fast_local());
-            drop(journal);
-            let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
-            assert_eq!(recovery.corrupt, Vec::new(), "seed {seed}");
-            let (_, bytes) = read(&mut sim, journal, 3).await;
-            assert_eq!(bytes.expect("intact"), payload(3, 1, 100), "seed {seed}");
-        }
-    });
-}
-
-/// A torn rewrite of a data block tears its entries, so the scrub rewrites
-/// the padding of a block only once each entry in it has a sound hint
-/// record: here the next pass, after this one repaired the hint.
-#[test]
-fn a_scrub_repairs_the_padding_of_a_block_once_its_hints_are_sound() {
-    runtime().block_on(async {
-        let mut sim = sim(79);
-        let journal = five(&mut sim).await;
-        let layout = journal.layout(3).expect("live");
-        let data = (layout.entry.path.clone(), layout.entry.bytes.end + 10);
-        let ((hint, at), _) = spots(&journal, 3);
-        flip(&mut sim, hint, at).await;
-        flip(&mut sim, data.0.clone(), data.1).await;
-        let (journal, first) = scrub_pass(&mut sim, journal, 0).await;
-        assert_eq!(first.hints_repaired, 1, "{first:?}");
-        assert_eq!(first.padding_repaired, 0, "{first:?}");
-        assert_ne!(byte_at(&mut sim, data.0.clone(), data.1).await, 0);
-        let (journal, second) = scrub_pass(&mut sim, journal, 0).await;
-        assert_eq!(second.padding_repaired, 1, "{second:?}");
-        assert_eq!(byte_at(&mut sim, data.0, data.1).await, 0);
-        drop(journal);
     });
 }
 

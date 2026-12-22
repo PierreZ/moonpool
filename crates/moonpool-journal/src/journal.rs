@@ -1177,19 +1177,6 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         hint_off: u64,
         block: Option<&Range<u64>>,
     ) {
-        self.declare_rewrite_to(file, writes, hint_off, block, None);
-    }
-
-    /// [`Self::declare_rewrite`], with the end of the entries' padding when
-    /// the rewrite writes the last data block of the batch again.
-    fn declare_rewrite_to(
-        &self,
-        file: u64,
-        writes: &[Resolved],
-        hint_off: u64,
-        block: Option<&Range<u64>>,
-        data_end: Option<u64>,
-    ) {
         if let Some(shard) = &self.config.shard
             && moonpool_buggify::record::is_active()
         {
@@ -1205,13 +1192,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                     meets(&slot) || write.key_area().is_some_and(|area| meets(&area))
                 })
             };
-            records::declare_rewrite::<K>(
-                shard,
-                (&hint, &data),
-                writes,
-                (slots_end, end, data_end),
-                |w| touches(w) && self.is_live(file, w),
-            );
+            records::declare_rewrite::<K>(shard, (&hint, &data), writes, (slots_end, end), |w| {
+                touches(w) && self.is_live(file, w)
+            });
         }
     }
 
