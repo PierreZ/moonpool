@@ -211,6 +211,14 @@ fn write_report_timing(w: &mut impl Write, report: &SimulationReport) {
         fmt_duration(report.average_wall_time()) + " avg",
         fmt_duration(report.metrics.wall_time),
     );
+    if report.jobs > 1 {
+        let _ = writeln!(
+            w,
+            "  Elapsed      {} on {} threads",
+            fmt_duration(report.elapsed),
+            report.jobs,
+        );
+    }
     let _ = writeln!(
         w,
         "  Sim Time     {} avg",

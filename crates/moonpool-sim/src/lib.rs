@@ -416,7 +416,7 @@ pub use runner::{
     OutageLanded, Pause, Process, ProcessTags, ProviderBundle, ProviderEnv, ProviderFactory,
     RebootKind, SHARD_BOOK_KEY, SeedPlan, SelfCrash, ShardBook, ShardCounts, ShardEvent,
     ShardReport, ShardState, Shards, SimContext, SimulationBuilder, SimulationMetrics,
-    SimulationReport, TagRegistry, Workload, WorkloadCount, WorkloadTopology,
+    SimulationReport, TagRegistry, Workload, WorkloadCount, WorkloadTopology, campaign,
 };
 
 // Application-metrics vocabulary, re-exported from moonpool-core so a

@@ -44,6 +44,7 @@ use std::time::Duration;
 
 use moonpool_sim::{
     Attrition, AttritionScope, Chaos, ChaosMode, Outage, SimulationBuilder, SimulationReport,
+    campaign,
 };
 use moonpool_sim_examples::journal::{
     Disk, JournalNode, JournalStrike, JournalWorkload, KeyStrike,
@@ -75,9 +76,17 @@ enum Writer {
     Chain,
 }
 
-/// The run of the node on `disk`, for `iterations` seeds; under the
-/// determinism canary when `canary`, each seed twice.
+/// The run of the node on `disk`, for `iterations` seeds, on every core;
+/// under the determinism canary when `canary`, each seed twice.
 fn run(disk: Disk, writer: Writer, iterations: usize, canary: bool) -> SimulationReport {
+    campaign::run(campaign::cores(), || {
+        simulation(disk, writer, iterations, canary)
+    })
+    .expect("simulation configuration is valid")
+}
+
+/// The simulation behind [`run`].
+fn simulation(disk: Disk, writer: Writer, iterations: usize, canary: bool) -> SimulationBuilder {
     let builder = match writer {
         Writer::Random => {
             SimulationBuilder::new().processes(1, move || Box::new(JournalNode(disk)))
@@ -136,11 +145,10 @@ fn run(disk: Disk, writer: Writer, iterations: usize, canary: bool) -> Simulatio
     } else {
         builder
     };
-    let builder = match env::<u64>("JOURNAL_SIM_SEED") {
+    match env::<u64>("JOURNAL_SIM_SEED") {
         Some(seed) => builder.set_debug_seeds(vec![seed]).set_iterations(1),
         None => builder,
-    };
-    builder.run().expect("simulation configuration is valid")
+    }
 }
 
 /// What every run must reach, unless it replays one seed.

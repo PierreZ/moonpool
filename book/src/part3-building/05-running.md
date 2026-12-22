@@ -47,6 +47,26 @@ fn main() {
 
 `init_sim_tracing` installs a stdout `tracing_subscriber::fmt` at the given level. There is no `RUST_LOG` plumbing. `expect` is right here: an `Err` from `run()` is a configuration mistake, not a test result. [Running Simulation Binaries with xtask](../appendix/08-xtask.md) covers registering a new binary.
 
+## Seeds on Every Core
+
+A seed uses one thread, so a campaign started with `run()` uses one core. `campaign::run(jobs, build)` runs the same campaign on `jobs` threads and returns one report for all the seeds. `campaign::cores()` is the number of threads the machine runs at once:
+
+```rust
+let report = campaign::run(campaign::cores(), || {
+    SimulationBuilder::new()
+        .processes(3, || Box::new(KvServer))
+        .workload_factory(|| Box::new(KvWorkload::new(200)))
+        .set_iterations(1_000)
+})
+.expect("simulation configuration is valid");
+```
+
+It takes a closure, not a builder, because each thread builds its own. The closure must describe the same campaign each time. With the same `base_seed`, the seeds, their verdicts and the assertion counts do not depend on the job count, and the report lists the seeds in the same order. Only the wall times differ, and the log lines of the threads mix. The report then has one more line, `Elapsed`, because the total of **Wall Time** adds the time of every thread.
+
+A campaign where a seed depends on the seeds before it needs one job. With more, `campaign::run` returns `InvalidConfiguration` for `until_coverage_stable` (the default, so call `set_iterations`), `enable_exploration`, `corpus_file`, and a `workload` instance (use `workload_factory`).
+
+Code under test that keeps state in a `static` shares it between the threads. That state already survived from one seed to the next, and it breaks the replay of a seed on one thread too: keep the state in the process or the workload.
+
 ## Reading the Report
 
 `report.eprint()` prints to stderr, coloured when stderr is a terminal and `NO_COLOR` is unset. `format!("{report}")` is the same text without colour. A healthy campaign looks like this:

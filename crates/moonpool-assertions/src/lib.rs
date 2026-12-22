@@ -96,7 +96,9 @@ pub use buckets::{
     each_bucket_dropped_allocations, each_bucket_read_all, unpack_quality,
 };
 pub use hooks::{DiscoveryHooks, DiscoveryKind, clear_discovery_hooks, set_discovery_hooks};
-pub use region::{assertion_table_ptr, clear, each_bucket_ptr, init, install_region, reset};
+pub use region::{
+    RegionView, assertion_table_ptr, clear, each_bucket_ptr, init, install_region, reset,
+};
 pub use slots::{
     ASSERTION_TABLE_MEM_SIZE, AssertCmp, AssertKind, AssertionSlot, AssertionSlotSnapshot,
     MAX_ASSERTION_SLOTS, assertion_bool, assertion_dropped_allocations, assertion_numeric,

@@ -156,6 +156,8 @@ and under the simulator in its own `#[test]`.
   `wall_clock_budget` (stop a campaign after a wall-clock time),
   `corpus_file` (replay a seed corpus first, keep the seeds that grew
   coverage).
+- `campaign::run` gives the seeds of a campaign to every core and returns one
+  report, the same as on one thread.
 - `check_determinism` runs each seed twice and fails it when the draw
   sequences differ.
 - `SimulationReport` with failing seeds, assertion and coverage violations,

@@ -1,5 +1,7 @@
 //! Iteration control and deterministic seed generation.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use super::builder::IterationControl;
 use super::wall_clock;
 
@@ -14,51 +16,75 @@ fn iteration_seed(base_seed: u64, index: usize) -> u64 {
     crate::sim::rng::mix64(base_seed.wrapping_add(step.wrapping_mul(SPLITMIX64_GAMMA)))
 }
 
-/// Tracks iteration limits and produces deterministic seeds.
-pub(crate) struct IterationManager {
-    control: IterationControl,
-    seeds: Vec<u64>,
-    base_seed: u64,
-    iteration_count: usize,
+/// One iteration of a campaign: its place in the seed sequence and its seed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Iteration {
+    /// The place in the sequence, from 1.
+    pub(crate) number: usize,
+    pub(crate) seed: u64,
 }
 
-impl IterationManager {
-    /// Create a manager with the requested control strategy and replay seeds.
-    /// `base_seed` pins the base seed; `None` draws it from the wall clock.
-    pub(crate) fn new(control: IterationControl, seeds: Vec<u64>, base_seed: Option<u64>) -> Self {
+/// The seed sequence of a campaign, shared by the threads that run it: each
+/// iteration is given out once, in order.
+pub(crate) struct SeedSequence {
+    limit: usize,
+    /// The seeds that open the sequence (debug seeds, a corpus).
+    seeds: Vec<u64>,
+    base_seed: u64,
+    /// The number of iterations given out.
+    given: AtomicUsize,
+    stopped: AtomicBool,
+}
+
+impl SeedSequence {
+    /// The sequence of `seeds`, then of the seeds drawn from `base_seed`, up
+    /// to the limit of `control`. `None` draws the base seed from the wall
+    /// clock.
+    pub(crate) fn new(control: &IterationControl, seeds: Vec<u64>, base_seed: Option<u64>) -> Self {
+        let (IterationControl::FixedCount(limit)
+        | IterationControl::UntilCoverageStable {
+            max_iterations: limit,
+            ..
+        }) = control;
         Self {
-            control,
+            limit: *limit,
             seeds,
             base_seed: base_seed.unwrap_or_else(wall_clock::default_base_seed),
-            iteration_count: 0,
+            given: AtomicUsize::new(0),
+            stopped: AtomicBool::new(false),
         }
     }
 
-    /// Return whether another iteration fits the configured limit.
-    pub(crate) fn should_continue(&self) -> bool {
-        self.iteration_count < self.max_iterations()
-    }
-
-    /// Produce the current seed and advance the iteration counter.
-    pub(crate) fn next_iteration(&mut self) -> u64 {
+    /// The next iteration, or `None` at the limit or after [`Self::stop`].
+    pub(crate) fn next(&self) -> Option<Iteration> {
+        if self.stopped.load(Ordering::Relaxed) {
+            return None;
+        }
+        // Only the count is shared, so no other memory needs an order.
+        let index = self
+            .given
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |given| {
+                (given < self.limit).then_some(given + 1)
+            })
+            .ok()?;
         let seed = self
             .seeds
-            .get(self.iteration_count)
+            .get(index)
             .copied()
-            .unwrap_or_else(|| {
-                let seed = iteration_seed(self.base_seed, self.iteration_count);
-                self.seeds.push(seed);
-                seed
-            });
-
-        self.iteration_count += 1;
+            .unwrap_or_else(|| iteration_seed(self.base_seed, index));
+        let number = index + 1;
         tracing::info!(
-            iteration = self.iteration_count,
+            iteration = number,
             seed,
-            limit = self.max_iterations(),
+            limit = self.limit,
             "starting simulation iteration"
         );
-        seed
+        Some(Iteration { number, seed })
+    }
+
+    /// Give out no further iteration.
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
     }
 
     /// Identity of this whole `run()` invocation.
@@ -73,26 +99,10 @@ impl IterationManager {
         self.base_seed
     }
 
-    /// Return the number of iterations started so far.
-    pub(crate) fn current_iteration(&self) -> usize {
-        self.iteration_count
-    }
-
-    /// Return the iteration ceiling: the fixed count, or the cap under
-    /// coverage-stable control.
-    pub(crate) fn max_iterations(&self) -> usize {
-        match &self.control {
-            IterationControl::FixedCount(count)
-            | IterationControl::UntilCoverageStable {
-                max_iterations: count,
-                ..
-            } => *count,
-        }
-    }
-
-    /// Return the seeds used by completed and active iterations.
-    pub(crate) fn seeds_used(&self) -> &[u64] {
-        &self.seeds[..self.iteration_count]
+    /// The most iterations the campaign runs: the fixed count, or the cap
+    /// under coverage-stable control.
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
     }
 }
 
@@ -109,9 +119,10 @@ mod tests {
         assert_eq!(iteration_seed(0, 1), 0x6e78_9e6a_a1b9_65f4);
         assert_eq!(iteration_seed(0, 2), 0x06c4_5d18_8009_454f);
 
-        let mut manager =
-            IterationManager::new(IterationControl::FixedCount(3), Vec::new(), Some(0));
-        let seeds: Vec<u64> = (0..3).map(|_| manager.next_iteration()).collect();
+        let sequence = SeedSequence::new(&IterationControl::FixedCount(3), Vec::new(), Some(0));
+        let seeds: Vec<u64> = std::iter::from_fn(|| sequence.next())
+            .map(|iteration| iteration.seed)
+            .collect();
         assert_eq!(
             seeds,
             vec![

@@ -75,6 +75,20 @@ SimulationBuilder::new()
 - **`wall_clock_budget`** stops the run between seeds once it has run this long. Parallel CI shards then take the same time. The other stop rules still apply. A run that the budget stops is not a convergence timeout: the report sets `wall_clock_budget_spent`.
 - **`corpus_file`** reads a list of seeds before the first seed and runs them first. After the last seed, it writes the seeds of this run that grew coverage (new code edges or a new `sometimes`) to the same file, also in `report.corpus_seeds`. A CI job that restores the corpus of `main` replays the seeds that reached the most coverage first. A corpus seed that the run replayed and that added nothing drops out of the next file. A corpus seed that the run did not reach (a short run, a spent budget, a deadlock) stays in the file. The runner writes the file through a temporary file and a rename.
 
+A `FixedCount` campaign can also use the whole machine. `campaign::run` gives the seeds to one thread per job and returns one report:
+
+```rust,ignore
+use moonpool_sim::campaign;
+
+let report = campaign::run(campaign::cores(), || {
+    SimulationBuilder::new()
+        .workload_factory(|| Box::new(MyWorkload))
+        .set_iterations(1_000)
+})?;
+```
+
+Each seed still runs on one thread, so a seed gives the same run whatever the job count. [Running and Observing](../part3-building/05-running.md#seeds-on-every-core) says what such a campaign cannot use.
+
 Each seed also draws its own **swarm**: with `ChaosMode::Swarm` a seed enables a random subset of fault families, and `swarm_operations()` enables a random subset of each workload's operations. Two seeds therefore differ in which behaviours are even possible, not only in timing. [Swarm Testing](../part3-building/28-swarm-testing.md) explains why this finds more bugs than every fault on at once.
 
 Seed-driven testing compounds. Run 1,000 seeds in CI on every commit. Run 100,000 overnight. A bug that needs three unlikely events to coincide surfaces within a few thousand seeds, because buggify amplifies the probability of each event.

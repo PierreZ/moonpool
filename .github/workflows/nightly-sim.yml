@@ -1,15 +1,14 @@
 name: Nightly simulation
 
 # The journal and helix simulations on many more seeds than a pull request
-# runs. A path
-# that needs several rare faults in one seed shows up once in hundreds or
-# thousands of seeds: the 50 to 500 seeds of each run in the `sim` job of
+# runs. A path that needs several rare faults in one seed shows up once in
+# hundreds or thousands of seeds: the 50 to 500 seeds of each run in the `sim` job of
 # rust.yml see it only by luck. The binary has five runs (the random writer
 # on a faulty, an honest and a keyed disk, the hash chain on a faulty and an
 # honest disk), so the seed count is per run. Its sixth run, the
-# determinism canary, runs on every pull request and is left out here. Each run is its own job
-# (JOURNAL_SIM_RUN): one run of 7500 seeds takes 10 to 15 minutes, and the
-# five in one job passed the 30-minute limit. A red run here is a real
+# determinism canary, runs on every pull request and is left out here. Each
+# run is its own job (JOURNAL_SIM_RUN), so a red one does not hide the
+# others; the seeds of a run use every core of its runner. A red run here is a real
 # failing seed, named in the log: replay it with JOURNAL_SIM_RUN and
 # JOURNAL_SIM_SEED.
 

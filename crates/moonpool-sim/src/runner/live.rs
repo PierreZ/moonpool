@@ -27,7 +27,8 @@ use crate::sim::WeakSimWorld;
 use crate::{SimProviders, SimulationError};
 
 use super::builder::SimulationBuilder;
-use super::iteration::IterationManager;
+use super::iteration::{Iteration, SeedSequence};
+use super::orchestrator::Deadlock;
 use super::run_loop::OrchestrationOutcome;
 
 /// Where a live simulation is after [`LiveSimulation::advance`].
@@ -124,13 +125,17 @@ impl SimulationBuilder {
         #[cfg(not(feature = "exploration"))]
         crate::chaos::exploration_glue::init_assertion_region();
 
-        let mut iterations = IterationManager::new(
-            self.iteration_control.clone(),
-            self.seeds.clone(),
-            self.base_seed,
-        );
-        let seed = iterations.next_iteration();
-        let iteration = iterations.current_iteration();
+        let sequence =
+            SeedSequence::new(&self.iteration_control, self.seeds.clone(), self.base_seed);
+        let Some(Iteration {
+            number: iteration,
+            seed,
+        }) = sequence.next()
+        else {
+            return Err(SimulationError::InvalidConfiguration(
+                "a live simulation runs one iteration, and set_iterations(0) allows none".into(),
+            ));
+        };
         self.prepare_iteration(&obs, seed, iteration);
 
         // The run owns its inputs (the factories are shared, not borrowed),
@@ -181,7 +186,7 @@ impl LiveSimulation {
         let outcome =
             SimulationBuilder::finish_orchestration(outcome, &self.task_panics, &self.obs);
         let result = match outcome {
-            Err((seeds, _)) => Err(format!("the run deadlocked (seeds {seeds:?})")),
+            Err(Deadlock) => Err("the run deadlocked".to_string()),
             Ok(output) => output
                 .results
                 .into_iter()

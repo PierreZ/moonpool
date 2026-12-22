@@ -16,7 +16,7 @@
 
 use moonpool_sim::{
     Attrition, AttritionScope, Chaos, ChaosMode, GrayFailure, GroupFaults, Outage, Pause,
-    SimulationBuilder, StorageFault, StorageFaultMask,
+    SimulationBuilder, StorageFault, StorageFaultMask, campaign,
 };
 use moonpool_sim_examples::helix::{CHAOS, HelixNode, HelixStrike, HelixWorkload};
 use moonpool_sim_examples::support::{
@@ -41,8 +41,8 @@ const MUST_REACH: [&str; 4] = [
 /// The per-seed mark of the helix, counted for the floor.
 const REACHED: &str = "helix: a seed reached the helical damage";
 
-/// The helix campaign over `seeds` seeds.
-fn campaign(seeds: usize) -> SimulationBuilder {
+/// The helix simulation over `seeds` seeds.
+fn simulation(seeds: usize) -> SimulationBuilder {
     SimulationBuilder::new()
         .processes(3, || Box::new(HelixNode))
         .faults(GroupFaults::Dynamic)
@@ -94,14 +94,14 @@ fn campaign(seeds: usize) -> SimulationBuilder {
 fn main() {
     moonpool_sim::init_sim_tracing(tracing::Level::WARN);
     let seeds = seed_count("HELIX_SIM_SEEDS", 100);
-    let builder = campaign(seeds);
-    let builder = match env::<u64>("HELIX_SIM_SEED") {
-        Some(seed) => builder.set_debug_seeds(vec![seed]).set_iterations(1),
-        None => builder,
-    };
-    let report = builder.run().expect("simulation configuration is valid");
+    let seed = env::<u64>("HELIX_SIM_SEED");
+    let report = campaign::run(campaign::cores(), || match seed {
+        Some(seed) => simulation(1).set_debug_seeds(vec![seed]),
+        None => simulation(seeds),
+    })
+    .expect("simulation configuration is valid");
     finish_or_exit_on_failure(&report);
-    if env::<u64>("HELIX_SIM_SEED").is_some() {
+    if seed.is_some() {
         return;
     }
     // A few seeds run twice: each draw of the second run must match the
@@ -109,9 +109,7 @@ fn main() {
     let canary = seed_count("HELIX_SIM_CANARY_SEEDS", 8);
     eprintln!("=== determinism canary ===");
     finish_or_exit_on_divergence(
-        &campaign(canary)
-            .check_determinism()
-            .run()
+        &campaign::run(campaign::cores(), || simulation(canary).check_determinism())
             .expect("simulation configuration is valid"),
     );
     for msg in MUST_REACH {
