@@ -1744,6 +1744,33 @@ fn a_scrub_rewrites_a_damaged_reserve() {
     });
 }
 
+/// The bytes the simulated disk was asked to write so far.
+fn written(sim: &SimWorld) -> u64 {
+    sim.disk_counters(ip()).write_bytes
+}
+
+#[test]
+fn a_scrub_of_a_whole_journal_writes_nothing() {
+    runtime().block_on(async {
+        let mut sim = sim(49);
+        let journal = five(&mut sim).await;
+        let (journal, _) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        let before = written(&sim);
+        let (journal, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert!(found.pass_done, "{found:?}");
+        assert_eq!(written(&sim), before, "{found:?}");
+        // The blocks between the two metainfo copies hold no data, but
+        // damage there is written over, once.
+        flip(&mut sim, format!("{DIR}/meta"), 5 * 4096 + 7).await;
+        let before = written(&sim);
+        let (journal, _) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        let after = written(&sim);
+        assert!(after > before, "the damage stays");
+        scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert_eq!(written(&sim), after);
+    });
+}
+
 #[test]
 fn a_merge_that_rolls_onto_a_new_pair_and_deletes_nothing_counts_no_pair() {
     runtime().block_on(async {

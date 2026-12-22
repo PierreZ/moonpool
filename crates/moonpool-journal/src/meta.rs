@@ -15,8 +15,13 @@
 
 use moonpool_core::{BlockFile, LocalStorageFile, LocalStorageProvider, OpenOptions};
 
-use crate::format::{BLOCK, BLOCK_U64, META_COPY, META_COPY_B_AT, META_FILE_BLOCKS, Meta, VERSION};
-use crate::io::{block_buf, read_blocks, read_from_device, write_blocks, write_blocks_durable};
+use crate::format::{
+    BLOCK, BLOCK_U64, META_BETWEEN, META_COPY, META_COPY_B_AT, META_FILE_BLOCKS, Meta, VERSION,
+};
+use crate::io::{
+    block_buf, fill, is_filled, read_blocks, read_from_device, write_blocks, write_blocks_durable,
+    write_filler,
+};
 use crate::{JournalId, OpenError};
 
 pub(crate) const META_NAME: &str = "meta";
@@ -88,6 +93,7 @@ impl<F: LocalStorageFile> MetaFile<F> {
         let mut image = block_buf(crate::format::usize_of(META_FILE_BLOCKS * BLOCK_U64));
         meta.encode(Copy::A as u8, &mut image[..META_COPY]);
         let b_at = crate::format::usize_of(META_COPY_B_AT);
+        fill(&mut image[META_COPY..b_at]);
         meta.encode(Copy::B as u8, &mut image[b_at..b_at + META_COPY]);
         if record {
             declare(&temporary);
@@ -228,10 +234,11 @@ impl<F: LocalStorageFile> MetaFile<F> {
     /// many copies were rewritten. Both copies damaged is no loss here: the
     /// open holds the value, so both are written again.
     ///
-    /// The blocks between the copies hold nothing and nothing reads them:
-    /// they are written again, zeros, on each pass. Damage there is lost
-    /// on nobody, but a simulator that counts it (a byte with no key costs
-    /// the whole copy, see `moonpool_buggify::record!`) sees it go.
+    /// The blocks between the copies hold only filler and no open reads
+    /// them. They are written again when they do not read as filler: damage
+    /// there is lost on nobody, but a simulator that counts it (a byte with
+    /// no key costs the whole copy, see `moonpool_buggify::record!`) sees it
+    /// go. A meta file that is whole gets no write.
     pub async fn scrub(&self, held: &Meta) -> std::io::Result<u32> {
         read_from_device(&self.file).await?;
         let mut repaired = 0;
@@ -241,14 +248,9 @@ impl<F: LocalStorageFile> MetaFile<F> {
                 repaired += 1;
             }
         }
-        let copy_blocks = u64::try_from(META_COPY / BLOCK).expect("two blocks");
-        let between = Copy::B.block() - copy_blocks;
-        write_blocks_durable(
-            &self.file,
-            copy_blocks,
-            block_buf(crate::format::usize_of(between * BLOCK_U64)),
-        )
-        .await?;
+        if !is_filled(&self.file, META_COPY as u64, META_BETWEEN).await? {
+            write_filler(&self.file, META_COPY as u64 / BLOCK_U64, META_BETWEEN).await?;
+        }
         Ok(repaired)
     }
 

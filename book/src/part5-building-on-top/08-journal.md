@@ -365,9 +365,11 @@ Bitcask has no scrub; each structure here has a twin, and the scrub uses it:
   until `holds_stale_damage` is false, and the merge closes the active pair
   first when it is the one that holds it.
 
-The meta file's blocks between its two copies hold nothing and nothing
-reads them: the scrub writes them again, zeros, once per pass, so damage
-there does not stay for good.
+The meta file's blocks between its two copies hold filler and no open reads
+them. The scrub checks them and writes them again only when they are damaged,
+so damage there does not stay for good. The filler is not zeros, because a
+write that the device lost reads as zeros. A pass over a journal that is
+whole writes nothing.
 
 Each call goes on where the last one stopped, checks at least one batch, and
 sets `Scrub::pass_done` at the end of a pass. Each file is synced and its

@@ -47,6 +47,40 @@ pub(crate) async fn read_from_device<F: LocalStorageFile>(file: &BlockFile<F>) -
     file.get_ref().drop_cache().await
 }
 
+/// The byte that fills blocks which hold no data (the reserve, the space
+/// between the two metainfo copies), so that a scrub can check them. Not
+/// zero: a write that the device lost reads as zeros, and must not pass for
+/// whole.
+const FILLER: u8 = 0xA5;
+
+/// Fill `buf` with the filler.
+pub(crate) fn fill(buf: &mut [u8]) {
+    buf.fill(FILLER);
+}
+
+/// Whether `len` bytes from byte `at` of `file` read as the filler.
+pub(crate) async fn is_filled<F: LocalStorageFile>(
+    file: &BlockFile<F>,
+    at: u64,
+    len: usize,
+) -> io::Result<bool> {
+    let held = read_bytes(file, at, len).await?;
+    Ok(held.iter().all(|byte| *byte == FILLER))
+}
+
+/// Write the filler over `len` bytes from block `first_block`, durable on
+/// return.
+pub(crate) async fn write_filler<F: LocalStorageFile>(
+    file: &BlockFile<F>,
+    first_block: u64,
+    len: usize,
+) -> io::Result<()> {
+    let mut filler = block_buf(len);
+    fill(filler.as_mut_slice());
+    write_blocks_durable(file, first_block, filler).await?;
+    Ok(())
+}
+
 /// The `EIO` code (Linux and macOS): the device failed the transfer.
 const EIO: i32 = 5;
 
