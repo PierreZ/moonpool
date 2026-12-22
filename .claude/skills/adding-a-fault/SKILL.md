@@ -43,8 +43,8 @@ and the next "only bit flips".
    another component's state; return effects and a `WakeBatch`. A storage
    fault that can damage bytes a process published for a shard, lose a
    directory entry, or fail a disk asks the fault engine first
-   (`StorageState::fault_allowed`, `disk_failure_allowed` in
-   `storage/sim/shards.rs`), and skips the immune machines (a group whose
+   (`StorageState::fault_allowed`, `disk_failure_allowed`,
+   `crash_error_allowed` in `storage/sim/shards.rs`), and skips the immune machines (a group whose
    `.only(..)` leaves out `Kind::Damage`). Draw the
    coin **before** you ask, so the stream does not depend on the verdict. A
    new process fault (reboot, stop, wipe) goes through

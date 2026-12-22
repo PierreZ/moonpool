@@ -35,8 +35,7 @@ identifier in a commit or PR.
 
 Replace an API and delete the old one: there is no deprecation cycle (root
 `AGENTS.md`). A removed or renamed public item still needs its book mentions
-updated
-(`grep -rn <name> book/src`) and a changelog-visible commit type.
+updated (`grep -rn <name> book/src`) and a changelog-visible commit type.
 
 ## Release flow (`release-plz.toml`)
 

@@ -56,7 +56,8 @@ nix develop --command bash -c 'cd website/site && npm test'
 ## When something fails
 
 The root `AGENTS.md` says how to fix a lint (*Environment*) and a failed
-assertion (*Testing*). To find the cause of a red seed, use `/debug-a-seed`.
+assertion (*Testing*), and what to write in place of an `unwrap()` (*Core
+constraints*). To find the cause of a red seed, use `/debug-a-seed`.
 
 ## Remote sessions
 
