@@ -1038,8 +1038,9 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// fault injector (attrition, outages, gray failures, pauses, the clock
     /// model and each [`Self::fault_factory`] factory, built for the
     /// window and started at its start). So a seed that draws one window runs
-    /// as a run without this option does, and each later window is as strong
-    /// as the first.
+    /// one chaos phase, as a run without this option does (the draws move the
+    /// rest of the seed's random stream, unless both ranges hold one value),
+    /// and each later window is as strong as the first.
     ///
     /// A gap is a quiet tail inside the run: it stops every fault source as
     /// the end of the chaos phase does
@@ -1048,8 +1049,10 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// engine asserts that every shard is back within its rule, as it does
     /// after the last quiet tail: the system under test must converge in
     /// every gap, so pick gaps as long as it needs to heal. Then the next
-    /// window starts every fault source again; a full disk gets its size
-    /// limit back. [`chaos_ended_at`](crate::chaos_ended_at) and
+    /// window starts every fault source again. A disk size limit comes back
+    /// only from that window's injector. An injector gets the gap after its
+    /// window to wind down; one still running when the next window starts
+    /// is aborted. [`chaos_ended_at`](crate::chaos_ended_at) and
     /// [`in_chaos`](crate::in_chaos) follow the windows, and
     /// [`chaos_window`](crate::chaos_window) names the current one.
     ///
@@ -1062,7 +1065,10 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// test that a recovery leaves the system ready for the next fault.
     /// [`Self::chaos_duration`] is required, and
     /// [`Self::chaos_until_run_ends`] is refused with it: its chaos phase
-    /// has no fixed length to repeat.
+    /// has no fixed length to repeat. The windows and gaps make the run phase
+    /// longer: keep [`Self::run_time_budget`] above their sum. When the run
+    /// winds down (every workload returned, or one shut its siblings down),
+    /// no later window starts.
     #[must_use]
     pub fn chaos_rounds(
         mut self,
@@ -1612,15 +1618,23 @@ impl ChaosRounds {
     }
 
     /// This seed's quiet gaps, one after each window but the last: one draw
-    /// for the count, then one per gap.
+    /// for the count, then one per gap. A range of one value draws nothing.
     pub(super) fn draw_gaps(&self) -> Vec<Duration> {
-        let count = crate::sim::sim_random_range(*self.rounds.start()..self.rounds.end() + 1);
+        let draw = |low: u64, high: u64| {
+            if low == high {
+                low
+            } else {
+                crate::sim::sim_random_range(low..high.saturating_add(1))
+            }
+        };
+        let count = draw(
+            u64::from(*self.rounds.start()),
+            u64::from(*self.rounds.end()),
+        );
         let low = u64::try_from(self.quiet_gap.start().as_millis()).unwrap_or(u64::MAX);
         let high = u64::try_from(self.quiet_gap.end().as_millis()).unwrap_or(u64::MAX);
         (1..count)
-            .map(|_| {
-                Duration::from_millis(crate::sim::sim_random_range(low..high.saturating_add(1)))
-            })
+            .map(|_| Duration::from_millis(draw(low, high)))
             .collect()
     }
 }

@@ -166,7 +166,10 @@ fn each_window_runs_fresh_injectors_and_each_gap_is_quiet() {
                         assert_eq!(sample.window, run.window, "seed {seed}");
                     }
                 }
-                _ => {}
+                // A sample at a window's opening tick, or before the first
+                // injector ran, is on the edge: the injector's late start
+                // (at most one tick) leaves it unjudged.
+                (None, _) => {}
             }
         }
         assert!(
@@ -206,6 +209,61 @@ fn a_seed_draws_its_windows_and_replays_them() {
         counts.iter().all(|count| (1..=3).contains(count)),
         "{counts:?}"
     );
+}
+
+/// Ignores its window's end and sleeps through the gap, then records the
+/// window it was built for and the window it wakes in.
+struct Sleeper {
+    sleep: Duration,
+    woke: Shared<Vec<(u32, u32)>>,
+}
+
+#[async_trait]
+impl FaultInjector for Sleeper {
+    fn name(&self) -> &'static str {
+        "sleeper"
+    }
+
+    async fn inject(&mut self, ctx: &FaultContext) -> SimulationResult<()> {
+        let own = chaos_window();
+        ctx.time()
+            .sleep(self.sleep)
+            .await
+            .map_err(|e| SimulationError::InvalidState(e.to_string()))?;
+        lock(&self.woke).push((own, chaos_window()));
+        Ok(())
+    }
+}
+
+#[test]
+fn an_injector_that_outlives_its_window_never_strikes_in_the_next() {
+    let gap = Duration::from_secs(3);
+    for seed in [1, 2, 42] {
+        let woke: Shared<Vec<(u32, u32)>> = Arc::default();
+        let factory_woke = woke.clone();
+        // It wakes 1 s into the next window: its own copy there is fresh.
+        let sleep = WINDOW + gap + Duration::from_secs(1);
+        let report = SimulationBuilder::new()
+            .workload(Sampler(Arc::default()))
+            .fault_factory(move || {
+                Box::new(Sleeper {
+                    sleep,
+                    woke: factory_woke.clone(),
+                })
+            })
+            .chaos_duration(WINDOW)
+            .chaos_rounds(3..=3, gap..=gap)
+            .set_iterations(1)
+            .set_debug_seeds(vec![seed])
+            .run()
+            .expect("simulation configuration is valid");
+        assert_eq!(report.failed_runs, 0, "seed {seed}: {report}");
+        let woke = lock(&woke).clone();
+        assert!(
+            woke.iter().all(|(own, now)| own == now),
+            "seed {seed}: an injector struck outside its window: {woke:?}"
+        );
+    }
 }
 
 fn refusal(builder: SimulationBuilder) -> String {

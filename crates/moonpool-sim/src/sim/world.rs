@@ -108,11 +108,12 @@ pub(crate) struct SimInner {
     pub(crate) clocks: super::clock::ClockState,
 }
 
-/// The fault configuration a quiet gap stops: the network's and every
-/// disk's, as they were when the chaos window closed.
+/// The fault configuration a quiet gap stops: the network's chaos families
+/// and every disk's fault probabilities, as they were when the chaos window
+/// closed.
 #[derive(Debug)]
 struct PausedChaos {
-    network: NetworkConfiguration,
+    network: crate::ChaosConfiguration,
     storage: crate::storage::sim::StorageFaults,
 }
 
@@ -949,7 +950,7 @@ impl SimWorld {
                 return;
             }
             let paused = PausedChaos {
-                network: inner.network.config().clone(),
+                network: inner.network.config().chaos.clone(),
                 storage: inner.storage.fault_snapshot(),
             };
             inner.paused_chaos = Some(paused);
@@ -958,10 +959,11 @@ impl SimWorld {
     }
 
     /// End a quiet gap: leave recovery mode and give back the fault
-    /// configurations that [`pause_chaos`](Self::pause_chaos) kept, a disk's
-    /// size limit included. The damage of the last window stays, and a gray
-    /// failure, a pause or a stepped clock comes back only with the next
-    /// window's injectors. Does nothing outside a gap.
+    /// families that [`pause_chaos`](Self::pause_chaos) kept. The
+    /// performance half of each configuration stays as it is now. The damage
+    /// of the last window stays, and a gray failure, a pause, a stepped clock
+    /// or a disk size limit comes back only with the next window's
+    /// injectors. Does nothing outside a gap.
     pub(crate) fn resume_chaos(&mut self) {
         let network = {
             let mut inner = self.inner.write();
@@ -969,8 +971,10 @@ impl SimWorld {
                 return;
             };
             inner.recovery_mode = false;
-            inner.storage.restore_faults(paused.storage);
-            paused.network
+            inner.storage.restore_faults(&paused.storage);
+            let mut network = inner.network.config().clone();
+            network.chaos = paused.network;
+            network
         };
         self.set_network_config(network);
     }
@@ -1160,7 +1164,8 @@ mod tests {
         assert!((sim.with_storage_config(|c| c.write_eio_probability) - 0.25).abs() < f64::EPSILON);
         assert_eq!(
             sim.disk_capacity(ip),
-            Some(crate::DiskCapacity::new(1 << 20))
+            None,
+            "a size limit is the next window's choice"
         );
 
         // The end of the chaos phase is for good: no gap starts after it,

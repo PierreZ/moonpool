@@ -680,6 +680,9 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             }
             injectors
         };
+        // The first window's set first: a factory that counts sees the
+        // windows in order.
+        let first = window_injectors();
         let later = gaps
             .into_iter()
             .map(|gap_before| LaterWindow {
@@ -687,7 +690,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
                 injectors: window_injectors(),
             })
             .collect();
-        (window_injectors(), later)
+        (first, later)
     }
 
     /// The seed-level regimes a run has on, in draw order, for the

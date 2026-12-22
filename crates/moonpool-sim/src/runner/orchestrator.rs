@@ -916,27 +916,16 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             let initial_event_count = sim.pending_event_count();
 
             if !chaos_ended && let (Some(cutoff), Some(window)) = (chaos_cutoff, chaos_duration) {
-                if sim.current_time() < cutoff {
-                    // In a quiet run the next event may be hours away.
-                    sim.stop_at_chaos_end(cutoff);
-                } else if let Some(injectors) = windows.gap_injectors.take() {
-                    Self::start_window(
-                        sim,
-                        process_manager,
-                        env,
-                        (injectors, window),
-                        (chaos_shutdown, &mut windows),
-                        injector_handles,
-                    );
-                    chaos_cutoff = Some(sim.current_time().saturating_add(window));
-                } else if let Some(next) = windows.later.pop_front() {
-                    Self::start_gap(sim, &windows.current, process_manager);
-                    windows.gap_injectors = Some(next.injectors);
-                    chaos_cutoff = Some(sim.current_time().saturating_add(next.gap_before));
-                } else {
-                    Self::end_chaos(sim, chaos_shutdown, process_manager);
-                    chaos_ended = true;
-                }
+                chaos_ended = Self::step_windows(
+                    sim,
+                    process_manager,
+                    env,
+                    (chaos_shutdown, &mut windows),
+                    (injector_handles, injector_errors),
+                    (&mut chaos_cutoff, cutoff, window),
+                    stall.shutdown_triggered,
+                )
+                .await;
             }
 
             Self::step_and_pump(sim, Some(&mut *process_manager), env);
@@ -962,6 +951,8 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         if !chaos_ended {
             if chaos_duration.is_none() {
                 Self::stop_fault_sources(sim, chaos_shutdown, process_manager);
+            } else if windows.gap_injectors.is_some() {
+                Self::end_in_gap(chaos_shutdown);
             } else {
                 if chaos_until_run_ends {
                     assert_reachable!("phase: chaos ends with the run");
@@ -993,6 +984,66 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         moonpool_buggify::hint::clear_sink();
         crate::chaos::window::set_chaos_ended_at(Some(sim.current_time()));
         assert_reachable!("phase: a quiet gap between two chaos windows");
+    }
+
+    /// Move the chaos windows on at the cutoff of the window or gap that
+    /// runs: open the next gap or window, or end the chaos phase. Returns
+    /// whether the chaos phase ended.
+    async fn step_windows(
+        sim: &mut SimWorld,
+        process_manager: &ProcessManager<'_, P>,
+        env: &IterationEnv<'_, P>,
+        (chaos_shutdown, windows): (&CancellationToken, &mut Windows),
+        (injector_handles, injector_errors): (
+            &mut InjectorHandleSlots,
+            &mut Vec<SimulationResult<()>>,
+        ),
+        (chaos_cutoff, cutoff, window): (&mut Option<Duration>, Duration, Duration),
+        winding_down: bool,
+    ) -> bool {
+        if sim.current_time() < cutoff {
+            // In a quiet run the next event may be hours away.
+            sim.stop_at_chaos_end(cutoff);
+        } else if winding_down && windows.gap_injectors.is_some() {
+            // The run winds down in a gap: no later window starts,
+            // and the faults stopped already at the window's end.
+            Self::end_in_gap(chaos_shutdown);
+            return true;
+        } else if let Some(injectors) = windows.gap_injectors.take() {
+            // An injector of an earlier window had the whole gap to
+            // wind down; one still running would strike in the new
+            // window beside its own fresh copy.
+            Self::reap_finished_injectors(injector_handles, injector_errors).await;
+            for handle in injector_handles.iter_mut().filter_map(Option::take) {
+                handle.abort();
+            }
+            Self::start_window(
+                sim,
+                process_manager,
+                env,
+                (injectors, window),
+                (chaos_shutdown, windows),
+                injector_handles,
+            );
+            *chaos_cutoff = Some(sim.current_time().saturating_add(window));
+        } else if let Some(next) = windows.later.pop_front().filter(|_| !winding_down) {
+            Self::start_gap(sim, &windows.current, process_manager);
+            windows.gap_injectors = Some(next.injectors);
+            *chaos_cutoff = Some(sim.current_time().saturating_add(next.gap_before));
+        } else {
+            Self::end_chaos(sim, chaos_shutdown, process_manager);
+            return true;
+        }
+        false
+    }
+
+    /// End the chaos phase inside a quiet gap, when the run winds down
+    /// before the gap ends. The gap stopped every fault source already, and
+    /// [`chaos_ended_at`](crate::chaos_ended_at) keeps the window's end.
+    fn end_in_gap(chaos_shutdown: &CancellationToken) {
+        tracing::debug!("The run winds down in a quiet gap: no later window");
+        chaos_shutdown.cancel();
+        assert_reachable!("phase: the run winds down in a quiet gap");
     }
 
     /// End a quiet gap and start the next chaos window. The fault engine
