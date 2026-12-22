@@ -492,13 +492,17 @@ impl NetworkState {
     ///
     /// Returns `None` when the direction is not partitioned at `now`. Directed,
     /// send-side, and receive-side partitions can overlap, so the caller has to
-    /// wait for the latest of the deadlines currently in force.
+    /// wait for the latest of the deadlines currently in force. No partition
+    /// cuts a process from itself: its own traffic never leaves the machine.
     pub(crate) fn partition_clear_at(
         &self,
         from_ip: IpAddr,
         to_ip: IpAddr,
         now: Duration,
     ) -> Option<Duration> {
+        if from_ip == to_ip {
+            return None;
+        }
         [
             self.ip_partitions
                 .get(&(from_ip, to_ip))

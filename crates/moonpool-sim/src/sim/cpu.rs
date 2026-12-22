@@ -185,6 +185,9 @@ pub(crate) struct CpuState {
     active: Option<ActivePoll>,
     /// CPU slowness per process (absent is 1).
     slow: BTreeMap<IpAddr, u32>,
+    /// The gray-failure windows open on each machine (see
+    /// [`SimWorld::open_slow_window`]).
+    slow_windows: BTreeMap<IpAddr, Vec<Slowness>>,
     /// Paused processes and the instant each one resumes: no task of theirs
     /// is polled before it (see [`SimWorld::pause_process`]).
     paused: BTreeMap<IpAddr, Duration>,
@@ -208,6 +211,7 @@ impl std::fmt::Debug for CpuState {
             )
             .field("active", &self.active)
             .field("slow", &self.slow)
+            .field("slow_windows", &self.slow_windows)
             .field("paused", &self.paused)
             .field("deferred", &self.deferred.len())
             .field("next_deferred", &self.next_deferred)
@@ -329,6 +333,7 @@ impl SimInner {
             }
         }
         self.cpu.slow.clear();
+        self.cpu.slow_windows.clear();
         let reprices = self.storage.clear_slow_factors(self.scheduler.now());
         self.reprice_storage(&reprices);
         self.network.clear_slow_factors();
@@ -551,6 +556,47 @@ impl SimWorld {
                 network: after.network,
             });
         }
+    }
+
+    /// A gray-failure window opens on the machine at `ip`: until
+    /// [`close_slow_window`](Self::close_slow_window) it is at least as slow
+    /// as `slowness`. Windows overlap: the largest factor of each kind holds.
+    pub(crate) fn open_slow_window(&self, ip: IpAddr, slowness: Slowness) {
+        let mut inner = self.inner.write();
+        inner.cpu.slow_windows.entry(ip).or_default().push(slowness);
+        drop(inner);
+        self.apply_slow_windows(ip);
+    }
+
+    /// The window that [`open_slow_window`](Self::open_slow_window) opened
+    /// with `slowness` ends: the machine is as slow as the windows still
+    /// open make it.
+    pub(crate) fn close_slow_window(&self, ip: IpAddr, slowness: Slowness) {
+        let mut inner = self.inner.write();
+        let Some(windows) = inner.cpu.slow_windows.get_mut(&ip) else {
+            // Recovery mode closed every window.
+            return;
+        };
+        if let Some(index) = windows.iter().position(|open| *open == slowness) {
+            windows.swap_remove(index);
+        }
+        drop(inner);
+        self.apply_slow_windows(ip);
+    }
+
+    /// Make the machine at `ip` as slow as its open windows say.
+    fn apply_slow_windows(&self, ip: IpAddr) {
+        let windows = self.inner.read().cpu.slow_windows.get(&ip).cloned();
+        let slowness =
+            windows
+                .unwrap_or_default()
+                .into_iter()
+                .fold(Slowness::HEALTHY, |slowest, open| Slowness {
+                    cpu: slowest.cpu.max(open.cpu),
+                    disk: slowest.disk.max(open.disk),
+                    network: slowest.network.max(open.network),
+                });
+        self.set_slowness(ip, slowness);
     }
 
     /// How slow the machine at `ip` is now.

@@ -38,6 +38,18 @@ fn test_partition_api() {
     assert!(!sim.is_partitioned(client_ip, server_ip));
 }
 
+/// A partition cuts a machine from the others, never from itself: its own
+/// traffic does not reach the network.
+#[test]
+fn no_partition_cuts_a_process_from_itself() {
+    let sim = SimWorld::new_with_network_config(NetworkConfiguration::fast_local());
+    let own = ip(1);
+    sim.partition_send_from(own, Duration::from_secs(5));
+    sim.partition_recv_to(own, Duration::from_secs(5));
+    assert!(!sim.is_partitioned(own, own));
+    assert!(sim.is_partitioned(own, ip(2)) && sim.is_partitioned(ip(2), own));
+}
+
 /// Test send partition functionality
 #[test]
 fn test_send_partition_api() {
@@ -370,4 +382,35 @@ fn a_short_partition_never_shortens_a_long_one() {
         assert_eq!(sim.now(), long, "the cut heals at its own deadline");
         assert!(!sim.is_partitioned(ip(1), ip(2)));
     }
+}
+
+/// A random clog holds the connections of a machine to others, not its own:
+/// the interface it clogs is the one to the network.
+#[test]
+fn no_clog_holds_a_connection_of_a_process_to_itself() {
+    const CLOG: Duration = Duration::from_secs(5);
+    let mut network = NetworkConfiguration::fast_local();
+    network.chaos.clog_rate = f64::INFINITY;
+    network.chaos.clog_duration = CLOG..CLOG + Duration::from_millis(1);
+    let mut sim = SimWorld::new_with_network_config_and_seed(network, 7);
+    let provider = sim.network_provider(ip(1));
+    let listener = drive(&mut sim, provider.bind("10.0.1.1:8080")).expect("bind");
+    let mut client = drive(&mut sim, provider.connect("10.0.1.1:8080")).expect("connect");
+    let (mut server, _) = drive(&mut sim, listener.accept()).expect("accept");
+    for _ in 0..4 {
+        assert!(poll_write_once(&mut client, b"ping").is_ready());
+        let mut read = [0_u8; 4];
+        drive(&mut sim, server.read_exact(&mut read)).expect("read");
+        assert_eq!(&read, b"ping");
+    }
+    assert!(
+        sim.current_time() < CLOG,
+        "a clog held the loopback: {:?}",
+        sim.current_time()
+    );
+    assert!(
+        !sim.take_faults()
+            .iter()
+            .any(|record| record.event.kind() == "interface_clogged")
+    );
 }

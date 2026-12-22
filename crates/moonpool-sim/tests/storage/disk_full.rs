@@ -350,3 +350,23 @@ fn a_write_may_take_the_last_space_and_come_back_short() {
     }
     assert!(short > 0 && whole > 0, "{short} short, {whole} whole");
 }
+
+/// A size above the limit of a simulated file, such as a damaged length,
+/// fails with `EFBIG` in place of an allocation in the host's memory.
+#[test]
+fn a_file_above_the_size_limit_is_refused() {
+    let mut sim = world();
+    let file = open(&mut sim, ip(1), "data.bin");
+    for (call, refused) in [
+        ("set_len", settle(&mut sim, file.set_len(1 << 60))),
+        ("allocate", settle(&mut sim, file.allocate(1 << 60))),
+        (
+            "write_at",
+            settle(&mut sim, file.write_at(u64::MAX - 1, &[1; 8])).map(drop),
+        ),
+    ] {
+        let error = refused.expect_err(call);
+        assert_eq!(error.kind(), ErrorKind::FileTooLarge, "{call}: {error}");
+    }
+    assert_eq!(settle(&mut sim, file.size()).expect("size"), 0);
+}

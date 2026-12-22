@@ -388,6 +388,18 @@ impl FaultContext {
         Ok(())
     }
 
+    /// A gray-failure window opens at `ip` (see
+    /// [`SimWorld::open_slow_window`]).
+    pub(crate) fn open_slow_window(&self, ip: std::net::IpAddr, slowness: crate::Slowness) {
+        self.sim.open_slow_window(ip, slowness);
+    }
+
+    /// A gray-failure window at `ip` ends (see
+    /// [`SimWorld::close_slow_window`]).
+    pub(crate) fn close_slow_window(&self, ip: std::net::IpAddr, slowness: crate::Slowness) {
+        self.sim.close_slow_window(ip, slowness);
+    }
+
     /// How slow the machine at `ip` is now (see [`SimWorld::slowness`]).
     ///
     /// # Errors
@@ -400,11 +412,12 @@ impl FaultContext {
     /// Pause the process at `ip` for `duration` (see
     /// [`SimWorld::pause_process`]): none of its tasks runs until then. The
     /// fault engine does not judge a pause: the process loses no byte. A
-    /// process that is down is not paused, so its next boot starts awake.
+    /// process that is down is not paused, so its next boot starts awake,
+    /// and neither is one whose every task ended by itself.
     /// Returns whether the process was paused.
-    #[must_use = "a process that is down is not paused"]
+    #[must_use = "a process that is down or ended is not paused"]
     pub fn pause(&self, ip: std::net::IpAddr, duration: Duration) -> bool {
-        if self.is_dead(&ip.to_string()) {
+        if self.is_dead(&ip.to_string()) || !crate::executor::has_tasks(ip) {
             return false;
         }
         self.sim.pause_process(ip, duration);

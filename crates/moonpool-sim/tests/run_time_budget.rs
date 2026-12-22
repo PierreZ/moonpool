@@ -272,3 +272,33 @@ fn a_stall_ended_by_shutdown_fails_the_seed() {
     assert_eq!(report.seeds_stalled, vec![42]);
     assert_eq!(report.exit_code(), 1);
 }
+
+/// Waits for nothing, forever.
+struct Stuck;
+
+#[async_trait]
+impl Workload for Stuck {
+    fn name(&self) -> &'static str {
+        "stuck"
+    }
+
+    async fn run(&mut self, _ctx: &SimContext) -> SimulationResult<()> {
+        future::pending().await
+    }
+}
+
+/// A seed that a stall guard ends with its workload lost is a stalled seed,
+/// and the report names the guard.
+#[test]
+fn a_deadlocked_seed_is_listed_as_stalled() {
+    let report = SimulationBuilder::new()
+        .workload_factory(|| Box::new(Stuck))
+        .set_iterations(1)
+        .set_debug_seeds(vec![1])
+        .run()
+        .expect("simulation configuration is valid");
+    assert_eq!(report.seeds_failing, vec![1]);
+    assert_eq!(report.seeds_stalled, vec![1], "{report}");
+    let cause = &report.failure_causes[&1];
+    assert!(cause.contains("Stall") && cause.contains("lost"), "{cause}");
+}

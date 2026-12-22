@@ -99,12 +99,8 @@ impl SimulationBuilder {
     /// seed, watched.
     pub fn live(mut self) -> Result<LiveSimulation, SimulationError> {
         self.validate_rerun_lifecycle()?;
+        self.validate_workloads()?;
         self.validate_fault_injectors()?;
-        if self.entries.is_empty() {
-            return Err(SimulationError::InvalidState(
-                "a live simulation needs a workload".into(),
-            ));
-        }
         if self.exploration_config.is_some() {
             return Err(SimulationError::InvalidState(
                 "a live simulation does not explore".into(),
@@ -186,7 +182,10 @@ impl LiveSimulation {
         let outcome =
             SimulationBuilder::finish_orchestration(outcome, &self.task_panics, &self.obs);
         let result = match outcome {
-            Err(Deadlock) => Err("the run deadlocked".to_string()),
+            Err(Deadlock { stall }) => Err(stall.map_or_else(
+                || "the run lost a workload task".to_string(),
+                |reason| format!("the run deadlocked: {reason}"),
+            )),
             Ok(output) => output
                 .results
                 .into_iter()

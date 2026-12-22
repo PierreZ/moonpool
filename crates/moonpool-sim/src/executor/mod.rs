@@ -213,6 +213,8 @@ struct Shared {
     /// One waker per live (spawned, not yet completed/cancelled) task,
     /// keyed by `TaskMeta::id`; ordered for deterministic kill-on-drop.
     wakers: Mutex<BTreeMap<u64, Waker>>,
+    /// How many live tasks each process owner has (none: no entry).
+    owned: Mutex<BTreeMap<std::net::IpAddr, usize>>,
     /// Next task id.
     next_id: AtomicU64,
     /// The OS thread that runs the executor. A wake from another thread
@@ -232,12 +234,22 @@ impl Shared {
 /// (completion, cancellation, or executor drop).
 struct Unregister {
     id: u64,
+    owner: Option<std::net::IpAddr>,
     shared: Arc<Shared>,
 }
 
 impl Drop for Unregister {
     fn drop(&mut self) {
         self.shared.wakers.lock().remove(&self.id);
+        if let Some(owner) = self.owner {
+            let mut owned = self.shared.owned.lock();
+            if let Some(tasks) = owned.get_mut(&owner) {
+                *tasks -= 1;
+                if *tasks == 0 {
+                    owned.remove(&owner);
+                }
+            }
+        }
     }
 }
 
@@ -335,8 +347,12 @@ impl Handle {
         // future's captures: a task aborted before its first poll drops the
         // capture and still unregisters; a guard built inside the block would
         // never exist for a never-polled future and leak the entry.
+        if let Some(owner) = owner {
+            *self.shared.owned.lock().entry(owner).or_insert(0) += 1;
+        }
         let unregister = Unregister {
             id,
+            owner,
             shared: Arc::clone(&self.shared),
         };
         let wrapped = async move {
@@ -476,6 +492,17 @@ pub(crate) fn end_boot(owner: std::net::IpAddr) {
     });
 }
 
+/// Whether a task of the process at `owner` is alive: not once its `run` and
+/// every task it spawned ended. `false` outside an executor.
+pub(crate) fn has_tasks(owner: std::net::IpAddr) -> bool {
+    CURRENT.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .is_some_and(|handle| handle.shared.owned.lock().contains_key(&owner))
+    })
+}
+
 /// The deterministic single-threaded executor.
 ///
 /// One instance is created per simulation iteration; its scheduling draws
@@ -519,6 +546,7 @@ impl Executor {
                 next_id: AtomicU64::new(0),
                 thread: std::thread::current().id(),
                 boots: Mutex::new(BTreeMap::new()),
+                owned: Mutex::new(BTreeMap::new()),
             }),
             seed,
             task_polls: (0, BTreeMap::new()),

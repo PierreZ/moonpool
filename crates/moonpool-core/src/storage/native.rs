@@ -476,9 +476,13 @@ pub(super) fn fallocate<F: Descriptor>(file: &F, len: u64) -> io::Result<bool> {
     }
 }
 
-/// No allocation call off Linux: the caller only grows the file.
+/// No allocation call off Linux: the caller only grows the file. A length
+/// of 0 fails as on Linux.
 #[cfg(not(target_os = "linux"))]
-pub(super) fn fallocate<F: Descriptor>(_file: &F, _len: u64) -> io::Result<bool> {
+pub(super) fn fallocate<F: Descriptor>(_file: &F, len: u64) -> io::Result<bool> {
+    if len == 0 {
+        return Err(super::invalid_input("allocate of 0 bytes".to_string()));
+    }
     Ok(false)
 }
 

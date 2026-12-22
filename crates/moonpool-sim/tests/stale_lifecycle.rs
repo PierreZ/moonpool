@@ -265,3 +265,73 @@ fn the_chaos_end_cuts_a_pending_grace_period_short() {
         "the restart follows the chaos end, not the 10 s grace: {restart:?}"
     );
 }
+
+/// Runs through its grace period: it ignores the shutdown.
+struct Stubborn;
+
+#[async_trait]
+impl Process for Stubborn {
+    fn name(&self) -> &'static str {
+        "stubborn"
+    }
+
+    async fn run(&mut self, _ctx: &SimContext) -> SimulationResult<()> {
+        std::future::pending().await
+    }
+}
+
+/// Retires process 0 at 1 s, in its grace period, and counts the kills of
+/// the whole run.
+struct RetireInGrace {
+    kills: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Workload for RetireInGrace {
+    fn name(&self) -> &'static str {
+        "retire_in_grace"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        let sleep = |time| async move {
+            ctx.time()
+                .sleep(time)
+                .await
+                .map_err(|error| SimulationError::InvalidState(error.to_string()))
+        };
+        sleep(Duration::from_secs(1)).await?;
+        ctx.deployment().retire("10.0.1.1")?;
+        sleep(Duration::from_secs(9)).await?;
+        let kills = ctx
+            .faults()
+            .records()
+            .iter()
+            .filter(|record| record.event.kind() == "process_force_kill")
+            .count();
+        self.kills.store(kills, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// A process that retires in its grace period is gone: the kill at the end
+/// of the grace period finds nothing and is no second fault.
+#[test]
+fn a_process_retired_in_its_grace_period_is_not_killed_again() {
+    let kills = Arc::new(AtomicUsize::new(usize::MAX));
+    let counted = Arc::clone(&kills);
+    let report = SimulationBuilder::new()
+        .processes(1, || Box::new(Stubborn))
+        .workload(RetireInGrace { kills: counted })
+        .fault_factory(|| {
+            Box::new(Script {
+                script: vec![(Duration::ZERO, Step::GracefulReboot)],
+            })
+        })
+        .chaos_duration(Duration::from_secs(30))
+        .set_iterations(1)
+        .set_debug_seeds(vec![42])
+        .run()
+        .expect("simulation configuration is valid");
+    assert_eq!(report.failed_runs, 0, "{report}");
+    assert_eq!(kills.load(Ordering::SeqCst), 0, "the retire is no kill");
+}

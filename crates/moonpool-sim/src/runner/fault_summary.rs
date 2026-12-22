@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 
 use crate::chaos::fault_events::SIM_FAULT_EVENT_NAME;
 use crate::observability::{FieldValue, TraceEvent, TraceQuery};
-use crate::runner::fault_census::{SeedCensus, census_key};
+use crate::runner::fault_census::{SeedCensus, census_key, is_repair};
 
 /// How many faults before the first violation a failing seed's report lists.
 pub const LAST_FAULTS: usize = 8;
@@ -44,7 +44,7 @@ pub struct FailedSeedReport {
     /// sub-kind of a storage read or write fault
     /// (`storage_write_fault(eio)`).
     pub fault_counts: BTreeMap<String, u64>,
-    /// The last faults at or before the first violation (or before the end
+    /// The last faults and repairs at or before the first violation (or before the end
     /// of the run, without one), oldest first, at most [`LAST_FAULTS`], each
     /// as `time kind field=value ...`.
     pub last_faults: Vec<String>,
@@ -80,7 +80,7 @@ pub(crate) fn failed_seed_report(
                     }
                 }
             }
-            Some(_) if census_key(event).is_some() => struck.push(event),
+            Some(_) if is_repair(event) || census_key(event).is_some() => struck.push(event),
             _ => {}
         }
     }

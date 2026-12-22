@@ -1012,6 +1012,17 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         })
     }
 
+    /// Refuse a builder with no workload: no seed would run, and the report
+    /// would be green.
+    pub(super) fn validate_workloads(&self) -> Result<(), SimulationError> {
+        if self.entries.is_empty() {
+            return Err(SimulationError::InvalidConfiguration(
+                "a simulation needs a workload: without one no seed runs".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Enforce the fresh-state boundary required by exploration recipes.
     ///
     /// Factory entries are reconstructed by `resolve_entries` for every root
@@ -1358,11 +1369,9 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         jobs: usize,
         build: Option<&(dyn Fn() -> Self + Sync)>,
     ) -> Result<SimulationReport, SimulationError> {
+        self.validate_workloads()?;
         self.validate_rerun_lifecycle()?;
         self.validate_fault_injectors()?;
-        if self.entries.is_empty() {
-            return Ok(SimulationReport::default());
-        }
 
         let _per_run_reset = PerRunStateReset;
         let _region_cleanup = AssertionRegionCleanup;
@@ -1585,8 +1594,8 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
                 Self::log_progress_milestone(state.progress_milestone, iteration_count, limit);
                 (run, IterationOutcome::Completed)
             }
-            Err(Deadlock) => (
-                SeedRun::lost_workload(iteration),
+            Err(Deadlock { stall }) => (
+                SeedRun::lost_workload(iteration, stall),
                 IterationOutcome::Deadlocked,
             ),
         };

@@ -32,14 +32,15 @@ pub(crate) enum StallOutcome {
     /// A stall was first detected and graceful shutdown should begin. The
     /// seed fails: the shutdown only lets it end. The text names the guard.
     Breached(&'static str),
-    /// The run remains stalled after graceful shutdown.
-    Deadlock,
+    /// The run remains stalled after graceful shutdown. The text names the
+    /// guard.
+    Deadlock(&'static str),
 }
 
 impl StallOutcome {
     fn merge(self, other: Self) -> Self {
         match (self, other) {
-            (Self::Deadlock, _) | (_, Self::Deadlock) => Self::Deadlock,
+            (deadlock @ Self::Deadlock(_), _) | (_, deadlock @ Self::Deadlock(_)) => deadlock,
             (breach @ Self::Breached(_), _) | (_, breach @ Self::Breached(_)) => breach,
             _ => Self::Ok,
         }
@@ -158,7 +159,7 @@ impl RunStallGuard {
                 current_active,
                 self.same_time_count,
             );
-            return StallOutcome::Deadlock;
+            return StallOutcome::Deadlock(SAME_TIME_REASON);
         }
         tracing::warn!(
             "{} same-time events on iteration {} with seed {} left {} tasks active. Triggering shutdown to break a zero-duration timer loop.",
@@ -195,7 +196,7 @@ impl RunStallGuard {
                 current_active,
                 self.no_progress_count,
             );
-            return StallOutcome::Deadlock;
+            return StallOutcome::Deadlock(NO_PROGRESS_REASON);
         }
         tracing::warn!(
             "No progress detected on iteration {} with seed {}: {} tasks remaining. Triggering shutdown to unblock workloads.",
@@ -234,7 +235,7 @@ impl RunStallGuard {
                     now.saturating_sub(breach),
                     current_active,
                 );
-                StallOutcome::Deadlock
+                StallOutcome::Deadlock(BUDGET_REASON)
             }
             _ => StallOutcome::Ok,
         }
@@ -267,7 +268,7 @@ mod tests {
         }
         assert_eq!(
             guard.check_no_progress(true, 1, 1, 0, 0),
-            StallOutcome::Deadlock
+            StallOutcome::Deadlock(NO_PROGRESS_REASON)
         );
     }
 
@@ -315,7 +316,7 @@ mod tests {
         );
         assert_eq!(
             guard.check_same_time(true, 1, 1, 1, Duration::from_nanos(2)),
-            StallOutcome::Deadlock
+            StallOutcome::Deadlock(SAME_TIME_REASON)
         );
     }
 
@@ -338,7 +339,7 @@ mod tests {
         );
         assert_eq!(
             guard.check_budget(1, Duration::from_secs(22)),
-            StallOutcome::Deadlock
+            StallOutcome::Deadlock(BUDGET_REASON)
         );
     }
 }

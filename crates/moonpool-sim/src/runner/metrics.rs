@@ -51,14 +51,22 @@ impl SeedRun {
         Self::new(iteration, outcome, stalled, violations)
     }
 
-    /// The run of `iteration` that lost a workload task (a panic, a
-    /// cancellation, or a deadlock declared by a stall guard), so it has no
-    /// results.
-    pub(crate) fn lost_workload(iteration: Iteration) -> Self {
-        let cause = "a workload task was lost before it returned its workload \
-                     (a panic, a cancellation, or a deadlock); the workload_task_lost \
-                     log line names the phase and the cause";
-        Self::new(iteration, Err(cause.to_string()), false, Vec::new())
+    /// The run of `iteration` that has no results: a stall guard gave up on
+    /// it (`stall` names the guard), or it lost a workload task to a panic or
+    /// a cancellation.
+    pub(crate) fn lost_workload(iteration: Iteration, stall: Option<&'static str>) -> Self {
+        let cause = if let Some(reason) = stall {
+            format!(
+                "{}, also after the shutdown: a workload task was lost",
+                SimulationError::Stall(reason.to_string())
+            )
+        } else {
+            "a workload task was lost before it returned its workload \
+             (a panic or a cancellation); the workload_task_lost log line \
+             names the phase and the cause"
+                .to_string()
+        };
+        Self::new(iteration, Err(cause), stall.is_some(), Vec::new())
     }
 
     fn new(

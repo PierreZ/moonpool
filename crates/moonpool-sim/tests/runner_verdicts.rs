@@ -129,3 +129,14 @@ fn check_is_quiet_with_no_chaos_duration() {
 
     assert_eq!(report.failed_runs, 0, "{report:?}");
 }
+
+/// A builder with no workload runs no seed: that is a configuration error,
+/// not a green report.
+#[test]
+fn a_builder_with_no_workload_is_refused() {
+    let result = SimulationBuilder::new().set_iterations(5).run();
+    assert!(
+        matches!(&result, Err(SimulationError::InvalidConfiguration(message)) if message.contains("workload")),
+        "{result:?}"
+    );
+}

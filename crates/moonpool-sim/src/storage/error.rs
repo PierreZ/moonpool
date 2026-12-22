@@ -193,6 +193,12 @@ pub const EIO: i32 = 5;
 /// The `ENOSPC` code (Linux and macOS): no space left on the device.
 pub const ENOSPC: i32 = 28;
 
+/// The `EFBIG` code (Linux and macOS): a file would get too large.
+pub const EFBIG: i32 = 27;
+
+/// The `EINVAL` code (Linux and macOS): an invalid argument.
+pub const EINVAL: i32 = 22;
+
 impl From<StorageError> for io::Error {
     fn from(e: StorageError) -> Self {
         if let StorageError::Os { code, .. } = &e {

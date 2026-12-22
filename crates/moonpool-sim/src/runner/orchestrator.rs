@@ -78,9 +78,13 @@ type InjectorHandleSlots = Vec<Option<crate::executor::JoinHandle<InjectorResult
 /// Per-workload join handles (in option slots so they can be drained).
 type WorkloadHandleSlots<P> = Vec<Option<crate::executor::JoinHandle<WorkloadResult<P>>>>;
 
-/// The iteration deadlocked: it has no results.
+/// An iteration that ended with no results: a workload task was lost, or a
+/// stall guard gave up.
 #[derive(Debug)]
-pub(crate) struct Deadlock;
+pub(crate) struct Deadlock {
+    /// The stall guard that breached last, if any did.
+    pub(crate) stall: Option<&'static str>,
+}
 
 /// The per-iteration shared borrows and scalars every phase threads through.
 struct IterationEnv<'a, P: ProviderBundle> {
@@ -109,6 +113,19 @@ struct IterationEnv<'a, P: ProviderBundle> {
 }
 
 impl<P: ProviderBundle> IterationEnv<'_, P> {
+    /// The deadlock verdict for this iteration.
+    fn deadlock(&self) -> Deadlock {
+        Deadlock {
+            stall: self.lock_stalls().last().copied(),
+        }
+    }
+
+    fn lock_stalls(&self) -> std::sync::MutexGuard<'_, Vec<&'static str>> {
+        self.stalls
+            .lock()
+            .expect("Mutex poisoned: prior task panicked")
+    }
+
     /// The environment a booted or restarted process builds its context from.
     fn process_env<'b>(&'b self, sim: &'b crate::sim::WeakSimWorld) -> ProcessEnv<'b, P> {
         ProcessEnv {
@@ -176,16 +193,16 @@ impl PhaseStall {
         ) {
             StallOutcome::Ok => false,
             StallOutcome::Breached(reason) => {
-                env.stalls
-                    .lock()
-                    .expect("Mutex poisoned: prior task panicked")
-                    .push(reason);
+                env.lock_stalls().push(reason);
                 trigger_shutdown(sim, env);
                 self.shutdown_triggered = true;
                 self.guard.reset_after_shutdown();
                 false
             }
-            StallOutcome::Deadlock => true,
+            StallOutcome::Deadlock(reason) => {
+                env.lock_stalls().push(reason);
+                true
+            }
         }
     }
 }
@@ -499,7 +516,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             Some(&mut *process_manager),
         )
         .await
-        .map_err(|()| Deadlock)?;
+        .map_err(|()| env.deadlock())?;
         // The quiet tail ran in `check()`, on the live processes: every
         // shard must be able to advance again.
         sim.check_shards_settled();
@@ -575,14 +592,14 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         workloads: Vec<Box<dyn Workload<P>>>,
     ) -> Result<BootAndSetupOutcome<'pm, P>, Deadlock> {
         let mut process_manager =
-            Self::boot_process_manager(process_config, sim, env).map_err(|()| Deadlock)?;
+            Self::boot_process_manager(process_config, sim, env).map_err(|()| env.deadlock())?;
 
-        let contexts = Self::build_workload_contexts(sim, env).map_err(|()| Deadlock)?;
+        let contexts = Self::build_workload_contexts(sim, env).map_err(|()| env.deadlock())?;
 
         let (workloads, contexts, setup_results, setup_failed) =
             Self::do_setup_phase(workloads, contexts, sim, &mut process_manager, env)
                 .await
-                .map_err(|()| Deadlock)?;
+                .map_err(|()| env.deadlock())?;
         if setup_failed {
             process_manager.abort_all();
             return Ok(BootAndSetupOutcome::SetupFailed {
@@ -655,7 +672,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
 
         let (returned, mut results) =
             Self::collect_workload_results(workload_collected, total_workloads, &workload_ips)
-                .map_err(|()| Deadlock)?;
+                .map_err(|()| env.deadlock())?;
         // An injector that failed ran less chaos than its author asked for:
         // the seed fails.
         results.extend(injector_errors);
@@ -706,7 +723,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         let (final_workloads, check_results) =
             Self::do_check_phase(sim, (returned_workloads, check_contexts), env, None)
                 .await
-                .map_err(|()| Deadlock)?;
+                .map_err(|()| env.deadlock())?;
         // A `check()` verdict is part of the iteration's result: a workload
         // whose `run()` succeeded but whose final validation returned `Err`
         // (or panicked) fails the seed exactly as a failing `run()` does.
@@ -871,7 +888,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
                 workload_ips,
             )
             .await
-            .map_err(|()| Deadlock)?;
+            .map_err(|()| env.deadlock())?;
 
             // A workload done early shuts its siblings down, unless chaos
             // lasts until the last one returns.
@@ -933,7 +950,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
                 initial_handle_count,
                 initial_event_count,
             ) {
-                return Err(Deadlock);
+                return Err(env.deadlock());
             }
 
             crate::executor::until_stalled().await;

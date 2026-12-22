@@ -362,7 +362,7 @@ impl FaultInjector for GrayFailureInjector {
                     continue;
                 };
                 slowed[index] = Some(ip);
-                ctx.set_slowness(&ip.to_string(), window.slowness)?;
+                ctx.open_slow_window(ip, window.slowness);
                 reach_slow(window.slowness);
                 tracing::info!(
                     %ip,
@@ -372,9 +372,13 @@ impl FaultInjector for GrayFailureInjector {
                     "gray failure: machine slow"
                 );
             } else if let Some(ip) = slowed[index].take() {
-                ctx.set_slowness(&ip.to_string(), Slowness::HEALTHY)?;
-                assert_reachable!("gray: machine healthy again");
-                tracing::info!(%ip, "gray failure: machine healthy again");
+                ctx.close_slow_window(ip, window.slowness);
+                if ctx.slowness(&ip.to_string())?.is_healthy() {
+                    assert_reachable!("gray: machine healthy again");
+                    tracing::info!(%ip, "gray failure: machine healthy again");
+                } else {
+                    tracing::info!(%ip, "gray failure: a window ends, another holds the machine slow");
+                }
             }
         }
         Ok(())
