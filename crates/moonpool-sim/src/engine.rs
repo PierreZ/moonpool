@@ -302,19 +302,20 @@ struct Machine {
 }
 
 /// Who pays for a crash of a machine that the code causes itself.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum Crash {
     /// No such crash is pending.
     #[default]
     None,
     /// The engine admitted a disk error on the machine with the price of
     /// the crash it can cause ([`Engine::crash_paid`]): the crash that the
-    /// code then causes itself is the engine's, not the code's own.
-    Paid,
-    /// The crash decided for the machine is the code's own
-    /// ([`Engine::record`]): the code keeps running until the kill lands,
-    /// and a write it makes until then is torn by its own crash.
-    Own,
+    /// code then causes itself is the engine's in these shards, whose rule
+    /// holds without the machine. In any other shard it is the code's own.
+    Paid(BTreeSet<String>),
+    /// The code decided the crash ([`Engine::record`]) and keeps running
+    /// until the kill lands: a write it makes until then is torn by its own
+    /// crash, except in these shards, which a disk error paid for.
+    Decided(BTreeSet<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -521,6 +522,7 @@ impl Engine {
         }
         self.version += 1;
         let breached_before = self.breached_unexcused(name);
+        let prices = self.prices(name);
         let keep = match (keep, self.shards.get(name)) {
             (Some(keep), _) => keep,
             (None, Some(shard)) => shard.keep,
@@ -575,6 +577,7 @@ impl Engine {
             shard.copies.entry(ip).or_default().empty = shard.keyed;
         }
         self.shards.insert(name.to_string(), shard);
+        self.reprice(name, &prices);
         self.cancel_wipes_needed_by(name);
         // A declaration that takes a set below its rule (it drops a copy
         // the others needed, or a rule that asks for more) is the code's
@@ -700,8 +703,71 @@ impl Engine {
     /// records a fault of the machine, when its crash lands or when it
     /// restarts: a program that survives the error keeps its machine out
     /// of the room of other faults until then.
+    ///
+    /// The price covers the shards whose rule holds without the machine.
+    /// A declaration after it that asks for more copies, so that a rule
+    /// needs the machine again, takes the shard out of the price: the crash
+    /// then breaks a rule the engine never judged, by the code's own act.
     pub fn crash_paid(&mut self, ip: IpAddr) {
-        self.machines.entry(ip).or_default().crash = Crash::Paid;
+        let mut paid: BTreeSet<String> = self
+            .shards
+            .iter()
+            .filter(|(_, shard)| shard.holds(ip) && self.keeps_without(shard, ip))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let machine = self.machines.entry(ip).or_default();
+        if let Crash::Paid(before) = &mut machine.crash {
+            paid.append(before);
+        }
+        machine.crash = Crash::Paid(paid);
+    }
+
+    /// Whether every set of `shard` keeps what its rule needs when `ip`
+    /// loses its copy.
+    fn keeps_without(&self, shard: &Shard, ip: IpAddr) -> bool {
+        shard.sets().all(|(_, set)| {
+            let needs = shard.keep.needs(set.len());
+            let mut others = set.clone();
+            others.remove(&ip);
+            std::iter::once(None)
+                .chain(shard.at_stake().into_iter().map(Some))
+                .all(|id| self.kept_of(shard, &others, id) >= needs)
+        })
+    }
+
+    /// The machines whose crash a disk error paid for, and whether the rule
+    /// of the shard `name` holds without each one (`None`: the machine has
+    /// no copy of it).
+    fn prices(&self, name: &str) -> BTreeMap<IpAddr, Option<bool>> {
+        let shard = self.shards.get(name);
+        self.machines
+            .iter()
+            .filter(|(_, machine)| matches!(machine.crash, Crash::Paid(_)))
+            .map(|(ip, _)| {
+                let holding = shard.filter(|shard| shard.holds(*ip));
+                (*ip, holding.map(|shard| self.keeps_without(shard, *ip)))
+            })
+            .collect()
+    }
+
+    /// A declaration changed the shard `name`, whose prices were `before`:
+    /// a paid crash covers the shard when it did, or when the machine is new
+    /// to it, unless the declaration itself made the price too low.
+    fn reprice(&mut self, name: &str, before: &BTreeMap<IpAddr, Option<bool>>) {
+        for (ip, after) in self.prices(name) {
+            let Some(Crash::Paid(paid)) = self.machines.get_mut(&ip).map(|m| &mut m.crash) else {
+                continue;
+            };
+            match (before.get(&ip).copied().flatten(), after) {
+                (Some(true), Some(false)) => {
+                    paid.remove(name);
+                }
+                (None, Some(true)) => {
+                    paid.insert(name.to_string());
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The names of the shards, in order.
@@ -854,7 +920,7 @@ impl Engine {
             && self
                 .machines
                 .get(&ip)
-                .is_none_or(|machine| machine.crash != Crash::Paid)
+                .is_none_or(|machine| !matches!(machine.crash, Crash::Paid(_)))
     }
 
     /// [`available_besides`](Self::available_besides) for every record at
@@ -1253,17 +1319,23 @@ impl Engine {
         machine.wipe_admitted = false;
         machine.wipe_cancelled = false;
         // A crash that a disk error the engine admitted made the code
-        // cause is paid for: it excuses nothing. A stop is more than the
-        // crash that was paid: the code chose to stay down.
-        let paid =
-            std::mem::take(&mut machine.crash) == Crash::Paid && matches!(fault, Fault::Reboot(_));
-        if own && !paid && live_after == Live::Crashing {
-            machine.crash = Crash::Own;
-        }
-        if !own || paid {
+        // cause is paid for: it excuses nothing in the shards the price
+        // covered. A stop is more than the crash that was paid: the code
+        // chose to stay down.
+        let paid = match std::mem::take(&mut machine.crash) {
+            Crash::Paid(shards) if matches!(fault, Fault::Reboot(_)) => shards,
+            _ => BTreeSet::new(),
+        };
+        if !own {
             return;
         }
+        if live_after == Live::Crashing {
+            machine.crash = Crash::Decided(paid.clone());
+        }
         for (name, ..) in self.below_rule() {
+            if paid.contains(&name) {
+                continue;
+            }
             let (Some(was), Some(shard)) = (before.get(&name), self.shards.get(&name)) else {
                 continue;
             };
@@ -1624,13 +1696,13 @@ impl Engine {
             self.version += 1;
         }
         // A write the code makes after it decided its own crash is torn by
-        // that crash: the loss is the code's own, as the crash is.
+        // that crash: the loss is the code's own, as the crash is, unless a
+        // disk error paid for it.
         if !lost_before
             && self.loses_copy(ip, shard)
-            && self
-                .machines
-                .get(&ip)
-                .is_some_and(|machine| machine.crash == Crash::Own)
+            && self.machines.get(&ip).is_some_and(
+                |machine| matches!(&machine.crash, Crash::Decided(paid) if !paid.contains(shard)),
+            )
             && self.below_rule().iter().any(|(name, ..)| name == shard)
         {
             self.excuse(shard, [ip]);
@@ -1900,6 +1972,55 @@ mod tests {
             vec![("s".to_string(), 0, 1, 3, 2)],
             "the paid crash is the engine's: it hides no breach"
         );
+    }
+
+    /// A disk error pays for a crash with two copies to spare, one of them
+    /// lost already. Then a declaration asks for one copy more, so the rule
+    /// needs the machine, and the crash comes.
+    #[test]
+    fn a_declaration_that_needs_more_takes_the_shard_out_of_a_paid_crash() {
+        for dirty_first in [true, false] {
+            for (needs, explained) in [(3, false), (4, true)] {
+                let mut engine = engine(5);
+                let all: Vec<IpAddr> = (1..=5).map(ip).collect();
+                let declare = |engine: &mut Engine, needs| {
+                    engine
+                        .declare("s", Some(Keep::AtLeast(needs)), all.clone(), None)
+                        .expect("rule");
+                };
+                declare(&mut engine, 3);
+                for m in 1..=5 {
+                    engine.repaired(ip(m), "s");
+                }
+                engine
+                    .apply(&Fault::Stop(ip(5)))
+                    .expect("four of five stay");
+                engine.check_crash_error(ip(1)).expect("three stay");
+                engine.crash_paid(ip(1));
+                declare(&mut engine, needs);
+                assert_eq!(engine.below_rule(), Vec::new(), "the crash did not come");
+                if needs == 3 {
+                    // Damage nobody judged, and a call that restates the
+                    // shard: it asks for nothing more, so it explains
+                    // nothing.
+                    engine.damaged(ip(2), "s");
+                    declare(&mut engine, needs);
+                }
+                if dirty_first {
+                    engine.set_dirty(ip(1), "s", true);
+                    engine.record(&Fault::Reboot(ip(1)));
+                } else {
+                    engine.record(&Fault::Reboot(ip(1)));
+                    engine.set_dirty(ip(1), "s", true);
+                }
+                assert_eq!(engine.below_rule().len(), 1);
+                assert_eq!(
+                    engine.unexplained_breaches().is_empty(),
+                    explained,
+                    "needs {needs}, dirty first {dirty_first}"
+                );
+            }
+        }
     }
 
     #[test]
