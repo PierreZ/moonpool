@@ -103,12 +103,6 @@ impl Run {
     pub(crate) fn new(start: u64, bytes: ReadBytes) -> Self {
         Self { start, bytes }
     }
-
-    /// The bytes of the run, `bytes()[0]` at the file offset of its start.
-    pub(crate) fn bytes(&self) -> &ReadBytes {
-        &self.bytes
-    }
-
     /// The header, key and payload of `want`, when its entry is in this
     /// run, decodes, names `want`'s identity and header CRC, and its key and
     /// payload match their CRCs. `None`: the entry is damaged.
