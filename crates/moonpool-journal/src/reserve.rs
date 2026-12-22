@@ -67,9 +67,8 @@ async fn write<F: LocalStorageFile>(file: &BlockFile<F>) -> io::Result<()> {
 }
 
 /// Check the reserve of the journal in `dir`, when there is one, and write
-/// it again when it is damaged. A part of one, that a full disk stopped,
-/// holds too little space to be of use: it goes when it cannot be completed.
-/// Returns whether it was damaged.
+/// it again when it is damaged. Returns whether it did. On a full disk it
+/// stays as it is: the space it holds is what the next open needs.
 pub(crate) async fn scrub<P: LocalStorageProvider>(provider: &P, dir: &str) -> io::Result<bool> {
     if !provider.exists(&format!("{dir}/{RESERVE_NAME}")).await? {
         return Ok(false);
@@ -79,7 +78,7 @@ pub(crate) async fn scrub<P: LocalStorageProvider>(provider: &P, dir: &str) -> i
         return Ok(false);
     }
     match write(&file).await {
-        Err(error) if is_full(&error) => release(provider, dir).await,
+        Err(error) if is_full(&error) => Ok(false),
         written => written.map(|()| true),
     }
 }
