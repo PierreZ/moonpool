@@ -1084,6 +1084,12 @@ impl FileImage {
         self.damaged.overlaps(&bytes)
     }
 
+    /// The damaged durable bytes that a shrink cut off and no sync made
+    /// durable: a crash can bring the old length back, and these with it.
+    pub(crate) fn damage_past_end(&self) -> Vec<Range<u64>> {
+        self.durable_damaged.past(self.size())
+    }
+
     /// The sectors a random fault left holding the wrong bytes (a crash's
     /// lost, torn or latent sectors, a phantom or misdirected write, planted
     /// corruption), until they are rewritten or truncated away.
