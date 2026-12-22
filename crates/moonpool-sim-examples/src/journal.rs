@@ -844,10 +844,8 @@ pub(crate) async fn open(ctx: &SimContext, disk: Disk) -> Opened {
     let opened = match Store::open(provider.clone(), (DIR, ID, config()), keys).await {
         Ok(Some(found)) => Ok(found),
         Err(OpenError::Io(error)) if error.kind() == std::io::ErrorKind::StorageFull => {
-            // The reserve is there for this. Damage can cost it: a file
-            // header that reads as damaged makes the open fence a pair that
-            // it could have gone on with.
-            assert_always!(disk != Disk::Honest, "a journal opens on a full disk");
+            // The reserve is there for this, on every disk.
+            assert_always!(false, "a journal opens on a full disk");
             Err(OpenError::Io(error))
         }
         Ok(None) => Store::create(provider.clone(), (DIR, ID, config()), keys, b"")
