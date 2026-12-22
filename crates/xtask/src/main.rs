@@ -76,6 +76,7 @@ const SIM_BINARIES: &[SimBinary] = &[
         "moonpool_sim_examples,moonpool_journal",
     )
     .optimized(),
+    SimBinary::example("sim-shards").optimized(),
     // The site's small system. Its crate builds moonpool-sim without the
     // explorer (it compiles to wasm), so nothing provides the sancov hooks:
     // no instrumentation, the coverage signal is the assertions.

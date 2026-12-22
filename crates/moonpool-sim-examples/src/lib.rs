@@ -95,5 +95,6 @@ pub mod journal_store;
 pub mod maze;
 pub mod metrics_service;
 pub mod operator;
+pub mod shards;
 pub mod support;
 pub mod topology;
