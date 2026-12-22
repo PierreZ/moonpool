@@ -8,17 +8,18 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use moonpool_rpc::{AccessClass, IncomingRequest, RequestStream, RpcDriver};
+use moonpool_rpc::{AccessClass, IncomingRequest, RequestStream, RpcConfig, RpcDriver};
 use moonpool_sim::{
     Process, SimContext, SimulationError, SimulationResult, StateHandle, TimeProvider,
     assert_always, assert_reachable,
 };
 
-use super::messages::{DIRECTORY_ID, Directory, Done, Execute, Listing, Mode};
+use super::messages::{DIRECTORY_ID, Directory, Done, Execute, Listing, Mode, PADDING};
 use super::policy::delivery_config;
 use super::state::{CRASH_REQUESTS_KEY, CUT_REQUESTS_KEY, CUTS_INSTALLED_KEY, SERVER_BOOTS_KEY};
 use super::{RPC_PORT, report_stats};
 use crate::foundations::state::{Board, Ledger, bump};
+use crate::frame_limits::frame_limit;
 
 /// The server role: a fresh incarnation per boot, at the same address.
 pub struct DeliveryServer;
@@ -41,7 +42,11 @@ impl Process for DeliveryServer {
             );
         }
         let address = format!("{}:{RPC_PORT}", ctx.my_ip());
-        let (driver, rpc) = RpcDriver::listen(ctx.providers().clone(), &address, delivery_config())
+        let config = RpcConfig {
+            max_frame_bytes: frame_limit(ctx, ctx.my_ip()),
+            ..delivery_config()
+        };
+        let (driver, rpc) = RpcDriver::listen(ctx.providers().clone(), &address, config)
             .await
             .map_err(|error| SimulationError::IoError(format!("rpc listen: {error}")))?;
         if let Some(probe) = rpc.probe() {
@@ -121,6 +126,10 @@ fn handle<'a>(
     // The ledger is written before anything else: it is the independent
     // record of execution the workload judges its outcomes against.
     let receipts = ledger.record(request.id);
+    assert_always!(
+        request.padding.iter().all(|byte| *byte == PADDING),
+        "a handler receives the padding that was sent"
+    );
     let done = Done {
         id: request.id,
         receipts,

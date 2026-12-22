@@ -56,6 +56,12 @@ fn bounded_campaign_hits_every_required_scenario() {
     assert_clean(&report);
     let mut missing = Vec::new();
     for required in [
+        // Requests next to a frame limit.
+        "rpc request just below the frame limit delivered",
+        "rpc request exactly at the frame limit delivered",
+        "rpc request just over the caller's frame limit refused",
+        "rpc request just over the peer's frame limit refused",
+        "rpc runtimes with different frame limits talked",
         // Delivery modes and what their outcomes prove.
         // moonpool-rpc's own buggify sites (see `observe_injections`).
         "rpc buggify: session cut behind an at-most-once request",

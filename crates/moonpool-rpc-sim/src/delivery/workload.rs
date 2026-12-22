@@ -8,16 +8,19 @@ use std::time::Duration;
 use async_trait::async_trait;
 use moonpool_rpc::{
     AccessClass, AddressState, BootstrapAddress, BootstrapClient, EndpointState, ErrorReason,
-    Execution, FailureMonitor, RetryPolicy, RpcDriver, RpcError, RpcHandle, ServiceRef,
+    Execution, FailureMonitor, RetryPolicy, RpcConfig, RpcDriver, RpcError, RpcHandle, ServiceRef,
     WellKnownRef,
 };
 use moonpool_sim::{
     RandomProvider, ScriptedResolver, SimContext, SimProviders, SimulationError, SimulationResult,
     TimeProvider, Workload, assert_always, assert_reachable, assert_sometimes,
 };
+use prost::Message;
 
 use super::judge::{Class, Judged, classify, judge};
-use super::messages::{DIRECTORY_ID, Directory, Done, Execute, Job, Listing, Lookup, Mode};
+use super::messages::{
+    DIRECTORY_ID, Directory, Done, Execute, Job, Listing, Lookup, Mode, PADDING,
+};
 use super::policy::delivery_config;
 use super::state::{
     GreetCalls, RESOLVER_KEY, SCRIPT_DONE_KEY, SERVER_NAME, WORKLOAD_IP_KEY, WORKLOAD_LABEL,
@@ -25,6 +28,7 @@ use super::state::{
 };
 use super::{DeliveryRecord, DeliveryRecords, RPC_PORT, report_stats};
 use crate::foundations::state::{Board, Ledger};
+use crate::frame_limits::{frame_limit, near_limit};
 
 /// One operation of the workload's alphabet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -60,10 +64,12 @@ pub enum DeliveryOp {
     /// The server replies and crashes at about the same time; a single
     /// attempt.
     Race,
+    /// A single attempt whose request ends next to a frame limit.
+    NearLimit,
 }
 
 impl DeliveryOp {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::Single,
         Self::SingleTimeout,
         Self::Reliable,
@@ -79,6 +85,7 @@ impl DeliveryOp {
         Self::Rediscover,
         Self::Pause,
         Self::Race,
+        Self::NearLimit,
     ];
 
     /// Whether the operation's calls are at most once (else reliable).
@@ -93,7 +100,7 @@ pub struct DeliveryConfig {
     /// Operations per run.
     pub operations: usize,
     /// Relative weight per [`DeliveryOp`], in declaration order.
-    pub weights: [u32; 15],
+    pub weights: [u32; 16],
     /// Pause between operations, in milliseconds (half-open range).
     pub gap_ms: (u64, u64),
 }
@@ -104,7 +111,7 @@ impl DeliveryConfig {
     pub fn campaign() -> Self {
         Self {
             operations: 45,
-            weights: [18, 8, 15, 7, 5, 5, 6, 6, 7, 6, 4, 5, 3, 2, 4],
+            weights: [18, 8, 15, 7, 5, 5, 6, 6, 7, 6, 4, 5, 3, 2, 4, 6],
             gap_ms: (10, 200),
         }
     }
@@ -225,6 +232,7 @@ impl DeliveryWorkload {
             id: self.next_id,
             mode: mode as u32,
             delay_ms,
+            padding: Vec::new(),
         }
     }
 
@@ -352,6 +360,7 @@ impl DeliveryWorkload {
                 self.dead.push(client.target().to_bytes());
                 self.record(job.id, op, &outcome);
             }
+            DeliveryOp::NearLimit => self.near_limit(&client, ctx).await,
             DeliveryOp::Pause => {
                 // Long enough for the idle check to see the whole timeout,
                 // but never so long that the rest of the run leaves the
@@ -375,6 +384,24 @@ impl DeliveryWorkload {
         }
         judge_reply(&job, &outcome);
         self.record(job.id, DeliveryOp::Single, &outcome);
+    }
+
+    /// A single attempt just below, at or just above the smaller frame
+    /// limit of this runtime and the server's.
+    async fn near_limit(&mut self, client: &Client, ctx: &SimContext) {
+        let server = client.target().endpoint().address().ip().to_string();
+        let near = near_limit(ctx, &server);
+        let mut job = self.job(Mode::Reply, 0);
+        let mut padded = |bytes| {
+            job.padding.resize(bytes, PADDING);
+            job.encoded_len()
+        };
+        let bytes = near.padding(&mut padded);
+        let body = padded(bytes);
+        let outcome = client.try_get_reply_within(&job, LONG).await;
+        near.judge(body, &outcome);
+        judge_reply(&job, &outcome);
+        self.record(job.id, DeliveryOp::NearLimit, &outcome);
     }
 
     async fn single_timeout(&mut self, client: &Client, ctx: &SimContext) {
@@ -793,7 +820,10 @@ impl Workload for DeliveryWorkload {
             .publish(WORKLOAD_IP_KEY, ctx.my_ip().to_string());
         let resolver = ScriptedResolver::new();
         ctx.state().publish(RESOLVER_KEY, resolver.clone());
-        let config = delivery_config();
+        let config = RpcConfig {
+            max_frame_bytes: frame_limit(ctx, ctx.my_ip()),
+            ..delivery_config()
+        };
         self.idle = config.peer.idle_timeout + config.peer.ping_interval * 3;
         let (driver, rpc) = RpcDriver::client_only(ctx.providers().clone(), config)
             .map_err(|error| SimulationError::InvalidState(format!("rpc config: {error}")))?;
