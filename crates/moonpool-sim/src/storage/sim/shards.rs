@@ -19,15 +19,78 @@
 //! it makes to that view ([`Hypothesis`]), and lands only when the rule
 //! allows each copy it costs.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::ops::Range;
+use std::rc::Rc;
 
 use super::engine::parent_directory;
 use super::records::{Hypothesis, RecordView, Rekey, directory_of};
 use super::state::{FileId, LostEntry, Name, StorageState};
 use crate::engine::{Aim, Fault, Quorum, Refusal};
 use crate::runner::shard::CopyMarks;
+
+/// What the disks showed during one question to the rule.
+///
+/// Nothing changes a disk while the engine answers, but one answer reads the
+/// same disks many times: once for each shard a fault costs, and again for
+/// each part of a range ([`StorageState::allowed_sectors`]). This keeps what
+/// the first read gave. The book can change between two reads, since a read
+/// tells it which copies are empty, so a machine is read again when what the
+/// book says of it changed.
+#[derive(Default)]
+struct DiskReads(RefCell<BTreeMap<IpAddr, DiskRead>>);
+
+/// What one disk showed, and what the book said of its machine then.
+struct DiskRead {
+    book: BookFacts,
+    marks: Option<Rc<CopyMarks>>,
+    now: Option<Rc<(Hypothesis, RecordView)>>,
+}
+
+/// All that a read of a disk takes from the shard book, besides which shards
+/// repair damage: only a declaration changes that.
+#[derive(PartialEq, Eq)]
+struct BookFacts {
+    shards: Vec<String>,
+    guard: Option<String>,
+    crashing: bool,
+}
+
+impl DiskReads {
+    /// What `field` keeps for `ip`, from `read` when nothing is kept or the
+    /// book changed.
+    fn get<T>(
+        &self,
+        state: &StorageState,
+        ip: IpAddr,
+        field: impl Fn(&mut DiskRead) -> &mut Option<Rc<T>>,
+        read: impl FnOnce() -> T,
+    ) -> Rc<T> {
+        let book = state.book_facts(ip);
+        if let Some(kept) = self.0.borrow_mut().get_mut(&ip)
+            && kept.book == book
+            && let Some(value) = field(kept)
+        {
+            return Rc::clone(value);
+        }
+        let value = Rc::new(read());
+        let mut reads = self.0.borrow_mut();
+        let empty = |book| DiskRead {
+            book,
+            marks: None,
+            now: None,
+        };
+        if reads.get(&ip).is_none_or(|kept| kept.book != book) {
+            reads.insert(ip, empty(book));
+        }
+        if let Some(kept) = reads.get_mut(&ip) {
+            *field(kept) = Some(Rc::clone(&value));
+        }
+        value
+    }
+}
 
 impl StorageState {
     /// What `ip`'s disk shows now: the shards whose whole copy is damaged
@@ -243,13 +306,29 @@ impl StorageState {
     }
 
     /// What `fault` costs on `ip`'s disk now, and what the disk shows now.
-    fn price(&self, ip: IpAddr, fault: &Hypothesis) -> (RecordView, RecordView) {
-        let mut now = self.disk_now(ip);
-        // A crash decided and not landed yet will end the boot: the price
-        // reads both sides with it, so a fault that lands before the kill
-        // pays for what the crash makes of it (keys of declarations still
-        // being written count as no key once the crash abandons them).
-        now.crash = self.shards.as_ref().is_some_and(|book| book.crashing(ip));
+    fn price(
+        &self,
+        reads: &DiskReads,
+        ip: IpAddr,
+        fault: &Hypothesis,
+    ) -> (RecordView, Rc<(Hypothesis, RecordView)>) {
+        let before = reads.get(
+            self,
+            ip,
+            |kept| &mut kept.now,
+            || {
+                let mut now = self.disk_now(ip);
+                // A crash decided and not landed yet will end the boot: the
+                // price reads both sides with it, so a fault that lands
+                // before the kill pays for what the crash makes of it (keys
+                // of declarations still being written count as no key once
+                // the crash abandons them).
+                now.crash = self.shards.as_ref().is_some_and(|book| book.crashing(ip));
+                let view = self.record_view(ip, &now);
+                (now, view)
+            },
+        );
+        let (now, view) = &*before;
         let mut after = now.clone();
         after.damage.extend(fault.damage.iter().cloned());
         after.lost.extend(fault.lost.iter().cloned());
@@ -267,8 +346,7 @@ impl StorageState {
         after.durable = fault.durable;
         after.crash |= fault.crash;
         after.exit = fault.exit;
-        let before = self.record_view(ip, &now);
-        (self.record_view(ip, &after).beyond(&before), before)
+        (self.record_view(ip, &after).beyond(view), before)
     }
 
     /// Whether the rule allows the boot of `ip` to end with no crash
@@ -323,6 +401,18 @@ impl StorageState {
     /// answer in the report: a judgement that decides a fault by itself
     /// counts; a check that only steers a draw does not.
     pub(crate) fn fault_allowed(&self, ip: IpAddr, fault: &Hypothesis, count: bool) -> bool {
+        self.fault_allowed_on(&DiskReads::default(), ip, fault, count)
+    }
+
+    /// [`fault_allowed`](Self::fault_allowed), on what `reads` already
+    /// holds of the disks.
+    fn fault_allowed_on(
+        &self,
+        reads: &DiskReads,
+        ip: IpAddr,
+        fault: &Hypothesis,
+        count: bool,
+    ) -> bool {
         if self.immune(ip) {
             return false;
         }
@@ -330,7 +420,7 @@ impl StorageState {
         if machine.is_empty() || fault.is_empty() {
             return true;
         }
-        let (price, before) = self.price(ip, fault);
+        let (price, before) = self.price(reads, ip, fault);
         let (whole, records) = self.costs_on(ip, &price, &machine);
         let wholes = whole.iter().map(|shard| Fault::Damage(ip, shard.clone()));
         let records = records.into_iter().flat_map(|(shard, ids)| {
@@ -345,7 +435,7 @@ impl StorageState {
             if let Fault::Damage(_, shard) | Fault::Record(_, shard, _) = &fault
                 && !read.contains(shard)
             {
-                self.refresh_shards(Some(std::slice::from_ref(shard)));
+                self.refresh_from(reads, (Some(std::slice::from_ref(shard)), None));
                 read.insert(shard.clone());
             }
             if !self.fault_ok(&fault, count) {
@@ -362,7 +452,7 @@ impl StorageState {
         // when the engine does not know it damaged, and a copy the engine
         // has not yet read back after a wipe counts as one that cannot
         // heal, the stricter side.
-        let (damaged, _) = self.costs_on(ip, &before, &machine);
+        let (damaged, _) = self.costs_on(ip, &before.1, &machine);
         let piled: Vec<String> = damaged.difference(&whole).cloned().collect();
         let Some(book) = &self.shards else {
             return true;
@@ -371,9 +461,9 @@ impl StorageState {
             return true;
         }
         if count {
-            self.refresh_shards(Some(&piled));
+            self.refresh_from(reads, (Some(&piled), None));
         } else if piled.iter().any(|shard| !book.knows_damaged(ip, shard)) {
-            self.refresh_machine(ip, &piled);
+            self.refresh_from(reads, (Some(&piled), Some(ip)));
         }
         piled.into_iter().all(|shard| {
             let fault = Fault::Damage(ip, shard);
@@ -418,7 +508,8 @@ impl StorageState {
             rekey: rekey.cloned(),
             ..Hypothesis::default()
         };
-        if self.fault_allowed(owner, &fault(&sectors), false) {
+        let reads = DiskReads::default();
+        if self.fault_allowed_on(&reads, owner, &fault(&sectors), false) {
             return sectors.into_iter().collect();
         }
         // The walk takes the sectors in order. When the rule allows a whole
@@ -436,7 +527,7 @@ impl StorageState {
         while let Some(run) = runs.pop() {
             let before = taken.len();
             taken.extend(&run);
-            if self.fault_allowed(owner, &fault(&taken), false) {
+            if self.fault_allowed_on(&reads, owner, &fault(&taken), false) {
                 continue;
             }
             taken.truncate(before);
@@ -463,7 +554,7 @@ impl StorageState {
         if machine.is_empty() || fault.is_empty() {
             return false;
         }
-        let (price, _) = self.price(ip, fault);
+        let (price, _) = self.price(&DiskReads::default(), ip, fault);
         let (whole, _) = self.costs_on(ip, &price, &machine);
         whole.iter().any(|shard| !self.repairs_of(shard))
     }
@@ -696,10 +787,23 @@ impl StorageState {
         }
     }
 
-    /// Read `ip`'s copies of `names` off its disk, and no other machine's.
-    fn refresh_machine(&self, ip: IpAddr, names: &[String]) {
+    /// Read the copies of `names` (every shard for `None`) into the engine,
+    /// on every machine or on `only`, from what `reads` holds of the disks.
+    fn refresh_from(&self, reads: &DiskReads, (names, only): (Option<&[String]>, Option<IpAddr>)) {
         if let Some(book) = &self.shards {
-            book.refresh((Some(names), Some(ip)), &|ip| self.copy_marks(ip));
+            book.refresh((names, only), &|ip| {
+                let marks = reads.get(self, ip, |kept| &mut kept.marks, || self.copy_marks(ip));
+                CopyMarks::clone(&marks)
+            });
+        }
+    }
+
+    /// What a read of `ip`'s disk takes from the shard book.
+    fn book_facts(&self, ip: IpAddr) -> BookFacts {
+        BookFacts {
+            shards: self.machine_shards(ip),
+            guard: self.shards.as_ref().and_then(|book| book.guard_of(ip)),
+            crashing: self.shards.as_ref().is_some_and(|book| book.crashing(ip)),
         }
     }
 
@@ -1005,8 +1109,8 @@ mod tests {
     use moonpool_buggify::shard::{Declaration, Keep, Replica, replicas};
     use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 
-    use super::Hypothesis;
     use super::parent_directory;
+    use super::{DiskReads, Hypothesis};
     use crate::engine::{Fault, Refusal};
     use crate::runner::shard::{GroupConfig, GroupFaults, ShardBook};
     use crate::{SimWorld, StorageConfiguration};
@@ -3174,6 +3278,47 @@ mod tests {
         drop(sim.take_storage_fault_records());
         write_unsynced(&mut sim, A, "data");
         !sim.take_storage_fault_records().is_empty()
+    }
+
+    #[test]
+    fn a_disk_is_read_again_only_when_the_book_changed() {
+        let (mut sim, book) = world();
+        write_unsynced(&mut sim, A, "data");
+        let reads = DiskReads::default();
+        let shards = |machine| {
+            let inner = sim.inner.read();
+            let state = &inner.storage.state;
+            let mut read = false;
+            let marks = reads.get(
+                state,
+                ip(machine),
+                |kept| &mut kept.marks,
+                || {
+                    read = true;
+                    state.copy_marks(ip(machine))
+                },
+            );
+            (read, marks.dirty.clone())
+        };
+        let one = BTreeSet::from(["s".to_string()]);
+        assert_eq!(shards(A), (true, one.clone()), "the first read");
+        assert_eq!(shards(A), (false, one), "kept: nothing changed");
+        assert_eq!(shards(B), (true, BTreeSet::new()), "another disk");
+        // A second shard on the same disk: what was read no longer holds.
+        book.declare(
+            Some(ip(A)),
+            Duration::ZERO,
+            Declaration {
+                name: "t".to_string(),
+                keep: Some(Keep::Majority),
+                sets: Some(vec![replicas([A, B, C])]),
+                epoch: None,
+                site: "test:2",
+                repairs: None,
+            },
+        );
+        let both = BTreeSet::from(["s".to_string(), "t".to_string()]);
+        assert_eq!(shards(A), (true, both), "the book changed");
     }
 
     #[test]
