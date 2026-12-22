@@ -1617,6 +1617,9 @@ fn note_scrub(scrub: &Scrub) {
     if scrub.headers_repaired > 0 {
         assert_reachable!("a scrub rewrote a file header copy");
     }
+    if scrub.reserve_repaired {
+        assert_reachable!("a scrub rewrote the reserve");
+    }
     if !scrub.damaged.is_empty() {
         assert_reachable!("a scrub found a damaged entry");
     }

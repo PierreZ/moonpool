@@ -34,6 +34,7 @@ use crate::pair::{self, DATA_COPY, HINT_COPY};
 use crate::recover::{
     Context, Files, Hints, Resolved, Slots, batch_size, encode_hints, hint_at, resolve,
 };
+use crate::reserve;
 use crate::runs::{Want, plan, read_run};
 
 /// Where the scrub goes on: the next batch to check, and where it starts.
@@ -75,6 +76,9 @@ pub struct Scrub<K = u64> {
     pub meta_repaired: u32,
     /// File header copies rewritten from the header the pair holds.
     pub headers_repaired: u32,
+    /// Whether the reserve, the file that keeps space for a full disk, was
+    /// damaged. It holds no data; the scrub wrote it again.
+    pub reserve_repaired: bool,
     /// Damaged entries that no key points at any more: nothing reads them
     /// and nothing can repair them, but the open still reads their batch.
     /// The journal then [holds stale damage](Journal::holds_stale_damage)
@@ -102,6 +106,7 @@ impl<K> Default for Scrub<K> {
             hints_unrepaired: 0,
             meta_repaired: 0,
             headers_repaired: 0,
+            reserve_repaired: false,
             stale: 0,
             padding_repaired: 0,
             pass_done: false,
@@ -150,7 +155,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     ///
     /// A pass starts with the metainfo and the file headers: each copy that
     /// is not the value this open holds is rewritten from it, durably, one
-    /// at a time. Then each call walks batches, oldest pair first, as an
+    /// at a time, and so is a damaged reserve. Then each call walks batches, oldest pair first, as an
     /// open does, and reads every hint record and every entry:
     ///
     /// - a damaged live entry is marked corrupt and reported
@@ -219,12 +224,13 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     }
 
     /// Rewrite each metainfo copy and file header copy that is not the
-    /// value this open holds.
+    /// value this open holds, and the reserve when it is damaged.
     async fn scrub_copies(&mut self, out: &mut Scrub<K>) -> Result<(), ScrubError> {
-        // A copy rewrite may be in flight from here on (the meta file's
-        // scrub reads and writes in one call).
+        // A copy rewrite may be in flight from here on (the scrubs of the
+        // meta file and of the reserve read and write in one call).
         self.poisoned = true;
         out.meta_repaired = self.meta_file.scrub(&self.meta).await?;
+        out.reserve_repaired = reserve::scrub(&self.provider, &self.dir).await?;
         self.poisoned = false;
         let numbers: Vec<u64> = self.pairs.keys().copied().collect();
         for number in numbers {
