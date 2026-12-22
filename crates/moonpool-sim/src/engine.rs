@@ -295,6 +295,9 @@ struct Machine {
     /// A declaration cancelled the wipe decided for the machine: it lands
     /// as a crash ([`Engine::wipe_cancelled`]).
     wipe_cancelled: bool,
+    /// The crash decided for the machine tears nothing
+    /// ([`Engine::crash_keeps_cache`]).
+    crash_keeps_cache: bool,
     /// The kinds the machine's group allows; `None` for every kind.
     kinds: Option<BTreeSet<Kind>>,
     /// Who pays for the crash the code causes itself ([`Crash`]).
@@ -310,7 +313,12 @@ enum Crash {
     /// The engine admitted a disk error on the machine with the price of
     /// the crash it can cause ([`Engine::crash_paid`]): the crash that the
     /// code then causes itself is the engine's, not the code's own.
-    Paid,
+    Paid {
+        /// A later call of the code counts on the machine's copy
+        /// ([`Engine::declare`]): the price did not cover that call, so
+        /// the crash must not tear a copy the rule needs.
+        needed: bool,
+    },
     /// The crash decided for the machine is the code's own
     /// ([`Engine::record`]): the code keeps running until the kill lands,
     /// and a write it makes until then is torn by its own crash.
@@ -487,6 +495,13 @@ impl Engine {
     /// [`wipe_cancelled`](Self::wipe_cancelled) when the kill lands, and
     /// lands it as a crash that keeps the disk.
     ///
+    /// The same holds for a disk error the engine admitted at the price of
+    /// the crash the code may answer it with
+    /// ([`crash_paid`](Self::crash_paid)): the price covers the sets of
+    /// that moment. When this call makes a set need the copy of that
+    /// machine, and the crash that follows would tear it, the crash keeps
+    /// the page cache ([`crash_keeps_cache`](Self::crash_keeps_cache)).
+    ///
     /// # Errors
     ///
     /// [`NoRule`] when `keep` is `None` and the shard has no rule yet.
@@ -521,6 +536,7 @@ impl Engine {
         }
         self.version += 1;
         let breached_before = self.breached_unexcused(name);
+        let paid_before = self.paid_needed_by(name);
         let keep = match (keep, self.shards.get(name)) {
             (Some(keep), _) => keep,
             (None, Some(shard)) => shard.keep,
@@ -576,6 +592,7 @@ impl Engine {
         }
         self.shards.insert(name.to_string(), shard);
         self.cancel_wipes_needed_by(name);
+        self.mark_paid_needed_by(name, &paid_before);
         // A declaration that takes a set below its rule (it drops a copy
         // the others needed, or a rule that asks for more) is the code's
         // own doing, as a retire is: no fault the engine admits explains it.
@@ -637,6 +654,55 @@ impl Engine {
                 machine.wipe_cancelled = true;
             }
         }
+    }
+
+    /// The machines with a paid crash ([`crash_paid`](Self::crash_paid))
+    /// whose copy a set of the shard `name` needs: without it the set is
+    /// below its rule.
+    fn paid_needed_by(&self, name: &str) -> BTreeSet<IpAddr> {
+        let Some(shard) = self.shards.get(name) else {
+            return BTreeSet::new();
+        };
+        let paid = |ip: &IpAddr| {
+            self.machines
+                .get(ip)
+                .is_some_and(|machine| matches!(machine.crash, Crash::Paid { .. }))
+        };
+        shard
+            .sets()
+            .flat_map(|(_, set)| {
+                let needs = shard.keep.needs(set.len());
+                set.iter().copied().filter(paid).filter(move |ip| {
+                    let mut others = set.clone();
+                    others.remove(ip);
+                    self.kept(name, &others) < needs
+                })
+            })
+            .collect()
+    }
+
+    /// Mark each paid crash whose machine the shard `name` needs now and
+    /// did not need `before`: a call of the code made the need, after the
+    /// engine judged the price.
+    fn mark_paid_needed_by(&mut self, name: &str, before: &BTreeSet<IpAddr>) {
+        for ip in self.paid_needed_by(name).difference(before) {
+            if let Some(machine) = self.machines.get_mut(ip) {
+                machine.crash = Crash::Paid { needed: true };
+            }
+        }
+    }
+
+    /// Whether the crash decided for `ip` tears nothing: the code caused it
+    /// after a disk error the engine admitted at its price
+    /// ([`crash_paid`](Self::crash_paid)), and a call in between made a set
+    /// need the copy it would tear ([`declare`](Self::declare)). The kill
+    /// that lands next keeps the page cache, and the machine counts as
+    /// [`Up`](Live::Up) until then. Cleared when the kill lands.
+    #[must_use]
+    pub fn crash_keeps_cache(&self, ip: IpAddr) -> bool {
+        self.machines
+            .get(&ip)
+            .is_some_and(|machine| machine.crash_keeps_cache)
     }
 
     /// Whether a copy of `ip` holds writes that are not synced.
@@ -701,7 +767,11 @@ impl Engine {
     /// restarts: a program that survives the error keeps its machine out
     /// of the room of other faults until then.
     pub fn crash_paid(&mut self, ip: IpAddr) {
-        self.machines.entry(ip).or_default().crash = Crash::Paid;
+        let machine = self.machines.entry(ip).or_default();
+        // A second error keeps what a call since the first one needs.
+        if !matches!(machine.crash, Crash::Paid { .. }) {
+            machine.crash = Crash::Paid { needed: false };
+        }
     }
 
     /// The names of the shards, in order.
@@ -854,7 +924,7 @@ impl Engine {
             && self
                 .machines
                 .get(&ip)
-                .is_none_or(|machine| machine.crash != Crash::Paid)
+                .is_none_or(|machine| !matches!(machine.crash, Crash::Paid { .. }))
     }
 
     /// [`available_besides`](Self::available_besides) for every record at
@@ -1252,30 +1322,51 @@ impl Engine {
         machine.live = live_after;
         machine.wipe_admitted = false;
         machine.wipe_cancelled = false;
+        machine.crash_keeps_cache = false;
         // A crash that a disk error the engine admitted made the code
         // cause is paid for: it excuses nothing. A stop is more than the
         // crash that was paid: the code chose to stay down.
-        let paid =
-            std::mem::take(&mut machine.crash) == Crash::Paid && matches!(fault, Fault::Reboot(_));
+        let crash = std::mem::take(&mut machine.crash);
+        let paid = matches!(crash, Crash::Paid { .. }) && matches!(fault, Fault::Reboot(_));
         if own && !paid && live_after == Live::Crashing {
             machine.crash = Crash::Own;
+        }
+        if paid && crash == (Crash::Paid { needed: true }) {
+            self.spare_needed_copy(ip, &before);
         }
         if !own || paid {
             return;
         }
         for (name, ..) in self.below_rule() {
-            let (Some(was), Some(shard)) = (before.get(&name), self.shards.get(&name)) else {
-                continue;
-            };
-            let newly = self
-                .losses(shard, ip)
-                .iter()
-                .zip(was)
-                .any(|(now, was)| *now && !*was);
-            if newly {
+            if self.newly_loses(&name, ip, &before) {
                 self.excuse(&name, [ip]);
             }
         }
+    }
+
+    /// The paid crash decided for `ip` keeps the page cache when it would
+    /// tear a copy that a set needs: a call after the disk error made the
+    /// need, so nobody judged that loss.
+    fn spare_needed_copy(&mut self, ip: IpAddr, before: &BTreeMap<String, Vec<bool>>) {
+        let breaks = before
+            .keys()
+            .any(|name| self.newly_loses(name, ip, before) && self.breached_unexcused(name));
+        if breaks && let Some(machine) = self.machines.get_mut(&ip) {
+            machine.live = Live::Up;
+            machine.crash_keeps_cache = true;
+        }
+    }
+
+    /// Whether `ip`'s copy of the shard `name` loses something now that it
+    /// did not lose `before` ([`losses`](Self::losses) of each shard).
+    fn newly_loses(&self, name: &str, ip: IpAddr, before: &BTreeMap<String, Vec<bool>>) -> bool {
+        let (Some(was), Some(shard)) = (before.get(name), self.shards.get(name)) else {
+            return false;
+        };
+        self.losses(shard, ip)
+            .iter()
+            .zip(was)
+            .any(|(now, was)| *now && !*was)
     }
 
     /// For the whole copy, then each record at stake: whether `ip`'s copy
@@ -1412,6 +1503,7 @@ impl Engine {
         let wiped = machine.live == Live::Wiping;
         machine.wipe_admitted = false;
         machine.wipe_cancelled = false;
+        machine.crash_keeps_cache = false;
         machine.crash = Crash::None;
         if machine.live != Live::Stopped {
             machine.live = Live::Down;
@@ -1442,6 +1534,7 @@ impl Engine {
         machine.live = Live::Up;
         machine.wipe_admitted = false;
         machine.wipe_cancelled = false;
+        machine.crash_keeps_cache = false;
         machine.crash = Crash::None;
     }
 
@@ -1541,6 +1634,10 @@ impl Engine {
         if copy.empty {
             return false;
         }
+        let paid_before = self.paid_needed_by(name);
+        let Some(copy) = self.copy_mut(ip, name) else {
+            return false;
+        };
         // A copy lost before (damaged, stopped) loses nothing more here:
         // its loss stays as it was judged.
         let lost_before = lost(live, *copy);
@@ -1550,6 +1647,7 @@ impl Engine {
             self.excuse(name, [ip]);
         }
         self.cancel_wipes_needed_by(name);
+        self.mark_paid_needed_by(name, &paid_before);
         true
     }
 
@@ -1899,6 +1997,80 @@ mod tests {
             engine.unexplained_breaches(),
             vec![("s".to_string(), 0, 1, 3, 2)],
             "the paid crash is the engine's: it hides no breach"
+        );
+    }
+
+    /// Machine 1 takes a disk error at the price of its crash while the
+    /// shard keeps a majority of its three copies, then the code moves the
+    /// shard to a rule that `keep` gives.
+    fn paid_crash_then_a_call(keep: Keep) -> Engine {
+        let mut engine = engine(3);
+        engine
+            .declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule");
+        for m in 1..=3 {
+            engine.repaired(ip(m), "s");
+        }
+        engine
+            .check_crash_error(ip(1))
+            .expect("two of three copies stay");
+        engine.crash_paid(ip(1));
+        engine
+            .declare("s", Some(keep), [ip(1), ip(2), ip(3)], None)
+            .expect("rule");
+        engine.set_dirty(ip(1), "s", true);
+        engine
+    }
+
+    #[test]
+    fn a_paid_crash_tears_no_copy_that_a_later_call_needs() {
+        let mut engine = paid_crash_then_a_call(Keep::All);
+        for fault in [Fault::Wipe(ip(2)), Fault::Damage(ip(3), "s".into())] {
+            assert!(
+                engine.check(&fault).is_err(),
+                "a second fault on the set is still refused: {fault}"
+            );
+        }
+        assert!(
+            engine.check_crash_error(ip(2)).is_err(),
+            "and so is a second disk error"
+        );
+        engine.record(&Fault::Reboot(ip(1)));
+        assert!(engine.crash_keeps_cache(ip(1)), "the kill is a pause");
+        assert_eq!(engine.unexplained_breaches(), Vec::new());
+        // The crash is spared, not excused: damage nobody judged on the
+        // same set still shows.
+        engine.damaged(ip(2), "s");
+        assert_eq!(
+            engine.unexplained_breaches(),
+            vec![("s".to_string(), 0, 2, 3, 3)]
+        );
+        engine.crash_landed(ip(1));
+        assert!(!engine.crash_keeps_cache(ip(1)), "the kill landed");
+    }
+
+    #[test]
+    fn a_paid_crash_that_no_later_call_needs_tears_its_copy() {
+        let mut engine = paid_crash_then_a_call(Keep::Majority);
+        engine.record(&Fault::Reboot(ip(1)));
+        assert!(!engine.crash_keeps_cache(ip(1)));
+        assert!(engine.is_lost(ip(1), "s"), "the crash tears the copy");
+    }
+
+    #[test]
+    fn damage_nobody_judged_spares_no_paid_crash() {
+        let mut engine = paid_crash_then_a_call(Keep::Majority);
+        engine.damaged(ip(2), "s");
+        // The code repeats its call: the damage made the need, not the call.
+        engine
+            .declare("s", None, [ip(1), ip(2), ip(3)], None)
+            .expect("rule");
+        engine.record(&Fault::Reboot(ip(1)));
+        assert!(!engine.crash_keeps_cache(ip(1)));
+        assert_eq!(
+            engine.unexplained_breaches(),
+            vec![("s".to_string(), 0, 1, 3, 2)],
+            "the breach shows"
         );
     }
 

@@ -1659,21 +1659,28 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
     /// declaration cancelled after the engine admitted it (it would land on
     /// a copy the code now needs) lands as a crash, or as a kill that keeps
     /// the page cache when a crash would tear a copy. Either keeps the disk.
+    /// A crash that a disk error of the engine caused, over a copy that a
+    /// later declaration needs, lands as a kill that keeps the page cache.
     fn landing_cause(
         state: &StateHandle,
         ip: std::net::IpAddr,
         cause: ProcessKillKind,
     ) -> ProcessKillKind {
-        if cause != ProcessKillKind::CrashAndWipe {
+        let Some(book) = crate::runner::shard::ShardBook::of(state) else {
             return cause;
-        }
-        match crate::runner::shard::ShardBook::of(state).and_then(|book| book.cancelled_wipe(ip)) {
-            Some(landing) => {
-                tracing::debug!(%ip, ?landing, "a declaration cancelled the wipe");
-                landing
-            }
-            None => cause,
-        }
+        };
+        let landing = match cause {
+            ProcessKillKind::CrashAndWipe => book.cancelled_wipe(ip),
+            ProcessKillKind::Crash => book
+                .crash_keeps_cache(ip)
+                .then_some(ProcessKillKind::KillKeepCache),
+            _ => None,
+        };
+        let Some(landing) = landing else {
+            return cause;
+        };
+        tracing::debug!(%ip, ?cause, ?landing, "a declaration changed the kill");
+        landing
     }
 
     /// What a force kill of `cause` does to `ip`'s disk, and what the fault
