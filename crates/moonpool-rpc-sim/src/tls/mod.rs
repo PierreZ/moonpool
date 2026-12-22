@@ -41,7 +41,7 @@
 //! TLS admits only the member, optional TLS never a stray certificate, no
 //! client authentication proves no identity).
 //!
-//! **Faults.** Swarm network chaos with knob spikes, **with bit flips**: under TLS a flipped
+//! **Faults.** The shared faults ([`crate::faults`]) with knob spikes, **with bit flips**: under TLS a flipped
 //! bit is an authentication failure that ends the session, never a
 //! corrupted delivery. The script ([`TlsFaults`]) moves the UTC (steps and
 //! jumps past certificate lifetimes), rotates the server's and the member's
@@ -63,8 +63,7 @@ use moonpool_rpc::security::tls::pki::{
 use moonpool_rpc::security::{FixedUtc, UtcTime};
 use moonpool_rpc::{MethodId, RpcMethod, SchemaVersion};
 use moonpool_sim::{
-    Chaos, ChaosMode, RandomProvider, SimulationBuilder, SimulationError, SimulationResult,
-    StateHandle,
+    RandomProvider, SimulationBuilder, SimulationError, SimulationResult, StateHandle,
 };
 
 pub use faults::TlsFaults;
@@ -420,7 +419,7 @@ pub fn tls_campaign() -> SimulationBuilder {
         .processes(1, || Box::new(ImpostorProcess))
         .workload_factory(|| Box::new(TlsWorkload::default()))
         .fault_factory(|| Box::new(TlsFaults))
-        .enable_chaos([Chaos::Network(ChaosMode::Swarm), Chaos::BuggifyKnobs])
+        .enable_chaos(crate::faults())
         .chaos_duration(Duration::from_secs(8))
 }
 

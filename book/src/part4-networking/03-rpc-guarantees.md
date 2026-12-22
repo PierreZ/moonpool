@@ -85,7 +85,10 @@ These are deliberate:
 Each campaign in `moonpool-rpc-sim` is a `SimulationBuilder` with process
 groups, a surviving workload, swarm network chaos (`Chaos::Network(Swarm)`
 plus `Chaos::BuggifyKnobs`, which pushes every `PeerPolicy` knob to an
-extreme on some seeds) and a scripted `FaultInjector`. The oracle is always
+extreme on some seeds) and a scripted `FaultInjector`. On some seeds a poll
+also costs CPU time, one machine is slow, one process freezes for up to ten
+seconds, or the clocks of the processes disagree (`Chaos::Cpu`,
+`GrayFailure`, `Pause`, `Clocks`). The oracle is always
 **outside the transport**: handlers write a ledger the moment user code runs,
 and the workload judges its own outcomes against it at the end.
 

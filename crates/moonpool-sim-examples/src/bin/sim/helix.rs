@@ -3,7 +3,9 @@
 //! Three nodes each hold a copy of one shard in a `moonpool-journal`, each
 //! position a record of the shard. Rot aimed by the records, crashes and
 //! wipes, and the storage faults that change bytes for good run for 30
-//! seconds; the fault engine keeps a majority of each record. The run must
+//! seconds; the fault engine keeps a majority of each record. On some seeds
+//! every node loses power at once, one node is slow or frozen, a poll costs
+//! CPU time, or the clocks of the nodes disagree. The run must
 //! reach the helix (every node holds a damaged record, half the records
 //! damaged somewhere) on at least [`FLOOR_PERCENT`] of its seeds, see the
 //! helix turn, never find a position damaged on two nodes at once, and heal
@@ -13,8 +15,8 @@
 //! it). `HELIX_SIM_SEED` replays one seed.
 
 use moonpool_sim::{
-    Attrition, AttritionScope, Chaos, ChaosMode, GroupFaults, SimulationBuilder, StorageFault,
-    StorageFaultMask,
+    Attrition, AttritionScope, Chaos, ChaosMode, GrayFailure, GroupFaults, Outage, Pause,
+    SimulationBuilder, StorageFault, StorageFaultMask,
 };
 use moonpool_sim_examples::helix::{CHAOS, HelixNode, HelixStrike, HelixWorkload};
 use moonpool_sim_examples::support::{
@@ -59,6 +61,21 @@ fn campaign(seeds: usize) -> SimulationBuilder {
                 mode: ChaosMode::Random,
             },
             Chaos::Storage(ChaosMode::Random),
+            // Every node at once: the records come back from the disks alone.
+            Chaos::Outage {
+                config: Outage::groups(["helix_node"]),
+                mode: ChaosMode::Swarm,
+            },
+            Chaos::Cpu(ChaosMode::Swarm),
+            Chaos::GrayFailure {
+                config: GrayFailure::new(1),
+                mode: ChaosMode::Swarm,
+            },
+            Chaos::Pause {
+                config: Pause::new(1),
+                mode: ChaosMode::Swarm,
+            },
+            Chaos::Clocks(ChaosMode::Swarm),
         ])
         // Read corruption hands back wrong bytes and leaves the disk as it
         // was: a node would find a position damaged that no copy lost. The
