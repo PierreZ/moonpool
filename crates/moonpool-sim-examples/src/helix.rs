@@ -49,8 +49,8 @@ use moonpool_journal::{
 use moonpool_sim::shard::Keep;
 use moonpool_sim::{
     FaultContext, FaultInjector, Process, RandomProvider, RecordCopy, SimContext,
-    SimStorageProvider, SimulationResult, StorageProvider, TimeProvider, Workload, assert_always,
-    assert_reachable, assert_sometimes, shard,
+    SimStorageProvider, SimulationResult, TimeProvider, Workload, assert_always, assert_reachable,
+    assert_sometimes, shard,
 };
 
 use crate::support::unless_shutdown;
