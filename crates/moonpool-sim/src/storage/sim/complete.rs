@@ -278,7 +278,7 @@ impl StorageEngine {
             &config,
         );
         let mut fault_kind = None;
-        let struck = self.strike_of_write(
+        let mut struck = self.strike_of_write(
             (owner_ip, &path),
             &landing,
             (offset, data.len()),
@@ -309,13 +309,14 @@ impl StorageEngine {
                 }
                 let ids = (pending.file_id, pending.handle_id);
                 self.land_write(ids, landed_at, offset, &data, pending.rest)?;
-                if self.plant_write_corruption(
+                let corrupted = self.plant_write_corruption(
                     pending.file_id,
                     (&path, &pending.keys),
                     (landed_at, offset),
                     data.len(),
                     &config,
-                ) {
+                );
+                if !corrupted.is_empty() {
                     self.record(
                         &path,
                         StorageFaultKind::WriteCorruption,
@@ -324,6 +325,9 @@ impl StorageEngine {
                     fault_kind = Some(if fault_kind == Some("misdirected") {
                         "corruption+misdirected"
                     } else {
+                        // Each sector had its own price, and the fault
+                        // can spare one. Old damage there is no strike.
+                        struck.retain(|sector| corrupted.contains(sector));
                         "corruption"
                     });
                 }
@@ -347,9 +351,8 @@ impl StorageEngine {
         Ok(StorageCompletion::Write { len: data.len() })
     }
 
-    /// What a fault on a write of `len` bytes at `offset` strikes. It reads
-    /// what the price read: the disk before the write, with the keys that the
-    /// write brings.
+    /// What a fault on a write of `len` bytes at `offset` can strike: the
+    /// disk before the write, with the keys that the write brings.
     fn strike_of_write(
         &mut self,
         (owner_ip, path): (IpAddr, &str),
@@ -506,12 +509,12 @@ impl StorageEngine {
         (landed_at, meant): (u64, u64),
         len: usize,
         config: &StorageConfiguration,
-    ) -> bool {
+    ) -> BTreeSet<u64> {
         if config.write_corruption_probability <= 0.0 {
-            return false;
+            return BTreeSet::new();
         }
         let owner = self.state.files.get(&file_id).map(|file| file.owner_ip);
-        let mut corrupted = false;
+        let mut corrupted = BTreeSet::new();
         let weigh = owner.map(|owner| self.state.weigher(owner, path));
         // The keys land after the corruption: price it with the bytes the
         // write meant to give them.
@@ -540,10 +543,10 @@ impl StorageEngine {
                 })
             {
                 self.plant_latent(file_id, sector);
-                corrupted = true;
+                corrupted.insert(sector);
             }
         }
-        if corrupted {
+        if !corrupted.is_empty() {
             assert_reachable!("disk fault: write planted latent corruption");
         }
         corrupted
