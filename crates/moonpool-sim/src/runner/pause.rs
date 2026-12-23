@@ -135,7 +135,8 @@ impl PauseInjector {
         Self { config }
     }
 
-    /// The live processes the victim filter admits that are not paused, in
+    /// The processes with live tasks that the victim filter admits and that are
+    /// not paused, in
     /// ascending IP order, and how many of the admitted ones are paused.
     fn pool(&self, ctx: &FaultContext) -> (Vec<IpAddr>, usize) {
         let mut ips: Vec<IpAddr> = ctx
@@ -143,6 +144,7 @@ impl PauseInjector {
             .into_iter()
             .filter(|ip| !ctx.is_dead(ip))
             .filter_map(|ip| ip.parse().ok())
+            .filter(|ip| crate::executor::has_tasks(*ip))
             .filter(|ip| self.config.victims.admits(*ip, ctx.process_info()))
             .collect();
         ips.sort_unstable();

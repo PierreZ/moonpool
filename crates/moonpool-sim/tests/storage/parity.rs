@@ -1027,3 +1027,34 @@ fn a_read_only_handle_refuses_metadata_writes_on_both_backends() {
         }
     });
 }
+
+/// `fallocate` refuses a length of 0 with `EINVAL`; the simulator used to
+/// accept it.
+async fn allocate_nothing<P: StorageProvider>(
+    provider: P,
+    prefix: String,
+) -> std::io::Result<Option<std::io::ErrorKind>> {
+    let path = format!("{prefix}allocate-nothing.db");
+    let file = provider
+        .open(&path, OpenOptions::create_new_write())
+        .await?;
+    Ok(file.allocate(0).await.err().map(|error| error.kind()))
+}
+
+#[test]
+fn an_allocate_of_nothing_is_refused_on_both_backends() {
+    local_runtime().block_on(async {
+        let dir = TempDir::new().expect("temp dir");
+        let prefix = format!("{}/", dir.path().to_str().expect("temp path is UTF-8"));
+        let production = allocate_nothing(TokioStorageProvider::new(), prefix)
+            .await
+            .expect("the production scenario must run");
+        let mut sim = SimWorld::new();
+        sim.set_storage_config(StorageConfiguration::fast_local());
+        let simulated = run_storage_test(sim, |provider| allocate_nothing(provider, String::new()))
+            .await
+            .expect("the simulated scenario must run");
+        assert_eq!(production, Some(std::io::ErrorKind::InvalidInput));
+        assert_eq!(production, simulated);
+    });
+}

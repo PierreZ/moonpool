@@ -37,6 +37,11 @@ use crate::{
 /// Device name the simulated disk reports in its counters.
 pub(crate) const SIM_DISK_DEVICE: &str = "simdisk";
 
+/// The largest file the simulated disk holds: 4 GiB. A file is memory of the
+/// host, so a size that comes from a damaged length must fail like a write
+/// above the limit of a filesystem, not take the test process down.
+const MAX_FILE_SIZE: u64 = 1 << 32;
+
 /// One storage event requested at an absolute simulation time.
 #[derive(Debug)]
 pub(crate) struct ScheduledStorageEvent {
@@ -1105,6 +1110,9 @@ impl StorageEngine {
         self.set_clock(now);
         self.ensure_writable(handle_id, "write")?;
         let file_id = self.open_file_id(handle_id)?;
+        if !data.is_empty() {
+            Self::ensure_file_size(file_id, offset.saturating_add(data.len() as u64))?;
+        }
         let owner_ip = self.owner_ip(file_id)?;
         let immune = self.file_immune(file_id);
         let parks = self.parks_mutation(owner_ip);
@@ -1206,14 +1214,35 @@ impl StorageEngine {
         )
     }
 
+    /// Refuse a file of `size` bytes above [`MAX_FILE_SIZE`] with `EFBIG`,
+    /// as a filesystem does above its own limit.
+    fn ensure_file_size(file_id: FileId, size: u64) -> Result<(), StorageError> {
+        if size <= MAX_FILE_SIZE {
+            return Ok(());
+        }
+        Err(StorageError::Os {
+            file_id,
+            code: crate::storage::error::EFBIG,
+            message: format!("file too large: {size} bytes, the limit is {MAX_FILE_SIZE}"),
+        })
+    }
+
     /// Schedule an `allocate` of `[0, len)` (`fallocate`): a metadata write
-    /// like `set_len`. The space check happens when it completes.
+    /// like `set_len`. The space check happens when it completes. A `len` of
+    /// 0 is `EINVAL`, as on Linux.
     pub(crate) fn schedule_allocate(
         &mut self,
         handle_id: HandleId,
         len: u64,
         now: Duration,
     ) -> Result<(OperationId, StorageActions), StorageError> {
+        if len == 0 {
+            return Err(StorageError::Os {
+                file_id: self.open_file_id(handle_id)?,
+                code: crate::storage::error::EINVAL,
+                message: "allocate of 0 bytes".into(),
+            });
+        }
         self.schedule_metadata_write(
             handle_id,
             (PendingOpType::Allocate, "allocate"),
@@ -1237,6 +1266,7 @@ impl StorageEngine {
         self.set_clock(now);
         self.ensure_writable(handle_id, name)?;
         let file_id = self.open_file_id(handle_id)?;
+        Self::ensure_file_size(file_id, offset)?;
         let owner_ip = self.owner_ip(file_id)?;
         let immune = self.file_immune(file_id);
         let pending = PendingStorageOp {

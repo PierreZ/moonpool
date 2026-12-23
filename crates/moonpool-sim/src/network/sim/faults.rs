@@ -168,7 +168,9 @@ impl NetworkSimulation {
     /// `clog_rate` is clogs per simulated second for the whole network, not a
     /// per-write coin, so traffic volume does not raise it. Each clog holds
     /// every open connection of the chosen IP for one `clog_duration` draw:
-    /// its sends, its receives, or both (FDB `ClogDefault`). Clogs only
+    /// its sends, its receives, or both (FDB `ClogDefault`), but not a
+    /// connection of the IP to itself, which FDB does not clog either
+    /// (`SimClogging::getRecvDelay`). Clogs only
     /// delay; nothing is dropped. Clogs may overlap, as in FDB; an
     /// overlapping clog keeps the later deadline.
     pub(super) fn randomly_trigger_clogs(&mut self, now: Duration) -> NetworkActions {
@@ -181,7 +183,9 @@ impl NetworkSimulation {
             .state
             .connections
             .values()
-            .filter(|connection| !connection.flags.is_closed())
+            .filter(|connection| {
+                !connection.flags.is_closed() && connection.local_ip != connection.remote_ip
+            })
             .filter_map(|connection| connection.local_ip)
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -198,7 +202,9 @@ impl NetworkSimulation {
             .connections
             .iter()
             .filter(|(_, connection)| {
-                !connection.flags.is_closed() && connection.local_ip == Some(ip)
+                !connection.flags.is_closed()
+                    && connection.local_ip == Some(ip)
+                    && connection.remote_ip != Some(ip)
             })
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();

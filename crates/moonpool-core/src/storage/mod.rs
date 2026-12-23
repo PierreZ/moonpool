@@ -419,7 +419,8 @@ pub trait StorageFile: Send + Sync + 'static {
     /// [`set_len`](Self::set_len), it does not make the new length durable:
     /// [`sync_all`](Self::sync_all) does. On Linux this is `fallocate(2)`
     /// mode 0; where the filesystem or the OS cannot allocate, the file
-    /// only grows, as with `set_len`.
+    /// only grows, as with `set_len`. A `len` of 0 is refused with
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput), as Linux does.
     fn allocate(&self, len: u64) -> impl std::future::Future<Output = io::Result<()>> + Send;
 
     /// Drop this file's clean cached pages, so the next read comes from the

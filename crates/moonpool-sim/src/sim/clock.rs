@@ -281,6 +281,7 @@ impl SimWorld {
         inner.record_fault(crate::SimFaultEvent::WallClockStep {
             ip: ip.to_string(),
             delta_ms,
+            correction: false,
         });
     }
 
@@ -313,6 +314,7 @@ impl super::world::SimInner {
             self.record_fault(crate::SimFaultEvent::WallClockStep {
                 ip: ip.to_string(),
                 delta_ms: i64::try_from(-nanos / 1_000_000).unwrap_or(0),
+                correction: true,
             });
         }
     }

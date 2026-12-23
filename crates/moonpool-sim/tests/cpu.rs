@@ -491,3 +491,124 @@ fn the_swarm_pauses_some_seeds_and_a_pause_names_only_registered_groups() {
         Err(SimulationError::InvalidConfiguration(_))
     ));
 }
+
+/// Reads the slowness of one machine every 100 ms of the chaos window.
+struct SlowWatch(Shared<Vec<(Duration, Slowness)>>);
+
+#[async_trait]
+impl FaultInjector for SlowWatch {
+    fn name(&self) -> &'static str {
+        "slow_watch"
+    }
+
+    async fn inject(&mut self, ctx: &FaultContext) -> SimulationResult<()> {
+        while !ctx.chaos_shutdown().is_cancelled() {
+            let slowness = ctx.slowness("10.0.1.1")?;
+            lock(&self.0).push((ctx.time().now(), slowness));
+            ctx.time()
+                .sleep(Duration::from_millis(100))
+                .await
+                .map_err(|error| sleep_failed(&error))?;
+        }
+        Ok(())
+    }
+}
+
+/// Two gray regimes slow one machine, one for the whole window and one for
+/// a part of it: the end of the short one does not heal the machine.
+#[test]
+fn a_gray_window_that_ends_leaves_the_other_one_open() {
+    let gray = |window: f64, disk: u32| Chaos::GrayFailure {
+        config: GrayFailure {
+            window: window..=window,
+            disk: disk..=disk,
+            kinds: moonpool_sim::GrayKinds {
+                cpu: false,
+                disk: true,
+                network: false,
+            },
+            ..GrayFailure::new(1)
+        },
+        mode: ChaosMode::Random,
+    };
+    let seen: Shared<Vec<(Duration, Slowness)>> = Arc::default();
+    let watch = seen.clone();
+    let samples: Shared<Vec<SystemSample>> = Arc::default();
+    let report = SimulationBuilder::new()
+        .processes(1, echo(&samples))
+        .workload_factory(|| Box::new(Pinger))
+        .enable_chaos([gray(1.0, 7), gray(0.3, 40)])
+        .fault_factory(move || Box::new(SlowWatch(watch.clone())))
+        .chaos_duration(CHAOS)
+        .set_iterations(1)
+        .set_debug_seeds(vec![1])
+        .run()
+        .expect("simulation configuration is valid");
+    assert_eq!(report.failed_runs, 0, "{report}");
+    let seen = lock(&seen).clone();
+    let short = seen.iter().filter(|(_, slow)| slow.disk == 40).count();
+    assert!(short > 0, "the short window opened: {seen:?}");
+    let healthy: Vec<_> = seen
+        .iter()
+        .filter(|(at, slow)| *at > Duration::from_millis(100) && slow.disk < 7)
+        .collect();
+    assert!(
+        healthy.is_empty(),
+        "the long window holds to the end: {healthy:?}"
+    );
+}
+
+/// A process that returns at once.
+struct Quitter;
+
+#[async_trait]
+impl Process for Quitter {
+    fn name(&self) -> &'static str {
+        "quitter"
+    }
+
+    async fn run(&mut self, _ctx: &SimContext) -> SimulationResult<()> {
+        Ok(())
+    }
+}
+
+/// Sleeps past the chaos window.
+struct Sleeper;
+
+#[async_trait]
+impl Workload for Sleeper {
+    fn name(&self) -> &'static str {
+        "sleeper"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        ctx.time()
+            .sleep(Duration::from_secs(20))
+            .await
+            .map_err(|error| sleep_failed(&error))
+    }
+}
+
+/// A pause of a process with no task left freezes nothing: the regime does
+/// not strike it, so the report says that it never struck.
+#[test]
+fn a_pause_spares_a_process_that_returned() {
+    let report = SimulationBuilder::new()
+        .processes(1, || Box::new(Quitter))
+        .workload(Sleeper)
+        .enable_chaos([Chaos::Pause {
+            config: Pause::new(1),
+            mode: ChaosMode::Random,
+        }])
+        .chaos_duration(Duration::from_secs(20))
+        .set_iterations(1)
+        .set_debug_seeds(vec![1])
+        .run()
+        .expect("simulation configuration is valid");
+    assert_eq!(report.failed_runs, 0, "{report}");
+    assert!(
+        !report.fault_census.contains_key("process_pause"),
+        "{:?}",
+        report.fault_census
+    );
+}

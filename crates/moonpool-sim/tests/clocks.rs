@@ -223,7 +223,7 @@ fn each_machine_has_its_wall_clock_and_a_step_moves_only_that_clock() {
         .take_faults()
         .into_iter()
         .filter_map(|record| match record.event {
-            SimFaultEvent::WallClockStep { ip, delta_ms } => Some((ip, delta_ms)),
+            SimFaultEvent::WallClockStep { ip, delta_ms, .. } => Some((ip, delta_ms)),
             _ => None,
         })
         .collect();
@@ -277,7 +277,7 @@ impl Workload for StepJudge {
             .map_err(sleep_error)?;
         let mut sums: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
         for record in ctx.faults().records() {
-            if let SimFaultEvent::WallClockStep { ip, delta_ms } = record.event {
+            if let SimFaultEvent::WallClockStep { ip, delta_ms, .. } = record.event {
                 let chaos_ms = u64::try_from(CHAOS.as_millis()).unwrap_or(u64::MAX);
                 let sum = sums.entry(ip).or_insert(0);
                 *sum += delta_ms;

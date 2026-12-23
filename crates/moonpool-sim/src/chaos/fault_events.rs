@@ -90,6 +90,8 @@ pub enum SimFaultEvent {
         ip: String,
         /// The step, in milliseconds: positive forward, negative back.
         delta_ms: i64,
+        /// Whether the step sets the clock right again (recovery mode).
+        correction: bool,
     },
     /// Process restarted after recovery delay.
     ProcessRestart {

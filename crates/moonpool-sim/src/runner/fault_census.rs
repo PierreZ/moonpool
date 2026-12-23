@@ -36,8 +36,8 @@ pub const SHAPING_FAMILIES: [&str; 3] = [
 /// latent a sector, and `storage_crash_sectors(rollback)` for one that only
 /// put sectors back to their durable bytes. A fault a harness asked for is
 /// `scripted <key>`, a strike of no family. `None` for what is not a fault:
-/// the seed's setup (`chaos_families`, `chaos_regimes`) and a crash that
-/// kept every write.
+/// the seed's setup (`chaos_families`, `chaos_regimes`), a repair
+/// ([`is_repair`]) and a crash that kept every write.
 pub(crate) fn census_key(event: &TraceEvent) -> Option<String> {
     let key = strike_key(event)?;
     // A harness's injection is no strike of a random family.
@@ -47,9 +47,31 @@ pub(crate) fn census_key(event: &TraceEvent) -> Option<String> {
     Some(key)
 }
 
+/// Whether `event` ends a fault: a restart, a healed partition, a machine
+/// healthy again, a corrected wall clock. The census does not count it; the
+/// story of a red seed shows it.
+pub(crate) fn is_repair(event: &TraceEvent) -> bool {
+    match event.str("kind") {
+        Some(
+            "process_restart"
+            | "partition_healed"
+            | "send_partition_healed"
+            | "recv_partition_healed",
+        ) => true,
+        Some("slowness_changed") => ["cpu", "disk", "network"]
+            .iter()
+            .all(|factor| event.u64(factor) == Some(1)),
+        Some("wall_clock_step") => event.bool("correction") == Some(true),
+        _ => false,
+    }
+}
+
 /// [`census_key`] before the scripted mark.
 fn strike_key(event: &TraceEvent) -> Option<String> {
     let kind = event.str("kind")?;
+    if is_repair(event) {
+        return None;
+    }
     match kind {
         "chaos_families" | "chaos_regimes" | "process_exit" => None,
         "storage_read_fault" => Some(format!("{kind}({})", event.str("read_kind").unwrap_or("?"))),
@@ -315,6 +337,43 @@ mod tests {
         handle.record_sim_fault(2, &crash("", "7"));
         let seed = seed_census(&handle);
         assert_eq!(seed.counts.get("storage_crash_sectors(damage)"), Some(&1));
+    }
+
+    /// The end of a fault is no fault: a restart, a healed partition, a
+    /// machine healthy again, a wall clock stepped back to its offset.
+    #[test]
+    fn a_repair_is_not_counted() {
+        let ip = || "10.0.1.1".to_owned();
+        let slowness = |disk| SimFaultEvent::SlownessChanged {
+            ip: ip(),
+            cpu: 1,
+            disk,
+            network: 1,
+        };
+        let step = |correction| SimFaultEvent::WallClockStep {
+            ip: ip(),
+            delta_ms: 5,
+            correction,
+        };
+        let (handle, _guard) = SimulationLayer::new().install();
+        for event in [
+            slowness(7),
+            slowness(1),
+            step(false),
+            step(true),
+            SimFaultEvent::ProcessRestart { ip: ip() },
+            SimFaultEvent::SendPartitionHealed { ip: ip() },
+        ] {
+            handle.record_sim_fault(1, &event);
+        }
+        let counts = seed_census(&handle).counts;
+        assert_eq!(
+            counts
+                .iter()
+                .map(|(k, n)| (k.as_str(), *n))
+                .collect::<Vec<_>>(),
+            [("slowness_changed", 1), ("wall_clock_step", 1)]
+        );
     }
 
     /// A harness's injection is counted apart, and strikes no family.

@@ -572,3 +572,57 @@ fn a_process_retired_while_down_stays_down() {
         .expect("simulation configuration is valid");
     assert!(!report.is_failure(), "{report}");
 }
+
+/// Slows a machine, heals it, and cuts and heals a pair.
+struct Repairer;
+
+#[async_trait]
+impl FaultInjector for Repairer {
+    fn name(&self) -> &'static str {
+        "repairer"
+    }
+
+    async fn inject(&mut self, ctx: &FaultContext) -> SimulationResult<()> {
+        use moonpool_sim::Slowness;
+        let slow = Slowness {
+            disk: 7,
+            ..Slowness::HEALTHY
+        };
+        ctx.sleep(Duration::from_secs(1)).await?;
+        ctx.set_slowness("10.0.0.1", slow)?;
+        ctx.partition("10.0.0.1", "10.0.0.2")?;
+        ctx.sleep(Duration::from_millis(500)).await?;
+        ctx.set_slowness("10.0.0.1", Slowness::HEALTHY)?;
+        ctx.heal_partition("10.0.0.1", "10.0.0.2")
+    }
+}
+
+/// The census counts faults, not the repairs that end them. The story of a
+/// red seed still shows the repairs in its last faults.
+#[test]
+fn the_census_does_not_count_repairs() {
+    let report = SimulationBuilder::new()
+        .workload(Breaker)
+        .fault_factory(|| Box::new(Repairer))
+        .chaos_duration(Duration::from_secs(5))
+        .set_iterations(1)
+        .set_debug_seeds(vec![3])
+        .run()
+        .expect("simulation configuration is valid");
+    let census = &report.fault_census;
+    let slowed: u64 = census
+        .iter()
+        .filter(|(key, _)| key.contains("slowness_changed"))
+        .map(|(_, count)| count.total)
+        .sum();
+    assert_eq!(slowed, 1, "{census:?}");
+    assert!(
+        census.keys().all(|key| !key.contains("healed")),
+        "{census:?}"
+    );
+    let last = &report.failed_seeds[&3].last_faults;
+    assert!(
+        last.iter().any(|fault| fault.contains("partition_healed")),
+        "{last:?}"
+    );
+}
