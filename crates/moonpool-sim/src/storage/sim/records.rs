@@ -788,11 +788,7 @@ impl RecordBook {
         let files: Vec<(&str, &FileImage, KeyRuns)> = files
             .into_iter()
             .map(|(path, image)| {
-                let runs = if fault.durable {
-                    image.durable_keys().runs().collect()
-                } else {
-                    fault.runs_of(path, image)
-                };
+                let runs = fault.runs_of(path, image);
                 (path, image, runs)
             })
             .collect();
@@ -1350,16 +1346,23 @@ impl Hypothesis {
             && self.torn.is_empty()
     }
 
-    /// The keys on `path` once the fault's write gave its bytes theirs, in
-    /// the order of the bytes.
+    /// The keys on `path` (those of the last sync, when the fault takes the
+    /// disk back to them) once the fault's write gave its bytes theirs, in
+    /// the order of the bytes. The write's keys stand in both readings:
+    /// where the damage it brings is still there after a crash, its keys
+    /// are too.
     fn runs_of(&self, path: &str, image: &FileImage) -> Vec<(Range<u64>, Key)> {
+        let held = if self.durable {
+            image.durable_keys()
+        } else {
+            image.keys()
+        };
         let Some(Rekey { bytes, keys, .. }) =
             self.rekey.as_ref().filter(|rekey| rekey.path == path)
         else {
-            return image.keys().runs().collect();
+            return held.runs().collect();
         };
-        let mut runs: Vec<(Range<u64>, Key)> = image
-            .keys()
+        let mut runs: Vec<(Range<u64>, Key)> = held
             .runs()
             .flat_map(|(run, key)| {
                 subtract(&run, bytes)
@@ -1793,7 +1796,7 @@ mod tests {
 
     use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 
-    use super::{Hypothesis, RecordView};
+    use super::{Hypothesis, RecordView, Rekey, key_of};
     use crate::SimWorld;
 
     const SECTOR: u64 = crate::storage::SECTOR_SIZE as u64;
@@ -2221,6 +2224,39 @@ mod tests {
         let sim = record_over_synced_bytes(false);
         let seen = view_of(&sim, &crash_on_first_sector());
         assert!(seen.machine, "{seen:?}");
+    }
+
+    #[test]
+    fn a_struck_write_keeps_its_keys_in_a_crash() {
+        // The disk drops a write of record 9 over clean zeros, then the
+        // machine loses power: the sector takes the write's keys durably,
+        // with the damage, so it costs that record's shard, not every one.
+        let mut sim = record_over_synced_bytes(false);
+        let provider = sim.storage_provider(ip());
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            provider.create_dir_all("z").await.expect("mkdir");
+            let options = OpenOptions::create_write();
+            let file = provider.open("z/f", options).await.expect("open");
+            file.write_at(0, &[0; SECTOR_BYTES]).await.expect("zeros");
+            file.sync_all().await.expect("sync");
+            moonpool_buggify::record!("s", 9, [("z/f", 0..SECTOR)]);
+        }));
+        let number = {
+            let records = &sim.inner.read().storage.state.records;
+            *records.declarations.keys().max().expect("record 9")
+        };
+        let fault = Hypothesis {
+            rekey: Some(Rekey {
+                path: "z/f".to_string(),
+                bytes: 0..SECTOR,
+                keys: vec![(0..SECTOR, key_of(number, 0))],
+            }),
+            durable: true,
+            crash: true,
+            ..Hypothesis::damage("z/f", 0..SECTOR)
+        };
+        let seen = view_of(&sim, &fault);
+        assert!(!seen.machine && seen.whole.contains("s"), "{seen:?}");
     }
 
     #[test]

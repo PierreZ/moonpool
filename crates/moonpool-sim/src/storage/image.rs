@@ -743,7 +743,11 @@ impl FileImage {
     /// of what it replaced. Returns the sectors that the failure touched.
     #[instrument(level = "trace", skip(self, weight))]
     pub fn fail_writeback(&mut self, revert: bool, weight: &dyn Fn(u64) -> f64) -> Vec<u64> {
-        let sectors = self.lost_by_writeback();
+        let (same, sectors) = self.lost_by_writeback();
+        for sector in same {
+            assert_reachable!("disk: a failed writeback of the same bytes loses nothing");
+            self.commit_sector(sector);
+        }
         for &sector in &sectors {
             let index = as_index(sector);
             let shared = self.shared_bounds(sector);
@@ -765,17 +769,28 @@ impl FileImage {
         sectors
     }
 
-    /// Land the sectors whose failed writeback loses nothing (see
-    /// [`fail_writeback`](Self::fail_writeback)), and return the others.
-    fn lost_by_writeback(&mut self) -> Vec<u64> {
-        let (mut same, mut lost): (Vec<u64>, Vec<u64>) = self
-            .flushable_sectors()
+    /// The sectors of a writeback that fails: those that lose nothing by it
+    /// (see [`fail_writeback`](Self::fail_writeback)), and the others.
+    fn lost_by_writeback(&self) -> (Vec<u64>, Vec<u64>) {
+        // An earlier failure took the stranded sectors: a record with a part
+        // there is lost already.
+        self.lost_of(
+            self.flushable_sectors(),
+            self.stranded.iter_ones().collect(),
+        )
+    }
+
+    /// Of `sectors`, whose unsynced writes the disk drops together: those
+    /// that lose nothing by it, and the others. The writes on `gone` are
+    /// lost already.
+    fn lost_of(&self, sectors: Vec<u64>, gone: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+        let (mut same, mut lost): (Vec<u64>, Vec<u64>) = sectors
             .into_iter()
             .partition(|sector| self.write_left_alone(*sector));
         // A sector that is lost takes the ones of its declarations along,
         // and these the ones of theirs.
         let mut torn = BTreeSet::new();
-        let mut next = lost.clone();
+        let mut next = [lost.clone(), gone].concat();
         while !next.is_empty() {
             torn.extend(next.iter().flat_map(|sector| self.declared_on(*sector)));
             (next, same) = same
@@ -783,12 +798,8 @@ impl FileImage {
                 .partition(|sector| !self.declared_on(*sector).is_disjoint(&torn));
             lost.extend(&next);
         }
-        for sector in same {
-            assert_reachable!("disk: a failed writeback of the same bytes loses nothing");
-            self.commit_sector(sector);
-        }
         lost.sort_unstable();
-        lost
+        (same, lost)
     }
 
     /// The numbers of the declarations that key bytes of `sector`.
@@ -830,10 +841,15 @@ impl FileImage {
     /// stranded sector (a write since clears the mark) reads its durable
     /// bytes from here on, and the part of it past the durable end reads
     /// the fill pattern, as a never-written extent does. A sector a sync
-    /// will flush stays. Returns the sectors it dropped.
+    /// will flush stays. A sector whose durable bytes are the ones of its
+    /// write loses nothing, as in [`fail_writeback`](Self::fail_writeback):
+    /// it keeps the keys of the write. Returns the sectors it dropped.
     #[instrument(level = "trace", skip(self))]
     pub fn drop_cache(&mut self) -> Vec<u64> {
-        let dropped: Vec<u64> = self.stranded.iter_ones().collect();
+        let (same, dropped) = self.lost_of(self.stranded.iter_ones().collect(), Vec::new());
+        for sector in same {
+            self.land_stranded(sector);
+        }
         for &sector in &dropped {
             let shared = self.shared_bounds(sector);
             let visible = self.visible_bounds(sector);
@@ -858,6 +874,14 @@ impl FileImage {
             }
         }
         dropped
+    }
+
+    /// The device holds the bytes of the stranded `sector` after all: a sync
+    /// made the length durable, and the fill there is what the write put.
+    fn land_stranded(&mut self, sector: u64) {
+        assert_reachable!("disk: a stranded write of the same bytes loses nothing");
+        self.commit_sector(sector);
+        self.stranded.clear(as_index(sector));
     }
 
     /// Give one sector its durable marks again, when it reads its durable
@@ -1038,9 +1062,16 @@ impl FileImage {
 
     /// Land every dirty sector new, except a stranded one, whose writeback
     /// already failed: it keeps its durable bytes and their marks (but see
-    /// [`must_heal`](Self::must_heal)). Returns the sectors that landed new.
+    /// [`must_heal`](Self::must_heal)), and the keys of the write when those
+    /// bytes are the ones it put. Returns the sectors that landed new.
     fn keep_unstranded(&mut self, dirty: Vec<u64>, weight: &dyn Fn(u64) -> f64) -> Vec<u64> {
         let mut kept = Vec::new();
+        let stranded = dirty.iter().copied();
+        let stranded = stranded.filter(|sector| self.stranded.is_set(as_index(*sector)));
+        let (same, _) = self.lost_of(stranded.collect(), Vec::new());
+        for sector in same {
+            self.land_stranded(sector);
+        }
         for sector in dirty {
             if self.stranded.is_set(as_index(sector)) && !self.must_heal(sector, weight) {
                 self.roll_back_marks(sector, weight);
@@ -2234,6 +2265,52 @@ mod tests {
             assert_eq!(image.fail_writeback(revert, &always_eligible), vec![0, 1]);
             let durable: Vec<_> = image.durable_keys().runs().collect();
             assert_eq!(durable, keys(7), "revert {revert}");
+        }
+        // The same when the two halves fail one after the other.
+        seeded(1);
+        let mut image = image(2 * size);
+        let old = [(0..2 * size, key_of(7, 0))];
+        image.write(0, &[1; 2 * SECTOR_SIZE]);
+        image.rekey(0..2 * size, &old);
+        sync_now(&mut image, &config);
+        for (sector, byte) in [(1, 2), (0, 1)] {
+            let bytes = sector * size..(sector + 1) * size;
+            image.write(bytes.start, &[byte; SECTOR_SIZE]);
+            image.rekey(bytes.clone(), &[(bytes, key_of(8, 0))]);
+            assert_eq!(image.fail_writeback(false, &always_eligible), vec![sector]);
+        }
+        assert_eq!(image.durable_keys().runs().collect::<Vec<_>>(), old);
+    }
+
+    /// A zero-filled append that the writeback failed: once a sync made its
+    /// length durable, the device reads what the write put, so it keeps the
+    /// write's keys when the cache is dropped and in a clean crash.
+    #[test]
+    fn a_stranded_append_of_the_fill_keeps_its_keys() {
+        for drops in [true, false] {
+            seeded(1);
+            let size = SECTOR_SIZE as u64;
+            let mut image = image(size);
+            image.write(size, &[0; SECTOR_SIZE]);
+            image.rekey(size..2 * size, &[(size..2 * size, key_of(7, 0))]);
+            assert_eq!(image.fail_writeback(false, &always_eligible), vec![1]);
+            sync_now(&mut image, &StorageConfiguration::fast_local());
+            if drops {
+                assert_eq!(image.drop_cache(), Vec::<u64>::new());
+            } else {
+                assert!(
+                    image
+                        .crash("f", &clean_crash(), false, &always_eligible)
+                        .clean
+                );
+            }
+            let durable: Vec<_> = image.durable_keys().runs().collect();
+            assert_eq!(
+                durable,
+                vec![(size..2 * size, key_of(7, 0))],
+                "drops {drops}"
+            );
+            assert_eq!(image.keys().runs().collect::<Vec<_>>(), durable);
         }
     }
 
