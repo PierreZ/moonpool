@@ -10,6 +10,7 @@ use std::{
 use moonpool_core::{IoConstraints, OpenOptions};
 
 use super::OperationId;
+use super::records::directory_of;
 use crate::storage::{
     DiskCapacity, FaultFocus, FileCrashReport, FileImage, StorageConfiguration, StorageFaultRecord,
     WritebackErrorReporting,
@@ -377,9 +378,33 @@ pub(crate) struct LostEntry {
     /// Set for a directory with no file in it. The entry ends as soon as the
     /// machine names a store (`StorageState::names_stores`).
     pub(crate) empty: bool,
+    /// What the name was.
+    pub(crate) was: LostName,
+}
+
+/// What a name that a crash took was.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum LostName {
+    /// A file.
+    #[default]
+    File,
+    /// A directory that held no other directory: one store.
+    Directory,
+    /// A directory that held others: each may have been a store of its own.
+    Tree,
 }
 
 impl LostEntry {
+    /// Whether the entry at `path` stands for nothing but files of the store
+    /// in `directory`: a file there, or the directory itself.
+    pub(crate) fn is_of_store(&self, path: &str, directory: &str) -> bool {
+        match self.was {
+            LostName::File => directory_of(path) == directory,
+            LostName::Directory => path == directory,
+            LostName::Tree => false,
+        }
+    }
+
     /// Whether no key and no claim of the lost file named a shard.
     pub(crate) fn names_no_shard(&self) -> bool {
         self.owners.is_empty()

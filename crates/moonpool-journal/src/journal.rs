@@ -715,10 +715,12 @@ async fn delete_pairs<P: LocalStorageProvider>(
 /// The provider failed: call it again. It fails each time while a directory
 /// is in `dir`.
 pub async fn destroy<P: LocalStorageProvider>(provider: &P, dir: &str) -> std::io::Result<()> {
+    // Also for a directory that is not there: a crash can have taken it, with
+    // files in it that did not say yet whose they were.
+    moonpool_buggify::record::give_up(dir);
     if !provider.exists(dir).await? {
         return Ok(());
     }
-    moonpool_buggify::record::give_up(dir);
     let meta = format!("{dir}/{META_NAME}");
     if provider.exists(&meta).await? {
         provider.delete(&meta).await?;

@@ -7356,6 +7356,59 @@ mod tests {
         }
     }
 
+    /// The crash comes first: it takes the name of a file that says nothing
+    /// about its store, or the whole directory, and every copy on the machine
+    /// pays for it. Then the code gives the store up, so the loss costs `t`
+    /// nothing any more. A directory in there may be another store, and a file
+    /// in another directory is one: these still cost `t`. A file that named
+    /// `s` costs `s` as before. (Seeds 5901192322362000314 and
+    /// 7591153863178140672 of `sim-shards`.)
+    #[test]
+    fn a_give_up_ends_the_cost_of_a_name_lost_before_it() {
+        const FILE: &[TestFile] = &[("d/f", Said::Nothing)];
+        const NEW: &[TestFile] = &[("new/f", Said::Nothing)];
+        const NESTED: &[TestFile] = &[("new/f", Said::Nothing), ("new/x/f", Said::Nothing)];
+        /// The directories and the files of the store, the directory that
+        /// the code gives up, and the shards that pay in the end.
+        type Case = (
+            &'static [&'static str],
+            &'static [TestFile],
+            Option<&'static str>,
+            &'static [&'static str],
+        );
+        let cases: &[Case] = &[
+            (&[], FILE, Some("d"), &[]),
+            (&[], &[("d/f", Said::Nameless)], Some("d"), &[]),
+            (&[], FILE, None, &["t"]),
+            (&[], FILE, Some("e"), &["t"]),
+            (&["new"], NEW, Some("new"), &[]),
+            (&["new"], &[("new/f", Said::Nameless)], Some("new"), &[]),
+            (&["new"], NEW, None, &["t"]),
+            (&["new"], NEW, Some(""), &["t"]),
+            (&["new", "new/x"], NESTED, Some("new"), &["t"]),
+            (&[], &[("d/f", Said::Claim)], Some("d"), &["s"]),
+            (&[], &[("d/f", Said::Record(1))], Some("d"), &["s"]),
+        ];
+        for (number, (dirs, files, give_up, pays)) in cases.iter().enumerate() {
+            let (mut sim, book) = losing_names(1.0);
+            write_on_a(&mut sim, &[("e/meta", Said::OtherClaim)], true);
+            write_in_new(&mut sim, dirs, files);
+            crash_judged(&mut sim);
+            declare_on_a(&book, "t", None);
+            if let Some(directory) = *give_up {
+                owned(&mut sim, A, async move {
+                    moonpool_buggify::record::give_up(directory);
+                });
+            }
+            sim.refresh_shard_copies(None);
+            let costs = book.knows_damaged(ip(A), "t");
+            assert_eq!(costs, pays.contains(&"t"), "case {number}: `t`");
+            let world = sim.inner.read();
+            let lost = &world.storage.state.lost_entries;
+            assert_eq!(lost.is_empty(), pays.is_empty(), "case {number}: {lost:?}");
+        }
+    }
+
     /// A store at the root of the disk can be given up as any other.
     #[test]
     fn a_store_at_the_root_can_be_given_up() {
