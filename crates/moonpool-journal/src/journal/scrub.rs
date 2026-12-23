@@ -28,7 +28,9 @@ use crate::format::{
     BLOCK, BLOCK_U64, FileHeader, Id, Kind, RECORDS_PER_BLOCK, align_up, key_area_len, slot_blocks,
     usize_of,
 };
-use crate::io::{block_buf, blocks_held, read_bytes, read_from_device, write_blocks_durable};
+use crate::io::{
+    block_buf, blocks_held, read_bytes, read_decoded, read_from_device, write_blocks_durable,
+};
 use crate::key::Key;
 use crate::pair::{self, DATA_COPY, HINT_COPY};
 use crate::recover::{
@@ -85,9 +87,10 @@ pub struct Scrub<K = u64> {
     /// until a merge removes their pair. A damaged padding counts here too
     /// when it follows an entry, or when only a dead record owns it.
     pub stale: u32,
-    /// Paddings of hint blocks (the zeros after a batch's last hint record)
-    /// that did not read as zeros and were written again. The padding after
-    /// an entry is never written again: see [`stale`](Self::stale).
+    /// Paddings of hint and key area blocks (the zeros after a batch's last
+    /// hint record, and after its last long key) that did not read as zeros
+    /// and were written again. The padding after an entry is never written
+    /// again: see [`stale`](Self::stale).
     pub padding_repaired: u32,
     /// This call ended a pass over every batch of every pair. The next call
     /// starts a new pass, with the metainfo and the file headers.
@@ -452,11 +455,12 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// open cannot rebuild. A hint block names the writes of its records; a
     /// key area block names the writes whose keys touch it.
     ///
-    /// A hint block whose padding (the zeros after its last record) does not
-    /// read as zeros is written again too: nothing reads the padding, so
-    /// nothing else would ever repair it, and the simulator counts it to
-    /// the last record of the batch. When that record is no longer the
-    /// copy of its key, the pair holds stale damage instead.
+    /// A block whose padding (the zeros after its last record, or after the
+    /// last long key) does not read as zeros is written again too: nothing
+    /// reads the padding, so nothing else would ever repair it, and the
+    /// simulator counts it to the last record of the batch, or to its last
+    /// long key. When that record is no longer the copy of its key, the pair
+    /// holds stale damage instead.
     async fn repair_hints(
         &mut self,
         (number, hint_off, region): (u64, u64, u64),
@@ -493,11 +497,20 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                     .collect()
             };
             let from = usize_of(first - hint_off);
-            // Only the padding can differ here once no record is damaged.
-            let padding_bad = in_slots
-                && read
-                    .bytes_at(span.clone())
-                    .is_some_and(|held| held != &bytes[from..from + BLOCK]);
+            // Only the padding can differ here once no record and no key is
+            // damaged. The keys fill every block of the key area but the
+            // last one, which the window over the hint records does not hold.
+            let block_bytes = &bytes[from..from + BLOCK];
+            let padding_bad = if in_slots {
+                read.bytes_at(span.clone())
+                    .is_some_and(|held| held != block_bytes)
+            } else if span.end == hint_off + region {
+                let held = read_bytes(&self.pairs[&number].hint, first, BLOCK).await?;
+                out.bytes_read += BLOCK_U64;
+                held.unreadable().is_empty() && *held != *block_bytes
+            } else {
+                false
+            };
             let damaged = named.iter().any(|(_, damaged)| *damaged);
             if !damaged && !padding_bad {
                 continue;
@@ -514,7 +527,14 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 }
                 continue;
             }
-            if !damaged && !writes.last().is_some_and(|last| self.is_live(number, last)) {
+            // The last record owns the padding of the hint block, and the
+            // last long key the one of the key area.
+            let owner = if in_slots {
+                writes.last()
+            } else {
+                writes.iter().rfind(|write| write.key_at.is_some())
+            };
+            if !damaged && !owner.is_some_and(|owner| self.is_live(number, owner)) {
                 // Only a dead record owns this padding: a merge removes it.
                 self.note_stale(number, out);
                 continue;
@@ -526,8 +546,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             }
             self.declare_rewrite(number, writes, hint_off, Some(&span));
             let mut buf = block_buf(BLOCK);
-            buf.as_mut_slice()
-                .copy_from_slice(&bytes[from..from + BLOCK]);
+            buf.as_mut_slice().copy_from_slice(block_bytes);
             self.poisoned = true;
             write_blocks_durable(&self.pairs[&number].hint, first / BLOCK_U64, buf).await?;
             self.poisoned = false;
@@ -577,7 +596,7 @@ async fn check_entries<F: LocalStorageFile>(
         padding_clean: true,
     };
     for range in plan(&wants) {
-        let run = read_run(data, data_len, &wants[range.clone()]).await?;
+        let run = read_run(data, data_len, &wants[range.clone()], tag).await?;
         for index in range {
             let want = &wants[index];
             entries.intact.push(run.checked(want, tag).is_some());
@@ -585,7 +604,12 @@ async fn check_entries<F: LocalStorageFile>(
             let stop = wants
                 .get(index + 1)
                 .map_or_else(|| align_up(end, BLOCK_U64), |next| next.offset);
-            entries.padding_clean &= run.padding_is_clean(want, stop);
+            if !run.padding_is_clean(want, stop) {
+                // One read can come back wrong over a disk that is whole.
+                let len = usize_of(stop.min(data_len).saturating_sub(want.end()));
+                let again = read_bytes(data, want.end(), len).await?;
+                entries.padding_clean &= again.iter().all(|byte| *byte == 0);
+            }
         }
     }
     Ok(entries)
@@ -599,8 +623,8 @@ async fn header_copy<F: LocalStorageFile>(
     if file.size_in_blocks().await? == 0 {
         return Ok(None);
     }
-    let block = read_bytes(file, 0, BLOCK).await?;
-    Ok(FileHeader::decode(&block, copy))
+    let decode = |block: &[u8]| FileHeader::decode(block, copy);
+    Ok(read_decoded(file, 0, BLOCK, decode).await?.1)
 }
 
 /// An open error met while walking: the I/O kind stays I/O; anything else

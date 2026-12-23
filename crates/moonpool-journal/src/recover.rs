@@ -32,7 +32,7 @@ use crate::format::{
     BLOCK_U64, ENTRY_HEADER, EntryHeader, Hint, Ident, RECORD_SIZE, RECORD_U64, RECORDS_PER_BLOCK,
     Slot, align_up, crc, key_area_len, slot_blocks, stamp_is_later, u64_of, usize_of,
 };
-use crate::io::{blocks_held, read_bytes};
+use crate::io::{blocks_held, read_bytes, read_decoded};
 use crate::runs::{Want, plan, read_run};
 
 /// Where the file before a pair ends, from the pair's header.
@@ -278,8 +278,28 @@ impl Hints {
     }
 }
 
-/// Read the entry at `offset`, whole, if the file holds it.
+/// Read the entry at `offset`, whole, if the file holds it. An entry that is
+/// not intact is read once more, as [`read_decoded`](crate::io::read_decoded)
+/// does.
 pub(crate) async fn read_entry<F: LocalStorageFile>(
+    data: &BlockFile<F>,
+    data_len: u64,
+    offset: u64,
+    tag: u32,
+) -> std::io::Result<EntryRead> {
+    let first = read_entry_once(data, data_len, offset, tag).await?;
+    if matches!(first, EntryRead::Intact(..)) {
+        return Ok(first);
+    }
+    let again = read_entry_once(data, data_len, offset, tag).await?;
+    Ok(match again {
+        EntryRead::Damaged => first,
+        better => better,
+    })
+}
+
+/// One read of the entry at `offset`.
+async fn read_entry_once<F: LocalStorageFile>(
     data: &BlockFile<F>,
     data_len: u64,
     offset: u64,
@@ -405,11 +425,10 @@ async fn key_from_area<F: LocalStorageFile>(
         Held::Bytes(bytes) => bytes.to_vec(),
         Held::Unreadable => return Ok(None),
         Held::Outside => {
-            let read = read_bytes(hint, range.start, usize_of(range.end - range.start)).await?;
-            if !read.unreadable().is_empty() {
-                return Ok(None);
-            }
-            read.to_vec()
+            let len = usize_of(range.end - range.start);
+            let decode = |key: &[u8]| (crc(key) == key_crc).then(|| key.to_vec());
+            let (read, key) = read_decoded(hint, range.start, len, decode).await?;
+            return Ok(key.filter(|_| read.unreadable().is_empty()));
         }
     };
     Ok((crc(&key) == key_crc).then_some(key))
@@ -674,7 +693,7 @@ async fn check_tail<F: LocalStorageFile>(
 ) -> Result<(), OpenError> {
     let wants: Vec<Want> = writes.iter().map(Resolved::want).collect();
     for range in plan(&wants) {
-        let run = read_run(data, data_len, &wants[range.clone()]).await?;
+        let run = read_run(data, data_len, &wants[range.clone()], context.tag).await?;
         for (write, want) in writes[range.clone()].iter_mut().zip(&wants[range]) {
             match run.checked(want, context.tag) {
                 Some(entry) => check_stamp(&entry.header, context)?,

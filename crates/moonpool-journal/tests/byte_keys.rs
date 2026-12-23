@@ -449,6 +449,35 @@ fn a_scrub_repairs_both_the_hint_and_the_key_area_of_a_long_key() {
     });
 }
 
+/// The zeros after the last long key of a batch rot: a scrub writes the
+/// block again, as it does for the zeros after the last hint record.
+#[test]
+fn a_scrub_repairs_the_padding_of_the_key_area() {
+    runtime().block_on(async {
+        let mut sim = sim(12);
+        let long = key(b'q', 100);
+        let mut journal = create(&mut sim).await;
+        // A short key last: the last long key owns the padding.
+        journal = put(&mut sim, journal, &[long.clone(), b"s".to_vec()], 1).await;
+        journal = put(&mut sim, journal, &[b"t".to_vec()], 1).await;
+        let layout = journal.layout(long.clone()).expect("live");
+        let area = layout.key.expect("long");
+        flip(&mut sim, area.path.clone(), area.bytes.end + 1000).await;
+        let journal = run(&mut sim, move |_| async move {
+            let mut journal = journal;
+            for expected in [1, 0] {
+                let scrub = journal.scrub(u64::MAX).await.expect("scrub");
+                assert!(scrub.pass_done, "{scrub:?}");
+                assert_eq!(scrub.padding_repaired, expected, "{scrub:?}");
+                assert_eq!((scrub.stale, scrub.hints_repaired), (0, 0), "{scrub:?}");
+            }
+            journal
+        })
+        .await;
+        check(&mut sim, journal, &[long], 1).await;
+    });
+}
+
 #[test]
 fn a_long_key_lost_in_both_copies_refuses_to_open() {
     runtime().block_on(async {

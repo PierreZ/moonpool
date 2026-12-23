@@ -124,6 +124,11 @@ pair missing from the middle is found. Every batch starts on a fresh 4 KiB
 block in both files, so a commit never writes a sector that holds
 acknowledged data. Every CRC is seeded with the journal's id.
 
+One failed checksum is not a verdict yet. A device can serve one read wrong
+(from another place, or damaged on the way) while the disk is whole, so a
+copy that does not check out is read once more, and only a second failure
+counts as damage.
+
 Floor raises and merges give the space back: once no live key points
 into the oldest pairs, a commit that writes the metainfo deletes them. A
 pair goes only after every older pair, which is bitcask's rule for
@@ -187,7 +192,7 @@ deletes when the new pair does not fit. One rule makes this enough: a pair
 takes a batch only while the reserve is there. So an open that finds no
 reserve finds a last pair with no batch in it, and goes on with that pair.
 A damaged header copy anywhere does not change this: its twin serves, and the
-open rewrites the damaged copy of the pair it goes on with.
+open writes every damaged copy again, except on a full disk.
 An open may also have to write back the hints of a batch that a crash cut
 after its entries. Those hints need no room either, because a commit puts
 their blocks on the disk before the entries.
@@ -364,12 +369,13 @@ Bitcask has no scrub; each structure here has a twin, and the scrub uses it:
   rewrite loses nothing an open cannot rebuild (`Scrub::hints_repaired`;
   otherwise `Scrub::hints_unrepaired`). A block of a key area is rewritten
   the same way, from the keys in the entries it holds.
-- the **padding of a batch**, the rest of its last hint block and of its
-  last data block, and the few zeros between two entries that align the
-  second to 8 bytes, is read by nothing else. When the padding of the hint
-  block does not read as the zeros a commit wrote, the scrub writes the block
-  again (`Scrub::padding_repaired`), when every entry the block names is
-  intact and the batch's last write is a live put. It never writes a **data
+- the **padding of a batch**, the rest of its last hint block, of its last
+  key area block and of its last data block, and the few zeros between two
+  entries that align the second to 8 bytes, is read by nothing else. When
+  the padding of a hint or key area block does not read as the zeros a commit
+  wrote, the scrub writes the block again (`Scrub::padding_repaired`), when
+  every entry the block names is intact and the write that owns the padding
+  (the batch's last one, or the last one with a long key) is a live put. It never writes a **data
   block** again: the block holds entries, an entry has no second copy on this
   node, and a power loss that tears the write would lose it. Damage in the
   padding of an entry is stale (next point), and a merge copies the entries out.
