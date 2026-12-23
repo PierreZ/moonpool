@@ -135,6 +135,12 @@ pub(crate) struct RecordView {
     /// location: nothing of it reads, also for a store that reads around
     /// a damaged twin (see `shard!(.., repairs = false)`).
     pub(crate) unreadable: BTreeSet<Arc<str>>,
+    /// A record that says no shard, in a directory that no shard claims,
+    /// does not read. The code writes the first record of a store before it
+    /// claims the store, so the record may belong to any copy on the
+    /// machine: it costs every shard there, also one whose code repairs no
+    /// damage.
+    pub(crate) unowned: bool,
 }
 
 impl RecordView {
@@ -984,6 +990,7 @@ impl RecordBook {
                     .into_iter()
                     .chain(claimed_in(declaration, fault))
                     .collect();
+                view.unowned |= lost.is_empty();
                 view.whole.extend(lost.iter().cloned());
                 view.ruined.extend(lost);
             }
@@ -1017,7 +1024,9 @@ impl RecordBook {
         }
         for ((_, _, id), (number, damaged, spent)) in copies {
             if damaged && let Some(declaration) = self.declarations.get(&number) {
-                for owner in owners(declaration, fault) {
+                let owners = owners(declaration, fault);
+                view.unowned |= spent && owners.is_empty();
+                for owner in owners {
                     if spent {
                         view.unreadable.insert(Arc::clone(&owner));
                     }
@@ -1433,6 +1442,7 @@ impl RecordView {
         self.ruined.extend(other.ruined.iter().cloned());
         self.unreadable.extend(other.unreadable.iter().cloned());
         self.machine |= other.machine;
+        self.unowned |= other.unowned;
         self
     }
 
@@ -1471,6 +1481,7 @@ impl RecordView {
             ruined,
             machine,
             unreadable,
+            unowned: self.unowned && !base.unowned,
         }
     }
 }

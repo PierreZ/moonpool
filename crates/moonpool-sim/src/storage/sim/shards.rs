@@ -1375,6 +1375,8 @@ fn declarations_on(
 /// is damaged in every location: the store reads around a damaged twin and
 /// around bytes no record names, and serves; it refuses at its next load
 /// when a record has nothing left to read. Its other damage costs nothing.
+/// A record that does not read and that no shard owns yet
+/// ([`RecordView::unowned`]) costs each of them its copy.
 /// `repairs` answers whether the code of a shard repairs damage.
 fn costs(
     view: &RecordView,
@@ -1387,12 +1389,12 @@ fn costs(
         .iter()
         .filter(|shard| {
             if repairs(shard) {
-                view.machine || named(&view.whole, shard)
+                view.machine || view.unowned || named(&view.whole, shard)
             } else {
                 // A store that repairs nothing reads around bytes that hold
                 // no record and around a damaged twin, and refuses its copy
                 // once a record does not read.
-                named(&view.ruined, shard) || named(&view.unreadable, shard)
+                view.unowned || named(&view.ruined, shard) || named(&view.unreadable, shard)
             }
         })
         .cloned()
@@ -1411,7 +1413,7 @@ fn costs(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeSet, net::IpAddr, time::Duration};
+    use std::{collections::BTreeSet, net::IpAddr, ops::Range, time::Duration};
 
     use moonpool_buggify::shard::{Declaration, Keep, Replica, replicas};
     use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
@@ -2742,6 +2744,57 @@ mod tests {
             .expect("corrupt");
         sim.refresh_shard_copies(None);
         assert!(book.knows_damaged(ip(A), "s"), "both twins are gone");
+    }
+
+    /// A store writes its first record before it claims its shards (a
+    /// journal's metainfo, under a temporary name). A fault that leaves
+    /// nothing of that record costs each copy on the machine, also of a
+    /// store that repairs nothing: it is refused once the shard has no copy
+    /// to lose. One bad twin costs such a store nothing.
+    #[test]
+    fn a_first_record_that_no_shard_claims_yet_costs_every_copy_on_the_machine() {
+        let (mut sim, book) = world();
+        book.declare(
+            Some(ip(A)),
+            Duration::ZERO,
+            Declaration {
+                name: "s".to_string(),
+                keep: None,
+                sets: Some(vec![replicas([A, B, C])]),
+                epoch: None,
+                site: "test",
+                repairs: Some(false),
+            },
+        );
+        let write_lost = |twins: &[Range<u64>]| Hypothesis {
+            damage: twins
+                .iter()
+                .map(|bytes| ("d/meta.tmp".to_string(), bytes.clone()))
+                .collect(),
+            ..Hypothesis::default()
+        };
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            provider.create_dir_all("d").await.expect("mkdir");
+            let meta = provider
+                .open("d/meta.tmp", OpenOptions::create_write())
+                .await
+                .expect("open");
+            moonpool_buggify::record!("", 9, [("d/meta.tmp", 0..512), ("d/meta.tmp", 1024..1536)]);
+            meta.write_at(0, &[7; 1536]).await.expect("write");
+        });
+        let allowed = |sim: &SimWorld, twins: &[Range<u64>]| {
+            let world = sim.inner.read();
+            world
+                .storage
+                .state
+                .fault_allowed(ip(A), &write_lost(twins), true)
+        };
+        let both = [0..512, 1024..1536];
+        assert!(allowed(&sim, &both), "B and C hold their copies");
+        assert!(sim.admit_fault(&Fault::Wipe(ip(B))).is_ok());
+        assert!(!allowed(&sim, &both), "A's copy is one the rule needs");
+        assert!(allowed(&sim, &both[..1]), "the twin reads");
     }
 
     /// `s` on `machines`. On A: a store with one record of `s` and no shard
