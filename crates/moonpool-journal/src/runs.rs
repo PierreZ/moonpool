@@ -121,11 +121,21 @@ impl Run {
             && crc(payload) == header.payload_crc)
             .then_some(Checked { header, payload })
     }
+
+    /// Whether the padding after the payload of `want`, up to `stop` (the
+    /// next entry, or the end of the block), reads as the zeros that the
+    /// commit wrote. Bytes past the run read as zeros too.
+    pub(crate) fn padding_is_clean(&self, want: &Want, stop: u64) -> bool {
+        let at = |offset: u64| usize_of(offset.saturating_sub(self.start)).min(self.bytes.len());
+        let padding = &self.bytes[at(want.end())..at(stop)];
+        padding.iter().all(|byte| *byte == 0)
+    }
 }
 
 /// Read the run that covers `wants` (in offset order, not empty) from a data
-/// file of `data_len` bytes. What lies past `data_len` is not read: an entry
-/// that ends there is damaged, as a read of it alone would find.
+/// file of `data_len` bytes, to the end of its last block. What lies past
+/// `data_len` is not read: an entry that ends there is damaged, as a read of it
+/// alone would find.
 pub(crate) async fn read_run<F: LocalStorageFile>(
     data: &BlockFile<F>,
     data_len: u64,
@@ -136,7 +146,7 @@ pub(crate) async fn read_run<F: LocalStorageFile>(
         .iter()
         .map(Want::end)
         .max()
-        .unwrap_or(start)
+        .map_or(start, |end| align_up(end, BLOCK_U64))
         .min(data_len);
     let len = usize_of(end.saturating_sub(start));
     Ok(Run::new(start, read_bytes(data, start, len).await?))

@@ -83,13 +83,11 @@ pub struct Scrub<K = u64> {
     /// and nothing can repair them, but the open still reads their batch.
     /// The journal then [holds stale damage](Journal::holds_stale_damage)
     /// until a merge removes their pair. A damaged padding counts here too
-    /// when it follows a batch's last entry, or when only a dead record owns
-    /// it.
+    /// when it follows an entry, or when only a dead record owns it.
     pub stale: u32,
     /// Paddings of hint blocks (the zeros after a batch's last hint record)
     /// that did not read as zeros and were written again. The padding after
-    /// a batch's last entry is never written again: see
-    /// [`stale`](Self::stale).
+    /// an entry is never written again: see [`stale`](Self::stale).
     pub padding_repaired: u32,
     /// This call ended a pass over every batch of every pair. The next call
     /// starts a new pass, with the metainfo and the file headers.
@@ -347,7 +345,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         // Every hint record, every key and every entry read whole: the open
         // reads only those it must.
         let slot_bad = bad_slots(&hints, &writes, batch, count);
-        let entry_intact = entries_intact(&pair.data, data_len, &writes, self.tag).await?;
+        let entries = check_entries(&pair.data, data_len, &writes, self.tag).await?;
         out.bytes_read += writes
             .iter()
             .map(|write| write.ident.footprint())
@@ -368,15 +366,14 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             self.repair_hints(
                 (number, hint_off, region),
                 (&writes, &hints),
-                (&slot_bad, &entry_intact),
+                (&slot_bad, &entries.intact),
                 out,
             )
             .await?;
-            self.check_data_padding(number, offset, (&writes, &entry_intact), out)
-                .await?;
+            self.check_data_padding(number, (&writes, &entries), out);
         }
 
-        self.mark_corrupt(number, &writes, &entry_intact, out);
+        self.mark_corrupt(number, &writes, &entries.intact, out);
         Ok(Cursor {
             pair: number,
             batch: batch + 1,
@@ -385,45 +382,29 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         })
     }
 
-    /// Check the padding of a batch's last data block (the zeros after its
-    /// last entry, up to `entries_end` aligned up): nothing else reads it,
-    /// and the simulator counts it to the batch's last record. The block
-    /// always holds entry bytes too, and an entry has no twin here: a power
-    /// loss that tears a rewrite of the block would lose a durable entry.
-    /// So the block is never written again: damage there is stale, and a
-    /// merge copies the entries out. While a live entry in the block is
-    /// damaged, the caller writes that entry again first, because a merge
-    /// cannot remove the pair before.
-    async fn check_data_padding(
+    /// Note the damage in the paddings of a batch's entries: the zeros that
+    /// align the next entry, and those after the last entry, up to the end
+    /// of its block. No read of an entry checks them, and the simulator
+    /// counts them to the record they follow. Their blocks hold entry bytes
+    /// too, and an entry has no twin here: a power loss that tears a
+    /// rewrite of the block would lose a durable entry. So the block is
+    /// never written again: damage there is stale, and a merge copies the
+    /// entries out. While a live entry of the batch is damaged, the caller
+    /// writes that entry again first, because a merge cannot remove the
+    /// pair before: a later pass notes the paddings.
+    fn check_data_padding(
         &mut self,
         number: u64,
-        entries_end: u64,
-        (writes, entry_intact): (&[Resolved], &[bool]),
+        (writes, entries): (&[Resolved], &Entries),
         out: &mut Scrub<K>,
-    ) -> std::io::Result<()> {
-        let pad_end = align_up(entries_end, BLOCK_U64);
-        if pad_end == entries_end {
-            return Ok(());
-        }
-        let first = pad_end - BLOCK_U64;
-        let block = read_bytes(&self.pairs[&number].data, first, BLOCK).await?;
-        // An unreadable block holds an entry too: the entry check reports it.
-        if !block.unreadable().is_empty()
-            || block[usize_of(entries_end - first)..]
-                .iter()
-                .all(|byte| *byte == 0)
-        {
-            return Ok(());
-        }
-        let damaged_live = writes.iter().zip(entry_intact).any(|(write, intact)| {
-            !*intact
-                && write.offset + write.ident.footprint() > first
-                && self.is_live(number, write)
-        });
-        if !damaged_live {
+    ) {
+        let damaged_live = writes
+            .iter()
+            .zip(&entries.intact)
+            .any(|(write, intact)| !*intact && self.is_live(number, write));
+        if !entries.padding_clean && !damaged_live {
             self.note_stale(number, out);
         }
-        Ok(())
     }
 
     /// Pair `number` holds damage that only a merge removes.
@@ -575,25 +556,39 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     }
 }
 
-/// Whether each write's entry reads back whole and matches its identity,
-/// read in runs ([`runs`](crate::runs)).
-async fn entries_intact<F: LocalStorageFile>(
+/// What a read of every entry of a batch showed.
+struct Entries {
+    /// Whether each entry checks out.
+    intact: Vec<bool>,
+    /// Whether every padding after an entry reads as zeros.
+    padding_clean: bool,
+}
+
+/// Read every entry of a batch whole, with the padding after it.
+async fn check_entries<F: LocalStorageFile>(
     data: &BlockFile<F>,
     data_len: u64,
     writes: &[Resolved],
     tag: u32,
-) -> std::io::Result<Vec<bool>> {
+) -> std::io::Result<Entries> {
     let wants: Vec<Want> = writes.iter().map(Resolved::want).collect();
-    let mut intact = Vec::with_capacity(writes.len());
+    let mut entries = Entries {
+        intact: Vec::with_capacity(writes.len()),
+        padding_clean: true,
+    };
     for range in plan(&wants) {
         let run = read_run(data, data_len, &wants[range.clone()]).await?;
-        intact.extend(
-            wants[range]
-                .iter()
-                .map(|want| run.checked(want, tag).is_some()),
-        );
+        for index in range {
+            let want = &wants[index];
+            entries.intact.push(run.checked(want, tag).is_some());
+            let end = want.offset + want.ident.footprint();
+            let stop = wants
+                .get(index + 1)
+                .map_or_else(|| align_up(end, BLOCK_U64), |next| next.offset);
+            entries.padding_clean &= run.padding_is_clean(want, stop);
+        }
     }
-    Ok(intact)
+    Ok(entries)
 }
 
 /// The header copy `copy` holds, if it checks out.
