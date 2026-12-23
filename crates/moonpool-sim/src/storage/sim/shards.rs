@@ -4309,6 +4309,67 @@ mod tests {
         }
     }
 
+    /// A fault damaged a file of a store. The code writes the file again with
+    /// no sync, so the disk still holds the old damage, and it takes the store
+    /// away. The disk then corrupts none, one or both sectors of the next
+    /// write, that brings a record in the first one. Only damage of this
+    /// write strikes the file: the old damage below the second sector, or
+    /// past the end of the write in it, is no loss of the whole copy.
+    #[test]
+    fn a_corrupt_write_strikes_only_the_sectors_it_damaged() {
+        for (len, old) in [(1024, 512..1024), (600, 600..1024)] {
+            let mut hits = BTreeSet::new();
+            for seed in 1..=32 {
+                let (mut sim, _book) = world();
+                crate::sim::rng::set_sim_seed(seed);
+                for machine in [A, B, C] {
+                    write_record(&mut sim, machine, "d/f", Some(1), true);
+                }
+                write_on(&mut sim, A, &[("e/store", Said::Record(1))], true);
+                write_two_sectors(&mut sim, None, 1024, true);
+                sim.corrupt_process_file_bytes(ip(A), "e/f", old.clone())
+                    .expect("corrupt");
+                write_two_sectors(&mut sim, None, len, false);
+                let provider = sim.storage_provider(ip(A));
+                owned(&mut sim, A, async move {
+                    provider.delete("e/store").await.expect("delete");
+                    provider.sync_dir("e").await.expect("sync dir");
+                });
+                sim.set_storage_config(StorageConfiguration {
+                    write_corruption_probability: 0.5,
+                    ..StorageConfiguration::fast_local()
+                });
+                write_two_sectors(&mut sim, Some(1), len, false);
+                let inner = sim.inner.read();
+                let state = &inner.storage.state;
+                let file = &state.files[&state.path_to_file[&(ip(A), "e/f".to_string())]];
+                let hit = [0, 1].map(|sector| file.image.is_corrupt(sector));
+                assert_eq!(state.is_struck(ip(A)), hit[1], "{len} bytes: {hit:?}");
+                hits.insert(hit);
+            }
+            assert_eq!(hits.len(), 4, "each way to hit two sectors: {hits:?}");
+        }
+    }
+
+    /// The code of A writes `len` bytes in two sectors of `e/f`, the first one
+    /// with a record of `s` when `record` names one, and syncs them and the
+    /// name when `synced`.
+    fn write_two_sectors(sim: &mut SimWorld, record: Option<u64>, len: usize, synced: bool) {
+        let provider = sim.storage_provider(ip(A));
+        owned(sim, A, async move {
+            let options = OpenOptions::read_write().create(true);
+            let file = provider.open("e/f", options).await.expect("open");
+            if let Some(id) = record {
+                moonpool_buggify::record!("s", id, [("e/f", 0..512)]);
+            }
+            file.write_at(0, &vec![7; len]).await.expect("write");
+            if synced {
+                file.sync_all().await.expect("sync");
+                provider.sync_dir("e").await.expect("sync dir");
+            }
+        });
+    }
+
     /// Damage that was free because no shard was on the machine stays free
     /// once a shard names it, beside a file claimed for a family and in no
     /// store.
