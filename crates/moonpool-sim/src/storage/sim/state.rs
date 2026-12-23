@@ -54,14 +54,39 @@ pub(crate) struct FileState {
     /// (`record::give_up`). It ends when the code declares a record in the
     /// file, claims it, or opens it with no damage in it.
     pub(crate) given_up: bool,
+    /// The sectors that a fault damaged while the file was in no store (the
+    /// manifest of a machine). Such a fault costs every shard on the
+    /// machine its copy, also one whose code repairs no damage, until the
+    /// code writes the sectors again and syncs them. Only the fault that
+    /// lands sets it, so nothing that the code or a crash does later makes
+    /// old damage cost more.
+    pub(crate) struck: BTreeSet<u64>,
 }
 
 impl FileState {
+    /// Whether a sector struck in no store is still damaged, in the cache or
+    /// on the disk, or is still missing on the disk after a failed writeback.
+    pub(crate) fn is_struck(&self) -> bool {
+        self.struck
+            .iter()
+            .any(|sector| still_struck(&self.image, *sector))
+    }
+
+    /// Forget the struck sectors that the code repaired.
+    pub(crate) fn forget_repaired_strikes(&mut self) {
+        let image = &self.image;
+        self.struck.retain(|sector| still_struck(image, *sector));
+    }
+
     /// The code opened the file: it is in use again, so new damage in it has
     /// a price. Damage that is there already was free, and stays free.
     pub(crate) fn end_give_up_when_opened(&mut self) {
         self.given_up &= !self.image.damaged_sectors().is_empty();
     }
+}
+
+fn still_struck(image: &FileImage, sector: u64) -> bool {
+    image.damage_marked(sector) || image.is_stranded(sector)
 }
 
 /// Writeback errors of one file, counted like the kernel's `errseq_t`.

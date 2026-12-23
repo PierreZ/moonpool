@@ -27,8 +27,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::engine::parent_directory;
-use super::records::{Hypothesis, RecordView, Rekey, directory_of};
-use super::state::{FileId, HandleId, LostEntry, Name, StorageState, Unsaid, Wait};
+use super::records::{Hypothesis, RecordView, Rekey, directory_of, gaps_in, subtract};
+use super::state::{FileId, FileState, HandleId, LostEntry, Name, StorageState, Unsaid, Wait};
 use crate::engine::{Aim, Fault, Quorum, Refusal};
 use crate::runner::shard::CopyMarks;
 use crate::storage::faults::normalize_path;
@@ -190,6 +190,140 @@ impl StorageState {
         self.given_up
             .get(&ip)
             .is_some_and(|directories| directories.contains(directory_of(&normalize_path(path))))
+    }
+
+    /// Whether the directory of `path` on `ip` is a store: it holds a record
+    /// of a shard or a claim, or lost one in a crash. A claim for a family
+    /// counts also while the machine is in no shard of it. The file at `path`
+    /// counts with `keys`.
+    fn is_in_store(&self, ip: IpAddr, path: &str, keys: Keys) -> bool {
+        let path = normalize_path(path);
+        let directory = directory_of(&path);
+        let named = |entry: &LostEntry| {
+            !entry.owners.is_empty()
+                || !entry.families.is_empty()
+                || entry.shards.iter().any(|shard| !shard.is_empty())
+        };
+        let here = |name: &Name| name.0 == ip && directory_of(&name.1) == directory;
+        self.path_to_file
+            .range((ip, String::new())..)
+            .take_while(|(name, _)| name.0 == ip)
+            .filter(|(name, _)| here(name))
+            .any(|((_, other), file_id)| {
+                let keys = if *other == path { keys } else { Keys::Now };
+                self.claims_of(ip, other)
+                    .iter()
+                    .any(|claims| !claims.is_empty())
+                    || self.files.get(file_id).is_some_and(|file| {
+                        keys_with(file, other, keys)
+                            .iter()
+                            .any(|(_, key)| self.records.names_shard(*key))
+                    })
+            })
+            || self
+                .lost_entries
+                .iter()
+                // A lost directory is a store of its own.
+                .filter(|(_, entry)| entry.directory.is_none())
+                .any(|(name, entry)| here(name) && named(entry))
+    }
+
+    /// The sectors of `ranges` that a fault strikes in a file of no store:
+    /// they hold bytes with no key, in a directory that is no store, when the
+    /// file has `keys`. None on a machine that no shard names: a fault there
+    /// is free, and stays free.
+    ///
+    /// The price of a fault and the mark that it leaves
+    /// ([`note_strike`](Self::note_strike)) both come from this answer, read
+    /// before the fault changes the disk.
+    pub(super) fn struck_by(
+        &self,
+        ip: IpAddr,
+        path: &str,
+        ranges: &[Range<u64>],
+        keys: Keys,
+    ) -> BTreeSet<u64> {
+        let path = &normalize_path(path);
+        let Some(file) = self
+            .path_to_file
+            .get(&(ip, path.clone()))
+            .and_then(|file_id| self.files.get(file_id))
+            .filter(|file| !file.given_up)
+        else {
+            return BTreeSet::new();
+        };
+        if self.machine_shards(ip).is_empty() || self.is_in_store(ip, path, keys) {
+            return BTreeSet::new();
+        }
+        let size = crate::storage::SECTOR_SIZE as u64;
+        let keyed = keys_with(file, path, keys);
+        ranges
+            .iter()
+            .flat_map(|bytes| gaps_in(&keyed, bytes.clone()).collect::<Vec<_>>())
+            .flat_map(|gap| gap.start / size..gap.end.div_ceil(size))
+            .collect()
+    }
+
+    /// Whether `fault` strikes a file of no store: the keys are those that
+    /// the fault leaves.
+    fn strikes(&self, ip: IpAddr, fault: &Hypothesis) -> bool {
+        let keys = match &fault.rekey {
+            Some(rekey) => Keys::Written(rekey),
+            None if fault.durable => Keys::Synced,
+            None => Keys::Now,
+        };
+        fault.damage.iter().any(|(path, bytes)| {
+            let bytes = std::slice::from_ref(bytes);
+            !self.struck_by(ip, path, bytes, keys).is_empty()
+        })
+    }
+
+    /// The sectors that a fault that lands now strikes
+    /// ([`struck_by`](Self::struck_by)). What it damages is new, so the
+    /// strikes that the code repaired since are forgotten first.
+    pub(super) fn strike(
+        &mut self,
+        ip: IpAddr,
+        path: &str,
+        ranges: &[Range<u64>],
+        keys: Keys,
+    ) -> BTreeSet<u64> {
+        if let Some(file_id) = self.path_to_file.get(&(ip, normalize_path(path))).copied() {
+            self.forget_repaired_strikes(file_id);
+        }
+        self.struck_by(ip, path, ranges, keys)
+    }
+
+    /// The fault landed: mark the sectors it struck that are damaged now
+    /// ([`FileState::struck`]).
+    pub(super) fn note_strike(&mut self, file_id: FileId, sectors: BTreeSet<u64>) {
+        if let Some(file) = self.files.get_mut(&file_id) {
+            file.struck.extend(sectors);
+        }
+        self.forget_repaired_strikes(file_id);
+    }
+
+    /// Forget the struck sectors of a file that hold no damage any more:
+    /// what damages them next is another fault. Each fault and each crash
+    /// does it before it damages the file.
+    pub(super) fn forget_repaired_strikes(&mut self, file_id: FileId) {
+        if let Some(file) = self.files.get_mut(&file_id) {
+            file.forget_repaired_strikes();
+        }
+    }
+
+    /// Whether a file of no store on `ip` is still damaged by a fault, or
+    /// would be once a crash brings its name back.
+    pub(super) fn is_struck(&self, ip: IpAddr) -> bool {
+        [&self.path_to_file, &self.durable_paths]
+            .into_iter()
+            .flat_map(|names| {
+                names
+                    .range((ip, String::new())..)
+                    .take_while(|((owner, _), _)| *owner == ip)
+            })
+            .filter_map(|(_, file_id)| self.files.get(file_id))
+            .any(FileState::is_struck)
     }
 
     /// The code of `ip` renamed the file at `from` to `to`. A file with a
@@ -718,6 +852,10 @@ impl StorageState {
             let view = self.record_view(ip, &synced);
             price = price.join(&self.record_view(ip, &after).beyond(&view));
         }
+        // What a crash takes costs these shards nothing: the code did not
+        // sync it, so it counts on nothing there.
+        price.struck =
+            !view.struck && !fault.crash && !fault.loses_names() && self.strikes(ip, fault);
         (price, before)
     }
 
@@ -925,6 +1063,11 @@ impl StorageState {
         let machine = self.machine_shards(ip);
         if machine.is_empty() || fault.is_empty() {
             return false;
+        }
+        // A strike costs nothing more on a machine that is struck already,
+        // and it is a loss of its own: the first one can be repaired alone.
+        if self.strikes(ip, fault) && machine.iter().any(|shard| !self.repairs_of(shard)) {
+            return true;
         }
         let (price, _) = self.price(&DiskReads::default(), ip, fault);
         let (whole, _) = self.costs_on(ip, &price, &machine);
@@ -1515,6 +1658,37 @@ fn declarations_on(
         .map(|(_, key)| split_key(key).0)
 }
 
+/// The keys that a file has while a fault on it is judged.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Keys<'a> {
+    /// Those that the program sees now.
+    Now,
+    /// Those of the last sync: a failed writeback takes the others back.
+    Synced,
+    /// Those that this write leaves: the fault rides on it.
+    Written(&'a Rekey),
+}
+
+/// The keys on `file`, at `path`, in the order of the bytes.
+fn keys_with(file: &FileState, path: &str, keys: Keys) -> Vec<(Range<u64>, Key)> {
+    let runs = file.image.keys().runs();
+    let rekey = match keys {
+        Keys::Synced => return file.image.durable_keys().runs().collect(),
+        Keys::Written(rekey) if rekey.path == path => rekey,
+        Keys::Now | Keys::Written(_) => return runs.collect(),
+    };
+    let mut keys: Vec<(Range<u64>, Key)> = runs
+        .flat_map(|(run, key)| {
+            subtract(&run, &rekey.bytes)
+                .into_iter()
+                .map(move |part| (part, key))
+        })
+        .chain(rekey.keys.iter().cloned())
+        .collect();
+    keys.sort_by_key(|(run, _)| run.start);
+    keys
+}
+
 /// What `view` costs the shards among `machine` (those with a copy on the
 /// disk): the shards whose whole copy it loses, and for the others the
 /// records it loses.
@@ -1525,7 +1699,8 @@ fn declarations_on(
 /// around bytes no record names (but see `cost_bare`), and serves; it
 /// refuses at its next load when a record has nothing left to read. Its
 /// other damage costs nothing. A record that does not read and that no
-/// shard owns yet ([`RecordView::unowned`]) costs each of them its copy.
+/// shard owns yet ([`RecordView::unowned`]), and a fault on a file of no
+/// store ([`RecordView::struck`]), cost each of them its copy.
 /// `repairs` answers whether the code of a shard repairs damage.
 fn costs(
     view: &RecordView,
@@ -1543,7 +1718,10 @@ fn costs(
                 // A store that repairs nothing reads around bytes that hold
                 // no record and around a damaged twin, and refuses its copy
                 // once a record does not read.
-                view.unowned || named(&view.ruined, shard) || named(&view.unreadable, shard)
+                view.unowned
+                    || view.struck
+                    || named(&view.ruined, shard)
+                    || named(&view.unreadable, shard)
             }
         })
         .cloned()
@@ -1567,10 +1745,12 @@ mod tests {
     use moonpool_buggify::shard::{Declaration, Keep, Replica, replicas};
     use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 
+    use super::Keys;
     use super::parent_directory;
     use super::{DiskReads, Hypothesis};
     use crate::engine::{Fault, Refusal};
     use crate::runner::shard::{GroupConfig, GroupFaults, ShardBook};
+    use crate::storage::{SECTOR_SIZE, StorageFaultKind, sim::FileId};
     use crate::{SimWorld, StorageConfiguration};
 
     const A: &str = "10.0.1.1";
@@ -3444,6 +3624,820 @@ mod tests {
         assert!(sim.admit_fault(&Fault::Wipe(ip(B))).is_ok());
         assert!(!allowed(&sim, &both), "A's copy is one the rule needs");
         assert!(allowed(&sim, &both[..1]), "the twin reads");
+    }
+
+    /// A program keeps a file that no `record!` and no claim names, such as
+    /// the manifest of a machine: without it, it runs none of its stores.
+    /// Damage there costs each copy on the machine, also of a store that
+    /// repairs nothing: it is refused once the shard has no copy to lose.
+    /// The same damage in the directory of the store costs it nothing.
+    #[test]
+    fn damage_in_a_file_of_no_store_costs_every_copy_on_the_machine() {
+        for repairs in [true, false] {
+            let (mut sim, book) = world();
+            book.declare(
+                Some(ip(A)),
+                Duration::ZERO,
+                Declaration {
+                    name: "s".to_string(),
+                    keep: None,
+                    sets: Some(vec![replicas([A, B, C])]),
+                    epoch: None,
+                    site: "test",
+                    repairs: Some(repairs),
+                },
+            );
+            for machine in [A, B, C] {
+                write_record(&mut sim, machine, "d/f", Some(1), true);
+            }
+            let provider = sim.storage_provider(ip(A));
+            crate::executor::Executor::new(0).block_on(sim.drive(async move {
+                provider.create_dir_all("m").await.expect("mkdir");
+                for path in ["m/manifest", "d/spare"] {
+                    let file = provider
+                        .open(path, OpenOptions::create_write())
+                        .await
+                        .expect("open");
+                    file.write_at(0, &[7; 512]).await.expect("write");
+                    file.sync_all().await.expect("sync");
+                }
+                provider.sync_dir("m").await.expect("sync dir");
+                provider.sync_dir("d").await.expect("sync dir");
+            }));
+            sim.refresh_shard_copies(None);
+            let allowed = |sim: &SimWorld, path: &str| {
+                let damage = Hypothesis {
+                    damage: vec![(path.to_string(), 0..512)],
+                    ..Hypothesis::default()
+                };
+                let world = sim.inner.read();
+                world.storage.state.fault_allowed(ip(A), &damage, true)
+            };
+            assert!(allowed(&sim, "m/manifest"), "B and C hold their copies");
+            assert!(sim.admit_fault(&Fault::Wipe(ip(B))).is_ok());
+            assert!(
+                !allowed(&sim, "m/manifest"),
+                "repairs = {repairs}: A's copy is one the rule needs"
+            );
+            assert_eq!(
+                allowed(&sim, "d/spare"),
+                !repairs,
+                "repairs = {repairs}: only a store that repairs nothing reads around it"
+            );
+        }
+    }
+
+    /// `s` has a copy on A, B and C, and its code repairs no damage.
+    fn declare_no_repairs(book: &ShardBook) {
+        book.declare(
+            Some(ip(A)),
+            Duration::ZERO,
+            Declaration {
+                name: "s".to_string(),
+                keep: None,
+                sets: Some(vec![replicas([A, B, C])]),
+                epoch: None,
+                site: "test",
+                repairs: Some(false),
+            },
+        );
+    }
+
+    /// Damage that a store reads around in its own directory costs a shard
+    /// that repairs nothing no copy, so it can land on every machine. It
+    /// stays free once the code took the store away from that directory, or
+    /// the damaged file away from the store: no new fault came.
+    #[test]
+    fn free_damage_stays_free_once_its_store_moved() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Store {
+            Written,
+            Claimed,
+            RenamedIn,
+            SecondLocation,
+            SpareRenamed,
+            Truncated,
+        }
+        for store in [
+            Store::Written,
+            Store::Claimed,
+            Store::RenamedIn,
+            Store::SecondLocation,
+            Store::SpareRenamed,
+            Store::Truncated,
+        ] {
+            let (mut sim, book) = world();
+            declare_no_repairs(&book);
+            for machine in [A, B, C] {
+                let provider = sim.storage_provider(ip(machine));
+                owned(&mut sim, machine, async move {
+                    for directory in ["d", "e", "x"] {
+                        provider.create_dir_all(directory).await.expect("mkdir");
+                    }
+                    let named = if store == Store::RenamedIn {
+                        "x/f"
+                    } else {
+                        "d/f"
+                    };
+                    match store {
+                        Store::Claimed => {}
+                        Store::SecondLocation => {
+                            moonpool_buggify::record!("s", 1, [("x/f", 0..512), ("d/f", 0..512)]);
+                        }
+                        _ => moonpool_buggify::record!("s", 1, [(named, 0..512)]),
+                    }
+                    for path in ["x/f", "d/f", "d/spare"] {
+                        if path == "d/f" && store == Store::RenamedIn {
+                            continue;
+                        }
+                        let file = provider
+                            .open(path, OpenOptions::create_write())
+                            .await
+                            .expect("open");
+                        file.write_at(0, &[7; 512]).await.expect("write");
+                        file.sync_all().await.expect("sync");
+                    }
+                    if store == Store::RenamedIn {
+                        provider.rename("x/f", "d/f").await.expect("rename");
+                    }
+                    if store == Store::Claimed {
+                        moonpool_buggify::record::claim("s", "d/f");
+                    }
+                    for directory in [".", "d", "x"] {
+                        provider.sync_dir(directory).await.expect("sync dir");
+                    }
+                });
+            }
+            for machine in [A, B, C] {
+                sim.refresh_shard_copies(None);
+                let damage = Hypothesis::damage("d/spare", 0..512);
+                let allowed = {
+                    let world = sim.inner.read();
+                    world
+                        .storage
+                        .state
+                        .fault_allowed(ip(machine), &damage, true)
+                };
+                assert!(allowed, "{store:?} on {machine}: the store reads around it");
+                sim.corrupt_process_file_bytes(ip(machine), "d/spare", 0..512)
+                    .expect("corrupt");
+            }
+            for machine in [A, B, C] {
+                write_on(&mut sim, machine, &[("e/f", Said::Record(1))], true);
+                let provider = sim.storage_provider(ip(machine));
+                owned(&mut sim, machine, async move {
+                    if store == Store::SpareRenamed {
+                        provider.rename("d/spare", "x/spare").await.expect("rename");
+                    } else if store == Store::Truncated {
+                        let file = provider
+                            .open("d/f", OpenOptions::create_write())
+                            .await
+                            .expect("open");
+                        file.sync_all().await.expect("sync");
+                    } else {
+                        provider.delete("d/f").await.expect("delete");
+                    }
+                    for directory in ["d", "x"] {
+                        provider.sync_dir(directory).await.expect("sync dir");
+                    }
+                });
+            }
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), BTreeSet::new(), "{store:?}");
+            assert_eq!(book.tick(Duration::from_millis(1)), Vec::new(), "{store:?}");
+        }
+    }
+
+    /// Damage in a file of no store keeps its price when another machine or
+    /// this one writes a store in a directory of that name, until the code
+    /// writes the file again.
+    #[test]
+    fn a_store_elsewhere_makes_no_manifest_free() {
+        let (mut sim, book) = world();
+        declare_no_repairs(&book);
+        for machine in [A, B, C] {
+            write_record(&mut sim, machine, "d/f", Some(1), true);
+        }
+        write_on(&mut sim, A, &[("e/manifest", Said::Nothing)], true);
+        sim.corrupt_process_file_bytes(ip(A), "e/manifest", 0..512)
+            .expect("corrupt");
+        for machine in [C, A] {
+            write_on(&mut sim, machine, &[("e/f", Said::OtherRecord(1))], true);
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]), "{machine} wrote");
+        }
+        write_on(&mut sim, A, &[("e/manifest", Said::Nothing)], true);
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::new(), "the code wrote it again");
+    }
+
+    /// A file of no store that a fault damaged is deleted, and a crash
+    /// brings it back: its copy stays lost all along, so the crash costs
+    /// nothing that no one priced.
+    #[test]
+    fn a_struck_file_costs_its_copy_until_its_delete_is_durable() {
+        let (mut sim, book) = losing_names(1.0);
+        declare_no_repairs(&book);
+        write_record(&mut sim, A, "d/old", Some(1), true);
+        write_on(&mut sim, A, &[("e/manifest", Said::Nothing)], true);
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            provider.delete("e/t").await.expect("delete");
+            provider.sync_dir("e").await.expect("sync dir");
+        });
+        sim.corrupt_process_file_bytes(ip(A), "e/manifest", 0..512)
+            .expect("corrupt");
+        let lost = BTreeSet::from([ip(A)]);
+        for synced in [false, true] {
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                provider.delete("e/manifest").await.expect("delete");
+                if synced {
+                    provider.sync_dir("e").await.expect("sync dir");
+                }
+            });
+            sim.refresh_shard_copies(None);
+            let expected = if synced {
+                BTreeSet::new()
+            } else {
+                lost.clone()
+            };
+            assert_eq!(book.lost("s"), expected, "deleted, synced: {synced}");
+            crash_judged(&mut sim);
+            assert_eq!(book.lost("s"), expected, "crashed, synced: {synced}");
+        }
+    }
+
+    /// A crash that takes a delete or a rename back leaves an older file.
+    /// The code did not sync the change, so the older file costs a shard that
+    /// repairs nothing no copy, before the crash and after it.
+    #[test]
+    fn a_name_that_a_crash_takes_back_is_free_for_a_store_that_repairs_nothing() {
+        for renamed in [false, true] {
+            let (mut sim, book) = world();
+            sim.set_storage_config(StorageConfiguration {
+                unsynced_dir_entry_loss_probability: 1.0,
+                ..StorageConfiguration::fast_local()
+            });
+            declare_no_repairs(&book);
+            for machine in [A, B, C] {
+                write_record(&mut sim, machine, "d/f", Some(1), true);
+                write_on(&mut sim, machine, &[("e/old", Said::Nothing)], true);
+            }
+            for machine in [A, B, C] {
+                let provider = sim.storage_provider(ip(machine));
+                owned(&mut sim, machine, async move {
+                    if renamed {
+                        let file = provider
+                            .open("e/new", OpenOptions::create_write())
+                            .await
+                            .expect("open");
+                        file.write_at(0, &[8; 512]).await.expect("write");
+                        file.sync_all().await.expect("sync");
+                        provider.rename("e/new", "e/old").await.expect("rename");
+                    } else {
+                        provider.delete("e/old").await.expect("delete");
+                    }
+                });
+                sim.refresh_shard_copies(None);
+                let dirty = sim.inner.read().storage.state.copy_marks(ip(machine)).dirty;
+                assert!(dirty.is_empty(), "{machine}: the crash costs nothing");
+                sim.simulate_crash_for_process(ip(machine), true);
+                sim.refresh_shard_copies(None);
+                assert_eq!(book.lost("s"), BTreeSet::new(), "renamed: {renamed}");
+                assert_eq!(book.tick(Duration::from_millis(1)), Vec::new());
+            }
+        }
+    }
+
+    /// New damage on a file of no store is a new fault, also where the code
+    /// repaired older damage.
+    #[test]
+    fn damage_on_a_repaired_file_of_no_store_costs_the_copy_again() {
+        let (mut sim, book) = world();
+        declare_no_repairs(&book);
+        for machine in [A, B, C] {
+            write_record(&mut sim, machine, "d/f", Some(1), true);
+        }
+        for _ in 0..2 {
+            write_on(&mut sim, A, &[("e/manifest", Said::Nothing)], true);
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), BTreeSet::new());
+            sim.corrupt_process_file_bytes(ip(A), "e/manifest", 0..512)
+                .expect("corrupt");
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]));
+        }
+    }
+
+    /// A crash loses a file of no store whose name was never synced, alone
+    /// or with its directory. The code cannot count on it, so the loss costs a
+    /// shard that repairs nothing no copy.
+    #[test]
+    fn a_lost_name_of_no_store_is_free_for_a_store_that_repairs_nothing() {
+        for directory_synced in [true, false] {
+            let (mut sim, book) = losing_names(1.0);
+            declare_no_repairs(&book);
+            write_record(&mut sim, A, "d/old", Some(1), true);
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                provider.create_dir_all("m").await.expect("mkdir");
+                if directory_synced {
+                    provider.sync_dir(".").await.expect("sync dir");
+                }
+                let file = provider
+                    .open("m/new", OpenOptions::create_write())
+                    .await
+                    .expect("open");
+                file.write_at(0, &[7; 512]).await.expect("write");
+                file.sync_all().await.expect("sync");
+                if !directory_synced {
+                    provider.sync_dir("m").await.expect("sync dir");
+                }
+            });
+            crash_judged(&mut sim);
+            assert_eq!(has_directory(&sim, "m"), directory_synced, "what is lost");
+            assert!(
+                !book.knows_damaged(ip(A), "s"),
+                "directory synced: {directory_synced}"
+            );
+        }
+    }
+
+    /// `e/manifest` on `machine` is damaged as far as the rule allows.
+    /// Whether it was.
+    fn damage_manifest(sim: &SimWorld, machine: &str) -> bool {
+        let landed = sim.corrupt_process_file_bytes_gated(ip(machine), "e/manifest", 0..512);
+        sim.refresh_shard_copies(None);
+        landed.expect("the file is there")
+    }
+
+    /// The code repairs a struck file, and then makes its directory a store:
+    /// new damage there is free, and the old mark does not come back.
+    #[test]
+    fn a_repaired_strike_is_forgotten() {
+        let (mut sim, book) = world();
+        declare_no_repairs(&book);
+        for machine in [A, B, C] {
+            write_record(&mut sim, machine, "d/f", Some(1), true);
+            write_on(&mut sim, machine, &[("e/manifest", Said::Nothing)], true);
+        }
+        for machine in [A, B, C] {
+            assert!(
+                damage_manifest(&sim, machine),
+                "{machine} may lose its copy"
+            );
+            write_on(&mut sim, machine, &[("e/manifest", Said::Nothing)], true);
+            write_on(&mut sim, machine, &[("e/f", Said::Record(1))], true);
+            assert!(damage_manifest(&sim, machine), "{machine}: free in a store");
+            assert_eq!(book.lost("s"), BTreeSet::new(), "{machine}");
+            assert_eq!(book.tick(Duration::from_millis(1)), Vec::new(), "{machine}");
+        }
+    }
+
+    /// The disk swallows or corrupts a write with no key over the last key of
+    /// a directory. The price and the mark read the same disk, so a fault that
+    /// the rule allows leaves no loss that it forbids.
+    #[test]
+    fn a_fault_on_the_write_that_ends_a_store_costs_what_its_price_said() {
+        for phantom in [true, false] {
+            let (mut sim, book) = world();
+            declare_no_repairs(&book);
+            for machine in [A, B, C] {
+                write_record(&mut sim, machine, "d/f", Some(1), true);
+                write_on(&mut sim, machine, &[("e/f", Said::Record(1))], true);
+            }
+            assert!(sim.admit_fault(&Fault::Wipe(ip(B))).is_ok(), "one may go");
+            let probability = |hit: bool| if hit { 1.0 } else { 0.0 };
+            sim.set_storage_config(StorageConfiguration {
+                phantom_write_probability: probability(phantom),
+                write_corruption_probability: probability(!phantom),
+                ..StorageConfiguration::fast_local()
+            });
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let file = provider
+                    .open("d/f", OpenOptions::read_write())
+                    .await
+                    .expect("open");
+                file.write_at(0, &[9; 512]).await.expect("write");
+            });
+            sim.refresh_shard_copies(None);
+            assert_eq!(
+                book.tick(Duration::from_millis(1)),
+                Vec::new(),
+                "phantom: {phantom}"
+            );
+        }
+    }
+
+    /// Damage that was free because no shard was on the machine stays free
+    /// once a shard names it, beside a file claimed for a family and in no
+    /// store.
+    #[test]
+    fn free_damage_stays_free_once_a_shard_names_the_machine() {
+        for claimed in [true, false] {
+            let (mut sim, book) = world();
+            book.declare(
+                Some(ip(A)),
+                Duration::ZERO,
+                Declaration {
+                    name: "s".to_string(),
+                    keep: Some(Keep::Majority),
+                    sets: Some(Vec::new()),
+                    epoch: None,
+                    site: "test",
+                    repairs: None,
+                },
+            );
+            for machine in [A, B, C] {
+                if claimed {
+                    write_on(&mut sim, machine, &[("e/f", Said::Family)], true);
+                }
+                write_on(&mut sim, machine, &[("e/manifest", Said::Nothing)], true);
+                assert!(damage_manifest(&sim, machine), "{machine} holds no copy");
+            }
+            book.declare(
+                Some(ip(A)),
+                Duration::ZERO,
+                Declaration {
+                    name: "fam/2".to_string(),
+                    keep: Some(Keep::Majority),
+                    sets: Some(vec![replicas([A, B, C])]),
+                    epoch: None,
+                    site: "test",
+                    repairs: Some(false),
+                },
+            );
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("fam/2"), BTreeSet::new(), "claimed: {claimed}");
+        }
+    }
+
+    /// Three machines with a copy of `s`, whose code repairs no damage, and
+    /// each with a manifest in `e`, which is no store.
+    fn manifests_beside_stores() -> (SimWorld, ShardBook) {
+        let (mut sim, book) = world();
+        declare_no_repairs(&book);
+        for machine in [A, B, C] {
+            write_record(&mut sim, machine, "d/f", Some(1), true);
+            write_on(&mut sim, machine, &[("e/manifest", Said::Nothing)], true);
+        }
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::new());
+        (sim, book)
+    }
+
+    #[test]
+    fn a_manifest_is_struck_however_its_path_is_spelled() {
+        for path in ["e/manifest", "./e/manifest", "e//manifest"] {
+            let (sim, book) = manifests_beside_stores();
+            let landed = sim.corrupt_process_file_bytes_gated(ip(A), path, 0..512);
+            assert!(landed.expect("the file is there"), "{path}");
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]), "{path}");
+        }
+    }
+
+    /// The directory of a store that was being created is gone after a crash.
+    /// The directory that held its name is no store for that.
+    #[test]
+    fn a_lost_directory_makes_no_store_of_the_directory_above_it() {
+        let (mut sim, book) = manifests_beside_stores();
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            write_files(&provider, &[("manifest", Said::Nothing)], true).await;
+            provider.sync_dir(".").await.expect("sync");
+        });
+        book.declare(
+            Some(ip(A)),
+            Duration::ZERO,
+            Declaration {
+                name: "t".to_string(),
+                keep: Some(Keep::Majority),
+                sets: Some(vec![replicas([A, B, C])]),
+                epoch: None,
+                site: "test",
+                repairs: Some(false),
+            },
+        );
+        for machine in [B, C] {
+            write_on(&mut sim, machine, &[("e/t", Said::OtherRecord(1))], true);
+        }
+        sim.set_storage_config(StorageConfiguration {
+            unsynced_dir_entry_loss_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        });
+        write_in_new(&mut sim, &["new"], &[("new/f", Said::OtherRecord(1))]);
+        crash_judged(&mut sim);
+        let landed = sim.corrupt_process_file_bytes_gated(ip(A), "manifest", 0..512);
+        assert!(landed.expect("the file is there"));
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]));
+    }
+
+    /// The program read other bytes than it wrote, so the read costs the copy
+    /// also after the code repaired the damage that was there before it.
+    #[test]
+    fn a_misdirected_read_strikes_a_machine_that_is_struck_already() {
+        let (mut sim, book) = manifests_beside_stores();
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let options = OpenOptions::create_write();
+            let file = provider.open("e/big", options).await.expect("open");
+            file.write_at(0, &[7; 8192]).await.expect("write");
+            file.sync_all().await.expect("sync");
+            provider.sync_dir("e").await.expect("sync dir");
+        });
+        assert!(damage_manifest(&sim, A));
+        sim.set_storage_config(StorageConfiguration {
+            misdirect_read_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        });
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let options = OpenOptions::read_write();
+            let file = provider.open("e/big", options).await.expect("open");
+            file.read_at(0, &mut [0; 512]).await.expect("read");
+        });
+        sim.set_storage_config(StorageConfiguration::fast_local());
+        assert_eq!(
+            sim.take_storage_fault_records()
+                .iter()
+                .filter(|record| record.kind == StorageFaultKind::MisdirectedRead)
+                .count(),
+            1
+        );
+        write_on(&mut sim, A, &[("e/manifest", Said::Nothing)], true);
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]));
+    }
+
+    #[test]
+    fn a_give_up_ends_the_strikes_of_the_files_left_there() {
+        let (mut sim, book) = manifests_beside_stores();
+        assert!(damage_manifest(&sim, A));
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]));
+        owned(&mut sim, A, async {
+            moonpool_buggify::record::give_up("e");
+        });
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::new());
+    }
+
+    /// The cache keeps the new bytes, the disk does not hold them, and the
+    /// sync says nothing: the code trusts a manifest that is not there.
+    #[test]
+    fn a_silent_failed_writeback_strikes_a_manifest_until_it_is_written_again() {
+        for revert in [1.0, 0.0] {
+            let (mut sim, book) = manifests_beside_stores();
+            sim.set_storage_config(StorageConfiguration {
+                writeback_error_probability: 1.0,
+                writeback_error_revert_probability: revert,
+                writeback_error_reporting: crate::storage::WritebackErrorReporting::Silent,
+                ..StorageConfiguration::fast_local()
+            });
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let file = provider.open("e/manifest", options).await.expect("open");
+                file.write_at(0, &[9; 512]).await.expect("write");
+                file.sync_all().await.expect("the sync says nothing");
+            });
+            sim.set_storage_config(StorageConfiguration {
+                writeback_error_reporting: crate::storage::WritebackErrorReporting::Silent,
+                ..StorageConfiguration::fast_local()
+            });
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]), "{revert}");
+            write_on(&mut sim, A, &[("e/manifest", Said::Nothing)], true);
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), BTreeSet::new(), "{revert}");
+        }
+    }
+
+    /// A random program writes, deletes, renames, truncates, claims and syncs
+    /// files on three machines, in stores and beside them. The disks fail at
+    /// random, scripted damage lands where the rule allows it, and machines
+    /// crash when the rule allows that. A file of no store is struck only by
+    /// a fault that is no crash, each fault that damages one there strikes it,
+    /// and no strike takes a copy that the rule needs. Many seeds; none is
+    /// pinned.
+    #[test]
+    fn a_strike_costs_what_its_price_said_and_only_a_fault_strikes() {
+        const FILES: [&str; 6] = ["m/a", "m/b", "d/a", "d/b", "e/a", "e/b"];
+        let first = std::time::UNIX_EPOCH
+            .elapsed()
+            .expect("after 1970")
+            .as_secs()
+            * 1000;
+        for seed in first..first + LANDING_SEEDS {
+            let (mut sim, book) = random_world(seed);
+            let draw = |below: usize| crate::sim_random_range(0..below);
+            sim.refresh_shard_copies(None);
+            let struck = |sim: &SimWorld| {
+                let world = sim.inner.read();
+                [A, B, C].map(|machine| world.storage.state.is_struck(ip(machine)))
+            };
+            let mut story = Vec::new();
+            for step in 0..60 {
+                let machine = [A, B, C][draw(3)];
+                let (path, other) = (FILES[draw(6)], FILES[draw(6)]);
+                let provider = sim.storage_provider(ip(machine));
+                let action = draw(12);
+                if (2..=5).contains(&action) && draw(2) == 0 {
+                    // The program takes away what the file held, and maybe its
+                    // last good copy with it, before any fault on the write.
+                    let provider = provider.clone();
+                    owned(&mut sim, machine, async move {
+                        drop(provider.open(path, OpenOptions::create_write()).await);
+                    });
+                    sim.refresh_shard_copies(None);
+                    story.push("  truncated".to_string());
+                }
+                let before = struck(&sim);
+                let (damaged, beside) = damage_beside_stores(&sim);
+                // A write with no record over a record takes it away before a
+                // later fault of the same act.
+                let takes = matches!(action, 4 | 5) && holds_record(&sim, ip(machine), path);
+                let lost = book.lost("s");
+                drop(sim.take_storage_fault_records());
+                story.push(format!("{machine} {action} {path} {other}"));
+                match action {
+                    0 => {
+                        let landed =
+                            sim.corrupt_process_file_bytes_gated(ip(machine), path, 0..512);
+                        story.push(format!("  damage: {landed:?}"));
+                    }
+                    1 if sim.admit_fault(&Fault::Reboot(ip(machine))).is_ok() => {
+                        sim.simulate_crash_for_process(ip(machine), true);
+                        sim.crash_landed_in_shards(ip(machine));
+                        book.restarted(ip(machine));
+                        story.push("  crash".to_string());
+                    }
+                    _ => owned(&mut sim, machine, random_act(provider, action, path, other)),
+                }
+                sim.refresh_shard_copies(None);
+                let breaches = book.tick(Duration::from_millis(step + 1));
+                let (damaged_now, beside_now) = damage_beside_stores(&sim);
+                for at in damaged_now.difference(&damaged) {
+                    let marked = |(file_id, sector): &(FileId, u64)| {
+                        let world = sim.inner.read();
+                        world.storage.state.files[file_id].struck.contains(sector)
+                    };
+                    assert!(
+                        action == 1
+                            || !beside.contains(at)
+                            || !beside_now.contains(at)
+                            || marked(at),
+                        "seed {seed}, step {step}: no mark at {at:?}\n{}",
+                        story.join("\n")
+                    );
+                }
+                let new = [A, B, C]
+                    .into_iter()
+                    .zip(struck(&sim).into_iter().zip(before))
+                    .find_map(|(machine, (now, before))| (now && !before).then_some(ip(machine)));
+                // A crash is no strike, whatever it does to the files.
+                let landed =
+                    action == 0 || (action != 1 && !sim.take_storage_fault_records().is_empty());
+                assert!(
+                    new.is_none_or(
+                        |new| landed && (takes || lost.contains(&new) || breaches.is_empty())
+                    ),
+                    "seed {seed}, step {step}, a fault landed: {landed}: {breaches:?}\n{}",
+                    story.join("\n")
+                );
+                // The rest of the program may take the last good copy of a
+                // record itself: another rule judges that.
+                if !breaches.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Machines A, B and C with a copy of `s`, whose code repairs no damage,
+    /// in `k/a` and `d/a`, and two files of no store. Then the disks fail at
+    /// rates that `seed` draws.
+    fn random_world(seed: u64) -> (SimWorld, ShardBook) {
+        let (_, book) = world();
+        let mut sim = SimWorld::new_with_seed(seed);
+        sim.set_shard_book(Some(book.clone()));
+        declare_no_repairs(&book);
+        for machine in [A, B, C] {
+            for path in ["k/a", "d/a", "m/a", "e/a"] {
+                let record = matches!(path, "k/a" | "d/a").then_some(1);
+                let provider = sim.storage_provider(ip(machine));
+                owned(&mut sim, machine, async move {
+                    for directory in ["d", "e", "k", "m"] {
+                        provider.create_dir_all(directory).await.expect("mkdir");
+                    }
+                    write_step(&provider, path, record).await;
+                    for directory in ["d", "e", "k", "m", "."] {
+                        provider.sync_dir(directory).await.expect("sync dir");
+                    }
+                });
+            }
+        }
+        let draw = |below: usize| crate::sim_random_range(0..below);
+        let rare = |hit: usize| if hit == 0 { 0.2 } else { 0.0 };
+        sim.set_storage_config(StorageConfiguration {
+            read_corruption_probability: rare(draw(2)),
+            write_corruption_probability: rare(draw(2)),
+            misdirect_read_probability: rare(draw(2)),
+            misdirect_write_probability: rare(draw(2)),
+            phantom_write_probability: rare(draw(2)),
+            writeback_error_probability: rare(draw(2)),
+            writeback_error_revert_probability: 0.5,
+            unsynced_dir_entry_loss_probability: if draw(2) == 0 { 0.5 } else { 0.0 },
+            ..StorageConfiguration::fast_local()
+        });
+        (sim, book)
+    }
+
+    fn holds_record(sim: &SimWorld, machine: IpAddr, path: &str) -> bool {
+        let world = sim.inner.read();
+        let state = &world.storage.state;
+        let file_id = state.path_to_file.get(&(machine, path.to_string()));
+        file_id.is_some_and(|file_id| state.files[file_id].image.keys().runs().next().is_some())
+    }
+
+    /// Sectors of files of any machine.
+    type Sectors = BTreeSet<(FileId, u64)>;
+
+    /// The damaged sectors of every file, and the sectors with no key in the
+    /// files of no store.
+    fn damage_beside_stores(sim: &SimWorld) -> (Sectors, Sectors) {
+        let world = sim.inner.read();
+        let state = &world.storage.state;
+        let size = SECTOR_SIZE as u64;
+        let (mut damaged, mut beside) = (BTreeSet::new(), BTreeSet::new());
+        for ((machine, path), file_id) in &state.path_to_file {
+            let file = &state.files[file_id];
+            let store = file.given_up || state.is_in_store(*machine, path, Keys::Now);
+            for sector in 0..file.image.size().div_ceil(size) {
+                if file.image.damage_marked(sector) {
+                    damaged.insert((*file_id, sector));
+                }
+                let bytes = sector * size..(sector + 1) * size;
+                if !store && file.image.keys().overlapping(bytes).next().is_none() {
+                    beside.insert((*file_id, sector));
+                }
+            }
+        }
+        (damaged, beside)
+    }
+
+    /// One act of the random program. The disk may refuse each of them: the
+    /// program goes on.
+    async fn random_act<P: StorageProvider>(
+        provider: P,
+        action: usize,
+        path: &'static str,
+        other: &'static str,
+    ) {
+        match action {
+            2 | 3 => write_step(&provider, path, Some(1)).await,
+            4 | 5 => write_step(&provider, path, None).await,
+            6 => drop(provider.delete(path).await),
+            7 => drop(provider.rename(path, other).await),
+            8 => {
+                if let Ok(file) = provider.open(path, OpenOptions::read_write()).await {
+                    drop(file.read_at(0, &mut [0; 1024]).await);
+                }
+            }
+            9 => {
+                if provider.exists(path).await.is_ok_and(|there| there) {
+                    moonpool_buggify::record::claim("s", path);
+                }
+            }
+            10 => moonpool_buggify::record::give_up(super::directory_of(path)),
+            _ => {
+                let directory = super::directory_of(path);
+                drop(provider.sync_dir(directory).await);
+            }
+        }
+    }
+
+    /// The worlds that the random test of landed faults runs.
+    const LANDING_SEEDS: u64 = 100;
+
+    /// Write the first two sectors of `path`, the first with a record of `s` or with no
+    /// key, and sync them half of the time.
+    async fn write_step<P: StorageProvider>(provider: &P, path: &'static str, record: Option<u64>) {
+        let options = OpenOptions::read_write().create(true);
+        let Ok(file) = provider.open(path, options).await else {
+            return;
+        };
+        if let Some(id) = record {
+            moonpool_buggify::record!("s", id, [(path, 0..512)]);
+        }
+        drop(file.write_at(0, &[7; 1024]).await);
+        if crate::sim_random_range(0..2) == 0 {
+            drop(file.sync_all().await);
+        }
     }
 
     /// `s` on `machines`. On A: a store with one record of `s` and no shard

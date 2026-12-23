@@ -366,6 +366,7 @@ impl StorageEngine {
                     writeback: WritebackErrors::default(),
                     short_writes: Vec::new(),
                     given_up: false,
+                    struck: BTreeSet::new(),
                 },
             );
             // A file is there again: the name no longer counts as lost,
@@ -784,9 +785,17 @@ impl StorageEngine {
         path: &str,
         bytes: Range<u64>,
     ) -> Result<(), StorageError> {
+        let struck = self.state.strike(
+            owner,
+            path,
+            std::slice::from_ref(&bytes),
+            super::shards::Keys::Now,
+        );
+        let file_id = self.file_id_of(owner, path)?;
         let file = self.file_of(owner, path)?;
         let len = file.image.durable_size();
         if file.image.corrupt_bytes(bytes.clone()) {
+            self.state.note_strike(file_id, struck);
             Ok(())
         } else {
             Err(StorageError::OutOfRange {
@@ -2158,6 +2167,9 @@ impl StorageEngine {
         let config = self.state.config_for(ip).clone();
         let armed = self.state.barrier_violation_armed;
         let file_ids = self.files_owned_by(ip);
+        for file_id in &file_ids {
+            self.state.forget_repaired_strikes(*file_id);
+        }
         let written = self.state.keys_on(ip);
         let mut sector_events = Vec::new();
         // Per file: the durable keys before the crash, and the sectors that

@@ -464,7 +464,7 @@ as one record with no shard: the meta file's two copies (identifier
 the data file and of the hint file (identifier `u64::MAX - 1 - n` for pair
 `n`), declared when the pair is created and when a scrub rewrites a copy.
 A store that repairs nothing (`shard!(.., repairs = false)`) reads around
-damage with no key, so only these records tell the simulator that damage
+damage with no key in its directory, so only these records tell the simulator that damage
 on both copies of a twin loses the store. Damage with no key in both files
 of a pair costs the store too: past the last batch, wrong bytes in the data
 file and in the hint file look like an acknowledged batch that lost both
