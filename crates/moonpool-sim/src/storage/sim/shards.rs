@@ -27,7 +27,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::engine::parent_directory;
-use super::records::{Hypothesis, RecordView, Rekey, directory_of, gaps_in, subtract};
+use super::records::{Holes, Hypothesis, RecordView, Rekey, directory_of, gaps_in, subtract};
 use super::state::{FileId, FileState, HandleId, LostEntry, Name, StorageState, Unsaid, Wait};
 use crate::engine::{Aim, Fault, Quorum, Refusal};
 use crate::runner::shard::CopyMarks;
@@ -136,6 +136,9 @@ impl StorageState {
             marks.damaged = machine.iter().cloned().collect();
         } else {
             marks.damaged = whole;
+            if self.records.may_hold_holes(ip) {
+                marks.holed = self.lost_to_holes(ip, &now, &machine, (&marks.damaged, &records));
+            }
             for (shard, ids) in records {
                 marks.records.entry(shard).or_default().damaged = ids;
             }
@@ -159,7 +162,7 @@ impl StorageState {
                 && crash.damage.is_empty()
                 && crash.lost.len() == lost
                 && cut_off.is_empty()
-                && !self.records.crash_abandons_any(&seen)
+                && !self.records.crash_cuts_any(&seen)
                 && self.exposed_by_units(ip, true, true).is_empty()
                 && self.is_as_synced(ip)
             {
@@ -1123,6 +1126,37 @@ impl StorageState {
         let (price, _) = self.price(&DiskReads::default(), ip, fault);
         let (whole, _) = self.costs_on(ip, &price, &machine);
         whole.iter().any(|shard| !self.repairs_of(shard))
+    }
+
+    /// What of `lost` (whole copies, and records) the disk of `ip` loses only
+    /// to the holes in the records that its code keeps
+    /// (`moonpool_buggify::record::Location::kept`): `None` is the whole copy.
+    fn lost_to_holes(
+        &self,
+        ip: IpAddr,
+        now: &Hypothesis,
+        machine: &[String],
+        (whole, records): (&BTreeSet<String>, &BTreeMap<String, BTreeSet<u64>>),
+    ) -> BTreeMap<String, BTreeSet<Option<u64>>> {
+        let filled = Hypothesis {
+            holes: Holes::Landed,
+            ..now.clone()
+        };
+        let (still_whole, still) = self.costs_on(ip, &self.record_view(ip, &filled), machine);
+        let mut holed: BTreeMap<String, BTreeSet<Option<u64>>> = BTreeMap::new();
+        for shard in whole.difference(&still_whole) {
+            holed.entry(shard.clone()).or_default().insert(None);
+        }
+        for (shard, ids) in records {
+            let still = still.get(shard);
+            let ids = ids
+                .iter()
+                .filter(|id| still.is_none_or(|still| !still.contains(id)));
+            for id in ids {
+                holed.entry(shard.clone()).or_default().insert(Some(*id));
+            }
+        }
+        holed
     }
 
     /// What `view` costs the shards `machine` of the disk of `ip`
@@ -4832,6 +4866,234 @@ mod tests {
         }));
         assert_eq!(damaged_sectors_of(&sim, "d/data"), [] as [u64; 0]);
         assert!(sim.record_damage(ip(A)).damaged.is_empty());
+    }
+
+    /// B and C hold record 1, and a crash cut it on A.
+    fn cut_record() -> (SimWorld, ShardBook) {
+        let (mut sim, book) = world();
+        for owner in [B, C] {
+            write_record(&mut sim, owner, "d/data", Some(1), true);
+        }
+        cut_record_on(&mut sim, A, 512);
+        assert!(!says_damaged(&sim), "no boot wrote the record to its end");
+        (sim, book)
+    }
+
+    /// A crash cuts record 1 on `owner`: the first `landed` bytes of its entry
+    /// are on the disk, and nothing of its hint.
+    fn cut_record_on(sim: &mut SimWorld, owner: &str, landed: usize) {
+        let provider = sim.storage_provider(ip(owner));
+        owned(sim, owner, async move {
+            provider.create_dir_all("d").await.expect("mkdir");
+            let create = OpenOptions::create_write;
+            let hint = provider.open("d/hint", create()).await.expect("open");
+            let data = provider.open("d/data", create()).await.expect("open");
+            hint.write_at(0, &[0; 512]).await.expect("grow");
+            data.write_at(0, &[0; 1024]).await.expect("grow");
+            moonpool_buggify::record!("s", 1, [("d/hint", 0..512), ("d/data", 0..1024)]);
+            data.write_at(0, &vec![7; landed]).await.expect("entry");
+            hint.sync_all().await.expect("sync");
+            data.sync_all().await.expect("sync");
+            provider.sync_dir("d").await.expect("sync dir");
+            provider.sync_dir(".").await.expect("sync dir");
+        });
+        sim.simulate_crash_for_process(ip(owner), true);
+    }
+
+    /// The next boot of A takes record 1 for a good one: it declares it again,
+    /// keeps the entry (`kept` says so), and writes the hint.
+    fn say_again(sim: &mut SimWorld, kept: bool) {
+        say_again_on(sim, A, kept, Some(true));
+    }
+
+    /// [`say_again`] on `owner`. `sync` says whether it syncs the hint that it
+    /// writes; with `None` it writes none.
+    fn say_again_on(sim: &mut SimWorld, owner: &str, kept: bool, sync: Option<bool>) {
+        use moonpool_buggify::record::Location;
+
+        let provider = sim.storage_provider(ip(owner));
+        owned(sim, owner, async move {
+            let options = OpenOptions::read_write();
+            let hint = provider.open("d/hint", options).await.expect("open");
+            let entry = if kept {
+                Location::kept("d/data", 0..1024)
+            } else {
+                Location::new("d/data", 0..1024)
+            };
+            moonpool_buggify::record!("s", 1, [Location::new("d/hint", 0..512), entry]);
+            if let Some(sync) = sync {
+                hint.write_at(0, &[7; 512]).await.expect("write");
+                if sync {
+                    hint.sync_all().await.expect("sync");
+                }
+            }
+        });
+    }
+
+    /// The repair of record 1 on A: the code writes all of it again.
+    fn repair_record(sim: &mut SimWorld) {
+        let provider = sim.storage_provider(ip(A));
+        owned(sim, A, async move {
+            let options = OpenOptions::read_write;
+            let hint = provider.open("d/hint", options()).await.expect("open");
+            let data = provider.open("d/data", options()).await.expect("open");
+            moonpool_buggify::record!("s", 1, [("d/hint", 0..512), ("d/data", 0..1024)]);
+            data.write_at(0, &[7; 1024]).await.expect("write");
+            hint.write_at(0, &[7; 512]).await.expect("write");
+            data.sync_all().await.expect("sync");
+            hint.sync_all().await.expect("sync");
+        });
+    }
+
+    /// Whether the engine counts record 1 as damaged on A.
+    fn says_damaged(sim: &SimWorld) -> bool {
+        let damaged = sim.record_damage(ip(A)).damaged;
+        damaged.contains(&("s".to_string(), 1))
+    }
+
+    /// A journal whose open met damage beside a cut batch keeps the batch and
+    /// reports its entry as damaged. The engine must say the same: the entry
+    /// has a hole that no write fills. (#842, paros `nightly replay rot
+    /// 12170369379431486049`.)
+    #[test]
+    fn a_hole_in_an_entry_that_the_code_keeps_is_damage() {
+        let (mut sim, _book) = cut_record();
+        say_again(&mut sim, true);
+        assert!(
+            says_damaged(&sim),
+            "the code holds it, and it does not read"
+        );
+        sim.refresh_shard_copies(None);
+        let rot = Fault::Record(ip(B), "s".to_string(), 1);
+        assert!(is_rule(&sim.admit_fault(&rot)), "C alone is too few");
+        sim.simulate_crash_for_process(ip(A), true);
+        assert!(says_damaged(&sim), "the next boot reads the same");
+
+        repair_record(&mut sim);
+        assert!(!says_damaged(&sim), "every byte is there");
+        sim.refresh_shard_copies(None);
+        assert!(sim.admit_fault(&rot).is_ok(), "A and C hold it");
+    }
+
+    /// The header of the entry names the record: a journal holds it, damaged,
+    /// also when a crash takes the hint that it writes back. With the hint
+    /// gone, damage in the entry leaves nothing that names the record, and
+    /// the journal refuses to open.
+    #[test]
+    fn a_crash_before_the_hint_is_durable_leaves_the_hole() {
+        for sync in [None, Some(false), Some(true)] {
+            let (mut sim, _book) = cut_record();
+            say_again_on(&mut sim, A, true, sync);
+            assert!(says_damaged(&sim), "{sync:?}: said, so held");
+            sim.simulate_crash_for_process(ip(A), true);
+            assert!(says_damaged(&sim), "{sync:?}: the header names it");
+            assert!(!sim.record_damage(ip(A)).costs_copy_of("s"), "{sync:?}");
+            sim.corrupt_process_file_bytes(ip(A), "d/data", 0..1)
+                .expect("rot");
+            let whole = sim.record_damage(ip(A)).costs_copy_of("s");
+            assert_eq!(whole, sync != Some(true), "{sync:?}");
+        }
+    }
+
+    /// A crash before the hint is written costs more than the record when a
+    /// fault struck the entry too. The price of the crash says so before.
+    #[test]
+    fn a_crash_beside_a_damaged_kept_entry_has_its_price() {
+        let (mut sim, _book) = cut_record();
+        sim.corrupt_process_file_bytes(ip(A), "d/data", 0..1)
+            .expect("rot");
+        say_again_on(&mut sim, A, true, None);
+        assert!(!sim.record_damage(ip(A)).costs_copy_of("s"));
+        let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+        assert!(marks.dirty.contains("s"), "{marks:?}");
+        sim.simulate_crash_for_process(ip(A), true);
+        assert!(sim.record_damage(ip(A)).costs_copy_of("s"));
+    }
+
+    /// A crash cut the batch after its whole entry, and before its hint. The
+    /// next open keeps the entry, so it is the copy of its record from then
+    /// on, also when a crash takes the hint that the code writes.
+    #[test]
+    fn a_crash_takes_no_whole_entry_that_the_code_keeps() {
+        for sync in [None, Some(false), Some(true)] {
+            let (mut sim, _book) = world();
+            cut_record_on(&mut sim, A, 1024);
+            let copies = |sim: &SimWorld| sim.record_copies(ip(A)).len();
+            assert_eq!(copies(&sim), 0, "no boot wrote the record to its end");
+            say_again_on(&mut sim, A, true, sync);
+            sim.simulate_crash_for_process(ip(A), true);
+            assert!(!says_damaged(&sim), "{sync:?}");
+            assert!(!sim.record_damage(ip(A)).costs_copy_of("s"), "{sync:?}");
+            assert_eq!(copies(&sim), 1, "{sync:?}");
+        }
+    }
+
+    /// The hint is the one bad location then: the journal rebuilds it from
+    /// the header of the entry.
+    #[test]
+    fn damage_on_the_hint_beside_a_hole_costs_the_record_only() {
+        let (mut sim, _book) = cut_record();
+        say_again(&mut sim, true);
+        sim.corrupt_process_file_bytes(ip(A), "d/hint", 0..1)
+            .expect("rot");
+        assert!(says_damaged(&sim));
+        assert!(!sim.record_damage(ip(A)).costs_copy_of("s"));
+    }
+
+    /// The hole is gone once the code wrote the record again: later damage
+    /// there is not the code's.
+    #[test]
+    fn a_repaired_hole_excuses_no_later_damage() {
+        let (mut sim, book) = cut_record();
+        say_again(&mut sim, true);
+        sim.refresh_shard_copies(None);
+        repair_record(&mut sim);
+        sim.corrupt_process_file_bytes(ip(B), "d/data", 0..1)
+            .expect("rot");
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.tick(Duration::from_millis(1)), Vec::new());
+        sim.corrupt_process_file_bytes(ip(A), "d/data", 0..1)
+            .expect("rot");
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.tick(Duration::from_millis(2)).len(), 1);
+    }
+
+    /// The guard of a machine that no declaration names keeps the whole disk:
+    /// a hole there costs it, and the code said the hole.
+    #[test]
+    fn a_hole_on_a_guarded_machine_is_the_loss_of_the_code() {
+        let (mut sim, book) = guarded_world();
+        cut_record_on(&mut sim, D, 512);
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.tick(Duration::from_millis(1)), Vec::new());
+        say_again_on(&mut sim, D, true, Some(true));
+        let marks = sim.inner.read().storage.state.copy_marks(ip(D));
+        assert!(!marks.damaged.is_empty(), "the guard lost its copy");
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.tick(Duration::from_millis(2)), Vec::new());
+    }
+
+    /// A store that does not say that it keeps the entry is still writing it.
+    #[test]
+    fn a_hole_in_an_entry_that_the_code_still_writes_is_no_damage() {
+        let (mut sim, _book) = cut_record();
+        say_again(&mut sim, false);
+        assert!(!says_damaged(&sim));
+    }
+
+    /// No fault made the hole when the code says it: with no room left, the
+    /// loss is the code's own, not a breach that nobody explains.
+    #[test]
+    fn a_hole_that_the_code_keeps_is_its_own_loss() {
+        let (mut sim, book) = cut_record();
+        sim.corrupt_process_file_bytes(ip(B), "d/data", 0..1)
+            .expect("rot");
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.tick(Duration::from_millis(1)), Vec::new());
+        say_again(&mut sim, true);
+        sim.refresh_shard_copies(None);
+        assert!(says_damaged(&sim), "C alone holds record 1");
+        assert_eq!(book.tick(Duration::from_millis(2)), Vec::new());
     }
 
     /// The sectors of `path` on A that hold a damage mark.

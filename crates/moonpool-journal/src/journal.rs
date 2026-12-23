@@ -578,6 +578,16 @@ async fn scan_pairs<F: LocalStorageFile, K: Key>(
 /// hint file, the bytes and the writes they name.
 type Rewrite = (u64, Vec<(u64, Vec<u8>, Vec<Resolved>, bool)>);
 
+/// Which records of a batch a rewrite of its hint region declares again.
+enum Rewritten {
+    /// Those whose entry is damaged.
+    DamagedEntries,
+    /// Those whose entry is intact.
+    IntactEntries,
+    /// Those with a hint record or a key in these bytes of the hint file.
+    Block(Range<u64>),
+}
+
 /// After the scan: the last batch, the header of the new pair that fences
 /// the last one, and the rebuilt hints of its tail batches to write back.
 fn next_pair(
@@ -1071,7 +1081,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// not a sealed pair with hints missing. Next to a damaged entry the
     /// fence goes first: a crash that tears this write would otherwise leave
     /// nothing that proves the batch durable, and the next open would drop
-    /// it.
+    /// it. From the fence on, every open holds a record with a damaged entry,
+    /// so it is declared before the fence.
     async fn seal_tail(
         &mut self,
         rewrite: Option<Rewrite>,
@@ -1082,11 +1093,14 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             .iter()
             .any(|(_, _, writes, _)| writes.iter().any(|write| write.damaged));
         if damaged {
+            for (at, _, writes, _) in &batches {
+                self.declare_rewrite(number, writes, *at, &Rewritten::DamagedEntries);
+            }
             self.start_pair(fence).await?;
         }
         let mut rewritten = false;
         for (at, bytes, writes, rebuilt) in batches {
-            self.declare_rewrite(number, &writes, at, None);
+            self.declare_rewrite(number, &writes, at, &Rewritten::IntactEntries);
             let mut buf = block_buf(bytes.len());
             buf.as_mut_slice().copy_from_slice(&bytes);
             write_blocks_durable(&self.pairs[&number].hint, at / BLOCK_U64, buf).await?;
@@ -1304,14 +1318,14 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
 
     /// Declare the live records of `writes`, all the writes of the batch
     /// whose hint region starts at `hint_off` in pair `file`'s hint file,
-    /// as it is written again: the whole region, or only the bytes of
-    /// `block` (see [`records::declare_rewrite`]).
+    /// as it is written again: those of `rewritten` (see
+    /// [`records::declare_rewrite`]).
     fn declare_rewrite(
         &self,
         file: u64,
         writes: &[Resolved],
         hint_off: u64,
-        block: Option<&Range<u64>>,
+        rewritten: &Rewritten,
     ) {
         if let Some(shard) = &self.config.shard
             && moonpool_buggify::record::is_active()
@@ -1321,12 +1335,14 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             let count = u16::try_from(writes.len()).expect("bounded by MAX_BATCH_RECORDS");
             let slots_end = hint_off + slot_blocks(count) * BLOCK_U64;
             let end = slots_end + key_area_len(writes.iter().map(|w| &w.ident));
-            let touches = |write: &Resolved| {
-                block.is_none_or(|block| {
+            let touches = |write: &Resolved| match rewritten {
+                Rewritten::DamagedEntries => write.damaged,
+                Rewritten::IntactEntries => !write.damaged,
+                Rewritten::Block(block) => {
                     let slot = write.hint_at..write.hint_at + RECORD_U64;
                     let meets = |r: &Range<u64>| r.start < block.end && block.start < r.end;
                     meets(&slot) || write.key_area().is_some_and(|area| meets(&area))
-                })
+                }
             };
             records::declare_rewrite::<K>(shard, (&hint, &data), writes, (slots_end, end), |w| {
                 touches(w) && self.is_live(file, w)

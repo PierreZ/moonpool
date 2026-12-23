@@ -462,12 +462,14 @@ where
 }
 
 /// Spawn the root task of the simulated process at `owner`: every task it
-/// spawns inherits the owner ([`current_owner`]).
+/// spawns inherits the owner. A test that drives a `SimWorld` by hand uses it
+/// for code that declares records: a declaration belongs to a boot of its
+/// process.
 ///
 /// # Panics
 ///
 /// As [`spawn`].
-pub(crate) fn spawn_owned<T, F>(name: &str, owner: std::net::IpAddr, future: F) -> JoinHandle<T>
+pub fn spawn_owned<T, F>(name: &str, owner: std::net::IpAddr, future: F) -> JoinHandle<T>
 where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,

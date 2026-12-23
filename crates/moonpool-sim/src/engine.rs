@@ -313,6 +313,11 @@ pub struct CopyRead {
     pub dirty: bool,
     /// The records lost on their own, while the rest of the copy is whole.
     pub records: Records,
+    /// Among what is damaged, the whole copy (`None`) or the records that
+    /// are lost only because the code itself says that it holds a record of
+    /// which a part never landed (`record::Location::kept`). No fault
+    /// damaged them now: they are an act of the code.
+    pub holed: BTreeSet<Option<u64>>,
 }
 
 impl Records {
@@ -1923,6 +1928,7 @@ impl Engine {
             ruined,
             dirty,
             records,
+            holed,
         } = read;
         // Damage on the first read of a copy the code listed was there
         // before the call.
@@ -1953,7 +1959,9 @@ impl Engine {
         }
         let write = self.write_cause(ip, name);
         self.settle_copy(ip, name, |id| {
-            if id.map_or(damaged, |id| hurt.contains(&id)) {
+            if holed.contains(&id) {
+                Cause::Code
+            } else if id.map_or(damaged, |id| hurt.contains(&id)) {
                 damage
             } else {
                 write

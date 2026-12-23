@@ -48,6 +48,10 @@ struct Declaration {
     /// keys count as no key: damage on its bytes costs what damage on
     /// bytes with no key costs (rule 2).
     abandoned: bool,
+    /// The code keeps a location of it that an earlier declaration wrote
+    /// (`record::Location::kept`): it holds the record from the declaration
+    /// on, and no end of the boot takes it back.
+    held: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +71,13 @@ struct Location {
     /// record there (rule 3 counts only damaged and never landed
     /// locations). A crash that takes the key back is not the code's act.
     retired: bool,
+    /// The code keeps what the disk holds here, and writes no more of it
+    /// (`record::Location::kept`).
+    kept: bool,
+    /// The parts of a kept location that never landed: an earlier
+    /// declaration of the record was cut there. The code says that it holds
+    /// the record, so the hole counts as damage until a write fills it.
+    absent: Vec<Range<u64>>,
 }
 
 impl Declaration {
@@ -75,17 +86,38 @@ impl Declaration {
     fn tears(&self, carried: impl Fn(u16) -> u64) -> bool {
         self.locations.iter().enumerate().any(|(index, at)| {
             let index = u16::try_from(index).unwrap_or(u16::MAX);
-            !at.retired && !at.holds(carried(index))
+            !at.retired && !self.holds(at, carried(index))
         })
+    }
+
+    /// Whether the location `at` of this declaration holds its record, when
+    /// `carried` of its bytes carry its key. A record with a kept location
+    /// (`held`) is there also when a crash takes the locations that the code
+    /// writes beside it: the header of the entry still names the record.
+    fn holds(&self, at: &Location, carried: u64) -> bool {
+        at.holds(carried) || (self.held && !at.kept && !at.retired)
+    }
+
+    /// Whether a part of a kept location never landed.
+    fn has_hole(&self) -> bool {
+        self.locations.iter().any(|at| !at.absent.is_empty())
     }
 }
 
 impl Location {
     /// Whether the location still holds its record when `carried` of its
-    /// bytes carry its key: all of them, or some of them once the code cut
-    /// the rest away (a later batch over the padding, a trim).
+    /// bytes carry its key: all of them but those that never landed
+    /// (`absent`), or some of them once the code cut the rest away (a later
+    /// batch over the padding, a trim).
     fn holds(&self, carried: u64) -> bool {
-        carried == self.bytes.end - self.bytes.start || (self.retired && carried > 0)
+        let absent: u64 = self.absent.iter().map(|part| part.end - part.start).sum();
+        carried + absent == self.bytes.end - self.bytes.start || (self.retired && carried > 0)
+    }
+
+    /// Whether the location shows a hole when `carried` of its bytes carry
+    /// its key: what landed is there, and the rest never came.
+    fn shows_hole(&self, carried: u64) -> bool {
+        carried > 0 && !self.absent.is_empty()
     }
 }
 
@@ -103,6 +135,9 @@ pub(crate) struct RecordBook {
     /// The declarations with adopted bytes that their owner may still
     /// write (see `Location::adopted`).
     adopting: BTreeSet<u64>,
+    /// The declarations that had a hole when they were made (see
+    /// `Location::absent`).
+    holed: BTreeSet<u64>,
     /// The number of declarations after the last sweep of dead ones.
     swept_at: usize,
     /// Every shard, store and path named so far, kept once: a declaration
@@ -333,6 +368,8 @@ impl RecordBook {
                     unwritten,
                     adopted: Vec::new(),
                     retired: false,
+                    kept: location.kept,
+                    absent: Vec::new(),
                 }
             })
             .collect();
@@ -349,6 +386,7 @@ impl RecordBook {
                 store,
                 locations,
                 abandoned: false,
+                held: false,
             },
         );
         self.pending.push(number);
@@ -427,8 +465,31 @@ impl RecordBook {
                     .collect();
                 location.adopted.push(run.clone());
             }
+            if location.kept && !bytes.is_empty() {
+                // The code writes no more here. When it does all the same,
+                // the write keeps the key, as one over adopted bytes.
+                location.absent = std::mem::take(&mut location.unwritten);
+                location.adopted.extend(location.absent.iter().cloned());
+                if !location.absent.is_empty() {
+                    crate::assert_reachable!("fault engine: a kept record has a hole");
+                    self.holed.insert(number);
+                }
+            }
             if !bytes.is_empty() {
                 self.adopting.insert(number);
+            }
+        }
+        if let Some(declaration) = self.declarations.get_mut(&number)
+            && declaration
+                .locations
+                .iter()
+                .any(|at| at.kept && !at.adopted.is_empty())
+        {
+            // The code holds the record already, so the declaration waits
+            // for nothing. The writes of the other locations keep the key.
+            declaration.held = true;
+            for at in declaration.locations.iter_mut().filter(|at| !at.kept) {
+                at.adopted.append(&mut at.unwritten);
             }
         }
         self.drop_landed();
@@ -575,11 +636,12 @@ impl RecordBook {
             else {
                 continue;
             };
-            location.unwritten = location
-                .unwritten
-                .iter()
-                .flat_map(|part| subtract(part, bytes))
-                .collect();
+            for parts in [&mut location.unwritten, &mut location.absent] {
+                *parts = parts
+                    .iter()
+                    .flat_map(|part| subtract(part, bytes))
+                    .collect();
+            }
         }
         self.drop_landed();
     }
@@ -641,6 +703,15 @@ impl RecordBook {
             .collect()
     }
 
+    /// Whether `ip` may hold a record with a hole in a location that it
+    /// keeps (see `Location::absent`).
+    pub(crate) fn may_hold_holes(&self, ip: IpAddr) -> bool {
+        self.holed
+            .iter()
+            .filter_map(|number| self.declarations.get(number))
+            .any(|declaration| declaration.owner == Some(ip) && declaration.has_hole())
+    }
+
     /// The declarations that the process at `ip` still writes.
     pub(crate) fn pending_of(&self, ip: IpAddr) -> BTreeSet<u64> {
         self.pending
@@ -698,11 +769,15 @@ impl RecordBook {
     pub(crate) fn any_whole<'a>(&self, maps: impl IntoIterator<Item = &'a KeyMap>) -> bool {
         self.carried(maps).iter().any(|(number, locations)| {
             !self.pending.contains(number)
-                && !self.is_torn(*number, locations)
-                && self
-                    .declarations
-                    .get(number)
-                    .is_some_and(|declaration| !declaration.abandoned)
+                && self.declarations.get(number).is_some_and(|declaration| {
+                    let mut places = (0u16..).zip(&declaration.locations);
+                    !declaration.abandoned
+                        && !declaration.has_hole()
+                        && places.all(|(index, at)| {
+                            let carried = locations.get(&index).copied().unwrap_or_default();
+                            at.retired || at.holds(carried)
+                        })
+                })
         })
     }
 
@@ -760,8 +835,9 @@ impl RecordBook {
         }
         self.declarations.retain(|number, _| live.contains(number));
         let declarations = &self.declarations;
-        self.adopting
-            .retain(|number| declarations.contains_key(number));
+        for numbers in [&mut self.adopting, &mut self.holed] {
+            numbers.retain(|number| declarations.contains_key(number));
+        }
         self.swept_at = self.declarations.len();
     }
 
@@ -959,13 +1035,18 @@ impl RecordBook {
             .collect()
     }
 
-    /// Whether a crash abandons a declaration of `seen` (rule 6): one a
-    /// process still writes, or one with a part of its bytes gone.
-    pub(crate) fn crash_abandons_any(&self, seen: &SeenDeclarations) -> bool {
+    /// Whether a crash cuts a declaration of `seen` short: it abandons one
+    /// that a process still writes, or one with a part of its bytes gone
+    /// (rule 6), and it takes the writes still to come beside a kept
+    /// location.
+    pub(crate) fn crash_cuts_any(&self, seen: &SeenDeclarations) -> bool {
         seen.iter().any(|(number, seen)| {
-            self.declarations
-                .get(number)
-                .is_some_and(|declaration| self.crash_abandons(*number, declaration, seen))
+            self.declarations.get(number).is_some_and(|declaration| {
+                self.crash_abandons(*number, declaration, seen)
+                    || (declaration.held
+                        && (declaration.locations.iter())
+                            .any(|at| !at.kept && !at.adopted.is_empty()))
+            })
         })
     }
 
@@ -1055,16 +1136,30 @@ impl RecordBook {
             let mut bad = 0;
             let mut complete = true;
             let mut removed = false;
+            // Some location damaged, and every location damaged: nothing of
+            // the record reads.
+            let (mut hurt, mut spent) = (false, true);
             // A declaration whose writes are still coming is not bad where
             // they have not landed yet: the code is writing it.
             let writing = self.pending.contains(number);
             for (index, location) in declaration.locations.iter().enumerate() {
                 let index = u16::try_from(index).unwrap_or(u16::MAX);
-                let (carried, damaged) = seen.locations.get(&index).copied().unwrap_or_default();
-                let held = location.holds(carried);
+                let shown = seen.locations.get(&index).copied().unwrap_or_default();
+                let (carried, damaged) = shown;
+                // A hole is not a bad location: it costs the record, and not
+                // the rest of the store.
+                let hurts =
+                    damaged || (fault.holes == Holes::Damaged && location.shows_hole(carried));
+                hurt |= hurts;
+                spent &= hurts;
+                let landed = location.holds(carried);
+                let held = declaration.holds(location, carried);
                 complete &= held;
                 removed |= location.retired && !held;
-                if damaged || !(held || location.retired || writing) {
+                // Nor where it writes over adopted bytes, or beside a
+                // location that it keeps.
+                let writing = writing || !(fault.ends_boot() || location.adopted.is_empty());
+                if damaged || !(landed || location.retired || writing) {
                     bad += 1;
                 }
             }
@@ -1080,7 +1175,6 @@ impl RecordBook {
                 view.whole.extend(lost.iter().cloned());
                 view.ruined.extend(lost);
             }
-            let hurt = seen.locations.values().any(|(_, damaged)| *damaged);
             if complete || removed || (writing && hurt) {
                 // A declaration the code took away stands in the way of
                 // the earlier ones: the code no longer holds the record
@@ -1088,14 +1182,7 @@ impl RecordBook {
                 // declaration still being written with damage on what
                 // landed is the copy it will be: damaged.
                 let damaged = (complete || writing) && hurt;
-                // Every location damaged: nothing of the record reads.
-                let spent = damaged
-                    && (0..declaration.locations.len()).all(|index| {
-                        let index = u16::try_from(index).unwrap_or(u16::MAX);
-                        seen.locations
-                            .get(&index)
-                            .is_some_and(|(_, damaged)| *damaged)
-                    });
+                let spent = damaged && spent;
                 let slot = copies
                     .entry((
                         Arc::clone(&declaration.shard),
@@ -1153,7 +1240,7 @@ impl RecordBook {
             };
             let held = |(index, at): (usize, &Location)| {
                 let index = u16::try_from(index).unwrap_or(u16::MAX);
-                at.holds(locations.get(&index).copied().unwrap_or_default())
+                declaration.holds(at, locations.get(&index).copied().unwrap_or_default())
             };
             let complete = declaration.locations.iter().enumerate().all(held);
             let removed = declaration
@@ -1294,7 +1381,7 @@ impl super::state::StorageState {
             .filter(|(_, file_id)| self.files.get(file_id).is_some_and(|file| file.given_up))
             .map(|((_, path), _)| path.clone())
             .collect();
-        let ends = fault.crash || fault.exit;
+        let ends = fault.ends_boot();
         let repairs = |shard: &String| self.repairs_of(shard);
         // A store that repairs pays for wrong bytes with no record anyway.
         let (exposed, linked) =
@@ -1326,6 +1413,16 @@ impl super::state::StorageState {
     }
 }
 
+/// How a view reads the holes of the locations that the code keeps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Holes {
+    /// As damage: the code says that it holds the record.
+    #[default]
+    Damaged,
+    /// As landed: the disk without the damage that the code itself said.
+    Landed,
+}
+
 /// A fault the book prices, as the bytes it changes: what it would damage,
 /// the files it would take away, and the keys of the write it rides on.
 /// The default changes nothing: the disk as it is.
@@ -1354,6 +1451,8 @@ pub(crate) struct Hypothesis {
     /// boot still being written is abandoned (rule 6), so damage on the
     /// bytes it already holds has no key.
     pub(crate) exit: bool,
+    /// How to read the holes of the kept locations (`Location::absent`).
+    pub(crate) holes: Holes,
     /// For each directory, the shards keyed in the files that lost their
     /// directory entry there: their keys went with the file, but those
     /// copies lost it.
@@ -1423,6 +1522,12 @@ pub(crate) struct Rekey {
 }
 
 impl Hypothesis {
+    /// Whether the fault ends the boot of the machine: the code writes
+    /// nothing more of what it declared.
+    fn ends_boot(&self) -> bool {
+        self.crash || self.exit
+    }
+
     /// Whether `declaration` is a record of a store that the code gave up.
     fn gave_up(&self, declaration: &Declaration) -> bool {
         let mut locations = declaration.locations.iter();

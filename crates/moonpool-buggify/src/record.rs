@@ -66,7 +66,9 @@
 //!
 //! The writes that follow the declaration land its locations, in one write
 //! or in several. A newer declaration of the same bytes overtakes an older
-//! one that no write landed there yet. Like
+//! one that no write landed there yet. A declaration can also name a
+//! location that the code keeps and does not write again
+//! ([`Location::kept`]): a hole there is damage. Like
 //! [`shard!`](crate::shard!), a declaration is **inert** outside a
 //! simulation: no sink is installed, the arguments are not evaluated, and
 //! nothing is recorded.
@@ -82,6 +84,8 @@ pub struct Location {
     pub path: String,
     /// The bytes of the record in that file.
     pub bytes: Range<u64>,
+    /// The code keeps what the disk holds there ([`Location::kept`]).
+    pub kept: bool,
 }
 
 impl Location {
@@ -90,6 +94,26 @@ impl Location {
         Self {
             path: path.as_ref().to_string_lossy().into_owned(),
             bytes,
+            kept: false,
+        }
+    }
+
+    /// The bytes `bytes` of the file at `path`, which the code keeps as the
+    /// disk holds them and does not write again: it writes the record at its
+    /// other locations. A journal says it of an entry when it writes only
+    /// the hint of that entry again.
+    ///
+    /// When an earlier declaration of the record landed bytes there, the
+    /// code holds the record from this declaration on, and the simulator
+    /// waits for no write: a crash before the writes of the other locations
+    /// does not abandon it. Bytes there that never landed are a hole: the
+    /// record is damaged, by an act of the code, until the code writes it
+    /// again. When nothing of the record landed there, this is a location as
+    /// [`new`](Self::new) makes it.
+    pub fn kept(path: impl AsRef<Path>, bytes: Range<u64>) -> Self {
+        Self {
+            kept: true,
+            ..Self::new(path, bytes)
         }
     }
 }
@@ -159,14 +183,15 @@ pub fn is_active() -> bool {
     SINK.with(|slot| slot.borrow().is_some())
 }
 
+impl<P: AsRef<Path>> From<(P, Range<u64>)> for Location {
+    fn from((path, bytes): (P, Range<u64>)) -> Self {
+        Self::new(path, bytes)
+    }
+}
+
 /// The locations of a `record!` call.
-pub fn locations<P: AsRef<Path>>(
-    locations: impl IntoIterator<Item = (P, Range<u64>)>,
-) -> Vec<Location> {
-    locations
-        .into_iter()
-        .map(|(path, bytes)| Location::new(path, bytes))
-        .collect()
+pub fn locations(locations: impl IntoIterator<Item: Into<Location>>) -> Vec<Location> {
+    locations.into_iter().map(Into::into).collect()
 }
 
 /// Send one declaration to the sink. Use [`record!`](crate::record!), which

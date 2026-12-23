@@ -862,6 +862,7 @@ impl World {
                 damaged: one(copy.record_damaged && !copy.damaged),
                 dirty: one(copy.record_dirty),
             },
+            ..CopyRead::default()
         };
         self.engine.expect_damage(ip(m));
         self.engine.copy_read(ip(m), NAMES[s], read);
