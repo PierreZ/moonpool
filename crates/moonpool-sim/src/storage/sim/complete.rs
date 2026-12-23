@@ -160,9 +160,10 @@ impl StorageEngine {
     /// repairs nothing (`shard!(.., repairs = false)`) refuses its copy for
     /// good, and a store that repairs damage may hold the record lost in
     /// memory until it fetches it again (a journal node marks the slot
-    /// faulty). So on a machine that holds a copy, the bytes asked for stay
-    /// marked damaged until the code writes them again, and the engine
-    /// keeps counting what the read cost.
+    /// faulty). So the records asked for stay marked damaged until the code
+    /// writes them again, and the engine keeps counting what the read cost.
+    /// This holds also on a machine that no shard names now: its store
+    /// reads its records before a declaration takes the machine in.
     fn misdirect_read(
         &mut self,
         (file_id, owner_ip, path): (FileId, IpAddr, &str),
@@ -191,14 +192,13 @@ impl StorageEngine {
         }
         assert_reachable!("disk fault: read served from the wrong offset");
         let unrepaired = self.state.loses_unrepaired_copy(owner_ip, &fault);
-        let holds = self.state.holds_copies(owner_ip);
         if let Some(file) = self.state.files.get_mut(&file_id) {
             if unrepaired {
                 file.image.mark_damaged_bytes(asked);
                 assert_reachable!(
                     "disk fault: a misdirected read cost a copy that repairs nothing"
                 );
-            } else if holds {
+            } else {
                 let records: Vec<Range<u64>> = file
                     .image
                     .keys()
