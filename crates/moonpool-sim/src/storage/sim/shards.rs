@@ -837,6 +837,7 @@ impl StorageState {
         if !view.is_clean()
             && let Some(guard) = self.shards.as_ref().and_then(|book| book.guard_of(ip))
         {
+            crate::assert_reachable!("fault engine: a guard pays for damage on its machine");
             whole.insert(guard);
         }
         (whole, records)
