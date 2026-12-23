@@ -1256,6 +1256,86 @@ impl StorageState {
         shards
     }
 
+    /// The files that a family claims for `shard`, on the machines with a
+    /// copy of it.
+    pub(crate) fn family_files_of(&self, shard: &str) -> Vec<Name> {
+        let mut found = Vec::new();
+        for (ip, files) in &self.families {
+            let mut claimed = files
+                .iter()
+                .filter(|(_, prefixes)| prefixes.iter().any(|prefix| shard.starts_with(&**prefix)))
+                .map(|(path, _)| (*ip, path.clone()))
+                .peekable();
+            if claimed.peek().is_some() && self.holds_copy_of(*ip, shard) {
+                found.extend(claimed);
+            }
+        }
+        found
+    }
+
+    fn holds_copy_of(&self, ip: IpAddr, shard: &str) -> bool {
+        (self.shards.as_ref()).is_some_and(|book| book.holds(ip, shard))
+    }
+
+    /// A declaration of `shard` landed. Of the files `before`, which a family
+    /// claimed for it until then, keep the shard as the owner of those whose
+    /// family has no shard left on the machine, when their store shows damage
+    /// or a loss.
+    ///
+    /// That damage was the cost of the shards that ended. With no owner left,
+    /// the store would look like one of no shard, and its old damage would
+    /// cost every other shard on the machine, with no fault to explain it. A
+    /// store with no damage keeps no owner: a new fault there has the price
+    /// of a store that waits for its first shard, or a later shard of the
+    /// family could start with copies that nobody paid for.
+    pub(crate) fn keep_owners(&mut self, shard: &str, before: &[Name]) {
+        if !self.kept_owners.is_empty() {
+            // A shard that lives owns its stores through the family again.
+            for name in self.family_files_of(shard) {
+                self.forget_kept_owners(&name);
+            }
+        }
+        let shard: std::sync::Arc<str> = std::sync::Arc::from(shard);
+        for name in before {
+            if self.holds_copy_of(name.0, &shard) {
+                continue;
+            }
+            let [_, families] = self.claims_of(name.0, &name.1);
+            let alive = self.expand_families(name.0, BTreeSet::new(), &families);
+            if alive.is_empty() {
+                self.keep_owner(name, &shard);
+            }
+        }
+    }
+
+    fn forget_kept_owners(&mut self, name: &Name) {
+        let claims = self.claims.get_mut(&name.0);
+        if let Some(shards) = claims.and_then(|files| files.get_mut(&name.1)) {
+            let kept = &self.kept_owners;
+            shards.retain(|shard| !kept.contains(&(name.clone(), std::sync::Arc::clone(shard))));
+        }
+        self.kept_owners.retain(|(kept, _)| kept != name);
+    }
+
+    /// `shard`, which ended, pays for what the store of `name` lost: for the
+    /// names of its family that a crash took, and for its damage.
+    fn keep_owner(&mut self, name: &Name, shard: &std::sync::Arc<str>) {
+        for ((owner, _), entry) in &mut self.lost_entries {
+            let of_family = |prefix: &std::sync::Arc<str>| shard.starts_with(&**prefix);
+            if *owner == name.0 && entry.owners.is_empty() && entry.families.iter().any(of_family) {
+                entry.owners.insert(std::sync::Arc::clone(shard));
+            }
+        }
+        if self.costs_others(name.0, directory_of(&name.1)) {
+            let files = self.claims.entry(name.0).or_default();
+            let shards = files.entry(name.1.clone()).or_default();
+            if shards.insert(std::sync::Arc::clone(shard)) {
+                self.kept_owners
+                    .insert((name.clone(), std::sync::Arc::clone(shard)));
+            }
+        }
+    }
+
     /// The claims on the file `path` of `ip`: the shards, and the prefixes
     /// of the families.
     pub(crate) fn claims_of(&self, ip: IpAddr, path: &str) -> [BTreeSet<std::sync::Arc<str>>; 2] {
@@ -3022,6 +3102,177 @@ mod tests {
             sim.inner.read().storage.state.claimed_on(ip(A)).is_empty(),
             "a wipe forgets the claim"
         );
+    }
+
+    /// Each shard whose copy on A counts as damaged, whole or in a record.
+    fn damaged_on_a(sim: &SimWorld) -> BTreeSet<String> {
+        let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+        marks
+            .damaged
+            .into_iter()
+            .chain(marks.records.into_keys())
+            .collect()
+    }
+
+    /// The code of A says, through `shard!`, that `name` lives on A, B and C.
+    fn declare_live(sim: &mut SimWorld, name: &'static str) {
+        owned(sim, A, async move {
+            let members = [A, B, C].map(str::to_string);
+            moonpool_buggify::shard!(name, keep = Keep::Majority, members = members);
+        });
+    }
+
+    /// A store of a family, with a record of no shard in it: its last shard
+    /// `fam 1` ends, and the store stays on the disk with its damage, on a
+    /// record or on bytes with no record. That damage was the cost of the
+    /// shard that ended, so it costs no other shard of the machine. (paros
+    /// journal-sim, two journals on the same machines, level top: journal 1
+    /// ended its last matchmaker shard, and an old record of that store that
+    /// did not read then cost every shard of journal 2.)
+    #[test]
+    fn damage_in_a_store_of_a_family_ends_with_its_last_shard() {
+        for bare in [false, true] {
+            let mut sim = family_store(bare);
+            declare_live(&mut sim, "fam 1");
+            declare_live(&mut sim, "fam 2");
+            strike(&mut sim, "d/meta");
+            assert_eq!(damaged_on_a(&sim), names(&["fam 1", "fam 2"]), "{bare}");
+            end_shard(&mut sim, "fam 1");
+            assert_eq!(damaged_on_a(&sim), names(&["fam 2"]), "{bare}");
+            end_shard(&mut sim, "fam 2");
+            assert_eq!(damaged_on_a(&sim), names(&[]), "{bare}");
+            // The store is a copy of a later shard of the family.
+            declare_live(&mut sim, "fam 3");
+            assert_eq!(damaged_on_a(&sim), names(&["fam 3"]), "{bare}");
+        }
+    }
+
+    /// The shards of a family ended while its store had no damage: it may
+    /// still be the copy of a later shard, so a fault there is not free. The
+    /// same holds before the first shard, and once a later shard lived there
+    /// and the damage of an earlier one is repaired.
+    #[test]
+    fn a_whole_store_of_a_family_with_no_shard_costs_the_machine() {
+        for bare in [false, true] {
+            for lives in 0..3 {
+                let mut sim = family_store(bare);
+                for life in 0..lives {
+                    declare_live(&mut sim, "fam 1");
+                    if life == 0 && lives == 2 {
+                        strike(&mut sim, "d/meta");
+                        end_shard(&mut sim, "fam 1");
+                        declare_live(&mut sim, "fam 1");
+                        write_store(&mut sim, "d/meta", bare);
+                    }
+                    end_shard(&mut sim, "fam 1");
+                }
+                assert_eq!(damaged_on_a(&sim), names(&[]), "bare {bare}, {lives}");
+                strike(&mut sim, "d/meta");
+                assert_eq!(damaged_on_a(&sim), names(&["s"]), "bare {bare}, {lives}");
+            }
+        }
+    }
+
+    /// The same when a crash takes the name of the store.
+    #[test]
+    fn a_lost_store_of_a_family_ends_with_its_last_shard() {
+        for bare in [false, true] {
+            let mut sim = family_store(bare);
+            let name = (ip(A), "d/meta".to_string());
+            sim.inner.write().storage.state.durable_paths.remove(&name);
+            let book = sim.inner.read().storage.shard_book().cloned();
+            crash_a(&mut sim, &book.expect("the book"));
+            assert!(!sim.inner.read().storage.state.lost_entries.is_empty());
+            declare_live(&mut sim, "fam 1");
+            assert_eq!(damaged_on_a(&sim), names(&["fam 1"]), "bare {bare}");
+            end_shard(&mut sim, "fam 1");
+            assert_eq!(damaged_on_a(&sim), names(&[]), "bare {bare}");
+        }
+    }
+
+    /// Each store of the family is judged alone: the damage of one hides
+    /// none of the other, and a loss in one gives no owner to a whole one.
+    #[test]
+    fn each_store_of_a_family_ends_alone() {
+        for [bad, other] in [["d/meta", "g/meta"], ["g/meta", "d/meta"]] {
+            for lost in [false, true] {
+                for both in [false, true] {
+                    let case = format!("{bad} lost {lost}, both {both}");
+                    let mut sim = family_store(true);
+                    write_store(&mut sim, "g/meta", true);
+                    declare_live(&mut sim, "fam 1");
+                    if lost {
+                        let name = (ip(A), bad.to_string());
+                        sim.inner.write().storage.state.durable_paths.remove(&name);
+                        let book = sim.inner.read().storage.shard_book().cloned();
+                        crash_a(&mut sim, &book.expect("the book"));
+                    } else {
+                        strike(&mut sim, bad);
+                    }
+                    if both {
+                        strike(&mut sim, other);
+                    }
+                    end_shard(&mut sim, "fam 1");
+                    assert_eq!(damaged_on_a(&sim), names(&[]), "{case}");
+                    if !both {
+                        strike(&mut sim, other);
+                        assert_eq!(damaged_on_a(&sim), names(&["s"]), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A store in `d/meta` on A that the family `fam` claims, with a record
+    /// that names no shard unless `bare`. The shard `s` is on A too, with a
+    /// store of its own in `e/f`. Declarations go through `shard!`.
+    fn family_store(bare: bool) -> SimWorld {
+        let (mut sim, book) = world();
+        sim.set_storage_config(StorageConfiguration {
+            unsynced_dir_entry_loss_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        });
+        let sink = crate::runner::shard::ShardSink::new(book, sim.downgrade());
+        moonpool_buggify::shard::set_sink(Box::new(sink));
+        write_on(&mut sim, A, &[("e/f", Said::Record(1))], true);
+        write_store(&mut sim, "d/meta", bare);
+        sim
+    }
+
+    fn write_store(sim: &mut SimWorld, path: &'static str, bare: bool) {
+        let provider = sim.storage_provider(ip(A));
+        owned(sim, A, async move {
+            let directory = parent_directory(path);
+            provider.create_dir_all(directory).await.expect("mkdir");
+            provider.sync_dir(".").await.expect("sync dir");
+            let file = provider
+                .open(path, OpenOptions::create_write())
+                .await
+                .expect("open");
+            if !bare {
+                moonpool_buggify::record!("", 1, [(path, 0..512)]);
+            }
+            file.write_at(0, &[7; 512]).await.expect("write");
+            file.sync_all().await.expect("sync");
+            provider.sync_dir(directory).await.expect("sync dir");
+            moonpool_buggify::record::claim_family("fam", path);
+        });
+    }
+
+    fn strike(sim: &mut SimWorld, path: &str) {
+        sim.corrupt_process_file_bytes(ip(A), path, 0..512)
+            .expect("corrupt");
+    }
+
+    /// The code of A ends the shard `name`.
+    fn end_shard(sim: &mut SimWorld, name: &'static str) {
+        owned(sim, A, async move {
+            moonpool_buggify::shard!(name, gone);
+        });
+    }
+
+    fn names(shards: &[&str]) -> BTreeSet<String> {
+        shards.iter().map(ToString::to_string).collect()
     }
 
     /// A crash that loses an unsynced directory costs the copy until a

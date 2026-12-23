@@ -327,6 +327,20 @@ impl SimWorld {
         self.inner.read().storage.refresh_shard_names(names);
     }
 
+    /// Run `declare`, a declaration of `shard`. A store that a family claims
+    /// keeps the shard as its owner when the declaration ends the last one of
+    /// the family there and the store shows damage. Draws no randomness.
+    pub(crate) fn declare_in_families(&self, shard: &str, declare: impl FnOnce()) {
+        let (before, any_kept) = {
+            let storage = &self.inner.read().storage;
+            (storage.family_files_of(shard), storage.keeps_owners())
+        };
+        declare();
+        if any_kept || !before.is_empty() {
+            self.inner.write().storage.keep_owners(shard, &before);
+        }
+    }
+
     /// One step of the run for the fault engine: read the disks (at most
     /// every 100 ms of simulated time), count each shard's time at its
     /// room, and assert that no set is below its rule unless a fault of

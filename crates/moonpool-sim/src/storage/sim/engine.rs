@@ -693,6 +693,26 @@ impl StorageEngine {
         self.state.refresh_shards(None);
     }
 
+    /// The files that a family claims for `shard`, on the machines with a
+    /// copy of it.
+    pub(crate) fn family_files_of(&self, shard: &str) -> Vec<super::state::Name> {
+        self.state.family_files_of(shard)
+    }
+
+    /// Whether a store keeps a shard that ended as its owner.
+    pub(crate) fn keeps_owners(&self) -> bool {
+        !self.state.kept_owners.is_empty()
+    }
+
+    /// A declaration of `shard` landed, and `before` are its
+    /// [`family_files_of`](Self::family_files_of) from before it: see
+    /// [`StorageState::keep_owners`].
+    ///
+    /// [`StorageState::keep_owners`]: super::state::StorageState::keep_owners
+    pub(crate) fn keep_owners(&mut self, shard: &str, before: &[super::state::Name]) {
+        self.state.keep_owners(shard, before);
+    }
+
     /// Read the copies of `names` (every shard for `None`) off the disks.
     pub(crate) fn refresh_shard_names(&self, names: Option<&[String]>) {
         self.state.refresh_shards(names);
@@ -2321,6 +2341,9 @@ impl StorageEngine {
         self.state.records.crashed(ip);
         self.state.claims.remove(&ip);
         self.state.families.remove(&ip);
+        self.state
+            .kept_owners
+            .retain(|((owner, _), _)| *owner != ip);
         self.state.given_up.remove(&ip);
         self.state.cut_files.retain(|(owner, _), _| *owner != ip);
         self.state.wipe_units(ip);
