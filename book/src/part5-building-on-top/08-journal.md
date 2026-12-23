@@ -457,7 +457,12 @@ the data file and of the hint file (identifier `u64::MAX - 1 - n` for pair
 `n`), declared when the pair is created and when a scrub rewrites a copy.
 A store that repairs nothing (`shard!(.., repairs = false)`) reads around
 damage with no key, so only these records tell the simulator that damage
-on both copies of a twin loses the store. Beside a last batch that a crash tore, damage with no key in the hint file
+on both copies of a twin loses the store. Damage with no key in both files
+of a pair costs the store too: past the last batch, wrong bytes in the data
+file and in the hint file look like an acknowledged batch that lost both
+copies, and the open refuses with a double fault. So does the damaged entry
+of a position that was written again later, once its hint is damaged too.
+Beside a last batch that a crash tore, damage with no key in the hint file
 costs the store too, until the header of the next pair is durable: the empty
 hint blocks of that batch, once damaged, look like the hints of an
 acknowledged one, and the open refuses with a double fault. A journal that
