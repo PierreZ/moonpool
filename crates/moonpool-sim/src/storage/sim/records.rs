@@ -266,13 +266,6 @@ impl RecordBook {
             .collect()
     }
 
-    /// [`shards_alive_in`](Self::shards_alive_in), as of the last sync of
-    /// `image`.
-    pub(crate) fn shards_durably_alive_in(&self, image: &FileImage) -> BTreeSet<Arc<str>> {
-        let keys: Vec<(Range<u64>, Key)> = image.durable_keys().runs().collect();
-        self.shards_of(&keys)
-    }
-
     /// The shards whose declarations key some byte of `image` as of its
     /// last sync: what a file a crash brings back holds.
     pub(crate) fn shards_durably_keyed_in(&self, image: &FileImage) -> BTreeSet<Arc<str>> {
@@ -868,7 +861,14 @@ impl RecordBook {
             view.ruined.extend(shards.iter().cloned());
         }
         view.machine |= fault.unsaid != Unsaid::Nothing;
-        view.unowned |= fault.unsaid == Unsaid::Record;
+        // A lost record that names no shard may be of any copy, also one
+        // that the crash abandons.
+        view.unowned |= fault.unsaid == Unsaid::Record
+            || files.iter().any(|(path, image, _)| {
+                fault.lost.iter().any(|lost| lost == path)
+                    && !fault.claimed.contains_key(directory_of(path))
+                    && self.shards_keyed_in(image).contains("")
+            });
         for (directory, owners) in &fault.lost_owned {
             view.whole.extend(owners.iter().cloned());
             view.whole.extend(
