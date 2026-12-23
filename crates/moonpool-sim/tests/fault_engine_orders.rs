@@ -66,7 +66,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use moonpool_sim::engine::{Engine, Fault, Keep, Live, Records};
+use moonpool_sim::engine::{CopyRead, Engine, Fault, Keep, Live, Records};
 
 /// The machines: the first three hold `s`, the last two hold `t`.
 const M: usize = 4;
@@ -846,6 +846,28 @@ impl World {
         Self { engine, model }
     }
 
+    /// The simulator reads the disk of `m`: the engine learns of a damage
+    /// that it admitted, and of a repair, from the read. A copy that is
+    /// damaged whole shows no damaged record on its own.
+    fn show_judged(&mut self, m: usize, s: usize) {
+        let copy = self.model.shards[s].copies[m];
+        let one = |shows: bool| -> BTreeSet<u64> {
+            (shows && s == S).then_some(RECORD).into_iter().collect()
+        };
+        let read = CopyRead {
+            damaged: copy.damaged,
+            ruined: false,
+            dirty: copy.dirty,
+            records: Records {
+                damaged: one(copy.record_damaged && !copy.damaged),
+                dirty: one(copy.record_dirty),
+            },
+        };
+        self.engine.expect_damage(ip(m));
+        self.engine.copy_read(ip(m), NAMES[s], read);
+        self.engine.expect_nothing();
+    }
+
     /// The records of `s` as the disk of `m` shows them.
     fn show_records(&mut self, m: usize) {
         let copy = self.model.shards[S].copies[m];
@@ -875,7 +897,16 @@ impl World {
         }
         let mut after = self.clone();
         after.model.apply(event);
-        after.tell(event);
+        // Known gap (#804, point 10): a read blames the code for all the
+        // damage on a machine that crashes itself, also for a fault that the
+        // engine admitted there. The test tells the engine of that fault
+        // itself, which the simulator does not do.
+        let shown = match event {
+            Event::Damage(m, _) => !self.model.machines[m].own,
+            Event::Repair(..) => true,
+            _ => false,
+        };
+        after.tell(event, shown);
         after.model.read(event);
         // (b): a judged fault costs no set its rule, now or as it lands.
         if event.fault().is_some() || matches!(event, Event::Lands { .. }) {
@@ -890,8 +921,16 @@ impl World {
         Some(after.judge().map(|()| after))
     }
 
-    /// Tell the engine what happened, as the simulator does.
-    fn tell(&mut self, event: Event) {
+    /// Tell the engine what happened, as the simulator does. `shown`: by a
+    /// read of the disk.
+    fn tell(&mut self, event: Event, shown: bool) {
+        // A repair of the whole copy shows the record that is still damaged.
+        if let Event::Damage(m, s) | Event::Repair(m, s) = event
+            && shown
+        {
+            self.show_judged(m, s);
+            return;
+        }
         if let Some(fault) = event.fault() {
             self.engine.apply(&fault).expect("the engine allowed it");
             return;
