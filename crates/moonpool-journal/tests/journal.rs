@@ -2,6 +2,7 @@
 //! rolls, the floor and tombstones, every row of the recovery table, the
 //! metainfo copies, and crash loops under two fault models.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -3085,6 +3086,48 @@ fn a_scrub_clears_the_padding_of_a_batch_that_rotted() {
         assert_eq!((again.padding_repaired, again.stale), (0, 0), "{again:?}");
         let (_, bytes) = read(&mut sim, journal, 3).await;
         assert_eq!(bytes.expect("read").len(), 100);
+    });
+}
+
+/// The journal of a machine that belongs to no shard (a manifest) holds
+/// damage, which costs the machine its copy of a shard. The program clears it
+/// with a scrub and a merge: the damaged file is gone from the disk once the
+/// merge returns, so the machine has its copy back with no crash.
+#[test]
+fn a_machine_has_its_copy_back_once_a_merge_removed_the_damage() {
+    runtime().block_on(async {
+        let mut sim = sim(76);
+        let shards = sim.install_shard_book(&[ip()]);
+        moonpool_buggify::shard!(
+            "other",
+            keep = moonpool_buggify::shard::Keep::AtLeast(0),
+            members = [ip()],
+            repairs = false
+        );
+        let mut journal = run(&mut sim, |provider| async move {
+            let unnamed = JournalConfig::small();
+            Journal::<_>::create(provider, DIR, JOURNAL, unnamed, b"born").await
+        })
+        .await
+        .expect("create");
+        for position in 1..=5 {
+            journal = put(&mut sim, journal, &[(position, 1, 100)]).await;
+        }
+        assert!(shards.lost("other").is_empty(), "no fault yet");
+        let entry = journal.layout(3).expect("live").entry;
+        let padding = entry.bytes.end + 10;
+        sim.corrupt_process_file_bytes(ip(), &entry.path, padding..padding + 1)
+            .expect("corrupt");
+        assert_eq!(shards.lost("other"), BTreeSet::from([ip()]));
+        let (journal, found) = scrub_pass(&mut sim, journal, 0).await;
+        assert_eq!(found.stale, 1, "{found:?}");
+        let (journal, _) = merge(&mut sim, journal, u64::MAX).await;
+        assert!(!journal.holds_stale_damage());
+        assert!(
+            shards.lost("other").is_empty(),
+            "a crash can bring the damage back"
+        );
+        moonpool_buggify::shard::clear_sink();
     });
 }
 

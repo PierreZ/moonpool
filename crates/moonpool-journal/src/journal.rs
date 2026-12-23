@@ -672,19 +672,26 @@ async fn list_pairs<P: LocalStorageProvider>(
     Ok(pairs)
 }
 
-/// Delete pair `number`'s files, whichever exist.
-async fn delete_pair<P: LocalStorageProvider>(
+/// Delete the files of each pair of `numbers`, whichever exist, durably:
+/// a crash after this brings none back, nor the damage that a merge removed
+/// with them.
+async fn delete_pairs<P: LocalStorageProvider>(
     provider: &P,
     dir: &str,
-    number: u64,
+    numbers: &[u64],
 ) -> std::io::Result<()> {
-    for name in [data_name(number), hint_name(number)] {
-        let path = format!("{dir}/{name}");
-        if provider.exists(&path).await? {
-            provider.delete(&path).await?;
+    for number in numbers {
+        for name in [data_name(*number), hint_name(*number)] {
+            let path = format!("{dir}/{name}");
+            if provider.exists(&path).await? {
+                provider.delete(&path).await?;
+            }
         }
     }
-    Ok(())
+    if numbers.is_empty() {
+        return Ok(());
+    }
+    provider.sync_dir(dir).await
 }
 
 /// Delete the journal in `dir`, durably, with every other file there: the
@@ -735,10 +742,9 @@ async fn drop_below<P: LocalStorageProvider>(
     first: u64,
 ) -> std::io::Result<(BTreeMap<u64, (bool, bool)>, u32)> {
     let alive = listed.split_off(&first);
-    for &number in listed.keys() {
-        delete_pair(provider, dir, number).await?;
-    }
-    let removed = u32::try_from(listed.len()).unwrap_or(u32::MAX);
+    let dead: Vec<u64> = listed.into_keys().collect();
+    delete_pairs(provider, dir, &dead).await?;
+    let removed = u32::try_from(dead.len()).unwrap_or(u32::MAX);
     Ok((alive, removed))
 }
 
@@ -1148,8 +1154,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// to come back after a crash, its header would fence the active pair
     /// before the batches committed since.
     async fn drop_half_made(&self, number: u64) -> std::io::Result<()> {
-        delete_pair(&self.provider, &self.dir, number).await?;
-        self.provider.sync_dir(&self.dir).await
+        delete_pairs(&self.provider, &self.dir, &[number]).await
     }
 
     /// Open every listed pair, read through to the device, and its header.
@@ -1170,7 +1175,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             let is_newest = Some(number) == newest;
             if !(has_data && has_hint) {
                 if is_newest && Self::only_headers(provider, dir, number).await? {
-                    delete_pair(provider, dir, number).await?;
+                    delete_pairs(provider, dir, &[number]).await?;
                     recovery.files_removed += 1;
                     continue;
                 }
@@ -1208,8 +1213,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 && blocks_held(&hint).await? <= 1;
             if torn_creation {
                 drop((data, hint));
-                delete_pair(provider, dir, number).await?;
-                provider.sync_dir(dir).await?;
+                delete_pairs(provider, dir, &[number]).await?;
                 recovery.files_removed += 1;
                 continue;
             }
@@ -1706,14 +1710,13 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     }
 
     /// Delete every pair below `first`: the durable metainfo says they hold
-    /// nothing live, so an open deletes what a crash leaves of them.
+    /// nothing live, so an open deletes what a crash in here leaves of them.
     async fn delete_below(&mut self, first: u64) -> std::io::Result<()> {
         let dead: Vec<u64> = self.pairs.range(..first).map(|(n, _)| *n).collect();
         for number in &dead {
             self.pairs.remove(number);
-            delete_pair(&self.provider, &self.dir, *number).await?;
         }
-        Ok(())
+        delete_pairs(&self.provider, &self.dir, &dead).await
     }
 
     /// Start a new pair: bitcask's `wrap_write_file/1`. Its header fences

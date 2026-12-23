@@ -210,7 +210,8 @@
 //! metainfo, but never the metainfo without its batch. The caller may put in
 //! the metainfo anything that is true only once the batch is on disk. Pairs
 //! below the oldest one that holds a live position are deleted once the
-//! metainfo that lets them go is durable.
+//! metainfo that lets them go is durable, and the directory is synced: no
+//! crash brings one back.
 //!
 //! A failed commit poisons the journal: [`CommitError::Io`] says through
 //! [`Durable`] whether the batch may be on disk anyway, and the caller

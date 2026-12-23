@@ -130,7 +130,9 @@ copy that does not check out is read once more, and only a second failure
 counts as damage.
 
 Floor raises and merges give the space back: once no live key points
-into the oldest pairs, a commit that writes the metainfo deletes them. A
+into the oldest pairs, a commit that writes the metainfo deletes them, and
+syncs the directory: no crash brings a deleted pair back, nor the damage that
+a merge removed with it. A
 pair goes only after every older pair, which is bitcask's rule for
 tombstones: a tombstone may go only once no older file can hold what it
 cleared.
@@ -344,7 +346,7 @@ Where it follows bitcask (`bitcask:merge/3`, `merge_files/1`,
 | a copy keeps the entry's timestamp | a copy keeps the caller's stamp |
 | `prefix` or `full` merge drops tombstones; `partial` forwards them | always the oldest pairs: tombstones are dropped |
 | a file whose fold fails is skipped, CRC errors skipped | a damaged entry is reported and keeps its pair |
-| files deleted later, once no iterator reads them | files deleted once the metainfo that lets them go is durable |
+| files deleted later, once no iterator reads them | files deleted once the metainfo that lets them go is durable, then the directory synced |
 | `inner_merge_write/6` calls `bitcask_fileops:write/4`, which computes a new CRC over the copy's bytes | the copy keeps its original payload CRC, and the commit refuses bytes that no longer match it |
 
 ## Scrubbing: One Fault Before the Second
