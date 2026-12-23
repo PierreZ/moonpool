@@ -241,7 +241,8 @@ impl StorageEngine {
                 }
             }
             let taken = self.taken_with(name);
-            if taken.is_none() || matches!(durable, NamespaceEntry::File(_)) {
+            let holds_nothing = self.is_empty_directory(name) && self.state.names_stores(ip, true);
+            if (taken.is_none() && !holds_nothing) || matches!(durable, NamespaceEntry::File(_)) {
                 loss.damage.push((name.1.clone(), 0..u64::MAX));
                 loss.lost.push(name.1.clone());
             }
@@ -262,6 +263,21 @@ impl StorageEngine {
             directory = parent_directory(directory);
         }
         false
+    }
+
+    /// Whether `name` is a directory with no file in it, at any depth, and
+    /// none that a crash lost there.
+    fn is_empty_directory(&self, name: &Name) -> bool {
+        let inside = format!("{}/", name.1);
+        let start = (name.0, inside.clone());
+        let is_inside = |found: Option<&Name>| {
+            found.is_some_and(|(owner, path)| *owner == name.0 && path.starts_with(&inside))
+        };
+        let file = self.state.path_to_file.range(start.clone()..).next();
+        let lost = self.state.lost_entries.range(start..).next();
+        self.state.directories.contains(name)
+            && !is_inside(file.map(|(name, _)| name))
+            && !is_inside(lost.map(|(name, _)| name))
     }
 
     /// What the disk loses with the directory `name`: every file in it, at
@@ -392,6 +408,7 @@ impl StorageEngine {
             });
         let paid = self.in_lost_directory(&name);
         let taken = self.taken_with(&name);
+        let holds_nothing = self.is_empty_directory(&name);
         let mut gone = LostEntry::default();
         if let Some(file_id) = self.state.path_to_file.get(&name) {
             // The shards its keys named: their copies lost it.
@@ -443,6 +460,10 @@ impl StorageEngine {
             }
             NamespaceEntry::Missing => {
                 if !paid {
+                    if holds_nothing {
+                        assert_reachable!("disk: a crash took an empty directory back");
+                        gone.empty = true;
+                    }
                     self.state.lost_entries.insert(name, taken.unwrap_or(gone));
                 }
             }

@@ -266,6 +266,13 @@ impl RecordBook {
             .collect()
     }
 
+    /// [`shards_alive_in`](Self::shards_alive_in), as of the last sync of
+    /// `image`.
+    pub(crate) fn shards_durably_alive_in(&self, image: &FileImage) -> BTreeSet<Arc<str>> {
+        let keys: Vec<(Range<u64>, Key)> = image.durable_keys().runs().collect();
+        self.shards_of(&keys)
+    }
+
     /// The shards whose declarations key some byte of `image` as of its
     /// last sync: what a file a crash brings back holds.
     pub(crate) fn shards_durably_keyed_in(&self, image: &FileImage) -> BTreeSet<Arc<str>> {
