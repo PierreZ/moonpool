@@ -2682,6 +2682,36 @@ fn a_scrub_clears_the_padding_of_a_batch_that_rotted() {
     });
 }
 
+/// The zeros between two entries of one batch, which align the second, are
+/// no part of either checksum. Rot there is damage that only a merge removes.
+#[test]
+fn a_scrub_finds_rot_between_two_entries_of_a_batch() {
+    runtime().block_on(async {
+        let mut sim = sim(76);
+        let journal = create(&mut sim).await;
+        // A payload of 101 bytes leaves some padding before the next entry.
+        let journal = put(&mut sim, journal, &[(1, 1, 101), (2, 1, 100)]).await;
+        // One more batch witnesses the first one.
+        let journal = put(&mut sim, journal, &[(3, 1, 100)]).await;
+        let entry = journal.layout(1).expect("live").entry;
+        let padding = entry.bytes.end;
+        let next = journal.layout(2).expect("live").entry;
+        assert!(padding < next.bytes.start, "some padding: {entry:?}");
+        assert_eq!(byte_at(&mut sim, entry.path.clone(), padding).await, 0);
+        flip(&mut sim, entry.path.clone(), padding).await;
+        let (journal, found) = scrub_pass(&mut sim, journal, 0).await;
+        assert_eq!(found.damaged, Vec::new(), "both entries read right");
+        assert_eq!(found.stale, 1, "{found:?}");
+        assert!(journal.holds_stale_damage());
+        let (journal, _) = merge(&mut sim, journal, u64::MAX).await;
+        assert!(!journal.holds_stale_damage());
+        let (journal, again) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert_eq!(again.stale, 0, "{again:?}");
+        let (_, bytes) = read(&mut sim, journal, 1).await;
+        assert_eq!(bytes.expect("read"), payload(1, 1, 101));
+    });
+}
+
 /// A power loss at any point of a scrub loses no durable entry, also when
 /// the padding after the entry is damaged. A scrub that wrote the block
 /// again, entry included, lost the entry when the crash tore that write.

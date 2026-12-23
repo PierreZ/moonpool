@@ -365,19 +365,21 @@ Bitcask has no scrub; each structure here has a twin, and the scrub uses it:
   otherwise `Scrub::hints_unrepaired`). A block of a key area is rewritten
   the same way, from the keys in the entries it holds.
 - the **padding of a batch**, the rest of its last hint block and of its
-  last data block, is read by nothing else. When the padding of the hint
+  last data block, and the few zeros between two entries that align the
+  second to 8 bytes, is read by nothing else. When the padding of the hint
   block does not read as the zeros a commit wrote, the scrub writes the block
   again (`Scrub::padding_repaired`), when every entry the block names is
   intact and the batch's last write is a live put. It never writes a **data
   block** again: the block holds entries, an entry has no second copy on this
-  node, and a power loss that tears the write would lose it. Damage in that
-  padding is stale (next point), and a merge copies the entries out.
+  node, and a power loss that tears the write would lose it. Damage in the
+  padding of an entry is stale (next point), and a merge copies the entries out.
 - damage that nothing repairs, an entry that no key points at any more,
-  the padding of a data block, or hint padding that only a dead entry owns, is **stale**: the pair is noted
-  (`Scrub::stale`, `Journal::holds_stale_damage`). The open still reads
-  those bytes, so one more fault there makes it refuse: the caller merges
-  until `holds_stale_damage` is false, and the merge closes the active pair
-  first when it is the one that holds it.
+  the padding of an entry, or hint padding that only a dead entry owns, is
+  **stale**: the pair is noted (`Scrub::stale`,
+  `Journal::holds_stale_damage`). The open still reads a dead entry, so one
+  more fault there makes it refuse: the caller merges until
+  `holds_stale_damage` is false, and the merge closes the active pair first
+  when it is the one that holds it.
 
 The meta file's blocks between its two copies hold filler and no open reads
 them. The scrub checks them and writes them again only when they are damaged,
