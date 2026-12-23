@@ -1374,10 +1374,10 @@ fn declarations_on(
 /// A shard whose code repairs no damage (`shard!(.., repairs = false)`)
 /// loses its whole copy only when the copy is ruined or one of its records
 /// is damaged in every location: the store reads around a damaged twin and
-/// around bytes no record names, and serves; it refuses at its next load
-/// when a record has nothing left to read. Its other damage costs nothing.
-/// A record that does not read and that no shard owns yet
-/// ([`RecordView::unowned`]) costs each of them its copy.
+/// around bytes no record names (but see `cost_bare`), and serves; it
+/// refuses at its next load when a record has nothing left to read. Its
+/// other damage costs nothing. A record that does not read and that no
+/// shard owns yet ([`RecordView::unowned`]) costs each of them its copy.
 /// `repairs` answers whether the code of a shard repairs damage.
 fn costs(
     view: &RecordView,
@@ -3250,6 +3250,49 @@ mod tests {
         assert!(!rot_allowed(&sim, "d/hint"), "an older file fences nothing");
         write_pair(&mut sim, 12, ["d/new.data", "d/new.hint"]);
         assert!(rot_allowed(&sim, "d/hint"), "the new pair fences the batch");
+    }
+
+    /// A store that repairs nothing reads around wrong bytes in the zeros of
+    /// one file of a pair: the other file says that no batch is there. With
+    /// wrong bytes in both, they look like an acknowledged batch that lost
+    /// its hint and its entry, and a journal refuses to open, with no crash
+    /// before. So the second one costs the copy. Two files of two pairs say
+    /// nothing of each other. (Seed 4216989407360133468 of the paros
+    /// journal, level top.)
+    #[test]
+    fn damage_in_both_files_of_a_pair_costs_a_store_that_repairs_nothing() {
+        for (first, second, allowed) in [
+            ("d/old.hint", "d/old.data", false),
+            ("d/old.data", "d/old.hint", false),
+            ("d/old.hint", "d/old.hint", true),
+            ("d/hint", "d/old.data", true),
+        ] {
+            let sim = cut_store();
+            let placed = sim
+                .corrupt_process_file_bytes_gated(ip(A), first, 600..601)
+                .expect("a file of A");
+            assert!(placed, "one file: the store reads around it");
+            assert_eq!(rot_allowed(&sim, second), allowed, "{first}, {second}");
+        }
+    }
+
+    /// Record 1 is written again in a later pair. A journal still reads the
+    /// old entry in its open, and its hint is what is left when that entry
+    /// is damaged: damage in both files costs the copy, damage in the old
+    /// entry alone nothing.
+    #[test]
+    fn a_dead_entry_and_its_hint_cost_a_store_that_repairs_nothing() {
+        let mut sim = pairs();
+        write_pair(&mut sim, 12, ["d/new.data", "d/new.hint"]);
+        write_in(&mut sim, "d/new.data", 1, 512, true);
+        sim.refresh_shard_copies(None);
+        assert!(sim.admit_fault(&Fault::Wipe(ip(C))).is_ok(), "A and B stay");
+        let placed = sim
+            .corrupt_process_file_bytes_gated(ip(A), "d/data", 512..513)
+            .expect("the data file");
+        assert!(placed, "the old entry: the hint and the new one are whole");
+        assert!(!rot_allowed(&sim, "d/hint"), "the hint of the old entry");
+        assert!(rot_allowed(&sim, "d/old.hint"), "another pair");
     }
 
     /// A writeback fails, and the process drops its cache (an open of the

@@ -834,6 +834,7 @@ impl RecordBook {
             .iter()
             .map(|path| (directory_of(path).to_string(), false))
             .collect();
+        let mut bare_files = BTreeSet::new();
         for (path, image, runs) in &files {
             let kept: Vec<(Range<u64>, Key)> = runs
                 .iter()
@@ -844,10 +845,14 @@ impl RecordBook {
                 .cloned()
                 .collect();
             if let Some(unreadable) = fault.bare_in(path, image, &kept) {
+                bare_files.insert(normalize_path(path));
                 *bare_damage
                     .entry(directory_of(path).to_string())
                     .or_default() |= unreadable;
             }
+        }
+        for directory in self.damaged_pairs(&seen, &bare_files) {
+            bare_damage.insert(directory, true);
         }
         let [keyed_dirs, abandoned_dirs] = self.directories_of(&files, &abandoned, fault);
         let lost_keyed = self.lost_keyed(&files, fault);
@@ -871,6 +876,47 @@ impl RecordBook {
         }
         self.copy_damage(&seen, fault, &mut view);
         (view, seen)
+    }
+
+    /// The directories where damage stands in two files of one record (a
+    /// journal names the data file and the hint file of a pair in the
+    /// header of both), in one of them at least on bytes with no key
+    /// (`bare`). Damage in one of the files is read around with the help of
+    /// the other. With damage in both, a journal refuses to open, also one
+    /// that repairs nothing: wrong bytes past the last entry and past its
+    /// hint look like an acknowledged batch that lost both copies, and an
+    /// old entry that is not the copy of its record any more needs its hint.
+    /// The record that spans the files does not count itself: it is read
+    /// from its other location.
+    fn damaged_pairs(&self, seen: &SeenDeclarations, bare: &BTreeSet<String>) -> BTreeSet<String> {
+        if bare.is_empty() {
+            return BTreeSet::new();
+        }
+        let files_of = |declaration: &Declaration| -> BTreeSet<Arc<str>> {
+            let locations = declaration.locations.iter();
+            locations.map(|at| Arc::clone(&at.path)).collect()
+        };
+        let mut hurt: BTreeSet<Arc<str>> = bare.iter().map(|path| path.as_str().into()).collect();
+        let mut spans = Vec::new();
+        for (number, seen) in seen {
+            let Some(declaration) = self.declarations.get(number) else {
+                continue;
+            };
+            let files = files_of(declaration);
+            if files.len() >= 2 {
+                spans.push((declaration, files));
+            } else if seen.locations.values().any(|(_, damaged)| *damaged) {
+                hurt.extend(files);
+            }
+        }
+        spans
+            .into_iter()
+            .filter(|(_, files)| {
+                files.iter().any(|path| bare.contains(&**path))
+                    && files.intersection(&hurt).count() >= 2
+            })
+            .map(|(declaration, _)| declaration.store.to_string())
+            .collect()
     }
 
     /// Whether a crash abandons a declaration of `seen` (rule 6): one a
