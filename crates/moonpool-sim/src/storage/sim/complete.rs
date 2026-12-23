@@ -293,7 +293,7 @@ impl StorageEngine {
                     StorageFaultKind::PhantomWrite,
                     Some(sector_range(offset, data.len())),
                 );
-                self.mark_damaged_bytes(pending.file_id, offset..end);
+                self.mark_missed(pending.file_id, offset, &data);
                 fault_kind = Some("phantom");
             }
             WriteLanding::At(landed_at) => {
@@ -887,7 +887,10 @@ impl StorageEngine {
         }
         file.writeback.count += 1;
         self.state.note_taken_from(owner_ip, file_id, &before);
-        if revert {
+        if sectors.is_empty() {
+            // Every write put the bytes the device held: only the error is
+            // left.
+        } else if revert {
             assert_reachable!("disk fault: failed writeback reverted the cache");
         } else {
             assert_reachable!("disk fault: failed writeback kept the new bytes in cache");
@@ -926,9 +929,21 @@ impl StorageEngine {
             // Both the bytes it clobbered and the ones it missed.
             let landed_end = landed_at.saturating_add(data.len() as u64);
             self.mark_damaged_bytes(file_id, landed_at..landed_end);
-            self.mark_damaged_bytes(file_id, offset..end);
+            self.mark_missed(file_id, offset, data);
         }
         Ok(())
+    }
+
+    /// The disk never put `data` at `offset`: mark the bytes there that are
+    /// now wrong ([`FileImage::missed_by`]).
+    ///
+    /// [`FileImage::missed_by`]: crate::storage::image::FileImage::missed_by
+    fn mark_missed(&mut self, file_id: FileId, offset: u64, data: &[u8]) {
+        if let Some(file) = self.state.files.get_mut(&file_id) {
+            for bytes in file.image.missed_by(offset, data) {
+                file.image.mark_damaged_bytes(bytes);
+            }
+        }
     }
 }
 

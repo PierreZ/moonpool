@@ -64,7 +64,7 @@ use super::damage::DamageMarks;
 use super::{
     StorageConfiguration,
     faults::{CrashOutcome, EioTarget, FileCrashReport, SECTOR_SIZE, SectorResolution, weighted},
-    keys::{Key, KeyMap},
+    keys::{Key, KeyMap, split_key},
 };
 use crate::assert_reachable;
 use crate::sim::rng::{sim_random, sim_random_bool, sim_random_range};
@@ -735,11 +735,15 @@ impl FileImage {
     /// `revert` the cache also drops the new bytes and reads return the
     /// durable ones; a sector without a whole durable copy (past the durable
     /// end), one a sync lied about, or an immune one (weight 0) whose
-    /// durable bytes are wrong stays volatile instead. Returns the sectors
-    /// the failure touched.
+    /// durable bytes are wrong stays volatile instead. A sector whose write
+    /// left it as it was ([`write_left_alone`](Self::write_left_alone))
+    /// loses nothing: the device holds those bytes, so the write counts as
+    /// landed, with its keys. It does so only when no other sector of its
+    /// declarations is lost: half of a record that lands would take the keys
+    /// of what it replaced. Returns the sectors that the failure touched.
     #[instrument(level = "trace", skip(self, weight))]
     pub fn fail_writeback(&mut self, revert: bool, weight: &dyn Fn(u64) -> f64) -> Vec<u64> {
-        let sectors = self.flushable_sectors();
+        let sectors = self.lost_by_writeback();
         for &sector in &sectors {
             let index = as_index(sector);
             let shared = self.shared_bounds(sector);
@@ -759,6 +763,67 @@ impl FileImage {
             }
         }
         sectors
+    }
+
+    /// Land the sectors whose failed writeback loses nothing (see
+    /// [`fail_writeback`](Self::fail_writeback)), and return the others.
+    fn lost_by_writeback(&mut self) -> Vec<u64> {
+        let (mut same, mut lost): (Vec<u64>, Vec<u64>) = self
+            .flushable_sectors()
+            .into_iter()
+            .partition(|sector| self.write_left_alone(*sector));
+        // A sector that is lost takes the ones of its declarations along,
+        // and these the ones of theirs.
+        let mut torn = BTreeSet::new();
+        let mut next = lost.clone();
+        while !next.is_empty() {
+            torn.extend(next.iter().flat_map(|sector| self.declared_on(*sector)));
+            (next, same) = same
+                .into_iter()
+                .partition(|sector| !self.declared_on(*sector).is_disjoint(&torn));
+            lost.extend(&next);
+        }
+        for sector in same {
+            assert_reachable!("disk: a failed writeback of the same bytes loses nothing");
+            self.commit_sector(sector);
+        }
+        lost.sort_unstable();
+        lost
+    }
+
+    /// The numbers of the declarations that key bytes of `sector`.
+    fn declared_on(&self, sector: u64) -> BTreeSet<u64> {
+        let bytes = self.visible_bounds(sector);
+        let keys = self.keys.overlapping(bytes.start as u64..bytes.end as u64);
+        keys.map(|(_, key)| split_key(key).0).collect()
+    }
+
+    /// The bytes that a write of `data` at `offset`, which the disk did not
+    /// do, leaves wrong: not the ones of a sector that already reads as the
+    /// write meant, with no fault. A store reads those as right and never
+    /// writes them again.
+    pub(crate) fn missed_by(&self, offset: u64, data: &[u8]) -> Vec<Range<u64>> {
+        let size = SECTOR_SIZE as u64;
+        let end = offset + data.len() as u64;
+        let mut missed = Vec::new();
+        let mut start = offset;
+        while start < end {
+            let sector = start / size;
+            let bytes = start..end.min((sector + 1) * size);
+            let held = self.visible.get(as_index(bytes.start)..as_index(bytes.end));
+            let meant = &data[as_index(start - offset)..as_index(bytes.end - offset)];
+            let index = as_index(sector);
+            let faulty = self.faults.is_set(index)
+                || self.unreadable.is_set(index)
+                || self.damage_overlaps(bytes.clone());
+            start = bytes.end;
+            if faulty || held != Some(meant) {
+                missed.push(bytes);
+            } else {
+                assert_reachable!("disk: a write that never landed changed nothing");
+            }
+        }
+        missed
     }
 
     /// Drop the cache's clean copies (`posix_fadvise(DONTNEED)`): every
@@ -1962,6 +2027,7 @@ fn copy_bit(from: &SectorBitSet, to: &mut SectorBitSet, index: usize) {
 mod tests {
     use super::{FileImage, SECTOR_SIZE, SectorBitSet, as_index};
     use crate::sim::rng::{reset_sim_rng, set_sim_seed, sim_random_bool, sim_random_range};
+    use crate::storage::keys::key_of;
     use crate::storage::{CrashOutcome, EioTarget, StorageConfiguration};
 
     /// The word-wise operations agree with a bit-by-bit reference.
@@ -2089,6 +2155,86 @@ mod tests {
             }
         }
         assert!(rolled_back > 0, "other bytes roll back on some seed");
+    }
+
+    /// A failed writeback of the bytes that a sector already holds loses
+    /// nothing, whether the cache keeps the new bytes or drops them: the
+    /// write counts as landed, with its keys, also after a crash. The sector
+    /// beside it, with other bytes, is lost. (`sim-shards`, seed
+    /// 9736233045690928026: a store repaired one of the two locations of a
+    /// record, wrote the other one as it was, and the record counted damaged
+    /// for good.)
+    #[test]
+    fn a_failed_writeback_of_the_same_bytes_loses_nothing() {
+        let config = StorageConfiguration::fast_local();
+        let size = SECTOR_SIZE as u64;
+        for (seed, revert) in [(1, false), (2, true), (3, false), (4, true)] {
+            seeded(seed);
+            let mut image = image(2 * size);
+            image.write(0, &[1; 2 * SECTOR_SIZE]);
+            sync_now(&mut image, &config);
+            image.write(0, &[1; SECTOR_SIZE]);
+            image.write(size, &[2; SECTOR_SIZE]);
+            let (own, other) = (key_of(7, 0), key_of(8, 0));
+            image.rekey(0..2 * size, &[(0..size, own), (size..2 * size, other)]);
+
+            assert_eq!(image.fail_writeback(revert, &always_eligible), vec![1]);
+            let keyed = |image: &FileImage| image.durable_keys().runs().collect::<Vec<_>>();
+            assert_eq!(keyed(&image), vec![(0..size, own)], "revert {revert}");
+            image.crash("f", &config, false, &always_eligible);
+            assert_eq!(keyed(&image), vec![(0..size, own)], "revert {revert}");
+            assert!(!image.damage_overlaps(0..size), "revert {revert}");
+        }
+    }
+
+    /// One declaration over both sectors: the one with the same bytes does
+    /// not land alone, or it would take the key of the record that the
+    /// write replaced, and the loss would leave no trace of it.
+    #[test]
+    fn a_failed_writeback_lands_no_half_of_a_record() {
+        let config = StorageConfiguration::fast_local();
+        let size = SECTOR_SIZE as u64;
+        for revert in [false, true] {
+            seeded(1);
+            let mut image = image(2 * size);
+            let keys = |number| {
+                [
+                    (0..size, key_of(number, 0)),
+                    (size..2 * size, key_of(number, 1)),
+                ]
+            };
+            image.write(0, &[1; 2 * SECTOR_SIZE]);
+            image.rekey(0..2 * size, &keys(7));
+            sync_now(&mut image, &config);
+            image.write(0, &[1; SECTOR_SIZE]);
+            image.write(size, &[2; SECTOR_SIZE]);
+            image.rekey(0..2 * size, &keys(8));
+
+            assert_eq!(image.fail_writeback(revert, &always_eligible), vec![0, 1]);
+            let durable: Vec<_> = image.durable_keys().runs().collect();
+            assert_eq!(durable, keys(7), "revert {revert}");
+        }
+    }
+
+    /// A write that never landed leaves wrong bytes only where the sector
+    /// held other ones, or a fault.
+    #[test]
+    fn a_missed_write_of_the_same_bytes_leaves_nothing_wrong() {
+        seeded(1);
+        let size = SECTOR_SIZE as u64;
+        let mut image = image(3 * size);
+        image.write(0, &[1; 3 * SECTOR_SIZE]);
+        image.mark_damaged_bytes(2 * size..2 * size + 1);
+        let mut data = [1; 3 * SECTOR_SIZE];
+        data[SECTOR_SIZE] = 2;
+        assert_eq!(
+            image.missed_by(0, &data),
+            vec![size..2 * size, 2 * size..3 * size]
+        );
+        assert_eq!(
+            image.missed_by(3 * size, &[1]),
+            vec![3 * size..3 * size + 1]
+        );
     }
 
     /// A rewrite of the right bytes over a rotted sector (a repair) that a

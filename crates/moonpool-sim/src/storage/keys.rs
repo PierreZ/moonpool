@@ -19,6 +19,20 @@ use std::ops::Range;
 /// numbers it. Plain data: the declaration book gives it its meaning.
 pub(crate) type Key = u64;
 
+/// The bits of a [`Key`] that number the location inside its declaration.
+pub(crate) const LOCATION_BITS: u32 = 16;
+
+/// The key of location `index` of declaration `number`.
+pub(crate) fn key_of(number: u64, index: usize) -> Key {
+    (number << LOCATION_BITS) | u64::try_from(index).unwrap_or(0)
+}
+
+/// The declaration and the location of a key.
+pub(crate) fn split_key(key: Key) -> (u64, u16) {
+    let index = u16::try_from(key & ((1 << LOCATION_BITS) - 1)).unwrap_or(u16::MAX);
+    (key >> LOCATION_BITS, index)
+}
+
 /// The keys of the bytes of one file, as runs of bytes that do not overlap.
 /// A byte in no run has no key.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
