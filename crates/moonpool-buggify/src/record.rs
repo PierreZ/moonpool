@@ -52,6 +52,9 @@
 //! a record lands on it or its code claims a file again, so a copy that
 //! the code lists on a machine where it never runs again stays lost.
 //!
+//! [`unit`] says that the next writes, in more than one file, are one batch:
+//! the code reads the parts together after a cut.
+//!
 //! [`give_up`] says that the code drops the store of a directory for good,
 //! before it deletes the first file: the files left there hold no copy, also
 //! when a crash cuts the deletion.
@@ -120,6 +123,12 @@ pub trait Sink {
     /// caller's copy of every shard whose name starts with `prefix`.
     fn claim_family(&self, prefix: &str, path: &str) {
         let _ = (prefix, path);
+    }
+
+    /// A [`unit`] call ran: the caller writes `locations` next, and they
+    /// count together.
+    fn unit(&self, locations: &[Location]) {
+        let _ = locations;
     }
 
     /// A [`give_up`] call ran: no file in `directory` holds a copy of a
@@ -197,6 +206,30 @@ pub fn claim_family(prefix: &str, path: impl AsRef<Path>) {
     });
 }
 
+/// The next writes of `locations` are one unit, in the files of one store:
+/// after a cut, the code reads the parts together to decide whether the unit
+/// was acknowledged. Say it just before the first of these writes, once for
+/// each batch that a store writes in more than one file.
+///
+/// A unit is not a record: damage in it has the price it has without this
+/// call while each part is whole, or has nothing there. It says what a tear
+/// costs. When the end of a boot, a failed write or a dropped future leaves a
+/// part torn, wrong bytes in the other file, from the start of the unit
+/// there, look like a second fault in an acknowledged batch, and even a store
+/// that repairs nothing refuses to open. The simulator prices that damage
+/// until a later record fences the unit: one that is durable and whole in a
+/// newer file of the directory. The files also stay linked: damage in both
+/// costs the copy.
+///
+/// Inert outside a simulation, where the locations are not evaluated.
+pub fn unit<P: AsRef<Path>, const N: usize>(locations: impl FnOnce() -> [(P, Range<u64>); N]) {
+    SINK.with(|slot| {
+        if let Some(sink) = slot.borrow().as_ref() {
+            sink.unit(&self::locations(locations()));
+        }
+    });
+}
+
 /// The code of this machine gives up the store in `directory`: from now on
 /// no file there holds a copy of a shard. Say it before the first delete.
 ///
@@ -240,6 +273,7 @@ mod tests {
             7
         };
         crate::record!("idle", id(), [("a", 0..4)]);
+        unit(|| [("a", 0..id())]);
         assert!(!evaluated.get());
     }
 

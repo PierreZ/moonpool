@@ -1081,6 +1081,14 @@ impl moonpool_buggify::record::Sink for RecordSink {
         }
     }
 
+    fn unit(&self, locations: &[moonpool_buggify::record::Location]) {
+        if let Some(inner) = self.0.upgrade()
+            && let Some(owner) = crate::executor::current_owner()
+        {
+            inner.write().storage.declare_unit(owner, locations);
+        }
+    }
+
     fn give_up(&self, directory: &str) {
         if let Some(inner) = self.0.upgrade()
             && let Some(owner) = crate::executor::current_owner()

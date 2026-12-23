@@ -170,6 +170,7 @@ impl StorageEngine {
             self.drop_file_if_unlinked(file_id);
         }
         self.state.end_fenced_cuts(ip);
+        self.state.end_fenced_units(ip);
     }
 
     /// The future waiting on namespace operation `operation_id` was

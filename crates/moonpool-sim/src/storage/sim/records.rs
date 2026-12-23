@@ -858,7 +858,7 @@ impl RecordBook {
                 damage.in_use |= !fault.given_up.contains(*path);
             }
         }
-        for directory in self.damaged_pairs(&seen, &bare_files) {
+        for directory in self.damaged_pairs(&seen, &bare_files, &fault.linked) {
             bare_damage.entry(directory).or_default().unreadable = true;
         }
         let [keyed_dirs, abandoned_dirs] = self.directories_of(&files, &abandoned, fault);
@@ -895,9 +895,10 @@ impl RecordBook {
         (view, seen)
     }
 
-    /// The directories where damage stands in two files of one record (a
-    /// journal names the data file and the hint file of a pair in the
-    /// header of both), in one of them at least on bytes with no key
+    /// The directories where damage stands in two files that the code reads
+    /// together: they share a record (a journal names the data file and the
+    /// hint file of a pair in the header of both) or a unit of writes
+    /// (`linked`). It is in one of them at least on bytes with no key
     /// (`bare`). Damage in one of the files is read around with the help of
     /// the other. With damage in both, a journal refuses to open, also one
     /// that repairs nothing: wrong bytes past the last entry and past its
@@ -905,7 +906,12 @@ impl RecordBook {
     /// old entry that is not the copy of its record any more needs its hint.
     /// The record that spans the files does not count itself: it is read
     /// from its other location.
-    fn damaged_pairs(&self, seen: &SeenDeclarations, bare: &BTreeSet<String>) -> BTreeSet<String> {
+    fn damaged_pairs(
+        &self,
+        seen: &SeenDeclarations,
+        bare: &BTreeSet<String>,
+        linked: &[BTreeSet<Arc<str>>],
+    ) -> BTreeSet<String> {
         if bare.is_empty() {
             return BTreeSet::new();
         }
@@ -921,18 +927,22 @@ impl RecordBook {
             };
             let files = files_of(declaration);
             if files.len() >= 2 {
-                spans.push((declaration, files));
+                spans.push((declaration.store.to_string(), files));
             } else if seen.locations.values().any(|(_, damaged)| *damaged) {
                 hurt.extend(files);
             }
         }
+        spans.extend(linked.iter().filter_map(|files| {
+            let store = directory_of(files.first()?).to_string();
+            Some((store, files.clone()))
+        }));
         spans
             .into_iter()
             .filter(|(_, files)| {
                 files.iter().any(|path| bare.contains(&**path))
                     && files.intersection(&hurt).count() >= 2
             })
-            .map(|(declaration, _)| declaration.store.to_string())
+            .map(|(store, _)| store)
             .collect()
     }
 
@@ -1271,13 +1281,27 @@ impl super::state::StorageState {
             .filter(|(_, file_id)| self.files.get(file_id).is_some_and(|file| file.given_up))
             .map(|((_, path), _)| path.clone())
             .collect();
-        if claimed.is_empty() && cut.is_empty() && given_up.is_empty() {
+        let ends = fault.crash || fault.exit;
+        let repairs = |shard: &String| self.repairs_of(shard);
+        // A store that repairs pays for wrong bytes with no record anyway.
+        let (exposed, linked) =
+            if self.linked.is_empty() || self.machine_shards(ip).iter().all(repairs) {
+                (BTreeMap::new(), Vec::new())
+            } else {
+                (
+                    self.exposed_by_units(ip, ends, fault.crash),
+                    self.linked_files(ip),
+                )
+            };
+        if claimed.is_empty() && cut.is_empty() && linked.is_empty() && given_up.is_empty() {
             return self.records.view(files, fault);
         }
         let fault = Hypothesis {
             claimed,
             given_up,
             cut,
+            exposed,
+            linked,
             ..fault.clone()
         };
         self.records.view(files, &fault)
@@ -1350,6 +1374,22 @@ pub(crate) struct Hypothesis {
     ///
     /// [`StorageState::cut_files_of`]: super::state::StorageState::cut_files_of
     pub(crate) cut: BTreeSet<Arc<str>>,
+    /// The files beside a torn part of a unit of writes, now or with this
+    /// fault, each with the byte from which damage costs the copy
+    /// ([`StorageState::exposed_by_units`] fills it in). What a crash itself
+    /// tears is not that damage: the code writes one part after the other.
+    ///
+    /// [`StorageState::exposed_by_units`]: super::state::StorageState::exposed_by_units
+    pub(crate) exposed: BTreeMap<Arc<str>, u64>,
+    /// The wrong bytes that the fault itself writes, by normalized path. Not
+    /// what a crash tears, and not a write that a failed writeback stranded:
+    /// both only take a write back.
+    pub(crate) strikes: Vec<(String, Range<u64>)>,
+    /// The files that the code reads together
+    /// ([`StorageState::linked_files`] fills it in).
+    ///
+    /// [`StorageState::linked_files`]: super::state::StorageState::linked_files
+    pub(crate) linked: Vec<BTreeSet<Arc<str>>>,
 }
 
 /// A write as the record book prices it: its normalized path, its bytes,
@@ -1422,8 +1462,6 @@ impl Hypothesis {
         runs
     }
 
-    /// Whether a damaged byte of `path` (marked on `image`, or struck by
-    /// the fault) carries none of `runs`.
     /// Whether bytes of `path` with no key are damaged, and then whether a
     /// store that repairs nothing refuses them too: they do not read, or
     /// they stand beside a record that a crash cut ([`Self::cut`]).
@@ -1431,8 +1469,13 @@ impl Hypothesis {
         if self.bare_unreadable_in(path, image, runs) {
             return Some(true);
         }
-        self.bare_damage_in(path, image, runs)
-            .then(|| self.cut.contains(path))
+        self.bare_damage_in(path, image, runs).then(|| {
+            self.cut.contains(path)
+                || self.exposed.get(path).is_some_and(|from| {
+                    self.bare_mark_in(path, image, runs, *from)
+                        || self.strikes_bare(&self.strikes, path, image, runs, *from)
+                })
+        })
     }
 
     /// Whether a sector of `path` that does not read (a latent sector error,
@@ -1465,36 +1508,65 @@ impl Hypothesis {
                 .any(|(_, hit)| gaps_in(runs, hit.start..hit.end.min(end)).next().is_some())
     }
 
+    /// Whether a damaged byte of `path` (marked on `image`, or struck by
+    /// the fault) carries none of `runs`.
     fn bare_damage_in(&self, path: &str, image: &FileImage, runs: &[(Range<u64>, Key)]) -> bool {
-        let size = crate::storage::SECTOR_SIZE as u64;
+        self.bare_mark_in(path, image, runs, 0)
+            || self.strikes_bare(&self.damage, path, image, runs, 0)
+    }
+
+    /// The end of `path` as the fault's own write leaves it.
+    fn visible_end(&self, path: &str, image: &FileImage) -> u64 {
         // The bytes past the file's end are not there: a mark on the last
         // sector damages none of them. After a crash the end is the
         // durable one: an unsynced growth is gone, not damaged.
-        let visible = self
-            .rekey
+        self.rekey
             .as_ref()
             .filter(|rekey| rekey.path == path)
             .map_or(0, |rekey| rekey.bytes.end)
-            .max(image.size());
-        let end = if self.crash {
-            image.durable_size()
-        } else {
-            visible
-        };
+            .max(image.size())
+    }
+
+    /// Whether a damage mark of `image` is on bytes at `from` or later that
+    /// carry none of `runs`.
+    fn bare_mark_in(
+        &self,
+        path: &str,
+        image: &FileImage,
+        runs: &[(Range<u64>, Key)],
+        from: u64,
+    ) -> bool {
+        let size = crate::storage::SECTOR_SIZE as u64;
+        let visible = self.visible_end(path, image);
         // A mark a fault left past the durable end can outlive a crash: the
         // unsynced length may survive it, and a sector the crash keeps new
         // keeps its marks. The price takes that worse side.
-        let marked = image.damaged_sectors().into_iter().any(|sector| {
-            let bytes = sector * size..((sector + 1) * size).min(visible);
+        image.damaged_sectors().into_iter().any(|sector| {
+            let bytes = (sector * size).max(from)..((sector + 1) * size).min(visible);
             bytes.start < bytes.end && gaps_in(runs, bytes).any(|gap| image.damage_overlaps(gap))
-        });
-        if marked {
-            return true;
-        }
-        self.damage
-            .iter()
-            .filter(|(at, _)| at == path)
-            .any(|(_, hit)| gaps_in(runs, hit.start..hit.end.min(end)).next().is_some())
+        })
+    }
+
+    /// Whether one of `strikes` hits bytes of `path` at `from` or later that
+    /// carry none of `runs`.
+    fn strikes_bare(
+        &self,
+        strikes: &[(String, Range<u64>)],
+        path: &str,
+        image: &FileImage,
+        runs: &[(Range<u64>, Key)],
+        from: u64,
+    ) -> bool {
+        let end = if self.crash {
+            image.durable_size()
+        } else {
+            self.visible_end(path, image)
+        };
+        strikes.iter().filter(|(at, _)| at == path).any(|(_, hit)| {
+            gaps_in(runs, hit.start.max(from)..hit.end.min(end))
+                .next()
+                .is_some()
+        })
     }
 }
 
@@ -1676,6 +1748,16 @@ impl StorageEngine {
             .insert(Arc::from(prefix));
         self.state.holds_store_again(owner, path);
         self.state.note_owners_from(owner, &normalize_path(path));
+    }
+
+    /// Keep a [`unit`](moonpool_buggify::record::unit) of a task of `owner`:
+    /// its next writes at `locations` count together.
+    pub(crate) fn declare_unit(
+        &mut self,
+        owner: IpAddr,
+        locations: &[moonpool_buggify::record::Location],
+    ) {
+        self.state.declare_unit(owner, locations);
     }
 
     /// Keep a [`give_up`](moonpool_buggify::record::give_up) of a task of

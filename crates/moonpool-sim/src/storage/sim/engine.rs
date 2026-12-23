@@ -365,6 +365,7 @@ impl StorageEngine {
                     owner_ip,
                     writeback: WritebackErrors::default(),
                     short_writes: Vec::new(),
+                    garbage: BTreeMap::new(),
                     given_up: false,
                 },
             );
@@ -1833,6 +1834,9 @@ impl StorageEngine {
             }
             (PendingOpType::Write, StorageOperation::WriteComplete { .. }) => {
                 let written = (pending.owner_ip, pending.keys.clone());
+                let bytes = pending.offset..pending.offset.saturating_add(pending.len as u64);
+                let path = self.state.files.get(&pending.file_id);
+                let path = path.map_or_default(|file| file.path.clone());
                 let result = self.complete_write(event.operation_id(), pending, &mut actions);
                 // A full disk took nothing, and the program trims what the
                 // batch left.
@@ -1847,6 +1851,7 @@ impl StorageEngine {
                 };
                 if result.as_ref().is_err_and(|error| !full(error)) {
                     self.state.note_refused(&written);
+                    self.state.unit_refused(written.0, &path, &bytes);
                 }
                 result
             }
@@ -2070,6 +2075,7 @@ impl StorageEngine {
             self.drop_operation(operation_id, &mut actions);
         }
         self.state.note_closed(handle_id);
+        self.state.unit_file_closed(handle_id);
         // The last handle on an unlinked file frees its image.
         self.release_closed_handle(handle_id);
         actions
@@ -2183,6 +2189,7 @@ impl StorageEngine {
             let Some(file) = self.state.files.get_mut(file_id) else {
                 continue;
             };
+            let durable_before = file.image.durable_size();
             let keys_before = (!keep_cache).then(|| file.image.durable_keys().clone());
             let report = if keep_cache {
                 // The page cache lives on, and with it a writeback error no
@@ -2210,6 +2217,10 @@ impl StorageEngine {
                 super::half_written::sectors_taken_back(&report)
             };
             self.state.take_back_writes(*file_id, &taken);
+            if !keep_cache {
+                self.state.note_garbage(*file_id, durable_before, &report);
+                self.state.clip_units(*file_id);
+            }
             for sector in &report.lost_synced {
                 self.state.record_fault(StorageFaultRecord {
                     path: path.clone(),
@@ -2289,6 +2300,7 @@ impl StorageEngine {
         self.state.families.remove(&ip);
         self.state.given_up.remove(&ip);
         self.state.cut_files.retain(|(owner, _), _| *owner != ip);
+        self.state.wipe_units(ip);
         self.state.disk_episodes.remove(&ip);
         self.state.busy_until.remove(&ip);
         self.state.queued.retain(|_, queued| queued.owner_ip != ip);

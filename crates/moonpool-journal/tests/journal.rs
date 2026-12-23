@@ -1767,6 +1767,115 @@ fn a_merge_stops_at_a_damaged_entry_and_goes_on_once_it_is_written_again() {
     });
 }
 
+/// Which damage a pair with no put survives. The simulator prices damage by
+/// these answers (`record::unit`): one damaged file is read around, and two
+/// refuse the open once the pair holds a batch. A pair with no batch is
+/// deleted.
+#[test]
+fn damage_in_both_files_of_a_pair_with_no_put_refuses_to_open() {
+    runtime().block_on(async {
+        let data = format!("{DIR}/{:020}.data", 2);
+        let hint = format!("{DIR}/{:020}.hint", 2);
+        // The batch of a clear with its hints not written, and the headers.
+        for (cleared, spots) in [(true, [4126, 4104]), (true, [8, 8]), (false, [8, 8])] {
+            for (data_hit, hint_hit) in [(true, false), (false, true), (true, true)] {
+                let mut sim = sim(62);
+                let journal = create(&mut sim).await;
+                drop(put(&mut sim, journal, &[(1, 1, 100)]).await);
+                let (journal, _) = reopen(&mut sim).await.expect("reopen");
+                if cleared {
+                    let mut batch = Batch::new();
+                    batch.clear(5..6, 1);
+                    drop(commit(&mut sim, journal, batch).await.expect("clear"));
+                    zero(&mut sim, hint.clone(), 4096, 4096).await;
+                } else {
+                    drop(journal);
+                }
+                if data_hit {
+                    flip(&mut sim, data.clone(), spots[0]).await;
+                }
+                if hint_hit {
+                    flip(&mut sim, hint.clone(), spots[1]).await;
+                }
+                let opened = reopen(&mut sim).await.map(|_| ());
+                let case = format!("cleared {cleared}, data {data_hit}, hint {hint_hit}");
+                let refused = cleared && data_hit && hint_hit;
+                assert_eq!(opened.is_err(), refused, "{case}, {spots:?}: {opened:?}");
+            }
+        }
+    });
+}
+
+type Units = std::rc::Rc<std::cell::RefCell<Vec<Vec<moonpool_buggify::record::Location>>>>;
+
+/// Keeps each unit of writes that the code declared.
+struct UnitsSaid(Units);
+
+impl moonpool_buggify::record::Sink for UnitsSaid {
+    fn declare(&self, _: moonpool_buggify::record::Record) {}
+
+    fn unit(&self, locations: &[moonpool_buggify::record::Location]) {
+        self.0.borrow_mut().push(locations.to_vec());
+    }
+}
+
+/// Each batch is one unit, tombstones included, and the unit names each byte
+/// that the batch writes in the two files of the pair, and only new ones:
+/// the simulator prices a torn batch by these ranges.
+#[test]
+fn a_commit_declares_its_batch_as_one_unit_on_the_bytes_it_writes() {
+    runtime().block_on(async {
+        let mut sim = sim(61);
+        let mut journal = create(&mut sim).await;
+        // The first batch makes the pair.
+        journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+        let units = Units::default();
+        let mut puts = Batch::new();
+        puts.put(2, stamp(2, 1), id(2, 1), payload(2, 1, 900));
+        let mut clears = Batch::new();
+        clears.clear(1..2, 1);
+        let mut both = Batch::new();
+        both.put(3, stamp(3, 1), id(3, 1), payload(3, 1, 100));
+        both.clear(2..3, 2);
+        let mut ends = std::collections::BTreeMap::new();
+        for (at, batch) in [puts, clears, both].into_iter().enumerate() {
+            let disk = |sim: &SimWorld, path: &str| {
+                sim.process_file_durable_bytes(ip(), path)
+                    .expect("a file of the pair")
+            };
+            let pair = journal.pairs().last().copied().expect("a pair");
+            let paths = ["data", "hint"].map(|kind| format!("{DIR}/{pair:020}.{kind}"));
+            let before = paths.clone().map(|path| disk(&sim, &path));
+            moonpool_buggify::record::set_sink(Box::new(UnitsSaid(units.clone())));
+            journal = commit(&mut sim, journal, batch).await.expect("commit");
+            moonpool_buggify::record::clear_sink();
+            let said = units.take();
+            assert_eq!(said.len(), 1, "batch {at} is one unit");
+            for (path, before) in paths.iter().zip(&before) {
+                let part = said[0]
+                    .iter()
+                    .find(|part| *part.path == **path)
+                    .expect("a part in each file of the pair");
+                let after = disk(&sim, path);
+                let written: Vec<u64> = (0u64..)
+                    .zip(&after)
+                    .filter(|(at, byte)| {
+                        let at = usize::try_from(*at).expect("a small file");
+                        before.get(at).copied().unwrap_or(0) != **byte
+                    })
+                    .map(|(at, _)| at)
+                    .collect();
+                assert!(!written.is_empty(), "batch {at} writes in {path}");
+                let outside = written.iter().find(|at| !part.bytes.contains(at));
+                assert_eq!(outside, None, "batch {at}, {path}, {part:?}");
+                if let Some(end) = ends.insert(path.clone(), part.bytes.end) {
+                    assert_eq!(part.bytes.start, end, "batch {at} follows, {path}");
+                }
+            }
+        }
+    });
+}
+
 /// Keeps whether the code gave its store up.
 struct GivenUp(std::rc::Rc<std::cell::Cell<bool>>);
 

@@ -1849,7 +1849,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         Ok(())
     }
 
-    /// Declare the puts of a batch as records of the journal's shard, when it
+    /// Declare a batch as one unit of writes in the two files of its pair,
+    /// and the puts of it as records of the journal's shard, when it
     /// names one ([`crate::records`]): each put's hint record, its key in
     /// the key area (a long key) and its entry, with the paddings up to
     /// `(slots_end, hint_end, data_end)` it owns. A journal that names no
@@ -1869,6 +1870,12 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         }
         let data = format!("{}/{}", self.dir, data_name(file));
         let hint = format!("{}/{}", self.dir, hint_name(file));
+        moonpool_buggify::record::unit(|| {
+            [
+                (&data, self.data_end..data_end),
+                (&hint, self.hint_end..hint_end),
+            ]
+        });
         let puts: Vec<records::Put> = writes
             .iter()
             .zip(located)

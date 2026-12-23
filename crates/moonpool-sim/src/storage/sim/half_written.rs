@@ -173,18 +173,28 @@ impl StorageState {
             return;
         };
         let short = short_write(offset, len, rest);
+        let moved = short.moved.clone();
         for earlier in &mut file.short_writes {
-            earlier.cover(&short.moved);
+            earlier.cover(&moved);
         }
         if !short.rest.is_empty() {
             file.short_writes.push(short);
         }
+        let size = crate::storage::SECTOR_SIZE as u64;
+        let covered = moved.start.div_ceil(size)..moved.end / size;
+        if covered.start < covered.end {
+            for (_, rewritten) in file.garbage.range_mut(covered) {
+                *rewritten = true;
+            }
+        }
+        self.unit_bytes_landed(file_id, &moved);
     }
 
     /// The boot of `ip` ended with its page cache: the rest of its short
     /// writes never comes.
     pub(super) fn leave_short_writes(&mut self, ip: IpAddr) {
         self.draining.remove(&ip);
+        self.leave_units_of(ip);
         for file in self.files.values_mut().filter(|file| file.owner_ip == ip) {
             for short in &mut file.short_writes {
                 short.left = true;
@@ -199,19 +209,50 @@ impl StorageState {
         if let Some(file) = self.files.get_mut(&file_id) {
             file.short_writes
                 .retain_mut(|short| short.take_back(sectors));
+            for (sector, rewritten) in &mut file.garbage {
+                *rewritten &= !sectors.contains(sector);
+            }
         }
+        self.unit_bytes_taken(file_id, sectors);
         self.settle_short_writes(file_id);
     }
 
+    /// A crash did `report` to `file_id`, whose durable end was at
+    /// `durable`: keep the sectors that lost what they held, or never held
+    /// anything durable, and do not read as zeros.
+    pub(super) fn note_garbage(&mut self, file_id: FileId, durable: u64, report: &FileCrashReport) {
+        use crate::storage::faults::CrashOutcome::{KeptNew, KeptOld};
+        let end = durable.div_ceil(crate::storage::SECTOR_SIZE as u64);
+        if let Some(file) = self.files.get_mut(&file_id) {
+            let lost = report
+                .resolutions
+                .iter()
+                .filter(|resolution| match resolution.outcome {
+                    KeptNew => false,
+                    KeptOld => resolution.sector >= end,
+                    _ => true,
+                })
+                .map(|resolution| resolution.sector);
+            for sector in lost.filter(|sector| !file.image.reads_zeros(*sector)) {
+                file.garbage.insert(sector, false);
+            }
+        }
+    }
+
     /// Some sectors of `file_id` are durable now: forget each short write
-    /// whose rest is durable.
+    /// whose rest is durable, and the garbage that a durable write covers.
     pub(super) fn settle_short_writes(&mut self, file_id: FileId) {
         if let Some(FileState {
             image,
             short_writes,
+            garbage,
             ..
         }) = self.files.get_mut(&file_id)
         {
+            let end = image.size().div_ceil(crate::storage::SECTOR_SIZE as u64);
+            garbage.retain(|sector, rewritten| {
+                (*sector < end && !*rewritten) || image.is_dirty(*sector)
+            });
             short_writes.retain_mut(|short| short.settle(image));
         }
     }

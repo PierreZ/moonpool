@@ -160,6 +160,7 @@ impl StorageState {
                 && crash.lost.len() == lost
                 && cut_off.is_empty()
                 && !self.records.crash_abandons_any(&seen)
+                && self.exposed_by_units(ip, true, true).is_empty()
                 && self.is_as_synced(ip)
             {
                 // Every test of the crate checks the rule. A campaign does
@@ -624,23 +625,26 @@ impl StorageState {
             .cut_files
             .iter()
             .filter(|((owner, _), _)| *owner == ip)
-            .filter(|((_, cut), next)| {
-                self.records.any_whole(
-                    self.images_of(ip)
-                        .filter(|(path, file_id, _)| {
-                            file_id >= *next
-                                && directory_of(&normalize_path(path)) == directory_of(cut)
-                                && self.durable_paths.get(&(ip, (*path).to_string()))
-                                    == Some(file_id)
-                        })
-                        .map(|(_, _, image)| image.durable_keys()),
-                )
-            })
+            .filter(|((_, cut), next)| self.is_fenced(ip, directory_of(cut), **next))
             .map(|(name, _)| name.clone())
             .collect();
         for name in fenced {
             self.cut_files.remove(&name);
         }
+    }
+
+    /// Whether a file of `ip` in `directory`, made as number `next` or
+    /// later, holds a record durable and whole.
+    pub(super) fn is_fenced(&self, ip: IpAddr, directory: &str, next: FileId) -> bool {
+        self.records.any_whole(
+            self.images_of(ip)
+                .filter(|(path, file_id, _)| {
+                    *file_id >= next
+                        && directory_of(&normalize_path(path)) == directory
+                        && self.durable_paths.get(&(ip, (*path).to_string())) == Some(file_id)
+                })
+                .map(|(_, _, image)| image.durable_keys()),
+        )
     }
 
     /// What `fault` costs on `ip`'s disk now, and what the disk shows now.
@@ -689,6 +693,10 @@ impl StorageState {
         after.durable = fault.durable;
         after.crash |= fault.crash;
         after.exit = fault.exit;
+        if !fault.crash {
+            // The fault is there before a crash that is decided lands.
+            after.strikes.clone_from(&fault.damage);
+        }
         if fault.exit {
             after.damage.extend(self.half_written(ip, true));
         }
@@ -1188,7 +1196,7 @@ impl StorageState {
 
     /// Whether the code of `shard` repairs damage in its copies
     /// (`shard!(.., repairs = false)` says it does not).
-    fn repairs_of(&self, shard: &str) -> bool {
+    pub(super) fn repairs_of(&self, shard: &str) -> bool {
         self.shards.as_ref().is_none_or(|book| book.repairs(shard))
     }
 
@@ -3798,7 +3806,11 @@ mod tests {
     /// no record in `d/hint`. An older pair, `d/old.data` and `d/old.hint`,
     /// holds a header alone.
     fn pairs() -> SimWorld {
-        let (mut sim, book) = world();
+        pairs_in(world())
+    }
+
+    /// [`pairs`], in a new [`world`].
+    fn pairs_in((mut sim, book): (SimWorld, ShardBook)) -> SimWorld {
         book.declare(
             Some(ip(A)),
             Duration::ZERO,
@@ -4027,6 +4039,681 @@ mod tests {
         });
         sim.set_process_storage_config(ip(A), crate::StorageConfiguration::fast_local());
         assert_eq!(cut_files(&sim), ["d/hint"], "beside record 2");
+    }
+
+    /// How far A writes a batch that holds no record (see [`batch`]).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Stop {
+        /// The entries are written, with no sync.
+        Entries,
+        /// The entries are durable, and no hint is written.
+        EntriesDurable,
+        /// The hints are written too, with no sync.
+        Hints,
+        /// All of it is durable.
+        Whole,
+    }
+
+    const STOPS: [Stop; 4] = [
+        Stop::Entries,
+        Stop::EntriesDurable,
+        Stop::Hints,
+        Stop::Whole,
+    ];
+
+    /// The entries and the hints of [`batch`].
+    const BATCH: [(&str, Range<u64>); 2] = [("d/data", 1024..2048), ("d/hint", 512..1536)];
+
+    /// A writes a batch of one unit and no record (the tombstones of a
+    /// journal), the entries and then the hints ([`BATCH`]), and closes no
+    /// file before the end of its boot. Returns once it is at `stop`. With
+    /// `grown`, zeros are durable there first.
+    fn batch(sim: &mut SimWorld, stop: Stop, grown: bool) {
+        let provider = sim.storage_provider(ip(A));
+        owned(sim, A, async move {
+            let mut files = Vec::new();
+            for (path, bytes) in BATCH {
+                let options = OpenOptions::read_write();
+                let file = provider.open(path, options).await.expect("open");
+                if grown {
+                    file.write_at(bytes.start, &[0; 1024]).await.expect("grow");
+                    file.sync_all().await.expect("sync");
+                }
+                files.push((file, bytes.start));
+            }
+            moonpool_buggify::record::unit(|| BATCH);
+            let (data, at) = &files[0];
+            data.write_at(*at, &[7; 1024]).await.expect("entries");
+            if stop != Stop::Entries {
+                data.sync_all().await.expect("sync");
+            }
+            let (hint, at) = &files[1];
+            if matches!(stop, Stop::Hints | Stop::Whole) {
+                hint.write_at(*at, &[7; 1024]).await.expect("hints");
+            }
+            if stop == Stop::Whole {
+                hint.sync_all().await.expect("sync");
+            }
+            std::mem::forget(files);
+        });
+        sim.refresh_shard_copies(None);
+    }
+
+    /// [`pairs`], with C wiped: A and B must stay.
+    fn pairs_at_the_edge() -> SimWorld {
+        let sim = pairs();
+        sim.refresh_shard_copies(None);
+        assert!(sim.admit_fault(&Fault::Wipe(ip(C))).is_ok(), "A and B stay");
+        sim
+    }
+
+    /// Whether the rule allows wrong bytes at the start of the entries of
+    /// [`batch`], and of its hints.
+    fn batch_rot_allowed(sim: &SimWorld) -> [bool; 2] {
+        let world = sim.inner.read();
+        BATCH.map(|(path, bytes)| {
+            let rot = Hypothesis::damage(path, bytes.start..bytes.start + 1);
+            world.storage.state.fault_allowed(ip(A), &rot, true)
+        })
+    }
+
+    /// The disk as it is, for [`exposed`].
+    const NOW: (bool, bool) = (false, false);
+    /// The boot ends and the page cache stays, for [`exposed`].
+    const EXIT: (bool, bool) = (true, false);
+    /// The machine crashes, for [`exposed`].
+    const CRASH: (bool, bool) = (true, true);
+    /// What torn entries of [`batch`] expose: the hints.
+    const HINTS: [(&str, u64); 1] = [("d/hint", 512)];
+    /// What torn hints of [`batch`] expose: the entries.
+    const ENTRIES: [(&str, u64); 1] = [("d/data", 1024)];
+
+    /// Each file of A that a unit exposes, with its first exposed byte, when
+    /// the boot (ends, by a crash).
+    fn exposed(sim: &SimWorld, (ends, crash): (bool, bool)) -> Vec<(&'static str, u64)> {
+        let world = sim.inner.read();
+        let files = world.storage.state.exposed_by_units(ip(A), ends, crash);
+        let named = |path: &str| {
+            BATCH
+                .map(|(name, _)| name)
+                .into_iter()
+                .find(|at| *at == path)
+        };
+        files
+            .iter()
+            .map(|(path, from)| (named(path).expect("a file of the batch"), *from))
+            .collect()
+    }
+
+    fn units(sim: &SimWorld) -> usize {
+        sim.inner.read().storage.state.units.len()
+    }
+
+    /// Whether each part of [`batch`] is torn: neither whole nor absent, by
+    /// the bytes on the disk alone.
+    fn batch_torn(sim: &SimWorld) -> [bool; 2] {
+        BATCH.map(|(path, bytes)| {
+            let disk = sim.process_file_durable_bytes(ip(A), path).expect("a file");
+            let byte = |at| usize::try_from(at).expect("a small file");
+            let there = &disk[byte(bytes.start).min(disk.len())..byte(bytes.end).min(disk.len())];
+            let whole = there.len() == 1024 && there.iter().all(|byte| *byte == 7);
+            !whole && there.iter().any(|byte| *byte != 0)
+        })
+    }
+
+    /// A crash leaves a batch that holds no record in part, and no key says
+    /// so. A journal refuses to open with damage in the one file and torn
+    /// bytes of the batch in the other: `DoubleFault`. With a part that is
+    /// whole or absent it reads on. (Issues #797 and #814.)
+    #[test]
+    fn a_torn_batch_with_no_record_has_a_price() {
+        let mut seen = BTreeSet::new();
+        for (stop, grown, garbage) in STOPS
+            .into_iter()
+            .flat_map(|stop| [(stop, true), (stop, false)])
+            .flat_map(|(stop, grown)| [(stop, grown, 0.0), (stop, grown, 1.0)])
+        {
+            for seed in 0..24 {
+                let config = StorageConfiguration {
+                    clean_crash_probability: 0.0,
+                    correlated_rollback_probability: 0.0,
+                    crash_lost_probability: 0.5,
+                    length_survives_crash_probability: 0.5,
+                    garbage_fill_probability: garbage,
+                    ..StorageConfiguration::fast_local()
+                };
+                let (sim, book) = world();
+                sim.set_process_storage_config(ip(A), config);
+                let mut sim = pairs_in((sim, book));
+                sim.refresh_shard_copies(None);
+                assert!(sim.admit_fault(&Fault::Wipe(ip(C))).is_ok(), "A and B stay");
+                crate::sim::rng::set_sim_seed(seed);
+                batch(&mut sim, stop, grown);
+                assert_eq!(batch_rot_allowed(&sim), [true; 2], "the store runs");
+                sim.simulate_crash_for_process(ip(A), true);
+                let torn = batch_torn(&sim);
+                let case = format!("{stop:?}, grown {grown}, garbage {garbage}, seed {seed}");
+                let beside_torn = [!torn[1], !torn[0]];
+                assert_eq!(batch_rot_allowed(&sim), beside_torn, "{case}");
+                seen.insert(torn);
+            }
+        }
+        let all = [[false, false], [true, false], [false, true]];
+        assert_eq!(seen, BTreeSet::from(all), "one part after the other");
+    }
+
+    /// The price of a torn batch ends once the header of a new pair is
+    /// durable, and then nothing follows the batch any more.
+    #[test]
+    fn a_new_pair_fences_a_torn_batch_with_no_record() {
+        let mut sim = torn_batch();
+        assert_eq!(batch_rot_allowed(&sim), [true, false]);
+        write_in(&mut sim, "d/old.data", 9, 512, true);
+        assert_eq!(batch_rot_allowed(&sim), [true, false], "an older file");
+        write_pair(&mut sim, 12, ["d/new.data", "d/new.hint"]);
+        assert_eq!(batch_rot_allowed(&sim), [true; 2], "the new pair");
+        assert_eq!(units(&sim), 0);
+
+        // The name is durable first, and the record then.
+        let mut sim = torn_batch();
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let options = OpenOptions::create_write();
+            provider.open("d/new.data", options).await.expect("open");
+            provider.sync_dir("d").await.expect("sync dir");
+        });
+        assert_eq!(exposed(&sim, NOW), HINTS, "no record there");
+        write_in(&mut sim, "d/new.data", 12, 0, true);
+        assert_eq!(units(&sim), 0, "the sync fences it");
+    }
+
+    /// [`pairs_at_the_edge`], where a crash tore the entries of a [`batch`].
+    fn torn_batch() -> SimWorld {
+        for seed in 0..64 {
+            let mut sim = pairs_at_the_edge();
+            crate::sim::rng::set_sim_seed(seed);
+            sim.set_process_storage_config(
+                ip(A),
+                StorageConfiguration {
+                    clean_crash_probability: 0.0,
+                    ..StorageConfiguration::fast_local()
+                },
+            );
+            batch(&mut sim, Stop::Entries, true);
+            sim.simulate_crash_for_process(ip(A), true);
+            sim.set_process_storage_config(ip(A), StorageConfiguration::fast_local());
+            if batch_torn(&sim) == [true, false] {
+                return sim;
+            }
+        }
+        panic!("a crash tears one of two sectors");
+    }
+
+    /// Only damage from the start of the batch on costs: an open reads what
+    /// is before it as whole batches. A file that a later boot makes under
+    /// the name, a wipe and the delete of the store end the price.
+    #[test]
+    fn the_price_of_a_torn_batch_stays_on_its_bytes_and_files() {
+        let sim = torn_batch();
+        let hint = |bytes: Range<u64>| {
+            let rot = Hypothesis::damage("d/hint", bytes);
+            let world = sim.inner.read();
+            world.storage.state.fault_allowed(ip(A), &rot, true)
+        };
+        assert!(!hint(1500..1501), "in the hints");
+        assert_eq!(units(&sim), 1);
+        sim.wipe_storage_for_process(ip(A));
+        assert_eq!(units(&sim), 0, "a wipe");
+
+        let mut sim = torn_batch();
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            for path in ["d/data", "d/hint"] {
+                provider.delete(path).await.expect("delete");
+            }
+            provider.sync_dir("d").await.expect("sync dir");
+        });
+        assert_eq!(units(&sim), 0, "the store is deleted");
+    }
+
+    /// What ends the price of a torn batch, and what does not: another batch
+    /// on the same bytes that wrote nothing yet, and a delete that a crash can
+    /// undo, end nothing.
+    #[test]
+    fn a_torn_batch_lasts_until_its_files_are_gone_for_good() {
+        let mut sim = torn_batch();
+        owned(&mut sim, A, async {
+            moonpool_buggify::record::unit(|| BATCH);
+        });
+        assert_eq!(exposed(&sim, NOW), HINTS, "the same bytes again");
+
+        let mut sim = torn_batch();
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            for (path, _) in BATCH {
+                provider.delete(path).await.expect("delete");
+            }
+        });
+        write_in(&mut sim, "d/old.data", 9, 512, true);
+        assert_eq!(units(&sim), 1, "a crash can bring the files back");
+    }
+
+    /// A crash took every byte of a batch: the next sync forgets it.
+    #[test]
+    fn a_batch_that_a_crash_took_whole_is_forgotten() {
+        let (sim, book) = world();
+        let zeros = StorageConfiguration {
+            clean_crash_probability: 0.0,
+            crash_lost_probability: 1.0,
+            garbage_fill_probability: 0.0,
+            ..StorageConfiguration::fast_local()
+        };
+        sim.set_process_storage_config(ip(A), zeros);
+        let mut sim = pairs_in((sim, book));
+        batch(&mut sim, Stop::Entries, false);
+        sim.simulate_crash_for_process(ip(A), true);
+        assert_eq!(exposed(&sim, NOW), []);
+        write_in(&mut sim, "d/old.data", 9, 512, true);
+        assert_eq!(units(&sim), 0);
+    }
+
+    /// Half of the entries are written when the boot ends with its page
+    /// cache: that end leaves the batch torn, so it pays for the damage in
+    /// the hints. Damage that a crash itself leaves in the hints is no second
+    /// fault: the code writes them after the entries.
+    #[test]
+    fn an_end_that_leaves_a_batch_torn_pays_for_the_damage_beside_it() {
+        let mut sim = pairs_at_the_edge();
+        batch(&mut sim, Stop::Entries, true);
+        let left = Hypothesis {
+            crash: true,
+            ..Hypothesis::damage("d/hint", 600..601)
+        };
+        let allowed = |sim: &SimWorld, fault| {
+            let world = sim.inner.read();
+            world.storage.state.fault_allowed(ip(A), fault, true)
+        };
+        assert!(allowed(&sim, &left), "the crash leaves it");
+
+        for rotted in [false, true] {
+            let mut sim = pairs_at_the_edge();
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let hint = provider
+                    .open("d/hint", options.clone())
+                    .await
+                    .expect("open");
+                hint.write_at(512, &[0; 1024]).await.expect("grow");
+                hint.sync_all().await.expect("sync");
+                let data = provider.open("d/data", options).await.expect("open");
+                moonpool_buggify::record::unit(|| BATCH);
+                data.write_at(1024, &[7; 512]).await.expect("one sector");
+                std::mem::forget((hint, data));
+            });
+            if rotted {
+                assert!(
+                    sim.corrupt_process_file_bytes_gated(ip(A), "d/hint", 600..601)
+                        .expect("the hints"),
+                    "the store runs"
+                );
+            }
+            assert_eq!(sim.exit_allowed(ip(A), false), !rotted, "rotted {rotted}");
+        }
+    }
+
+    /// A pair of files that holds no record, only its headers and then a
+    /// batch: a journal opens it with damage in one of the files, and refuses
+    /// it with damage in both once it holds the batch.
+    #[test]
+    fn damage_in_both_files_of_a_unit_costs_also_when_no_part_is_torn() {
+        for with_batch in [false, true] {
+            let mut sim = pairs_at_the_edge();
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let paths = ["d/new.data", "d/new.hint"];
+                let mut files = Vec::new();
+                for path in paths {
+                    let options = OpenOptions::create_write();
+                    let file = provider.open(path, options).await.expect("open");
+                    let mut bytes = [0; 1024];
+                    bytes[..512].fill(9);
+                    file.write_at(0, &bytes).await.expect("write");
+                    file.sync_all().await.expect("sync");
+                    files.push(file);
+                }
+                provider.sync_dir("d").await.expect("sync dir");
+                if with_batch {
+                    moonpool_buggify::record::unit(|| paths.map(|path| (path, 512..1024)));
+                    files[0].write_at(512, &[7; 512]).await.expect("entries");
+                    files[0].sync_all().await.expect("sync");
+                }
+                std::mem::forget(files);
+            });
+            sim.refresh_shard_copies(None);
+            let at = if with_batch { 600 } else { 100 };
+            let rot = |path: &str| {
+                sim.corrupt_process_file_bytes_gated(ip(A), path, at..at + 1)
+                    .expect("a file of the pair")
+            };
+            assert!(rot("d/new.hint"), "with a batch {with_batch}");
+            assert_eq!(rot("d/new.data"), !with_batch, "with a batch {with_batch}");
+        }
+    }
+
+    /// The code writes a part again that a crash left as garbage: once that
+    /// is durable, the batch is whole and costs nothing.
+    #[test]
+    fn a_part_of_garbage_written_again_is_whole() {
+        let mut written_again = 0;
+        for seed in 0..24 {
+            let mut sim = pairs();
+            let config = StorageConfiguration {
+                clean_crash_probability: 0.0,
+                garbage_fill_probability: 1.0,
+                ..StorageConfiguration::fast_local()
+            };
+            sim.set_process_storage_config(ip(A), config);
+            crate::sim::rng::set_sim_seed(seed);
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let data = provider.open("d/data", options).await.expect("open");
+                data.sync_all().await.expect("sync");
+            });
+            batch(&mut sim, Stop::Hints, true);
+            sim.simulate_crash_for_process(ip(A), true);
+            if exposed(&sim, NOW) != ENTRIES {
+                continue;
+            }
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let hint = provider.open("d/hint", options).await.expect("open");
+                hint.write_at(512, &[7; 1024]).await.expect("hints");
+                hint.sync_all().await.expect("sync");
+            });
+            assert_eq!(exposed(&sim, CRASH), [], "seed {seed}");
+            assert_eq!(units(&sim), 0, "seed {seed}");
+            written_again += 1;
+        }
+        assert!(written_again > 0);
+    }
+
+    /// The end of a boot that can tear the batch pays for the damage that is
+    /// there already in the other file, and a fault that lands while a crash
+    /// is decided pays too. With no damage there, the crash is free: it
+    /// takes back a write nobody was told of.
+    #[test]
+    fn a_crash_that_can_tear_a_batch_with_no_record_pays_for_the_damage_beside_it() {
+        for stop in STOPS {
+            for rotted in [None, Some("d/old.hint"), Some("d/hint"), Some("d/data")] {
+                // Entries that a crash can tear need the hints, and hints
+                // that it can tear need the entries.
+                let costs = match rotted {
+                    Some("d/hint") => stop == Stop::Entries,
+                    Some("d/data") => stop == Stop::Hints,
+                    _ => false,
+                };
+                for rot_first in [true, false] {
+                    let mut sim = pairs_at_the_edge();
+                    batch(&mut sim, stop, true);
+                    let rot = |sim: &SimWorld| {
+                        rotted.is_none_or(|path| {
+                            let at = if path == "d/data" { 1024 } else { 600 };
+                            sim.corrupt_process_file_bytes_gated(ip(A), path, at..at + 1)
+                                .expect("a file of A")
+                        })
+                    };
+                    let crash = |sim: &SimWorld| sim.admit_fault(&Fault::Reboot(ip(A))).is_ok();
+                    let second = if rot_first {
+                        assert!(rot(&sim), "the store runs: it reads around it");
+                        crash(&sim)
+                    } else {
+                        assert!(crash(&sim), "no damage yet");
+                        rot(&sim)
+                    };
+                    let case = format!("{stop:?}, {rotted:?}, rot first {rot_first}");
+                    assert_eq!(second, !costs, "{case}");
+                }
+            }
+        }
+    }
+
+    /// The end of a boot that keeps the page cache keeps each write: the
+    /// batch is there as far as the program came, and no part is torn.
+    #[test]
+    fn a_kill_that_keeps_the_cache_tears_no_batch() {
+        for stop in STOPS {
+            for rotted in ["d/data", "d/hint"] {
+                let mut sim = pairs_at_the_edge();
+                batch(&mut sim, stop, true);
+                let placed = sim
+                    .corrupt_process_file_bytes_gated(ip(A), rotted, 1535..1536)
+                    .expect("a file of the batch");
+                assert!(placed, "{stop:?}, {rotted}: the store runs");
+                assert!(sim.exit_allowed(ip(A), false), "{stop:?}, {rotted}");
+            }
+            let mut sim = pairs_at_the_edge();
+            batch(&mut sim, stop, true);
+            sim.simulate_exit_for_process(ip(A));
+            assert_eq!(batch_rot_allowed(&sim), [true; 2], "{stop:?}");
+        }
+    }
+
+    /// A writeback fails, and the program drops the cache that still held a
+    /// part of the batch: torn with no crash, and the boot goes on. A crash
+    /// decided later changes nothing.
+    #[test]
+    fn a_batch_the_device_took_back_in_part_is_torn_before_any_crash() {
+        let mut sim = pairs();
+        let failing = StorageConfiguration {
+            writeback_error_probability: 1.0,
+            writeback_error_revert_probability: 0.0,
+            ..StorageConfiguration::fast_local()
+        };
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let options = OpenOptions::read_write();
+            let data = provider.open("d/data", options).await.expect("open");
+            data.write_at(1024, &[0; 1024]).await.expect("grow");
+            data.sync_all().await.expect("sync");
+            moonpool_buggify::record::unit(|| BATCH);
+            data.write_at(1024, &[7; 512]).await.expect("one sector");
+            data.sync_all().await.expect("sync");
+            std::mem::forget(data);
+        });
+        sim.set_process_storage_config(ip(A), failing);
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let options = OpenOptions::read_write();
+            let data = provider.open("d/data", options).await.expect("open");
+            data.write_at(1536, &[7; 512]).await.expect("the other one");
+            data.sync_all().await.expect_err("the writeback fails");
+            std::mem::forget(data);
+        });
+        // The failed sync paid for a crash of A, so the rule judges nothing
+        // on it: read the price itself.
+        assert_eq!(exposed(&sim, NOW), [], "the cache holds it");
+        sim.set_process_storage_config(ip(A), StorageConfiguration::fast_local());
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let options = OpenOptions::read_write();
+            let data = provider.open("d/data", options).await.expect("open");
+            data.drop_cache().await.expect("drop the cache");
+            std::mem::forget(data);
+        });
+        assert_eq!(exposed(&sim, NOW), HINTS, "one sector is gone");
+    }
+
+    /// The disk is full, and the program cuts the batch away again: nothing
+    /// is left that a crash can tear, and the next batch in the files
+    /// replaces the unit.
+    #[test]
+    fn a_batch_that_the_program_cuts_away_costs_nothing() {
+        let mut sim = pairs_at_the_edge();
+        batch(&mut sim, Stop::EntriesDurable, false);
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            for (path, bytes) in BATCH {
+                let options = OpenOptions::read_write();
+                let file = provider.open(path, options).await.expect("open");
+                file.set_len(bytes.start).await.expect("cut");
+                file.sync_all().await.expect("sync");
+                std::mem::forget(file);
+            }
+        });
+        let placed = sim
+            .corrupt_process_file_bytes_gated(ip(A), "d/old.hint", 600..601)
+            .expect("the older pair");
+        assert!(placed);
+        assert!(sim.admit_fault(&Fault::Reboot(ip(A))).is_ok(), "no batch");
+        assert_eq!(units(&sim), 1, "nobody said that it is over");
+        let next =
+            || moonpool_buggify::record::unit(|| [("d/data", 4096..4608), ("d/hint", 4096..4608)]);
+        owned(&mut sim, A, async move { next() });
+        assert_eq!(units(&sim), 1, "the next batch in the files ends it");
+    }
+
+    /// A batch that the code writes again on the same bytes is one unit, and
+    /// one on other bytes does not end a batch that is there.
+    #[test]
+    fn a_batch_written_again_is_one_unit() {
+        let mut sim = pairs();
+        batch(&mut sim, Stop::Entries, true);
+        batch(&mut sim, Stop::Entries, false);
+        assert_eq!(units(&sim), 1, "the same bytes");
+        let next =
+            || moonpool_buggify::record::unit(|| [("d/data", 4096..4608), ("d/hint", 4096..4608)]);
+        owned(&mut sim, A, async move { next() });
+        assert_eq!(units(&sim), 2, "other bytes");
+    }
+
+    /// Why the code writes no more of a batch that it wrote in part.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum End {
+        /// It still writes it.
+        No,
+        /// The disk refused the next write.
+        Refused,
+        /// The file closed.
+        Closed,
+        /// The boot ended, and the page cache stayed.
+        Exit,
+    }
+
+    /// Half of the entries are written. While the code still writes them the
+    /// part is not torn, because no open reads it. Once the code writes no
+    /// more it is torn, and so is it for a fault that ends the boot.
+    #[test]
+    fn a_batch_written_in_part_is_torn_once_the_code_stops() {
+        for end in [End::No, End::Refused, End::Closed, End::Exit] {
+            let mut sim = pairs();
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let data = provider.open("d/data", options).await.expect("open");
+                moonpool_buggify::record::unit(|| BATCH);
+                data.write_at(1024, &[7; 512]).await.expect("one sector");
+                if end != End::Closed {
+                    std::mem::forget(data);
+                }
+            });
+            if end == End::Refused {
+                let failing = StorageConfiguration {
+                    write_eio_probability: 1.0,
+                    ..StorageConfiguration::fast_local()
+                };
+                sim.set_process_storage_config(ip(A), failing);
+                let provider = sim.storage_provider(ip(A));
+                owned(&mut sim, A, async move {
+                    let options = OpenOptions::read_write();
+                    let data = provider.open("d/data", options).await.expect("open");
+                    let refused = data.write_at(1536, &[7; 512]).await;
+                    assert!(refused.is_err(), "the disk refuses it");
+                    std::mem::forget(data);
+                });
+            }
+            if end == End::Exit {
+                sim.simulate_exit_for_process(ip(A));
+            }
+            let now: &[(&str, u64)] = if end == End::No { &[] } else { &HINTS };
+            assert_eq!(exposed(&sim, NOW), now, "{end:?}");
+            assert_eq!(exposed(&sim, EXIT), HINTS, "{end:?}");
+        }
+    }
+
+    /// A write still in flight when the machine crashes can land in part. A
+    /// boot that ends with its cache leaves the write whole or absent, unless
+    /// the disk moves only a part of it.
+    #[test]
+    fn a_batch_with_a_write_in_flight_can_be_torn_by_a_crash() {
+        for short in [false, true] {
+            let mut sim = pairs();
+            batch(&mut sim, Stop::EntriesDurable, true);
+            assert_eq!(exposed(&sim, CRASH), [], "no hint is on its way");
+            let config = StorageConfiguration {
+                short_transfer_probability: if short { 1.0 } else { 0.0 },
+                ..StorageConfiguration::fast_local()
+            };
+            sim.set_process_storage_config(ip(A), config);
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let hint = provider.open("d/hint", options).await.expect("open");
+                let mut write = Box::pin(async move { hint.write_at(512, &[7; 1024]).await });
+                std::future::poll_fn(|context| {
+                    assert!(write.as_mut().poll(context).is_pending(), "in flight");
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                std::mem::forget(write);
+            });
+            assert_eq!(exposed(&sim, NOW), [], "the store runs");
+            let exit: &[(&str, u64)] = if short { &ENTRIES } else { &[] };
+            assert_eq!(exposed(&sim, EXIT), exit, "short {short}");
+            assert_eq!(exposed(&sim, CRASH), ENTRIES, "torn hints");
+        }
+    }
+
+    /// The price goes with the files and not with their names: another file
+    /// that takes the name of the torn one holds no part of the batch, and
+    /// what the code writes there makes nothing whole.
+    #[test]
+    fn a_new_file_under_the_name_of_a_torn_one_holds_no_part_of_the_batch() {
+        for path in ["d/data", "d/hint"] {
+            let mut sim = torn_batch();
+            assert_eq!(exposed(&sim, NOW), HINTS);
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                provider.rename(path, "d/aside").await.expect("rename");
+                let options = OpenOptions::create_write();
+                let file = provider.open(path, options).await.expect("open");
+                file.write_at(0, &[7; 2048]).await.expect("write");
+            });
+            assert_eq!(exposed(&sim, CRASH), [], "another file as {path}");
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                provider.rename("d/aside", path).await.expect("back");
+            });
+            assert_eq!(exposed(&sim, NOW), HINTS, "{path} is back");
+        }
+    }
+
+    /// Both files of the batch are deleted and made again: the unit is over.
+    #[test]
+    fn a_store_made_again_forgets_a_torn_batch() {
+        let mut sim = torn_batch();
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            for (path, _) in BATCH {
+                provider.delete(path).await.expect("delete");
+                let options = OpenOptions::create_write();
+                provider.open(path, options).await.expect("open");
+            }
+            provider.sync_dir("d").await.expect("sync dir");
+        });
+        assert_eq!(units(&sim), 0);
     }
 
     /// The same two faults in the other order: the crash that would cut the
