@@ -190,6 +190,9 @@ impl StorageEngine {
             .into_iter()
             .filter(|name| self.namespace_entry(name, false) != self.namespace_entry(name, true))
             .collect();
+        // Asked once, before the crash takes a name: what it takes first
+        // does not change the price of the next one.
+        let names_stores = self.state.names_stores(ip);
         for unit in self.rename_units(diverged) {
             if sim_random::<f64>() >= probability {
                 continue;
@@ -201,7 +204,7 @@ impl StorageEngine {
             }
             // The fault engine: a lost entry damages the copy its file
             // holds, so a loss the rule does not allow is not made.
-            let lost = self.loss_of(ip, &unit);
+            let lost = self.loss_of(ip, &unit, names_stores);
             if !self.state.fault_allowed(ip, &lost, true) {
                 assert_reachable!("fault engine: a directory-entry loss is refused");
                 continue;
@@ -211,13 +214,16 @@ impl StorageEngine {
                 assert_reachable!("disk: crash rolled back a rename as one unit");
             }
             for name in unit {
-                self.roll_back_entry(name);
+                self.roll_back_entry(name, names_stores);
             }
         }
     }
 
     /// What the crash of `ip` costs when it loses the `unit` of names.
-    fn loss_of(&self, ip: IpAddr, unit: &[Name]) -> Hypothesis {
+    /// `names_stores`: whether the code said whose its files are
+    /// ([`StorageState::names_stores`]); an empty directory then held
+    /// nothing, and its loss is free.
+    fn loss_of(&self, ip: IpAddr, unit: &[Name], names_stores: bool) -> Hypothesis {
         let mut loss = Hypothesis::default();
         for name in unit {
             let directory = directory_of(&name.1).to_string();
@@ -241,7 +247,8 @@ impl StorageEngine {
                 }
             }
             let taken = self.taken_with(name);
-            if taken.is_none() || matches!(durable, NamespaceEntry::File(_)) {
+            let free = names_stores && self.is_empty_directory(name);
+            if (taken.is_none() && !free) || matches!(durable, NamespaceEntry::File(_)) {
                 loss.damage.push((name.1.clone(), 0..u64::MAX));
                 loss.lost.push(name.1.clone());
             }
@@ -262,6 +269,21 @@ impl StorageEngine {
             directory = parent_directory(directory);
         }
         false
+    }
+
+    /// Whether `name` is a directory with no file in it, at any depth, and
+    /// none that a crash lost there.
+    fn is_empty_directory(&self, name: &Name) -> bool {
+        let inside = format!("{}/", name.1);
+        let start = (name.0, inside.clone());
+        let is_inside = |found: Option<&Name>| {
+            found.is_some_and(|(owner, path)| *owner == name.0 && path.starts_with(&inside))
+        };
+        let file = self.state.path_to_file.range(start.clone()..).next();
+        let lost = self.state.lost_entries.range(start..).next();
+        self.state.directories.contains(name)
+            && !is_inside(file.map(|(name, _)| name))
+            && !is_inside(lost.map(|(name, _)| name))
     }
 
     /// What the disk loses with the directory `name`: every file in it, at
@@ -376,8 +398,9 @@ impl StorageEngine {
         units.into_iter().map(|(_, names)| names).collect()
     }
 
-    /// Put the durable entry back at `name`.
-    fn roll_back_entry(&mut self, name: Name) {
+    /// Put the durable entry back at `name`. A loss that
+    /// [`loss_of`](Self::loss_of) calls free leaves no lost entry.
+    fn roll_back_entry(&mut self, name: Name, names_stores: bool) {
         let durable = self.namespace_entry(&name, true);
         self.state.record_fault(StorageFaultRecord {
             path: name.1.clone(),
@@ -392,6 +415,7 @@ impl StorageEngine {
             });
         let paid = self.in_lost_directory(&name);
         let taken = self.taken_with(&name);
+        let holds_nothing = self.is_empty_directory(&name);
         let mut gone = LostEntry::default();
         if let Some(file_id) = self.state.path_to_file.get(&name) {
             // The shards its keys named: their copies lost it.
@@ -443,7 +467,12 @@ impl StorageEngine {
             }
             NamespaceEntry::Missing => {
                 if !paid {
-                    self.state.lost_entries.insert(name, taken.unwrap_or(gone));
+                    gone.empty = holds_nothing;
+                    if holds_nothing && names_stores {
+                        assert_reachable!("disk: a crash took an empty directory back");
+                    } else {
+                        self.state.lost_entries.insert(name, taken.unwrap_or(gone));
+                    }
                 }
             }
         }

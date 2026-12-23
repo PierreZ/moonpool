@@ -333,6 +333,9 @@ pub(crate) struct LostEntry {
     /// and stands for them, so it is a store of its own: it shares no owner
     /// with the entries lost beside it.
     pub(crate) directory: Option<Unsaid>,
+    /// Set for a directory with no file in it. The entry ends as soon as the
+    /// machine names a store (`StorageState::names_stores`).
+    pub(crate) empty: bool,
 }
 
 /// What a lost directory held in stores that no key and no claim names.

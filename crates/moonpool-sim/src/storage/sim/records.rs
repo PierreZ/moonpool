@@ -861,7 +861,14 @@ impl RecordBook {
             view.ruined.extend(shards.iter().cloned());
         }
         view.machine |= fault.unsaid != Unsaid::Nothing;
-        view.unowned |= fault.unsaid == Unsaid::Record;
+        // A lost record that names no shard may be of any copy, also one
+        // that the crash abandons.
+        view.unowned |= fault.unsaid == Unsaid::Record
+            || files.iter().any(|(path, image, _)| {
+                fault.lost.iter().any(|lost| lost == path)
+                    && !fault.claimed.contains_key(directory_of(path))
+                    && self.shards_keyed_in(image).contains("")
+            });
         for (directory, owners) in &fault.lost_owned {
             view.whole.extend(owners.iter().cloned());
             view.whole.extend(

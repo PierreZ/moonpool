@@ -254,6 +254,10 @@ impl StorageState {
             }
             let owners = self.owners_of(ip, entry);
             if owners.is_empty() {
+                // A record that names no shard may be of any copy.
+                if entry.shards.contains("") {
+                    taken.unsaid = Unsaid::Record;
+                }
                 unowned.push(name.1.clone());
             } else {
                 lost_owned
@@ -312,6 +316,23 @@ impl StorageState {
         fault
             .lost_keyed
             .insert(name.1.clone(), entry.shards.clone());
+    }
+
+    /// Whether the code of `ip` says whose its files are: a file on the disk
+    /// has a record or a claim. A copy is then what these files hold, and not
+    /// the whole disk.
+    pub(super) fn names_stores(&self, ip: IpAddr) -> bool {
+        self.path_to_file
+            .range((ip, String::new())..)
+            .take_while(|((owner, _), _)| *owner == ip)
+            .any(|((_, path), file_id)| {
+                let [claims, families] = self.claims_of(ip, path);
+                let keyed = |file: &super::state::FileState| {
+                    !self.records.shards_alive_in(&file.image).is_empty()
+                };
+                !(claims.is_empty() && families.is_empty())
+                    || self.files.get(file_id).is_some_and(keyed)
+            })
     }
 
     /// Whether a file of `ip` has a name that is not durable.
@@ -1080,6 +1101,9 @@ impl StorageState {
         owners: &BTreeSet<std::sync::Arc<str>>,
         families: &BTreeSet<std::sync::Arc<str>>,
     ) {
+        if !(owners.is_empty() && families.is_empty()) {
+            self.forget_empty_directories(ip);
+        }
         for ((owner, lost), entry) in &mut self.lost_entries {
             let beside = *owner == ip && directory_of(lost) == directory_of(path);
             if beside && entry.directory.is_none() {
@@ -1089,6 +1113,13 @@ impl StorageState {
                 entry.families.extend(families.iter().cloned());
             }
         }
+    }
+
+    /// The code of `ip` names a store: a directory that a crash took back
+    /// with no file in it was none, and never costs a copy again.
+    fn forget_empty_directories(&mut self, ip: IpAddr) {
+        self.lost_entries
+            .retain(|(owner, _), entry| *owner != ip || !entry.empty);
     }
 
     /// The code synced `directory` of `ip`. A lost entry there ends when
@@ -2801,6 +2832,156 @@ mod tests {
             assert_eq!(!has_directory(&sim, "new"), *lost, "case {number}: lost");
             assert!(!book.knows_damaged(ip(A), "t"), "case {number}: `t`");
             assert_eq!(book.tick(Duration::from_millis(1)), Vec::new());
+        }
+    }
+
+    /// A crash takes back a directory with no file in it. The code wrote
+    /// nothing there, so the copy of `t` in another directory is whole, also
+    /// when its first record comes after the crash, and also once the code
+    /// drops that store. A directory with a file that says nothing about its
+    /// store still costs every shard.
+    #[test]
+    fn an_empty_directory_that_a_crash_takes_back_costs_no_store() {
+        const META: &[TestFile] = &[("meta", Said::OtherRecord(1))];
+        const FILE: &[TestFile] = &[("new/f", Said::Nothing)];
+        for (dirs, files, named_before, costs) in [
+            (&["new"][..], &[][..], true, false),
+            (&["new"], &[], false, false),
+            (&["new/x", "new/y"], &[], false, false),
+            (&["new"], FILE, false, true),
+        ] {
+            let (mut sim, book) = world();
+            sim.set_storage_config(StorageConfiguration {
+                unsynced_dir_entry_loss_probability: 1.0,
+                ..StorageConfiguration::fast_local()
+            });
+            if named_before {
+                write_on_a(&mut sim, META, true);
+            }
+            write_in_new(&mut sim, dirs, files);
+            crash_judged(&mut sim);
+            assert!(!has_directory(&sim, "new"), "{dirs:?}: nothing is at stake");
+            if !named_before {
+                write_on_a(&mut sim, META, true);
+            }
+            declare_on_a(&book, "t", None);
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.knows_damaged(ip(A), "t"), costs, "{dirs:?}");
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                provider.delete("meta").await.expect("delete");
+            });
+            let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+            assert_eq!(marks.damaged.contains("t"), costs, "{dirs:?}: deleted");
+        }
+    }
+
+    /// The loss of an empty directory is free, and changes nothing for what
+    /// else the same crash takes: `t`, with no room, keeps the file that
+    /// names it, and the claimed file of `s`, which has room, goes as it
+    /// does with no directory beside it.
+    #[test]
+    fn an_empty_directory_changes_no_other_loss_of_its_crash() {
+        const TO_LOSE: &[TestFile] = &[("d/x", Said::Claim), ("e/meta", Said::OtherClaim)];
+        for dirs in [&["a"][..], &[]] {
+            let (mut sim, book) = losing_names(1.0);
+            write_on_a(&mut sim, TO_LOSE, false);
+            write_in_new(&mut sim, dirs, &[]);
+            declare_on_a(&book, "t", None);
+            crash_judged(&mut sim);
+            assert!(!has_directory(&sim, "a"), "{dirs:?}");
+            let files = sim.inner.read().storage.state.path_to_file.clone();
+            assert!(!files.contains_key(&(ip(A), "d/x".to_string())), "{dirs:?}");
+            assert!(files.contains_key(&(ip(A), "e/meta".to_string())));
+            assert!(!book.knows_damaged(ip(A), "t"), "{dirs:?}");
+            assert!(book.knows_damaged(ip(A), "s"), "{dirs:?}");
+            assert_eq!(book.tick(Duration::from_millis(1)), Vec::new());
+        }
+    }
+
+    /// The crash takes an empty directory, and then the only file that
+    /// names a store: in a directory whose own name was not synced. The
+    /// price of the first stands: `u`, with no room, lost nothing.
+    #[test]
+    fn an_empty_directory_stays_free_when_its_crash_takes_the_last_store() {
+        let (mut sim, book) = losing_names(1.0);
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            for directory in ["a", "z"] {
+                provider.create_dir_all(directory).await.expect("mkdir");
+            }
+            write_files(&provider, &[("z/meta", Said::Claim)], true).await;
+        });
+        declare_on_a(&book, "u", None);
+        crash_judged(&mut sim);
+        for directory in ["a", "z"] {
+            assert!(!has_directory(&sim, directory), "{directory}");
+        }
+        assert!(!book.knows_damaged(ip(A), "u"));
+        assert_eq!(book.tick(Duration::from_millis(1)), Vec::new());
+    }
+
+    /// The code still writes a record that names no shard when the power
+    /// goes. The crash abandons the record, and the file may still hold any
+    /// copy: `t`, which repairs nothing and has no room, keeps it.
+    #[test]
+    fn a_lost_record_half_written_that_names_no_shard_costs_every_copy() {
+        let (mut sim, book) = losing_names(1.0);
+        write_on_a(&mut sim, &[("d/other", Said::Nothing)], true);
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let file = provider
+                .open("d/f", OpenOptions::create_write())
+                .await
+                .expect("open");
+            moonpool_buggify::record!("", 1, [("d/f", 0..1024)]);
+            file.write_at(0, &[7; 512]).await.expect("write");
+            file.sync_all().await.expect("sync");
+        });
+        declare_on_a(&book, "t", Some(false));
+        crash(&mut sim, &book, A);
+        let name = (ip(A), "d/f".to_string());
+        let kept = sim
+            .inner
+            .read()
+            .storage
+            .state
+            .path_to_file
+            .contains_key(&name);
+        assert!(kept, "`t` has no room");
+        assert!(!book.knows_damaged(ip(A), "t"));
+    }
+
+    /// A lost file with a record that names no shard may hold any copy, as a
+    /// lost directory with such a file does. It costs `t` too, which repairs
+    /// nothing: the crash cannot take it while `t` has no room, and `t`
+    /// declared after the loss misses its copy. A claim beside the file says
+    /// whose it is.
+    #[test]
+    fn a_lost_record_that_names_no_shard_costs_every_copy() {
+        const UNCLAIMED: &[TestFile] = &[("d/meta", Said::Nothing)];
+        const CLAIMED: &[TestFile] = &[("d/meta", Said::Claim)];
+        for (beside, costs) in [(UNCLAIMED, true), (CLAIMED, false)] {
+            for declared_before in [true, false] {
+                let (mut sim, book) = losing_names(1.0);
+                write_on_a(&mut sim, beside, true);
+                write_on_a(&mut sim, &[("d/f", Said::Nameless)], false);
+                if declared_before {
+                    declare_on_a(&book, "t", Some(false));
+                }
+                crash_judged(&mut sim);
+                let name = (ip(A), "d/f".to_string());
+                let inner = sim.inner.read();
+                let kept = inner.storage.state.path_to_file.contains_key(&name);
+                drop(inner);
+                assert_eq!(kept, declared_before && costs, "{costs}");
+                if !declared_before {
+                    declare_on_a(&book, "t", Some(false));
+                    sim.refresh_shard_copies(None);
+                }
+                let damaged = book.knows_damaged(ip(A), "t");
+                assert_eq!(damaged, !declared_before && costs, "{costs}");
+            }
         }
     }
 
