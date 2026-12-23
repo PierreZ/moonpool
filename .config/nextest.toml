@@ -67,11 +67,13 @@ slow-timeout = { period = "10s", terminate-after = 4 }
 # The journal's crash loops run 160 seeds, one test per fault model, every
 # seed several crashed incarnations of a writer on the simulated disk and a
 # recovery per crash: seconds each in the debug profile locally, more on a
-# loaded CI runner. A wider budget for that binary rather than a smaller
-# seed budget, which would cut how many torn batches they reach. They are CPU-bound campaigns like the RPC ones below, so they share
-# their group.
+# loaded CI runner. The crash loops of byte keys (60 seeds each) and the test
+# of wrong reads take 3 to 5 s on their own, and passed the 10 s kill on a
+# loaded runner. A wider budget for these binaries rather than a smaller seed
+# budget, which would cut how many torn batches they reach. They are CPU-bound
+# campaigns like the RPC ones below, so they share their group.
 [[profile.default.overrides]]
-filter = 'package(moonpool-journal) and binary(journal)'
+filter = 'package(moonpool-journal) and (binary(journal) | binary(byte_keys_crash) | binary(misread))'
 slow-timeout = { period = "30s", terminate-after = 6 }
 test-group = 'campaigns'
 

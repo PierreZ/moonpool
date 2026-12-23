@@ -52,7 +52,7 @@
 //! a record lands on it or its code claims a file again, so a copy that
 //! the code lists on a machine where it never runs again stays lost.
 //!
-//! [`unit`] says that the next writes, in more than one file, are one batch:
+//! [`unit()`] says that the next writes, in more than one file, are one batch:
 //! the code reads the parts together after a cut.
 //!
 //! [`give_up`] says that the code drops the store of a directory for good,
@@ -125,7 +125,7 @@ pub trait Sink {
         let _ = (prefix, path);
     }
 
-    /// A [`unit`] call ran: the caller writes `locations` next, and they
+    /// A [`unit()`] call ran: the caller writes `locations` next, and they
     /// count together.
     fn unit(&self, locations: &[Location]) {
         let _ = locations;
