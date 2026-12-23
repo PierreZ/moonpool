@@ -115,7 +115,8 @@ pub struct Merge<K = u64> {
     /// merge walked the keydir for them, as a merge did before the cursor.
     /// A walk that found only keys in a key area, which the hint walk
     /// passes by design, is not counted: on a disk with no damage this
-    /// stays zero. The walk is made and counted once per pair, by the call
+    /// stays zero. A record that a scrub repairs after the cursor passed it
+    /// still counts: the cursor does not go back. The walk is made and counted once per pair, by the call
     /// that reaches the end of its hint file, and once more after an open.
     pub keydir_walks: u32,
     /// Only the active pair is left: there is nothing to merge. Live data
