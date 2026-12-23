@@ -286,8 +286,11 @@ witnessed before their originals are gone. Tombstones are never copied,
 because the input is always the oldest pairs and nothing older is left for
 them to hide. A damaged entry is read, reported in `Merge::damaged`, marked
 `State::Corrupt`, and keeps its pair; the merge goes no further until the
-caller writes the position again or clears it. The caller decides when to
-merge: bitcask's fragmentation and dead-bytes triggers (`needs_merge`) are
+caller writes the position again or clears it. `Merge::done` says that only
+the active pair is left. Do not loop until it holds: live data larger than
+one pair never fits in the active pair, so such a loop copies it for ever.
+Loop until the pairs that were old at the start are gone from
+`Journal::pairs`. The caller decides when to merge: bitcask's fragmentation and dead-bytes triggers (`needs_merge`) are
 not here.
 
 A call finds the live entries by walking the oldest pair's hint file with a
@@ -301,8 +304,9 @@ when a walk reaches the end of the hint file without meeting every live
 key, the merge walks the keydir for that pair instead
 (`Merge::keydir_walks`). A hint record whose key is in the key area does
 not say its key without one more read, so the walk passes it and the same
-keydir walk finds it, once per pair; that walk is not counted, since no
-damage hid anything. A damaged live entry that the cursor passes is
+keydir walk finds it; that walk is not counted, since no damage hid
+anything. The cursor keeps the keys that the keydir walk found, so both walks
+happen once per pair, however many calls the copies take. A damaged live entry that the cursor passes is
 carried with the cursor and reported again by every call, until the caller
 writes it again or clears it.
 

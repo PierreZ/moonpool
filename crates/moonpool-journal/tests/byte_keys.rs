@@ -297,6 +297,68 @@ fn merge_and_scrub_keep_long_keys_and_their_stamps() {
     });
 }
 
+/// The hint records a merge of 1,000 keys of `len` bytes reads, in calls of
+/// a small budget, until the pair that held them is gone. Between two calls
+/// one key is written again and one is cleared.
+async fn hints_read_by_a_merge(len: usize) -> u64 {
+    let name = move |n: u64| format!("{n:0len$}").into_bytes();
+    let mut sim = sim(9);
+    let journal = run(&mut sim, |provider| async move {
+        Journal::<_, Vec<u8>>::create(provider, DIR, JOURNAL, JournalConfig::default(), b"m").await
+    })
+    .await
+    .expect("create");
+    let keys: Vec<Vec<u8>> = (0..1_000).map(name).collect();
+    drop(put(&mut sim, journal, &keys, 1).await);
+    // The open starts a new pair: the one with the keys is an input now.
+    let (mut journal, _) = reopen(&mut sim).await.expect("open");
+    let old = journal.pairs()[0];
+    let (mut hints, mut calls, mut walks) = (0, 0, 0);
+    while journal.pairs()[0] == old {
+        let (back, merge) = run(&mut sim, move |_| async move {
+            let merge = journal.merge(8 << 10).await.expect("merge");
+            (journal, merge)
+        })
+        .await;
+        journal = back;
+        assert_eq!(merge.damaged, Vec::new());
+        hints += merge.hints_read;
+        walks += merge.keydir_walks;
+        calls += 1;
+        assert!(calls < 1_000, "the merge never ends");
+        if calls == 2 {
+            journal = put(&mut sim, journal, &[name(700)], 2).await;
+            let mut clear = Batch::new();
+            clear.clear(name(800)..=name(800), 2);
+            journal = commit(&mut sim, journal, clear).await.expect("clear");
+        }
+    }
+    assert!(calls > 10, "{calls} calls show no cursor");
+    assert_eq!(walks, 0, "no hint is damaged");
+    assert_eq!(journal.keys().count(), 999);
+    let journal = check(&mut sim, journal, &[name(700)], 2).await;
+    let others: Vec<Vec<u8>> = keys
+        .into_iter()
+        .filter(|key| ![name(700), name(800)].contains(key))
+        .collect();
+    check(&mut sim, journal, &others, 1).await;
+    hints
+}
+
+/// The hint walk passes the keys it cannot name, and the walk that finds
+/// them happens once: long keys cost about the hint reads of short ones.
+#[test]
+fn a_merge_of_long_keys_reads_the_hint_file_once() {
+    runtime().block_on(async {
+        let short = hints_read_by_a_merge(50).await;
+        let long = hints_read_by_a_merge(60).await;
+        assert!(
+            long <= 2 * short,
+            "{long} hint records, {short} for short keys"
+        );
+    });
+}
+
 async fn journal_merge(journal: &mut J) -> moonpool_journal::Merge<Vec<u8>> {
     journal.merge(u64::MAX).await.expect("merge")
 }
