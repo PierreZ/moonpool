@@ -262,6 +262,11 @@ pub struct FileImage {
     /// The damage marks of the durable image: what `damaged` returns to when
     /// a crash rolls a sector back.
     durable_damaged: DamageMarks,
+    /// What a misdirected read asked for in this boot, until rewritten: the
+    /// disk holds the right bytes, and the program that read wrong ones may
+    /// hold them lost. It forgets that with its boot
+    /// ([`end_boot`](Self::end_boot)).
+    misread: DamageMarks,
     /// Per-sector `(CRC, byte length)` of the content the caller believes
     /// durable. A stamp exists only for sectors a sync claimed: a write to the
     /// sector drops it, a shrink into the sector narrows it to the surviving
@@ -336,6 +341,7 @@ impl FileImage {
             eio_write: SectorBitSet::new(0),
             damaged: DamageMarks::new(),
             durable_damaged: DamageMarks::new(),
+            misread: DamageMarks::new(),
             oracle: BTreeMap::new(),
             fill,
             allocated: SectorBitSet::new(0),
@@ -483,6 +489,7 @@ impl FileImage {
         for sector in super::faults::sector_range(offset, data.len()) {
             let index = as_index(sector);
             healed |= self.damaged.written(sector, &(offset..end));
+            healed |= self.misread.written(sector, &(offset..end));
             self.dirty.set(index);
             self.faults.clear(index);
             self.unreadable.clear(index);
@@ -1180,9 +1187,7 @@ impl FileImage {
     /// only the ones it covers. Durable where the sector holds no unsynced
     /// write.
     pub fn mark_damaged_bytes(&mut self, bytes: Range<u64>) {
-        for sector in super::faults::sector_range(bytes.start, as_index(bytes.end - bytes.start)) {
-            let start = sector * SECTOR_SIZE as u64;
-            let within = bytes.start.max(start)..bytes.end.min(start + SECTOR_SIZE as u64);
+        for (sector, within) in by_sector(bytes) {
             if !self.dirty.is_set(as_index(sector)) {
                 self.durable_damaged.mark_bytes(sector, within.clone());
             }
@@ -1190,12 +1195,28 @@ impl FileImage {
         }
     }
 
+    /// Mark `bytes` as read wrong by the program, on a disk that holds them
+    /// right: they count as damaged until a write covers them or the boot ends
+    /// ([`end_boot`](Self::end_boot)).
+    pub(crate) fn mark_misread(&mut self, bytes: Range<u64>) {
+        for (sector, within) in by_sector(bytes) {
+            self.misread.mark_bytes(sector, within);
+        }
+    }
+
+    /// The process that read the file is gone, and what it read wrong with it:
+    /// the next boot reads the right bytes. Damage on the disk stays.
+    pub(crate) fn end_boot(&mut self) {
+        self.misread = DamageMarks::new();
+        self.misread.resize(self.visible.len() as u64);
+    }
+
     /// Whether any byte of `bytes` is damaged: marked itself
-    /// ([`mark_damaged_bytes`](Self::mark_damaged_bytes)), or in a sector
-    /// marked whole.
+    /// ([`mark_damaged_bytes`](Self::mark_damaged_bytes)), in a sector
+    /// marked whole, or read wrong in this boot.
     #[must_use]
     pub fn damage_overlaps(&self, bytes: Range<u64>) -> bool {
-        self.damaged.overlaps(&bytes)
+        self.damaged.overlaps(&bytes) || self.misread.overlaps(&bytes)
     }
 
     /// Whether a read of `bytes` surely shows damage, with no new fault: a
@@ -1229,10 +1250,15 @@ impl FileImage {
 
     /// The sectors a random fault left holding the wrong bytes (a crash's
     /// lost, torn or latent sectors, a phantom or misdirected write, planted
-    /// corruption), until they are rewritten or truncated away.
+    /// corruption), until they are rewritten or truncated away, and the ones a
+    /// misdirected read asked for in this boot.
     #[must_use]
     pub fn damaged_sectors(&self) -> Vec<u64> {
-        self.damaged.sectors()
+        let mut sectors = self.damaged.sectors();
+        sectors.extend(self.misread.sectors());
+        sectors.sort_unstable();
+        sectors.dedup();
+        sectors
     }
 
     /// The sectors that hold a latent sector error.
@@ -1249,7 +1275,7 @@ impl FileImage {
     /// Whether any sector is [damaged](Self::damaged_sectors).
     #[must_use]
     pub fn has_damage(&self) -> bool {
-        self.damaged.any()
+        self.damaged.any() || self.misread.any()
     }
 
     /// Whether a sector currently carries a latent read fault.
@@ -1487,6 +1513,7 @@ impl FileImage {
         self.eio_read.resize(len);
         self.eio_write.resize(len);
         self.damaged.resize(self.visible.len() as u64);
+        self.misread.resize(self.visible.len() as u64);
         self.allocated.resize(len);
     }
 
@@ -2075,6 +2102,15 @@ fn latent_flip(sector: u64, pristine: &[u8]) -> Option<(usize, u8)> {
     let byte = rng.random_range(0..pristine.len());
     let bit = rng.random_range(0..8u8);
     Some((byte, bit))
+}
+
+/// The part of `bytes` in each sector that they touch.
+fn by_sector(bytes: Range<u64>) -> impl Iterator<Item = (u64, Range<u64>)> {
+    let size = SECTOR_SIZE as u64;
+    super::faults::sector_range(bytes.start, as_index(bytes.end - bytes.start)).map(move |sector| {
+        let start = sector * size;
+        (sector, bytes.start.max(start)..bytes.end.min(start + size))
+    })
 }
 
 /// Copy bit `index` of `from` into `to`.

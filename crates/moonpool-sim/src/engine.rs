@@ -1304,10 +1304,12 @@ impl Engine {
 
     /// Whether the rule allows a disk error on `ip` that the code may
     /// answer with a crash of its own: a [`Fault::Reboot`] judged with every
-    /// copy on `ip` dirty. The code keeps running between the error and its
-    /// crash, and the writes it makes then are torn by that crash, so the
-    /// price is that of a crash over unsynced writes, whatever the disk
-    /// shows now.
+    /// copy on `ip` whole and dirty. The code keeps running between the error
+    /// and its crash: the writes it makes then are torn by that crash, and a
+    /// copy that is lost now can be repaired by then. So the price is that of
+    /// a crash over unsynced writes in good copies, whatever the disk shows
+    /// now. Only a damaged copy of a shard that repairs nothing stays lost: an
+    /// empty one is whole again with its first record, there too.
     ///
     /// # Errors
     ///
@@ -1315,9 +1317,15 @@ impl Engine {
     pub fn check_crash_error(&self, ip: IpAddr) -> Result<(), Refusal> {
         let mut what_if = self.clone();
         for shard in what_if.shards.values_mut() {
-            if shard.holds(ip) {
-                shard.copies.entry(ip).or_default().dirty = true;
+            if !shard.holds(ip) {
+                continue;
             }
+            let copy = shard.copies.entry(ip).or_default();
+            if shard.repairs || copy.empty {
+                *copy = Copy::default();
+                shard.records.remove(&ip);
+            }
+            copy.dirty = true;
         }
         what_if.check(&Fault::Reboot(ip))
     }
@@ -2918,6 +2926,53 @@ mod tests {
         m.declare("most", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
             .expect("rule given");
         assert!(m.check_crash_error(ip(3)).is_ok(), "two copies stay");
+    }
+
+    /// The code can repair a lost copy between a disk error and the crash that
+    /// answers it, so the crash is priced on a good copy. (`sim-shards`, seed
+    /// 1326455729632478514: node 5 had torn its own copy, the engine admitted a
+    /// disk error there for nothing, the node repaired the copy, and its crash
+    /// tore it again where the rule needed every copy.) A shard that repairs
+    /// nothing fills an empty copy, but never makes a damaged one good.
+    #[test]
+    fn a_disk_error_beside_a_lost_copy_is_priced_as_if_it_were_repaired() {
+        let judged = |repairs: bool, lose: &dyn Fn(&mut Engine)| {
+            let mut e = engine(2);
+            e.declare("all", Some(Keep::All), [ip(1), ip(2)], None)
+                .expect("rule given");
+            e.set_repairs("all", repairs);
+            lose(&mut e);
+            assert!(e.is_lost(ip(2), "all"), "the copy is lost now");
+            e.check_crash_error(ip(2))
+        };
+        let ruin_copy = |e: &mut Engine, shard: &str| {
+            e.damaged(ip(2), shard);
+            e.set_ruined(ip(2), shard, true);
+        };
+        let ruin = |e: &mut Engine| ruin_copy(e, "all");
+        let wipe = |e: &mut Engine| {
+            e.keyed(ip(1), "all");
+            e.record(&Fault::Wipe(ip(2)));
+            e.crash_landed(ip(2));
+            e.restarted(ip(2));
+        };
+        for (repairs, lose) in [
+            (true, &ruin as &dyn Fn(&mut Engine)),
+            (true, &wipe),
+            (false, &wipe),
+        ] {
+            assert!(
+                matches!(judged(repairs, lose), Err(Refusal::Rule { .. })),
+                "the copy is good again, and the crash tears it"
+            );
+        }
+        assert!(judged(false, &ruin).is_ok(), "the copy is lost for good");
+        // Two other good copies are enough for a majority of three.
+        let mut e = engine(3);
+        e.declare("m", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        ruin_copy(&mut e, "m");
+        assert!(e.check_crash_error(ip(2)).is_ok(), "the rule has room");
     }
 
     #[test]

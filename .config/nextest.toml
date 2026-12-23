@@ -64,6 +64,14 @@ slow-timeout = { period = "10s", terminate-after = 4 }
 filter = 'package(moonpool-sim) and test(=a_busy_yield_fails_under_the_cpu_model_too)'
 slow-timeout = { period = "10s", terminate-after = 4 }
 
+# The price oracle judges every candidate fault on every machine after each
+# step, against a plain model: about 3 s per test in the debug profile
+# locally, 7 to 10 s on a loaded CI runner. A wider budget for these tests,
+# still far short of a genuine hang.
+[[profile.default.overrides]]
+filter = 'package(moonpool-sim) and test(/^storage::sim::price_oracle_tests::/)'
+slow-timeout = { period = "10s", terminate-after = 4 }
+
 # The journal's crash loops run 160 seeds, one test per fault model, every
 # seed several crashed incarnations of a writer on the simulated disk and a
 # recovery per crash: seconds each in the debug profile locally, more on a

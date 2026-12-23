@@ -85,7 +85,7 @@ impl FileState {
     /// The code opened the file: it is in use again, so new damage in it has
     /// a price. Damage that is there already was free, and stays free.
     pub(crate) fn end_give_up_when_opened(&mut self) {
-        self.given_up &= !self.image.damaged_sectors().is_empty();
+        self.given_up &= self.image.has_damage();
     }
 }
 

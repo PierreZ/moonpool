@@ -167,7 +167,10 @@ impl StorageEngine {
     /// good, and a store that repairs damage may hold the record lost in
     /// memory until it fetches it again (a journal node marks the slot
     /// faulty). So the records asked for stay marked damaged until the code
-    /// writes them again, and the engine keeps counting what the read cost.
+    /// writes them again or its boot ends, and the engine keeps counting what
+    /// the read cost. The next boot reads them right, and has no reason to
+    /// write them. The mark of a store that repairs nothing outlives the boot:
+    /// it stands for the refusal, not for what the program remembers.
     /// This holds also on a machine that no shard names now: its store
     /// reads its records before a declaration takes the machine in.
     fn misdirect_read(
@@ -218,7 +221,7 @@ impl StorageEngine {
                     assert_reachable!("disk fault: a misdirected read left its records damaged");
                 }
                 for bytes in records {
-                    file.image.mark_damaged_bytes(bytes);
+                    file.image.mark_misread(bytes);
                 }
             }
         }

@@ -692,10 +692,7 @@ impl StorageState {
         // Only damage makes the answer count, and the walk over the keys
         // is long.
         let damaged = || {
-            !fault.damage.is_empty()
-                || self
-                    .images_of(ip)
-                    .any(|(_, _, image)| !image.damaged_sectors().is_empty())
+            !fault.damage.is_empty() || self.images_of(ip).any(|(_, _, image)| image.has_damage())
         };
         let mut would_cut = BTreeSet::new();
         if (fault.crash || fault.exit) && damaged() {
@@ -935,9 +932,9 @@ impl StorageState {
     /// Whether the rule allows a disk error on `ip` that the program may
     /// answer with a crash of its own (a failed write, sync or directory
     /// sync): the error is judged at the price of that crash, a crash of
-    /// the machine over unsynced writes in every copy it holds (the code
-    /// writes until its crash lands, [`Engine::check_crash_error`]), and
-    /// counted. When allowed, the
+    /// the machine over unsynced writes in every copy it holds, each taken as
+    /// whole (the code writes and repairs until its crash lands,
+    /// [`Engine::check_crash_error`]), and counted. When allowed, the
     /// engine marks the crash paid ([`Engine::crash_paid`]), so the
     /// self-crash that follows excuses nothing. An immune machine takes no
     /// error.
@@ -3971,6 +3968,71 @@ mod tests {
         }
     }
 
+    /// The name of the first record of a store is on the disk, and its bytes
+    /// are not: a crash can take the record, so a struck manifest beside it
+    /// stays struck until the file is synced.
+    #[test]
+    fn a_store_whose_record_is_not_synced_ends_no_strike() {
+        let (mut sim, book) = manifests_beside_stores();
+        write_in_new(
+            &mut sim,
+            &["k"],
+            &[("k/manifest", Said::Nothing), ("k/f", Said::Nothing)],
+        );
+        sync_dirs(&mut sim, &[".", "k"]);
+        let landed = sim.corrupt_process_file_bytes_gated(ip(A), "k/manifest", 0..512);
+        assert!(landed.expect("the file is there"));
+        for synced in [false, true] {
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::new().read(true).write(true);
+                let file = provider.open("k/f", options).await.expect("open");
+                moonpool_buggify::record!("t", 1, [("k/f", 0..512)]);
+                file.write_at(0, &[7; 512]).await.expect("write");
+                if synced {
+                    file.sync_all().await.expect("sync");
+                }
+                provider.sync_dir("k").await.expect("sync dir");
+            });
+            sim.refresh_shard_copies(None);
+            let lost = if synced {
+                BTreeSet::new()
+            } else {
+                BTreeSet::from([ip(A)])
+            };
+            assert_eq!(book.lost("s"), lost, "synced: {synced}");
+        }
+    }
+
+    /// The code repairs a struck manifest. A crash that tears a later write
+    /// there is no fault of a file of no store: the old strike stays over.
+    #[test]
+    fn a_torn_write_brings_no_repaired_strike_back() {
+        let mut torn = 0;
+        for seed in 0..64 {
+            let (mut sim, book) = manifests_beside_stores();
+            crate::sim::rng::set_sim_seed(seed);
+            let landed = sim.corrupt_process_file_bytes_gated(ip(A), "e/manifest", 0..512);
+            assert!(landed.expect("the file is there"));
+            for synced in [true, false] {
+                let provider = sim.storage_provider(ip(A));
+                owned(&mut sim, A, async move {
+                    let options = OpenOptions::new().read(true).write(true);
+                    let file = provider.open("e/manifest", options).await.expect("open");
+                    file.write_at(0, &[9; 512]).await.expect("write");
+                    if synced {
+                        file.sync_all().await.expect("sync");
+                    }
+                });
+            }
+            crash_judged(&mut sim);
+            torn += usize::from(!damaged_sectors_of(&sim, "e/manifest").is_empty());
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), BTreeSet::new(), "seed {seed}");
+        }
+        assert!(torn > 0, "no crash tore the write");
+    }
+
     /// The only record of a store moves from one name to another, and no sync
     /// covers either name. A crash can take both, so a struck manifest that
     /// moves in there stays struck until the directory is synced.
@@ -4703,8 +4765,8 @@ mod tests {
 
     /// A store that repairs damage may hold the record it misread as lost
     /// until it fetches it again (a journal node marks the slot faulty):
-    /// the record counts damaged until the code writes its bytes again,
-    /// and the rest of the copy stays whole. (paros journal-sim, top seed
+    /// the record counts damaged until the code writes its bytes again or
+    /// its boot ends, and the rest of the copy stays whole. (paros journal-sim, top seed
     /// 15501136959284372633: node 3 read its learned slot 0 from the wrong
     /// offset, marked it faulty, and the engine read the disk clean.)
     #[test]
@@ -4721,6 +4783,80 @@ mod tests {
             "the next read shows its bytes right: {damage:?}"
         );
         drop(sim);
+    }
+
+    /// The disk held the right bytes all the time, so the next boot reads
+    /// record 1 and never writes it: the mark ends with the boot that read
+    /// wrong, however it ends. Rot on the same record is on the disk, and
+    /// stays. (`sim-shards`, seed 7503248634334410596: node 4 restarted before
+    /// it looked at what it had read, and its copy counted lost to the end.)
+    #[test]
+    fn a_misdirected_read_costs_nothing_after_its_boot() {
+        let ends: [fn(&SimWorld); 3] = [
+            |sim| sim.simulate_exit_for_process(ip(A)),
+            |sim| sim.simulate_crash_for_process(ip(A), true),
+            |sim| sim.simulate_kill_keep_cache_for_process(ip(A)),
+        ];
+        for (end, rot) in ends.iter().flat_map(|end| [(end, false), (end, true)]) {
+            let (sim, _book) = misdirected_read_of_a_record([A, B, C], None);
+            if rot {
+                sim.corrupt_process_file_bytes(ip(A), "d/data", 100..101)
+                    .expect("rot");
+            }
+            let hurt = |sim: &SimWorld| {
+                let damaged = sim.record_damage(ip(A)).damaged;
+                damaged.contains(&("s".to_string(), 1))
+            };
+            assert!(hurt(&sim), "the boot that read it holds record 1 lost");
+            end(&sim);
+            assert_eq!(hurt(&sim), rot);
+        }
+    }
+
+    /// A write over the record ends the mark in the same boot.
+    #[test]
+    fn a_rewrite_ends_what_a_misdirected_read_cost() {
+        let (mut sim, _book) = misdirected_read_of_a_record([A, B, C], None);
+        sim.set_storage_config(StorageConfiguration::fast_local());
+        assert_eq!(damaged_sectors_of(&sim, "d/data"), [0]);
+        let provider = sim.storage_provider(ip(A));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            // In place: a truncation would end the mark by itself.
+            let data = provider
+                .open("d/data", OpenOptions::read_write())
+                .await
+                .expect("open");
+            moonpool_buggify::record!("s", 1, [("d/data", 0..512)]);
+            data.write_at(0, &[7; 512]).await.expect("write");
+            data.sync_all().await.expect("sync");
+        }));
+        assert_eq!(damaged_sectors_of(&sim, "d/data"), [] as [u64; 0]);
+        assert!(sim.record_damage(ip(A)).damaged.is_empty());
+    }
+
+    /// The sectors of `path` on A that hold a damage mark.
+    fn damaged_sectors_of(sim: &SimWorld, path: &str) -> Vec<u64> {
+        let world = sim.inner.read();
+        let state = &world.storage.state;
+        let files = state.files.values();
+        files
+            .filter(|file| file.owner_ip == ip(A) && file.path == path)
+            .flat_map(|file| {
+                let sectors = file.image.damaged_sectors();
+                assert_eq!(file.image.has_damage(), !sectors.is_empty());
+                sectors
+            })
+            .collect()
+    }
+
+    /// The mark of a store that repairs nothing stands for its refusal, so it
+    /// outlives the boot.
+    #[test]
+    fn a_misdirected_read_costs_a_store_that_repairs_nothing_for_good() {
+        let (sim, book) = misdirected_read_of_a_record([A, B, C], Some(false));
+        sim.simulate_exit_for_process(ip(A));
+        sim.refresh_shard_copies(None);
+        assert!(book.knows_damaged(ip(A), "s"), "A refused its copy");
     }
 
     /// The same on a machine that no shard names: its store holds the
