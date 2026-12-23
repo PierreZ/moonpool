@@ -301,6 +301,20 @@ pub struct Records {
     pub dirty: BTreeSet<u64>,
 }
 
+/// What one read of a disk shows for the machine's copy of a shard
+/// ([`Engine::copy_read`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopyRead {
+    /// The whole copy is damaged.
+    pub damaged: bool,
+    /// The damage left nothing to rebuild the copy from.
+    pub ruined: bool,
+    /// The copy holds writes that are not synced.
+    pub dirty: bool,
+    /// The records lost on their own, while the rest of the copy is whole.
+    pub records: Records,
+}
+
 impl Records {
     fn is_empty(&self) -> bool {
         self.damaged.is_empty() && self.dirty.is_empty()
@@ -958,7 +972,7 @@ impl Engine {
     /// down, or by the engine while the machine runs. It holds until
     /// [`expect_nothing`](Self::expect_nothing). Damage that shows on a disk
     /// where none is expected was judged by nobody.
-    pub(crate) fn expect_damage(&mut self, ip: IpAddr) {
+    pub fn expect_damage(&mut self, ip: IpAddr) {
         let causes: Vec<(String, Cause)> = self
             .shards
             .iter()
@@ -973,7 +987,7 @@ impl Engine {
     }
 
     /// The read is over: damage that shows from now on was judged by nobody.
-    pub(crate) fn expect_nothing(&mut self) {
+    pub fn expect_nothing(&mut self) {
         for shard in self.shards.values_mut() {
             shard.expected.clear();
         }
@@ -1879,6 +1893,66 @@ impl Engine {
         true
     }
 
+    /// A read of the disk of `ip` shows its copy of the shard `name` as
+    /// `read`. The whole read is one change: damage can turn a lost record
+    /// into a lost copy, or a lost copy into a lost record, and what is lost
+    /// before and after stays lost by the same cause. Fact by fact
+    /// ([`set_records`](Self::set_records), then
+    /// [`damaged`](Self::damaged)), the record would look repaired between
+    /// the two, and a breach that the code explains would look over.
+    pub fn copy_read(&mut self, ip: IpAddr, name: &str, read: CopyRead) {
+        let repairs = self.repairs(name);
+        // The machine first: it settles its copies as they were before the
+        // read, so the damage that this read shows keeps its own cause.
+        if read.dirty && self.shards.contains_key(name) {
+            self.write_after_cancelled_wipe(ip);
+        }
+        let Some(shard) = self.shards.get_mut(name) else {
+            return;
+        };
+        let CopyRead {
+            damaged,
+            ruined,
+            dirty,
+            records,
+        } = read;
+        // Damage on the first read of a copy the code listed was there
+        // before the call.
+        let damage = if damaged || !records.damaged.is_empty() {
+            shard.damage_cause(ip)
+        } else {
+            shard.fresh.remove(&ip);
+            Cause::Nobody
+        };
+        let copy = shard.copies.entry(ip).or_default();
+        let shown = Copy {
+            damaged,
+            ruined: damaged && (ruined || !repairs),
+            dirty,
+            ..*copy
+        };
+        let hurt = records.damaged.clone();
+        let changed =
+            *copy != shown || shard.records.get(&ip).cloned().unwrap_or_default() != records;
+        *copy = shown;
+        if records.is_empty() {
+            shard.records.remove(&ip);
+        } else {
+            shard.records.insert(ip, records);
+        }
+        if changed {
+            self.version += 1;
+        }
+        let write = self.write_cause(ip, name);
+        self.settle_copy(ip, name, |id| {
+            if id.map_or(damaged, |id| hurt.contains(&id)) {
+                damage
+            } else {
+                write
+            }
+        });
+    }
+
     /// The disk shows damage in the machine's copy of the shard. On the
     /// first read of a copy the code listed, the damage was there before:
     /// the code listed a damaged copy, and the shard's breach is its own.
@@ -1959,8 +2033,17 @@ impl Engine {
     /// unless a disk error paid for it. After a crash the engine decided,
     /// the caller let through a write that nobody judged.
     fn write_seen(&mut self, ip: IpAddr, name: &str, dirty: bool) {
-        if dirty
-            && let Some(machine) = self.machines.get_mut(&ip)
+        if dirty {
+            self.write_after_cancelled_wipe(ip);
+        }
+        let cause = self.write_cause(ip, name);
+        self.settle_copy(ip, name, |_| cause);
+    }
+
+    /// A copy of `ip` holds a write that is not synced: when a declaration
+    /// cancelled the wipe of the machine, it counts as up again.
+    fn write_after_cancelled_wipe(&mut self, ip: IpAddr) {
+        if let Some(machine) = self.machines.get_mut(&ip)
             && machine.wipe == Wipe::Cancelled
             && machine.live == Live::Crashing
             && machine.crash == Crash::None
@@ -1969,8 +2052,6 @@ impl Engine {
             self.version += 1;
             self.settle_machine(ip);
         }
-        let cause = self.write_cause(ip, name);
-        self.settle_copy(ip, name, |_| cause);
     }
 
     /// Who loses a write of the shard `name` that shows after a crash of
@@ -3389,6 +3470,81 @@ mod tests {
         engine.repaired(ip(2), "s");
         engine.damaged(ip(2), "s");
         assert_eq!(engine.unexplained_breaches().len(), 1, "nobody did it");
+    }
+
+    /// The code lists a machine whose wipe is decided, so the wipe is
+    /// cancelled. The first read of the copy shows damage and a write that
+    /// is not synced, together. The damage was there before the call, so
+    /// the breach is the code's own.
+    #[test]
+    fn a_first_read_after_a_cancelled_wipe_blames_the_call_for_the_damage() {
+        let mut engine = engine(2);
+        engine
+            .declare("s", Some(Keep::Majority), [ip(1)], None)
+            .expect("a rule is given");
+        engine.apply(&Fault::Wipe(ip(2))).expect("it holds nothing");
+        engine
+            .declare("s", None, [ip(1)], Some([ip(1), ip(2)].into()))
+            .expect("a rule is given");
+        assert!(engine.wipe_cancelled(ip(2)), "the call needs the copy");
+        let read = CopyRead {
+            damaged: true,
+            dirty: true,
+            ..CopyRead::default()
+        };
+        engine.copy_read(ip(2), "s", read);
+        assert_eq!(engine.below_rule().len(), 1, "one of two is damaged");
+        assert_eq!(engine.unexplained_breaches(), Vec::new(), "the call did it");
+    }
+
+    /// The code asks for more copies while a record is damaged on two of
+    /// three: the breach is its own. Then a second damage takes one of the
+    /// two copies whole, which costs the record nothing. The read that shows
+    /// it does not show the record repaired. (Seed 3623421509241416983 of
+    /// `sim-shards`.)
+    #[test]
+    fn a_record_lost_with_its_copy_keeps_who_lost_it() {
+        let record = |id| CopyRead {
+            records: Records {
+                damaged: BTreeSet::from([id]),
+                dirty: BTreeSet::new(),
+            },
+            ..CopyRead::default()
+        };
+        let whole = CopyRead {
+            damaged: true,
+            ruined: true,
+            ..CopyRead::default()
+        };
+        let mut engine = engine(3);
+        let declare = |engine: &mut Engine, copies| {
+            engine
+                .declare(
+                    "s",
+                    Some(Keep::AtLeast(copies)),
+                    [ip(1), ip(2), ip(3)],
+                    None,
+                )
+                .expect("a rule is given");
+        };
+        let read = |engine: &mut Engine, m, shown: CopyRead| {
+            engine.expect_damage(ip(m));
+            engine.copy_read(ip(m), "s", shown);
+            engine.expect_nothing();
+        };
+        declare(&mut engine, 1);
+        for m in [1, 2, 3] {
+            read(&mut engine, m, CopyRead::default());
+        }
+        read(&mut engine, 2, record(7));
+        read(&mut engine, 3, record(7));
+        declare(&mut engine, 2);
+        assert_eq!(engine.unexplained_breaches(), Vec::new(), "the call did it");
+        read(&mut engine, 2, whole);
+        assert_eq!(engine.unexplained_breaches(), Vec::new(), "still the call");
+        read(&mut engine, 2, record(7));
+        assert_eq!(engine.unexplained_breaches(), Vec::new(), "still the call");
+        assert_eq!(engine.below_rule().len(), 1, "and still a breach");
     }
 
     #[test]

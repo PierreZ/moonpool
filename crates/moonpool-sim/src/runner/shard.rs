@@ -36,7 +36,7 @@ use std::time::Duration;
 use moonpool_buggify::shard::{Declaration, Keep, Replica, Sink};
 
 use crate::chaos::state_handle::StateHandle;
-use crate::engine::{Aim, Engine, Fault, Kind, Live, Quorum, Refusal};
+use crate::engine::{Aim, CopyRead, Engine, Fault, Kind, Live, Quorum, Refusal};
 use crate::providers::ScriptedResolver;
 use crate::sim::WeakSimWorld;
 
@@ -768,18 +768,13 @@ impl ShardBook {
                 book.engine.expect_damage(ip);
             }
             for name in held {
-                // The records first: a fresh copy's first read judges them.
-                let records = marks.records.remove(&name).unwrap_or_default();
-                book.engine.set_records(ip, &name, records);
-                if marks.damaged.contains(&name) {
-                    book.engine.damaged(ip, &name);
-                    book.engine
-                        .set_ruined(ip, &name, marks.ruined.contains(&name));
-                } else {
-                    book.engine.repaired(ip, &name);
-                }
-                book.engine
-                    .set_dirty(ip, &name, marks.dirty.contains(&name));
+                let read = CopyRead {
+                    damaged: marks.damaged.contains(&name),
+                    ruined: marks.ruined.contains(&name),
+                    dirty: marks.dirty.contains(&name),
+                    records: marks.records.remove(&name).unwrap_or_default(),
+                };
+                book.engine.copy_read(ip, &name, read);
                 if marks.keyed.contains(&name) {
                     book.engine.keyed(ip, &name);
                 } else {
