@@ -310,11 +310,17 @@ impl StorageEngine {
         self.state.directories.remove(&name);
         // What the disk shows for the copies it holds: an older file there
         // is damaged until rewritten, and no file there is damaged until a
-        // file is there again.
+        // file is there again. A store that no shard names yet loses its
+        // records all the same.
         let published = self.state.holds_copies(name.0);
         match durable {
             NamespaceEntry::File(file_id) => {
-                if published && let Some(file) = self.state.files.get_mut(&file_id) {
+                let keyed = self.state.files.get(&file_id).is_some_and(|file| {
+                    !self.state.records.shards_keyed_in(&file.image).is_empty()
+                });
+                if (published || keyed)
+                    && let Some(file) = self.state.files.get_mut(&file_id)
+                {
                     let sectors = file.image.sectors();
                     file.image.mark_damaged(0..sectors);
                 }
@@ -324,32 +330,28 @@ impl StorageEngine {
                 self.state.directories.insert(name);
             }
             NamespaceEntry::Missing => {
-                if published {
-                    // The shards its keys named: their copies lost it.
-                    let mut shards = gone
-                        .and_then(|file_id| self.state.files.get(&file_id))
-                        .map_or_else(std::collections::BTreeSet::new, |file| {
-                            self.state.records.shards_keyed_in(&file.image)
-                        });
-                    // Its claims name its store too, though the file that
-                    // showed them is gone.
-                    let [owners, families] = self.state.claims_of(name.0, &name.1);
-                    if !shards.is_empty() {
-                        let claimed = self
-                            .state
-                            .expand_families(name.0, owners.clone(), &families);
-                        shards.extend(claimed);
-                    }
-                    self.state.lost_entries.insert(
-                        name,
-                        LostEntry {
-                            shards,
-                            owners,
-                            families,
-                            files: None,
-                        },
-                    );
+                // The shards its keys named: their copies lost it.
+                let mut shards = gone
+                    .and_then(|file_id| self.state.files.get(&file_id))
+                    .map_or_else(std::collections::BTreeSet::new, |file| {
+                        self.state.records.shards_keyed_in(&file.image)
+                    });
+                // Its claims name its store too, though the file that
+                // showed them is gone.
+                let [owners, families] = self.state.claims_of(name.0, &name.1);
+                if !shards.is_empty() {
+                    let claimed = self
+                        .state
+                        .expand_families(name.0, owners.clone(), &families);
+                    shards.extend(claimed);
                 }
+                let entry = LostEntry {
+                    shards,
+                    owners,
+                    families,
+                    files: None,
+                };
+                self.state.lost_entries.insert(name, entry);
             }
         }
     }
