@@ -11,7 +11,7 @@ Boolean assertions answer yes or no. Many properties of a distributed system are
 | `assert_always_less_than_or_equal_to!(v, t, msg)` | `v <= t` | invariant | highest `v` |
 | `assert_sometimes_greater_than!(v, t, msg)` | `v > t` | guidance | highest `v` |
 
-Both operands go through `to_i64_saturating`. Any integer type with `TryInto<i64>` works, so a `u8`, a `usize` or a `u64` needs no cast. A value that does not fit becomes `i64::MAX`. Floats do not convert: scale a latency to milliseconds or microseconds first.
+Both operands are compared as `i128`, so any integer type works with no cast, and a `u64` above `i64::MAX` compares as what it is. Only a `u128` that does not fit becomes `i128::MAX`. Floats do not convert: scale a latency to milliseconds or microseconds first.
 
 Why only two? Moonpool once had all eight comparisons of the Antithesis taxonomy. Only these two had callers. Any other comparison is one rewrite away: `a >= b` is `b <= a`, and a strict bound on integers is a bound on `v + 1`. The accounting function behind them, `moonpool_assertions::assertion_numeric`, still takes every comparison.
 

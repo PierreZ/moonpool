@@ -5,7 +5,7 @@
 //! IO), and ships no implementation for anything but tokio, via `hyper-util`'s
 //! `TokioIo`. Every moonpool stream (`SimTcpStream`, and the tokio streams a
 //! `NetworkProvider` hands out in production) already implements the futures-io
-//! [`AsyncRead`](futures::io::AsyncRead) / [`AsyncWrite`](futures::io::AsyncWrite)
+//! [`AsyncRead`] / [`AsyncWrite`]
 //! pair, so [`HyperIo`] adapts that shape directly, replacing the
 //! `tokio_util::compat::Compat` plus `TokioIo` two-hop bridge.
 //!

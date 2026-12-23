@@ -2,7 +2,7 @@
 //! `record!`: a self-test of the fault engine.
 //!
 //! Six [`ShardNode`]s hold the copies of a few shards. A node keeps its copy
-//! of a shard in two files of a directory: [`RECORDS`] records, each at two
+//! of a shard in two files of a directory: `RECORDS` records, each at two
 //! locations (a slot of the index and a slot of the data), declared with
 //! `record!` before the writes. The workload writes new versions of the
 //! records into a shared truth in memory, and each node brings its files up
@@ -17,7 +17,7 @@
 //! A [`ShardStrike`] rots bytes of the records that the nodes declared, and
 //! lets the engine refuse it.
 //!
-//! Each seed draws a subset of this ([`Plan`]):
+//! Each seed draws a subset of this (`Plan`):
 //!
 //! - **Several shards** on the same machines, each with its rule: a
 //!   majority, every copy, or a number of copies.

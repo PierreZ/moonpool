@@ -6,7 +6,7 @@
 //! recipe, its parent, the draw where it forked, and the discoveries that
 //! name an assertion. [`Forks::bug`] is the first timeline that breaks the
 //! invariant when its parent did not: paste its recipe in a
-//! [`RunConfig`](crate::RunConfig) and the engine runs the bug again.
+//! [`RunConfig`] and the engine runs the bug again.
 //!
 //! [`first_story`] gives the first seed whose first run passes and whose
 //! tree holds the bug two forks deep: the tree that the page records.

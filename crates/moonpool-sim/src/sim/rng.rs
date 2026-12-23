@@ -253,9 +253,6 @@ fn check_rng_breakpoint() {
                 SIM_RNG.with(|rng| {
                     *rng.borrow_mut() = ChaCha8Rng::seed_from_u64(new_seed);
                 });
-                CURRENT_SEED.with(|s| {
-                    *s.borrow_mut() = new_seed;
-                });
                 RNG_CALL_COUNT.with(|c| c.set(1));
             } else {
                 break;
@@ -347,6 +344,9 @@ fn seed_stream(stream_seed: u64, seed: u64) {
 }
 
 /// The seed last installed by [`set_sim_seed`] (0 if none), for error reports.
+///
+/// In an explored timeline this is the root seed, not the seed of the segment
+/// that runs: with the recipe of the timeline it replays the run.
 #[must_use]
 pub fn current_sim_seed() -> u64 {
     CURRENT_SEED.with(|current| *current.borrow())
@@ -784,7 +784,7 @@ mod tests {
         assert_f64_eq(after_breakpoint, new_seed_first);
         assert_eq!(rng_call_count(), 1);
         assert_eq!(rng_draws(), 6, "a breakpoint does not restart the draws");
-        assert_eq!(current_sim_seed(), 200);
+        assert_eq!(current_sim_seed(), 100, "the seed that replays the run");
     }
 
     #[test]
@@ -800,15 +800,14 @@ mod tests {
 
         // Call 4: count becomes 4 > 3, breakpoint fires: reseed to 20, count=1
         let _: f64 = sim_random();
-        assert_eq!(current_sim_seed(), 20);
         assert_eq!(rng_call_count(), 1);
 
         let _: f64 = sim_random(); // count=2
 
         // Call 3 of seed 20: count becomes 3 > 2, breakpoint fires: reseed to 30, count=1
         let _: f64 = sim_random();
-        assert_eq!(current_sim_seed(), 30);
         assert_eq!(rng_call_count(), 1);
+        assert_eq!(current_sim_seed(), 10, "no breakpoint changes the seed");
     }
 
     #[test]

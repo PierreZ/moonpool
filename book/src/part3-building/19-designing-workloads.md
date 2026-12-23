@@ -54,7 +54,7 @@ SimulationBuilder::new()
     .workload_factory(|| Box::new(QueueWorkload::new()))
 ```
 
-`moonpool_sim::swarm_op_enabled(op_id)` tells the workload whether operation `op_id` is in this seed's subset. Without `.swarm_operations()` every operation reports enabled, so a default run uses the full alphabet and nothing changes. The dungeon example in `crates/moonpool-sim-examples/src/dungeon.rs` is the reference:
+`moonpool_sim::swarm_op_enabled(op_id)` tells the workload whether operation `op_id` is in this seed's subset. Without `.swarm_operations()` every operation reports enabled, so a default run uses the full alphabet and nothing changes. The dungeon example in `crates/moonpool-wasm-demo/src/dungeon.rs` is the reference:
 
 ```rust
 /// Each action is independently enabled about half the time this seed. A seed

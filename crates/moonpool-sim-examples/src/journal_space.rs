@@ -11,14 +11,14 @@
 //!   node drops the batch from its ledger, so a later open that finds any
 //!   of it fails the run;
 //! - a floor raise needs no room, and it is how the node frees some
-//!   ([`make_room`]);
+//!   (`make_room`);
 //! - the journal opens on a full disk. Sometimes the node restarts instead
 //!   of raising its floor, and the open after that must not ask for room
-//!   (judged in [`open`](crate::journal::open)).
+//!   (judged in `journal::open`).
 //!
 //! The oracle must be able to refuse the error: a commit that reports a full
 //! disk while the disk has room for everything it could have written fails
-//! the run ([`check_no_space`]).
+//! the run (`check_no_space`).
 
 use std::time::Duration;
 

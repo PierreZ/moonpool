@@ -59,7 +59,7 @@
 //! - **the engine**: a fault it admitted, also when the loss lands later (a
 //!   decided wipe, a crash over a dirty copy, a crash that a disk error
 //!   paid for, damage the caller judged and a later read shows,
-//!   [`Engine::expect_damage`]);
+//!   `Engine::expect_damage`);
 //! - **the code**: its own crash, a write after it decided that crash, a
 //!   copy it listed empty or damaged, when the rule has no room for the
 //!   loss. A loss of the code that fits uses the room, as a fault the

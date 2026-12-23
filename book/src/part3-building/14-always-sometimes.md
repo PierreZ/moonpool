@@ -97,7 +97,7 @@ match kind {
         assert_reachable!("reboot: graceful path");
         // ...
     }
-    RebootKind::Crash | RebootKind::CrashAndWipe => {
+    RebootKind::Crash | RebootKind::CrashAndWipe | RebootKind::KillKeepCache => {
         assert_reachable!("reboot: crash path");
         // ...
     }

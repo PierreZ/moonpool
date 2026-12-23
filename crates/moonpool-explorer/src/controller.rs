@@ -224,8 +224,11 @@ struct StateEntry {
     /// True when any discovery here was monotonic progress (watermark,
     /// frontier, or quality improvement) rather than plain coverage.
     progress: bool,
-    /// Continuation batches scheduled from this state.
+    /// Expansions scheduled from this state: from a run that reached it, or
+    /// from one of its exemplars.
     visits: u64,
+    /// Rotating cursor over `exemplars`, moved by each continuation.
+    next_continuation: usize,
     exemplars: Vec<Exemplar>,
     /// Rotating eviction cursor once `exemplars` is full.
     next_exemplar: usize,
@@ -739,6 +742,7 @@ impl Explorer {
                 state_id: event.state_id,
                 progress: false,
                 visits: 0,
+                next_continuation: 0,
                 exemplars: Vec::new(),
                 next_exemplar: 0,
             });
@@ -850,9 +854,11 @@ impl Explorer {
                 .iter()
                 .filter(|e| e.recipe.len() < max_len)
                 .collect();
-            // Rotate through this state's exemplars across visits.
-            let chosen = usize::try_from(self.continuation_round).unwrap_or(usize::MAX)
-                % eligible.len().max(1);
+            // Rotate through this state's exemplars. The cursor is the
+            // state's own: a count that other states or expansions also move
+            // can step over the same exemplar every time.
+            let chosen = state.next_continuation % eligible.len().max(1);
+            state.next_continuation = state.next_continuation.wrapping_add(1);
             (state.state_id, (*eligible[chosen]).clone())
         };
         self.expand_from(
@@ -1096,6 +1102,37 @@ mod tests {
         assert_eq!(child.recipe[0].0, 500, "branched mid-segment");
         assert_eq!(explorer.stats.edge_expansions, 1);
         assert_eq!(explorer.stats.expansions, 0, "not an assertion expansion");
+        drop(explorer);
+        crate::cleanup_assertions();
+    }
+
+    /// Continuations go through every exemplar of a state, also when several
+    /// states take turns.
+    #[test]
+    fn continuations_use_every_exemplar_of_a_state() {
+        let mut explorer = Explorer::new(ExplorationConfig::default()).expect("explorer init");
+        explorer.begin_seed(7);
+        for state_id in 1..=3 {
+            for exemplar in 1..=3 {
+                let event = DiscoveryEvent {
+                    call_count: state_id * 100 + exemplar,
+                    kind: moonpool_assertions::DiscoveryKind::SometimesPass,
+                    state_id,
+                };
+                explorer.register_state(&Vec::new(), &event);
+            }
+        }
+        let mut anchors = std::collections::BTreeSet::new();
+        for _ in 0..30 {
+            explorer.frontier.clear();
+            assert!(explorer.schedule_continuations(), "a state is eligible");
+            let child = explorer.frontier.front().expect("a child");
+            anchors.insert(child.recipe[0].0);
+        }
+        assert_eq!(
+            anchors.into_iter().collect::<Vec<_>>(),
+            [101, 102, 103, 201, 202, 203, 301, 302, 303]
+        );
         drop(explorer);
         crate::cleanup_assertions();
     }

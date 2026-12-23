@@ -21,7 +21,10 @@
 //! # }
 //! ```
 
+use moonpool_assertions::AssertKind;
 use moonpool_tla::{Trace, Value};
+
+use crate::chaos::assertions::on_assertion_bool;
 
 use super::{FieldValue, TraceEvent, TraceQuery};
 
@@ -32,6 +35,11 @@ pub const SOURCE_FIELD: &str = "source";
 
 /// The events named `names`, in the order they happened, as a TLA+ trace.
 ///
+/// A trace with no events is accepted by every spec, so a renamed event
+/// would switch its check off in silence. Each name is therefore a
+/// `Sometimes` assertion of the campaign: a name that no seed has an event
+/// for is a coverage violation in the report.
+///
 /// Each event becomes a record with its name in the `event` field, its
 /// source in the `source` field, and one field per `tracing` field:
 /// booleans and integers stay so, an `f64` becomes a string, and an integer
@@ -40,7 +48,17 @@ pub const SOURCE_FIELD: &str = "source";
 /// (`%`).
 #[must_use]
 pub fn trace_from_timeline(query: &dyn TraceQuery, names: &[&str]) -> Trace {
-    let mut events: Vec<TraceEvent> = names.iter().flat_map(|name| query.snapshot(name)).collect();
+    let mut events: Vec<TraceEvent> = Vec::new();
+    for name in names {
+        let found = query.snapshot(name);
+        on_assertion_bool(
+            format!("a TLA+ trace holds an event {name}"),
+            !found.is_empty(),
+            AssertKind::Sometimes,
+            true,
+        );
+        events.extend(found);
+    }
     events.sort_by_key(|event| event.seq);
     events.dedup_by_key(|event| event.seq);
     let mut trace = Trace::new();

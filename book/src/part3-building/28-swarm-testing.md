@@ -125,7 +125,7 @@ let raw = moonpool_sim::sim_random::<u64>();
 let op = enabled[(raw % enabled.len() as u64) as usize];
 ```
 
-The dungeon example in `crates/moonpool-sim-examples/src/dungeon.rs` is the reference, and `crates/moonpool-sim/tests/swarm_op_alphabet.rs` shows an assertion that only fires under the swarm. [Designing Workloads That Find Bugs](19-designing-workloads.md#swarm-the-alphabet) has the full pattern.
+The dungeon example in `crates/moonpool-wasm-demo/src/dungeon.rs` is the reference, and `crates/moonpool-sim/tests/swarm_op_alphabet.rs` shows an assertion that only fires under the swarm. [Designing Workloads That Find Bugs](19-designing-workloads.md#swarm-the-alphabet) has the full pattern.
 
 ## Named Sites as a Swarm Axis
 
