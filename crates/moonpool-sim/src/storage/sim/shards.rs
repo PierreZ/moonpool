@@ -751,9 +751,9 @@ impl StorageState {
     /// Whether the rule allows a disk error on `ip` that the program may
     /// answer with a crash of its own (a failed write, sync or directory
     /// sync): the error is judged at the price of that crash, a crash of
-    /// the machine over unsynced writes in every copy it holds (the code
-    /// writes until its crash lands, [`Engine::check_crash_error`]), and
-    /// counted. When allowed, the
+    /// the machine over unsynced writes in every copy it holds, each taken as
+    /// whole (the code writes and repairs until its crash lands,
+    /// [`Engine::check_crash_error`]), and counted. When allowed, the
     /// engine marks the crash paid ([`Engine::crash_paid`]), so the
     /// self-crash that follows excuses nothing. An immune machine takes no
     /// error.
