@@ -25,8 +25,8 @@ use std::collections::BTreeSet;
 
 use super::{Journal, Rewritten};
 use crate::format::{
-    BLOCK, BLOCK_U64, FileHeader, Id, Kind, RECORDS_PER_BLOCK, align_up, key_area_len, slot_blocks,
-    usize_of,
+    BLOCK, BLOCK_U64, FileHeader, Id, Kind, Meta, RECORDS_PER_BLOCK, align_up, key_area_len,
+    slot_blocks, usize_of,
 };
 use crate::io::{
     block_buf, blocks_held, is_full, read_bytes, read_decoded, read_from_device,
@@ -70,10 +70,8 @@ pub struct Scrub<K = u64> {
     pub hints_repaired: u32,
     /// Damaged hint records (or key area copies) left as they are: another
     /// entry their block names is damaged too, so a torn rewrite of the
-    /// block could lose the only identity of that entry; or they belong to
-    /// the last batch while nothing else witnesses it, where a torn rewrite
-    /// would leave the batch no valid hint. The next open rebuilds them
-    /// from their entries.
+    /// block could lose the only identity of that entry. The next open
+    /// rebuilds them from their entries.
     pub hints_unrepaired: u32,
     /// Metainfo copies rewritten from the value this open holds.
     pub meta_repaired: u32,
@@ -170,7 +168,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// - a damaged hint record is rebuilt from its entry, and its block of
     ///   the hint file is rewritten when every entry the block names is
     ///   intact ([`Scrub::hints_repaired`]), so a torn rewrite loses
-    ///   nothing an open cannot rebuild.
+    ///   nothing an open cannot rebuild. The metainfo names the last batch
+    ///   first when nothing else witnesses it.
     ///
     /// Every file is synced and its cached pages dropped before it is read,
     /// so the checks see the device, not the page cache.
@@ -373,28 +372,14 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             .iter()
             .map(|write| write.ident.footprint())
             .sum::<u64>();
-        // The last batch, when nothing but its own hints witnesses it: a
-        // torn rewrite would leave it no valid hint, and one more fault on
-        // an entry would then drop it as torn where it is now reported. The
-        // next open writes its hints back.
-        let unwitnessed = batch == self.last_batch && batch > self.meta.high_water;
-        if unwitnessed {
-            let damaged = writes
-                .iter()
-                .zip(&slot_bad)
-                .filter(|(write, bad)| **bad || write.key_rebuilt)
-                .count();
-            out.hints_unrepaired += u32::try_from(damaged).unwrap_or(u32::MAX);
-        } else {
-            self.repair_hints(
-                (number, hint_off, region),
-                (&writes, &hints),
-                (&slot_bad, &entries.intact),
-                out,
-            )
-            .await?;
-            self.check_data_padding(number, (&writes, &entries), out);
-        }
+        self.repair_hints(
+            (number, batch, hint_off, region),
+            (&writes, &hints),
+            (&slot_bad, &entries.intact),
+            out,
+        )
+        .await?;
+        self.check_data_padding(number, (&writes, &entries), out);
 
         self.mark_corrupt(number, &writes, &entries.intact, out);
         Ok(Cursor {
@@ -403,6 +388,26 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             hint_off: hint_off + region,
             data_off: align_up(offset, BLOCK_U64),
         })
+    }
+
+    /// Make something other than its own hints witness `batch`, before a
+    /// block of them is written again: a torn rewrite would leave the last
+    /// batch no valid hint, and one more fault on an entry would then drop it
+    /// as torn. The high-water mark of the metainfo names it.
+    async fn witness(&mut self, batch: u64) -> std::io::Result<()> {
+        if batch < self.last_batch || batch <= self.meta.high_water {
+            return Ok(());
+        }
+        let next = Meta {
+            seq: self.meta.seq + 1,
+            high_water: batch,
+            ..self.meta.clone()
+        };
+        self.poisoned = true;
+        self.meta_file.update(&next).await?;
+        self.meta = next;
+        self.poisoned = false;
+        Ok(())
     }
 
     /// Note the damage in the paddings of a batch's entries: the zeros that
@@ -483,7 +488,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// holds stale damage instead.
     async fn repair_hints(
         &mut self,
-        (number, hint_off, region): (u64, u64, u64),
+        (number, batch, hint_off, region): (u64, u64, u64, u64),
         (writes, read): (&[Resolved], &Hints),
         (slot_bad, entry_intact): (&[bool], &[bool]),
         out: &mut Scrub<K>,
@@ -564,6 +569,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             if padding_bad && !damaged {
                 out.padding_repaired += 1;
             }
+            self.witness(batch).await?;
             self.declare_rewrite(number, writes, hint_off, &Rewritten::Block(span.clone()));
             let mut buf = block_buf(BLOCK);
             buf.as_mut_slice().copy_from_slice(block_bytes);
