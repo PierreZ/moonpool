@@ -266,7 +266,8 @@ pub fn unit<P: AsRef<Path>, const N: usize>(locations: impl FnOnce() -> [(P, Ran
 /// [`record!`](crate::record!) of a file in `directory` ends it, and so does
 /// the rename of a file with a record into it from another directory. Damage
 /// in the files left in `directory` that names no shard costs no other store
-/// of the machine, until the code uses the file again. Inert outside a
+/// of the machine, until the code uses the file again, and neither does such
+/// a file whose name a crash took before the call. Inert outside a
 /// simulation.
 pub fn give_up(directory: impl AsRef<Path>) {
     SINK.with(|slot| {

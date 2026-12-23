@@ -2040,6 +2040,13 @@ impl StorageEngine {
                 file.struck.clear();
             }
         }
+        // The same for a file whose name a crash took before, alone or with
+        // the whole directory: when nothing said whose it was, it was of the
+        // store that the code drops. A directory lost in there may be another
+        // store, so its entry stays.
+        self.state.lost_entries.retain(|(ip, path), entry| {
+            *ip != owner || !entry.is_of_store(path, &directory) || !entry.names_no_shard()
+        });
         self.state
             .given_up
             .entry(owner)

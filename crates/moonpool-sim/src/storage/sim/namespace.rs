@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, net::IpAddr};
 
 use super::records::{Hypothesis, directory_of};
-use super::state::{LostEntry, Name, Unsaid};
+use super::state::{LostEntry, LostName, Name, Unsaid};
 
 use super::FileId;
 use super::engine::{StorageEngine, parent_directory};
@@ -288,6 +288,34 @@ impl StorageEngine {
             && !is_inside(lost.map(|(name, _)| name))
     }
 
+    /// What the name is that the disk loses.
+    fn kind_of(&self, name: &Name) -> LostName {
+        if !self.state.directories.contains(name) {
+            return LostName::File;
+        }
+        let inside = format!("{}/", name.1);
+        let start = (name.0, inside.clone());
+        let is_inside = |(owner, path): &Name| *owner == name.0 && path.starts_with(&inside);
+        let is_deeper = |found: &Name| directory_of(&found.1) != name.1;
+        let state = &self.state;
+        let directories = state.directories.range(start.clone()..);
+        let files = state.path_to_file.range(start.clone()..);
+        let lost = state.lost_entries.range(start..);
+        let holds_another = directories.take_while(|name| is_inside(name)).count() > 0
+            || files
+                .map(|(name, _)| name)
+                .take_while(|name| is_inside(name))
+                .any(is_deeper)
+            || lost
+                .take_while(|(name, _)| is_inside(name))
+                .any(|(name, entry)| entry.was != LostName::File || is_deeper(name));
+        if holds_another {
+            LostName::Tree
+        } else {
+            LostName::Directory
+        }
+    }
+
     /// What the disk loses with the directory `name`: every file in it, at
     /// any depth, and with them the entries lost there before. Each
     /// directory in it is a store: its keys and claims say whose. `None`
@@ -300,7 +328,10 @@ impl StorageEngine {
         let inside = format!("{}/", name.1);
         let start = (name.0, inside.clone());
         let is_inside = |(owner, path): &Name| *owner == name.0 && path.starts_with(&inside);
-        let mut taken = LostEntry::default();
+        let mut taken = LostEntry {
+            was: self.kind_of(name),
+            ..LostEntry::default()
+        };
         let mut unsaid = Unsaid::Nothing;
         let mut stores: BTreeMap<&str, LostEntry> = BTreeMap::new();
         for ((ip, path), file_id) in self
@@ -418,7 +449,10 @@ impl StorageEngine {
         let paid = self.in_lost_directory(&name);
         let taken = self.taken_with(&name);
         let holds_nothing = self.is_empty_directory(&name);
-        let mut gone = LostEntry::default();
+        let mut gone = LostEntry {
+            was: self.kind_of(&name),
+            ..LostEntry::default()
+        };
         let mut given_up = false;
         if let Some(file_id) = self.state.path_to_file.get(&name) {
             // The shards its keys named: their copies lost it.
