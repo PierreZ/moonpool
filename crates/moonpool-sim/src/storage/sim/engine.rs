@@ -2131,7 +2131,8 @@ impl StorageEngine {
     /// End the in-flight I/O of `ip`'s boot: no namespace operation and no
     /// operation on a handle of its files takes effect any more. With
     /// `close_files`, every handle closes too, so an unlinked file the
-    /// process still held is gone with it.
+    /// process still held is gone with it. What the boot read wrong from a
+    /// disk that is right ends here too ([`FileImage::end_boot`]).
     fn end_in_flight_io(
         &mut self,
         ip: IpAddr,
@@ -2139,6 +2140,11 @@ impl StorageEngine {
         close_files: bool,
         actions: &mut StorageActions,
     ) {
+        for file_id in file_ids {
+            if let Some(file) = self.state.files.get_mut(file_id) {
+                file.image.end_boot();
+            }
+        }
         self.fail_namespace_ops(ip, actions);
         let handle_ids = self
             .state

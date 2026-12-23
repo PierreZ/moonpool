@@ -1,5 +1,6 @@
 //! The damage marks of one image of a file: the bytes a random fault left
-//! wrong, until the store writes them again.
+//! wrong, until the store writes them again, or the bytes a boot read wrong
+//! from a disk that is right, until that boot ends.
 //!
 //! A fault that names the bytes it broke (a write the disk lost or put
 //! elsewhere, a torn sector, flipped bytes) marks exactly those, so a write
