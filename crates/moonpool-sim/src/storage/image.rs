@@ -1266,6 +1266,12 @@ impl FileImage {
         self.unreadable.iter_ones().collect()
     }
 
+    /// Whether `sector` does not read on the device, below a write that no
+    /// sync covered: a crash that keeps the old sector brings that back.
+    pub(crate) fn is_unreadable_below(&self, sector: u64) -> bool {
+        self.durable_unreadable.is_set(as_index(sector))
+    }
+
     /// Whether any sector holds a write not synced.
     #[must_use]
     pub fn has_dirty(&self) -> bool {
