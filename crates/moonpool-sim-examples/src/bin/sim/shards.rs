@@ -1,10 +1,12 @@
 //! Binary target for the self-test of the fault engine (`shards`).
 //!
-//! Six nodes each hold a copy of one shard in two files, with no storage
-//! library and no network: a program small enough to be sure that it is
-//! right. Rot aimed by the records, crashes and wipes, storage faults, power
-//! loss, slow or frozen nodes and clocks that disagree run for 30 seconds. A
-//! red seed is a fault of the fault engine or of the simulated disk.
+//! Six nodes hold the copies of up to three shards, each copy in two files,
+//! with no storage library and no network: a program small enough to be sure
+//! that it is right. The shards move, their rules change, and a node goes on
+//! or crashes itself after a disk error. Rot aimed by the records, crashes
+//! and wipes, storage faults, power loss, slow or frozen nodes and clocks
+//! that disagree run for 30 seconds. A red seed is a fault of the fault
+//! engine or of the simulated disk.
 
 use std::process::ExitCode;
 
@@ -16,13 +18,20 @@ use moonpool_sim::{
 use moonpool_sim_examples::shards::{CHAOS, NODES, ShardNode, ShardStrike, ShardWorkload};
 
 /// What the run must reach.
-const MUST_REACH: [&str; 6] = [
+const MUST_REACH: [&str; 13] = [
     "shards: a node found a damaged record",
     "shards: a member lost its copy and writes it again",
     "shards: a new copy is damaged before it joins",
     "shards: a node lives on after a disk error",
     "shards: a record at the limit of its rule",
+    "shards: a move ends",
+    "shards: a rule asks for more copies",
+    "shards: a node crashes itself after a disk error",
     "fault engine: scripted damage is refused",
+    "fault engine: a declaration cancels a wipe",
+    "fault engine: a paid crash leaves out a shard that asks more",
+    "fault engine: a guard pays for damage on its machine",
+    "disk: a change after a decided kill never reaches the disk",
 ];
 
 /// The simulation over `seeds` seeds.

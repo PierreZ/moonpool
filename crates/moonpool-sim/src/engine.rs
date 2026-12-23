@@ -889,6 +889,7 @@ impl Engine {
             })
             .collect();
         for ip in cancelled {
+            crate::assert_reachable!("fault engine: a declaration cancels a wipe");
             // A crash would tear a dirty copy: the kill then keeps the
             // page cache, a pause that costs nothing.
             let crash_keeps = !self.dirty_anywhere(ip);
@@ -1058,7 +1059,11 @@ impl Engine {
             ) {
                 (Crash::Paid(paid) | Crash::Decided(paid), Some(true), Some(false))
                 | (Crash::Paid(paid) | Crash::Decided(paid), _, None) => {
-                    paid.remove(name);
+                    if paid.remove(name) && after == Some(false) {
+                        crate::assert_reachable!(
+                            "fault engine: a paid crash leaves out a shard that asks more"
+                        );
+                    }
                 }
                 (Crash::Paid(paid), None, Some(true)) => {
                     paid.insert(name.to_string());
