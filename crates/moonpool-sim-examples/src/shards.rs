@@ -45,6 +45,16 @@
 //!   report comes after the damage, and a node stops counting a record when
 //!   it writes it again, so the count is never above the damage on the
 //!   disks. It shares no code with the fault engine.
+//!   One loss counts as the program's own: a node crashes itself after a disk
+//!   error, and a set can lose fewer copies now than at some moment since the
+//!   last clean turn of that node. The engine may have admitted the error at
+//!   that moment. A turn is clean when no disk operation of the boot has
+//!   failed yet, so after one error no later turn of the boot is clean, also
+//!   when the disk only shows an old unreadable sector again. The room shrinks
+//!   when a rule asks for more copies, when a member leaves, and when a node
+//!   that no set named joins one. The check leaves such a node out until it
+//!   reads every record of the shard, and until then only the engine's own
+//!   check judges the engine there.
 //! - **A wipe takes no copy that a new rule asks for**, when the rule comes
 //!   before the wipe lands.
 //! - **It heals.** Once the faults have stopped for a while, no move is
@@ -190,6 +200,11 @@ struct ShardState {
     /// judged at the price of a crash at that moment, so what the crash
     /// tears later is the program's own loss.
     own: BTreeSet<String>,
+    /// For each node, the most copies that a set with it could lose at any
+    /// moment since its last clean turn, or since its boot: a disk error since
+    /// then may have been judged at any of these moments. `usize::MAX` once no
+    /// set held the node.
+    room: BTreeMap<String, usize>,
 }
 
 /// How many of `of` members the rule lets a shard lose. The rule, written
@@ -284,6 +299,15 @@ impl Cluster {
     }
 }
 
+/// How many copies each of `sets` that holds `me` may lose, for the strictest
+/// one. No set needs a node that none of them holds.
+fn room_beside(me: &str, keep: Keep, sets: &[BTreeSet<String>]) -> usize {
+    let mine = sets.iter().filter(|set| set.contains(me));
+    mine.map(|set| may_lose(keep, set.len()))
+        .min()
+        .unwrap_or(usize::MAX)
+}
+
 impl ShardState {
     fn new(name: &'static str, keep: Keep, placed: BTreeSet<String>) -> Self {
         Self {
@@ -301,6 +325,7 @@ impl ShardState {
             earlier: Vec::new(),
             unsure: BTreeSet::new(),
             own: BTreeSet::new(),
+            room: BTreeMap::new(),
         }
     }
 
@@ -318,13 +343,27 @@ impl ShardState {
         self.sets().iter().any(|set| set.contains(node))
     }
 
-    fn declare(&self) {
-        shard!(
-            self.name,
-            keep = self.keep,
-            sets = self.sets(),
-            epoch = self.epoch
-        );
+    /// `me` boots, or ends a clean turn: no disk error is open.
+    fn is_clean(&mut self, me: &str) {
+        let room = room_beside(me, self.keep, &self.sets());
+        self.room.insert(me.to_string(), room);
+    }
+
+    /// `me` crashes itself. When a set needs its copy more than at some
+    /// moment since the last clean turn, the loss is the program's own.
+    fn crashes(&mut self, me: &str) {
+        let now = room_beside(me, self.keep, &self.sets());
+        if self.room.get(me).is_some_and(|most| now < *most) {
+            self.own.insert(me.to_string());
+        }
+    }
+
+    fn declare(&mut self) {
+        let sets = self.sets();
+        for (me, most) in &mut self.room {
+            *most = room_beside(me, self.keep, &sets).max(*most);
+        }
+        shard!(self.name, keep = self.keep, sets = sets, epoch = self.epoch);
     }
 
     /// Whether `me` holds a copy of the shard, or writes one for a move.
@@ -494,6 +533,9 @@ struct Store<F> {
     /// yet: the disk may not hold what a read shows, so only a new write and
     /// a sync that succeeds make them durable.
     unsynced: BTreeSet<u64>,
+    /// A read of this boot failed: a disk error is open, as after a write or
+    /// a sync that failed.
+    failed: bool,
 }
 
 /// The two files of the copies of the shard `name`.
@@ -501,8 +543,7 @@ fn paths(name: &str) -> [String; 2] {
     [format!("{name}/index"), format!("{name}/data")]
 }
 
-/// Read a slot whole. A file that ends too early is an error, as a sector
-/// that does not read is.
+/// Read a slot whole. A file that ends too early is `UnexpectedEof`.
 async fn read_slot<F: StorageFile>(file: &F, id: u64, len: usize) -> io::Result<Vec<u8>> {
     let mut bytes = vec![0; len];
     let mut done = 0;
@@ -534,13 +575,23 @@ async fn write_slot<F: StorageFile>(file: &F, id: u64, bytes: &[u8]) -> io::Resu
 }
 
 impl<F: StorageFile> Store<F> {
+    /// The bytes of a slot, if it reads. A file that ends too early lost
+    /// bytes, and that is no disk error.
+    fn sound(&mut self, slot: io::Result<Vec<u8>>) -> Option<Vec<u8>> {
+        let eof = io::ErrorKind::UnexpectedEof;
+        self.failed |= slot.as_ref().is_err_and(|error| error.kind() != eof);
+        slot.ok()
+    }
+
     /// The version of the record `id`; `None` when one of its slots does not
     /// read or is damaged. An update writes one slot after the other, so a
     /// boot that ended between the two leaves two sound slots: the record is
     /// then at the older version, and the turn writes it again.
-    async fn read(&self, id: u64) -> Option<u64> {
-        let index = read_slot(&self.index, id, INDEX_SLOT).await.ok()?;
-        let data = read_slot(&self.data, id, DATA_SLOT).await.ok()?;
+    async fn read(&mut self, id: u64) -> Option<u64> {
+        let index = read_slot(&self.index, id, INDEX_SLOT).await;
+        let index = self.sound(index)?;
+        let data = read_slot(&self.data, id, DATA_SLOT).await;
+        let data = self.sound(data)?;
         Some(version_in(id, &index)?.min(version_in(id, &data)?))
     }
 
@@ -588,6 +639,7 @@ async fn open<P: StorageProvider>(
         index: provider.open(&index, OpenOptions::read_write()).await?,
         data: provider.open(&data, OpenOptions::read_write()).await?,
         unsynced: BTreeSet::new(),
+        failed: false,
     };
     store.index.drop_cache().await?;
     store.data.drop_cache().await?;
@@ -630,6 +682,7 @@ async fn build<P: StorageProvider>(
         index: provider.open(&index, new()).await?,
         data: provider.open(&data, new()).await?,
         unsynced: BTreeSet::new(),
+        failed: false,
     };
     let truth = cluster.with(shard, |state| state.truth.clone());
     for id in 0..RECORDS {
@@ -754,31 +807,9 @@ async fn work(
 /// A node of the group.
 pub struct ShardNode;
 
-/// The rule and the sets of a shard.
-type Terms = (Keep, Vec<BTreeSet<String>>);
-
-/// The terms of each shard now.
-fn terms(cluster: &Cluster) -> Vec<Terms> {
-    cluster.all(|shards| {
-        let terms = shards.iter().map(|shard| (shard.keep, shard.sets()));
-        terms.collect()
-    })
-}
-
-/// How many copies each set that holds `me` may lose, for the strictest one.
-/// `None` when no set holds it.
-fn spare_beside(me: &str, (keep, sets): &Terms) -> Option<usize> {
-    let mine = sets.iter().filter(|set| set.contains(me));
-    mine.map(|set| may_lose(*keep, set.len())).min()
-}
-
 /// What one boot of a node knows.
 struct Boot {
     stores: Stores,
-    /// The terms of the shards before the first write that the disk may
-    /// have failed: the ones of the last pass with every write synced, and
-    /// no later ones once an operation failed.
-    since: Vec<Terms>,
     /// A disk operation of this boot failed.
     failed: bool,
 }
@@ -787,15 +818,7 @@ struct Boot {
 /// each copy goes ahead of the crash and is not synced.
 async fn crash(ctx: &SimContext, cluster: &Cluster, me: &str, boot: &mut Boot) {
     arrive(ctx, cluster, me, boot).await;
-    let now = terms(cluster);
-    cluster.all(|shards| {
-        for (shard, (since, now)) in shards.iter_mut().zip(boot.since.iter().zip(&now)) {
-            let (before, now) = (spare_beside(me, since), spare_beside(me, now));
-            if now.is_some() && (before.is_none() || now < before) {
-                shard.own.insert(me.to_string());
-            }
-        }
-    });
+    cluster.all(|shards| shards.iter_mut().for_each(|shard| shard.crashes(me)));
     let delay = Duration::from_millis(ctx.random().random_range(10..2000));
     if ctx.crash_self(RebootKind::Crash, Some(delay)).is_ok() {
         assert_reachable!("shards: a node crashes itself after a disk error");
@@ -828,9 +851,9 @@ async fn arrive(ctx: &SimContext, cluster: &Cluster, me: &str, boot: &mut Boot) 
 async fn live(ctx: &SimContext, cluster: &Cluster, me: &str) {
     let mut boot = Boot {
         stores: Stores::new(),
-        since: terms(cluster),
         failed: false,
     };
+    cluster.all(|shards| shards.iter_mut().for_each(|shard| shard.is_clean(me)));
     let mut crash_in = None;
     loop {
         for at in cluster.names().into_iter().enumerate() {
@@ -863,8 +886,9 @@ async fn live(ctx: &SimContext, cluster: &Cluster, me: &str) {
                 crash(ctx, cluster, me, &mut boot).await;
             }
         }
+        boot.failed |= boot.stores.values().flatten().any(|store| store.failed);
         if !boot.failed {
-            boot.since = terms(cluster);
+            cluster.all(|shards| shards.iter_mut().for_each(|shard| shard.is_clean(me)));
         }
         let pause = Duration::from_millis(ctx.random().random_range(20..120));
         moonpool_sim::select! {

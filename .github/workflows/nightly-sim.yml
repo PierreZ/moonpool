@@ -1,14 +1,15 @@
 name: Nightly simulation
 
-# The journal and helix simulations on many more seeds than a pull request
-# runs. A path that needs several rare faults in one seed shows up once in
-# hundreds or thousands of seeds: the 50 to 500 seeds of each run in the `sim` job of
-# rust.yml see it only by luck. The binary has five runs (the random writer
-# on a faulty, an honest and a keyed disk, the hash chain on a faulty and an
-# honest disk), so the seed count is per run. The determinism canary runs on
-# every pull request and is left out here. Each run is its own job, and its
-# seeds use every core of the runner. A red run here is a real failing seed:
-# the log ends with the command that replays it.
+# The journal, helix and shards simulations on many more seeds than a pull
+# request runs. A path that needs several rare faults in one seed shows up once
+# in hundreds or thousands of seeds: the 50 to 500 seeds of each run in the
+# `sim` job of rust.yml see it only by luck. The journal binary has five runs
+# (the random writer on a faulty, an honest and a keyed disk, the hash chain on
+# a faulty and an honest disk), so its seed count is per run, and each run is
+# its own job. The determinism canary runs on every pull request, and the
+# journal and shards jobs leave it out. The seeds of a job use every core of
+# the runner. A red run here is a real failing seed: the log ends with the
+# command that replays it.
 
 on:
   schedule:
@@ -78,6 +79,31 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: nightly-sim-helix
+          path: target/ci-traces/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The self-test of the fault engine on many more seeds than the `sim` job
+  # of rust.yml. The program is right by construction, so a red seed is a
+  # fault of the engine or of the simulated disk: the log ends with the command
+  # that replays it. It also fails when a must-reach mark goes unreached.
+  shards:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - name: Shards simulation, many seeds
+        run: |
+          set -o pipefail
+          mkdir -p target/ci-traces
+          nix develop --command cargo run --release -p moonpool-sim-examples --bin sim-shards -- --seeds 3000 --canary 0 2>&1 | grep -v '^  #' | tee target/ci-traces/nightly-sim-shards.log
+      - name: Upload the report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-sim-shards
           path: target/ci-traces/
           if-no-files-found: ignore
           retention-days: 14
