@@ -597,6 +597,7 @@ impl StorageEngine {
             file.image.sync(point, &config, &weigh);
         }
         self.state.settle_short_writes(pending.file_id);
+        self.state.settle_strikes(owner_ip);
         let Some(file) = self.state.files.get_mut(&pending.file_id) else {
             return Ok(());
         };
@@ -629,9 +630,6 @@ impl StorageEngine {
         pending: &PendingStorageOp,
         new_len: u64,
     ) -> Result<(), StorageError> {
-        if let Some(owner_ip) = self.state.files.get(&pending.file_id).map(|f| f.owner_ip) {
-            self.state.settle_strikes(owner_ip);
-        }
         // A growth is a hole: it needs no space and cannot fail for space,
         // as `ftruncate` on Linux. A later write into the hole can.
         let Some(file) = self.state.files.get_mut(&pending.file_id) else {

@@ -196,7 +196,8 @@ impl StorageState {
     /// Whether the directory of `path` on `ip` is a store: it holds a record
     /// of a shard or a claim, or lost one in a crash. A claim for a family
     /// counts also while the machine is in no shard of it. The file at `path`
-    /// counts with `keys`.
+    /// counts with `keys`. A store that a crash can still take away is none:
+    /// a record or a claim must be on the disk too.
     fn is_in_store(&self, ip: IpAddr, path: &str, keys: Keys) -> bool {
         let path = normalize_path(path);
         let directory = directory_of(&path);
@@ -206,20 +207,37 @@ impl StorageState {
                 || entry.shards.iter().any(|shard| !shard.is_empty())
         };
         let here = |name: &Name| name.0 == ip && directory_of(&name.1) == directory;
+        let names_shard = |(_, key): &(Range<u64>, Key)| self.records.names_shard(*key);
+        let claimed = |path: &str| self.claims_of(ip, path).iter().any(|by| !by.is_empty());
+        let on_disk = self
+            .durable_paths
+            .range((ip, String::new())..)
+            .take_while(|(name, _)| name.0 == ip)
+            .filter(|(name, _)| here(name))
+            .any(|((_, other), file_id)| {
+                let file = self.files.get(file_id);
+                claimed(other)
+                    || file.is_some_and(|file| {
+                        file.image
+                            .durable_keys()
+                            .runs()
+                            .any(|run| names_shard(&run))
+                    })
+            });
+        if !on_disk {
+            return false;
+        }
         self.path_to_file
             .range((ip, String::new())..)
             .take_while(|(name, _)| name.0 == ip)
             .filter(|(name, _)| here(name))
             .any(|((_, other), file_id)| {
                 let keys = if *other == path { keys } else { Keys::Now };
-                self.claims_of(ip, other)
-                    .iter()
-                    .any(|claims| !claims.is_empty())
-                    || self.files.get(file_id).is_some_and(|file| {
-                        keys_with(file, other, keys)
-                            .iter()
-                            .any(|(_, key)| self.records.names_shard(*key))
-                    })
+                claimed(other)
+                    || self
+                        .files
+                        .get(file_id)
+                        .is_some_and(|file| keys_with(file, other, keys).iter().any(names_shard))
             })
             || self
                 .lost_entries
@@ -227,6 +245,23 @@ impl StorageState {
                 // A lost directory is a store of its own.
                 .filter(|(_, entry)| entry.directory.is_none())
                 .any(|(name, entry)| here(name) && named(entry))
+    }
+
+    /// Whether the file at `path`, that the program sees there with `keys`,
+    /// is in a store under each of its names. A crash that takes half of a
+    /// rename back leaves a file with two names, and it can bring back a name
+    /// that is only on the disk.
+    fn is_all_in_store(&self, ip: IpAddr, path: &str, file_id: FileId, keys: Keys) -> bool {
+        self.is_in_store(ip, path, keys)
+            && [&self.path_to_file, &self.durable_paths]
+                .into_iter()
+                .all(|names| {
+                    names
+                        .range((ip, String::new())..)
+                        .take_while(|((owner, _), _)| *owner == ip)
+                        .filter(|((_, name), other)| **other == file_id && name != path)
+                        .all(|((_, name), _)| self.is_in_store(ip, name, Keys::Now))
+                })
     }
 
     /// The sectors of `ranges` that a fault strikes in a file of no store:
@@ -245,15 +280,15 @@ impl StorageState {
         keys: Keys,
     ) -> BTreeSet<u64> {
         let path = &normalize_path(path);
-        let Some(file) = self
+        let Some((file_id, file)) = self
             .path_to_file
             .get(&(ip, path.clone()))
-            .and_then(|file_id| self.files.get(file_id))
-            .filter(|file| !file.given_up)
+            .and_then(|file_id| Some((*file_id, self.files.get(file_id)?)))
+            .filter(|(_, file)| !file.given_up)
         else {
             return BTreeSet::new();
         };
-        if self.machine_shards(ip).is_empty() || self.is_in_store(ip, path, keys) {
+        if self.machine_shards(ip).is_empty() || self.is_all_in_store(ip, path, file_id, keys) {
             return BTreeSet::new();
         }
         let size = crate::storage::SECTOR_SIZE as u64;
@@ -303,13 +338,10 @@ impl StorageState {
     }
 
     /// Whether a file of no store on `ip` is still damaged by a fault, or
-    /// would be once a crash brings its name back. Damage in a file of a
-    /// store is a loss of that store only, also when the fault came before
-    /// the store: a journal writes its first files before its first record.
+    /// would be once a crash brings its name back.
     pub(super) fn is_struck(&self, ip: IpAddr) -> bool {
-        self.struck_names(ip).into_iter().any(|(file_id, path)| {
-            self.files[&file_id].is_struck() && !self.is_in_store(ip, path, Keys::Now)
-        })
+        let struck = |file_id: &FileId| self.files[file_id].is_struck();
+        self.struck_names(ip).keys().any(struck)
     }
 
     /// The files of `ip` that a fault struck, with the name that the program
@@ -331,14 +363,18 @@ impl StorageState {
     }
 
     /// End the strikes of `ip` that are over: the code repaired the sector,
-    /// or the file is in a store now. It runs before each act that can take
-    /// a store away from a directory (a write, a rename, a delete, a crash),
-    /// so no act but a fault makes a strike.
+    /// or the file is in a store on the disk now. Damage in a file of a
+    /// store is a loss of that store only, also when the fault came before
+    /// the store: a journal writes its first files before its first record.
+    /// An ended strike never comes back.
     pub(super) fn settle_strikes(&mut self, ip: IpAddr) {
         let in_store: Vec<(FileId, bool)> = self
             .struck_names(ip)
             .into_iter()
-            .map(|(file_id, path)| (file_id, self.is_in_store(ip, path, Keys::Now)))
+            .map(|(file_id, path)| {
+                let in_store = self.is_all_in_store(ip, path, file_id, Keys::Now);
+                (file_id, in_store)
+            })
             .collect();
         for (file_id, in_store) in in_store {
             if let Some(file) = self.files.get_mut(&file_id) {
@@ -3882,12 +3918,68 @@ mod tests {
         assert!(landed.expect("the file is there"));
         assert_eq!(lost(&sim), BTreeSet::from([ip(A)]), "no store yet");
         write_in_new(&mut sim, &[], &[("new/meta", Said::OtherRecord(1))]);
+        assert_eq!(lost(&sim), BTreeSet::from([ip(A)]), "a crash can take it");
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            for directory in ["new", "."] {
+                provider.sync_dir(directory).await.expect("sync dir");
+            }
+        });
         assert_eq!(lost(&sim), BTreeSet::new(), "the store is there");
         let provider = sim.storage_provider(ip(A));
         owned(&mut sim, A, async move {
             provider.delete("new/meta").await.expect("delete");
         });
         assert_eq!(lost(&sim), BTreeSet::new(), "the code took it away");
+    }
+
+    /// A store that no sync covered ends no strike: the crash takes the
+    /// store away, and the manifest is damaged as before. So the rule has no
+    /// room for a second manifest.
+    #[test]
+    fn a_store_that_a_crash_takes_away_ends_no_strike() {
+        for renamed in [false, true] {
+            let (mut sim, book) = manifests_beside_stores();
+            assert!(damage_manifest(&sim, A));
+            sim.set_storage_config(StorageConfiguration {
+                clean_crash_probability: 0.0,
+                unsynced_dir_entry_loss_probability: 1.0,
+                ..StorageConfiguration::fast_local()
+            });
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                if renamed {
+                    let moved = provider.rename("e/manifest", "d/manifest").await;
+                    moved.expect("rename into a store");
+                } else {
+                    write_files(&provider, &[("e/f", Said::OtherRecord(1))], false).await;
+                }
+            });
+            sim.refresh_shard_copies(None);
+            let lost = BTreeSet::from([ip(A)]);
+            assert_eq!(book.lost("s"), lost, "renamed {renamed}");
+            crash_judged(&mut sim);
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), lost, "renamed {renamed}, crashed");
+            assert!(!damage_manifest(&sim, B), "renamed {renamed}");
+        }
+    }
+
+    /// A fault hits a manifest that the code renamed into a store, and no
+    /// sync covered the rename: a crash can bring the name back, so the fault
+    /// has its price.
+    #[test]
+    fn a_fault_after_an_unsynced_rename_into_a_store_has_its_price() {
+        let (mut sim, book) = manifests_beside_stores();
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let moved = provider.rename("e/manifest", "d/manifest").await;
+            moved.expect("rename into a store");
+        });
+        let landed = sim.corrupt_process_file_bytes_gated(ip(A), "d/manifest", 0..512);
+        assert!(landed.expect("the file is there"));
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]));
     }
 
     /// A file of no store that a fault damaged is deleted, and a crash
@@ -4435,7 +4527,7 @@ mod tests {
         let (mut damaged, mut beside) = (BTreeSet::new(), BTreeSet::new());
         for ((machine, path), file_id) in &state.path_to_file {
             let file = &state.files[file_id];
-            let store = file.given_up || state.is_in_store(*machine, path, Keys::Now);
+            let store = file.given_up || state.is_all_in_store(*machine, path, *file_id, Keys::Now);
             for sector in 0..file.image.size().div_ceil(size) {
                 if file.image.damage_marked(sector) {
                     damaged.insert((*file_id, sector));

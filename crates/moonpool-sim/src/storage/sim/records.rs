@@ -1756,6 +1756,7 @@ impl StorageEngine {
             .insert(Arc::from(shard));
         self.state.holds_store_again(owner, path);
         self.state.note_owners_from(owner, &normalize_path(path));
+        self.state.settle_strikes(owner);
     }
 
     /// Keep a [`claim_family`](moonpool_buggify::record::claim_family) of
@@ -1771,6 +1772,7 @@ impl StorageEngine {
             .insert(Arc::from(prefix));
         self.state.holds_store_again(owner, path);
         self.state.note_owners_from(owner, &normalize_path(path));
+        self.state.settle_strikes(owner);
     }
 
     /// Keep a [`unit`](moonpool_buggify::record::unit) of a task of `owner`:
