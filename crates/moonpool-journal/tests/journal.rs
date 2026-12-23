@@ -4,6 +4,8 @@
 
 use std::future::Future;
 use std::net::IpAddr;
+use std::pin::Pin;
+use std::task::Poll;
 
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_journal::{
@@ -742,6 +744,105 @@ fn damage_on_the_empty_hints_of_a_torn_last_batch_refuses_to_open() {
             "{opened:?}"
         );
     });
+}
+
+/// Run `job` as a task of the process at [`ip`], for `steps` steps of the
+/// world at most: a declaration belongs to the boot of its process. `None`
+/// when the steps ran out, and the task is gone then.
+fn run_as_process<T: Send + 'static>(
+    sim: &mut SimWorld,
+    steps: u64,
+    job: impl Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    let mut job = Some(job);
+    let mut task = None;
+    let mut left = steps;
+    moonpool_sim::executor::Executor::new(0).block_on(std::future::poll_fn(|context| {
+        let handle = task.get_or_insert_with(|| {
+            let job = job.take().expect("spawned once");
+            moonpool_sim::executor::spawn_owned("journal", ip(), job)
+        });
+        if let Poll::Ready(done) = Pin::new(handle).poll(context) {
+            return Poll::Ready(Some(done.expect("the task ends")));
+        }
+        if sim.has_pending_events() {
+            if left == 0 {
+                return Poll::Ready(None);
+            }
+            left -= 1;
+            sim.step();
+        }
+        context.waker().wake_by_ref();
+        Poll::Pending
+    }))
+}
+
+/// Open the journal as its process does, for `steps` steps at most.
+fn open_as_process(sim: &mut SimWorld, steps: u64) -> Option<Result<(J, Recovery), OpenError>> {
+    let open = Journal::<_>::open(sim.storage_provider(ip()), DIR, JOURNAL, config());
+    let opened = run_as_process(sim, steps, open)?;
+    Some(opened.map(|found| found.expect("a journal is there")))
+}
+
+/// A crash cuts a large entry after its header, before its hint, and a fault
+/// then damages the zeros where the hint would go. The journal takes the
+/// batch for an acknowledged one: it holds the record, damaged. The simulator
+/// must say the same, also when a crash cuts that open. (#842)
+#[test]
+fn what_an_open_reports_after_a_cut_batch_is_damaged_for_the_simulator() {
+    let mut reported = [0; 2];
+    for seed in 0..360u64 {
+        let mut sim = sim(seed);
+        let provider = sim.storage_provider(ip());
+        let (journal, hints) = run_as_process(&mut sim, u64::MAX, async move {
+            let mut journal = Journal::<_>::create(provider, DIR, JOURNAL, config(), b"born")
+                .await
+                .expect("create");
+            let mut batch = Batch::new();
+            batch.put(1, stamp(1, 1), id(1, 1), payload(1, 1, 100));
+            journal.commit(batch).await.expect("commit");
+            let hints = journal.layout(1).expect("live").record;
+            (journal, hints)
+        })
+        .expect("no step runs out");
+        // The write of the entry is under way.
+        run_as_process(&mut sim, 3, async move {
+            let mut journal = journal;
+            let mut batch = Batch::new();
+            batch.put(2, stamp(2, 1), id(2, 1), payload(2, 1, 20_000));
+            let _ = journal.commit(batch).await;
+        });
+        sim.simulate_crash_for_process(ip(), true);
+        let empty = hints.bytes.start + 4096;
+        let hit = empty..empty + 1;
+        if sim
+            .corrupt_process_file_bytes(ip(), &hints.path, hit)
+            .is_err()
+        {
+            // The crash came before the commit grew the hint file.
+            continue;
+        }
+        let cut_open = seed % 4 != 0;
+        if cut_open {
+            open_as_process(&mut sim, 1 + seed / 4 % 32);
+            sim.simulate_crash_for_process(ip(), true);
+        }
+        let Some(Ok((_journal, recovery))) = open_as_process(&mut sim, u64::MAX) else {
+            continue;
+        };
+        let damage = sim.record_damage(ip());
+        for (position, _) in recovery.corrupt {
+            assert!(
+                damage.damaged.contains(&(SHARD.to_string(), position)),
+                "seed {seed}: position {position} reads as damaged: {damage:?}"
+            );
+            reported[usize::from(cut_open)] += 1;
+        }
+    }
+    assert!(
+        reported.iter().all(|count| *count > 0),
+        "some kind of open never met the case: {reported:?}"
+    );
 }
 
 #[test]

@@ -23,7 +23,7 @@ use moonpool_core::{BlockFile, LocalStorageFile, LocalStorageProvider};
 
 use std::collections::BTreeSet;
 
-use super::Journal;
+use super::{Journal, Rewritten};
 use crate::format::{
     BLOCK, BLOCK_U64, FileHeader, Id, Kind, RECORDS_PER_BLOCK, align_up, key_area_len, slot_blocks,
     usize_of,
@@ -564,7 +564,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             if padding_bad && !damaged {
                 out.padding_repaired += 1;
             }
-            self.declare_rewrite(number, writes, hint_off, Some(&span));
+            self.declare_rewrite(number, writes, hint_off, &Rewritten::Block(span.clone()));
             let mut buf = block_buf(BLOCK);
             buf.as_mut_slice().copy_from_slice(block_bytes);
             self.poisoned = true;

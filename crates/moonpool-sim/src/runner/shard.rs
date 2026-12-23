@@ -252,6 +252,9 @@ pub(crate) struct CopyMarks {
     pub(crate) dirty: BTreeSet<String>,
     /// For the other shards, the records lost on their own.
     pub(crate) records: BTreeMap<String, crate::engine::Records>,
+    /// What is damaged only by a hole that the code declared itself
+    /// ([`CopyRead::holed`]).
+    pub(crate) holed: BTreeMap<String, BTreeSet<Option<u64>>>,
     /// The shards that some byte of the disk carries a `record!` key of.
     pub(crate) keyed: BTreeSet<String>,
 }
@@ -773,6 +776,7 @@ impl ShardBook {
                     ruined: marks.ruined.contains(&name),
                     dirty: marks.dirty.contains(&name),
                     records: marks.records.remove(&name).unwrap_or_default(),
+                    holed: marks.holed.remove(&name).unwrap_or_default(),
                 };
                 book.engine.copy_read(ip, &name, read);
                 if marks.keyed.contains(&name) {

@@ -24,7 +24,12 @@
 //! declaration is gone by the journal's own act, not damaged.
 //! A live record with a damaged entry is declared again too: the journal
 //! still reads its key there, damaged, until the caller writes it again,
-//! and the simulator must count that damage.
+//! and the simulator must count that damage. The entry may be damaged only
+//! because a crash cut its commit, beside a fault on the empty hint block:
+//! the declaration says that the entry is kept
+//! ([`Location::kept`](moonpool_buggify::record::Location::kept)), so what
+//! never landed of it counts as damage. The open says it before it writes the
+//! fence that seals the batch, because every later open holds the record.
 //! A rewrite declares only the records that are still live there: the
 //! simulator takes the last declaration of a key as its copy, so a
 //! dead hint declared again would hide the live copy (in a later pair,
@@ -48,6 +53,8 @@
 //! nothing, nothing is declared and the arguments are not evaluated.
 
 use std::ops::Range;
+
+use moonpool_buggify::record::Location;
 
 use crate::format::Kind;
 use crate::key::Key;
@@ -85,8 +92,8 @@ pub(crate) struct Put {
 
 /// Declare `puts`, the puts of one batch in write order, whose hint region
 /// ends at `hint_end` (its hint blocks end at `slots_end`) and whose
-/// entries end at `data_end` (`None`: the entries are not written again,
-/// and keep the padding the commit declared). `last` is whether the batch's last write is
+/// entries end at `data_end` (`None`: the entries are kept as they are, not
+/// written again, with the padding the commit declared). `last` is whether the batch's last write is
 /// the last put; `last_long` whether its last write with a long key is the
 /// last put with one. Each put gets its hint record, its key and its
 /// entry, and the paddings that follow them when it owns them.
@@ -110,17 +117,21 @@ pub(crate) fn declare_puts(
             Some(end) if owns_tail => put.entry.start..end,
             _ => put.entry.clone(),
         };
-        let mut locations = vec![(hint, put.hint_at..hint_stop)];
+        let mut locations = vec![Location::new(hint, put.hint_at..hint_stop)];
         if let Some(area) = &put.key_area {
             let stop = if last_long && Some(index) == final_long {
                 hint_end
             } else {
                 area.end
             };
-            locations.push((hint, area.start..stop));
+            locations.push(Location::new(hint, area.start..stop));
         }
-        locations.push((data, entry));
-        declare(shard, put.id, &locations);
+        locations.push(if data_end.is_some() {
+            Location::new(data, entry)
+        } else {
+            Location::kept(data, entry)
+        });
+        moonpool_buggify::record!(shard, put.id, locations);
     }
 }
 
@@ -132,8 +143,9 @@ pub(crate) fn declare_puts(
 /// key and its entry, and the paddings it owns. A write with a damaged
 /// entry is declared too: the journal still holds its key, damaged, and the
 /// rewrite holds its hint record, so the new declaration carries the damage
-/// that the journal reports. The entries are not written again, so they keep
-/// the padding the commit declared.
+/// that the journal reports, also where a part of the entry never landed.
+/// The entries are kept, not written again, with the padding that the commit
+/// declared.
 pub(crate) fn declare_rewrite<K: Key>(
     shard: &str,
     (path, data): (&str, &str),
