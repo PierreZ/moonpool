@@ -3,6 +3,7 @@
 mod complete;
 mod engine;
 mod event;
+mod half_written;
 mod namespace;
 mod namespace_ops;
 #[cfg(test)]

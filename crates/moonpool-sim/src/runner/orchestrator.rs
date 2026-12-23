@@ -1796,6 +1796,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         // The restarted process keeps its node's metrics source: the
         // IP is unchanged, so counters survive the reboot exactly as a
         // real node's do across a process restart on the same host.
+        sim.boot_starts(ip);
         process_manager.restart(ip, &env.process_env(&weak_sim));
         if let Some(book) = crate::runner::shard::ShardBook::of(env.state) {
             book.restarted(ip);

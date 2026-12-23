@@ -1,0 +1,240 @@
+//! Records that a short write left half written.
+//!
+//! The disk may move only the first bytes of a write (a short transfer, the
+//! last space of a full disk). The program then writes the rest. When its
+//! boot ends before that, a record that it wrote in place over its earlier
+//! version holds the first bytes of one and the last bytes of the other: it
+//! does not read, and no sector of it is damaged.
+//!
+//! The keys do not show this. The new declaration of a record adopts the
+//! bytes of the earlier one (rule 5 of the `record` module), so its key is on
+//! the bytes that the write did not reach too. So the disk remembers those
+//! bytes, until a later write covers them and is durable: a page cache that
+//! goes away takes the covering write with it, and the gap is there again.
+//! They count as damaged once the end
+//! of the boot is decided, and the end of a boot is priced with them.
+
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+use std::ops::Range;
+
+use super::state::{FileId, FileState, PendingOpType, StorageState};
+use crate::storage::faults::FileCrashReport;
+use crate::storage::image::FileImage;
+use crate::storage::keys::Key;
+
+/// The bytes that a short write did not move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShortWrite {
+    /// The bytes it moved.
+    pub(super) moved: Range<u64>,
+    /// The rest of it, less what a later write covered.
+    pub(super) rest: Vec<Range<u64>>,
+    /// What later writes covered of the rest, and is not durable yet.
+    covered: Vec<Range<u64>>,
+    /// Some of the bytes it moved are durable: a page cache that goes away
+    /// does not take the whole write back.
+    synced: bool,
+    /// The boot that made it ended: nobody will write the rest because of
+    /// it.
+    pub(super) left: bool,
+}
+
+impl ShortWrite {
+    /// The bytes that make a record of `image` half written: the rest of the
+    /// write, where it carries the key of a location that the write reached.
+    /// A record that the write did not reach is whole.
+    fn half_written(&self, image: &FileImage) -> Vec<Range<u64>> {
+        let reached: BTreeSet<Key> = image
+            .keys()
+            .overlapping(self.moved.clone())
+            .map(|(_, key)| key)
+            .collect();
+        self.rest
+            .iter()
+            .flat_map(|rest| {
+                image
+                    .keys()
+                    .overlapping(rest.clone())
+                    .filter(|(_, key)| reached.contains(key))
+                    .map(|(run, _)| run.start.max(rest.start)..run.end.min(rest.end))
+            })
+            .collect()
+    }
+
+    /// A later write put `bytes` in the page cache.
+    fn cover(&mut self, bytes: &Range<u64>) {
+        let covered = self
+            .rest
+            .iter()
+            .map(|rest| rest.start.max(bytes.start)..rest.end.min(bytes.end))
+            .filter(|covered| !covered.is_empty());
+        self.covered.extend(covered);
+        self.rest = self
+            .rest
+            .iter()
+            .flat_map(|rest| super::records::subtract(rest, bytes))
+            .collect();
+    }
+
+    /// The disk went back to its durable bytes on `sectors`. Gives back
+    /// whether some of the write is still there.
+    fn take_back(&mut self, sectors: &BTreeSet<u64>) -> bool {
+        if !self.synced && sectors_of(&self.moved).all(|sector| sectors.contains(&sector)) {
+            return false;
+        }
+        let covered = std::mem::take(&mut self.covered);
+        for bytes in covered.iter().flat_map(split_by_sector) {
+            if sectors.contains(&(bytes.start / SECTOR)) {
+                self.rest.push(bytes);
+            } else {
+                self.covered.push(bytes);
+            }
+        }
+        true
+    }
+
+    /// Forget what is durable in `image`. Gives back whether some of the
+    /// rest is still to come, or can come back.
+    fn settle(&mut self, image: &FileImage) -> bool {
+        self.synced |= sectors_of(&self.moved).any(|sector| !image.is_dirty(sector));
+        let covered = std::mem::take(&mut self.covered);
+        self.covered = covered
+            .iter()
+            .flat_map(split_by_sector)
+            .filter(|bytes| image.is_dirty(bytes.start / SECTOR))
+            .collect();
+        !self.rest.is_empty() || !self.covered.is_empty()
+    }
+}
+
+/// The bytes of a sector.
+const SECTOR: u64 = crate::storage::SECTOR_SIZE as u64;
+
+/// The sectors that `bytes` touch.
+fn sectors_of(bytes: &Range<u64>) -> Range<u64> {
+    bytes.start / SECTOR..bytes.end.div_ceil(SECTOR)
+}
+
+/// `bytes` in one part per sector.
+fn split_by_sector(bytes: &Range<u64>) -> impl Iterator<Item = Range<u64>> + use<> {
+    let bytes = bytes.clone();
+    sectors_of(&bytes)
+        .map(move |sector| bytes.start.max(sector * SECTOR)..bytes.end.min((sector + 1) * SECTOR))
+}
+
+impl StorageState {
+    /// The bytes of `ip`'s disk that make a record half written, by path:
+    /// the ones that a boot left behind, and, when `boot_ends` or when the
+    /// end of the running boot is decided, the ones that it still has to
+    /// write.
+    pub(super) fn half_written(&self, ip: IpAddr, boot_ends: bool) -> Vec<(String, Range<u64>)> {
+        let ends = boot_ends || self.kill_decided.contains(&ip) || self.draining.contains(&ip);
+        let mut found = Vec::new();
+        for (path, file_id, image) in self.images_of(ip) {
+            let landed = self
+                .files
+                .get(&file_id)
+                .into_iter()
+                .flat_map(|file| &file.short_writes)
+                .filter(|short| short.left || ends);
+            for short in landed {
+                let bytes = short.half_written(image);
+                found.extend(bytes.into_iter().map(|bytes| (path.to_string(), bytes)));
+            }
+        }
+        if !ends {
+            return found;
+        }
+        // A short write in flight may land before the boot ends.
+        for op in self.pending_ops.values() {
+            if op.owner_ip == ip
+                && op.op_type == PendingOpType::Write
+                && !op.rest.is_empty()
+                && let Some(file) = self.files.get(&op.file_id)
+            {
+                let bytes =
+                    short_write(op.offset, op.len, op.rest.clone()).half_written(&file.image);
+                found.extend(bytes.into_iter().map(|bytes| (file.path.clone(), bytes)));
+            }
+        }
+        found
+    }
+
+    /// A write of `len` bytes landed at `offset` of `file_id`, and the disk
+    /// did not move the bytes `rest` of it.
+    pub(super) fn note_landed(
+        &mut self,
+        file_id: FileId,
+        (offset, len): (u64, usize),
+        rest: Vec<Range<u64>>,
+    ) {
+        let Some(file) = self.files.get_mut(&file_id) else {
+            return;
+        };
+        let short = short_write(offset, len, rest);
+        for earlier in &mut file.short_writes {
+            earlier.cover(&short.moved);
+        }
+        if !short.rest.is_empty() {
+            file.short_writes.push(short);
+        }
+    }
+
+    /// The boot of `ip` ended with its page cache: the rest of its short
+    /// writes never comes.
+    pub(super) fn leave_short_writes(&mut self, ip: IpAddr) {
+        self.draining.remove(&ip);
+        for file in self.files.values_mut().filter(|file| file.owner_ip == ip) {
+            for short in &mut file.short_writes {
+                short.left = true;
+            }
+        }
+    }
+
+    /// `sectors` of `file_id` hold their durable bytes again, and the other
+    /// ones what they held. A short write that is on no other sector is
+    /// undone, and a write there that covered the rest of one is gone.
+    pub(super) fn take_back_writes(&mut self, file_id: FileId, sectors: &BTreeSet<u64>) {
+        if let Some(file) = self.files.get_mut(&file_id) {
+            file.short_writes
+                .retain_mut(|short| short.take_back(sectors));
+        }
+        self.settle_short_writes(file_id);
+    }
+
+    /// Some sectors of `file_id` are durable now: forget each short write
+    /// whose rest is durable.
+    pub(super) fn settle_short_writes(&mut self, file_id: FileId) {
+        if let Some(FileState {
+            image,
+            short_writes,
+            ..
+        }) = self.files.get_mut(&file_id)
+        {
+            short_writes.retain_mut(|short| short.settle(image));
+        }
+    }
+}
+
+/// The write that moved `len` bytes at `offset`, and not `rest`.
+fn short_write(offset: u64, len: usize, rest: Vec<Range<u64>>) -> ShortWrite {
+    ShortWrite {
+        moved: offset..offset.saturating_add(len as u64),
+        rest,
+        covered: Vec::new(),
+        synced: false,
+        left: false,
+    }
+}
+
+/// The sectors of one file that a crash took back to their durable bytes, or
+/// lost: the write they held is not there any more.
+pub(super) fn sectors_taken_back(report: &FileCrashReport) -> BTreeSet<u64> {
+    report
+        .resolutions
+        .iter()
+        .filter(|resolution| resolution.outcome != crate::storage::faults::CrashOutcome::KeptNew)
+        .map(|resolution| resolution.sector)
+        .collect()
+}

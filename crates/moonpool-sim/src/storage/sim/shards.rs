@@ -284,6 +284,7 @@ impl StorageState {
                     .into_iter()
                     .map(move |sector| (path.clone(), sector * size..(sector + 1) * size))
             })
+            .chain(self.half_written(ip, false))
             .collect();
         lost_keyed.extend(taken.lost_keyed);
         lost_owned.extend(taken.lost_owned);
@@ -351,6 +352,8 @@ impl StorageState {
                     .push((path.clone(), sector * size..(sector + 1) * size));
             }
         }
+        // A crash can keep the first part of a short write.
+        now.damage.extend(self.half_written(ip, true));
         // An operation in flight may still land before the kill does, and
         // the crash then tears what it wrote: a write's bytes, a length
         // change's file, a name it adds or takes away. A parked one never
@@ -453,7 +456,7 @@ impl StorageState {
     }
 
     /// The images of the files that have a name on `ip`'s disk.
-    fn images_of(&self, ip: IpAddr) -> impl Iterator<Item = (&str, FileId, &FileImage)> {
+    pub(super) fn images_of(&self, ip: IpAddr) -> impl Iterator<Item = (&str, FileId, &FileImage)> {
         self.path_to_file
             .range((ip, String::new())..)
             .take_while(move |((owner, _), _)| *owner == ip)
@@ -656,6 +659,9 @@ impl StorageState {
         after.durable = fault.durable;
         after.crash |= fault.crash;
         after.exit = fault.exit;
+        if fault.exit {
+            after.damage.extend(self.half_written(ip, true));
+        }
         if fault.crash && fault.durable {
             // What the crash itself takes is priced with the crash: this
             // pays only for what the fault adds to it.
@@ -3900,6 +3906,191 @@ mod tests {
             sim.record_damage(ip(A)).costs_copy_of("s"),
             "the end came: the copy is lost whole, as priced"
         );
+    }
+
+    /// Write record 1 of `s` again in place on A, from byte `from` of its
+    /// sector on, and give back how many bytes the disk moved. The start of
+    /// the write declares the record.
+    fn write_again(sim: &mut SimWorld, from: usize, short_transfers: f64) -> usize {
+        sim.set_process_storage_config(
+            ip(A),
+            StorageConfiguration {
+                short_transfer_probability: short_transfers,
+                ..StorageConfiguration::fast_local()
+            },
+        );
+        let provider = sim.storage_provider(ip(A));
+        let moved = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let result = std::sync::Arc::clone(&moved);
+        owned(sim, A, async move {
+            let file = provider
+                .open("d/f", OpenOptions::read_write())
+                .await
+                .expect("open");
+            if from == 0 {
+                moonpool_buggify::record!("s", 1, [("d/f", 0..512)]);
+            }
+            let n = file.write_at(from as u64, &[9; 512][from..]).await;
+            result.store(n.expect("write"), std::sync::atomic::Ordering::Relaxed);
+        });
+        moved.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Three whole copies of record 1 of `s`, one sector of `d/f` each,
+    /// synced. Then A writes it again, and the disk moves the first bytes
+    /// only. Gives back how many.
+    fn half_a_record() -> (SimWorld, ShardBook, usize) {
+        let (mut sim, book) = world();
+        for machine in [A, B, C] {
+            write_record(&mut sim, machine, "d/f", Some(1), true);
+        }
+        let moved = write_again(&mut sim, 0, 1.0);
+        assert!(moved < 512, "the disk made the write short");
+        (sim, book, moved)
+    }
+
+    /// What A's disk shows now.
+    fn shown(sim: &SimWorld) -> super::RecordView {
+        let inner = sim.inner.read();
+        let state = &inner.storage.state;
+        state.record_view(ip(A), &state.disk_now(ip(A)))
+    }
+
+    fn exit_ok(sim: &SimWorld) -> bool {
+        sim.inner.read().storage.state.exit_allowed(ip(A), false)
+    }
+
+    /// The end of a boot between a short write and its rest leaves a record
+    /// that does not read. The engine judges the end with that record, and
+    /// the disk shows it afterwards. (Seed 5035008453455683835 of the
+    /// `sim-shards` campaign.)
+    #[test]
+    fn the_end_of_a_boot_pays_for_a_record_a_short_write_left_half_written() {
+        for keeps_cache in [false, true] {
+            let (mut sim, _book, _) = half_a_record();
+            assert!(shown(&sim).is_clean(), "the boot runs: it writes the rest");
+            assert!(exit_ok(&sim), "B and C are whole");
+            sim.corrupt_process_file_bytes(ip(B), "d/f", 0..512)
+                .expect("corrupt");
+            assert!(!exit_ok(&sim), "C would hold the one copy of record 1");
+            if keeps_cache {
+                sim.simulate_kill_keep_cache_for_process(ip(A));
+            } else {
+                sim.simulate_exit_for_process(ip(A));
+            }
+            let damage = shown(&sim);
+            assert!(
+                damage.damaged.contains(&("s".into(), 1)),
+                "{keeps_cache}: {damage:?}"
+            );
+            assert!(
+                damage.whole.is_empty() && !damage.machine,
+                "one record, not the copy"
+            );
+            write_record(&mut sim, A, "d/f", Some(1), true);
+            assert!(
+                shown(&sim).is_clean(),
+                "the next boot wrote the record again"
+            );
+        }
+    }
+
+    /// A half record that is synced stays after a crash, though the crash
+    /// tears nothing: the engine must know before that a crash costs it.
+    #[test]
+    fn a_crash_pays_for_a_half_written_record_that_is_synced() {
+        let (mut sim, _book, _) = half_a_record();
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let file = provider
+                .open("d/f", OpenOptions::read_write())
+                .await
+                .expect("open");
+            file.sync_all().await.expect("sync");
+        });
+        let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+        assert!(
+            marks.records.get("s").is_some_and(|s| s.dirty.contains(&1)),
+            "{marks:?}"
+        );
+        sim.simulate_crash_for_process(ip(A), true);
+        assert!(shown(&sim).damaged.contains(&("s".into(), 1)));
+    }
+
+    /// A crash that takes a short write back leaves no half record: once the
+    /// next boot wrote the damaged sector, nothing is left.
+    #[test]
+    fn a_crash_that_takes_a_short_write_back_ends_it() {
+        let (sim, _book, _) = half_a_record();
+        sim.simulate_crash_for_process(ip(A), true);
+        let inner = sim.inner.read();
+        let mut files = inner.storage.state.files.values();
+        assert!(files.all(|file| file.short_writes.is_empty()));
+    }
+
+    /// The first bytes are durable, and the rest is only in the page cache,
+    /// where a failed writeback stranded it. The next open drops the cache:
+    /// the record is half written again.
+    #[test]
+    fn a_dropped_cache_brings_a_half_written_record_back() {
+        let sync = |sim: &mut SimWorld, drop_cache: bool| {
+            let provider = sim.storage_provider(ip(A));
+            owned(sim, A, async move {
+                let file = provider
+                    .open("d/f", OpenOptions::read_write())
+                    .await
+                    .expect("open");
+                if drop_cache {
+                    file.drop_cache().await.expect("drop the cache");
+                } else {
+                    file.sync_all().await.expect("sync");
+                }
+            });
+        };
+        for rest_is_durable in [false, true] {
+            let (mut sim, _book, moved) = half_a_record();
+            sync(&mut sim, false);
+            write_again(&mut sim, moved, 0.0);
+            if rest_is_durable {
+                sync(&mut sim, false);
+            } else {
+                let mut inner = sim.inner.write();
+                for file in inner.storage.state.files.values_mut() {
+                    file.image.fail_writeback(false, &|_| 1.0);
+                }
+            }
+            sync(&mut sim, true);
+            sim.simulate_exit_for_process(ip(A));
+            assert_eq!(
+                shown(&sim).damaged.contains(&("s".into(), 1)),
+                !rest_is_durable
+            );
+        }
+    }
+
+    /// The rest came: the record is whole, and the end of the boot is free.
+    #[test]
+    fn a_short_write_that_the_program_finished_costs_nothing() {
+        let (mut sim, _book, moved) = half_a_record();
+        assert_eq!(write_again(&mut sim, moved, 0.0), 512 - moved, "the rest");
+        sim.corrupt_process_file_bytes(ip(B), "d/f", 0..512)
+            .expect("corrupt");
+        assert!(exit_ok(&sim), "A holds a whole copy");
+        sim.simulate_exit_for_process(ip(A));
+        assert!(shown(&sim).is_clean());
+    }
+
+    /// Once the end of a boot is decided, the disk makes no write of it
+    /// short, and the half record it had counts at once.
+    #[test]
+    fn a_boot_that_drains_gets_no_short_write() {
+        let (mut sim, _book, _) = half_a_record();
+        sim.decide_drain(ip(A));
+        assert!(shown(&sim).damaged.contains(&("s".into(), 1)));
+        assert_eq!(write_again(&mut sim, 0, 1.0), 512, "the write is whole");
+        assert!(shown(&sim).is_clean());
+        sim.simulate_exit_for_process(ip(A));
+        assert!(write_again(&mut sim, 0, 1.0) < 512, "the next boot");
     }
 
     /// A fault that lands while a crash of its machine is decided is

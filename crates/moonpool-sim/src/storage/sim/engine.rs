@@ -361,6 +361,7 @@ impl StorageEngine {
                     image: FileImage::new(initial_size, sim_random::<u64>(), garbage_fill),
                     owner_ip,
                     writeback: WritebackErrors::default(),
+                    short_writes: Vec::new(),
                 },
             );
             // A file is there again: the name no longer counts as lost,
@@ -1085,6 +1086,7 @@ impl StorageEngine {
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
             keys: Vec::new(),
+            rest: Vec::new(),
             sync_point: None,
         };
         if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
@@ -1116,10 +1118,24 @@ impl StorageEngine {
         let owner_ip = self.owner_ip(file_id)?;
         let immune = self.file_immune(file_id);
         let parks = self.parks_mutation(owner_ip);
+        let mut rest = Vec::new();
         if !parks {
-            data.truncate(self.shorten_transfer(owner_ip, data.len(), immune));
-            if !immune {
-                data.truncate(self.take_last_space((owner_ip, file_id), offset, data.len()));
+            // A boot whose end is decided writes whole: the end was judged
+            // without the record that a short write would leave half written.
+            let ends = self.state.draining.contains(&owner_ip);
+            let mut moved = self.shorten_transfer(owner_ip, data.len(), immune);
+            if ends && moved < data.len() {
+                assert_reachable!("fault engine: a boot that ends gets no short write");
+                moved = data.len();
+            }
+            if !immune && !ends {
+                moved = self.take_last_space((owner_ip, file_id), offset, moved);
+            }
+            let tail = data.split_off(moved);
+            if let Some(file) = self.state.files.get(&file_id) {
+                rest = file
+                    .image
+                    .missed_by(offset.saturating_add(moved as u64), &tail);
             }
         }
         let len = data.len();
@@ -1135,6 +1151,7 @@ impl StorageEngine {
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
             keys,
+            rest,
             sync_point: None,
         };
         if parks {
@@ -1186,6 +1203,7 @@ impl StorageEngine {
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
             keys: Vec::new(),
+            rest: Vec::new(),
             sync_point: point,
         };
         if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
@@ -1280,6 +1298,7 @@ impl StorageEngine {
             issued_at: Duration::ZERO,
             wait: Wait::Awaited,
             keys: Vec::new(),
+            rest: Vec::new(),
             sync_point: None,
         };
         if self.parks_mutation(owner_ip) {
@@ -1482,6 +1501,17 @@ impl StorageEngine {
     /// [`parks_mutation`](Self::parks_mutation)).
     pub(crate) fn decide_kill(&mut self, ip: IpAddr) {
         self.state.kill_decided.insert(ip);
+    }
+
+    /// The boot of `ip` will end with its page cache, and runs until then:
+    /// the disk makes none of its writes short from now on.
+    pub(crate) fn decide_drain(&mut self, ip: IpAddr) {
+        self.state.draining.insert(ip);
+    }
+
+    /// A new boot of `ip` starts.
+    pub(crate) fn boot_starts(&mut self, ip: IpAddr) {
+        self.state.draining.remove(&ip);
     }
 
     /// Whether a change to `ip`'s disk submitted now parks because the kill
@@ -2004,7 +2034,8 @@ impl StorageEngine {
             .ok_or(StorageError::InvalidFileHandle { handle_id })?;
         let owner_ip = file.owner_ip;
         let before = file.image.keys().clone();
-        file.image.drop_cache();
+        let dropped = file.image.drop_cache().into_iter().collect();
+        self.state.take_back_writes(file_id, &dropped);
         self.state.note_taken_from(owner_ip, file_id, &before);
         Ok(())
     }
@@ -2079,6 +2110,7 @@ impl StorageEngine {
         let file_ids = self.files_owned_by(ip);
         let mut actions = StorageActions::default();
         self.state.kill_decided.remove(&ip);
+        self.state.leave_short_writes(ip);
         // The boot ends: the writes its declarations wait for never come.
         self.state.note_pending_cut(ip);
         self.state.records.crashed(ip);
@@ -2168,6 +2200,12 @@ impl StorageEngine {
             if !keep_cache {
                 self.state.mark_torn_copies(ip, &path, &report);
             }
+            let taken = if keep_cache {
+                BTreeSet::new()
+            } else {
+                super::half_written::sectors_taken_back(&report)
+            };
+            self.state.take_back_writes(*file_id, &taken);
             for sector in &report.lost_synced {
                 self.state.record_fault(StorageFaultRecord {
                     path: path.clone(),
@@ -2188,6 +2226,7 @@ impl StorageEngine {
             self.state.crash_reports.push(report);
         }
 
+        self.state.leave_short_writes(ip);
         self.collect_unreachable_files(ip);
         // The boot ends here, once the crash has resolved the disk: the
         // writes its declarations wait for never come. Not before: the
@@ -2240,6 +2279,7 @@ impl StorageEngine {
     pub(crate) fn wipe_process(&mut self, ip: IpAddr) -> StorageActions {
         self.state.failed_disks.remove(&ip);
         self.state.kill_decided.remove(&ip);
+        self.state.draining.remove(&ip);
         self.state.records.crashed(ip);
         self.state.claims.remove(&ip);
         self.state.families.remove(&ip);
