@@ -504,3 +504,115 @@ fn the_resolver_answers_literals_and_localhost() {
         assert!(resolver.resolve("no-port").await.is_err());
     });
 }
+
+/// A client that connects while an accept is in flight reaches the next
+/// accept when the caller drops the first one, as a `select!` does.
+#[test]
+fn a_dropped_accept_loses_no_connection() {
+    run(async {
+        let network = CompioNetworkProvider::new();
+        let time = CompioTimeProvider::new();
+        let listener = network.bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        for round in 0..50 {
+            let mut accept = Box::pin(listener.accept());
+            assert!(futures::poll!(accept.as_mut()).is_pending());
+            let client = std::net::TcpStream::connect(&addr).expect("connect");
+            drop(accept);
+            let (_stream, peer) = time
+                .timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: the connection is lost"))
+                .expect("accept");
+            let local = client.local_addr().expect("client addr");
+            assert_eq!(peer, local.to_string());
+        }
+    });
+}
+
+/// Accepts that wait together each take one connection, also when one of
+/// them, which had the operation in flight, is dropped.
+#[test]
+fn accepts_that_wait_together_take_turns() {
+    run(async {
+        let network = CompioNetworkProvider::new();
+        let time = CompioTimeProvider::new();
+        let listener = network.bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut dropped = Box::pin(listener.accept());
+        assert!(futures::poll!(dropped.as_mut()).is_pending());
+        let both = futures::future::join(listener.accept(), listener.accept());
+        let mut both = Box::pin(both);
+        assert!(futures::poll!(both.as_mut()).is_pending());
+        drop(dropped);
+        let clients = [(); 2].map(|()| std::net::TcpStream::connect(&addr).expect("connect"));
+        let (first, second) = time
+            .timeout(Duration::from_secs(5), both)
+            .await
+            .expect("both accepts end");
+        let mut peers = [first.expect("first").1, second.expect("second").1];
+        let mut locals = clients.map(|c| c.local_addr().expect("client addr").to_string());
+        peers.sort();
+        locals.sort();
+        assert_eq!(peers, locals);
+    });
+}
+
+/// The operation that a dropped accept left in flight does not keep the port
+/// of a dropped listener.
+#[test]
+fn a_dropped_listener_frees_its_port() {
+    run(async {
+        let network = CompioNetworkProvider::new();
+        let time = CompioTimeProvider::new();
+        let listener = network.bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let raced = time
+            .timeout(Duration::from_millis(1), listener.accept())
+            .await;
+        assert!(raced.is_err(), "no client connects");
+        drop(listener);
+        for _ in 0..100 {
+            if network.bind(&addr).await.is_ok() {
+                return;
+            }
+            time.sleep(Duration::from_millis(10)).await.expect("sleep");
+        }
+        panic!("the port {addr} is still in use");
+    });
+}
+
+/// A result that is ready is never dropped for a timeout that is ready too.
+#[test]
+fn a_ready_future_wins_over_its_timeout() {
+    run(async {
+        let time = CompioTimeProvider::new();
+        for round in 0..200 {
+            let ready = time.timeout(Duration::ZERO, async { round }).await;
+            assert_eq!(ready, Ok(round));
+        }
+        let pending = futures::future::pending::<()>();
+        assert_eq!(
+            time.timeout(Duration::ZERO, pending).await,
+            Err(TimeError::Elapsed)
+        );
+    });
+}
+
+/// The longest duration is a wait like another, not a panic.
+#[test]
+fn the_longest_duration_waits() {
+    run(async {
+        let time = CompioTimeProvider::new();
+        let later = async {
+            time.sleep(Duration::from_millis(1)).await.expect("sleep");
+            7
+        };
+        assert_eq!(time.timeout(Duration::MAX, later).await, Ok(7));
+        let short = Duration::from_millis(5);
+        assert_eq!(
+            time.timeout(short, time.sleep(Duration::MAX)).await,
+            Err(TimeError::Elapsed)
+        );
+    });
+}

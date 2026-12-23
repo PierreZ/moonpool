@@ -218,8 +218,8 @@ Every `Send` backend implements the local traits through the blanket impls, so t
 | Type | Notes |
 |------|-------|
 | `CompioTaskProvider` | `compio::runtime::spawn`; the handle detaches on drop, as Tokio's does |
-| `CompioTimeProvider` | compio's timer; `timer()` equals `now()` |
-| `CompioNetworkProvider` | compio TCP behind compio's `AsyncStream` adapter (`futures::io`), `TCP_NODELAY` set |
+| `CompioTimeProvider` | compio's timer; `timer()` equals `now()`; a ready future wins over a ready timeout |
+| `CompioNetworkProvider` | compio TCP behind compio's `AsyncStream` adapter (`futures::io`), `TCP_NODELAY` set; a dropped `accept` loses no connection |
 | `CompioStorageProvider` | each positioned transfer, sync and size query is one driver operation; the `*_aligned` forms hand the caller's `AlignedBuf` to the kernel |
 | `CompioSystemProvider` | the Tokio provider's OS counters; `run_loop_busy` is the CPU time of the calling thread (sample from the runtime's thread) |
 | `CompioProviders` | a `LocalProviders` and `ThreadProviders` bundle (random: the thread-local RNG) |
