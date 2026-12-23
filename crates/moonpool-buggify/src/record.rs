@@ -206,8 +206,10 @@ pub fn claim_family(prefix: &str, path: impl AsRef<Path>) {
 /// the machine's copy counts as lost whatever is left, until the code puts a
 /// store there again: the next [`claim`], [`claim_family`] or
 /// [`record!`](crate::record!) of a file in `directory` ends it, and so does
-/// the rename of a file with a record into it from another directory. Inert
-/// outside a simulation.
+/// the rename of a file with a record into it from another directory. Damage
+/// in the files left in `directory` that names no shard costs no other store
+/// of the machine, until the code uses the file again. Inert outside a
+/// simulation.
 pub fn give_up(directory: impl AsRef<Path>) {
     SINK.with(|slot| {
         if let Some(sink) = slot.borrow().as_ref() {

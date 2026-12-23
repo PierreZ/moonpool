@@ -209,8 +209,17 @@ impl StorageState {
     }
 
     /// The code of `ip` puts a file of a store at `path`: a store it gave
-    /// up there is one again.
+    /// up there is one again. The other files left there stay a part of the
+    /// old store.
     pub(crate) fn holds_store_again(&mut self, ip: IpAddr, path: &str) {
+        let name = (ip, normalize_path(path));
+        if let Some(file) = self
+            .path_to_file
+            .get(&name)
+            .and_then(|file_id| self.files.get_mut(file_id))
+        {
+            file.given_up = false;
+        }
         if let Some(directories) = self.given_up.get_mut(&ip) {
             directories.remove(directory_of(&normalize_path(path)));
         }
@@ -4859,6 +4868,167 @@ mod tests {
                 !book.lost("s").contains(&ip(A)),
                 "A holds a store again: {again:?}"
             );
+        }
+    }
+
+    /// The code gives up a damaged store and deletes first the only file
+    /// that names its shard. The damage in the rest costs no other store of
+    /// the machine: the copy there is lost already. (Seed
+    /// 5474375525945574333 of the cell simulation of paros, level rot.)
+    #[test]
+    fn damage_in_a_store_given_up_costs_no_other_store() {
+        for (damaged, give_up) in [
+            (&["d/b"][..], true),
+            (&["d/b"], false),
+            (&["d/a"], true),
+            (&["d/a"], false),
+            (&["d/one", "d/two"], true),
+            (&["d/one", "d/two"], false),
+        ] {
+            let (mut sim, book) = world();
+            write_on_a(
+                &mut sim,
+                &[
+                    ("e/meta", Said::OtherClaim),
+                    ("d/meta", Said::Claim),
+                    ("d/b", Said::Nothing),
+                    ("d/a", Said::Nameless),
+                    ("d/one", Said::Nothing),
+                    ("d/two", Said::Nothing),
+                ],
+                true,
+            );
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                moonpool_buggify::record!("", 2, [("d/one", 0..512), ("d/two", 0..512)]);
+                for path in ["d/one", "d/two"] {
+                    let options = OpenOptions::read_write();
+                    let file = provider.open(path, options).await.expect("open");
+                    file.write_at(0, &[3; 512]).await.expect("write");
+                    file.sync_all().await.expect("sync");
+                }
+            });
+            declare_on_a(&book, "t", None);
+            for path in damaged {
+                sim.corrupt_process_file_bytes(ip(A), path, 0..512)
+                    .expect("corrupt");
+            }
+            sim.refresh_shard_copies(None);
+            assert!(
+                !book.knows_damaged(ip(A), "t"),
+                "the claim says whose it is"
+            );
+            if give_up {
+                owned(&mut sim, A, async {
+                    moonpool_buggify::record::give_up("d");
+                });
+            }
+            delete_on_a(&mut sim, "d/meta", true);
+            sim.refresh_shard_copies(None);
+            if give_up {
+                assert!(book.lost("s").contains(&ip(A)), "{damaged:?}");
+            }
+            let costs = book.knows_damaged(ip(A), "t");
+            assert_eq!(costs, !give_up, "{damaged:?}, given up {give_up}");
+        }
+    }
+
+    /// The code starts a new store in the directory of the one it gave up.
+    /// The damage that is left in the old files still costs no other store.
+    /// Damage in a new file does, as before any claim: the engine must not
+    /// place it for free and find it when the new store is there.
+    #[test]
+    fn a_new_store_in_a_directory_given_up_pays_for_its_own_files() {
+        let (mut sim, book) = world();
+        write_on_a(&mut sim, &[("e/meta", Said::OtherClaim)], true);
+        write_on_a(
+            &mut sim,
+            &[("d/meta", Said::Claim), ("d/old", Said::Nothing)],
+            true,
+        );
+        declare_on_a(&book, "t", None);
+        owned(&mut sim, A, async {
+            moonpool_buggify::record::give_up("d");
+        });
+        delete_on_a(&mut sim, "d/meta", true);
+        write_on_a(&mut sim, &[("d/reserve", Said::Nothing)], true);
+        sim.refresh_shard_copies(None);
+        let free = |path: &str| {
+            sim.corrupt_process_file_bytes_gated(ip(A), path, 0..512)
+                .expect("a file of A")
+        };
+        assert!(free("d/old"), "the rest of the old store");
+        assert!(!free("d/reserve"), "`t` has no room");
+        write_on_a(&mut sim, &[("d/new", Said::Nameless)], true);
+        sim.refresh_shard_copies(None);
+        assert!(!book.knows_damaged(ip(A), "t"), "the damage is in `d/old`");
+        assert_eq!(book.tick(Duration::from_millis(1)), Vec::new());
+    }
+
+    /// A crash cuts the deletion of a store, and the code opens a file of it
+    /// again without a word: the file is in use, so damage in it has a price
+    /// again. The damage that was there before stays free.
+    #[test]
+    fn a_file_of_a_store_given_up_that_the_code_opens_is_in_use() {
+        const FILES: &[TestFile] = &[("d/bad", Said::Nothing), ("d/good", Said::Nothing)];
+        let (mut sim, book) = world();
+        write_on_a(&mut sim, &[("e/meta", Said::OtherClaim)], true);
+        write_on_a(&mut sim, FILES, true);
+        declare_on_a(&book, "t", None);
+        owned(&mut sim, A, async {
+            moonpool_buggify::record::give_up("d");
+        });
+        let free = |sim: &SimWorld, path: &str| {
+            sim.corrupt_process_file_bytes_gated(ip(A), path, 0..256)
+                .expect("a file of A")
+        };
+        assert!(free(&sim, "d/bad"), "the rest of the old store");
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            for path in ["d/bad", "d/good"] {
+                let options = OpenOptions::read_only();
+                drop(provider.open(path, options).await.expect("open"));
+            }
+        });
+        assert!(!free(&sim, "d/good"), "`t` has no room");
+        sim.refresh_shard_copies(None);
+        assert!(!book.knows_damaged(ip(A), "t"), "the damage in `d/bad`");
+        assert_eq!(book.tick(Duration::from_millis(1)), Vec::new());
+    }
+
+    /// The same for a file of the store whose name a crash takes: `t`, which
+    /// has no room, does not stand in the way of the loss, and loses nothing
+    /// with it. The file holds no record, or one that names no shard.
+    #[test]
+    fn a_file_lost_from_a_store_given_up_costs_no_other_store() {
+        const BARE: &[TestFile] = &[("d/f", Said::Nothing)];
+        const NAMELESS: &[TestFile] = &[("d/f", Said::Nameless)];
+        for (file, repairs, give_up) in [
+            (BARE, None, true),
+            (BARE, None, false),
+            (NAMELESS, Some(false), true),
+            (NAMELESS, Some(false), false),
+        ] {
+            let (mut sim, book) = losing_names(1.0);
+            write_on_a(&mut sim, &[("e/meta", Said::OtherClaim)], true);
+            write_on_a(&mut sim, file, false);
+            declare_on_a(&book, "t", repairs);
+            if give_up {
+                owned(&mut sim, A, async {
+                    moonpool_buggify::record::give_up("d");
+                });
+            }
+            crash_judged(&mut sim);
+            let name = (ip(A), "d/f".to_string());
+            let kept = sim
+                .inner
+                .read()
+                .storage
+                .state
+                .path_to_file
+                .contains_key(&name);
+            assert_eq!(kept, !give_up);
+            assert!(!book.knows_damaged(ip(A), "t"), "given up {give_up}");
         }
     }
 

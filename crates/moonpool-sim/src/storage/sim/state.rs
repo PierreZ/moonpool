@@ -50,6 +50,18 @@ pub(crate) struct FileState {
     /// The short writes whose rest no later write covered yet (see
     /// `half_written.rs`).
     pub(crate) short_writes: Vec<super::half_written::ShortWrite>,
+    /// The file was in a directory when the code gave the store there up
+    /// (`record::give_up`). It ends when the code declares a record in the
+    /// file, claims it, or opens it with no damage in it.
+    pub(crate) given_up: bool,
+}
+
+impl FileState {
+    /// The code opened the file: it is in use again, so new damage in it has
+    /// a price. Damage that is there already was free, and stays free.
+    pub(crate) fn end_give_up_when_opened(&mut self) {
+        self.given_up &= !self.image.damaged_sectors().is_empty();
+    }
 }
 
 /// Writeback errors of one file, counted like the kernel's `errseq_t`.
@@ -336,6 +348,15 @@ pub(crate) struct LostEntry {
     /// Set for a directory with no file in it. The entry ends as soon as the
     /// machine names a store (`StorageState::names_stores`).
     pub(crate) empty: bool,
+}
+
+impl LostEntry {
+    /// Whether no key and no claim of the lost file named a shard.
+    pub(crate) fn names_no_shard(&self) -> bool {
+        self.owners.is_empty()
+            && self.families.is_empty()
+            && self.shards.iter().all(|shard| shard.is_empty())
+    }
 }
 
 /// What a lost directory held in stores that no key and no claim names.
