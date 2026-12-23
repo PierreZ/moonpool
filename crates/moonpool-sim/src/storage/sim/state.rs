@@ -322,6 +322,25 @@ pub(crate) struct LostEntry {
     /// The files with a key or a claim that the crash left in the directory
     /// (`None` until the crash is resolved).
     pub(crate) files: Option<BTreeSet<FileId>>,
+    /// Set for a directory that took files along: whether some of them say
+    /// nothing about their store. The entry has its owners from these files
+    /// and stands for them, so it is a store of its own: it shares no owner
+    /// with the entries lost beside it.
+    pub(crate) directory: Option<Unsaid>,
+}
+
+/// What a lost directory held in stores that no key and no claim names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Unsaid {
+    /// Every store there says whose it is.
+    #[default]
+    Nothing,
+    /// Files with no key: they cost every shard on the machine that repairs
+    /// its damage.
+    Bytes,
+    /// A record that names no shard: it may be of any copy, so it costs
+    /// every shard on the machine.
+    Record,
 }
 
 /// Mutable storage data owned by [`super::StorageEngine`].

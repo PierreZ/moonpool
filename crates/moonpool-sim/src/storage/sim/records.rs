@@ -23,7 +23,7 @@ use std::sync::Arc;
 use moonpool_buggify::record::Record;
 
 use super::engine::StorageEngine;
-use super::state::FileId;
+use super::state::{FileId, Unsaid};
 use crate::storage::faults::normalize_path;
 use crate::storage::image::FileImage;
 use crate::storage::keys::{Key, KeyMap, LOCATION_BITS, key_of, split_key};
@@ -860,6 +860,8 @@ impl RecordBook {
             view.whole.extend(shards.iter().cloned());
             view.ruined.extend(shards.iter().cloned());
         }
+        view.machine |= fault.unsaid != Unsaid::Nothing;
+        view.unowned |= fault.unsaid == Unsaid::Record;
         for (directory, owners) in &fault.lost_owned {
             view.whole.extend(owners.iter().cloned());
             view.whole.extend(
@@ -1291,6 +1293,8 @@ pub(crate) struct Hypothesis {
     /// there: an entry costs them, and never every shard on the machine,
     /// also when no file there shows a key or a claim any more.
     pub(crate) lost_owned: BTreeMap<String, BTreeSet<Arc<str>>>,
+    /// What a directory that a crash lost held in stores that nothing names.
+    pub(crate) unsaid: Unsaid,
     /// For each directory, the shards that a file present there claims
     /// (`record::claim`), or a file that the fault brings back there: the
     /// directory belongs to those shards even while
@@ -1340,10 +1344,15 @@ impl Hypothesis {
     /// Whether the fault changes nothing.
     pub(crate) fn is_empty(&self) -> bool {
         self.damage.is_empty()
-            && self.lost.is_empty()
+            && !self.loses_names()
             && self.rekey.is_none()
             && !self.exit
             && self.torn.is_empty()
+    }
+
+    /// Whether the fault takes a directory entry.
+    pub(crate) fn loses_names(&self) -> bool {
+        !self.lost.is_empty() || !self.lost_owned.is_empty() || self.unsaid != Unsaid::Nothing
     }
 
     /// The keys on `path` (those of the last sync, when the fault takes the
