@@ -2051,6 +2051,32 @@ fn a_merge_with_a_small_budget_still_copies_a_position_whose_hint_record_rotted(
 }
 
 #[test]
+fn a_hint_record_repaired_behind_the_cursor_still_takes_the_keydir_walk() {
+    runtime().block_on(async {
+        let mut sim = sim(54);
+        let journal = four_hint_blocks(&mut sim).await;
+        let ((hint, at), _) = spots(&journal, 1);
+        drop(journal);
+        flip(&mut sim, hint, at).await;
+        let (journal, _) = reopen(&mut sim).await.expect("reopen");
+        // The first call passes the rotted record of position 1 and stops
+        // in the same pair.
+        let (journal, first) = merge(&mut sim, journal, 0).await;
+        assert_eq!((first.copied, first.keydir_walks), (1, 0), "{first:?}");
+        // A scrub writes the record again, and leaves nothing damaged.
+        let (journal, scrubbed) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert!(scrubbed.pass_done, "{scrubbed:?}");
+        assert_eq!(scrubbed.hints_repaired, 1, "{scrubbed:?}");
+        // The cursor does not go back for it: the keydir walk finds it.
+        let (journal, rest) = merge(&mut sim, journal, 1 << 20).await;
+        assert_eq!((rest.copied, rest.keydir_walks), (255, 1), "{rest:?}");
+        assert!(!journal.pairs().contains(&1), "{:?}", journal.pairs());
+        let (_, read) = read(&mut sim, journal, 1).await;
+        assert_eq!(read.expect("live"), payload(1, 1, 10));
+    });
+}
+
+#[test]
 fn a_damaged_entry_the_cursor_passed_is_reported_by_every_call_and_pins_nothing() {
     runtime().block_on(async {
         let mut sim = sim(52);
