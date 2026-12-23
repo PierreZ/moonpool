@@ -2,8 +2,8 @@
 
 use std::{collections::BTreeMap, net::IpAddr};
 
-use super::records::Hypothesis;
-use super::state::{LostEntry, Name};
+use super::records::{Hypothesis, directory_of};
+use super::state::{LostEntry, Name, Unsaid};
 
 use super::FileId;
 use super::engine::{StorageEngine, parent_directory};
@@ -201,47 +201,7 @@ impl StorageEngine {
             }
             // The fault engine: a lost entry damages the copy its file
             // holds, so a loss the rule does not allow is not made.
-            // An older file that comes back under a name is damaged until
-            // rewritten: every record it keys is lost with it.
-            let mut lost_keyed: std::collections::BTreeMap<
-                String,
-                std::collections::BTreeSet<std::sync::Arc<str>>,
-            > = std::collections::BTreeMap::new();
-            // Its claims come back with it.
-            let mut claimed: std::collections::BTreeMap<
-                String,
-                std::collections::BTreeSet<std::sync::Arc<str>>,
-            > = std::collections::BTreeMap::new();
-            for name in &unit {
-                if let NamespaceEntry::File(_) = self.namespace_entry(name, true) {
-                    let [shards, families] = self.state.claims_of(ip, &name.1);
-                    claimed
-                        .entry(super::records::directory_of(&name.1).to_string())
-                        .or_default()
-                        .extend(self.state.expand_families(ip, shards, &families));
-                }
-                if let NamespaceEntry::File(file_id) = self.namespace_entry(name, true)
-                    && let Some(file) = self.state.files.get(&file_id)
-                {
-                    let shards = self.state.records.shards_durably_keyed_in(&file.image);
-                    if !shards.is_empty() {
-                        lost_keyed
-                            .entry(super::records::directory_of(&name.1).to_string())
-                            .or_default()
-                            .extend(shards);
-                    }
-                }
-            }
-            let lost = Hypothesis {
-                damage: unit
-                    .iter()
-                    .map(|name| (name.1.clone(), 0..u64::MAX))
-                    .collect(),
-                lost: unit.iter().map(|name| name.1.clone()).collect(),
-                lost_keyed,
-                claimed,
-                ..Hypothesis::default()
-            };
+            let lost = self.loss_of(ip, &unit);
             if !self.state.fault_allowed(ip, &lost, true) {
                 assert_reachable!("fault engine: a directory-entry loss is refused");
                 continue;
@@ -254,6 +214,130 @@ impl StorageEngine {
                 self.roll_back_entry(name);
             }
         }
+    }
+
+    /// What the crash of `ip` costs when it loses the `unit` of names.
+    fn loss_of(&self, ip: IpAddr, unit: &[Name]) -> Hypothesis {
+        let mut loss = Hypothesis::default();
+        for name in unit {
+            let directory = directory_of(&name.1).to_string();
+            let durable = self.namespace_entry(name, true);
+            // An older file that comes back under a name is damaged until
+            // rewritten: every record it keys is lost with it, and its
+            // claims come back with it.
+            if let NamespaceEntry::File(file_id) = durable {
+                let [shards, families] = self.state.claims_of(ip, &name.1);
+                loss.claimed
+                    .entry(directory.clone())
+                    .or_default()
+                    .extend(self.state.expand_families(ip, shards, &families));
+                let keyed = self
+                    .state
+                    .files
+                    .get(&file_id)
+                    .map(|file| self.state.records.shards_durably_keyed_in(&file.image));
+                if let Some(shards) = keyed.filter(|shards| !shards.is_empty()) {
+                    loss.lost_keyed.entry(directory).or_default().extend(shards);
+                }
+            }
+            let taken = self.taken_with(name);
+            if taken.is_none() || matches!(durable, NamespaceEntry::File(_)) {
+                loss.damage.push((name.1.clone(), 0..u64::MAX));
+                loss.lost.push(name.1.clone());
+            }
+            if let Some(entry) = taken {
+                self.state.cost_taken(name, &entry, &mut loss);
+            }
+        }
+        loss
+    }
+
+    /// Whether the crash lost a directory that `name` is in, at any depth.
+    fn in_lost_directory(&self, name: &Name) -> bool {
+        let mut directory = parent_directory(&name.1);
+        while directory != "." && directory != "/" {
+            if !self.is_directory(name.0, directory) {
+                return true;
+            }
+            directory = parent_directory(directory);
+        }
+        false
+    }
+
+    /// What the disk loses with the directory `name`: every file in it, at
+    /// any depth, and with them the entries lost there before. Each
+    /// directory in it is a store: its keys and claims say whose. `None`
+    /// when no file in it says anything: the entry is then lost as a file
+    /// with no key is.
+    fn taken_with(&self, name: &Name) -> Option<LostEntry> {
+        if !self.state.directories.contains(name) {
+            return None;
+        }
+        let inside = format!("{}/", name.1);
+        let start = (name.0, inside.clone());
+        let is_inside = |(owner, path): &Name| *owner == name.0 && path.starts_with(&inside);
+        let mut taken = LostEntry::default();
+        let mut unsaid = Unsaid::Nothing;
+        let mut stores: BTreeMap<&str, LostEntry> = BTreeMap::new();
+        for ((ip, path), file_id) in self
+            .state
+            .path_to_file
+            .range(start.clone()..)
+            .take_while(|(name, _)| is_inside(name))
+        {
+            let store = stores.entry(directory_of(path)).or_default();
+            if let Some(file) = self.state.files.get(file_id) {
+                let shards = self.state.records.shards_keyed_in(&file.image);
+                store.shards.extend(shards);
+            }
+            let [owners, families] = self.state.claims_of(*ip, path);
+            store.owners.extend(owners);
+            store.families.extend(families);
+        }
+        for ((_, path), entry) in self
+            .state
+            .lost_entries
+            .range(start..)
+            .take_while(|(name, _)| is_inside(name))
+        {
+            let store = if let Some(before) = entry.directory {
+                unsaid = unsaid.max(before);
+                &mut taken
+            } else {
+                stores.entry(directory_of(path)).or_default()
+            };
+            store.shards.extend(entry.shards.iter().cloned());
+            store.owners.extend(entry.owners.iter().cloned());
+            store.families.extend(entry.families.iter().cloned());
+        }
+        for mut store in stores.into_values() {
+            // A record with no shard names the shards claimed beside it.
+            let nameless = store.shards.remove("");
+            let claims = self
+                .state
+                .expand_families(name.0, store.owners.clone(), &store.families);
+            // A family names its store too, also with no shard here yet.
+            if store.shards.is_empty() && claims.is_empty() && store.families.is_empty() {
+                unsaid = unsaid.max(if nameless {
+                    Unsaid::Record
+                } else {
+                    Unsaid::Bytes
+                });
+            }
+            store.owners.extend(store.shards.iter().cloned());
+            // The store lost its records: each shard claimed there has
+            // nothing to rebuild its copy from either.
+            if nameless || !store.shards.is_empty() {
+                store.shards.extend(claims);
+            }
+            taken.shards.extend(store.shards);
+            taken.owners.extend(store.owners);
+            taken.families.extend(store.families);
+        }
+        taken.directory = Some(unsaid);
+        let says =
+            unsaid == Unsaid::Record || !(taken.owners.is_empty() && taken.families.is_empty());
+        says.then_some(taken)
     }
 
     /// Group diverged names into units: two names are in one unit when they
@@ -306,7 +390,32 @@ impl StorageEngine {
                 ip: name.0.to_string(),
                 path: name.1.clone(),
             });
-        let gone = self.state.path_to_file.remove(&name);
+        let paid = self.in_lost_directory(&name);
+        let taken = self.taken_with(&name);
+        let mut gone = LostEntry::default();
+        if let Some(file_id) = self.state.path_to_file.get(&name) {
+            // The shards its keys named: their copies lost it.
+            if let Some(file) = self.state.files.get(file_id) {
+                gone.shards = self.state.records.shards_keyed_in(&file.image);
+            }
+            // Its claims name its store too, though the file that showed
+            // them is gone.
+            [gone.owners, gone.families] = self.state.claims_of(name.0, &name.1);
+            if !gone.shards.is_empty() {
+                let claimed =
+                    self.state
+                        .expand_families(name.0, gone.owners.clone(), &gone.families);
+                gone.shards.extend(claimed);
+            }
+        }
+        if self.state.directories.contains(&name) {
+            // The entry of the directory stands for each one lost in it.
+            let inside = format!("{}/", name.1);
+            self.state
+                .lost_entries
+                .retain(|(owner, path), _| *owner != name.0 || !path.starts_with(&inside));
+        }
+        self.state.path_to_file.remove(&name);
         self.state.directories.remove(&name);
         // What the disk shows for the copies it holds: an older file there
         // is damaged until rewritten, and no file there is damaged until a
@@ -324,34 +433,18 @@ impl StorageEngine {
                     let sectors = file.image.sectors();
                     file.image.mark_damaged(0..sectors);
                 }
+                if let Some(taken) = taken.filter(|_| !paid) {
+                    self.state.lost_entries.insert(name.clone(), taken);
+                }
                 self.state.path_to_file.insert(name, file_id);
             }
             NamespaceEntry::Directory => {
                 self.state.directories.insert(name);
             }
             NamespaceEntry::Missing => {
-                // The shards its keys named: their copies lost it.
-                let mut shards = gone
-                    .and_then(|file_id| self.state.files.get(&file_id))
-                    .map_or_else(std::collections::BTreeSet::new, |file| {
-                        self.state.records.shards_keyed_in(&file.image)
-                    });
-                // Its claims name its store too, though the file that
-                // showed them is gone.
-                let [owners, families] = self.state.claims_of(name.0, &name.1);
-                if !shards.is_empty() {
-                    let claimed = self
-                        .state
-                        .expand_families(name.0, owners.clone(), &families);
-                    shards.extend(claimed);
+                if !paid {
+                    self.state.lost_entries.insert(name, taken.unwrap_or(gone));
                 }
-                let entry = LostEntry {
-                    shards,
-                    owners,
-                    families,
-                    files: None,
-                };
-                self.state.lost_entries.insert(name, entry);
             }
         }
     }
