@@ -26,10 +26,7 @@ use super::engine::StorageEngine;
 use super::state::FileId;
 use crate::storage::faults::normalize_path;
 use crate::storage::image::FileImage;
-use crate::storage::keys::{Key, KeyMap};
-
-/// The bits of a [`Key`] that number the location inside its declaration.
-const LOCATION_BITS: u32 = 16;
+use crate::storage::keys::{Key, KeyMap, LOCATION_BITS, key_of, split_key};
 
 /// One `record!` call, as the book keeps it.
 #[derive(Debug, Clone)]
@@ -1658,17 +1655,6 @@ impl StorageEngine {
             self.state.records.sweep(images);
         }
     }
-}
-
-/// The key of location `index` of declaration `number`.
-fn key_of(number: u64, index: usize) -> Key {
-    (number << LOCATION_BITS) | u64::try_from(index).unwrap_or(0)
-}
-
-/// The declaration and the location of a key.
-pub(crate) fn split_key(key: Key) -> (u64, u16) {
-    let index = u16::try_from(key & ((1 << LOCATION_BITS) - 1)).unwrap_or(u16::MAX);
-    (key >> LOCATION_BITS, index)
 }
 
 /// The directory of a normalized path: everything before its last `/`.

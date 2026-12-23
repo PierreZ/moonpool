@@ -10,7 +10,6 @@ use std::{
 
 use moonpool_core::{DirectIo, IoConstraints, OpenOptions};
 
-use super::records::split_key;
 use super::{
     DiskDegradationState, DiskEpisodeKind, FileId, HandleId, OperationId, StorageEvent,
     state::{
@@ -18,6 +17,7 @@ use super::{
         Wait, WritebackErrors,
     },
 };
+use crate::storage::keys::split_key;
 use crate::{
     assert_reachable,
     chaos::fault_events::SimFaultEvent,

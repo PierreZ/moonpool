@@ -27,13 +27,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::engine::parent_directory;
-use super::records::{Hypothesis, RecordView, Rekey, directory_of, split_key};
+use super::records::{Hypothesis, RecordView, Rekey, directory_of};
 use super::state::{FileId, HandleId, LostEntry, Name, StorageState, Wait};
 use crate::engine::{Aim, Fault, Quorum, Refusal};
 use crate::runner::shard::CopyMarks;
 use crate::storage::faults::normalize_path;
 use crate::storage::image::FileImage;
-use crate::storage::keys::{Key, KeyMap};
+use crate::storage::keys::{Key, KeyMap, split_key};
 
 /// What the disks showed during one question to the rule.
 ///
@@ -1335,7 +1335,7 @@ fn declarations_on(
     image
         .keys()
         .overlapping(sector * size..(sector + 1) * size)
-        .map(|(_, key)| super::records::split_key(key).0)
+        .map(|(_, key)| split_key(key).0)
 }
 
 /// What `view` costs the shards among `machine` (those with a copy on the
