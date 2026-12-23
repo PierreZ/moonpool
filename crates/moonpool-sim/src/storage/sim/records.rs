@@ -222,8 +222,9 @@ fn claimed_in(declaration: &Declaration, fault: &Hypothesis) -> Vec<Arc<str>> {
 /// key (`bare`, with whether some of them do not read): those keyed there,
 /// lost there, or claimed there. When there are none, the shards of the
 /// `abandoned` keys there: the store is no copy, and its keys still say
-/// whose it is. The whole machine when there are none of those either,
-/// except for what is left of a store given up.
+/// whose it is. The whole machine when there are none of those either, or
+/// when only what is left of a store given up says so, except for damage in
+/// those files.
 fn cost_bare(
     bare: &BTreeMap<String, BareDamage>,
     (keyed_dirs, abandoned): (&Directories, &Directories),
@@ -254,6 +255,9 @@ fn cost_bare(
                 view.unreadable.extend(shards.iter().map(|s| Arc::clone(s)));
             }
             view.whole.extend(shards.into_iter().cloned());
+            // The records there are what a given-up store left: they do not
+            // say whose the damaged file is.
+            view.machine |= damage.in_use && fault.left.contains(directory);
         }
     }
 }
@@ -1515,14 +1519,19 @@ impl super::state::StorageState {
                     self.linked_files(ip),
                 )
             };
-        let plain =
-            claimed.is_empty() && cut.is_empty() && linked.is_empty() && given_up.is_empty();
+        let left = self.left_directories(ip, &given_up, fault);
+        let plain = claimed.is_empty()
+            && cut.is_empty()
+            && linked.is_empty()
+            && given_up.is_empty()
+            && left.is_empty();
         let (mut view, seen) = if plain {
             self.records.view(files, fault)
         } else {
             let fault = Hypothesis {
                 claimed,
                 given_up,
+                left,
                 cut,
                 exposed,
                 linked,
@@ -1596,6 +1605,10 @@ pub(crate) struct Hypothesis {
     /// them that names no shard any more costs nobody: the code deletes the
     /// file that claimed the store before the rest.
     pub(crate) given_up: BTreeSet<String>,
+    /// The directories with records or claims only in the files `given_up`
+    /// ([`StorageState::left_directories`]): the code may start a new store
+    /// there, and a file of that one costs what it costs beside no store.
+    pub(crate) left: BTreeSet<String>,
     /// Byte ranges, by normalized path, where the fault plants a latent
     /// sector error: the bytes do not read at all, rather than reading
     /// wrong. Each is in `damage` too.
@@ -1683,7 +1696,7 @@ impl Hypothesis {
     /// the order of the bytes. The write's keys stand in both readings:
     /// where the damage it brings is still there after a crash, its keys
     /// are too.
-    fn runs_of(&self, path: &str, image: &FileImage) -> Vec<(Range<u64>, Key)> {
+    pub(super) fn runs_of(&self, path: &str, image: &FileImage) -> Vec<(Range<u64>, Key)> {
         let held = if self.durable {
             image.durable_keys()
         } else {
