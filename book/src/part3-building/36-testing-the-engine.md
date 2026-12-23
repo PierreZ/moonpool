@@ -20,7 +20,7 @@ This test is fast and complete within its world, but its world has no disk. The 
 
 The second test is the campaign `sim-shards`. Six nodes hold the copies of up to three shards. Each copy is two files of sixteen records, declared with `record!`. A node reads every record on each turn and writes again what does not read. Some shards repair nothing: their nodes read a copy only when they open it, and refuse it when a record is gone, or when a sector where no record is does not read. There is no network and no storage library, so the program is small enough to be sure that it is right.
 
-The rest of the campaign is as bad as we can make it. The shards move, grow and shrink, and their rules change meanwhile. A move is called off while its new node still writes. Nodes crash themselves after a disk error, at once or later. Rot, crashes, wipes, torn writes, full disks and power loss run for thirty seconds, inside the rule.
+The rest of the campaign is as bad as we can make it. The shards move, grow and shrink, and their rules change meanwhile. A move is called off while its new node still writes. Nodes crash themselves after a disk error, at once or later. Rot, crashes, wipes, torn writes, full disks and power loss run for thirty seconds, inside the rule. In some seeds they stop until every shard is whole again, and then a second window of faults starts ([Chaos in Moonpool](./07-chaos.md)). A cost that the engine forgot to end in the first window shows in the second.
 
 ```bash
 nix develop --command cargo xtask sim run shards
@@ -32,7 +32,7 @@ Every pull request runs 100 seeds, and each night runs 3,000.
 
 ## How Do We Know It Would Turn Red?
 
-A green campaign proves little on its own. A must-reach mark shows that a branch ran, but not that anyone judged it. So we ask the campaign a harder question: take out one fix of the engine, and count the red seeds.
+A green campaign proves little on its own. A must-reach mark shows that a branch ran, but not that anyone judged it. So we ask the campaign a harder question: take out one fix of the engine, and count the red seeds. We counted these with one window of faults in each seed.
 
 | Rule taken out | What the engine then does wrong | Red seeds of 1,000 |
 |---|---|---|
