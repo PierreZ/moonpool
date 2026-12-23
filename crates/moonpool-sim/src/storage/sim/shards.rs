@@ -194,57 +194,43 @@ impl StorageState {
     }
 
     /// Whether the directory of `path` on `ip` is a store: it holds a record
-    /// of a shard or a claim, or lost one in a crash. A claim for a family
+    /// of a shard or a claim that no crash can take away. A claim for a family
     /// counts also while the machine is in no shard of it. The file at `path`
-    /// counts with `keys`. A store that a crash can still take away is none:
-    /// a record or a claim must be on the disk too.
+    /// counts with `keys`.
+    ///
+    /// One name must show it before and after a crash: a crash decides each
+    /// name alone, so a record on the disk under one name and in the cache
+    /// under another can both go. The two files of the name can differ, as
+    /// after a rename over the old file.
     fn is_in_store(&self, ip: IpAddr, path: &str, keys: Keys) -> bool {
         let path = normalize_path(path);
         let directory = directory_of(&path);
-        let named = |entry: &LostEntry| {
-            !entry.owners.is_empty()
-                || !entry.families.is_empty()
-                || entry.shards.iter().any(|shard| !shard.is_empty())
+        let names_shard = |key: Key| self.records.names_shard(key);
+        let is_synced = |file_id: &FileId| {
+            self.files.get(file_id).is_some_and(|file| {
+                let mut runs = file.image.durable_keys().runs();
+                runs.any(|(_, key)| names_shard(key))
+            })
         };
-        let here = |name: &Name| name.0 == ip && directory_of(&name.1) == directory;
-        let names_shard = |(_, key): &(Range<u64>, Key)| self.records.names_shard(*key);
-        let claimed = |path: &str| self.claims_of(ip, path).iter().any(|by| !by.is_empty());
-        let on_disk = self
-            .durable_paths
-            .range((ip, String::new())..)
-            .take_while(|(name, _)| name.0 == ip)
-            .filter(|(name, _)| here(name))
-            .any(|((_, other), file_id)| {
-                let file = self.files.get(file_id);
-                claimed(other)
-                    || file.is_some_and(|file| {
-                        file.image
-                            .durable_keys()
-                            .runs()
-                            .any(|run| names_shard(&run))
-                    })
-            });
-        if !on_disk {
-            return false;
-        }
+        let is_seen = |other: &str, file_id: &FileId| {
+            let keys = if *other == path { keys } else { Keys::Now };
+            self.files.get(file_id).is_some_and(|file| {
+                let runs = keys_with(file, other, keys);
+                runs.iter().any(|(_, key)| names_shard(*key))
+            })
+        };
         self.path_to_file
             .range((ip, String::new())..)
             .take_while(|(name, _)| name.0 == ip)
-            .filter(|(name, _)| here(name))
-            .any(|((_, other), file_id)| {
-                let keys = if *other == path { keys } else { Keys::Now };
-                claimed(other)
-                    || self
-                        .files
-                        .get(file_id)
-                        .is_some_and(|file| keys_with(file, other, keys).iter().any(names_shard))
+            .filter(|(name, _)| directory_of(&name.1) == directory)
+            .any(|(name, seen)| {
+                let Some(on_disk) = self.durable_paths.get(name) else {
+                    return false;
+                };
+                let mut claims = self.claims_of(ip, &name.1).into_iter();
+                claims.any(|by| !by.is_empty())
+                    || (is_seen(&name.1, seen) && is_synced(seen) && is_synced(on_disk))
             })
-            || self
-                .lost_entries
-                .iter()
-                // A lost directory is a store of its own.
-                .filter(|(_, entry)| entry.directory.is_none())
-                .any(|(name, entry)| here(name) && named(entry))
     }
 
     /// Whether the file at `path`, that the program sees there with `keys`,
@@ -3933,6 +3919,26 @@ mod tests {
         assert_eq!(lost(&sim), BTreeSet::new(), "the code took it away");
     }
 
+    /// A crash that keeps the names of a new store puts the store on the
+    /// disk, as a sync of the directory does: the strike ends there.
+    #[test]
+    fn a_strike_ends_when_a_crash_keeps_the_new_store() {
+        let (mut sim, book) = manifests_beside_stores();
+        write_in_new(&mut sim, &["new"], &[("new/reserve", Said::Nothing)]);
+        let landed = sim.corrupt_process_file_bytes_gated(ip(A), "new/reserve", 0..512);
+        assert!(landed.expect("the file is there"));
+        write_in_new(&mut sim, &[], &[("new/meta", Said::OtherRecord(1))]);
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]));
+        sim.set_storage_config(StorageConfiguration {
+            unsynced_dir_entry_loss_probability: 0.0,
+            ..StorageConfiguration::fast_local()
+        });
+        crash_judged(&mut sim);
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::new());
+    }
+
     /// A store that no sync covered ends no strike: the crash takes the
     /// store away, and the manifest is damaged as before. So the rule has no
     /// room for a second manifest.
@@ -3963,6 +3969,31 @@ mod tests {
             assert_eq!(book.lost("s"), lost, "renamed {renamed}, crashed");
             assert!(!damage_manifest(&sim, B), "renamed {renamed}");
         }
+    }
+
+    /// The only record of a store moves from one name to another, and no sync
+    /// covers either name. A crash can take both, so a struck manifest that
+    /// moves in there stays struck until the directory is synced.
+    #[test]
+    fn a_store_that_changes_its_only_name_ends_no_strike() {
+        let (mut sim, book) = manifests_beside_stores();
+        let landed = sim.corrupt_process_file_bytes_gated(ip(A), "e/manifest", 0..512);
+        assert!(landed.expect("the file is there"));
+        write_in_new(&mut sim, &["k"], &[("k/f", Said::OtherRecord(1))]);
+        sync_dirs(&mut sim, &[".", "k"]);
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            provider.delete("k/f").await.expect("delete");
+            write_files(&provider, &[("k/g", Said::OtherRecord(2))], false).await;
+            let moved = provider.rename("e/manifest", "k/manifest").await;
+            moved.expect("rename into a store");
+            provider.sync_dir("e").await.expect("sync dir");
+        });
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]));
+        sync_dirs(&mut sim, &["k"]);
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::new());
     }
 
     /// A fault hits a manifest that the code renamed into a store, and no
@@ -6301,6 +6332,16 @@ mod tests {
                 provider.create_dir_all(directory).await.expect("mkdir");
             }
             write_files(&provider, files, false).await;
+        });
+    }
+
+    /// The code of A syncs the directories `dirs`.
+    fn sync_dirs(sim: &mut SimWorld, dirs: &'static [&'static str]) {
+        let provider = sim.storage_provider(ip(A));
+        owned(sim, A, async move {
+            for directory in dirs {
+                provider.sync_dir(directory).await.expect("sync dir");
+            }
         });
     }
 
