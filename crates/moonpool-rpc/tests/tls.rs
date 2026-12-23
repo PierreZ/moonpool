@@ -523,11 +523,14 @@ async fn a_graceful_shutdown_closes_tls_sessions_in_order() {
     let server_tls = TlsServer::new(chain, key, clock(JUNE_2030)).expect("server");
     let (server, server_driver) = tls_server(server_tls, SecurityConfig::trusted_network()).await;
     let (service, mut stream) = server.register::<Echo>(AccessClass::Private).expect("reg");
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let holds = Arc::clone(&arrived);
     let holder = tokio::spawn(async move {
         // Hold every request: nothing drains.
         let mut held = Vec::new();
         while let Some(request) = stream.recv().await {
             held.push(request);
+            holds.notify_one();
         }
     });
     let tls = TlsClient::new([authority.root.clone()], clock(JUNE_2030)).expect("client");
@@ -537,7 +540,7 @@ async fn a_graceful_shutdown_closes_tls_sessions_in_order() {
         let client = client.clone();
         tokio::spawn(async move { call(&client, &service).await })
     };
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    arrived.notified().await;
     let report = server.shutdown(Duration::from_millis(100)).await;
     assert!(!report.drained);
     assert_eq!(report.replies_abandoned, 1);

@@ -186,7 +186,9 @@ async fn the_deadline_ends_remaining_work_honestly() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let queued = call(&client, &service);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    while server.stats().expect("running").requests_admitted < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let overflow = call(&client, &service)
         .await
         .expect("join")
@@ -258,7 +260,9 @@ async fn a_callers_shutdown_ends_its_calls_with_what_it_knows() {
     while received.load(Ordering::SeqCst) == 0 {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    while client.stats().expect("running").pending_calls < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let before = client.stats().expect("running");
     assert_eq!(before.retained_calls, 1);
     let report = client.shutdown(Duration::from_millis(100)).await;
@@ -516,13 +520,16 @@ async fn dropping_the_driver_overtakes_a_graceful_shutdown() {
         let client = service.bind(&server);
         tokio::spawn(async move { client.try_get_reply(&text("x")).await })
     };
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    while server.stats().expect("running").requests_admitted == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let shutdown = {
         let server = server.clone();
         tokio::spawn(async move { server.shutdown(Duration::from_hours(1)).await })
     };
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(server.is_shutting_down());
+    while !server.is_shutting_down() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let before = server.stats().expect("running");
     server_driver.abort();
     let _ = server_driver.await;
