@@ -1,9 +1,10 @@
 //! Binary target for the self-test of the fault engine (`shards`).
 //!
-//! Six nodes hold the copies of up to three shards, each copy in two files,
-//! with no storage library and no network: a program small enough to be sure
-//! that it is right. The shards move, their rules change, and a node goes on
-//! or crashes itself after a disk error. Rot aimed by the records, crashes
+//! Six nodes hold the copies of up to three shards, each copy in two or three
+//! files, with no storage library and no network: a program small enough to be
+//! sure that it is right. The shards move, grow and shrink, their rules change,
+//! some of them repair no damage, and a node goes on or crashes itself after a
+//! disk error. Rot aimed by the records, crashes
 //! and wipes, storage faults, power loss, slow or frozen nodes and clocks
 //! that disagree run for 30 seconds. A red seed is a fault of the fault
 //! engine or of the simulated disk.
@@ -18,13 +19,21 @@ use moonpool_sim::{
 use moonpool_sim_examples::shards::{CHAOS, NODES, ShardNode, ShardStrike, ShardWorkload};
 
 /// What the run must reach.
-const MUST_REACH: [&str; 13] = [
+const MUST_REACH: [&str; 21] = [
     "shards: a node found a damaged record",
     "shards: a member lost its copy and writes it again",
     "shards: a new copy is damaged before it joins",
+    "shards: a node refuses a copy that it cannot repair",
+    "shards: a node reads around a damaged slot",
+    "shards: a node found a damaged label",
     "shards: a node lives on after a disk error",
     "shards: a record at the limit of its rule",
     "shards: a move ends",
+    "shards: a set grows",
+    "shards: a move is called off while its spare writes",
+    "shards: a new machine joins on its own read",
+    "shards: a set shrinks",
+    "shards: a node cuts a tail with no sync",
     "shards: a rule asks for more copies",
     "shards: a node crashes itself after a disk error",
     "fault engine: scripted damage is refused",

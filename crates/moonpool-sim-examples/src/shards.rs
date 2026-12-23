@@ -1,21 +1,21 @@
 //! A program that is right by construction, on the surface of `shard!` and
 //! `record!`: a self-test of the fault engine.
 //!
-//! Six [`ShardNode`]s hold the copies of a few shards. A node keeps its copy
-//! of a shard in two files of a directory: `RECORDS` records, each at two
-//! locations (a slot of the index and a slot of the data), declared with
+//! Six [`ShardNode`]s hold the copies of a few shards. A node keeps the
+//! records of its copy in two files of a directory: `RECORDS` records, each at
+//! two locations (a slot of the index and a slot of the data), declared with
 //! `record!` before the writes. The workload writes new versions of the
 //! records into a shared truth in memory, and each node brings its files up
-//! to it. A node reads every record on each turn of its loop and writes
-//! again each one that does not read. There is no network and no storage
-//! library, so the program stays small enough to be sure that it is right: a
+//! to it. In most shards, a node reads every record on each turn of its loop
+//! and writes again each one that does not read. There is no network and no
+//! storage library, so the program stays small enough to be sure that it is right: a
 //! run where the fault engine says that a shard went below its rule shows a
 //! fault of the engine, or of the simulated disk.
 //!
 //! A node lists itself in a shard once its whole copy is durable and
 //! undamaged, and takes itself out when it finds that a wipe took its files.
 //! A [`ShardStrike`] rots bytes of the records that the nodes declared, and
-//! lets the engine refuse it.
+//! of the labels, and lets the engine refuse it.
 //!
 //! Each seed draws a subset of this (`Plan`):
 //!
@@ -24,16 +24,36 @@
 //! - **Moves.** A spare writes a whole copy before any declaration names it.
 //!   Then the shard moves (`sets = [old, new]`, with an `epoch`), and later
 //!   the move ends. The node that left deletes its store, and may build it
-//!   again for a later move.
+//!   again for a later move. A move can also only add a node, or only take one
+//!   out, or be called off while the spare writes. Then a crash cuts the
+//!   copy, and the node deletes what is left.
+//! - **A machine that no declaration named** joins on its own read alone. The
+//!   engine holds the whole of such a machine, so what the node read is there.
 //! - **A rule that changes** to fewer copies or to more.
+//! - **Odd writes.** Records that share a sector, so a write is shorter than
+//!   one, and a tail past the last record that is cut off with no sync.
+//! - **A label.** Each copy has a third file, which holds no record and which
+//!   the node claims for the shard (`record::claim`) before the first record.
+//!   Damage there costs the whole copy.
+//! - **A store that repairs nothing** (`repairs = false`). The node reads the
+//!   records of such a shard only when it opens the copy, and one sound slot
+//!   of the two is enough for a record: that is what `repairs = false` tells
+//!   the engine. It refuses a copy with a record that has no sound slot, or
+//!   with a sector that does not read where no record is, because nobody
+//!   knows what that sector held. It then deletes the copy and writes a new
+//!   one. While the copy is open, it only writes new versions. It opens each
+//!   copy again from time to time, as a program that restarts its store. It
+//!   reads around a label with wrong bytes.
 //! - **The answer to a disk error**: the node goes on, crashes itself at
 //!   once, or goes on and maybe crashes itself later.
 //!
 //! Most faults land while nothing else happens. So the [`ShardStrike`] also
 //! kills a node at the moment that the program acts, between the decision of
 //! the kill and its landing: the operator asks for every copy, a move ends,
-//! or a client writes. And a node that meets a disk error may ask for more
-//! copies, and writes without a sync before it crashes itself.
+//! or a client writes. In that last case it kills a second node in the same
+//! tick, so that the engine reads the disks before the first kill lands. And a
+//! node that meets a disk error may ask for more copies, and writes without a
+//! sync before it crashes itself.
 //!
 //! What the run checks:
 //!
@@ -87,9 +107,13 @@ pub const NODES: usize = 6;
 /// The records of a shard.
 const RECORDS: u64 = 16;
 
-/// The bytes of one record in the index, and in the data: whole sectors.
-const INDEX_SLOT: usize = 512;
-const DATA_SLOT: usize = 1536;
+/// The bytes of one record in the index, and in the data. Whole sectors in
+/// half of the seeds. In the others, records share sectors, so a torn write
+/// of one record can damage the durable bytes of its neighbours.
+const SLOTS: [[usize; 2]; 4] = [[512, 1536], [512, 1536], [200, 1536], [200, 700]];
+
+/// The bytes of a label.
+const LABEL: usize = 512;
 
 /// How long the faults run: the builder's `chaos_duration`.
 pub const CHAOS: Duration = Duration::from_secs(30);
@@ -150,6 +174,20 @@ struct Plan {
     moves: bool,
     rules: bool,
     on_error: OnError,
+    files: Files,
+}
+
+/// What the files of a copy look like in this seed.
+#[derive(Clone, Copy)]
+struct Files {
+    /// The bytes of a record in the index, and in the data.
+    slots: [usize; 2],
+    /// A node also writes past the last record, and cuts that tail off again
+    /// with no sync.
+    tails: bool,
+    /// Each copy has a third file, the label, with no record in it: the node
+    /// claims it for the shard.
+    labels: bool,
 }
 
 /// What the nodes and the workload share across reboots.
@@ -166,6 +204,9 @@ struct ShardState {
     /// Its name, and the directory of its copies.
     name: &'static str,
     keep: Keep,
+    /// The nodes repair damage in an open copy. When they do not, a copy with
+    /// one damaged record is a lost copy.
+    repairs: bool,
     /// The epoch of its declarations: it grows with each change of the sets
     /// or of the rule.
     epoch: u64,
@@ -174,8 +215,11 @@ struct ShardState {
     /// The nodes that hold it once the open move ends.
     next: Option<BTreeSet<String>>,
     /// A move that waits for the copy of its spare: the spare, and the node
-    /// that leaves.
-    planned: Option<(String, String)>,
+    /// that leaves, if one does.
+    planned: Option<(String, Option<String>)>,
+    /// The spare of the planned move made the files of its copy, and writes
+    /// the records.
+    building: bool,
     /// The nodes with a whole copy.
     whole: BTreeSet<String>,
     /// The last version of each record that the workload wrote.
@@ -183,17 +227,22 @@ struct ShardState {
     /// For each node that runs, the records that it could not read and did
     /// not write again yet.
     bad: BTreeMap<String, BTreeSet<u64>>,
+    /// The nodes that could not read the label of their copy and did not write
+    /// it again yet. The file holds no record, so the damage costs the whole
+    /// copy.
+    no_label: BTreeSet<String>,
     /// For each node, the version that it read of each record on its last
     /// turn. The workload clears it before the last look, so that only a turn
     /// after the faults counts.
     read: BTreeMap<String, BTreeMap<u64, u64>>,
     /// A record was unreadable on as many members as the rule allows.
     at_limit: bool,
-    /// The rules that the shard had while damage that is still there may
-    /// have landed, and the nodes that did not read their whole copy sound
-    /// since the last change of the rule. A stricter rule cannot take back
-    /// what the one before it allowed.
+    /// The rules that damage which is still there may have landed under, and
+    /// the most copies that a set could lose just before it shrank: a stricter
+    /// rule or a smaller set cannot take back what was allowed before it. Both
+    /// hold until each of the nodes in `unsure` read its whole copy sound.
     earlier: Vec<Keep>,
+    before_shrink: usize,
     unsure: BTreeSet<String>,
     /// The nodes that crashed themselves after the program made their copy
     /// needed more, until they read their whole copy sound. A disk error is
@@ -205,6 +254,8 @@ struct ShardState {
     /// then may have been judged at any of these moments. `usize::MAX` once no
     /// set held the node.
     room: BTreeMap<String, usize>,
+    /// The nodes that some declaration of the shard named so far.
+    named: BTreeSet<String>,
 }
 
 /// How many of `of` members the rule lets a shard lose. The rule, written
@@ -232,7 +283,9 @@ impl Cluster {
         let mut place = |name, keep, count: usize| {
             let first = random.random_range(0..nodes.len());
             let placed = nodes.iter().cycle().skip(first).take(count);
-            shards.push(ShardState::new(name, keep, placed.cloned().collect()));
+            let mut shard = ShardState::new(name, keep, placed.cloned().collect());
+            shard.repairs = random.random_bool(0.7);
+            shards.push(shard);
         };
         place("main", Keep::Majority, random.random_range(3..NODES + 1));
         if random.random_bool(0.5) {
@@ -250,6 +303,11 @@ impl Cluster {
                     0 => OnError::LiveOn,
                     1 => OnError::Crash,
                     _ => OnError::CrashLater,
+                },
+                files: Files {
+                    slots: SLOTS[random.random_range(0..SLOTS.len())],
+                    tails: random.random_bool(0.5),
+                    labels: random.random_bool(0.5),
                 },
             },
             shards: Arc::new(Mutex::new(shards)),
@@ -313,19 +371,24 @@ impl ShardState {
         Self {
             name,
             keep,
+            repairs: true,
             epoch: 0,
             placed,
             next: None,
             planned: None,
+            building: false,
             whole: BTreeSet::new(),
             truth: BTreeMap::new(),
             bad: BTreeMap::new(),
+            no_label: BTreeSet::new(),
             read: BTreeMap::new(),
             at_limit: false,
             earlier: Vec::new(),
+            before_shrink: 0,
             unsure: BTreeSet::new(),
             own: BTreeSet::new(),
             room: BTreeMap::new(),
+            named: BTreeSet::new(),
         }
     }
 
@@ -336,11 +399,6 @@ impl ShardState {
             .chain(&self.next)
             .map(|set| set & &self.whole)
             .collect()
-    }
-
-    /// Whether a set of the shard holds `node`.
-    fn lists(&self, node: &str) -> bool {
-        self.sets().iter().any(|set| set.contains(node))
     }
 
     /// `me` boots, or ends a clean turn: no disk error is open.
@@ -363,7 +421,14 @@ impl ShardState {
         for (me, most) in &mut self.room {
             *most = room_beside(me, self.keep, &sets).max(*most);
         }
-        shard!(self.name, keep = self.keep, sets = sets, epoch = self.epoch);
+        self.named.extend(sets.iter().flatten().cloned());
+        shard!(
+            self.name,
+            keep = self.keep,
+            sets = sets,
+            repairs = self.repairs,
+            epoch = self.epoch
+        );
     }
 
     /// Whether `me` holds a copy of the shard, or writes one for a move.
@@ -383,7 +448,11 @@ impl ShardState {
         self.whole.insert(me.to_string());
         if let Some((spare, leaver)) = self.planned.take_if(|(spare, _)| spare == me) {
             let mut next = self.placed.clone();
-            next.remove(&leaver);
+            if let Some(leaver) = leaver {
+                next.remove(&leaver);
+            } else {
+                assert_reachable!("shards: a set grows");
+            }
             next.insert(spare);
             self.next = Some(next);
             self.epoch += 1;
@@ -392,9 +461,17 @@ impl ShardState {
         self.declare();
     }
 
-    /// `me` lost its copy: take it out.
+    /// Nothing is known of the damage of `me` any more: its boot ended, or its
+    /// copy is gone.
+    fn forgets(&mut self, me: &str) {
+        self.bad.remove(me);
+        self.no_label.remove(me);
+    }
+
+    /// `me` lost its copy: take it out. What it could not read went with it.
     fn leaves(&mut self, me: &str) {
         self.whole.remove(me);
+        self.forgets(me);
         self.judge();
         self.declare();
     }
@@ -411,13 +488,53 @@ impl ShardState {
         }
     }
 
+    /// How many copies a set of `of` members may lose, under the rule or an
+    /// earlier one.
+    fn allowed(&self, of: usize) -> usize {
+        let earlier = self.earlier.iter().map(|keep| may_lose(*keep, of));
+        earlier.fold(may_lose(self.keep, of), usize::max)
+    }
+
+    /// The rule or the size of a set changes now: what was allowed until here
+    /// stays allowed until each node reads its copy sound.
+    fn all_unsure(&mut self) {
+        self.unsure = &self.placed | self.next.as_ref().unwrap_or(&self.placed);
+    }
+
     /// The rule becomes `keep`.
     fn change_rule(&mut self, keep: Keep) {
         self.earlier.push(self.keep);
+        self.all_unsure();
         self.keep = keep;
-        self.unsure = &self.placed | self.next.as_ref().unwrap_or(&self.placed);
         self.epoch += 1;
         self.declare();
+    }
+
+    /// A move to one node fewer starts. No new copy is needed, so nothing
+    /// waits.
+    fn shrink(&mut self, leaver: &str) {
+        assert_reachable!("shards: a set shrinks");
+        for set in self.sets() {
+            self.before_shrink = self.before_shrink.max(self.allowed(set.len()));
+        }
+        self.all_unsure();
+        let mut next = self.placed.clone();
+        next.remove(leaver);
+        self.next = Some(next);
+        self.epoch += 1;
+        self.judge();
+        self.declare();
+    }
+
+    /// Whether the shard can live on one node fewer: a majority stays one of
+    /// three at least, a number of copies keeps a node to spare, and a shard
+    /// that needs every copy keeps one node.
+    fn can_shrink(&self) -> bool {
+        match self.keep {
+            Keep::Majority => self.placed.len() > 3,
+            Keep::AtLeast(copies) => self.placed.len() > copies + 1,
+            _ => self.placed.len() > 1,
+        }
     }
 
     /// The operator sees a node in trouble and asks for more copies: the
@@ -439,18 +556,18 @@ impl ShardState {
         self.unsure.retain(|node| self.whole.contains(node));
         if self.unsure.is_empty() {
             self.earlier.clear();
+            self.before_shrink = 0;
         }
         for set in self.sets() {
-            let limit = std::iter::once(&self.keep)
-                .chain(&self.earlier)
-                .map(|keep| may_lose(*keep, set.len()))
-                .max()
-                .unwrap_or_default();
+            let limit = self.allowed(set.len()).max(self.before_shrink);
             for id in 0..RECORDS {
                 let on = set
                     .iter()
                     .filter(|node| !self.own.contains(*node))
-                    .filter(|node| self.bad.get(*node).is_some_and(|bad| bad.contains(&id)))
+                    .filter(|node| {
+                        self.no_label.contains(*node)
+                            || self.bad.get(*node).is_some_and(|bad| bad.contains(&id))
+                    })
                     .count();
                 assert_always!(
                     on <= limit,
@@ -463,9 +580,20 @@ impl ShardState {
     }
 
     /// Node `me` read its files, in a turn that started at epoch `started`:
-    /// `bad` are the records that do not read.
-    fn found(&mut self, me: &str, started: u64, bad: BTreeSet<u64>) {
-        if bad.is_empty() {
+    /// `bad` are the records that do not read, and `labelled` says whether the
+    /// label does. A store that repairs nothing reads around its label.
+    fn found(&mut self, me: &str, started: u64, mut bad: BTreeSet<u64>, labelled: bool) {
+        if !self.repairs && !bad.is_empty() {
+            // The node refuses the copy, so each of its records is lost.
+            bad = (0..RECORDS).collect();
+        }
+        let labelled = labelled || !self.repairs;
+        if labelled {
+            self.no_label.remove(me);
+        } else {
+            self.no_label.insert(me.to_string());
+        }
+        if bad.is_empty() && labelled {
             self.own.remove(me);
             if started == self.epoch {
                 self.unsure.remove(me);
@@ -517,18 +645,24 @@ impl Drop for Forget {
     fn drop(&mut self) {
         self.cluster.all(|shards| {
             for shard in shards {
-                shard.bad.remove(&self.me);
+                shard.forgets(&self.me);
             }
         });
     }
 }
 
-/// The two open files of a node's copy of a shard.
+/// The open files of a node's copy of a shard.
 struct Store<F> {
     shard: usize,
     name: &'static str,
+    /// The bytes of a record in each file.
+    slots: [usize; 2],
     index: F,
     data: F,
+    /// The label, in a seed where a copy has one.
+    label: Option<F>,
+    /// The label must be written again.
+    owes_label: bool,
     /// The records that a write or a sync failed on, or that no sync covered
     /// yet: the disk may not hold what a read shows, so only a new write and
     /// a sync that succeeds make them durable.
@@ -536,11 +670,30 @@ struct Store<F> {
     /// A read of this boot failed: a disk error is open, as after a write or
     /// a sync that failed.
     failed: bool,
+    /// For a store that repairs nothing: the version of each record that the
+    /// node read when it opened the copy, or wrote since.
+    known: BTreeMap<u64, u64>,
+    /// For a store that repairs nothing: the turns until the node opens the
+    /// copy again.
+    turns: u32,
 }
 
-/// The two files of the copies of the shard `name`.
+/// The two files with the records of a copy of the shard `name`.
 fn paths(name: &str) -> [String; 2] {
     [format!("{name}/index"), format!("{name}/data")]
+}
+
+/// The file that says whose copy its directory holds, before the first record
+/// is there.
+fn label_path(name: &str) -> String {
+    format!("{name}/label")
+}
+
+/// The bytes of a label.
+fn label_of(name: &str) -> Vec<u8> {
+    let mut bytes = name.as_bytes().to_vec();
+    bytes.resize(LABEL, b'.');
+    bytes
 }
 
 /// Read a slot whole. A file that ends too early is `UnexpectedEof`.
@@ -575,6 +728,27 @@ async fn write_slot<F: StorageFile>(file: &F, id: u64, bytes: &[u8]) -> io::Resu
 }
 
 impl<F: StorageFile> Store<F> {
+    fn new(
+        (shard, name): (usize, &'static str),
+        slots: [usize; 2],
+        [index, data]: [F; 2],
+        label: Option<F>,
+    ) -> Self {
+        Self {
+            shard,
+            name,
+            slots,
+            index,
+            data,
+            label,
+            owes_label: false,
+            unsynced: BTreeSet::new(),
+            failed: false,
+            known: BTreeMap::new(),
+            turns: 0,
+        }
+    }
+
     /// The bytes of a slot, if it reads. A file that ends too early lost
     /// bytes, and that is no disk error.
     fn sound(&mut self, slot: io::Result<Vec<u8>>) -> Option<Vec<u8>> {
@@ -588,32 +762,140 @@ impl<F: StorageFile> Store<F> {
     /// boot that ended between the two leaves two sound slots: the record is
     /// then at the older version, and the turn writes it again.
     async fn read(&mut self, id: u64) -> Option<u64> {
-        let index = read_slot(&self.index, id, INDEX_SLOT).await;
+        let [index_slot, data_slot] = self.slots;
+        let index = read_slot(&self.index, id, index_slot).await;
         let index = self.sound(index)?;
-        let data = read_slot(&self.data, id, DATA_SLOT).await;
+        let data = read_slot(&self.data, id, data_slot).await;
         let data = self.sound(data)?;
         Some(version_in(id, &index)?.min(version_in(id, &data)?))
+    }
+
+    /// The version of the record `id` in a store that repairs nothing: one
+    /// sound slot is enough. When the two differ, the older one: the node
+    /// then writes the record again.
+    async fn read_either(&mut self, id: u64) -> Option<u64> {
+        let [index_slot, data_slot] = self.slots;
+        let index = read_slot(&self.index, id, index_slot).await;
+        let index = self.sound(index).and_then(|slot| version_in(id, &slot));
+        let data = read_slot(&self.data, id, data_slot).await;
+        let data = self.sound(data).and_then(|slot| version_in(id, &slot));
+        if index.is_some() != data.is_some() {
+            assert_reachable!("shards: a node reads around a damaged slot");
+        }
+        index.into_iter().chain(data).min()
     }
 
     /// Write version `version` of the record `id` at both of its locations.
     async fn write(&mut self, id: u64, version: u64) -> io::Result<()> {
         self.unsynced.insert(id);
-        let (index, data) = (offset(id, INDEX_SLOT), offset(id, DATA_SLOT));
+        self.known.insert(id, version);
+        let [index_slot, data_slot] = self.slots;
+        let (index, data) = (offset(id, index_slot), offset(id, data_slot));
         let [index_path, data_path] = paths(self.name);
         record!(
             self.name,
             id,
             [
-                (index_path, index..index + INDEX_SLOT as u64),
-                (data_path, data..data + DATA_SLOT as u64)
+                (index_path, index..index + index_slot as u64),
+                (data_path, data..data + data_slot as u64)
             ]
         );
-        write_slot(&self.index, id, &slot_of(id, version, INDEX_SLOT)).await?;
-        write_slot(&self.data, id, &slot_of(id, version, DATA_SLOT)).await
+        write_slot(&self.index, id, &slot_of(id, version, index_slot)).await?;
+        write_slot(&self.data, id, &slot_of(id, version, data_slot)).await
+    }
+
+    /// Write `len` bytes past the last record of the data, and cut them off
+    /// again with no sync: a crash may bring the length back, or cut the write.
+    async fn tail(&mut self, len: usize) -> io::Result<()> {
+        let end = offset(RECORDS, self.slots[1]);
+        let wrote = self.data.write_at(end, &vec![0xA5; len]).await;
+        self.data.set_len(end).await?;
+        assert_reachable!("shards: a node cuts a tail with no sync");
+        wrote.map(|_| ())
+    }
+
+    /// Whether every byte that no record names reads, right or wrong: the
+    /// label, and what a crash brought back behind the last record. A sector
+    /// that does not read can hold anything.
+    async fn reads_the_rest(&mut self) -> bool {
+        let [index_slot, data_slot] = self.slots;
+        let mut parts = vec![
+            (&self.index, offset(RECORDS, index_slot)),
+            (&self.data, offset(RECORDS, data_slot)),
+        ];
+        parts.extend(self.label.iter().map(|label| (label, 0)));
+        let mut reads = true;
+        for (file, mut at) in parts {
+            let mut bytes = [0; LABEL];
+            loop {
+                match file.read_at(at, &mut bytes).await {
+                    Ok(0) => break,
+                    Ok(n) => at += n as u64,
+                    Err(_) => {
+                        reads = false;
+                        break;
+                    }
+                }
+            }
+        }
+        self.failed |= !reads;
+        reads
+    }
+
+    /// Whether the label is there, if the copy has one.
+    async fn reads_label(&mut self) -> bool {
+        let Some(label) = &self.label else {
+            return true;
+        };
+        let bytes = read_slot(label, 0, LABEL).await;
+        let reads = self.sound(bytes) == Some(label_of(self.name));
+        if !reads {
+            assert_reachable!("shards: a node found a damaged label");
+        }
+        reads
+    }
+
+    /// Write the label again.
+    async fn write_label(&mut self) -> io::Result<()> {
+        self.owes_label = true;
+        match &self.label {
+            Some(label) => write_slot(label, 0, &label_of(self.name)).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Read every record: the versions, and the records that do not read. In a
+    /// store that `repairs` damage, a record needs both of its slots.
+    async fn read_all(&mut self, repairs: bool) -> (BTreeMap<u64, u64>, BTreeSet<u64>) {
+        let mut held = BTreeMap::new();
+        let mut bad = BTreeSet::new();
+        for id in 0..RECORDS {
+            let version = if repairs {
+                self.read(id).await
+            } else {
+                self.read_either(id).await
+            };
+            if let Some(version) = version {
+                held.insert(id, version);
+            } else {
+                assert_reachable!("shards: a node found a damaged record");
+                bad.insert(id);
+            }
+        }
+        (held, bad)
+    }
+
+    /// Whether a write waits for a sync.
+    fn owes(&self) -> bool {
+        self.owes_label || !self.unsynced.is_empty()
     }
 
     /// Make every write durable.
     async fn sync(&mut self) -> io::Result<()> {
+        if let Some(label) = &self.label {
+            label.sync_all().await?;
+        }
+        self.owes_label = false;
         self.index.sync_all().await?;
         self.data.sync_all().await?;
         self.unsynced.clear();
@@ -627,29 +909,44 @@ impl<F: StorageFile> Store<F> {
 /// first.
 async fn open<P: StorageProvider>(
     provider: &P,
+    cluster: &Cluster,
     (shard, name): (usize, &'static str),
 ) -> io::Result<Option<Store<P::File>>> {
     let [index, data] = paths(name);
-    if !(provider.exists(&index).await? && provider.exists(&data).await?) {
-        return Ok(None);
+    let label = cluster.plan.files.labels.then(|| label_path(name));
+    for path in [&index, &data].into_iter().chain(&label) {
+        if !provider.exists(path).await? {
+            return Ok(None);
+        }
     }
-    let store = Store {
-        shard,
-        name,
-        index: provider.open(&index, OpenOptions::read_write()).await?,
-        data: provider.open(&data, OpenOptions::read_write()).await?,
-        unsynced: BTreeSet::new(),
-        failed: false,
+    let label = match label {
+        Some(path) => Some(provider.open(&path, OpenOptions::read_write()).await?),
+        None => None,
     };
+    let index = provider.open(&index, OpenOptions::read_write()).await?;
+    let data = provider.open(&data, OpenOptions::read_write()).await?;
+    let store = Store::new(
+        (shard, name),
+        cluster.plan.files.slots,
+        [index, data],
+        label,
+    );
     store.index.drop_cache().await?;
     store.data.drop_cache().await?;
+    if let Some(label) = &store.label {
+        label.drop_cache().await?;
+    }
     Ok(Some(store))
 }
 
 /// Delete the store of the shard `name`, if the disk holds any of it.
 async fn delete<P: StorageProvider>(provider: &P, name: &str) -> io::Result<()> {
+    // Said before the first delete, since a crash may leave one file, and also
+    // with no file to delete: a crash may have taken the names of a store that
+    // no record and no label said the owner of.
+    record::give_up(name);
     let mut held = Vec::new();
-    for path in paths(name) {
+    for path in paths(name).into_iter().chain([label_path(name)]) {
         if provider.exists(&path).await? {
             held.push(path);
         }
@@ -657,8 +954,6 @@ async fn delete<P: StorageProvider>(provider: &P, name: &str) -> io::Result<()> 
     if held.is_empty() {
         return Ok(());
     }
-    // Said before the first delete: a crash may leave one file.
-    record::give_up(name);
     for path in held {
         provider.delete(&path).await?;
     }
@@ -670,21 +965,38 @@ async fn delete<P: StorageProvider>(provider: &P, name: &str) -> io::Result<()> 
 async fn build<P: StorageProvider>(
     provider: &P,
     cluster: &Cluster,
+    me: &str,
     (shard, name): (usize, &'static str),
 ) -> io::Result<Store<P::File>> {
-    provider.create_dir_all(name).await?;
+    cluster.with(shard, |state| state.forgets(me));
     delete(provider, name).await?;
+    provider.create_dir_all(name).await?;
     let new = || OpenOptions::create_write().read(true);
     let [index, data] = paths(name);
-    let mut store = Store {
-        shard,
-        name,
-        index: provider.open(&index, new()).await?,
-        data: provider.open(&data, new()).await?,
-        unsynced: BTreeSet::new(),
-        failed: false,
+    let label = if cluster.plan.files.labels {
+        let path = label_path(name);
+        let label = provider.open(&path, new()).await?;
+        record::claim(name, &path);
+        write_slot(&label, 0, &label_of(name)).await?;
+        label.sync_all().await?;
+        provider.sync_dir(name).await?;
+        provider.sync_dir(".").await?;
+        Some(label)
+    } else {
+        None
     };
-    let truth = cluster.with(shard, |state| state.truth.clone());
+    let index = provider.open(&index, new()).await?;
+    let data = provider.open(&data, new()).await?;
+    let mut store = Store::new(
+        (shard, name),
+        cluster.plan.files.slots,
+        [index, data],
+        label,
+    );
+    let truth = cluster.with(shard, |state| {
+        state.building |= state.planned.as_ref().is_some_and(|(spare, _)| spare == me);
+        state.truth.clone()
+    });
     for id in 0..RECORDS {
         store
             .write(id, truth.get(&id).copied().unwrap_or(0))
@@ -698,24 +1010,26 @@ async fn build<P: StorageProvider>(
 
 /// One turn of a node with a whole copy: read every record, then write again
 /// what does not read, what is behind the truth, and what a failed sync may
-/// have lost.
-async fn turn<F: StorageFile>(store: &mut Store<F>, cluster: &Cluster, me: &str) -> io::Result<()> {
+/// have lost. A store that repairs nothing goes by what it knows instead of a
+/// read. Whether every record was there already.
+async fn turn<F: StorageFile>(
+    store: &mut Store<F>,
+    cluster: &Cluster,
+    me: &str,
+) -> io::Result<bool> {
     let shard = store.shard;
-    let started = cluster.with(shard, |state| state.epoch);
-    let mut held = BTreeMap::new();
-    let mut bad = BTreeSet::new();
-    for id in 0..RECORDS {
-        if let Some(version) = store.read(id).await {
-            held.insert(id, version);
-        } else {
-            assert_reachable!("shards: a node found a damaged record");
-            bad.insert(id);
-        }
-    }
-    let truth = cluster.with(shard, |state| {
-        state.found(me, started, bad);
-        state.truth.clone()
-    });
+    let (started, repairs) = cluster.with(shard, |state| (state.epoch, state.repairs));
+    let mut whole = true;
+    let held = if repairs {
+        let (held, bad) = store.read_all(true).await;
+        let labelled = store.reads_label().await;
+        store.owes_label |= !labelled;
+        cluster.with(shard, |state| state.found(me, started, bad, labelled));
+        held
+    } else {
+        store.known.clone()
+    };
+    let truth = cluster.with(shard, |state| state.truth.clone());
     for id in 0..RECORDS {
         let want = truth.get(&id).copied().unwrap_or(0);
         assert_always!(
@@ -724,15 +1038,53 @@ async fn turn<F: StorageFile>(store: &mut Store<F>, cluster: &Cluster, me: &str)
             { "shard" => store.name, "record" => id }
         );
         if held.get(&id) != Some(&want) || store.unsynced.contains(&id) {
+            whole = false;
             cluster.with(shard, |state| state.rewrites(me, id));
             store.write(id, want).await?;
         }
     }
-    if !store.unsynced.is_empty() {
+    if store.owes_label {
+        whole = false;
+        cluster.with(shard, |state| state.no_label.remove(me));
+        store.write_label().await?;
+    }
+    if store.owes() {
         store.sync().await?;
     }
-    cluster.with(shard, |state| state.read.insert(me.to_string(), held));
-    Ok(())
+    if repairs {
+        cluster.with(shard, |state| state.read.insert(me.to_string(), held));
+    }
+    Ok(whole)
+}
+
+/// A node opens a copy of a shard whose nodes repair nothing: read every
+/// record once. Whether the copy is good; the node refuses it otherwise.
+async fn load<F: StorageFile>(
+    store: &mut Store<F>,
+    cluster: &Cluster,
+    me: &str,
+    random: &impl RandomProvider,
+) -> bool {
+    let shard = store.shard;
+    let started = cluster.with(shard, |state| state.epoch);
+    let (held, mut bad) = store.read_all(false).await;
+    if !store.reads_the_rest().await {
+        // About one seed in a thousand gets here, so no run must reach it.
+        assert_reachable!("shards: a node refuses a copy with a sector that does not read");
+        bad = (0..RECORDS).collect();
+    }
+    // The label holds no record: the node reads around wrong bytes there, and
+    // writes it again.
+    let labelled = store.reads_label().await;
+    store.owes_label |= !labelled;
+    let good = bad.is_empty();
+    cluster.with(shard, |state| {
+        state.found(me, started, bad, labelled);
+        state.read.insert(me.to_string(), held.clone());
+    });
+    store.known = held;
+    store.turns = random.random_range(1..40);
+    good
 }
 
 /// The first look of a boot at the shard `at`, or the first after a move
@@ -742,17 +1094,40 @@ async fn settle(
     cluster: &Cluster,
     me: &str,
     at: (usize, &'static str),
+    random: &impl RandomProvider,
 ) -> io::Result<Store<SimFile>> {
-    let member = cluster.with(at.0, |state| state.whole.contains(me));
+    let (member, repairs) = cluster.with(at.0, |state| (state.whole.contains(me), state.repairs));
+    // A disk error stays open when the store that met it is replaced.
+    let mut failed = false;
     if member {
-        if let Some(store) = open(provider, at).await? {
-            return Ok(store);
+        if let Some(mut store) = open(provider, cluster, at).await? {
+            if repairs || load(&mut store, cluster, me, random).await {
+                return Ok(store);
+            }
+            failed = store.failed;
+            assert_reachable!("shards: a node refuses a copy that it cannot repair");
         }
         assert_reachable!("shards: a member lost its copy and writes it again");
         cluster.with(at.0, |state| state.leaves(me));
     }
     // The first boot, a build that a crash cut short, a wipe, or a spare.
-    let mut store = build(provider, cluster, at).await?;
+    let mut store = build(provider, cluster, me, at).await?;
+    if cluster.all(|shards| shards.iter().all(|shard| !shard.named.contains(me))) {
+        // No declaration named this machine yet, so the engine must keep the
+        // whole of it: a copy that the node read whole is whole when it joins.
+        if repairs {
+            while !turn(&mut store, cluster, me).await? {}
+        } else {
+            while !load(&mut store, cluster, me, random).await {
+                failed |= store.failed;
+                store = build(provider, cluster, me, at).await?;
+            }
+        }
+        store.failed |= failed;
+        assert_reachable!("shards: a new machine joins on its own read");
+        cluster.with(at.0, |state| state.joins(me));
+        return Ok(store);
+    }
     // A fault on a node that is not a member costs the shard nothing, so
     // the engine admits any. The copy joins only once it is whole: the
     // same instant shows no damage on its disk and lists it.
@@ -760,9 +1135,14 @@ async fn settle(
         damage.costs_copy_of(at.1) || damage.damaged.iter().any(|(shard, _)| shard == at.1)
     }) {
         assert_reachable!("shards: a new copy is damaged before it joins");
-        turn(&mut store, cluster, me).await?;
-        store.sync().await?;
+        if repairs {
+            turn(&mut store, cluster, me).await?;
+            store.sync().await?;
+        } else {
+            store = build(provider, cluster, me, at).await?;
+        }
     }
+    store.failed |= failed;
     cluster.with(at.0, |state| state.joins(me));
     Ok(store)
 }
@@ -781,11 +1161,12 @@ async fn work(
     cluster: &Cluster,
     me: &str,
     (at, stores): ((usize, &'static str), &mut Stores),
+    random: &impl RandomProvider,
 ) -> io::Result<()> {
     if !cluster.with(at.0, |state| state.wants(me)) {
         if !matches!(stores.get(&at.0), Some(None)) {
             stores.remove(&at.0);
-            cluster.with(at.0, |state| state.bad.remove(me));
+            cluster.with(at.0, |state| state.forgets(me));
             delete(provider, at.1).await?;
             stores.insert(at.0, None);
         }
@@ -794,8 +1175,21 @@ async fn work(
     // A move may have ended, and a new one chosen this node, since its last
     // turn: a store that is open and not listed is one that it left.
     let listed = cluster.with(at.0, |state| state.whole.contains(me));
+    let mut failed = false;
+    if let Some(Some(store)) = stores.get_mut(&at.0) {
+        // Every write must be durable before the node opens the copy again.
+        // The workload asks for it when it wants a last look.
+        let (repairs, asked) =
+            cluster.with(at.0, |state| (state.repairs, !state.read.contains_key(me)));
+        store.turns = store.turns.saturating_sub(1);
+        if !repairs && !store.owes() && (asked || store.turns == 0) {
+            failed = store.failed;
+            stores.remove(&at.0);
+        }
+    }
     if !(listed && matches!(stores.get(&at.0), Some(Some(_)))) {
-        let store = settle(provider, cluster, me, at).await?;
+        let mut store = settle(provider, cluster, me, at, random).await?;
+        store.failed |= failed;
         stores.insert(at.0, Some(store));
     }
     if let Some(Some(store)) = stores.get_mut(&at.0) {
@@ -843,6 +1237,10 @@ async fn arrive(ctx: &SimContext, cluster: &Cluster, me: &str, boot: &mut Boot) 
         if let Some(version) = version {
             // A write that failed is not synced: the next turn writes it.
             boot.failed |= store.write(id, version).await.is_err();
+            if cluster.plan.files.tails && ctx.random().random_bool(0.3) {
+                let len = ctx.random().random_range(1..2000);
+                boot.failed |= store.tail(len).await.is_err();
+            }
         }
     }
 }
@@ -857,10 +1255,14 @@ async fn live(ctx: &SimContext, cluster: &Cluster, me: &str) {
     let mut crash_in = None;
     loop {
         for at in cluster.names().into_iter().enumerate() {
-            if work(ctx.storage(), cluster, me, (at, &mut boot.stores))
-                .await
-                .is_ok()
-            {
+            let work = work(
+                ctx.storage(),
+                cluster,
+                me,
+                (at, &mut boot.stores),
+                ctx.random(),
+            );
+            if work.await.is_ok() {
                 continue;
             }
             boot.failed = true;
@@ -934,10 +1336,19 @@ fn operate(ctx: &SimContext, plan: Plan, state: &mut ShardState) {
         let (held, spares): (Vec<_>, Vec<_>) = nodes
             .into_iter()
             .partition(|node| state.placed.contains(node));
-        if !(held.is_empty() || spares.is_empty()) {
+        if held.is_empty() {
+            return;
+        }
+        let leaver = held[random.random_range(0..held.len())].clone();
+        // A shard swaps a node most of the time, and sometimes only takes one
+        // more or gives one up.
+        let change = random.random_range(0..4);
+        if change == 0 && state.can_shrink() {
+            state.shrink(&leaver);
+        } else if !spares.is_empty() {
             let spare = spares[random.random_range(0..spares.len())].clone();
-            let leaver = held[random.random_range(0..held.len())].clone();
-            state.planned = Some((spare, leaver));
+            state.building = false;
+            state.planned = Some((spare, (change != 1).then_some(leaver)));
         }
         return;
     }
@@ -1024,7 +1435,7 @@ async fn strike_with_operator(
     cluster: &Cluster,
     node: &str,
 ) -> SimulationResult<()> {
-    match ctx.random().random_range(0..3) {
+    match ctx.random().random_range(0..4) {
         0 if cluster.plan.rules => wipe_and_ask(ctx, cluster, node).await?,
         1 => {
             // A node that a move takes out starts to delete its store.
@@ -1042,10 +1453,48 @@ async fn strike_with_operator(
                 cluster.tell();
             }
         }
+        2 => call_off_a_move(ctx, cluster).await?,
         _ => {
             ctx.reboot(node, RebootKind::Crash)?;
             cluster.tell();
+            // The node still runs in this tick, and what it writes now never
+            // reaches its disk. The engine reads the disks again to judge a
+            // second kill, and it judges the rules in the step after that.
+            let _ = ctx.time().sleep(Duration::ZERO).await;
+            let mut others = ctx.process_ips().into_iter();
+            if let Some(second) = others.find(|ip| ip != node && !ctx.is_dead(ip)) {
+                ctx.reboot(&second, RebootKind::Crash)?;
+                let _ = ctx.time().sleep(Duration::ZERO).await;
+            }
         }
+    }
+    Ok(())
+}
+
+/// Crash a spare while it writes its copy for a move, and call the move off:
+/// the node then deletes what the crash left of the copy.
+async fn call_off_a_move(ctx: &FaultContext, cluster: &Cluster) -> SimulationResult<()> {
+    let planned = || {
+        cluster.all(|shards| {
+            shards.iter().enumerate().find_map(|(at, state)| {
+                let (spare, _) = state.planned.as_ref()?;
+                state.building.then(|| (at, spare.clone()))
+            })
+        })
+    };
+    for _ in 0..1000 {
+        if let Some((shard, spare)) = planned()
+            && !ctx.is_dead(&spare)
+        {
+            assert_reachable!("shards: a move is called off while its spare writes");
+            ctx.reboot(&spare, RebootKind::Crash)?;
+            cluster.with(shard, |state| {
+                state.planned = None;
+                state.building = false;
+            });
+            break;
+        }
+        let _ = ctx.time().sleep(Duration::from_micros(100)).await;
     }
     Ok(())
 }
@@ -1065,7 +1514,10 @@ async fn wipe_and_ask(ctx: &FaultContext, cluster: &Cluster, node: &str) -> Simu
             .iter_mut()
             .filter_map(|shard| {
                 let changed = shard.ask_more(0);
-                (changed && shard.lists(node)).then_some(shard.name)
+                // A set that grows may still lose one copy under a rule that
+                // asks for every copy of the smaller set.
+                let needed = room_beside(node, shard.keep, &shard.sets()) == 0;
+                (changed && needed).then_some(shard.name)
             })
             .collect()
     });
@@ -1110,11 +1562,17 @@ impl FaultInjector for ShardStrike {
                 continue;
             }
             let copy = &held[ctx.random().random_range(0..held.len())];
-            let (path, bytes) = &copy.locations[ctx.random().random_range(0..copy.locations.len())];
-            let at = ctx.random().random_range(bytes.clone());
-            // The engine refuses the rot when the record may not be lost
-            // now; bytes past the durable end are not there.
-            let _ = ctx.corrupt_bytes(node, path, at..at + 1);
+            let (path, bytes) = if ctx.random().random_bool(0.1) {
+                (label_path(&copy.shard), 0..LABEL as u64)
+            } else {
+                let at = ctx.random().random_range(0..copy.locations.len());
+                copy.locations[at].clone()
+            };
+            let at = ctx.random().random_range(bytes);
+            // The engine refuses the rot when the record, or the copy, may not
+            // be lost now. Bytes past the durable end are not there, and in
+            // some seeds no label is.
+            let _ = ctx.corrupt_bytes(node, &path, at..at + 1);
         }
         Ok(())
     }

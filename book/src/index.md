@@ -73,6 +73,7 @@ This page is a map of the book. Each entry links to one chapter and says what it
 - [Network Faults](./part3-building/10-network-faults.md): the nine families, partitions, black holes, network masks.
 - [Storage Faults](./part3-building/11-storage-faults.md): storage layering, the barrier-bounded crash model, the lost-synced-write oracle.
 - [Shards and the Fault Engine](./part3-building/33-aimed-faults.md): one rule for every reboot, wipe and storage fault; `GroupFaults`, `.only`, `shard!` and `Keep`; fault focus, targeted injection.
+- [Testing the Fault Engine](./part3-building/36-testing-the-engine.md): the order test, the `sim-shards` campaign, and how each is proved to turn red.
 - [CPU Time and Gray Failures](./part3-building/26-cpu-and-gray-failure.md): the CPU gate, `cpu_charge`, `SystemProvider`, `Chaos::GrayFailure`, slow machines, `Chaos::Pause`, frozen processes.
 - [Custom Fault Injectors](./part3-building/31-custom-faults.md): `FaultInjector`, `fault_factory`, the `FaultContext` methods.
 - [Assertions: Finding Bugs](./part3-building/12-assertions.md): the nine macros, where counts live, how assertions decide when to stop.

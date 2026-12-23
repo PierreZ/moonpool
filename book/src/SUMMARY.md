@@ -56,6 +56,7 @@
   - [Network Faults](./part3-building/10-network-faults.md)
   - [Storage Faults](./part3-building/11-storage-faults.md)
   - [Shards and the Fault Engine](./part3-building/33-aimed-faults.md)
+  - [Testing the Fault Engine](./part3-building/36-testing-the-engine.md)
   - [CPU Time and Gray Failures](./part3-building/26-cpu-and-gray-failure.md)
   - [Custom Fault Injectors](./part3-building/31-custom-faults.md)
 - [Assertions: Finding Bugs](./part3-building/12-assertions.md)
