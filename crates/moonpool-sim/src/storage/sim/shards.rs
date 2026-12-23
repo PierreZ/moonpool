@@ -123,7 +123,7 @@ impl StorageState {
             .filter(|shard| machine.contains(shard))
             .collect();
         let now = self.disk_now(ip);
-        let view = self.record_view(ip, &now);
+        let (view, seen) = self.read_records(ip, &now);
         let (whole, records) = self.costs_on(ip, &view, &machine);
         marks.ruined = whole
             .iter()
@@ -144,19 +144,34 @@ impl StorageState {
         // keeps its old bytes, and takes the keys of the write it held when
         // it loses its bytes, is shorn or keeps a latent fault
         // (`FileImage::crash`): the crash costs the worse of the two.
+        let lost = now.lost.len();
+        // A crash can also undo a shrink. The damage that the shrink cut
+        // off comes back then, with the keys of the last sync.
+        let cut_off = self.damage_cut_off(ip);
         // A name that is not durable may go or stay: both are priced.
+        let fresh = self.has_fresh_name(ip);
+        let kept: &[bool] = if fresh { &[false, true] } else { &[false] };
         let mut torn = RecordView::default();
-        let kept: &[bool] = if self.has_fresh_name(ip) {
-            &[false, true]
-        } else {
-            &[false]
-        };
         for names_kept in kept {
             let mut crash = self.disk_after_crash(ip, now.clone(), *names_kept);
+            // A crash that changes nothing shows the same view again.
+            if !fresh
+                && crash.damage.is_empty()
+                && crash.lost.len() == lost
+                && cut_off.is_empty()
+                && !self.records.crash_abandons_any(&seen)
+                && self.is_as_synced(ip)
+            {
+                // Every test of the crate checks the rule. A campaign does
+                // not pay for the reads that it saves.
+                #[cfg(test)]
+                for crash in [&crash, &self.with_new_keys(ip, &crash)] {
+                    assert_eq!(self.record_view(ip, crash), view, "a quiet disk of {ip}");
+                }
+                return marks;
+            }
             let with_new_keys = self.with_new_keys(ip, &crash);
-            // A crash can also undo a shrink. The damage that the shrink cut
-            // off comes back then, with the keys of the last sync.
-            crash.damage.extend(self.damage_cut_off(ip));
+            crash.damage.extend(cut_off.iter().cloned());
             for after in [&crash, &with_new_keys] {
                 torn = torn.join(&self.record_view(ip, after).beyond(&view));
             }
@@ -199,6 +214,19 @@ impl StorageState {
         if let Some(directories) = self.given_up.get_mut(&ip) {
             directories.remove(directory_of(&normalize_path(path)));
         }
+    }
+
+    /// Whether each file of `ip` has the length and the keys of its last
+    /// sync.
+    fn is_as_synced(&self, ip: IpAddr) -> bool {
+        self.path_to_file
+            .range((ip, String::new())..)
+            .take_while(|((owner, _), _)| *owner == ip)
+            .filter_map(|(_, file_id)| self.files.get(file_id))
+            .all(|file| {
+                file.image.size() == file.image.durable_size()
+                    && file.image.keys() == file.image.durable_keys()
+            })
     }
 
     /// The disk of `ip` as it is: the files that lost their directory entry
@@ -1575,6 +1603,68 @@ mod tests {
         assert!(
             marks.damaged.contains("s"),
             "the crash lost the sector: the copy is damaged, as priced: {marks:?}"
+        );
+    }
+
+    /// A crash abandons a declaration that misses a part of its bytes, also
+    /// on a disk where every byte is synced. Damage on the bytes it holds
+    /// then has no key, and costs each shard with a record in the directory.
+    #[test]
+    fn a_synced_disk_with_a_torn_declaration_is_dirty() {
+        let (mut sim, book) = world();
+        book.declare(
+            Some(ip(A)),
+            Duration::ZERO,
+            Declaration {
+                name: "t".to_string(),
+                keep: Some(Keep::Majority),
+                sets: Some(vec![replicas([A, B, C])]),
+                epoch: None,
+                site: "test:1",
+                repairs: None,
+            },
+        );
+        let provider = sim.storage_provider(ip(A));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            provider.create_dir_all("d").await.expect("create d");
+            let mut files = Vec::new();
+            for path in ["d/a", "d/b", "d/t"] {
+                let options = OpenOptions::create_write();
+                files.push(provider.open(path, options).await.expect("open"));
+            }
+            let other = files.pop().expect("three files");
+            moonpool_buggify::record!("t", 1, [("d/t", 0..512)]);
+            other.write_at(0, &[1; 512]).await.expect("write");
+            other.sync_all().await.expect("sync");
+            for value in [1, 2] {
+                moonpool_buggify::record!("s", 1, [("d/a", 0..512), ("d/b", 0..512)]);
+                for file in &files {
+                    file.write_at(0, &[value; 512]).await.expect("write");
+                    if value == 1 {
+                        file.sync_all().await.expect("sync");
+                    }
+                }
+            }
+            files[0].sync_all().await.expect("sync the first location");
+            provider.sync_dir("d").await.expect("sync d");
+            provider.sync_dir(".").await.expect("sync the root");
+        }));
+        // The writeback of the second location fails and drops the cache:
+        // the disk holds the old record there, synced.
+        for file in sim.inner.write().storage.state.files.values_mut() {
+            if file.path.ends_with("d/b") {
+                file.image.fail_writeback(true, &|_| 1.0);
+            }
+        }
+        sim.corrupt_process_file_bytes(ip(A), "d/a", 0..1)
+            .expect("corrupt");
+        let inner = sim.inner.read();
+        let state = &inner.storage.state;
+        assert!(state.is_as_synced(ip(A)), "nothing is left to sync");
+        let marks = state.copy_marks(ip(A));
+        assert!(
+            marks.dirty.contains("t"),
+            "a crash leaves the damaged bytes with no key: {marks:?}"
         );
     }
 
