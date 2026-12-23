@@ -2538,21 +2538,89 @@ fn an_open_writes_the_tail_hint_region_again_when_nothing_was_rebuilt() {
     });
 }
 
+/// The last batch of a journal that rests has no metainfo that names it. A
+/// scrub finds each damage of it and leaves none: it writes a hint record
+/// or a hint padding again, and a merge removes the damaged padding of an
+/// entry.
 #[test]
-fn a_scrub_leaves_the_hints_of_an_unwitnessed_last_batch_to_the_next_open() {
+fn a_scrub_leaves_no_damage_in_a_last_batch_that_nothing_witnesses() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Spot {
+        Hint,
+        HintPadding,
+        EntryPadding,
+    }
     runtime().block_on(async {
-        let mut sim = sim(48);
+        for spot in [Spot::Hint, Spot::HintPadding, Spot::EntryPadding] {
+            let mut sim = sim(48);
+            let journal = create(&mut sim).await;
+            let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100)]).await;
+            let ((hint, at), _) = spots(&journal, 1);
+            let entry = journal.layout(2).expect("live").entry;
+            let (path, at) = match spot {
+                Spot::Hint => (hint, at),
+                Spot::HintPadding => (hint, at + 1_000),
+                Spot::EntryPadding => (entry.path, entry.bytes.end + 1_000),
+            };
+            flip(&mut sim, path.clone(), at).await;
+            let (journal, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
+            let expected = (
+                u32::from(spot == Spot::Hint),
+                u32::from(spot == Spot::HintPadding),
+                u32::from(spot == Spot::EntryPadding),
+            );
+            assert_eq!(
+                (found.hints_repaired, found.padding_repaired, found.stale),
+                expected,
+                "{spot:?}: {found:?}"
+            );
+            assert_eq!(found.hints_unrepaired, 0, "{spot:?}");
+            assert_eq!(journal.holds_stale_damage(), spot == Spot::EntryPadding);
+            let (journal, _) = merge(&mut sim, journal, u64::MAX).await;
+            assert!(!journal.holds_stale_damage(), "{spot:?}");
+            let (journal, again) = scrub_pass(&mut sim, journal, 1 << 20).await;
+            assert_eq!(
+                (again.hints_repaired, again.padding_repaired, again.stale),
+                (0, 0, 0),
+                "{spot:?}: {again:?}"
+            );
+            drop(journal);
+            let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+            assert_eq!(recovery.rebuilt, 0, "{spot:?}: {recovery:?}");
+            assert_eq!(journal.positions().count(), 2, "{spot:?}");
+        }
+    });
+}
+
+/// The scrub names the last batch in the metainfo before it writes its hints
+/// again: two damages later the open refuses, and does not drop the batch as
+/// one that a crash tore.
+#[test]
+fn a_scrub_witnesses_the_last_batch_before_it_writes_its_hints_again() {
+    runtime().block_on(async {
+        let mut sim = sim(49);
         let journal = create(&mut sim).await;
-        let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100)]).await;
+        let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
         let ((hint, at), _) = spots(&journal, 1);
-        flip(&mut sim, hint, at).await;
+        flip(&mut sim, hint.clone(), at).await;
         let (journal, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
-        assert_eq!(found.hints_repaired, 0, "{found:?}");
-        assert_eq!(found.hints_unrepaired, 1, "{found:?}");
+        assert_eq!(found.hints_repaired, 1, "{found:?}");
+        let (entry, entry_at) = header_spot(&journal, 1);
         drop(journal);
-        let (_, recovery) = reopen(&mut sim).await.expect("reopen");
-        assert_eq!(recovery.rebuilt, 1);
-        assert!(recovery.hints_rewritten);
+        // As a torn rewrite of the block leaves it, and one more fault.
+        run(&mut sim, move |provider| async move {
+            let file = provider.open(&hint, OpenOptions::read_write()).await?;
+            file.write_at(4096, &[0; 4096]).await?;
+            file.sync_all().await
+        })
+        .await
+        .expect("empty the hint block");
+        flip(&mut sim, entry, entry_at).await;
+        let opened = reopen(&mut sim).await.map(|_| ());
+        assert!(
+            matches!(opened, Err(OpenError::LostBatch { batch: 1 })),
+            "{opened:?}"
+        );
     });
 }
 

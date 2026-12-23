@@ -370,7 +370,9 @@ Bitcask has no scrub; each structure here has a twin, and the scrub uses it:
   damaged hint record is rebuilt from its entry's header, and its 4 KiB hint
   block is rewritten when every entry the block names is intact, so a torn
   rewrite loses nothing an open cannot rebuild (`Scrub::hints_repaired`;
-  otherwise `Scrub::hints_unrepaired`). A block of a key area is rewritten
+  otherwise `Scrub::hints_unrepaired`). When the block is of a last batch that
+  nothing else witnesses, the scrub first writes a metainfo whose high-water
+  mark names the batch, so a torn rewrite cannot make an open drop it. A block of a key area is rewritten
   the same way, from the keys in the entries it holds.
 - the **padding of a batch**, the rest of its last hint block, of its last
   key area block and of its last data block, and the few zeros between two
