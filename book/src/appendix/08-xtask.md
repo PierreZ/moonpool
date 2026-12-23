@@ -57,10 +57,10 @@ Without the wrapper (plain `cargo run`), the binary still runs. It only loses th
 1. Add a `[[bin]]` named `sim-<name>` to the package, with its `main` calling [`campaign::main`](../part3-building/05-running.md#two-ways-to-run), which reads the flags, prints the reports and gives the exit code.
 2. Add a `SimBinary` entry to `SIM_BINARIES` in `crates/xtask/src/main.rs`: `SimBinary::example("sim-<name>")` for `moonpool-sim-examples`, `SimBinary::rpc(..)` for `moonpool-rpc-sim`, or `SimBinary::new(name, package, sancov_crates)` otherwise. Add `.optimized()` when its seeds take minutes.
 3. Make one entry of the `sim` matrix in `.github/workflows/rust.yml` run it: add the name to the `binaries` of a job that shares its build, or add an entry. A test of xtask fails when a binary runs in no job or in two.
-5. Run `cargo xtask sim list <name>` and `cargo xtask sim run <name>` once locally.
+4. Run `cargo xtask sim list <name>` and `cargo xtask sim run <name>` once locally.
 
 A binary that needs a flag (a seed, a mode) reads it from `std::env::args()` and gets it through `cargo xtask sim run <name> -- <flag>`.
 
 ## In CI
 
-The `sim` job runs `nix develop --command cargo xtask sim run <binaries>` for each entry of its matrix, with `fail-fast: false`, and uploads the log on failure. The short example campaigns share one entry and the RPC campaigns share another, because each entry pays for its own build. xtask runs every binary of an entry even when one fails, and its summary names the failures. The `macos` job runs `cargo xtask sim run frontier-explore` as well, because the explorer's `fork`, `waitpid` and `MAP_SHARED` usage and the Mach-O sancov sections must keep working on Darwin.
+The `sim` job runs `nix develop --command cargo xtask sim run <binaries>` for each entry of its matrix, with `fail-fast: false`, and uploads the log on failure. The short example campaigns share one entry and the RPC campaigns share another, because each entry pays for its own build. xtask runs every binary of an entry even when one fails, and its summary names the failures. The `macos` job runs `cargo xtask sim run frontier-explore` as well, because the explorer's `fork`, `waitpid` and `MAP_SHARED` usage and the Mach-O sancov sections must keep working on Darwin. Each night, `.github/workflows/nightly-sim.yml` runs the journal and helix campaigns on many more seeds.

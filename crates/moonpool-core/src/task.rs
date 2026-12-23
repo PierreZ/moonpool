@@ -96,7 +96,7 @@ pub trait TaskProvider: Clone + Send + Sync + 'static {
 /// A backend that can do both implements both:
 /// `moonpool_sim::SimTaskProvider` implements both traits, because the
 /// simulator runs every task on one thread anyway. `CompioTaskProvider`
-/// (feature `compio-task`) is the production one.
+/// (feature `compio-providers`) is the production one.
 ///
 /// The method is named [`spawn_local_task`](Self::spawn_local_task), not
 /// `spawn_task`, so a type implementing both traits never makes a call site

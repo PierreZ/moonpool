@@ -65,6 +65,9 @@ jobs:
       - uses: DeterminateSystems/magic-nix-cache-action@main
       - name: Run scripts/check.sh
         run: scripts/check.sh
+      # A broken link of the API documentation fails the PR, not the reader.
+      - name: Build the API documentation
+        run: nix develop --command env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   test:
     needs: scope
@@ -393,10 +396,11 @@ jobs:
       - uses: DeterminateSystems/magic-nix-cache-action@main
       - name: Build the wasm demo and stage it in the site
         run: nix develop --command website/site/scripts/build-wasm-demo.sh
-      # The test writes the recorded runs of the pages (src/runs/) and fails
-      # when one was stale.
+      # The tests write the recorded runs of the pages (src/runs/) and fail
+      # when one was stale. All of them, because a pull request that changes
+      # only a recorded run skips the `test` job.
       - name: Check the recorded runs of the pages
-        run: nix develop --command cargo test -p moonpool-wasm-demo --test site_runs
+        run: nix develop --command cargo test -p moonpool-wasm-demo
       # One config gives the same JSON natively and on wasm32 under node.
       - name: Check that the engine runs the same on wasm32
         run: nix develop --command scripts/check-site-wasm.sh 1 6 7 42 256 1000

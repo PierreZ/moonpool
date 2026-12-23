@@ -112,7 +112,7 @@ pub(super) enum TimelineCapture {
 /// | The test driver | [`workload_factory`](Self::workload_factory), [`workloads`](Self::workloads), [`workload`](Self::workload) |
 /// | Chaos | [`enable_chaos`](Self::enable_chaos), [`chaos_duration`](Self::chaos_duration), [`fault_factory`](Self::fault_factory), [`network_fault_mask`](Self::network_fault_mask), [`storage_fault_mask`](Self::storage_fault_mask), [`faults`](Self::faults), [`only`](Self::only), [`swarm_operations`](Self::swarm_operations) |
 /// | Deployment shape | [`link_latency`](Self::link_latency), [`tcp_send_window_bytes`](Self::tcp_send_window_bytes), [`accept_backlog_capacity`](Self::accept_backlog_capacity), [`max_spawns`](Self::max_spawns) |
-/// | Checks and observation | [`invariant`](Self::invariant), [`invariant_fn`](Self::invariant_fn), [`trace_level`](Self::trace_level), [`capture_timeline`](Self::capture_timeline), [`metrics_factory`](Self::metrics_factory), [`metric`](Self::metric), [`check_determinism`](Self::check_determinism) |
+/// | Checks and observation | [`invariant`](Self::invariant), [`invariant_fn`](Self::invariant_fn), [`trace_level`](Self::trace_level), [`capture_timeline`](Self::capture_timeline), [`metrics_factory`](Self::metrics_factory), [`check_determinism`](Self::check_determinism) |
 /// | Seeds and stopping | [`until_coverage_stable`](Self::until_coverage_stable), [`set_iterations`](Self::set_iterations), [`set_debug_seeds`](Self::set_debug_seeds), [`replay_timeline`](Self::replay_timeline), [`run_time_budget`](Self::run_time_budget), [`wall_clock_budget`](Self::wall_clock_budget), [`corpus_file`](Self::corpus_file), `enable_exploration` (feature `exploration`) |
 ///
 /// The crate-level documentation has a complete example.
@@ -632,7 +632,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// nothing for it; `tune` must not draw randomness either, so the draw
     /// order, exploration recipes and replay do not change.
     /// Several calls run in call order. It runs only when
-    /// [`Chaos::Network`](crate::Chaos::Network) is enabled.
+    /// [`Chaos::Network`] is enabled.
     ///
     /// Use it to reach a part of the fault space no profile samples, or to
     /// fit a range to the system: partitions longer than its timeouts,
@@ -665,7 +665,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// the buggify knobs, before the
     /// [`storage_fault_mask`](Self::storage_fault_mask); `tune` must not draw
     /// randomness. It
-    /// runs only when [`Chaos::Storage`](crate::Chaos::Storage) is enabled.
+    /// runs only when [`Chaos::Storage`] is enabled.
     /// No profile samples shorn writes or barrier violations: this is how a
     /// campaign turns them on.
     ///

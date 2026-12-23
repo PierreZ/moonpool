@@ -38,7 +38,7 @@ Production: `moonpool = { default-features = false, features = ["tokio"] }`. Sim
 |-------|---------|-----------------|
 | `TimeProvider` | `sleep(d)`, `now() -> Duration`, `timer()` (drifted), `timeout(d, fut)` | `SimTimeProvider` |
 | `TaskProvider` | `spawn_task(name, fut) -> JoinHandle`, `yield_now()`; `Detach` | `SimTaskProvider` |
-| `NetworkProvider` | `bind(addr)`, `connect(addr)`; `TcpStream: AsyncRead + AsyncWrite`; `TcpListenerTrait::{accept, local_addr}` | `SimNetworkProvider` |
+| `NetworkProvider` | `bind(addr)`, `connect(addr)`; `TcpStream: AsyncRead + AsyncWrite` (`flush` before you wait for an answer); `TcpListenerTrait::{accept, local_addr}` | `SimNetworkProvider` |
 | `RandomProvider` | `random::<T>()`, `random_range(r)`, `random_ratio()`, `random_bool(p)` | `SimRandomProvider` |
 | `StorageProvider` | `open(path, OpenOptions)`, `exists`, `delete`, `rename`, `create_dir_all`, `list_dir`, `sync_dir` (in the sim, `open`, `delete`, `rename`, `create_dir_all` and `sync_dir` are delayed disk operations: `namespace_latency`, the disk queue, hung by a failed disk, failed by a crash before they complete; `exists` and `list_dir` are immediate) | `SimStorageProvider` |
 | `StorageFile` | `read_at`, `write_at`, `write_at_durable` (durable on return, its range only), the zero-copy `read_at_aligned` / `write_at_aligned` / `write_at_durable_aligned` (an owned `AlignedBuf` moved in and handed back; Tokio moves it into the blocking task instead of copying through a bounce buffer; defaults to the borrowed form, which the sim keeps), `sync_all`, `sync_data` (cover what completed before the call: in the sim a write that completes while the sync runs stays volatile; same for the names of `sync_dir`), `size`, `set_len`, `allocate` (reserve the space: `fallocate(2)` on Linux; the sim counts it against disk capacity, while a `set_len` growth is a hole that uses none), `constraints()`, `is_direct_io()` | simulated file image |
@@ -272,7 +272,7 @@ For provider tests without the runner: `SimWorld::new_with_seed(seed)`, `new_wit
 | Hints, outages, self crash | `crates/moonpool-sim/tests/hint.rs`, `outage.rs`, `crash_self.rs` |
 | Storage faults and crash model | `crates/moonpool-sim/tests/storage.rs`, `crates/moonpool-sim-examples/src/journal.rs` |
 | CPU and gray failure | `crates/moonpool-sim/tests/cpu.rs` |
-| Exploration | `crates/moonpool-sim-examples/src/maze.rs`, `dungeon.rs`, `crates/moonpool-sim/tests/exploration.rs` |
+| Exploration | `crates/moonpool-sim-examples/src/maze.rs`, `crates/moonpool-wasm-demo/src/dungeon.rs`, `crates/moonpool-sim/tests/exploration.rs` |
 | Metrics | `crates/moonpool-prometheus/tests/simulation.rs`, `crates/moonpool-sim-examples/src/metrics_service.rs` |
 | HTTP (hyper is not deterministic: example only) | `crates/moonpool-sim-examples/src/axum_web/` |
 | Determinism | `crates/moonpool-sim/tests/determinism.rs`, `determinism_canary.rs` |

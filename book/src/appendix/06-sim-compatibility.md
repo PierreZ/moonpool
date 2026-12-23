@@ -2,7 +2,7 @@
 
 <!-- toc -->
 
-Use this list when you bring an existing crate into a moonpool simulation. Determinism is the contract: every source of wall-clock time, real I/O, untracked concurrency or platform entropy goes through a **provider** or is replaced by a deterministic alternative. Each table pairs the calls that break replay with the moonpool equivalents. The [axum example](https://github.com/PierreZ/moonpool/blob/main/crates/moonpool-sim-examples/src/axum_web.rs) shows the whole pattern end to end.
+Use this list when you bring an existing crate into a moonpool simulation. Determinism is the contract: every source of wall-clock time, real I/O, untracked concurrency or platform entropy goes through a **provider** or is replaced by a deterministic alternative. Each table pairs the calls that break replay with the moonpool equivalents. The [axum example](https://github.com/PierreZ/moonpool/tree/main/crates/moonpool-sim-examples/src/axum_web) shows the whole pattern end to end.
 
 ## 1. Time
 

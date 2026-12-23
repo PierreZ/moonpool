@@ -163,7 +163,7 @@ pub enum StorageError {
 
     /// A simulated OS error, with the code that the kernel returns: an
     /// injected fault is [`EIO`] and a full disk is [`ENOSPC`]. It converts
-    /// with [`io::Error::from_raw_os_error`], so `raw_os_error()` and
+    /// with `io::Error::from_raw_os_error`, so `raw_os_error()` and
     /// `kind()` are the ones that a real failure gives.
     #[error("OS error {code} on {file_id:?}: {message}")]
     Os {

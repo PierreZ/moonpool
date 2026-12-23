@@ -259,8 +259,8 @@ impl<P: Providers> LocalProviders for P {
 /// - every [`Providers`] bundle whose task provider is also a
 ///   [`LocalTaskProvider`] (`SimProviders`, because the simulator runs every
 ///   task on one thread) implements it with that same task provider;
-/// - [`CompioProviders`] (feature `compio-providers`) implements it with
-///   [`CompioTaskProvider`](crate::CompioTaskProvider).
+/// - `CompioProviders` (feature `compio-providers`) implements it with
+///   `CompioTaskProvider`.
 ///
 /// [`TokioProviders`] does not: `tokio::spawn` needs `Send` futures.
 ///

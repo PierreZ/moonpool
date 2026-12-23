@@ -12,7 +12,7 @@
 //! resolver alongside its providers. Caching, time-to-live and invalidation
 //! policy belong to the caller, not to the resolver.
 //!
-//! - [`TokioResolver`] (feature `tokio-net`) asks the operating system through
+//! - [`TokioResolver`] (feature `tokio-providers`) asks the operating system through
 //!   `tokio::net::lookup_host`.
 //! - `moonpool_sim::ScriptedResolver` answers from a table a simulation edits
 //!   while it runs, so name changes, lookup failures and cache invalidation are
@@ -98,7 +98,7 @@ impl Resolver for TokioResolver {
     }
 }
 
-/// Production resolver for a thread-per-core runtime (feature `compio-net`):
+/// Production resolver for a thread-per-core runtime (feature `compio-providers`):
 /// the operating system's lookup (`getaddrinfo`) on a short-lived helper
 /// thread.
 ///

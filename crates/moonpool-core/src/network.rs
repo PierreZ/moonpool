@@ -32,6 +32,9 @@ use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 /// [`TokioNetworkProvider`]. Simulation uses `moonpool_sim::SimNetworkProvider`,
 /// where each simulated process has its own IP. The provider is cheap to
 /// clone and share between components.
+///
+/// A `write` that returned may still wait in a buffer of the stream: call
+/// `flush` before you wait for the answer.
 pub trait NetworkProvider: Clone + Send + Sync + 'static {
     /// The TCP stream type for this provider.
     type TcpStream: AsyncRead + AsyncWrite + Unpin + Send + 'static;

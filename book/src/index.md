@@ -103,7 +103,7 @@ This page is a map of the book. Each entry links to one chapter and says what it
 
 - [Simulating the Network](./part4-networking/01-simulating-network.md): TCP, not packets; who owns what.
 - [Typed RPC with moonpool-rpc](./part4-networking/02-rpc.md): driver, endpoints, delivery modes, reply streams, failure monitor.
-- [What moonpool-rpc Promises](./part4-networking/03-rpc-guarantees.md): the promises and the six campaigns that check them.
+- [What moonpool-rpc Promises](./part4-networking/03-rpc-guarantees.md): the promises and the seven campaigns that check them.
 - [Admission, Security and Derive](./part4-networking/04-rpc-operations.md): admission queues, buggify points, security, TLS, the derive macro.
 
 ## Part VI: Building on Top

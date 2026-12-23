@@ -90,7 +90,7 @@ pub enum AssertCmp {
 }
 
 impl AssertCmp {
-    fn holds(self, left: i64, right: i64) -> bool {
+    fn holds(self, left: i128, right: i128) -> bool {
         match self {
             Self::Gt => left > right,
             Self::Ge => left >= right,
@@ -205,6 +205,11 @@ fn boolean_combination_fingerprint(named_bools: &[(&str, bool)]) -> u64 {
 /// Mix a site and proposition fingerprint into one semantic state id.
 fn boolean_combination_state_id(site_hash: u64, fingerprint: u64) -> u64 {
     fingerprint ^ site_hash.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// The nearest `i64` to `value`.
+fn clamp(value: i128) -> i64 {
+    i64::try_from(value).unwrap_or(if value < 0 { i64::MIN } else { i64::MAX })
 }
 
 /// Update a monotonic watermark, returning whether this call advanced it.
@@ -381,6 +386,9 @@ pub fn assertion_bool(kind: AssertKind, must_hit: bool, condition: bool, msg: &s
 /// For `NumericSometimes`, signals a discovery when the watermark improves past
 /// the last discovery watermark.
 ///
+/// The comparison is exact. A watermark is an `i64`, so a value outside its
+/// range is kept as the nearest end of it.
+///
 /// `maximize` determines whether improving means getting larger (true) or smaller (false).
 ///
 /// This is a no-op if the assertion table is not initialized.
@@ -388,8 +396,8 @@ pub fn assertion_numeric(
     kind: AssertKind,
     cmp: AssertCmp,
     maximize: bool,
-    left: i64,
-    right: i64,
+    left: i128,
+    right: i128,
     msg: &str,
 ) {
     let Some((slot, hash)) = find_or_alloc_slot(kind, true, maximize, msg) else {
@@ -405,7 +413,7 @@ pub fn assertion_numeric(
         }
 
         // Update watermark: track best value of `left`
-        update_watermark(atomic(&raw const (*slot).watermark), left, maximize);
+        update_watermark(atomic(&raw const (*slot).watermark), clamp(left), maximize);
 
         // Numeric guidance follows the comparison distance (`left - right`),
         // matching Antithesis: a changing threshold must influence whether an
@@ -415,7 +423,7 @@ pub fn assertion_numeric(
         if kind == AssertKind::NumericSometimes
             && update_watermark(
                 atomic(&raw const (*slot).discovery_watermark),
-                left.saturating_sub(right),
+                clamp(left.saturating_sub(right)),
                 maximize,
             )
         {

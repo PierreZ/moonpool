@@ -10,7 +10,7 @@ use super::series_identity;
 /// Labels are kept sorted by key, so two label sets that differ only in
 /// insertion order are the same series. [`Display`](fmt::Display) renders the
 /// canonical form `name{key="value",...}` — byte-identical to
-/// [`MetricSample::sort_key`], which is what recorded series are keyed by.
+/// `MetricSample::sort_key`, which is what recorded series are keyed by.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SeriesKey {
     /// Metric name, e.g. `http_requests_total`.

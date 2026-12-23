@@ -2,7 +2,7 @@
 
 <!-- toc -->
 
-The workspace has 18 members at version 0.9.0. Application code depends on `moonpool` (the facade) or directly on the crate it needs.
+The workspace has 16 members at version 0.9.0. Application code depends on `moonpool` (the facade) or directly on the crate it needs.
 
 ## Dependency Graph
 
@@ -40,7 +40,7 @@ Production builds keep the simulation out: `moonpool = { default-features = fals
 | `moonpool-tla` | Model-based trace checking. Pure std, zero dependencies. Writes a run's events as a TLA+ module and runs TLC on a trace spec. | `Trace`, `Value`, `TraceCheck`, `Verdict`, `Rejection`, `CheckError`, `LiveCheck`, `Live` | none |
 | `moonpool-assertions` | Assertion accounting. Pure std, zero dependencies, wasm-able. Heap table by default, `MAP_SHARED` overlay under exploration. | `AssertKind`, `AssertCmp`, `DiscoveryKind`, `DiscoveryHooks`, `reachable!`, `sometimes!`, `MAX_ASSERTION_SLOTS`, `MAX_EACH_BUCKETS`, `MAX_EACH_KEYS` | none |
 | `moonpool-buggify` | Fault-injection macros and state. Pure std, zero dependencies, wasm-able. Inert until a random source is installed. | `buggify!`, `buggify_with_prob!`, `buggify_fault_with_prob!`, `buggify_named!`, `buggify_pick!`, `buggify_range!`, `hint!`, `shard!` (with `Keep`), `cpu_charge`, `set_activation`, `buggify_init`, `buggify_reset`, `is_simulated` | none |
-| `moonpool-explorer` | Frontier exploration controller: recipes, bounded worker pool, shared memory, sancov. `libc` only. Never wasm. | `Explorer`, `ExplorationConfig`, `ExploreJob`, `Recipe`, `DiscoveryEvent`, `format_timeline`, `parse_timeline`, `set_rng_count_hook`, `sancov_is_available`, `sancov_edges_covered`, `explorer_is_child` | none |
+| `moonpool-explorer` | Frontier exploration controller: recipes, bounded worker pool, shared memory, sancov. `libc` only. Forks worker processes on Unix, and explores in the process itself on wasm. | `Explorer`, `ExplorationConfig`, `ExploreJob`, `Recipe`, `DiscoveryEvent`, `format_timeline`, `parse_timeline`, `set_rng_count_hook`, `sancov_is_available`, `sancov_edges_covered`, `explorer_is_child` | none |
 | `moonpool-rpc` | Typed dynamic-endpoint RPC over the providers. | `RpcDriver`, `RpcHandle`, `ServiceClient`, `RequestStream`, `IncomingRequest`, `ReplyHandle`, `ServiceRef`, `InterfaceRef`, `ServiceGroup`, `RpcConfig`, `EndpointQueue`, `ResourceLimits`, `FailureMonitor`, `RpcError`, `ErrorReason`, `Wire`, `CodecId`, `Connector`, `Acceptor`, `Plaintext`, `#[moonpool_rpc::service]` | `default = ["prost"]`, `prost`, `derive`, `tls`, `tls-pki` |
 | `moonpool-rpc-derive` | Proc macro behind `moonpool-rpc/derive`. | `service` attribute | none |
 | `moonpool-prometheus` | Prometheus registry adapter: one `PrometheusSource` per node, scraped into the report. | `PrometheusSource`, `SimCounter`, `SimCounterVec`, `SimGauge`, `SimGaugeVec`, `SimHistogram`, `SimHistogramVec`, `SimTimer` | none |
@@ -51,9 +51,9 @@ Production builds keep the simulation out: `moonpool = { default-features = fals
 
 | Crate | Role | Binaries |
 |-------|------|----------|
-| `moonpool-sim-examples` | Runnable simulation workloads that xtask discovers. | `sim-maze-explore`, `sim-dungeon-explore`, `sim-axum-web`, `sim-metrics-service`, `sim-topology`, `sim-operator`, `sim-journal` |
+| `moonpool-sim-examples` | Runnable simulation workloads that xtask discovers. | `sim-maze-explore`, `sim-dungeon-explore`, `sim-axum-web`, `sim-metrics-service`, `sim-topology`, `sim-operator`, `sim-journal`, `sim-helix`, `sim-shards` |
 | `moonpool-explorer` | Also ships the explorer's own ladder scenario. | `sim-frontier-explore` |
-| `moonpool-rpc-sim` | Simulation harness, oracles and campaigns for `moonpool-rpc`. Unpublished. | `sim-rpc-foundations`, `sim-rpc-delivery`, `sim-rpc-interfaces`, `sim-rpc-streams`, `sim-rpc-security`, `sim-rpc-qualification` |
+| `moonpool-rpc-sim` | Simulation harness, oracles and campaigns for `moonpool-rpc`. Unpublished. | `sim-rpc-foundations`, `sim-rpc-delivery`, `sim-rpc-interfaces`, `sim-rpc-streams`, `sim-rpc-security`, `sim-rpc-tls`, `sim-rpc-qualification` |
 | `moonpool-wasm-demo` | The run engine of the website: a transfer of money, run natively or in the browser. `run(config)`, `run_json(config)`, `RunConfig`, `Run`. | wasm library, bins `sim-transfer` and `site-run` |
 | `xtask` | Cargo automation: the simulation binary runner. See [Running Simulation Binaries with xtask](./08-xtask.md). | `cargo xtask` |
 

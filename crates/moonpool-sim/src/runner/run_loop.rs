@@ -127,11 +127,12 @@ impl ExplorationTotals {
         }
         if !explorer.timelines().is_empty() {
             // A sometimes discovery's state is its assertion's message hash.
-            let names: std::collections::BTreeMap<u64, String> =
-                moonpool_assertions::assertion_read_all()
-                    .into_iter()
-                    .map(|slot| (moonpool_assertions::msg_hash(&slot.msg), slot.msg))
-                    .collect();
+            let slots = moonpool_assertions::assertion_read_all();
+            let names: std::collections::BTreeMap<u64, String> = slots
+                .iter()
+                .map(|slot| slot.msg_hash)
+                .zip(crate::chaos::assertions::slot_names(&slots))
+                .collect();
             for timeline in explorer.timelines() {
                 self.tree.push(super::report::ExploredTimeline {
                     seed,

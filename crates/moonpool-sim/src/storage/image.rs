@@ -9,7 +9,7 @@
 //! A file keeps a `committed` image (the bytes as of the last successful sync)
 //! and a `visible` image (what reads observe). A write mutates the visible
 //! image and marks its sectors *dirty*; a sync copies the sectors that were
-//! dirty when it was issued ([`SyncPoint`]) into the committed image. On a crash every dirty sector resolves **independently**
+//! dirty when it was issued (`SyncPoint`) into the committed image. On a crash every dirty sector resolves **independently**
 //! to one of [`CrashOutcome`]'s shapes, which is exactly the freedom a real
 //! disk reserves: writes between two syncs may land in any order, torn at
 //! sector granularity, and each sector may be old, new, lost, or damaged.
@@ -736,7 +736,7 @@ impl FileImage {
     /// durable ones; a sector without a whole durable copy (past the durable
     /// end), one a sync lied about, or an immune one (weight 0) whose
     /// durable bytes are wrong stays volatile instead. A sector whose write
-    /// left it as it was ([`write_left_alone`](Self::write_left_alone))
+    /// left it as it was (`write_left_alone`)
     /// loses nothing: the device holds those bytes, so the write counts as
     /// landed, with its keys. It does so only when no other sector of its
     /// declarations is lost: half of a record that lands would take the keys

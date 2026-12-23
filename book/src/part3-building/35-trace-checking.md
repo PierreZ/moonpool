@@ -47,6 +47,8 @@ let verdict = TraceCheck::new(spec_dir, "TwoPhaseTrace").check(&trace)?;
 
 Each event becomes a record. Its name goes in the `event` field, its source (the `ip` of the actor) in the `source` field, and each `tracing` field in a field of the same name. TLC integers have 32 bits, so record a large id as a string (`%id`). Floats become strings.
 
+A name of the list that no event ever carries would leave a hole in the trace that nobody sees: a misspelled name, or an event the code no longer logs. So `trace_from_timeline` records a must-hit assertion for each name (`a TLA+ trace holds an event <name>`), and a campaign where no seed logs one of them fails.
+
 ## The Trace Spec
 
 The trace spec extends your spec and the trace module. It adds one variable, `l`, the index of the next event to match. Each step is the spec action that the event names, with the event's parameters. The projection is checked with primed variables:

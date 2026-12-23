@@ -4,7 +4,7 @@
 Theory is cheap. Here is a complete worked example: an axum web service inside
 moonpool-sim, with a fault-injectable store, network chaos and assertions. The
 full source is
-[`crates/moonpool-sim-examples/src/axum_web.rs`](https://github.com/PierreZ/moonpool/blob/main/crates/moonpool-sim-examples/src/axum_web.rs),
+[`crates/moonpool-sim-examples/src/axum_web`](https://github.com/PierreZ/moonpool/tree/main/crates/moonpool-sim-examples/src/axum_web),
 and `cargo xtask sim run axum` runs it.
 
 ## Step 1: The Store Trait

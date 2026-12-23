@@ -6,7 +6,7 @@
 //! The harness says, for each machine group, who gives the rule
 //! ([`GroupFaults`]): nobody (`Random`), the harness once (`Static`), or the
 //! code (`Dynamic`). The run keeps both in one [`ShardBook`], around one
-//! [`Engine`](crate::engine::Engine), read-only for harnesses and oracles
+//! [`Engine`], read-only for harnesses and oracles
 //! through [`SimContext::shards`](crate::SimContext::shards) and
 //! [`FaultContext::shards`](crate::FaultContext::shards).
 //!

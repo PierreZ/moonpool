@@ -45,7 +45,7 @@ thread_local! {
     static SKIP_NEXT_ASSERTION_RESET: Cell<bool> = const { Cell::new(false) };
 
     /// Whether other threads account into this thread's assertion table
-    /// ([`share_table`]).
+    /// (`share_table`).
     static TABLE_SHARED: Cell<bool> = const { Cell::new(false) };
     /// The first always-type violation of this iteration and the simulated
     /// time it happened at, in milliseconds.
@@ -217,16 +217,22 @@ impl Default for AssertionStats {
 // Details formatting (log-only, never stored in shared memory)
 // =============================================================================
 
-/// Format key-value details for assertion logging.
+/// Convert an operand of a numeric assertion macro.
 ///
-/// Used by assertion macros to produce human-readable context on failure.
-/// Output format: `key1=val1, key2=val2, ...`
-/// Saturating conversion to `i64` for numeric assertion macros.
+/// `i128` holds every value of every integer type up to 64 bits, so two
+/// different operands stay different. A `u128` above `i128::MAX` becomes
+/// `i128::MAX`.
+pub fn to_i128_saturating<T>(value: T) -> i128
+where
+    T: TryInto<i128>,
+{
+    value.try_into().unwrap_or(i128::MAX)
+}
+
+/// Convert a key of `assert_sometimes_each!`.
 ///
 /// Accepts any integer type that implements [`TryInto<i64>`]. Falls back to
-/// `i64::MAX` when the value is out of range. Mirrors the historical
-/// `as i64` cast used in numeric assertion macros without triggering
-/// `clippy::cast_*` lints at expansion sites.
+/// `i64::MAX` when the value is out of range.
 pub fn to_i64_saturating<T>(value: T) -> i64
 where
     T: TryInto<i64>,
@@ -234,7 +240,8 @@ where
     value.try_into().unwrap_or(i64::MAX)
 }
 
-/// Format a list of named values for assertion failure messages.
+/// Format a list of named values for assertion failure messages, as
+/// `key1=val1, key2=val2, ...`.
 pub fn format_details(pairs: &[(&str, &dyn std::fmt::Display)]) -> String {
     pairs
         .iter()
@@ -266,9 +273,9 @@ pub fn on_assertion_bool(
 /// Accepts both `&str` and `String` message arguments.
 pub fn on_assertion_numeric(
     msg: impl AsRef<str>,
-    value: i64,
+    value: i128,
     cmp: moonpool_assertions::AssertCmp,
-    threshold: i64,
+    threshold: i128,
     kind: moonpool_assertions::AssertKind,
     maximize: bool,
 ) {
@@ -370,7 +377,7 @@ pub fn skip_next_assertion_reset() {
 ///
 /// Zeros the shared memory assertion table unless a skip was requested via
 /// [`skip_next_assertion_reset`], or other threads account into the table
-/// ([`share_table`]). Should be called before each simulation
+/// (`share_table`). Should be called before each simulation
 /// run to ensure clean state between consecutive simulations.
 pub fn reset_assertion_results() {
     let skip = SKIP_NEXT_ASSERTION_RESET.with(|c| {
@@ -738,8 +745,8 @@ macro_rules! assert_unreachable {
 macro_rules! __assert_always_numeric {
     ($cmp:ident, $op:tt, $maximize:expr, $val:expr, $thresh:expr, $message:expr) => {{
         let __msg = $message;
-        let __v = $crate::chaos::assertions::to_i64_saturating($val);
-        let __t = $crate::chaos::assertions::to_i64_saturating($thresh);
+        let __v = $crate::chaos::assertions::to_i128_saturating($val);
+        let __t = $crate::chaos::assertions::to_i128_saturating($thresh);
         $crate::chaos::assertions::on_assertion_numeric(
             &__msg,
             __v,
@@ -754,8 +761,8 @@ macro_rules! __assert_always_numeric {
     }};
     ($cmp:ident, $op:tt, $maximize:expr, $val:expr, $thresh:expr, $message:expr, { $($key:expr => $dval:expr),+ $(,)? }) => {{
         let __msg = $message;
-        let __v = $crate::chaos::assertions::to_i64_saturating($val);
-        let __t = $crate::chaos::assertions::to_i64_saturating($thresh);
+        let __v = $crate::chaos::assertions::to_i128_saturating($val);
+        let __t = $crate::chaos::assertions::to_i128_saturating($thresh);
         $crate::chaos::assertions::on_assertion_numeric(
             &__msg,
             __v,
@@ -785,9 +792,9 @@ macro_rules! __assert_sometimes_numeric {
     ($cmp:ident, $maximize:expr, $val:expr, $thresh:expr, $message:expr) => {{
         $crate::chaos::assertions::on_assertion_numeric(
             &$message,
-            $crate::chaos::assertions::to_i64_saturating($val),
+            $crate::chaos::assertions::to_i128_saturating($val),
             $crate::chaos::assertions::_re_export::AssertCmp::$cmp,
-            $crate::chaos::assertions::to_i64_saturating($thresh),
+            $crate::chaos::assertions::to_i128_saturating($thresh),
             $crate::chaos::assertions::_re_export::AssertKind::NumericSometimes,
             $maximize,
         );

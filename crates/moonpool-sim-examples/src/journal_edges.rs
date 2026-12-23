@@ -8,12 +8,12 @@
 //! that shape (a put below the floor, metainfo one byte too long, a clear
 //! of an empty range, a read of a position that holds nothing) would never
 //! meet it there. So each seed turns on a random subset of the edges below
-//! ([`Edges`], swarm testing), with a random rate, and the node sends them
+//! (`Edges`, swarm testing), with a random rate, and the node sends them
 //! among its ordinary calls, under the same faults.
 //!
 //! Three kinds of edge:
 //!
-//! - **A batch that the journal takes** ([`Edge::batch`]): two puts at one
+//! - **A batch that the journal takes** (`Edge::batch`): two puts at one
 //!   position (the later one wins), a clear of an empty range, below the
 //!   floor or to the end of the positions, a floor at or below the one in
 //!   force (a floor never goes down), empty metainfo or metainfo of exactly
@@ -21,12 +21,12 @@
 //!   the floor or at `u64::MAX`, the last position, which a clear must reach. Each goes through
 //!   the ledger like any batch, and the oracle of the example judges it.
 //! - **A batch that the journal refuses before it writes anything**
-//!   ([`refuse`]): a put below the floor, a put below the floor that the
+//!   (`refuse`): a put below the floor, a put below the floor that the
 //!   same batch raises, metainfo of [`META_MAX`] + 1 bytes, and
 //!   [`MAX_BATCH_RECORDS`] + 1 writes, each with its exact error. Then the
 //!   journal is not poisoned: an empty batch commits, and the floor, the
 //!   metainfo and the positions are unchanged.
-//! - **A call that reads or maintains** ([`read`], [`budget`]): a read of a
+//! - **A call that reads or maintains** (`read`, `budget`): a read of a
 //!   position that holds nothing, above the floor or below it (`Empty`, at
 //!   that position), a replay of a part of the positions, of an empty range
 //!   or of a reversed one (exactly the acknowledged positions in it), and a
