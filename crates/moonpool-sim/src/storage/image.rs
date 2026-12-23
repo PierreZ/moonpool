@@ -390,6 +390,12 @@ impl FileImage {
         self.dirty.is_set(as_index(sector))
     }
 
+    /// Whether each byte that `sector` shows is zero.
+    pub(crate) fn reads_zeros(&self, sector: u64) -> bool {
+        let bounds = self.visible_bounds(sector);
+        self.visible[bounds].iter().all(|byte| *byte == 0)
+    }
+
     /// Whether a read touching `sectors` meets a latent sector error.
     #[must_use]
     pub fn unreadable_in(&self, sectors: Range<u64>) -> bool {

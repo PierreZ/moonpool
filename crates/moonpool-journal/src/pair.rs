@@ -79,10 +79,11 @@ pub(crate) struct Pair<F> {
 
 impl<F: LocalStorageFile> Pair<F> {
     /// Whether no batch, and no growth for one, ever went into this pair:
-    /// both files hold their header and nothing else.
+    /// its files hold nothing past their header. A crash in
+    /// [`create`] can leave a file with no header yet.
     pub(crate) async fn is_unused(&self) -> io::Result<bool> {
-        Ok(self.data.get_ref().size().await? == BLOCK_U64
-            && self.hint.get_ref().size().await? == BLOCK_U64)
+        Ok(self.data.get_ref().size().await? <= BLOCK_U64
+            && self.hint.get_ref().size().await? <= BLOCK_U64)
     }
 }
 

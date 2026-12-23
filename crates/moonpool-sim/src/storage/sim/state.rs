@@ -50,6 +50,9 @@ pub(crate) struct FileState {
     /// The short writes whose rest no later write covered yet (see
     /// `half_written.rs`).
     pub(crate) short_writes: Vec<super::half_written::ShortWrite>,
+    /// The sectors where a crash left bytes that nobody wrote, not even as
+    /// zeros, each with whether a write that is not durable yet covers it.
+    pub(crate) garbage: BTreeMap<u64, bool>,
     /// The file was in a directory when the code gave the store there up
     /// (`record::give_up`). It ends when the code declares a record in the
     /// file, claims it, or opens it with no damage in it.
@@ -489,6 +492,12 @@ pub(crate) struct StorageState {
     /// file then: a record made durable in a later file ends the cut
     /// ([`end_fenced_cuts`](Self::end_fenced_cuts)).
     pub(crate) cut_files: BTreeMap<(IpAddr, Arc<str>), FileId>,
+    /// The units of writes that are not durable and whole
+    /// (`moonpool_buggify::record::unit`).
+    pub(crate) units: Vec<super::units::Unit>,
+    /// The files that the code reads together, with the owner of the disk
+    /// (see `units.rs`).
+    pub(crate) linked: BTreeSet<(IpAddr, Vec<std::sync::Arc<str>>)>,
     /// Names whose directory entry a crash lost: a machine that holds a
     /// copy shows it damaged until a file is there again, or until the code
     /// deleted the whole store ([`forget_deleted_store`](Self::forget_deleted_store)).
@@ -553,6 +562,8 @@ impl StorageState {
             families: BTreeMap::new(),
             given_up: BTreeMap::new(),
             cut_files: BTreeMap::new(),
+            units: Vec::new(),
+            linked: BTreeSet::new(),
             lost_entries: BTreeMap::new(),
             immune: BTreeSet::new(),
             fault_records: Vec::new(),

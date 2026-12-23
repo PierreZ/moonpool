@@ -120,6 +120,10 @@ impl StorageEngine {
     /// randomness — and then the visible namespace survives whole, which is
     /// what every test that does not care about entry durability expects.
     pub(super) fn resolve_namespace_crash(&mut self, ip: IpAddr, keep_cache: bool) {
+        // A strike that the code repaired ends before the crash damages more.
+        for file_id in self.files_owned_by(ip) {
+            self.state.forget_repaired_strikes(file_id);
+        }
         // A kill that keeps the page cache keeps every unsynced entry too.
         let probability = if keep_cache {
             0.0

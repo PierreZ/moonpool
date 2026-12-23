@@ -411,14 +411,34 @@ struct HintDamage {
     possible: bool,
     /// The scrub pass under way left something damaged.
     pass_left_some: bool,
+    /// The merge cursor may have passed a damaged record. A cursor goes on
+    /// where the last call stopped, so a scrub that repairs the record
+    /// behind it does not bring it back: the walk still ends one live
+    /// position short.
+    behind_cursor: bool,
 }
 
 impl HintDamage {
     /// An open, on a disk that shows damage or not: the next scrub starts a
-    /// pass.
+    /// pass, and the next merge a walk.
     fn open(&mut self, damaged: bool) {
         self.possible |= damaged;
         self.pass_left_some = false;
+        self.behind_cursor = false;
+    }
+
+    /// A merge call ended. Returns whether damage may have hidden a live
+    /// position from the hint walks it finished.
+    fn merge(&mut self, merge: &Merge) -> bool {
+        let hidden = self.possible || self.behind_cursor;
+        if self.possible {
+            self.behind_cursor = !merge.done;
+        } else if merge.pairs_removed > 0 {
+            // The pair the cursor was in is the oldest, so it is gone: the
+            // cursor is now in a pair that this call walked from its start.
+            self.behind_cursor = false;
+        }
+        hidden
     }
 
     /// A step of a scrub pass ended.
@@ -648,13 +668,14 @@ impl Disk {
         }
     }
 
-    /// Whether the disk may hide a live position from a hint walk: some
-    /// damage was there, and no scrub repaired what it left.
-    fn may_hide(self, hints: HintDamage) -> bool {
+    /// Whether the disk may hide a live position from a hint walk, where
+    /// the keyed disk showed damage that is `hidden` from the walk or not
+    /// ([`HintDamage::merge`]).
+    fn may_hide(self, hidden: bool) -> bool {
         match self {
             Self::Faulty => true,
             Self::Honest => false,
-            Self::Keyed => hints.possible,
+            Self::Keyed => hidden,
         }
     }
 }
@@ -1566,11 +1587,13 @@ async fn merge(
 ) -> Result<Option<Merge>, Ended> {
     let before = journal.pairs();
     let size = Before::a_commit(ctx);
+    let mut hidden = false;
     let merge = match journal.merge(budget).await {
         Ok(merge) => {
             if budget == u64::MAX && merge.damaged.is_empty() {
                 check_all_merged(&before, &journal.pairs());
             }
+            hidden = ledger.with(|state| state.hints.merge(&merge));
             merge
         }
         Err(CommitError::CopyChanged { key: position }) => {
@@ -1612,10 +1635,10 @@ async fn merge(
         assert_reachable!("a merge left only the active pair");
     }
     if merge.keydir_walks > 0 {
-        // Only a damaged hint record, or a hint block the medium failed
-        // to read, hides a live position from the walk.
+        // Only a hint record that was damaged when the walk passed it, or
+        // a hint block the medium failed to read, hides a live position.
         assert_always!(
-            disk.may_hide(ledger.with(|state| state.hints)),
+            disk.may_hide(hidden),
             "a merge's hint walk meets every live position on a disk with no damage"
         );
         assert_reachable!("a merge walked the keydir for a pair its hints did not cover");

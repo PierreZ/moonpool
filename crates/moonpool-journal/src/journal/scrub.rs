@@ -29,7 +29,8 @@ use crate::format::{
     usize_of,
 };
 use crate::io::{
-    block_buf, blocks_held, read_bytes, read_decoded, read_from_device, write_blocks_durable,
+    block_buf, blocks_held, is_full, read_bytes, read_decoded, read_from_device,
+    write_blocks_durable,
 };
 use crate::key::Key;
 use crate::pair::{self, DATA_COPY, HINT_COPY};
@@ -78,6 +79,10 @@ pub struct Scrub<K = u64> {
     pub meta_repaired: u32,
     /// File header copies rewritten from the header the pair holds.
     pub headers_repaired: u32,
+    /// Pairs with a damaged file header copy that a full disk refused to
+    /// write again: the other copy serves, until a scrub or the first batch
+    /// of the pair writes this one.
+    pub headers_unrepaired: u32,
     /// Whether the reserve, the file that keeps space for a full disk, was
     /// damaged. It holds no data; the scrub wrote it again.
     pub reserve_repaired: bool,
@@ -107,6 +112,7 @@ impl<K> Default for Scrub<K> {
             hints_unrepaired: 0,
             meta_repaired: 0,
             headers_repaired: 0,
+            headers_unrepaired: 0,
             reserve_repaired: false,
             stale: 0,
             padding_repaired: 0,
@@ -238,31 +244,45 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             for file in [&self.pairs[&number].data, &self.pairs[&number].hint] {
                 read_from_device(file).await?;
             }
-            out.headers_repaired += self.repair_headers(number).await?;
+            match self.write_headers(number, |intact| !intact).await {
+                Err(error) if is_full(&error) => out.headers_unrepaired += 1,
+                written => out.headers_repaired += written?,
+            }
         }
         Ok(())
     }
 
-    /// Rewrite each file header copy of pair `number` that is not the header
-    /// the pair holds, and return how many were. The files were read through
-    /// to the device before.
-    pub(super) async fn repair_headers(&mut self, number: u64) -> std::io::Result<u32> {
-        let mut repaired = 0;
+    /// Write the file header copies of pair `number` that `chosen` picks,
+    /// told whether the copy is the header the pair holds, and return how
+    /// many were written. The files were read through to the device before.
+    /// A full disk may refuse a copy ([`is_full`]): the twin serves then, and
+    /// the journal goes on.
+    pub(super) async fn write_headers(
+        &mut self,
+        number: u64,
+        chosen: impl Fn(bool) -> bool,
+    ) -> std::io::Result<u32> {
+        let mut written = 0;
         let pair = &self.pairs[&number];
         for (file, copy) in [(&pair.data, DATA_COPY), (&pair.hint, HINT_COPY)] {
-            if header_copy(file, copy).await? != Some(pair.header) {
+            let intact = header_copy(file, copy).await? == Some(pair.header);
+            if chosen(intact) {
                 let mut block = block_buf(BLOCK);
                 pair.header.encode(copy, block.as_mut_slice());
                 if self.config.declares_unnamed() {
                     pair::declare_header(&self.dir, number);
                 }
-                self.poisoned = true;
-                write_blocks_durable(file, 0, block).await?;
-                self.poisoned = false;
-                repaired += 1;
+                // A commit that writes the copy it owes stays poisoned.
+                let poisoned = std::mem::replace(&mut self.poisoned, true);
+                let result = write_blocks_durable(file, 0, block).await;
+                if result.as_ref().map_or_else(is_full, |_| true) {
+                    self.poisoned = poisoned;
+                }
+                result?;
+                written += 1;
             }
         }
-        Ok(repaired)
+        Ok(written)
     }
 
     /// The first batch of pair `number`, where it starts.

@@ -1444,6 +1444,98 @@ fn one_damaged_header_copy_of_an_empty_only_pair_is_served_by_its_twin() {
     });
 }
 
+/// Five batches, then a crash after the data file of a new pair is durable
+/// and before its hint file has its header: the pair holds one copy of the
+/// header, and nothing else. Its number.
+async fn half_made_pair(sim: &mut SimWorld) -> u64 {
+    drop(five(sim).await);
+    let (journal, _) = reopen(sim).await.expect("reopen");
+    let newest = *journal.pairs().last().expect("a pair");
+    drop(journal);
+    run(sim, move |provider| async move {
+        let path = format!("{DIR}/{newest:020}.hint");
+        let file = provider.open(&path, OpenOptions::read_write()).await?;
+        file.set_len(0).await?;
+        file.sync_all().await
+    })
+    .await
+    .expect("empty the hint file");
+    newest
+}
+
+/// Commit a batch to the pair `newest`, then damage the header copy of its
+/// data file: the copy of its hint file must serve.
+async fn commit_needs_both_headers(sim: &mut SimWorld, journal: J, newest: u64) {
+    let journal = put(sim, journal, &[(6, 1, 100)]).await;
+    assert_eq!(journal.pairs().last(), Some(&newest), "no new pair");
+    drop(journal);
+    flip(sim, format!("{DIR}/{newest:020}.data"), 40).await;
+    let (journal, _) = reopen(sim).await.expect("the hint file's copy serves");
+    assert_eq!(journal.positions().count(), 6);
+}
+
+/// The open writes the missing header copy of a half-made pair and goes on
+/// with the pair, so that one damage later does not make the journal
+/// unreadable. (Issue #814.)
+#[test]
+fn an_open_completes_the_headers_of_a_half_made_pair() {
+    runtime().block_on(async {
+        let mut sim = sim(94);
+        let newest = half_made_pair(&mut sim).await;
+        let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(recovery.headers_damaged, 1);
+        commit_needs_both_headers(&mut sim, journal, newest).await;
+    });
+}
+
+/// The same with a disk that is full at the open: the header copy waits for
+/// the first batch. A scrub on the full disk says so and does no harm.
+/// (Issue #814.)
+#[test]
+fn the_first_batch_completes_the_headers_that_a_full_disk_refused() {
+    runtime().block_on(async {
+        let mut sim = sim(95);
+        let newest = half_made_pair(&mut sim).await;
+        leave(&sim, 0);
+        let (journal, _) = reopen(&mut sim).await.expect("open on the full disk");
+        let (journal, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert_eq!((found.headers_repaired, found.headers_unrepaired), (0, 1));
+        sim.set_disk_capacity(ip(), None);
+        commit_needs_both_headers(&mut sim, journal, newest).await;
+    });
+}
+
+/// A commit that is dropped after it wrote the header copy it owed leaves
+/// the journal poisoned, as any commit that is dropped midway.
+#[test]
+fn a_commit_dropped_after_the_header_it_owed_poisons() {
+    runtime().block_on(async {
+        let mut dropped = 0;
+        for polls in 1.. {
+            let mut sim = sim(96);
+            half_made_pair(&mut sim).await;
+            leave(&sim, 0);
+            let (journal, _) = reopen(&mut sim).await.expect("open on the full disk");
+            sim.set_disk_capacity(ip(), None);
+            let (mut journal, ended) = drop_after(&mut sim, journal, Call::Commit, polls).await;
+            if let Some(outcome) = ended {
+                assert_eq!(outcome, Outcome::Done);
+                break;
+            }
+            dropped += 1;
+            let next = run(&mut sim, move |_| async move {
+                Call::Commit.on(&mut journal).await
+            })
+            .await;
+            assert_eq!(next, Outcome::Poisoned, "dropped after {polls} polls");
+        }
+        assert!(
+            dropped > 4,
+            "the header, the growth and both files: {dropped}"
+        );
+    });
+}
+
 async fn merge(sim: &mut SimWorld, mut journal: J, budget: u64) -> (J, Merge) {
     run(sim, move |_| async move {
         let merge = journal.merge(budget).await.expect("merge");
@@ -1473,6 +1565,7 @@ async fn scrub_pass(sim: &mut SimWorld, mut journal: J, budget: u64) -> (J, Scru
         total.hints_unrepaired += found.hints_unrepaired;
         total.meta_repaired += found.meta_repaired;
         total.headers_repaired += found.headers_repaired;
+        total.headers_unrepaired += found.headers_unrepaired;
         total.reserve_repaired |= found.reserve_repaired;
         total.stale += found.stale;
         total.padding_repaired += found.padding_repaired;
@@ -1671,6 +1764,115 @@ fn a_merge_stops_at_a_damaged_entry_and_goes_on_once_it_is_written_again() {
         assert!(!journal.pairs().contains(&1));
         let (_, bytes) = read(&mut sim, journal, 2).await;
         assert_eq!(bytes.expect("intact"), payload(2, 1, 100));
+    });
+}
+
+/// Which damage a pair with no put survives. The simulator prices damage by
+/// these answers (`record::unit`): one damaged file is read around, and two
+/// refuse the open once the pair holds a batch. A pair with no batch is
+/// deleted.
+#[test]
+fn damage_in_both_files_of_a_pair_with_no_put_refuses_to_open() {
+    runtime().block_on(async {
+        let data = format!("{DIR}/{:020}.data", 2);
+        let hint = format!("{DIR}/{:020}.hint", 2);
+        // The batch of a clear with its hints not written, and the headers.
+        for (cleared, spots) in [(true, [4126, 4104]), (true, [8, 8]), (false, [8, 8])] {
+            for (data_hit, hint_hit) in [(true, false), (false, true), (true, true)] {
+                let mut sim = sim(62);
+                let journal = create(&mut sim).await;
+                drop(put(&mut sim, journal, &[(1, 1, 100)]).await);
+                let (journal, _) = reopen(&mut sim).await.expect("reopen");
+                if cleared {
+                    let mut batch = Batch::new();
+                    batch.clear(5..6, 1);
+                    drop(commit(&mut sim, journal, batch).await.expect("clear"));
+                    zero(&mut sim, hint.clone(), 4096, 4096).await;
+                } else {
+                    drop(journal);
+                }
+                if data_hit {
+                    flip(&mut sim, data.clone(), spots[0]).await;
+                }
+                if hint_hit {
+                    flip(&mut sim, hint.clone(), spots[1]).await;
+                }
+                let opened = reopen(&mut sim).await.map(|_| ());
+                let case = format!("cleared {cleared}, data {data_hit}, hint {hint_hit}");
+                let refused = cleared && data_hit && hint_hit;
+                assert_eq!(opened.is_err(), refused, "{case}, {spots:?}: {opened:?}");
+            }
+        }
+    });
+}
+
+type Units = std::rc::Rc<std::cell::RefCell<Vec<Vec<moonpool_buggify::record::Location>>>>;
+
+/// Keeps each unit of writes that the code declared.
+struct UnitsSaid(Units);
+
+impl moonpool_buggify::record::Sink for UnitsSaid {
+    fn declare(&self, _: moonpool_buggify::record::Record) {}
+
+    fn unit(&self, locations: &[moonpool_buggify::record::Location]) {
+        self.0.borrow_mut().push(locations.to_vec());
+    }
+}
+
+/// Each batch is one unit, tombstones included, and the unit names each byte
+/// that the batch writes in the two files of the pair, and only new ones:
+/// the simulator prices a torn batch by these ranges.
+#[test]
+fn a_commit_declares_its_batch_as_one_unit_on_the_bytes_it_writes() {
+    runtime().block_on(async {
+        let mut sim = sim(61);
+        let mut journal = create(&mut sim).await;
+        // The first batch makes the pair.
+        journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+        let units = Units::default();
+        let mut puts = Batch::new();
+        puts.put(2, stamp(2, 1), id(2, 1), payload(2, 1, 900));
+        let mut clears = Batch::new();
+        clears.clear(1..2, 1);
+        let mut both = Batch::new();
+        both.put(3, stamp(3, 1), id(3, 1), payload(3, 1, 100));
+        both.clear(2..3, 2);
+        let mut ends = std::collections::BTreeMap::new();
+        for (at, batch) in [puts, clears, both].into_iter().enumerate() {
+            let disk = |sim: &SimWorld, path: &str| {
+                sim.process_file_durable_bytes(ip(), path)
+                    .expect("a file of the pair")
+            };
+            let pair = journal.pairs().last().copied().expect("a pair");
+            let paths = ["data", "hint"].map(|kind| format!("{DIR}/{pair:020}.{kind}"));
+            let before = paths.clone().map(|path| disk(&sim, &path));
+            moonpool_buggify::record::set_sink(Box::new(UnitsSaid(units.clone())));
+            journal = commit(&mut sim, journal, batch).await.expect("commit");
+            moonpool_buggify::record::clear_sink();
+            let said = units.take();
+            assert_eq!(said.len(), 1, "batch {at} is one unit");
+            for (path, before) in paths.iter().zip(&before) {
+                let part = said[0]
+                    .iter()
+                    .find(|part| *part.path == **path)
+                    .expect("a part in each file of the pair");
+                let after = disk(&sim, path);
+                let written: Vec<u64> = (0u64..)
+                    .zip(&after)
+                    .filter(|(at, byte)| {
+                        let at = usize::try_from(*at).expect("a small file");
+                        before.get(at).copied().unwrap_or(0) != **byte
+                    })
+                    .map(|(at, _)| at)
+                    .collect();
+                assert!(!written.is_empty(), "batch {at} writes in {path}");
+                let outside = written.iter().find(|at| !part.bytes.contains(at));
+                assert_eq!(outside, None, "batch {at}, {path}, {part:?}");
+                if let Some(end) = ends.insert(path.clone(), part.bytes.end) {
+                    assert_eq!(part.bytes.start, end, "batch {at} follows, {path}");
+                }
+            }
+        }
     });
 }
 
@@ -2047,6 +2249,32 @@ fn a_merge_with_a_small_budget_still_copies_a_position_whose_hint_record_rotted(
             journal = back;
             assert_eq!(read.expect("live"), payload(position, 1, 10), "{position}");
         }
+    });
+}
+
+#[test]
+fn a_hint_record_repaired_behind_the_cursor_still_takes_the_keydir_walk() {
+    runtime().block_on(async {
+        let mut sim = sim(54);
+        let journal = four_hint_blocks(&mut sim).await;
+        let ((hint, at), _) = spots(&journal, 1);
+        drop(journal);
+        flip(&mut sim, hint, at).await;
+        let (journal, _) = reopen(&mut sim).await.expect("reopen");
+        // The first call passes the rotted record of position 1 and stops
+        // in the same pair.
+        let (journal, first) = merge(&mut sim, journal, 0).await;
+        assert_eq!((first.copied, first.keydir_walks), (1, 0), "{first:?}");
+        // A scrub writes the record again, and leaves nothing damaged.
+        let (journal, scrubbed) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert!(scrubbed.pass_done, "{scrubbed:?}");
+        assert_eq!(scrubbed.hints_repaired, 1, "{scrubbed:?}");
+        // The cursor does not go back for it: the keydir walk finds it.
+        let (journal, rest) = merge(&mut sim, journal, 1 << 20).await;
+        assert_eq!((rest.copied, rest.keydir_walks), (255, 1), "{rest:?}");
+        assert!(!journal.pairs().contains(&1), "{:?}", journal.pairs());
+        let (_, read) = read(&mut sim, journal, 1).await;
+        assert_eq!(read.expect("live"), payload(1, 1, 10));
     });
 }
 
@@ -2913,6 +3141,47 @@ fn a_journal_of_claimed_copies_declares_each_pair_header_as_one_record() {
         assert_eq!(found.headers_repaired, 1, "{found:?}");
         assert_eq!(key_at(&sim, &hint, 40), header(1), "the rewritten copy");
         drop(journal);
+    });
+}
+
+/// A crash takes a sector in the middle of a header copy. It held zeros, and
+/// reads as zeros again, so the header still checks out. The pair stays in
+/// use, and the next open writes both copies again: the simulator then knows
+/// them as one whole record, and prices damage on both. (Issue #814.)
+#[test]
+fn an_open_declares_again_the_header_of_a_pair_with_no_batch() {
+    runtime().block_on(async {
+        let mut sim = sim(95);
+        let claimed = || JournalConfig {
+            families: vec!["mm ".to_string()],
+            ..JournalConfig::small()
+        };
+        let created = run(&mut sim, move |provider| async move {
+            Journal::<_>::create(provider, DIR, JOURNAL, claimed(), b"born").await
+        });
+        drop(created.await.expect("create"));
+        let hint = format!("{DIR}/00000000000000000001.hint");
+        let path = hint.clone();
+        run(&mut sim, move |provider| async move {
+            let file = provider.open(&path, OpenOptions::read_write()).await?;
+            file.write_at(512, &[0; 512]).await?;
+            file.sync_all().await
+        })
+        .await
+        .expect("take a sector of the block");
+        let header = Some((String::new(), u64::MAX - 2));
+        assert_ne!(key_at(&sim, &hint, 1000), header, "lost");
+        let opened = run(&mut sim, move |provider| async move {
+            Journal::<_>::open(provider, DIR, JOURNAL, claimed()).await
+        });
+        let (journal, recovery) = opened.await.expect("open").expect("a journal");
+        assert_eq!(recovery.headers_damaged, 0, "the header reads");
+        assert_eq!(journal.pairs(), vec![1]);
+        for path in [hint.clone(), hint.replace(".hint", ".data")] {
+            for at in [0, 1000, 4095] {
+                assert_eq!(key_at(&sim, &path, at), header, "{path} at {at}");
+            }
+        }
     });
 }
 
