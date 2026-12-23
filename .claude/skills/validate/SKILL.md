@@ -20,6 +20,14 @@ scripts/check.sh
 nix develop --command cargo nextest run
 ```
 
+The API documentation, whenever a change touches a doc comment or a public
+item (the `checks` job runs it after the script, and a broken or ambiguous
+link fails it):
+
+```bash
+nix develop --command env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+```
+
 Portability, whenever a change touches crate structure, features, a
 `Cargo.toml`, or anything under `moonpool-core`, `moonpool-sim`,
 `moonpool-assertions` or `moonpool-buggify`:

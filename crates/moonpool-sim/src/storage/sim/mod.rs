@@ -11,6 +11,7 @@ mod price_oracle_tests;
 mod records;
 mod shards;
 mod state;
+mod units;
 
 pub use engine::StorageEngine;
 pub(crate) use engine::{Reprice, StorageActions, StorageCompletion, StorageFaults};

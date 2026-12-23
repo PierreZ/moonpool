@@ -39,6 +39,11 @@
 //! around damage with no key, so only such a record tells the simulator
 //! that damage on both copies loses the store.
 //!
+//! Both kinds of journal say each batch, tombstones included, as one unit
+//! of writes in the two files (`moonpool_buggify::record::unit`): an open
+//! that reads a torn last batch cannot tell damage beside it from a second
+//! fault in an acknowledged one.
+//!
 //! Outside a simulation, and when the journal names no shard and claims
 //! nothing, nothing is declared and the arguments are not evaluated.
 

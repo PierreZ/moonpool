@@ -501,6 +501,9 @@ pub struct Journal<P: LocalStorageProvider, K: Key = u64> {
     /// file size.
     data_grown: u64,
     hint_grown: u64,
+    /// The active pair holds no batch yet, and a full disk refused one of
+    /// its header copies at open: the first batch writes it.
+    header_owed: bool,
     last_batch: u64,
     keydir: Keydir<K>,
     /// A commit failed, or was dropped while it wrote: memory may not match
@@ -861,6 +864,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             hint_end: BLOCK_U64,
             data_grown: BLOCK_U64,
             hint_grown: BLOCK_U64,
+            header_owed: false,
             last_batch: 0,
             keydir: Keydir::default(),
             poisoned: false,
@@ -896,8 +900,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// pair, as bitcask starts a fresh write file at each open: the new
     /// pair's header fences the tail of the one before, so no later open
     /// judges that tail again. A last pair that no batch went into has no
-    /// tail, and stays the active one; a damaged header copy of it is
-    /// rewritten from its twin.
+    /// tail, and stays the active one; its header copies are written again.
     ///
     /// A full disk does not stop an open: the new pair takes the space of
     /// the journal's reserve, a file of 32 KiB kept for this.
@@ -979,7 +982,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         let (hint_end, hint_grown) = match &last {
             Some((number, found)) => (
                 found.hint_end,
-                blocks_held(&pairs[number].hint).await? * BLOCK_U64,
+                // The header block of a half-made pair is written below.
+                (blocks_held(&pairs[number].hint).await? * BLOCK_U64).max(BLOCK_U64),
             ),
             None => (BLOCK_U64, BLOCK_U64),
         };
@@ -1011,6 +1015,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             hint_end,
             data_grown: BLOCK_U64,
             hint_grown,
+            header_owed: false,
             last_batch,
             keydir,
             poisoned: false,
@@ -1022,9 +1027,10 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
 
         if let Some(number) = unused {
             // A pair with no batch in it has no tail to fence: it stays the
-            // active one. It goes on with both header copies whole, as a new
-            // pair does.
-            journal.repair_header_copies(number).await?;
+            // active one. It goes on with both header copies written again,
+            // as a new pair does: a crash may have taken the zeros of one,
+            // which no read shows (see `tail_rewrite`).
+            journal.header_owed = !journal.write_headers_at_open(number, true).await?;
         } else {
             recovery.hints_rewritten = journal.seal_tail(rewrite, &fence_header).await?;
         }
@@ -1033,22 +1039,27 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             // the journal, so no pair waits for a scrub.
             let numbers: Vec<u64> = journal.pairs.keys().copied().collect();
             for number in numbers {
-                journal.repair_header_copies(number).await?;
+                journal.write_headers_at_open(number, false).await?;
             }
         }
         journal.claim_copy();
         Ok(Some((journal, recovery)))
     }
 
-    /// [`repair_headers`](Self::repair_headers) at open. A full disk may
-    /// refuse the write (a crash can leave a copy with no room of its own):
-    /// the twin serves then.
-    async fn repair_header_copies(&mut self, number: u64) -> std::io::Result<()> {
-        match self.repair_headers(number).await {
-            Err(error) if is_full(&error) => self.poisoned = false,
-            repaired => drop(repaired?),
+    /// Write the damaged header copies of pair `number` at open, or with
+    /// `renew` both when none is damaged: a crash of the write of a good copy
+    /// must not leave the pair with none. A full disk may refuse the write (a
+    /// crash can leave a copy with no room of its own): the twin serves then,
+    /// and the answer is false.
+    async fn write_headers_at_open(&mut self, number: u64, renew: bool) -> std::io::Result<bool> {
+        let written = match self.write_headers(number, |intact| !intact).await {
+            Ok(0) if renew => self.write_headers(number, |_| true).await,
+            written => written,
+        };
+        match written {
+            Err(error) if is_full(&error) => Ok(false),
+            written => written.map(|_| true),
         }
-        Ok(())
     }
 
     /// Write the hints of the last pair's tail batches back, start the pair
@@ -1095,7 +1106,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     ///
     /// On an [`is_full`] error nothing is left of the pair, durably, so the
     /// journal may go on without it. On any other error the next open
-    /// deletes the half-made pair (a crashed creation).
+    /// deletes the half-made pair (a crashed creation), or goes on with it
+    /// when one of its header copies reads.
     async fn start_pair(&mut self, header: &FileHeader) -> std::io::Result<()> {
         let options = (self.config.direct_io, self.config.declares_unnamed());
         let mut created = pair::create(&self.provider, &self.dir, header, options).await;
@@ -1114,6 +1126,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         self.hint_end = BLOCK_U64;
         self.data_grown = BLOCK_U64;
         self.hint_grown = BLOCK_U64;
+        self.header_owed = false;
         Ok(())
     }
 
@@ -1804,6 +1817,10 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         (entries, hints): (AlignedBuf, AlignedBuf),
         (slots_end, hint_end, data_end): (u64, u64, u64),
     ) -> std::io::Result<()> {
+        if self.header_owed {
+            self.write_headers(active, |intact| !intact).await?;
+            self.header_owed = false;
+        }
         self.grow(active, (self.data_end, data_end), (self.hint_end, hint_end))
             .await?;
         // After the grow: its zeros cover the same bytes and would land the
@@ -1832,7 +1849,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         Ok(())
     }
 
-    /// Declare the puts of a batch as records of the journal's shard, when it
+    /// Declare a batch as one unit of writes in the two files of its pair,
+    /// and the puts of it as records of the journal's shard, when it
     /// names one ([`crate::records`]): each put's hint record, its key in
     /// the key area (a long key) and its entry, with the paddings up to
     /// `(slots_end, hint_end, data_end)` it owns. A journal that names no
@@ -1852,6 +1870,12 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         }
         let data = format!("{}/{}", self.dir, data_name(file));
         let hint = format!("{}/{}", self.dir, hint_name(file));
+        moonpool_buggify::record::unit(|| {
+            [
+                (&data, self.data_end..data_end),
+                (&hint, self.hint_end..hint_end),
+            ]
+        });
         let puts: Vec<records::Put> = writes
             .iter()
             .zip(located)

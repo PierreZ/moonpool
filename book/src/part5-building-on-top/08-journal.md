@@ -192,7 +192,10 @@ deletes when the new pair does not fit. One rule makes this enough: a pair
 takes a batch only while the reserve is there. So an open that finds no
 reserve finds a last pair with no batch in it, and goes on with that pair.
 A damaged header copy anywhere does not change this: its twin serves, and the
-open writes every damaged copy again, except on a full disk.
+open writes every damaged copy again, except on a full disk. A pair with no
+batch in it gets both copies again; when the disk is full, its first batch
+writes the missing one first (a scrub that the full disk stops there counts
+it in `Scrub::headers_unrepaired`).
 An open may also have to write back the hints of a batch that a crash cut
 after its entries. Those hints need no room either, because a commit puts
 their blocks on the disk before the entries.

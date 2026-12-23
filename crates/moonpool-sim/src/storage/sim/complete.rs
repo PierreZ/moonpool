@@ -570,7 +570,9 @@ impl StorageEngine {
                 message: "sync failed: writeback error (simulated)".to_string(),
             });
         }
+        self.state.clip_units(pending.file_id);
         self.state.end_fenced_cuts(owner_ip);
+        self.state.end_fenced_units(owner_ip);
         Ok(())
     }
 
