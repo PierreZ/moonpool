@@ -47,6 +47,9 @@ pub(crate) struct FileState {
     pub(crate) image: FileImage,
     pub(crate) owner_ip: IpAddr,
     pub(crate) writeback: WritebackErrors,
+    /// The short writes whose rest no later write covered yet (see
+    /// `half_written.rs`).
+    pub(crate) short_writes: Vec<super::half_written::ShortWrite>,
 }
 
 /// Writeback errors of one file, counted like the kernel's `errseq_t`.
@@ -189,6 +192,9 @@ pub(crate) struct PendingStorageOp {
     /// [`RecordBook::keys_for_write`](super::records::RecordBook::keys_for_write)),
     /// which its bytes take when it lands.
     pub(crate) keys: Vec<(std::ops::Range<u64>, crate::storage::keys::Key)>,
+    /// For a short write: the bytes the disk does not move, where they are
+    /// not on the disk already (see `half_written.rs`).
+    pub(crate) rest: Vec<std::ops::Range<u64>>,
     /// For a sync: what it covers, taken when it was issued.
     pub(crate) sync_point: Option<crate::storage::image::SyncPoint>,
 }
@@ -363,6 +369,11 @@ pub(crate) struct StorageState {
     /// change to their disk submitted from now on parks, so the kill costs
     /// what it was judged on. The kill removes the entry.
     pub(crate) kill_decided: BTreeSet<IpAddr>,
+    /// Machines whose boot will end with its page cache, and still runs (the
+    /// grace period of a graceful reboot, the tick before a restart in
+    /// place): the disk makes no write of theirs short, because the end was
+    /// judged without it. The end of the boot removes the entry.
+    pub(crate) draining: BTreeSet<IpAddr>,
     pub(crate) files: BTreeMap<FileId, FileState>,
     pub(crate) handles: BTreeMap<HandleId, HandleState>,
     /// The namespace as it is now, one per process: a name is a path *on a
@@ -471,6 +482,7 @@ impl StorageState {
             loose_faults: Vec::new(),
             failed_disks: BTreeSet::new(),
             kill_decided: BTreeSet::new(),
+            draining: BTreeSet::new(),
             files: BTreeMap::new(),
             handles: BTreeMap::new(),
             path_to_file: BTreeMap::new(),

@@ -305,7 +305,8 @@ impl StorageEngine {
                     );
                     fault_kind = Some("misdirected");
                 }
-                self.land_write(pending.file_id, pending.handle_id, landed_at, offset, &data)?;
+                let ids = (pending.file_id, pending.handle_id);
+                self.land_write(ids, landed_at, offset, &data, pending.rest)?;
                 if self.plant_write_corruption(
                     pending.file_id,
                     (&path, &pending.keys),
@@ -338,8 +339,7 @@ impl StorageEngine {
                 write_kind: write_kind.to_string(),
             });
         }
-        let len = data.len();
-        Ok(StorageCompletion::Write { len })
+        Ok(StorageCompletion::Write { len: data.len() })
     }
 
     /// Decide what the disk does with one write: refuse it, swallow it, or
@@ -548,6 +548,10 @@ impl StorageEngine {
         if let Some(point) = &pending.sync_point {
             file.image.sync(point, &config, &weigh);
         }
+        self.state.settle_short_writes(pending.file_id);
+        let Some(file) = self.state.files.get_mut(&pending.file_id) else {
+            return Ok(());
+        };
         let reporting = config.writeback_error_reporting;
         let reported = self
             .state
@@ -883,6 +887,10 @@ impl StorageEngine {
             }
         }
         file.writeback.count += 1;
+        if revert {
+            let taken = sectors.iter().copied().collect();
+            self.state.take_back_writes(file_id, &taken);
+        }
         self.state.note_taken_from(owner_ip, file_id, &before);
         if sectors.is_empty() {
             // Every write put the bytes the device held: only the error is
@@ -906,31 +914,33 @@ impl StorageEngine {
     /// fault pattern reads.
     fn land_write(
         &mut self,
-        file_id: FileId,
-        handle_id: HandleId,
+        (file_id, handle_id): (FileId, HandleId),
         landed_at: u64,
         offset: u64,
         data: &[u8],
+        rest: Vec<Range<u64>>,
     ) -> Result<(), StorageError> {
         let Some(file) = self.state.files.get_mut(&file_id) else {
             return Err(StorageError::InvalidFileHandle { handle_id });
         };
         file.image.write(landed_at, data);
-        if landed_at != offset {
-            // A write past the end still moves the end, as a phantom write
-            // does (the length is metadata the program was told about): the
-            // bytes it missed read as the fill, damaged like the rest. Else
-            // the record the write was meant to hold has no byte to carry
-            // its key, and its loss leaves no mark.
-            let end = offset.saturating_add(data.len() as u64);
-            if file.image.size() < end {
-                file.image.set_len(end);
-            }
-            // Both the bytes it clobbered and the ones it missed.
-            let landed_end = landed_at.saturating_add(data.len() as u64);
-            self.mark_damaged_bytes(file_id, landed_at..landed_end);
-            self.mark_missed(file_id, offset, data);
+        if landed_at == offset {
+            self.state.note_landed(file_id, (offset, data.len()), rest);
+            return Ok(());
         }
+        // A write past the end still moves the end, as a phantom write
+        // does (the length is metadata the program was told about): the
+        // bytes it missed read as the fill, damaged like the rest. Else
+        // the record the write was meant to hold has no byte to carry
+        // its key, and its loss leaves no mark.
+        let end = offset.saturating_add(data.len() as u64);
+        if file.image.size() < end {
+            file.image.set_len(end);
+        }
+        // Both the bytes it clobbered and the ones it missed.
+        let landed_end = landed_at.saturating_add(data.len() as u64);
+        self.mark_damaged_bytes(file_id, landed_at..landed_end);
+        self.mark_missed(file_id, offset, data);
         Ok(())
     }
 

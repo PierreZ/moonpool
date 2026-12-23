@@ -219,8 +219,9 @@ impl FaultContext {
     /// A machine that goes down with no grace changes its disk no more: the
     /// kill was judged on the disk of this instant.
     fn mark_dead(&self, ip: std::net::IpAddr, death: Death) {
-        if death == Death::Down {
-            self.sim.decide_kill(ip);
+        match death {
+            Death::Down => self.sim.decide_kill(ip),
+            Death::Draining => self.sim.decide_drain(ip),
         }
         self.process_info
             .dead
@@ -707,6 +708,7 @@ impl FaultContext {
                 return Ok(());
             }
             assert_reachable!("fault engine: a hold-down becomes a restart in place");
+            self.sim.decide_drain(ip_addr);
             return self.restart(ip);
         }
         let kind = RebootKind::Crash;

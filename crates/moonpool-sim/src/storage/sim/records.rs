@@ -1786,7 +1786,7 @@ pub(crate) fn directory_of(path: &str) -> &str {
 }
 
 /// `part` without the bytes of `cut`.
-fn subtract(part: &Range<u64>, cut: &Range<u64>) -> Vec<Range<u64>> {
+pub(super) fn subtract(part: &Range<u64>, cut: &Range<u64>) -> Vec<Range<u64>> {
     let mut left = Vec::new();
     if cut.start > part.start {
         left.push(part.start..cut.start.min(part.end));

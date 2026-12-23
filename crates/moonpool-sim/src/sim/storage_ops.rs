@@ -419,6 +419,16 @@ impl SimWorld {
         self.inner.write().storage.decide_kill(ip);
     }
 
+    /// The boot of `ip` will end with its page cache, and runs until then.
+    pub(crate) fn decide_drain(&self, ip: IpAddr) {
+        self.inner.write().storage.decide_drain(ip);
+    }
+
+    /// A new boot of `ip` starts.
+    pub(crate) fn boot_starts(&self, ip: IpAddr) {
+        self.inner.write().storage.boot_starts(ip);
+    }
+
     /// Record `fault` in the fault engine with no judgement: a fault the
     /// code caused itself. The copies are read off the disks first, so the
     /// copies a crash tears count as they are now.
