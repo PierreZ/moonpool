@@ -622,6 +622,17 @@ impl StorageState {
         after.durable = fault.durable;
         after.crash |= fault.crash;
         after.exit = fault.exit;
+        if fault.crash && fault.durable {
+            // What the crash itself takes is priced with the crash: this
+            // pays only for what the fault adds to it.
+            let synced = Hypothesis {
+                durable: true,
+                crash: true,
+                ..now.clone()
+            };
+            let view = self.record_view(ip, &synced);
+            return (self.record_view(ip, &after).beyond(&view), before);
+        }
         let mut price = self.record_view(ip, &after).beyond(view);
         // A write that is not synced can take its keys along in the crash,
         // and then the keys of the last sync are left to say whose bytes
@@ -906,7 +917,9 @@ impl StorageState {
 
     /// The crash of `ip` is resolved: note whose store each entry it lost
     /// belongs to, from the records and the claims that the directory holds
-    /// now, and from the other entries lost there.
+    /// now, and from the other entries lost there. On a machine that no
+    /// shard names, an entry with no owner is forgotten: nobody can say
+    /// whose it was, and it would cost every shard that comes there later.
     pub(crate) fn note_owners_of_lost_entries(&mut self, ip: IpAddr) {
         let directories: BTreeSet<String> = self
             .lost_entries
@@ -975,6 +988,17 @@ impl StorageState {
                         entry.shards.extend(claimed.iter().cloned());
                     }
                 }
+            }
+        }
+        if !self.holds_copies(ip) {
+            let unowned: Vec<Name> = self
+                .lost_entries
+                .iter()
+                .filter(|((owner, _), entry)| *owner == ip && self.owners_of(ip, entry).is_empty())
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in unowned {
+                self.lost_entries.remove(&name);
             }
         }
     }
@@ -1276,37 +1300,68 @@ impl StorageState {
                     .map(move |sector| (path.clone(), sector * size..(sector + 1) * size))
             })
             .collect();
+        let torn = self.fresh_declarations_torn(ip, fresh);
+        // The crash can lose the keys that say whose the other bytes of the
+        // directory are, and keep a write that has none, or one it tears:
+        // its corrupt bytes are then judged with the keys of the last sync
+        // alone.
+        let unkeyed = Hypothesis {
+            damage: fresh
+                .iter()
+                .filter_map(|(file_id, sectors)| Some((self.files.get(file_id)?, sectors)))
+                .flat_map(|(file, sectors)| {
+                    sectors
+                        .iter()
+                        .map(|sector| sector * size..(sector + 1) * size)
+                        .filter(|bytes| {
+                            let mut keys = file.image.keys().overlapping(bytes.clone());
+                            keys.all(|(_, key)| torn.contains(&split_key(key).0))
+                        })
+                        .map(|bytes| (file.path.clone(), bytes))
+                })
+                .collect(),
+            crash: true,
+            durable: true,
+            ..Hypothesis::default()
+        };
         let fault = Hypothesis {
             damage,
             crash: true,
-            torn: self.fresh_declarations_torn(fresh),
+            torn,
             ..Hypothesis::default()
         };
-        if self.fault_allowed(ip, &fault, false) {
+        if self.fault_allowed(ip, &fault, false) && self.fault_allowed(ip, &unkeyed, false) {
             return true;
         }
         crate::assert_reachable!("fault engine: a latent fault on a fresh write is refused");
         false
     }
 
-    /// The declarations keyed on two sectors of `fresh` or more: a crash
-    /// can lose one of those sectors and keep another.
-    fn fresh_declarations_torn(&self, fresh: &BTreeMap<FileId, BTreeSet<u64>>) -> BTreeSet<u64> {
-        let mut sectors_of: BTreeMap<u64, usize> = BTreeMap::new();
-        for (file_id, sectors) in fresh {
-            let Some(file) = self.files.get(file_id) else {
-                continue;
-            };
-            for sector in sectors {
-                let numbers: BTreeSet<u64> = declarations_on(&file.image, *sector).collect();
+    /// The declarations keyed on a sector of `fresh` and on another sector
+    /// of `ip` that is not synced: a crash can lose one of the two and keep
+    /// the other.
+    fn fresh_declarations_torn(
+        &self,
+        ip: IpAddr,
+        fresh: &BTreeMap<FileId, BTreeSet<u64>>,
+    ) -> BTreeSet<u64> {
+        // Per declaration: its sectors that are not synced, and whether one
+        // of them is fresh.
+        let mut unsynced: BTreeMap<u64, (usize, bool)> = BTreeMap::new();
+        for (_, file_id, image) in self.images_of(ip) {
+            let fresh = fresh.get(&file_id);
+            for sector in image.dirty_sectors() {
+                let numbers: BTreeSet<u64> = declarations_on(image, sector).collect();
                 for number in numbers {
-                    *sectors_of.entry(number).or_default() += 1;
+                    let entry = unsynced.entry(number).or_default();
+                    entry.0 += 1;
+                    entry.1 |= fresh.is_some_and(|fresh| fresh.contains(&sector));
                 }
             }
         }
-        sectors_of
+        unsynced
             .into_iter()
-            .filter(|(_, count)| *count >= 2)
+            .filter(|(_, (count, fresh))| *count >= 2 && *fresh)
             .map(|(number, _)| number)
             .collect()
     }
@@ -1772,14 +1827,14 @@ mod tests {
     }
 
     /// Record 1 of `s` on A is written over two sectors of durable zeros
-    /// and not synced; B lost record 2. A crash that loses one sector and
+    /// (or over one, and past the end) and not synced; B lost record 2. A crash that loses one sector and
     /// keeps a latent fault on the other tears the declaration: the corrupt
     /// bytes it kept hold no key, which costs A's whole copy and would
     /// leave record 2 on C alone. The latent fault is refused there, and
     /// strikes once B is whole.
     #[test]
     fn a_latent_fault_on_a_torn_fresh_write_is_judged_as_the_whole_copy() {
-        for b_lost in [true, false] {
+        for (b_lost, zeros) in [(true, 4096), (false, 4096), (true, 512), (false, 512)] {
             let mut latent = 0;
             for seed in 0..32 {
                 let (mut sim, _book) = world();
@@ -1798,7 +1853,7 @@ mod tests {
                         .open("d/j", OpenOptions::create_write())
                         .await
                         .expect("open");
-                    file.write_at(0, &[0; 4096]).await.expect("zeros");
+                    file.write_at(0, &vec![0; zeros]).await.expect("zeros");
                     file.sync_all().await.expect("sync");
                     provider.sync_dir("d").await.expect("sync dir");
                     moonpool_buggify::record!("s", 1, [("d/j", 0..1024)]);
@@ -1819,7 +1874,7 @@ mod tests {
                     .iter()
                     .filter(|report| report.path == "d/j")
                     .flat_map(|report| &report.resolutions)
-                    .filter(|at| at.outcome == crate::CrashOutcome::LatentFault)
+                    .filter(|at| at.sector == 0 && at.outcome == crate::CrashOutcome::LatentFault)
                     .count();
                 let marks = sim.inner.read().storage.state.copy_marks(ip(A));
                 if b_lost {
@@ -1832,8 +1887,93 @@ mod tests {
             assert_eq!(
                 latent > 0,
                 !b_lost,
-                "b_lost {b_lost}: the latent fault strikes only where the rule affords the copy"
+                "b_lost {b_lost}, {zeros} zeros: the latent fault strikes only where the rule affords the copy"
             );
+        }
+    }
+
+    /// On A, `u/a` gets bytes with no key over synced zeros, and `u/b` the
+    /// first record of `t` in that directory; nothing is synced. A crash
+    /// that loses `u/b` and leaves a latent fault on `u/a` leaves nothing
+    /// that says whose bytes these are, so every copy of A is lost. B has no
+    /// copy of `s`: no crash may do that then.
+    #[test]
+    fn a_latent_fault_beside_a_lost_key_is_judged_as_every_copy() {
+        for b_lost in [true, false] {
+            let mut every = 0;
+            for seed in 0..32 {
+                let (mut sim, book) = world();
+                sim.set_storage_config(StorageConfiguration {
+                    clean_crash_probability: 0.0,
+                    correlated_rollback_probability: 0.0,
+                    crash_lost_probability: 0.5,
+                    crash_latent_fault_probability: 0.5,
+                    length_survives_crash_probability: 1.0,
+                    ..StorageConfiguration::fast_local()
+                });
+                declare_on_all(&book, "t", Keep::AtLeast(1), None);
+                for machine in [A, B, C] {
+                    write_record(&mut sim, machine, "d/old", Some(1), true);
+                }
+                for machine in [B, C] {
+                    write_on(&mut sim, machine, &[("e/t", Said::OtherRecord(1))], true);
+                }
+                let provider = sim.storage_provider(ip(A));
+                crate::executor::Executor::new(0).block_on(sim.drive(async move {
+                    provider.create_dir_all("u").await.expect("mkdir");
+                    let options = OpenOptions::create_write();
+                    let a = provider.open("u/a", options.clone()).await.expect("open");
+                    let b = provider.open("u/b", options).await.expect("open");
+                    for file in [&a, &b] {
+                        file.write_at(0, &[0; 512]).await.expect("zeros");
+                        file.sync_all().await.expect("sync");
+                    }
+                    provider.sync_dir("u").await.expect("sync dir");
+                    provider.sync_dir(".").await.expect("sync dir");
+                    a.write_at(0, &[7; 512]).await.expect("no key");
+                    moonpool_buggify::record!("t", 1, [("u/b", 0..512)]);
+                    b.write_at(0, &[7; 512]).await.expect("record of t");
+                }));
+                if b_lost {
+                    sim.corrupt_process_file_bytes(ip(B), "d/old", 0..512)
+                        .expect("corrupt");
+                }
+                assert!(sim.admit_fault(&Fault::Reboot(ip(A))).is_ok());
+                crate::sim::rng::set_sim_seed(seed);
+                sim.simulate_crash_for_process(ip(A), true);
+                let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+                let lost = marks.damaged.contains("s");
+                every += usize::from(lost);
+                assert!(!(b_lost && lost), "seed {seed}: {marks:?}");
+            }
+            assert_eq!(every > 0, !b_lost, "b_lost {b_lost}");
+        }
+    }
+
+    /// No shard names A yet, and a crash takes the entry of a file there.
+    /// The store that it belongs to shows the loss, by the record of the
+    /// file or by the one beside it. With no record there, nothing stays.
+    #[test]
+    fn a_machine_of_no_shard_shows_its_lost_entry() {
+        for (unsynced, durable, shown) in [
+            (&[("d/f", Said::Record(1))][..], &[][..], true),
+            (LATE, &[("d/f", Said::Record(1))][..], true),
+            (LATE, &[][..], false),
+        ] {
+            let mut sim = SimWorld::new();
+            sim.set_storage_config(StorageConfiguration {
+                unsynced_dir_entry_loss_probability: 1.0,
+                ..StorageConfiguration::fast_local()
+            });
+            let _book = sim.install_shard_book(&[ip(A)]);
+            write_on_a(&mut sim, durable, true);
+            write_on_a(&mut sim, unsynced, false);
+            sim.simulate_crash_for_process(ip(A), true);
+            let state = &sim.inner.read().storage.state;
+            let seen = state.record_view(ip(A), &state.disk_now(ip(A)));
+            assert_eq!(seen.whole.contains("s"), shown, "{seen:?}");
+            assert_eq!(state.lost_entries.is_empty(), !shown);
+            assert!(!seen.machine, "{seen:?}");
         }
     }
 

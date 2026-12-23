@@ -808,9 +808,6 @@ impl StorageEngine {
         }
     }
 
-    /// Land a write at `landed_at` (where the disk put it, `offset` being
-    /// where it was aimed), keeping the damage marks a rolling replicated
-    /// fault pattern reads.
     /// Roll a failed background writeback after a write (fsyncgate): the
     /// file's dirty sectors become clean but not durable, and the error waits
     /// for the handles [`WritebackErrorReporting`] names.
@@ -904,6 +901,9 @@ impl StorageEngine {
         });
     }
 
+    /// Land a write at `landed_at` (where the disk put it, `offset` being
+    /// where it was aimed), keeping the damage marks a rolling replicated
+    /// fault pattern reads.
     fn land_write(
         &mut self,
         file_id: FileId,
