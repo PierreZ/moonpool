@@ -566,9 +566,14 @@ impl FileImage {
     }
 
     /// Whether `sector` carries a damage mark, visible or durable.
-    #[cfg(test)]
     pub(crate) fn damage_marked(&self, sector: u64) -> bool {
         self.damaged.is_marked(sector) || self.durable_damaged.is_marked(sector)
+    }
+
+    /// Whether a writeback of `sector` failed and no write or crash settled it
+    /// since: the program reads its bytes, and the disk does not hold them.
+    pub(crate) fn is_stranded(&self, sector: u64) -> bool {
+        self.stranded.is_set(as_index(sector))
     }
 
     /// Resize the visible image; the new length is durable only at the next

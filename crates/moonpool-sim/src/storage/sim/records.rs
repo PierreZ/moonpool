@@ -141,6 +141,12 @@ pub(crate) struct RecordView {
     /// machine: it costs every shard there, also one whose code repairs no
     /// damage.
     pub(crate) unowned: bool,
+    /// A fault damaged a file of no store (`FileState::struck`), such as the
+    /// manifest of a machine. No store reads around it, and a program may
+    /// delete every store of a machine whose manifest does not read: it costs
+    /// each shard whose code repairs no damage its copy. The others pay for
+    /// it as [`machine`](Self::machine).
+    pub(crate) struck: bool,
 }
 
 impl RecordView {
@@ -263,6 +269,13 @@ impl RecordBook {
             .filter(|declaration| !declaration.abandoned)
             .map(|declaration| Arc::clone(&declaration.shard))
             .collect()
+    }
+
+    /// Whether the declaration of `key` names a shard.
+    pub(crate) fn names_shard(&self, key: Key) -> bool {
+        self.declarations
+            .get(&split_key(key).0)
+            .is_some_and(|declaration| !declaration.shard.is_empty())
     }
 
     /// [`shards_keyed_in`](Self::shards_keyed_in) without the abandoned
@@ -1293,18 +1306,23 @@ impl super::state::StorageState {
                     self.linked_files(ip),
                 )
             };
-        if claimed.is_empty() && cut.is_empty() && linked.is_empty() && given_up.is_empty() {
-            return self.records.view(files, fault);
-        }
-        let fault = Hypothesis {
-            claimed,
-            given_up,
-            cut,
-            exposed,
-            linked,
-            ..fault.clone()
+        let plain =
+            claimed.is_empty() && cut.is_empty() && linked.is_empty() && given_up.is_empty();
+        let (mut view, seen) = if plain {
+            self.records.view(files, fault)
+        } else {
+            let fault = Hypothesis {
+                claimed,
+                given_up,
+                cut,
+                exposed,
+                linked,
+                ..fault.clone()
+            };
+            self.records.view(files, &fault)
         };
-        self.records.view(files, &fault)
+        view.struck = self.is_struck(ip);
+        (view, seen)
     }
 }
 
@@ -1572,7 +1590,10 @@ impl Hypothesis {
 
 /// The parts of `range` that carry none of `runs` (sorted, not
 /// overlapping).
-fn gaps_in(runs: &[(Range<u64>, Key)], range: Range<u64>) -> impl Iterator<Item = Range<u64>> {
+pub(super) fn gaps_in(
+    runs: &[(Range<u64>, Key)],
+    range: Range<u64>,
+) -> impl Iterator<Item = Range<u64>> {
     let first = runs.partition_point(|(run, _)| run.end <= range.start);
     let mut gaps = Vec::new();
     let mut at = range.start;
@@ -1611,6 +1632,7 @@ impl RecordView {
         self.unreadable.extend(other.unreadable.iter().cloned());
         self.machine |= other.machine;
         self.unowned |= other.unowned;
+        self.struck |= other.struck;
         self
     }
 
@@ -1650,6 +1672,7 @@ impl RecordView {
             machine,
             unreadable,
             unowned: self.unowned && !base.unowned,
+            struck: self.struck && !base.struck,
         }
     }
 }
@@ -1733,6 +1756,7 @@ impl StorageEngine {
             .insert(Arc::from(shard));
         self.state.holds_store_again(owner, path);
         self.state.note_owners_from(owner, &normalize_path(path));
+        self.state.settle_strikes(owner);
     }
 
     /// Keep a [`claim_family`](moonpool_buggify::record::claim_family) of
@@ -1748,6 +1772,7 @@ impl StorageEngine {
             .insert(Arc::from(prefix));
         self.state.holds_store_again(owner, path);
         self.state.note_owners_from(owner, &normalize_path(path));
+        self.state.settle_strikes(owner);
     }
 
     /// Keep a [`unit`](moonpool_buggify::record::unit) of a task of `owner`:
@@ -1776,6 +1801,7 @@ impl StorageEngine {
         for file_id in left {
             if let Some(file) = self.state.files.get_mut(&file_id) {
                 file.given_up = true;
+                file.struck.clear();
             }
         }
         self.state

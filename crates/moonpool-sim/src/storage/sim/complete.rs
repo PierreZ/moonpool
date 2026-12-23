@@ -1,9 +1,11 @@
 //! Operation completion: reads, writes, syncs and set-length, with the faults each one can land.
 
+use std::collections::BTreeSet;
 use std::{net::IpAddr, ops::Range};
 
 use super::engine::{StorageActions, StorageCompletion, StorageEngine, misdirected_read_offset};
 use super::records::{Hypothesis, Rekey};
+use super::shards::Keys;
 use super::{
     FileId, HandleId, OperationId,
     state::{PendingStorageOp, StorageState},
@@ -96,7 +98,11 @@ impl StorageEngine {
                         })
                         .contains(&sector)
                 {
+                    let size = SECTOR_SIZE as u64;
+                    let bytes = sector * size..(sector + 1) * size;
+                    let struck = self.state.strike(owner_ip, &path, &[bytes], Keys::Now);
                     self.plant_latent(pending.file_id, sector);
+                    self.state.note_strike(pending.file_id, struck);
                     read_faulted = true;
                 }
             }
@@ -195,9 +201,12 @@ impl StorageEngine {
         }
         assert_reachable!("disk fault: read served from the wrong offset");
         let unrepaired = self.state.loses_unrepaired_copy(owner_ip, &fault);
+        let ranges = std::slice::from_ref(&asked);
+        let struck = self.state.strike(owner_ip, path, ranges, Keys::Now);
         if let Some(file) = self.state.files.get_mut(&file_id) {
             if unrepaired {
                 file.image.mark_damaged_bytes(asked);
+                self.state.note_strike(file_id, struck);
                 assert_reachable!(
                     "disk fault: a misdirected read cost a copy that repairs nothing"
                 );
@@ -269,6 +278,12 @@ impl StorageEngine {
             &config,
         );
         let mut fault_kind = None;
+        let struck = self.strike_of_write(
+            (owner_ip, &path),
+            &landing,
+            (offset, data.len()),
+            &pending.keys,
+        );
         match landing {
             WriteLanding::Eio { scripted } => {
                 let sectors = sector_range(offset, data.len());
@@ -280,23 +295,7 @@ impl StorageEngine {
                 ));
             }
             WriteLanding::Phantom => {
-                // Acknowledged, never applied: the bytes never reach the disk
-                // and a reader keeps seeing the old contents. A write past
-                // the end still moves the end (the length is metadata the
-                // program was told about): the new bytes read as the fill,
-                // damaged like the rest, so the loss stays visible.
-                let end = offset.saturating_add(data.len() as u64);
-                if let Some(file) = self.state.files.get_mut(&pending.file_id)
-                    && file.image.size() < end
-                {
-                    file.image.set_len(end);
-                }
-                self.record(
-                    &path,
-                    StorageFaultKind::PhantomWrite,
-                    Some(sector_range(offset, data.len())),
-                );
-                self.mark_missed(pending.file_id, offset, &data);
+                self.swallow_write(pending.file_id, &path, offset, &data);
                 fault_kind = Some("phantom");
             }
             WriteLanding::At(landed_at) => {
@@ -334,6 +333,9 @@ impl StorageEngine {
         // Where the code meant the bytes to go, whatever the disk did: the
         // damage marks say when they did not get there.
         self.land_keys(pending.file_id, offset, data.len(), &pending.keys);
+        if fault_kind.is_some() {
+            self.state.note_strike(pending.file_id, struck);
+        }
         self.fail_writeback((owner_ip, pending.file_id), &path, &config, actions);
         if let Some(write_kind) = fault_kind {
             actions.fault(SimFaultEvent::StorageWriteFault {
@@ -343,6 +345,52 @@ impl StorageEngine {
             });
         }
         Ok(StorageCompletion::Write { len: data.len() })
+    }
+
+    /// What a fault on a write of `len` bytes at `offset` strikes. It reads
+    /// what the price read: the disk before the write, with the keys that the
+    /// write brings.
+    fn strike_of_write(
+        &mut self,
+        (owner_ip, path): (IpAddr, &str),
+        landing: &WriteLanding,
+        (offset, len): (u64, usize),
+        keys: &[(Range<u64>, Key)],
+    ) -> BTreeSet<u64> {
+        let landed_at = match landing {
+            WriteLanding::At(landed_at) => *landed_at,
+            _ => offset,
+        };
+        let ranges = [offset, landed_at].map(|start| start..start.saturating_add(len as u64));
+        let rekey = Rekey {
+            path: path.to_string(),
+            bytes: ranges[0].clone(),
+            keys: keys.to_vec(),
+        };
+        self.state
+            .strike(owner_ip, path, &ranges, Keys::Written(&rekey))
+    }
+
+    /// Land a phantom write: the program hears that `data` is at `offset`,
+    /// and the disk never put it there.
+    fn swallow_write(&mut self, file_id: FileId, path: &str, offset: u64, data: &[u8]) {
+        // Acknowledged, never applied: the bytes never reach the disk
+        // and a reader keeps seeing the old contents. A write past
+        // the end still moves the end (the length is metadata the
+        // program was told about): the new bytes read as the fill,
+        // damaged like the rest, so the loss stays visible.
+        let end = offset.saturating_add(data.len() as u64);
+        if let Some(file) = self.state.files.get_mut(&file_id)
+            && file.image.size() < end
+        {
+            file.image.set_len(end);
+        }
+        self.record(
+            path,
+            StorageFaultKind::PhantomWrite,
+            Some(sector_range(offset, data.len())),
+        );
+        self.mark_missed(file_id, offset, data);
     }
 
     /// Decide what the disk does with one write: refuse it, swallow it, or
@@ -552,6 +600,7 @@ impl StorageEngine {
             file.image.sync(point, &config, &weigh);
         }
         self.state.settle_short_writes(pending.file_id);
+        self.state.settle_strikes(owner_ip);
         let Some(file) = self.state.files.get_mut(&pending.file_id) else {
             return Ok(());
         };
@@ -702,12 +751,16 @@ impl StorageEngine {
             });
         let random_hit = planted.is_some();
         if let Some(page) = planted {
+            let size = SECTOR_SIZE as u64;
+            let bytes = page.start * size..page.end * size;
+            let struck = self.state.strike(owner_ip, path, &[bytes], Keys::Now);
             if let Some(file) = self.state.files.get_mut(&file_id) {
                 for sector in page.clone() {
                     file.image.make_unreadable(sector);
                 }
             }
             self.mark_damaged(file_id, page);
+            self.state.note_strike(file_id, struck);
         }
         if latent && !targeted && !random_hit {
             assert_reachable!("disk fault: a latent sector error failed a read again");
@@ -879,6 +932,10 @@ impl StorageEngine {
             return;
         }
         let weigh = self.state.weigher(owner_ip, path);
+        // A revert takes the keys of the write back: the price read the disk
+        // with them.
+        let ranges: Vec<Range<u64>> = lost.damage.into_iter().map(|(_, bytes)| bytes).collect();
+        let mut struck = self.state.strike(owner_ip, path, &ranges, Keys::Now);
         let Some(file) = self.state.files.get_mut(&file_id) else {
             return;
         };
@@ -895,7 +952,10 @@ impl StorageEngine {
         if revert {
             let taken = sectors.iter().copied().collect();
             self.state.take_back_writes(file_id, &taken);
+            // The file can be in no store without the keys it lost.
+            struck.extend(self.state.struck_by(owner_ip, path, &ranges, Keys::Now));
         }
+        self.state.note_strike(file_id, struck);
         self.state.note_taken_from(owner_ip, file_id, &before);
         if sectors.is_empty() {
             // Every write put the bytes the device held: only the error is

@@ -367,6 +367,7 @@ impl StorageEngine {
                     short_writes: Vec::new(),
                     garbage: BTreeMap::new(),
                     given_up: false,
+                    struck: BTreeSet::new(),
                 },
             );
             // A file is there again: the name no longer counts as lost,
@@ -785,9 +786,17 @@ impl StorageEngine {
         path: &str,
         bytes: Range<u64>,
     ) -> Result<(), StorageError> {
+        let struck = self.state.strike(
+            owner,
+            path,
+            std::slice::from_ref(&bytes),
+            super::shards::Keys::Now,
+        );
+        let file_id = self.file_id_of(owner, path)?;
         let file = self.file_of(owner, path)?;
         let len = file.image.durable_size();
         if file.image.corrupt_bytes(bytes.clone()) {
+            self.state.note_strike(file_id, struck);
             Ok(())
         } else {
             Err(StorageError::OutOfRange {
@@ -1044,6 +1053,7 @@ impl StorageEngine {
                 self.drop_file_if_unlinked(file_id);
             }
         }
+        self.state.settle_strikes(owner_ip);
         self.state
             .durable_directories
             .retain(|(owner, entry)| *owner != owner_ip || parent_directory(entry) != directory);
@@ -2261,14 +2271,7 @@ impl StorageEngine {
         self.state.records.crashed(ip);
         // What the crash tore, the boot never finished writing: those
         // declarations are abandoned.
-        let images: Vec<&crate::storage::image::FileImage> = self
-            .state
-            .path_to_file
-            .range((ip, String::new())..)
-            .take_while(|((owner, _), _)| *owner == ip)
-            .filter_map(|(_, file_id)| self.state.files.get(file_id).map(|file| &file.image))
-            .collect();
-        let torn = self.state.records.torn(images);
+        let torn = self.torn_declarations(ip);
         // A sector that kept a torn write shows what that write replaced,
         // damaged: neither version is on the disk.
         for (file_id, before, sectors) in kept_new {
@@ -2281,6 +2284,8 @@ impl StorageEngine {
         }
         self.state.records.abandon(torn);
         self.state.note_owners_of_lost_entries(ip);
+        // A name that the crash kept is on the disk now, and so is its store.
+        self.state.settle_strikes(ip);
 
         let mut actions = StorageActions::default();
         self.end_in_flight_io(ip, &file_ids, close_files, &mut actions);
@@ -2289,6 +2294,18 @@ impl StorageEngine {
             actions.fault(event);
         }
         actions
+    }
+
+    /// The declarations that the crash of `ip` tore, on the disk as it left it.
+    fn torn_declarations(&self, ip: IpAddr) -> Vec<u64> {
+        let images: Vec<&crate::storage::image::FileImage> = self
+            .state
+            .path_to_file
+            .range((ip, String::new())..)
+            .take_while(|((owner, _), _)| *owner == ip)
+            .filter_map(|(_, file_id)| self.state.files.get(file_id).map(|file| &file.image))
+            .collect();
+        self.state.records.torn(images)
     }
 
     /// Wipe `ip`'s storage: the process reboots onto a replacement disk.

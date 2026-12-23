@@ -48,9 +48,9 @@
 //!    (`"10.0.1.1"`) or an IP and a port (`"10.0.1.1:4500"`).
 //! 5. **Damage is repaired unless the call says otherwise.** A store that
 //!    checks nothing while it runs says `repairs = false` (after `next`, if
-//!    any), and the shard remembers it. Such a store reads around bytes
-//!    no `record!` names, and serves; it refuses its copy at its next load
-//!    once one of its records does not read. So it declares, for each
+//!    any), and the shard remembers it. Such a store reads around its bytes
+//!    that no `record!` names, and serves; it refuses its copy at its next
+//!    load once one of its records does not read. So it declares, for each
 //!    record, only the bytes it cannot rebuild from the rest. The
 //!    simulator counts a damaged record, or a ruined copy, as a lost copy,
 //!    and it is a loss for good.
