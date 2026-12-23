@@ -331,6 +331,9 @@ impl StorageEngine {
         }
 
         let file_id = if let Some(existing_id) = self.state.path_to_file.get(&name).copied() {
+            if options.is_truncate() {
+                self.state.settle_strikes(owner_ip);
+            }
             if options.is_truncate()
                 && let Some(file) = self.state.files.get_mut(&existing_id)
             {
@@ -507,6 +510,7 @@ impl StorageEngine {
         if self.is_directory(owner_ip, &path) {
             return Err(StorageError::IsADirectory { path });
         }
+        self.state.settle_strikes(owner_ip);
         let Some(file_id) = self.state.path_to_file.remove(&(owner_ip, path.clone())) else {
             return Err(StorageError::NotFound { path });
         };
@@ -599,6 +603,7 @@ impl StorageEngine {
                 .then(StorageActions::default)
                 .ok_or(StorageError::NotFound { path: from });
         }
+        self.state.settle_strikes(owner_ip);
         let Some(file_id) = self.state.path_to_file.remove(&from_name) else {
             return Err(StorageError::NotFound { path: from });
         };

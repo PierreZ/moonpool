@@ -289,9 +289,7 @@ impl StorageState {
         ranges: &[Range<u64>],
         keys: Keys,
     ) -> BTreeSet<u64> {
-        if let Some(file_id) = self.path_to_file.get(&(ip, normalize_path(path))).copied() {
-            self.forget_repaired_strikes(file_id);
-        }
+        self.settle_strikes(ip);
         self.struck_by(ip, path, ranges, keys)
     }
 
@@ -300,31 +298,57 @@ impl StorageState {
     pub(super) fn note_strike(&mut self, file_id: FileId, sectors: BTreeSet<u64>) {
         if let Some(file) = self.files.get_mut(&file_id) {
             file.struck.extend(sectors);
-        }
-        self.forget_repaired_strikes(file_id);
-    }
-
-    /// Forget the struck sectors of a file that hold no damage any more:
-    /// what damages them next is another fault. Each fault and each crash
-    /// does it before it damages the file.
-    pub(super) fn forget_repaired_strikes(&mut self, file_id: FileId) {
-        if let Some(file) = self.files.get_mut(&file_id) {
             file.forget_repaired_strikes();
         }
     }
 
     /// Whether a file of no store on `ip` is still damaged by a fault, or
-    /// would be once a crash brings its name back.
+    /// would be once a crash brings its name back. Damage in a file of a
+    /// store is a loss of that store only, also when the fault came before
+    /// the store: a journal writes its first files before its first record.
     pub(super) fn is_struck(&self, ip: IpAddr) -> bool {
-        [&self.path_to_file, &self.durable_paths]
+        self.struck_names(ip).into_iter().any(|(file_id, path)| {
+            self.files[&file_id].is_struck() && !self.is_in_store(ip, path, Keys::Now)
+        })
+    }
+
+    /// The files of `ip` that a fault struck, with the name that the program
+    /// sees, or the one on the disk for a file that has no other.
+    fn struck_names(&self, ip: IpAddr) -> BTreeMap<FileId, &str> {
+        let mut struck = BTreeMap::new();
+        for names in [&self.path_to_file, &self.durable_paths] {
+            let of_machine = names
+                .range((ip, String::new())..)
+                .take_while(|((owner, _), _)| *owner == ip);
+            for ((_, path), file_id) in of_machine {
+                let file = self.files.get(file_id);
+                if file.is_some_and(|file| !file.struck.is_empty()) {
+                    struck.entry(*file_id).or_insert(path.as_str());
+                }
+            }
+        }
+        struck
+    }
+
+    /// End the strikes of `ip` that are over: the code repaired the sector,
+    /// or the file is in a store now. It runs before each act that can take
+    /// a store away from a directory (a write, a rename, a delete, a crash),
+    /// so no act but a fault makes a strike.
+    pub(super) fn settle_strikes(&mut self, ip: IpAddr) {
+        let in_store: Vec<(FileId, bool)> = self
+            .struck_names(ip)
             .into_iter()
-            .flat_map(|names| {
-                names
-                    .range((ip, String::new())..)
-                    .take_while(|((owner, _), _)| *owner == ip)
-            })
-            .filter_map(|(_, file_id)| self.files.get(file_id))
-            .any(FileState::is_struck)
+            .map(|(file_id, path)| (file_id, self.is_in_store(ip, path, Keys::Now)))
+            .collect();
+        for (file_id, in_store) in in_store {
+            if let Some(file) = self.files.get_mut(&file_id) {
+                if in_store {
+                    file.struck.clear();
+                } else {
+                    file.forget_repaired_strikes();
+                }
+            }
+        }
     }
 
     /// The code of `ip` renamed the file at `from` to `to`. A file with a
@@ -3816,11 +3840,13 @@ mod tests {
         }
     }
 
-    /// Damage in a file of no store keeps its price when another machine or
-    /// this one writes a store in a directory of that name, until the code
-    /// writes the file again.
+    /// Damage in a file of no store keeps its price when another machine
+    /// writes a store in a directory of that name, or this one in another
+    /// directory, until the code writes the file again.
     #[test]
     fn a_store_elsewhere_makes_no_manifest_free() {
+        const IN_E: &[(&str, Said)] = &[("e/f", Said::OtherRecord(1))];
+        const IN_K: &[(&str, Said)] = &[("k/f", Said::OtherRecord(1))];
         let (mut sim, book) = world();
         declare_no_repairs(&book);
         for machine in [A, B, C] {
@@ -3829,14 +3855,39 @@ mod tests {
         write_on(&mut sim, A, &[("e/manifest", Said::Nothing)], true);
         sim.corrupt_process_file_bytes(ip(A), "e/manifest", 0..512)
             .expect("corrupt");
-        for machine in [C, A] {
-            write_on(&mut sim, machine, &[("e/f", Said::OtherRecord(1))], true);
+        write_in_new(&mut sim, &["k"], &[]);
+        for (machine, files) in [(C, IN_E), (A, IN_K)] {
+            write_on(&mut sim, machine, files, true);
             sim.refresh_shard_copies(None);
             assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]), "{machine} wrote");
         }
         write_on(&mut sim, A, &[("e/manifest", Said::Nothing)], true);
         sim.refresh_shard_copies(None);
         assert_eq!(book.lost("s"), BTreeSet::new(), "the code wrote it again");
+    }
+
+    /// A journal writes its reserve before its first record or claim. A
+    /// fault there costs every copy on the machine, until the directory is a
+    /// store: then the damage is in that store, which reads around it, and
+    /// the copy beside it is whole. No later act brings the strike back.
+    #[test]
+    fn a_strike_on_a_store_that_is_created_ends_when_the_store_is_there() {
+        let (mut sim, book) = manifests_beside_stores();
+        let lost = |sim: &SimWorld| {
+            sim.refresh_shard_copies(None);
+            book.lost("s")
+        };
+        write_in_new(&mut sim, &["new"], &[("new/reserve", Said::Nothing)]);
+        let landed = sim.corrupt_process_file_bytes_gated(ip(A), "new/reserve", 0..512);
+        assert!(landed.expect("the file is there"));
+        assert_eq!(lost(&sim), BTreeSet::from([ip(A)]), "no store yet");
+        write_in_new(&mut sim, &[], &[("new/meta", Said::OtherRecord(1))]);
+        assert_eq!(lost(&sim), BTreeSet::new(), "the store is there");
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            provider.delete("new/meta").await.expect("delete");
+        });
+        assert_eq!(lost(&sim), BTreeSet::new(), "the code took it away");
     }
 
     /// A file of no store that a fault damaged is deleted, and a crash

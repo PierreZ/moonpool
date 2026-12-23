@@ -60,7 +60,8 @@ pub(crate) struct FileState {
     /// The sectors that a fault damaged while the file was in no store (the
     /// manifest of a machine). Such a fault costs every shard on the
     /// machine its copy, also one whose code repairs no damage, until the
-    /// code writes the sectors again and syncs them. Only the fault that
+    /// code writes the sectors again and syncs them, or the directory of the
+    /// file is a store. Only the fault that
     /// lands sets it, so nothing that the code or a crash does later makes
     /// old damage cost more.
     pub(crate) struck: BTreeSet<u64>,
