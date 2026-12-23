@@ -1483,10 +1483,31 @@ impl super::state::StorageState {
         ip: IpAddr,
         fault: &Hypothesis,
     ) -> (RecordView, SeenDeclarations) {
+        self.read_files(ip, fault, |_| true)
+    }
+
+    /// Whether the disk of `ip` shows damage or a loss in the store of
+    /// `directory` that no shard owns, so it costs others on the machine.
+    pub(super) fn costs_others(&self, ip: IpAddr, directory: &str) -> bool {
+        let mut fault = self.disk_now(ip);
+        fault.lost.retain(|path| directory_of(path) == directory);
+        fault.unsaid = Unsaid::Nothing;
+        let (view, _) = self.read_files(ip, &fault, |path| directory_of(path) == directory);
+        view.machine || view.unowned
+    }
+
+    /// [`read_records`](Self::read_records) of the files that `reads` names.
+    fn read_files(
+        &self,
+        ip: IpAddr,
+        fault: &Hypothesis,
+        reads: impl Fn(&str) -> bool,
+    ) -> (RecordView, SeenDeclarations) {
         let files = self
             .path_to_file
             .range((ip, String::new())..)
             .take_while(|((owner, _), _)| *owner == ip)
+            .filter(|((_, path), _)| reads(path))
             .filter_map(|((_, path), file_id)| {
                 self.files
                     .get(file_id)
@@ -1996,6 +2017,9 @@ impl StorageEngine {
     /// `shard`. A file may belong to the copies of several shards (two
     /// shards over one store): each claim adds its shard.
     pub(crate) fn claim_file(&mut self, owner: IpAddr, shard: &str, path: &str) {
+        // The claim of the code outlives the one that the engine kept.
+        let name = (owner, normalize_path(path));
+        self.state.kept_owners.remove(&(name, Arc::from(shard)));
         self.state
             .claims
             .entry(owner)

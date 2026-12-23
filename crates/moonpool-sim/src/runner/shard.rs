@@ -836,6 +836,11 @@ impl ShardBook {
             .collect()
     }
 
+    /// Whether `ip` holds a copy of `name`.
+    pub(crate) fn holds(&self, ip: IpAddr, name: &str) -> bool {
+        self.lock().engine.holds(ip, name)
+    }
+
     /// The guard that a `Dynamic` group holds on `ip`, while no declaration
     /// named it.
     pub(crate) fn guard_of(&self, ip: IpAddr) -> Option<String> {
@@ -1062,7 +1067,11 @@ impl Sink for ShardSink {
             "shard declared"
         );
         let name = declaration.name.clone();
-        self.book.declare(declarer, at, declaration);
+        let declare = || self.book.declare(declarer, at, declaration);
+        match &world {
+            Ok(world) => world.declare_in_families(&name, declare),
+            Err(_) => declare(),
+        }
         // A first call counts each listed machine whole, as no disk was
         // read for the shard yet: read them now, so a copy that holds no
         // record of a keyed shard counts empty before any fault is judged

@@ -508,6 +508,9 @@ pub(crate) struct StorageState {
     /// machine holds a copy of every shard it is a member of whose name
     /// starts with one of them. A wipe forgets them.
     pub(crate) families: BTreeMap<IpAddr, BTreeMap<String, BTreeSet<Arc<str>>>>,
+    /// The claims that [`keep_owners`](Self::keep_owners) added for a shard
+    /// that ended: the machine, the file and the shard.
+    pub(crate) kept_owners: BTreeSet<(Name, Arc<str>)>,
     /// The directories whose store each machine's code gave up
     /// (`moonpool_buggify::record::give_up`), normalized: no file there
     /// holds a copy, until the code declares or claims one there again. A
@@ -586,6 +589,7 @@ impl StorageState {
             records: super::records::RecordBook::default(),
             claims: BTreeMap::new(),
             families: BTreeMap::new(),
+            kept_owners: BTreeSet::new(),
             given_up: BTreeMap::new(),
             cut_files: BTreeMap::new(),
             units: Vec::new(),
