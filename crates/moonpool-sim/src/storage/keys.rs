@@ -110,26 +110,23 @@ impl KeyMap {
         self.clear(len..u64::MAX);
     }
 
+    /// The runs that reach into `range`, whole, in the order of the bytes.
+    pub(crate) fn touching(&self, range: Range<u64>) -> impl Iterator<Item = (Range<u64>, Key)> {
+        let before = self.runs.range(..range.start).next_back();
+        before
+            .filter(|(start, (end, _))| *end > range.start && **start < range.end)
+            .into_iter()
+            .chain(self.runs.range(range.start..range.end.max(range.start)))
+            .map(|(&start, &(end, key))| (start..end, key))
+    }
+
     /// The keys on the bytes of `range`, each with the part of its run that
     /// lies inside the range, in the order of the bytes.
     pub(crate) fn overlapping(&self, range: Range<u64>) -> impl Iterator<Item = (Range<u64>, Key)> {
-        let before = self
-            .runs
-            .range(..range.start)
-            .next_back()
-            .filter(|(_, (end, _))| *end > range.start)
-            .map(|(&start, &run)| (start, run));
-        let inside = self
-            .runs
-            .range(range.clone())
-            .map(|(&start, &run)| (start, run));
-        before
-            .into_iter()
-            .chain(inside)
-            .filter_map(move |(start, (end, key))| {
-                let bytes = start.max(range.start)..end.min(range.end);
-                (!bytes.is_empty()).then_some((bytes, key))
-            })
+        self.touching(range.clone()).filter_map(move |(run, key)| {
+            let bytes = run.start.max(range.start)..run.end.min(range.end);
+            (!bytes.is_empty()).then_some((bytes, key))
+        })
     }
 
     /// Whether some byte of `range` has no key.
@@ -175,6 +172,28 @@ mod tests {
             assert!(!bytes.is_empty(), "no run is empty");
             assert!(bytes.start >= last_end, "runs do not overlap");
             last_end = bytes.end;
+        }
+    }
+
+    #[test]
+    fn the_runs_that_touch_a_range_come_whole() {
+        let mut map = KeyMap::default();
+        map.assign(0..10, 1);
+        map.assign(10..20, 2);
+        map.assign(30..40, 3);
+        // `touching` answers what a look at each run finds, also for a range
+        // that is empty or reversed.
+        for start in 0..45 {
+            for end in 0..45 {
+                let reaches = |run: &Range<u64>| run.start < end && start < run.end;
+                let wanted: Vec<_> = map.runs().filter(|(run, _)| reaches(run)).collect();
+                let range = Range { start, end };
+                assert_eq!(
+                    map.touching(range).collect::<Vec<_>>(),
+                    wanted,
+                    "{start}..{end}"
+                );
+            }
         }
     }
 

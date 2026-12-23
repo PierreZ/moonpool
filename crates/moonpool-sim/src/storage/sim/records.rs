@@ -130,8 +130,11 @@ pub(crate) struct RecordBook {
     /// Every declaration that may still have a key on some disk, by number.
     declarations: BTreeMap<u64, Declaration>,
     /// The declarations with a location that no write has covered yet, in
-    /// the order of the calls.
+    /// the order of the calls, which is the order of the numbers.
     pending: Vec<u64>,
+    /// The declarations from this number on were made after the last
+    /// [`drop_landed`](Self::drop_landed).
+    fresh_from: u64,
     /// The declarations with adopted bytes that their owner may still
     /// write (see `Location::adopted`).
     adopting: BTreeSet<u64>,
@@ -268,33 +271,121 @@ struct BareDamage {
 /// The shards of the keys in each directory.
 type Directories = BTreeMap<String, BTreeSet<Arc<str>>>;
 
-/// The copy of one record: the number of its declaration, whether it is
-/// damaged, and whether every location of it is.
-type CopyState = (u64, bool, bool);
-
 /// Key runs of one file: the bytes and the key they carry.
 type KeyRuns = Vec<(Range<u64>, Key)>;
 
-/// The declarations one disk shows, by number.
-pub(crate) type SeenDeclarations = BTreeMap<u64, Seen>;
-
-/// What one declaration shows on one disk.
+/// The declarations one disk shows, in the order of their numbers. A view
+/// reads every record of a disk, so they stand in one flat list.
 #[derive(Debug, Default)]
-pub(crate) struct Seen {
-    /// For each location: the bytes that carry its key, and whether any of
+pub(crate) struct SeenDeclarations(Vec<Place>);
+
+/// What one disk shows of one location.
+#[derive(Debug)]
+struct Place {
+    /// The declaration, and the location inside it.
+    number: u64,
+    index: u16,
+    /// The bytes that carry its key.
+    carried: u64,
+    /// Whether any of them is damaged.
+    damaged: bool,
+}
+
+/// What one declaration shows on one disk: its locations with a key there.
+#[derive(Debug, Clone, Copy)]
+struct Seen<'a>(&'a [Place]);
+
+impl Seen<'_> {
+    /// The bytes of location `index` that carry its key, and whether any of
     /// them is damaged.
-    locations: BTreeMap<u16, (u64, bool)>,
+    fn at(self, index: u16) -> (u64, bool) {
+        let place = self.0.iter().find(|place| place.index == index);
+        place.map_or((0, false), |place| (place.carried, place.damaged))
+    }
+
+    fn is_damaged(self) -> bool {
+        self.0.iter().any(|place| place.damaged)
+    }
+}
+
+impl SeenDeclarations {
+    /// Put the places in order, and join those of one location.
+    fn new(mut places: Vec<Place>) -> Self {
+        places.sort_by_key(|place| (place.number, place.index));
+        places.dedup_by(|next, first| {
+            let same = (next.number, next.index) == (first.number, first.index);
+            if same {
+                first.carried += next.carried;
+                first.damaged |= next.damaged;
+            }
+            same
+        });
+        Self(places)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u64, Seen<'_>)> {
+        self.0
+            .chunk_by(|a, b| a.number == b.number)
+            .map(|places| (places[0].number, Seen(places)))
+    }
+
+    /// Forget the declarations `numbers`.
+    fn remove(&mut self, numbers: &BTreeSet<u64>) {
+        if !numbers.is_empty() {
+            self.0.retain(|place| !numbers.contains(&place.number));
+        }
+    }
+}
+
+/// The byte ranges that a fault damages in one file, in order and joined, so
+/// that a look at one record does not read them all.
+struct Hits(Vec<Range<u64>>);
+
+impl Hits {
+    fn on(path: &str, damage: &[(String, Range<u64>)]) -> Self {
+        let mut hits: Vec<Range<u64>> = damage
+            .iter()
+            .filter(|(at, _)| at == path)
+            .map(|(_, hit)| hit.clone())
+            .collect();
+        hits.sort_by_key(|hit| (hit.start, hit.end));
+        hits.dedup_by(|next, first| {
+            let touch = next.start <= first.end;
+            if touch {
+                first.end = first.end.max(next.end);
+            }
+            touch
+        });
+        Self(hits)
+    }
+
+    fn overlaps(&self, bytes: &Range<u64>) -> bool {
+        let first = self.0.partition_point(|hit| hit.end <= bytes.start);
+        self.0.get(first).is_some_and(|hit| overlaps(hit, bytes))
+    }
+}
+
+/// The shards of `declarations`, each once. The book keeps each name once
+/// ([`RecordBook::intern`]), and neighbours in a file are mostly of one
+/// shard, so only a change of the name costs a search.
+fn distinct_shards<'a>(declarations: impl Iterator<Item = &'a Declaration>) -> BTreeSet<Arc<str>> {
+    let mut shards = BTreeSet::new();
+    let mut last: Option<&Arc<str>> = None;
+    for declaration in declarations {
+        if last.is_none_or(|last| !Arc::ptr_eq(last, &declaration.shard)) {
+            shards.insert(Arc::clone(&declaration.shard));
+            last = Some(&declaration.shard);
+        }
+    }
+    shards
 }
 
 impl RecordBook {
     /// The shards whose declarations key some byte of `image`.
     pub(crate) fn shards_keyed_in(&self, image: &FileImage) -> BTreeSet<Arc<str>> {
-        image
-            .keys()
-            .runs()
-            .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
-            .map(|declaration| Arc::clone(&declaration.shard))
-            .collect()
+        distinct_shards(
+            (image.keys().runs()).filter_map(|(_, key)| self.declarations.get(&split_key(key).0)),
+        )
     }
 
     /// The shards of the declarations that `keys` name.
@@ -316,25 +407,21 @@ impl RecordBook {
     /// [`shards_keyed_in`](Self::shards_keyed_in) without the abandoned
     /// declarations: their keys count as no key (rule 6).
     pub(crate) fn shards_alive_in(&self, image: &FileImage) -> BTreeSet<Arc<str>> {
-        image
-            .keys()
-            .runs()
-            .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
-            .filter(|declaration| !declaration.abandoned)
-            .map(|declaration| Arc::clone(&declaration.shard))
-            .collect()
+        distinct_shards(
+            (image.keys().runs())
+                .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
+                .filter(|declaration| !declaration.abandoned),
+        )
     }
 
     /// The shards whose declarations key some byte of `image` as of its
     /// last sync: what a file a crash brings back holds.
     pub(crate) fn shards_durably_keyed_in(&self, image: &FileImage) -> BTreeSet<Arc<str>> {
-        image
-            .keys()
-            .runs()
-            .chain(image.durable_keys().runs())
-            .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
-            .map(|declaration| Arc::clone(&declaration.shard))
-            .collect()
+        distinct_shards(
+            (image.keys().runs())
+                .chain(image.durable_keys().runs())
+                .filter_map(|(_, key)| self.declarations.get(&split_key(key).0)),
+        )
     }
 
     /// Keep a `record!` call made by a task of `owner`, and give back its
@@ -492,20 +579,34 @@ impl RecordBook {
                 at.adopted.append(&mut at.unwritten);
             }
         }
-        self.drop_landed();
+        self.drop_landed([number]);
     }
 
-    /// Forget the pending declarations that wait for no write any more.
-    fn drop_landed(&mut self) {
-        let declarations = &self.declarations;
-        self.pending.retain(|number| {
-            declarations.get(number).is_some_and(|declaration| {
-                declaration
-                    .locations
-                    .iter()
-                    .any(|location| !location.unwritten.is_empty())
-            })
-        });
+    /// Whether declaration `number` still waits for a write.
+    fn is_pending(&self, number: u64) -> bool {
+        self.pending.binary_search(&number).is_ok()
+    }
+
+    /// Forget the pending declarations that wait for no write any more. It
+    /// looks only at `touched`, so each change of `Location::unwritten` must
+    /// pass its declaration here. It also looks at the ones declared since the
+    /// last call: a declaration with no byte to write waits for nothing.
+    fn drop_landed(&mut self, touched: impl IntoIterator<Item = u64>) {
+        let fresh = self
+            .pending
+            .partition_point(|number| *number < self.fresh_from);
+        let mut numbers = self.pending[fresh..].to_vec();
+        numbers.extend(touched);
+        self.fresh_from = self.next;
+        for number in numbers {
+            let waits = self.declarations.get(&number).is_some_and(|declaration| {
+                let mut locations = declaration.locations.iter();
+                locations.any(|location| !location.unwritten.is_empty())
+            });
+            if !waits && let Ok(at) = self.pending.binary_search(&number) {
+                self.pending.remove(at);
+            }
+        }
     }
 
     /// The one copy of `name` the book keeps.
@@ -595,6 +696,7 @@ impl RecordBook {
         bytes: &Range<u64>,
         keys: &[(Range<u64>, Key)],
     ) {
+        let mut touched = Vec::new();
         for number in &self.pending {
             let Some(declaration) = self.declarations.get_mut(number) else {
                 continue;
@@ -607,8 +709,13 @@ impl RecordBook {
                     continue;
                 }
                 let own = key_of(*number, index);
-                let taken = keys
+                // The runs are in the order of the bytes, so those that reach
+                // into the location stand together. The others take nothing.
+                let at = &location.bytes;
+                let first = keys.partition_point(|(run, _)| run.end <= at.start);
+                let taken = keys[first..]
                     .iter()
+                    .take_while(|(run, _)| run.start < at.end)
                     .filter(|(run, key)| *key != own && overlaps(run, bytes))
                     .map(|(run, _)| run.clone());
                 for run in taken {
@@ -617,10 +724,11 @@ impl RecordBook {
                         .iter()
                         .flat_map(|part| subtract(part, &run))
                         .collect();
+                    touched.push(*number);
                 }
             }
         }
-        self.drop_landed();
+        self.drop_landed(touched);
     }
 
     /// The write that carried `keys` landed: its locations are written
@@ -643,7 +751,7 @@ impl RecordBook {
                     .collect();
             }
         }
-        self.drop_landed();
+        self.drop_landed(keys.iter().map(|(_, key)| split_key(*key).0));
     }
 
     /// The boot of the process at `ip` ended (a crash, a wipe, an exit at
@@ -768,7 +876,7 @@ impl RecordBook {
     /// abandoned.
     pub(crate) fn any_whole<'a>(&self, maps: impl IntoIterator<Item = &'a KeyMap>) -> bool {
         self.carried(maps).iter().any(|(number, locations)| {
-            !self.pending.contains(number)
+            !self.is_pending(*number)
                 && self.declarations.get(number).is_some_and(|declaration| {
                     let mut places = (0u16..).zip(&declaration.locations);
                     !declaration.abandoned
@@ -852,13 +960,20 @@ impl RecordBook {
     ) -> [Directories; 2] {
         let mut dirs = [Directories::new(), Directories::new()];
         for (path, _, runs) in files {
-            for (_, key) in runs {
-                let number = split_key(*key).0;
-                if let Some(declaration) = self.declarations.get(&number) {
-                    dirs[usize::from(abandoned.contains(&number))]
-                        .entry(directory_of(path).to_string())
+            for (is_abandoned, dirs) in [false, true].into_iter().zip(&mut dirs) {
+                if is_abandoned && abandoned.is_empty() {
+                    continue;
+                }
+                let numbers = runs.iter().map(|(_, key)| split_key(*key).0);
+                let shards = distinct_shards(
+                    numbers
+                        .filter(|number| abandoned.contains(number) == is_abandoned)
+                        .filter_map(|number| self.declarations.get(&number)),
+                );
+                if !shards.is_empty() {
+                    dirs.entry(directory_of(path).to_string())
                         .or_default()
-                        .insert(Arc::clone(&declaration.shard));
+                        .extend(shards);
                 }
             }
         }
@@ -892,37 +1007,26 @@ impl RecordBook {
                 (path, image, runs)
             })
             .collect();
-        let mut seen = SeenDeclarations::new();
+        let mut places = Vec::new();
         for (path, image, runs) in &files {
-            let struck = |bytes: &Range<u64>| {
-                fault
-                    .damage
-                    .iter()
-                    .any(|(at, hit)| at == path && overlaps(hit, bytes))
-            };
-            let damaged =
-                |bytes: &Range<u64>| image.damage_overlaps(bytes.clone()) || struck(bytes);
+            let hits = Hits::on(path, &fault.damage);
             for (bytes, key) in runs {
                 let (number, index) = split_key(*key);
                 let Some(declaration) = self.declarations.get(&number) else {
                     continue;
                 };
-                let inside = declaration
-                    .locations
-                    .get(usize::from(index))
-                    .map_or(0, |at| overlap(bytes, &at.bytes));
-                let entry = seen
-                    .entry(number)
-                    .or_default()
-                    .locations
-                    .entry(index)
-                    .or_default();
-                entry.0 += inside;
-                entry.1 |= damaged(bytes);
+                let location = declaration.locations.get(usize::from(index));
+                places.push(Place {
+                    number,
+                    index,
+                    carried: location.map_or(0, |at| overlap(bytes, &at.bytes)),
+                    damaged: image.damage_overlaps(bytes.clone()) || hits.overlaps(bytes),
+                });
             }
         }
+        let mut seen = SeenDeclarations::new(places);
         let abandoned = self.abandoned_in(&seen, fault);
-        seen.retain(|number, _| !abandoned.contains(number));
+        seen.remove(&abandoned);
         // Directories with damage on bytes with no key.
         let mut bare_damage: BTreeMap<String, BareDamage> = BTreeMap::new();
         for path in &fault.lost {
@@ -931,6 +1035,9 @@ impl RecordBook {
         }
         let mut bare_files = BTreeSet::new();
         for (path, image, runs) in &files {
+            if !fault.may_hurt(path, image) {
+                continue;
+            }
             let kept: Vec<(Range<u64>, Key)> = runs
                 .iter()
                 .filter(|(_, key)| {
@@ -1004,34 +1111,46 @@ impl RecordBook {
         if bare.is_empty() {
             return BTreeSet::new();
         }
-        let files_of = |declaration: &Declaration| -> BTreeSet<Arc<str>> {
-            let locations = declaration.locations.iter();
-            locations.map(|at| Arc::clone(&at.path)).collect()
-        };
-        let mut hurt: BTreeSet<Arc<str>> = bare.iter().map(|path| path.as_str().into()).collect();
-        let mut spans = Vec::new();
-        for (number, seen) in seen {
-            let Some(declaration) = self.declarations.get(number) else {
+        let mut hurt = bare.clone();
+        // The files that share a record, once for all the records they share.
+        // The book keeps each path once, so its address names it.
+        let mut spans: BTreeMap<(*const u8, *const u8), &Declaration> = BTreeMap::new();
+        let mut wide = Vec::new();
+        for (number, seen) in seen.iter() {
+            let Some(declaration) = self.declarations.get(&number) else {
                 continue;
             };
-            let files = files_of(declaration);
-            if files.len() >= 2 {
-                spans.push((declaration.store.to_string(), files));
-            } else if seen.locations.values().any(|(_, damaged)| *damaged) {
-                hurt.extend(files);
+            let first = &declaration.locations[0].path;
+            let mut others = (declaration.locations.iter()).filter(|at| at.path != *first);
+            match (others.next(), others.next()) {
+                (None, _) if seen.is_damaged() && !hurt.contains(&**first) => {
+                    hurt.insert(first.to_string());
+                }
+                (None, _) => {}
+                (Some(other), None) => {
+                    let names = (first.as_ptr(), other.path.as_ptr());
+                    spans.entry(names).or_insert(declaration);
+                }
+                (Some(_), Some(_)) => wide.push(declaration),
             }
         }
-        spans.extend(linked.iter().filter_map(|files| {
-            let store = directory_of(files.first()?).to_string();
-            Some((store, files.clone()))
+        let mut together: Vec<(&str, BTreeSet<&str>)> = (spans.into_values().chain(wide))
+            .map(|declaration| {
+                let locations = declaration.locations.iter();
+                (&*declaration.store, locations.map(|at| &*at.path).collect())
+            })
+            .collect();
+        together.extend(linked.iter().filter_map(|files| {
+            let store = directory_of(files.first()?);
+            Some((store, files.iter().map(|path| &**path).collect()))
         }));
-        spans
+        together
             .into_iter()
             .filter(|(_, files)| {
-                files.iter().any(|path| bare.contains(&**path))
-                    && files.intersection(&hurt).count() >= 2
+                files.iter().any(|path| bare.contains(*path))
+                    && files.iter().filter(|path| hurt.contains(**path)).count() >= 2
             })
-            .map(|(store, _)| store)
+            .map(|(store, _)| store.to_string())
             .collect()
     }
 
@@ -1041,8 +1160,8 @@ impl RecordBook {
     /// location.
     pub(crate) fn crash_cuts_any(&self, seen: &SeenDeclarations) -> bool {
         seen.iter().any(|(number, seen)| {
-            self.declarations.get(number).is_some_and(|declaration| {
-                self.crash_abandons(*number, declaration, seen)
+            self.declarations.get(&number).is_some_and(|declaration| {
+                self.crash_abandons(number, declaration, seen)
                     || (declaration.held
                         && (declaration.locations.iter())
                             .any(|at| !at.kept && !at.adopted.is_empty()))
@@ -1050,9 +1169,8 @@ impl RecordBook {
         })
     }
 
-    fn crash_abandons(&self, number: u64, declaration: &Declaration, seen: &Seen) -> bool {
-        self.pending.contains(&number)
-            || declaration.tears(|index| seen.locations.get(&index).map_or(0, |at| at.0))
+    fn crash_abandons(&self, number: u64, declaration: &Declaration, seen: Seen<'_>) -> bool {
+        self.is_pending(number) || declaration.tears(|index| seen.at(index).0)
     }
 
     /// The files that lost their directory entry and held keys, per
@@ -1112,13 +1230,11 @@ impl RecordBook {
                 self.declarations.get(number).is_some_and(|declaration| {
                     declaration.abandoned
                         || fault.torn.contains(number)
-                        || (fault.exit
-                            && declaration.owner.is_some()
-                            && self.pending.contains(number))
-                        || (fault.crash && self.crash_abandons(**number, declaration, seen))
+                        || (fault.exit && declaration.owner.is_some() && self.is_pending(*number))
+                        || (fault.crash && self.crash_abandons(*number, declaration, *seen))
                 })
             })
-            .map(|(number, _)| *number)
+            .map(|(number, _)| number)
             .collect()
     }
 
@@ -1126,11 +1242,11 @@ impl RecordBook {
     /// declaration of each record in each store, and a declaration that
     /// holds two bad locations costs the whole copy.
     fn copy_damage(&self, seen: &SeenDeclarations, fault: &Hypothesis, view: &mut RecordView) {
-        // The last complete declaration of each record in each store.
-        // Per record: the number of its copy, damaged, damaged everywhere.
-        let mut copies: BTreeMap<(Arc<str>, &str, u64), CopyState> = BTreeMap::new();
-        for (number, seen) in seen {
-            let Some(declaration) = self.declarations.get(number) else {
+        // The declarations that count as a copy or stand in the way of one:
+        // each with whether it is damaged, and damaged everywhere.
+        let mut found: Vec<(&Declaration, bool, bool)> = Vec::new();
+        for (number, seen) in seen.iter() {
+            let Some(declaration) = self.declarations.get(&number) else {
                 continue;
             };
             let mut bad = 0;
@@ -1141,11 +1257,10 @@ impl RecordBook {
             let (mut hurt, mut spent) = (false, true);
             // A declaration whose writes are still coming is not bad where
             // they have not landed yet: the code is writing it.
-            let writing = self.pending.contains(number);
+            let writing = self.is_pending(number);
             for (index, location) in declaration.locations.iter().enumerate() {
                 let index = u16::try_from(index).unwrap_or(u16::MAX);
-                let shown = seen.locations.get(&index).copied().unwrap_or_default();
-                let (carried, damaged) = shown;
+                let (carried, damaged) = seen.at(index);
                 // A hole is not a bad location: it costs the record, and not
                 // the rest of the store.
                 let hurts =
@@ -1183,28 +1298,35 @@ impl RecordBook {
                 // landed is the copy it will be: damaged.
                 let damaged = (complete || writing) && hurt;
                 let spent = damaged && spent;
-                let slot = copies
-                    .entry((
-                        Arc::clone(&declaration.shard),
-                        &declaration.store,
-                        declaration.id,
-                    ))
-                    .or_insert((*number, damaged, spent));
-                if *number >= slot.0 {
-                    *slot = (*number, damaged, spent);
-                }
+                found.push((declaration, damaged, spent));
             }
         }
-        for ((_, _, id), (number, damaged, spent)) in copies {
-            if damaged && let Some(declaration) = self.declarations.get(&number) {
-                let owners = owners(declaration, fault);
-                view.unowned |= spent && owners.is_empty() && !fault.gave_up(declaration);
-                for owner in owners {
-                    if spent {
-                        view.unreadable.insert(Arc::clone(&owner));
-                    }
-                    view.damaged.insert((owner, id));
+        // The last complete declaration of each record in each store is its
+        // copy. Only the records with some damage need the search.
+        let damaged_ids: BTreeSet<u64> = found
+            .iter()
+            .filter(|(_, damaged, _)| *damaged)
+            .map(|(declaration, _, _)| declaration.id)
+            .collect();
+        let mut copies: BTreeMap<(u64, &str, &str), (&Declaration, bool, bool)> = BTreeMap::new();
+        for copy in found {
+            let record = copy.0;
+            if damaged_ids.contains(&record.id) {
+                // In the order of the numbers: a later one replaces it.
+                copies.insert((record.id, &record.shard, &record.store), copy);
+            }
+        }
+        for ((id, ..), (declaration, damaged, spent)) in copies {
+            if !damaged {
+                continue;
+            }
+            let owners = owners(declaration, fault);
+            view.unowned |= spent && owners.is_empty() && !fault.gave_up(declaration);
+            for owner in owners {
+                if spent {
+                    view.unreadable.insert(Arc::clone(&owner));
                 }
+                view.damaged.insert((owner, id));
             }
         }
     }
@@ -1585,6 +1707,15 @@ impl Hypothesis {
         runs
     }
 
+    /// Whether some byte of `path` may be damaged, on the disk or by this
+    /// fault. When not, [`Self::bare_in`] finds nothing there.
+    fn may_hurt(&self, path: &str, image: &FileImage) -> bool {
+        self.damage.iter().any(|(at, _)| at == path)
+            || self.unreadable.iter().any(|(at, _)| at == path)
+            || image.has_damage()
+            || !image.unreadable_sectors().is_empty()
+    }
+
     /// Whether bytes of `path` with no key are damaged, and then whether a
     /// store that repairs nothing refuses them too: they do not read, or
     /// they stand beside a record that a crash cut ([`Self::cut`]).
@@ -1958,8 +2089,8 @@ impl StorageEngine {
                 (true, file.image.keys()),
                 (false, file.image.durable_keys()),
             ] {
-                for (run, old) in map.runs() {
-                    if overlaps(&run, &bytes) && records.same_record(old, number) {
+                for (run, old) in map.touching(bytes.clone()) {
+                    if records.same_record(old, number) {
                         if visible {
                             taken.push(run);
                         }
@@ -2103,6 +2234,59 @@ mod tests {
             .iter()
             .map(|(shard, id)| (Arc::from(*shard), *id))
             .collect()
+    }
+
+    #[test]
+    fn joined_hits_answer_as_each_hit_alone() {
+        let damage: Vec<(String, std::ops::Range<u64>)> =
+            [(2, 5), (4, 9), (9, 11), (14, 14), (16, 18), (17, 17)]
+                .map(|(start, end)| ("d/f".to_string(), start..end))
+                .into_iter()
+                .chain([("d/other".to_string(), 0..40)])
+                .collect();
+        let hits = super::Hits::on("d/f", &damage);
+        for start in 0..20 {
+            for end in start + 1..21 {
+                let mut alone = damage.iter().filter(|(path, _)| path == "d/f");
+                assert_eq!(
+                    hits.overlaps(&(start..end)),
+                    alone.any(|(_, hit)| super::overlaps(hit, &(start..end))),
+                    "{start}..{end}"
+                );
+            }
+        }
+    }
+
+    /// A declaration waits as long as a write of its owner can still come: not
+    /// when it has no byte, and not when later ones took all its bytes.
+    #[test]
+    fn only_a_declaration_with_a_write_to_come_is_pending() {
+        let mut book = super::RecordBook::default();
+        let declare = |book: &mut super::RecordBook, id, bytes| {
+            let at = moonpool_buggify::record::Location {
+                path: "d/f".to_string(),
+                bytes,
+                kept: false,
+            };
+            let record = moonpool_buggify::record::Record {
+                shard: "s".to_string(),
+                id,
+                locations: vec![at],
+                site: "test",
+            };
+            book.declare(Some(ip()), record)
+        };
+        let empty = declare(&mut book, 1, 0..0);
+        let early = declare(&mut book, 2, 0..SECTOR);
+        book.landed(&[]);
+        assert_eq!(book.pending, [early], "no write waits for {empty}");
+        let late = declare(&mut book, 3, 0..SECTOR);
+        let other = declare(&mut book, 4, SECTOR..2 * SECTOR);
+        let keys = book.keys_for_write(Some(ip()), "d/f", 0..SECTOR);
+        assert_eq!(keys, [(0..SECTOR, key_of(late, 0))]);
+        assert_eq!(book.pending, [late, other], "the later one took it");
+        book.landed(&keys);
+        assert_eq!(book.pending, [other]);
     }
 
     /// `ip` writes record `id` of shard `s` with its identity in `d/hint`
