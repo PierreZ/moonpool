@@ -11,7 +11,7 @@ use moonpool_core::LocalTimeProvider;
 use crate::RpcProviders;
 
 use super::connection::CloseReason;
-use super::{Command, DRAINING, PendingCall, RUNNING, Shared, TERMINATED};
+use super::{Command, PendingCall, Shared};
 use crate::error::{ErrorReason, Execution, RpcError};
 use crate::stats::Counters;
 
@@ -24,8 +24,7 @@ const DRAIN_POLL: Duration = Duration::from_millis(10);
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ShutdownReport {
-    /// The runtime was already gone (its driver dropped) or another
-    /// shutdown had already finished: nothing was done.
+    /// The runtime was already gone (its driver dropped): nothing was done.
     pub already_stopped: bool,
     /// Everything admitted and pending finished before the deadline.
     pub drained: bool,
@@ -47,19 +46,53 @@ pub struct ShutdownReport {
 }
 
 impl<P: RpcProviders> Shared<P> {
-    /// Stop admitting and starting work. Returns `false` if a shutdown
-    /// already began.
-    pub(super) fn begin_shutdown(&self) -> bool {
-        let began = self
-            .lifecycle
-            .compare_exchange(RUNNING, DRAINING, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok();
-        if began {
-            tracing::info!(address = ?self.address, "rpc_shutdown_started");
-            // Wakes the driver, which closes the listener.
-            let _ = self.commands.unbounded_send(Command::StopAccepting);
+    /// Stop admitting and starting work.
+    fn stop_admission(&self) {
+        self.closing.store(true, Ordering::Release);
+        tracing::info!(address = ?self.address, "rpc_shutdown_started");
+        // Wakes the driver, which closes the listener.
+        let _ = self.commands.unbounded_send(Command::StopAccepting);
+    }
+
+    /// Move the shutdown as far as it goes now, starting it with `grace` if
+    /// none began. Returns the outcome, or how long to wait before the next
+    /// step.
+    fn advance_shutdown(&self, grace: Duration) -> Result<ShutdownReport, Duration> {
+        loop {
+            let now = self.now();
+            let mut progress = self.lock_shutdown();
+            match *progress {
+                Progress::Running => {
+                    self.stop_admission();
+                    *progress = Progress::Draining {
+                        until: now.saturating_add(grace),
+                    };
+                }
+                Progress::Draining { until } => {
+                    let drained = self.drained();
+                    if !drained && now < until {
+                        return Err(DRAIN_POLL.min(until.saturating_sub(now)));
+                    }
+                    *progress = Progress::Terminating;
+                    // Ended calls and dropped requests run foreign code.
+                    drop(progress);
+                    let report = self.terminate(drained);
+                    *self.lock_shutdown() = Progress::Closing {
+                        report,
+                        until: now.saturating_add(self.config.handshake_timeout),
+                    };
+                }
+                Progress::Terminating => return Err(DRAIN_POLL),
+                Progress::Closing { mut report, until } => {
+                    report.closed_cleanly = self.quiet();
+                    if !report.closed_cleanly && now < until {
+                        return Err(DRAIN_POLL.min(until.saturating_sub(now)));
+                    }
+                    *progress = Progress::Finished(report);
+                }
+                Progress::Finished(report) => return Ok(report),
+            }
         }
-        began
     }
 
     /// Nothing is pending, owed, produced or queued any more.
@@ -73,8 +106,11 @@ impl<P: RpcProviders> Shared<P> {
 
     /// End everything left: fail every pending call honestly and close
     /// every connection.
-    fn terminate(&self, report: &mut ShutdownReport) {
-        self.lifecycle.store(TERMINATED, Ordering::Release);
+    fn terminate(&self, drained: bool) -> ShutdownReport {
+        let mut report = ShutdownReport {
+            drained,
+            ..ShutdownReport::default()
+        };
         report.replies_abandoned = self.counters.inflight_requests.load(Ordering::Relaxed)
             + self.counters.live_server_streams.load(Ordering::Relaxed);
         let mut state = self.lock();
@@ -118,10 +154,18 @@ impl<P: RpcProviders> Shared<P> {
         // written for the dropped requests.
         drop(registrations);
         self.watch.notify();
+        tracing::info!(
+            drained = report.drained,
+            calls_ended = report.calls_ended,
+            replies_abandoned = report.replies_abandoned,
+            connections_closed = report.connections_closed,
+            "rpc_shutdown_drained"
+        );
+        report
     }
 
-    fn lock_report(&self) -> std::sync::MutexGuard<'_, Option<ShutdownReport>> {
-        self.shutdown_report
+    fn lock_shutdown(&self) -> std::sync::MutexGuard<'_, Progress> {
+        self.shutdown
             .lock()
             .expect("Mutex poisoned: prior task panicked")
     }
@@ -132,86 +176,46 @@ impl<P: RpcProviders> Shared<P> {
     }
 }
 
+/// How far the graceful shutdown got. It belongs to the runtime, not to the
+/// future that began it: every caller of `shutdown` moves it on, so it
+/// finishes also when that future is dropped.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Progress {
+    /// No shutdown began.
+    Running,
+    /// Admission is closed; the drain ends at `until` at the latest.
+    Draining { until: Duration },
+    /// One caller ends what remains (it does not wait meanwhile).
+    Terminating,
+    /// The connections close, until `until` at the latest.
+    Closing {
+        report: ShutdownReport,
+        until: Duration,
+    },
+    /// The outcome that every caller reports.
+    Finished(ShutdownReport),
+}
+
 /// The graceful shutdown of the runtime behind `weak`.
 pub(super) async fn shutdown<P: RpcProviders>(
     weak: Weak<Shared<P>>,
     grace: Duration,
 ) -> ShutdownReport {
-    let mut report = ShutdownReport::default();
-    let Some(shared) = weak.upgrade() else {
-        report.already_stopped = true;
-        return report;
-    };
-    let time = shared.time().clone();
-    if !shared.begin_shutdown() {
-        // Another shutdown runs (or ran): its deadline governs; report its
-        // outcome.
-        drop(shared);
-        loop {
-            let Some(shared) = weak.upgrade() else {
-                report.already_stopped = true;
-                return report;
+    loop {
+        // Never hold the runtime across a wait: dropping the driver must
+        // still drop it (an abrupt shutdown overtakes a graceful one).
+        let Some(shared) = weak.upgrade() else {
+            return ShutdownReport {
+                already_stopped: true,
+                ..ShutdownReport::default()
             };
-            if let Some(outcome) = *shared.lock_report() {
-                return outcome;
-            }
-            drop(shared);
-            let _ = time.sleep(DRAIN_POLL).await;
-        }
-    }
-    let close_bound = shared.config.handshake_timeout;
-    // Never hold the runtime across a wait: dropping the driver must still
-    // drop it (an abrupt shutdown overtakes a graceful one).
-    drop(shared);
-    let start = time.now();
-    loop {
-        let Some(shared) = weak.upgrade() else {
-            report.already_stopped = true;
-            return report;
         };
-        if shared.drained() {
-            report.drained = true;
-            break;
-        }
-        let elapsed = time.now().saturating_sub(start);
-        if elapsed >= grace {
-            break;
-        }
-        drop(shared);
-        let _ = time
-            .sleep(DRAIN_POLL.min(grace.saturating_sub(elapsed)))
-            .await;
-    }
-    if let Some(shared) = weak.upgrade() {
-        shared.terminate(&mut report);
-        tracing::info!(
-            drained = report.drained,
-            calls_ended = report.calls_ended,
-            replies_abandoned = report.replies_abandoned,
-            connections_closed = report.connections_closed,
-            "rpc_shutdown_drained"
-        );
-    }
-    let closing = time.now();
-    loop {
-        let Some(shared) = weak.upgrade() else {
-            // Dropped meanwhile: everything went with it.
-            report.closed_cleanly = false;
-            return report;
+        let pause = match shared.advance_shutdown(grace) {
+            Ok(report) => return report,
+            Err(pause) => pause,
         };
-        if shared.quiet() {
-            report.closed_cleanly = true;
-            *shared.lock_report() = Some(report);
-            return report;
-        }
-        let elapsed = time.now().saturating_sub(closing);
-        if elapsed >= close_bound {
-            *shared.lock_report() = Some(report);
-            return report;
-        }
+        let time = shared.time().clone();
         drop(shared);
-        let _ = time
-            .sleep(DRAIN_POLL.min(close_bound.saturating_sub(elapsed)))
-            .await;
+        let _ = time.sleep(pause).await;
     }
 }

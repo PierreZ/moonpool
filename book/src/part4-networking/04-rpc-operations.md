@@ -26,7 +26,10 @@ Every queue the runtime owns has a budget: per endpoint, per connection and
 per runtime (`ResourceLimits` and `StreamPolicy` inside `RpcConfig`). A
 budget is enforced where work would **enter**, and a refusal there is
 `Overloaded` with `NotAdmitted`: nothing was queued, sent or handed to a
-handler. Nothing already admitted is ever dropped to make room.
+handler. Nothing already admitted is ever dropped to make room. The byte
+budgets of requests (endpoint, connection, runtime, retained) admit one
+request of any size while they hold nothing: a request larger than the
+budget is slow, never refused forever.
 
 | Budget | Scope | Default |
 |---|---|---|

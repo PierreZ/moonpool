@@ -484,6 +484,19 @@ async fn an_impostor_claiming_a_peer_address_gets_nothing() {
         "nothing (and no token) reached the impostor: {m_stats:?}"
     );
     assert_eq!(b.stats().expect("running").adopted_connections, 0);
+
+    // C has a certificate but no TLS client, so it cannot dial A. It must
+    // not use the impostor's session in place of its own dial.
+    let (chain, key) = authority.leaf();
+    let c_tls = Tls::server(TlsServer::new(chain, key, clock(JUNE_2030)).expect("server"));
+    let (c, c_driver) = listen(c_tls, RpcConfig::default()).await;
+    let (c_service, c_stream) = c.register::<Echo>(AccessClass::Public).expect("reg");
+    let c_handler = serve(c_stream, &Arc::new(AtomicU32::new(0)));
+    assert!(call(&m, &c_service).await.is_ok(), "M reached C over TLS");
+    assert!(connect_failed(&call(&c, &a_service).await));
+    assert_eq!(c.stats().expect("running").adopted_connections, 0);
+    c_driver.abort();
+    c_handler.abort();
     for driver in [a_driver, b_driver, m_driver] {
         driver.abort();
     }
@@ -510,11 +523,14 @@ async fn a_graceful_shutdown_closes_tls_sessions_in_order() {
     let server_tls = TlsServer::new(chain, key, clock(JUNE_2030)).expect("server");
     let (server, server_driver) = tls_server(server_tls, SecurityConfig::trusted_network()).await;
     let (service, mut stream) = server.register::<Echo>(AccessClass::Private).expect("reg");
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let holds = Arc::clone(&arrived);
     let holder = tokio::spawn(async move {
         // Hold every request: nothing drains.
         let mut held = Vec::new();
         while let Some(request) = stream.recv().await {
             held.push(request);
+            holds.notify_one();
         }
     });
     let tls = TlsClient::new([authority.root.clone()], clock(JUNE_2030)).expect("client");
@@ -524,7 +540,7 @@ async fn a_graceful_shutdown_closes_tls_sessions_in_order() {
         let client = client.clone();
         tokio::spawn(async move { call(&client, &service).await })
     };
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    arrived.notified().await;
     let report = server.shutdown(Duration::from_millis(100)).await;
     assert!(!report.drained);
     assert_eq!(report.replies_abandoned, 1);

@@ -208,7 +208,8 @@ pub struct ResourceLimits {
     /// above which new outgoing requests on it are refused. Replies and
     /// stream items are not counted: they are bounded by the reply budgets
     /// and the reserved stream windows, and a backlog to one slow peer
-    /// never refuses calls to another.
+    /// never refuses calls to another. While none is queued, one request of
+    /// any size is.
     pub max_queued_bytes_per_connection: u64,
     /// The same over every connection.
     pub max_queued_bytes: u64,
@@ -220,7 +221,8 @@ pub struct ResourceLimits {
     /// wants a reply is refused.
     pub max_reply_bytes: u64,
     /// Request bodies retained for retransmission by reliable calls, in
-    /// bytes, over the whole runtime.
+    /// bytes, over the whole runtime. While none is retained, one body of
+    /// any size is.
     pub max_retained_bytes: u64,
     /// Encoded request bytes one endpoint may queue unread.
     pub endpoint_queue_bytes: u64,

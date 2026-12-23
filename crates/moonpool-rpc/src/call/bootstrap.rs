@@ -24,6 +24,7 @@ use crate::error::{ErrorReason, Execution, RpcError};
 use crate::interface::ServiceRef;
 use crate::protocol::RpcMethod;
 use crate::transport::RpcHandle;
+use crate::transport::peer::scaled;
 
 /// Where a well-known endpoint lives: a resolved address, or a `host:port`
 /// to resolve.
@@ -443,8 +444,10 @@ impl<P: RpcProviders, R: Resolver> BootstrapClient<P, R> {
                 (shared.time().clone(), shared.random().random_ratio())
             };
             // A random share of the backoff keeps retrying clients apart.
-            let _ = time.sleep(backoff.mul_f64(0.5 + draw / 2.0)).await;
-            backoff = (backoff * 2).min(policy.max_backoff.max(policy.initial_backoff));
+            let _ = time.sleep(scaled(backoff, 0.5 + draw / 2.0)).await;
+            backoff = backoff
+                .saturating_mul(2)
+                .min(policy.max_backoff.max(policy.initial_backoff));
         }
     }
 }
