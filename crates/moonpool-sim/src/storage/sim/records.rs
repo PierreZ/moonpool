@@ -1035,7 +1035,7 @@ impl RecordBook {
                 *carried.entry(number).or_default().entry(index).or_default() += inside;
             }
         }
-        let mut last: BTreeMap<(&str, &str, u64), (&Declaration, bool)> = BTreeMap::new();
+        let mut last: BTreeMap<(&str, &str, u64), (u64, &Declaration, bool)> = BTreeMap::new();
         for (number, locations) in &carried {
             let Some(declaration) = self
                 .declarations
@@ -1058,13 +1058,13 @@ impl RecordBook {
                 // In the order of the numbers: a later one replaces it.
                 last.insert(
                     (&declaration.shard, &declaration.store, declaration.id),
-                    (declaration, complete),
+                    (*number, declaration, complete),
                 );
             }
         }
         last.into_values()
-            .filter_map(|(declaration, complete)| complete.then_some(declaration))
-            .map(|declaration| crate::storage::RecordCopy {
+            .filter(|(_, _, complete)| *complete)
+            .map(|(number, declaration, _)| crate::storage::RecordCopy {
                 shard: declaration.shard.to_string(),
                 id: declaration.id,
                 locations: declaration
@@ -1072,13 +1072,16 @@ impl RecordBook {
                     .iter()
                     .map(|at| (at.path.to_string(), at.bytes.clone()))
                     .collect(),
+                declaration: number,
             })
             .collect()
     }
 }
 
 impl RecordView {
-    /// The view, for a test.
+    /// The view, for a test, without
+    /// [`reads_wrong`](crate::storage::RecordDamage::reads_wrong), which
+    /// needs the bytes.
     pub(crate) fn report(&self) -> crate::storage::RecordDamage {
         crate::storage::RecordDamage {
             damaged: self
@@ -1086,6 +1089,7 @@ impl RecordView {
                 .iter()
                 .map(|(shard, id)| (shard.to_string(), *id))
                 .collect(),
+            reads_wrong: BTreeMap::new(),
             whole: self.whole.iter().map(ToString::to_string).collect(),
             ruined: self.ruined.iter().map(ToString::to_string).collect(),
             machine: self.machine,
@@ -1484,9 +1488,34 @@ impl StorageEngine {
     /// it: also a file that lost its directory entry, and a write a failed
     /// writeback stranded in the cache.
     pub(crate) fn record_damage(&self, ip: IpAddr) -> crate::storage::RecordDamage {
-        self.state
+        let mut damage = self
+            .state
             .record_view(ip, &self.state.disk_now(ip))
-            .report()
+            .report();
+        if !damage.damaged.is_empty() {
+            damage.reads_wrong = self
+                .state
+                .record_copies(ip)
+                .into_iter()
+                .filter(|copy| {
+                    copy.locations
+                        .iter()
+                        .any(|(path, bytes)| self.reads_wrong(ip, path, bytes))
+                })
+                .map(|copy| ((copy.shard, copy.id), copy.declaration))
+                .filter(|(record, _)| damage.damaged.contains(record))
+                .collect();
+        }
+        damage
+    }
+
+    /// Whether a read of `bytes` of `ip`'s file at `path` surely shows
+    /// damage.
+    fn reads_wrong(&self, ip: IpAddr, path: &str, bytes: &Range<u64>) -> bool {
+        self.file_id_of(ip, path)
+            .ok()
+            .and_then(|file_id| self.state.files.get(&file_id))
+            .is_some_and(|file| file.image.reads_wrong(bytes))
     }
 
     /// Keep a [`claim`](moonpool_buggify::record::claim) of a task of

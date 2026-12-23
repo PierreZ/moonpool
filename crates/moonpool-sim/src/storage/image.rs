@@ -1091,6 +1091,29 @@ impl FileImage {
         self.damaged.overlaps(&bytes)
     }
 
+    /// Whether a read of `bytes` surely shows damage, with no new fault: a
+    /// sector of them does not read, or a fault flipped one of them and
+    /// nothing wrote it since. [`damage_overlaps`](Self::damage_overlaps)
+    /// also counts bytes that can be right (the rest of a sector marked
+    /// whole, and what a misdirected read asked for), and those that a crash
+    /// or a lost write left.
+    #[must_use]
+    pub fn reads_wrong(&self, bytes: &Range<u64>) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let size = SECTOR_SIZE as u64;
+        let mut sectors = bytes.start / size..bytes.end.div_ceil(size);
+        self.unreadable_in(sectors.clone())
+            || self.damaged.flipped_in(bytes)
+            || sectors.any(|sector| {
+                let held = self.visible_bounds(sector);
+                self.is_corrupt(sector)
+                    && latent_flip(sector, &self.visible[held.clone()])
+                        .is_some_and(|(at, _)| bytes.contains(&((held.start + at) as u64)))
+            })
+    }
+
     /// The damaged durable bytes that a shrink cut off and no sync made
     /// durable: a crash can bring the old length back, and these with it.
     pub(crate) fn damage_past_end(&self) -> Vec<Range<u64>> {
@@ -1207,8 +1230,8 @@ impl FileImage {
                 .start
                 .min(self.visible.len() as u64);
             let read = within.start..within.end.min(read_end);
-            self.damaged.mark_bytes(sector, read);
-            self.durable_damaged.mark_bytes(sector, within);
+            self.damaged.mark_flipped(sector, read);
+            self.durable_damaged.mark_flipped(sector, within);
             if self.lied.is_set(as_index(sector)) {
                 // The stamp of a lying sync guards the visible bytes, which
                 // this left alone.
@@ -1579,14 +1602,9 @@ impl FileImage {
             durable.start..copied.start.clamp(durable.start, durable.end),
             copied.end.clamp(durable.start, durable.end)..durable.end,
         ]
-        .map(|bytes| {
-            self.durable_damaged
-                .spans_within(sector, bytes.start as u64..bytes.end as u64)
-        });
-        self.durable_damaged.copy_sector(&self.damaged, sector);
-        for bytes in kept.into_iter().flatten() {
-            self.durable_damaged.mark_bytes(sector, bytes);
-        }
+        .map(|bytes| bytes.start as u64..bytes.end as u64);
+        self.durable_damaged
+            .copy_around(&self.damaged, sector, &kept);
         copy_bit(&self.allocated, &mut self.durable_allocated, index);
     }
 
@@ -1626,11 +1644,14 @@ impl FileImage {
         self.durable_damaged.mark_whole(sector);
     }
 
-    /// Mark the bytes of `range`, in `sector`, on both images.
+    /// Mark the bytes of `range`, in `sector`, on both images: a crash left
+    /// other bytes there, so no flip of the old ones counts.
     fn mark_bytes_durably(&mut self, sector: u64, range: &Range<usize>) {
         let bytes = range.start as u64..range.end as u64;
-        self.damaged.mark_bytes(sector, bytes.clone());
-        self.durable_damaged.mark_bytes(sector, bytes);
+        for marks in [&mut self.damaged, &mut self.durable_damaged] {
+            marks.forget_flips(sector, &bytes);
+            marks.mark_bytes(sector, bytes.clone());
+        }
     }
 
     /// Materialize one sector's crash resolution into the committed image,
@@ -2519,6 +2540,63 @@ mod tests {
         image.read(0, &mut buf).expect("read");
         assert_eq!(buf, [2; SECTOR_SIZE]);
         assert!(!image.has_damage(), "the synced write healed the rot");
+    }
+
+    /// What [`FileImage::reads_wrong`] says of a byte is true: over random
+    /// orders of writes, syncs, rot, latent faults and dropped caches, each
+    /// byte it names reads another value than the store wrote last (or than
+    /// the disk kept of it), and it names every byte that rot or a latent
+    /// fault changed.
+    #[test]
+    fn a_byte_that_reads_wrong_is_not_what_the_store_wrote() {
+        const LEN: usize = 2 * SECTOR_SIZE;
+        let config = StorageConfiguration::fast_local();
+        let (mut wrong, mut right_but_marked) = (0, 0);
+        for seed in 0..40 {
+            seeded(seed);
+            let mut image = image(0);
+            // What the store wrote: in the cache, and as last synced.
+            let mut wrote = [0u8; LEN];
+            image.write(0, &wrote);
+            sync_now(&mut image, &config);
+            let mut synced = wrote;
+            for step in 1..=30u8 {
+                let at = sim_random_range(0..LEN - 1);
+                let end = sim_random_range(at + 1..LEN.min(at + 700) + 1);
+                match sim_random_range(0..6) {
+                    0 | 1 => {
+                        wrote[at..end].fill(step);
+                        image.write(at as u64, &wrote[at..end]);
+                    }
+                    2 => {
+                        sync_now(&mut image, &config);
+                        synced = wrote;
+                    }
+                    3 => assert!(image.corrupt_bytes(at as u64..end as u64)),
+                    4 => {
+                        let sector = (at / SECTOR_SIZE) as u64;
+                        image.corrupt(sector..sector + 1);
+                        image.mark_damaged(sector..sector + 1);
+                    }
+                    _ => {
+                        // Every unsynced write is lost.
+                        image.fail_writeback(false, &always_eligible);
+                        image.drop_cache();
+                        wrote = synced;
+                    }
+                }
+                let mut buf = [0u8; LEN];
+                image.read(0, &mut buf).expect("read");
+                for (byte, (read, wrote)) in buf.iter().zip(&wrote).enumerate() {
+                    let byte = byte as u64;
+                    let says = image.reads_wrong(&(byte..byte + 1));
+                    assert_eq!(says, read != wrote, "seed {seed} step {step} byte {byte}");
+                    wrong += u32::from(says);
+                    right_but_marked += u32::from(!says && image.damage_overlaps(byte..byte + 1));
+                }
+            }
+        }
+        assert!(wrong > 0 && right_but_marked > 0, "both kinds happen");
     }
 
     /// Rot under an unsynced write that never reaches the device: the

@@ -2748,6 +2748,10 @@ mod tests {
             damage.damaged.contains(&("s".to_string(), 1)),
             "record 1 counts damaged: {damage:?}"
         );
+        assert!(
+            damage.reads_wrong.is_empty(),
+            "the next read shows its bytes right: {damage:?}"
+        );
         drop(sim);
     }
 
@@ -2765,6 +2769,32 @@ mod tests {
             "record 1 counts damaged: {damage:?}"
         );
         drop(sim);
+    }
+
+    /// A rotted record reads wrong, and only that one, until the code writes
+    /// it again. Rot of the new copy names a later declaration.
+    #[test]
+    fn a_rotted_record_reads_wrong_until_it_is_written_again() {
+        let (mut sim, _book) = world();
+        write_record(&mut sim, A, "d/one", Some(1), true);
+        write_record(&mut sim, A, "d/two", Some(2), true);
+        assert!(
+            sim.corrupt_process_file_bytes(ip(A), "d/two", 100..101)
+                .is_ok()
+        );
+        let two = ("s".to_string(), 2);
+        let first = sim.record_damage(ip(A));
+        assert_eq!(first.damaged, BTreeSet::from([two.clone()]));
+        assert!(first.reads_wrong.keys().eq([&two]));
+        write_record(&mut sim, A, "d/two", Some(2), true);
+        let damage = sim.record_damage(ip(A));
+        assert!(damage.damaged.is_empty() && damage.reads_wrong.is_empty());
+        assert!(
+            sim.corrupt_process_file_bytes(ip(A), "d/two", 100..101)
+                .is_ok()
+        );
+        let again = sim.record_damage(ip(A));
+        assert!(again.reads_wrong[&two] > first.reads_wrong[&two]);
     }
 
     #[test]
