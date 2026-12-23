@@ -338,6 +338,9 @@ impl StorageEngine {
                 file.image.set_len(0);
                 self.state.records.retire(gone);
             }
+            if let Some(file) = self.state.files.get_mut(&existing_id) {
+                file.end_give_up_when_opened();
+            }
             existing_id
         } else {
             if !options.is_create() && !options.is_create_new() {
@@ -362,6 +365,7 @@ impl StorageEngine {
                     owner_ip,
                     writeback: WritebackErrors::default(),
                     short_writes: Vec::new(),
+                    given_up: false,
                 },
             );
             // A file is there again: the name no longer counts as lost,

@@ -417,10 +417,12 @@ impl StorageEngine {
         let taken = self.taken_with(&name);
         let holds_nothing = self.is_empty_directory(&name);
         let mut gone = LostEntry::default();
+        let mut given_up = false;
         if let Some(file_id) = self.state.path_to_file.get(&name) {
             // The shards its keys named: their copies lost it.
             if let Some(file) = self.state.files.get(file_id) {
                 gone.shards = self.state.records.shards_keyed_in(&file.image);
+                given_up = file.given_up;
             }
             // Its claims name its store too, though the file that showed
             // them is gone.
@@ -470,7 +472,7 @@ impl StorageEngine {
                     gone.empty = holds_nothing;
                     if holds_nothing && names_stores {
                         assert_reachable!("disk: a crash took an empty directory back");
-                    } else {
+                    } else if !(given_up && gone.names_no_shard()) {
                         self.state.lost_entries.insert(name, taken.unwrap_or(gone));
                     }
                 }

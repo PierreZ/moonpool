@@ -178,15 +178,16 @@ fn claimed_in(declaration: &Declaration, fault: &Hypothesis) -> Vec<Arc<str>> {
 /// key (`bare`, with whether some of them do not read): those keyed there,
 /// lost there, or claimed there. When there are none, the shards of the
 /// `abandoned` keys there: the store is no copy, and its keys still say
-/// whose it is. The whole machine when there are none of those either.
+/// whose it is. The whole machine when there are none of those either,
+/// except for what is left of a store given up.
 fn cost_bare(
-    bare: &BTreeMap<String, bool>,
+    bare: &BTreeMap<String, BareDamage>,
     (keyed_dirs, abandoned): (&Directories, &Directories),
     lost_keyed: &BTreeMap<&str, BTreeSet<Arc<str>>>,
     fault: &Hypothesis,
     view: &mut RecordView,
 ) {
-    for (directory, unreadable) in bare {
+    for (directory, damage) in bare {
         let shards: BTreeSet<&Arc<str>> = keyed_dirs
             .get(directory)
             .into_iter()
@@ -200,17 +201,27 @@ fn cost_bare(
             shards
         };
         if shards.is_empty() {
-            view.machine = true;
+            view.machine |= damage.in_use;
         } else {
             // A store reads around wrong bytes with no record, never
             // around a sector it cannot read (`bare_unreadable_in`).
             // Nor beside a record a crash cut (`Hypothesis::cut`).
-            if *unreadable {
+            if damage.unreadable {
                 view.unreadable.extend(shards.iter().map(|s| Arc::clone(s)));
             }
             view.whole.extend(shards.into_iter().cloned());
         }
     }
+}
+
+/// The damage of one directory on bytes with no key.
+#[derive(Debug, Default)]
+struct BareDamage {
+    /// Some of the bytes do not read, or the store refuses them as if.
+    unreadable: bool,
+    /// Some of it is in a file that is not the rest of a store given up
+    /// ([`Hypothesis::given_up`]).
+    in_use: bool,
 }
 
 /// The shards of the keys in each directory.
@@ -823,13 +834,12 @@ impl RecordBook {
         }
         let abandoned = self.abandoned_in(&seen, fault);
         seen.retain(|number, _| !abandoned.contains(number));
-        // Directories with damage on bytes with no key, and whether some of
-        // those bytes do not read at all.
-        let mut bare_damage: BTreeMap<String, bool> = fault
-            .lost
-            .iter()
-            .map(|path| (directory_of(path).to_string(), false))
-            .collect();
+        // Directories with damage on bytes with no key.
+        let mut bare_damage: BTreeMap<String, BareDamage> = BTreeMap::new();
+        for path in &fault.lost {
+            let damage = bare_damage.entry(directory_of(path).to_string());
+            damage.or_default().in_use |= !fault.given_up.contains(path);
+        }
         let mut bare_files = BTreeSet::new();
         for (path, image, runs) in &files {
             let kept: Vec<(Range<u64>, Key)> = runs
@@ -842,13 +852,14 @@ impl RecordBook {
                 .collect();
             if let Some(unreadable) = fault.bare_in(path, image, &kept) {
                 bare_files.insert(normalize_path(path));
-                *bare_damage
-                    .entry(directory_of(path).to_string())
-                    .or_default() |= unreadable;
+                let damage = bare_damage.entry(directory_of(path).to_string());
+                let damage = damage.or_default();
+                damage.unreadable |= unreadable;
+                damage.in_use |= !fault.given_up.contains(*path);
             }
         }
         for directory in self.damaged_pairs(&seen, &bare_files) {
-            bare_damage.insert(directory, true);
+            bare_damage.entry(directory).or_default().unreadable = true;
         }
         let [keyed_dirs, abandoned_dirs] = self.directories_of(&files, &abandoned, fault);
         let lost_keyed = self.lost_keyed(&files, fault);
@@ -867,6 +878,7 @@ impl RecordBook {
             || files.iter().any(|(path, image, _)| {
                 fault.lost.iter().any(|lost| lost == path)
                     && !fault.claimed.contains_key(directory_of(path))
+                    && !fault.given_up.contains(*path)
                     && self.shards_keyed_in(image).contains("")
             });
         for (directory, owners) in &fault.lost_owned {
@@ -1041,7 +1053,7 @@ impl RecordBook {
                     .into_iter()
                     .chain(claimed_in(declaration, fault))
                     .collect();
-                view.unowned |= lost.is_empty();
+                view.unowned |= lost.is_empty() && !fault.gave_up(declaration);
                 view.whole.extend(lost.iter().cloned());
                 view.ruined.extend(lost);
             }
@@ -1076,7 +1088,7 @@ impl RecordBook {
         for ((_, _, id), (number, damaged, spent)) in copies {
             if damaged && let Some(declaration) = self.declarations.get(&number) {
                 let owners = owners(declaration, fault);
-                view.unowned |= spent && owners.is_empty();
+                view.unowned |= spent && owners.is_empty() && !fault.gave_up(declaration);
                 for owner in owners {
                     if spent {
                         view.unreadable.insert(Arc::clone(&owner));
@@ -1252,11 +1264,19 @@ impl super::state::StorageState {
                 .insert(shard);
         }
         let cut = self.cut_files_of(ip, fault);
-        if claimed.is_empty() && cut.is_empty() {
+        let given_up: BTreeSet<String> = self
+            .path_to_file
+            .range((ip, String::new())..)
+            .take_while(|((owner, _), _)| *owner == ip)
+            .filter(|(_, file_id)| self.files.get(file_id).is_some_and(|file| file.given_up))
+            .map(|((_, path), _)| path.clone())
+            .collect();
+        if claimed.is_empty() && cut.is_empty() && given_up.is_empty() {
             return self.records.view(files, fault);
         }
         let fault = Hypothesis {
             claimed,
+            given_up,
             cut,
             ..fault.clone()
         };
@@ -1308,6 +1328,11 @@ pub(crate) struct Hypothesis {
     /// it holds no record, so damage with no key there costs them, never
     /// every shard on the machine (rule 2).
     pub(crate) claimed: BTreeMap<String, BTreeSet<Arc<str>>>,
+    /// The files left of the stores that the code gave up
+    /// (`FileState::given_up`). The copy there is lost already, so damage in
+    /// them that names no shard any more costs nobody: the code deletes the
+    /// file that claimed the store before the rest.
+    pub(crate) given_up: BTreeSet<String>,
     /// Byte ranges, by normalized path, where the fault plants a latent
     /// sector error: the bytes do not read at all, rather than reading
     /// wrong. Each is in `damage` too.
@@ -1340,6 +1365,12 @@ pub(crate) struct Rekey {
 }
 
 impl Hypothesis {
+    /// Whether `declaration` is a record of a store that the code gave up.
+    fn gave_up(&self, declaration: &Declaration) -> bool {
+        let mut locations = declaration.locations.iter();
+        locations.any(|at| self.given_up.contains(&*at.path))
+    }
+
     /// The fault damages `bytes` of `path`.
     pub(crate) fn damage(path: &str, bytes: Range<u64>) -> Self {
         Self {
@@ -1652,11 +1683,24 @@ impl StorageEngine {
     pub(crate) fn give_up_store(&mut self, owner: IpAddr, directory: &str) {
         // The root is the empty name, as `directory_of` gives it.
         let directory = normalize_path(directory);
+        let directory = directory.trim_end_matches('/').to_string();
+        let names = self.state.path_to_file.iter();
+        // A crash can bring a deleted file back.
+        let left: BTreeSet<super::state::FileId> = names
+            .chain(&self.state.durable_paths)
+            .filter(|((ip, path), _)| *ip == owner && directory_of(path) == directory)
+            .map(|(_, file_id)| *file_id)
+            .collect();
+        for file_id in left {
+            if let Some(file) = self.state.files.get_mut(&file_id) {
+                file.given_up = true;
+            }
+        }
         self.state
             .given_up
             .entry(owner)
             .or_default()
-            .insert(directory.trim_end_matches('/').to_string());
+            .insert(directory);
     }
 
     /// Keep a `record!` call of a task of `owner`.
