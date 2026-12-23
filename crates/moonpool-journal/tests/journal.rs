@@ -1444,6 +1444,98 @@ fn one_damaged_header_copy_of_an_empty_only_pair_is_served_by_its_twin() {
     });
 }
 
+/// Five batches, then a crash after the data file of a new pair is durable
+/// and before its hint file has its header: the pair holds one copy of the
+/// header, and nothing else. Its number.
+async fn half_made_pair(sim: &mut SimWorld) -> u64 {
+    drop(five(sim).await);
+    let (journal, _) = reopen(sim).await.expect("reopen");
+    let newest = *journal.pairs().last().expect("a pair");
+    drop(journal);
+    run(sim, move |provider| async move {
+        let path = format!("{DIR}/{newest:020}.hint");
+        let file = provider.open(&path, OpenOptions::read_write()).await?;
+        file.set_len(0).await?;
+        file.sync_all().await
+    })
+    .await
+    .expect("empty the hint file");
+    newest
+}
+
+/// Commit a batch to the pair `newest`, then damage the header copy of its
+/// data file: the copy of its hint file must serve.
+async fn commit_needs_both_headers(sim: &mut SimWorld, journal: J, newest: u64) {
+    let journal = put(sim, journal, &[(6, 1, 100)]).await;
+    assert_eq!(journal.pairs().last(), Some(&newest), "no new pair");
+    drop(journal);
+    flip(sim, format!("{DIR}/{newest:020}.data"), 40).await;
+    let (journal, _) = reopen(sim).await.expect("the hint file's copy serves");
+    assert_eq!(journal.positions().count(), 6);
+}
+
+/// The open writes the missing header copy of a half-made pair and goes on
+/// with the pair, so that one damage later does not make the journal
+/// unreadable. (Issue #814.)
+#[test]
+fn an_open_completes_the_headers_of_a_half_made_pair() {
+    runtime().block_on(async {
+        let mut sim = sim(94);
+        let newest = half_made_pair(&mut sim).await;
+        let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+        assert_eq!(recovery.headers_damaged, 1);
+        commit_needs_both_headers(&mut sim, journal, newest).await;
+    });
+}
+
+/// The same with a disk that is full at the open: the header copy waits for
+/// the first batch. A scrub on the full disk says so and does no harm.
+/// (Issue #814.)
+#[test]
+fn the_first_batch_completes_the_headers_that_a_full_disk_refused() {
+    runtime().block_on(async {
+        let mut sim = sim(95);
+        let newest = half_made_pair(&mut sim).await;
+        leave(&sim, 0);
+        let (journal, _) = reopen(&mut sim).await.expect("open on the full disk");
+        let (journal, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert_eq!((found.headers_repaired, found.headers_unrepaired), (0, 1));
+        sim.set_disk_capacity(ip(), None);
+        commit_needs_both_headers(&mut sim, journal, newest).await;
+    });
+}
+
+/// A commit that is dropped after it wrote the header copy it owed leaves
+/// the journal poisoned, as any commit that is dropped midway.
+#[test]
+fn a_commit_dropped_after_the_header_it_owed_poisons() {
+    runtime().block_on(async {
+        let mut dropped = 0;
+        for polls in 1.. {
+            let mut sim = sim(96);
+            half_made_pair(&mut sim).await;
+            leave(&sim, 0);
+            let (journal, _) = reopen(&mut sim).await.expect("open on the full disk");
+            sim.set_disk_capacity(ip(), None);
+            let (mut journal, ended) = drop_after(&mut sim, journal, Call::Commit, polls).await;
+            if let Some(outcome) = ended {
+                assert_eq!(outcome, Outcome::Done);
+                break;
+            }
+            dropped += 1;
+            let next = run(&mut sim, move |_| async move {
+                Call::Commit.on(&mut journal).await
+            })
+            .await;
+            assert_eq!(next, Outcome::Poisoned, "dropped after {polls} polls");
+        }
+        assert!(
+            dropped > 4,
+            "the header, the growth and both files: {dropped}"
+        );
+    });
+}
+
 async fn merge(sim: &mut SimWorld, mut journal: J, budget: u64) -> (J, Merge) {
     run(sim, move |_| async move {
         let merge = journal.merge(budget).await.expect("merge");
@@ -1473,6 +1565,7 @@ async fn scrub_pass(sim: &mut SimWorld, mut journal: J, budget: u64) -> (J, Scru
         total.hints_unrepaired += found.hints_unrepaired;
         total.meta_repaired += found.meta_repaired;
         total.headers_repaired += found.headers_repaired;
+        total.headers_unrepaired += found.headers_unrepaired;
         total.reserve_repaired |= found.reserve_repaired;
         total.stale += found.stale;
         total.padding_repaired += found.padding_repaired;
@@ -2939,6 +3032,47 @@ fn a_journal_of_claimed_copies_declares_each_pair_header_as_one_record() {
         assert_eq!(found.headers_repaired, 1, "{found:?}");
         assert_eq!(key_at(&sim, &hint, 40), header(1), "the rewritten copy");
         drop(journal);
+    });
+}
+
+/// A crash takes a sector in the middle of a header copy. It held zeros, and
+/// reads as zeros again, so the header still checks out. The pair stays in
+/// use, and the next open writes both copies again: the simulator then knows
+/// them as one whole record, and prices damage on both. (Issue #814.)
+#[test]
+fn an_open_declares_again_the_header_of_a_pair_with_no_batch() {
+    runtime().block_on(async {
+        let mut sim = sim(95);
+        let claimed = || JournalConfig {
+            families: vec!["mm ".to_string()],
+            ..JournalConfig::small()
+        };
+        let created = run(&mut sim, move |provider| async move {
+            Journal::<_>::create(provider, DIR, JOURNAL, claimed(), b"born").await
+        });
+        drop(created.await.expect("create"));
+        let hint = format!("{DIR}/00000000000000000001.hint");
+        let path = hint.clone();
+        run(&mut sim, move |provider| async move {
+            let file = provider.open(&path, OpenOptions::read_write()).await?;
+            file.write_at(512, &[0; 512]).await?;
+            file.sync_all().await
+        })
+        .await
+        .expect("take a sector of the block");
+        let header = Some((String::new(), u64::MAX - 2));
+        assert_ne!(key_at(&sim, &hint, 1000), header, "lost");
+        let opened = run(&mut sim, move |provider| async move {
+            Journal::<_>::open(provider, DIR, JOURNAL, claimed()).await
+        });
+        let (journal, recovery) = opened.await.expect("open").expect("a journal");
+        assert_eq!(recovery.headers_damaged, 0, "the header reads");
+        assert_eq!(journal.pairs(), vec![1]);
+        for path in [hint.clone(), hint.replace(".hint", ".data")] {
+            for at in [0, 1000, 4095] {
+                assert_eq!(key_at(&sim, &path, at), header, "{path} at {at}");
+            }
+        }
     });
 }
 
