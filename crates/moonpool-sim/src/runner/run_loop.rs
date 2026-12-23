@@ -224,10 +224,13 @@ impl Campaign {
         if self
             .budget
             .is_some_and(|budget| self.start.elapsed() >= budget)
-            && !self.budget_spent.swap(true, Ordering::Relaxed)
         {
-            tracing::warn!("the wall-clock budget is spent: the run stops");
+            // Every thread stops the sequence itself: the first one to see
+            // the budget spent may not have stopped it yet.
             self.sequence.stop();
+            if !self.budget_spent.swap(true, Ordering::Relaxed) {
+                tracing::warn!("the wall-clock budget is spent: the run stops");
+            }
         }
     }
 }
