@@ -5092,6 +5092,51 @@ mod tests {
         (sim, book)
     }
 
+    /// The code appends to a manifest, and the writeback fails and drops what
+    /// the cache can read again from the disk. An append has no old bytes, so
+    /// the cache keeps it, and it counts as lost until a crash settles it.
+    /// Sectors that the crash keeps read right, and the code never writes them
+    /// again: they are no damage. (`parosd-sim`, seed top 6409403287988265196.)
+    #[test]
+    fn an_append_that_a_crash_keeps_after_a_failed_writeback_is_no_damage() {
+        let (mut sim, book) = manifests_beside_stores();
+        let quiet = StorageConfiguration {
+            clean_crash_probability: 0.0,
+            correlated_rollback_probability: 0.0,
+            length_survives_crash_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        };
+        sim.set_storage_config(StorageConfiguration {
+            writeback_error_probability: 1.0,
+            writeback_error_revert_probability: 1.0,
+            ..quiet.clone()
+        });
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let options = OpenOptions::read_write();
+            let file = provider.open("e/manifest", options).await.expect("open");
+            let end = file.size().await.expect("size");
+            file.write_at(end, &[9; 8 * 512]).await.expect("write");
+        });
+        sim.refresh_shard_copies(None);
+        let a = BTreeSet::from([ip(A)]);
+        assert_eq!(book.lost("s"), a, "the append is only in the cache");
+        sim.set_storage_config(quiet);
+        crash_judged(&mut sim);
+        let world = sim.inner.read();
+        let state = &world.storage.state;
+        let file_id = state.path_to_file[&(ip(A), "e/manifest".to_string())];
+        let image = &state.files[&file_id].image;
+        let kept = image
+            .visible_bytes()
+            .chunks(512)
+            .filter(|sector| *sector == [9; 512]);
+        assert!(kept.count() > 0, "the crash kept a part of the append");
+        assert!(!image.has_damage(), "and it reads right");
+        drop(world);
+        assert_eq!(book.lost("s"), BTreeSet::new());
+    }
+
     /// The code gives up a store and starts a new one in its directory, with
     /// a manifest first. The old record there makes no store, also when the
     /// code opens its file again: damage in the manifest costs each copy of
