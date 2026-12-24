@@ -30,6 +30,7 @@ Every value on this page is read from the current source. The code wins when the
 | `link_latency(LinkLatencyConfig)` | none | Locality-aware link latency. |
 | `tcp_send_window_bytes(usize)` | 64 KiB | Byte window per stream direction. |
 | `accept_backlog_capacity(usize)` | 128 | Unaccepted connections per listener, TCP or Unix. Must be above 0. |
+| `udp_receive_buffer_bytes(usize)` | 212,992 | Receive queue of each UDP socket. A datagram takes its length plus 832 bytes. Must be above 0. |
 | `invariant(impl Invariant)` | | Run a cursor-based check after every step. |
 | `invariant_fn(name, \|q, time_ms\| ..)` | | Closure form of `invariant`. |
 | `trace_level(LevelFilter)` | `INFO` | Capture level for the timeline. |
@@ -183,6 +184,7 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 | `link_latency` | `None` | `None` |
 | `tcp_send_window_bytes` | 65536 (`DEFAULT_TCP_SEND_WINDOW_BYTES`) | same |
 | `accept_backlog_capacity` | 128 (`DEFAULT_ACCEPT_BACKLOG_CAPACITY`) | same |
+| `udp_receive_buffer_bytes` | 212992 (`DEFAULT_UDP_RECEIVE_BUFFER_BYTES`) | same |
 | `chaos` | `ChaosConfiguration::default()` | `ChaosConfiguration::disabled()` |
 
 `NetworkConfiguration::random_for_seed()` and `swarm_for_seed()` draw the chaos block (below). `disable_fault_injection()` is what recovery mode calls.
@@ -194,9 +196,9 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 | Field | `default()` | `random_for_seed()` range |
 |-------|-------------|---------------------------|
 | `clog_rate` | 0.0 | 0.05 to 1 clogs per simulated second |
-| `clog_duration` | 100 ms to 300 ms | start 50 to 300 ms, end 100 to 500 ms |
+| `clog_duration` | 100 ms to 300 ms | start 50 to 300 ms, plus 50 to 300 ms |
 | `partition_rate` | 0.0 | 0.05 to 0.5 partitions per simulated second |
-| `partition_duration` | 200 ms to 2 s | start 100 ms to 1 s, end 500 ms to 3 s |
+| `partition_duration` | 200 ms to 2 s | start 100 ms to 1 s, plus 100 ms to 2 s; on one seed in four, start 5 to 15 s, plus up to 15 s |
 | `bit_flip_probability` | 0.0 | 0.00001 to 0.0002 |
 | `bit_flip_min_bits` | 1 | 1 |
 | `bit_flip_max_bits` | 32 | 32 |
@@ -208,6 +210,7 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 | `random_close_explicit_ratio` | 0.3 | 0.20 to 0.40 |
 | `black_hole_probability` | 0.0 | 0.000001 to 0.0001 |
 | `black_hole_cooldown` | 5 s | 1 s to 10 s |
+| `idle_drop_rate` | 0.05 | 0.05 idle connections per simulated second |
 | `clock_drift_enabled` | true | true |
 | `clock_drift_max` | 100 ms | 50 ms to 150 ms |
 | `buggified_delay_enabled` | true | true |
@@ -216,9 +219,10 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 | `connect_failure_mode` | `Probabilistic` | one of `Disabled`, `AlwaysFail`, `Probabilistic` |
 | `connect_failure_probability` | 0.5 | 0.40 to 0.60 |
 | `max_pair_latency` | 0 to 0 (off) | 0 to 0..100 ms |
-| `partition_strategy` | `Random` | one of the 7 strategies |
+| `partition_strategy` | `Random` | one of the 9 strategies |
+| `datagrams.loss_probability` | 0.000005 | 0.001 to 0.02; on one seed in four, 0.05 to 0.30 (drawn by the builder, see below) |
 
-`disabled()` zeroes every probability and turns every flag off. `swarm_for_seed()` draws `random_for_seed()` then 9 coins (0.5 each) that keep or drop clog, partition, bit flip, random close, connect failure, clock drift, buggified delay, pair latency and black hole. `apply_buggify_knobs()` (under `Chaos::BuggifyKnobs`) spikes clog to 2..5 per second, partition to 0.5..2 per second, random close to 0.01..0.1, black hole to 0.01..0.1, and bit flip to 0.001..0.01. It spikes a family only when it was already above 0, so a family the swarm turned off stays off.
+`disabled()` zeroes every probability and turns every flag off. `swarm_for_seed()` draws `random_for_seed()` then 9 coins (0.5 each) that keep or drop clog, partition, bit flip, random close, connect failure, clock drift, buggified delay, pair latency and black hole. Both leave `datagrams` off: the builder draws it last, with `DatagramChaos::random_for_seed()` or `swarm_for_seed()` (one more coin), so it moves no other draw of the seed. `apply_buggify_knobs()` (under `Chaos::BuggifyKnobs`) spikes clog to 2..5 per second, partition to 0.5..2 per second, random close to 0.01..0.1, black hole to 0.01..0.1, and bit flip to 0.001..0.01. It spikes a family only when it was already above 0, so a family the swarm turned off stays off.
 
 `PartitionStrategy`: `Random`, `UniformSize`, `IsolateSingle`, `IsolateZone`, `IsolateDatacenter`, `AsymmetricSend`, `AsymmetricRecv`, `Bridge`, `RandomPairs`. `ConnectFailureMode`: `Disabled`, `AlwaysFail`, `Probabilistic`.
 

@@ -37,9 +37,9 @@ Rules for a useful report:
 - Map it onto moonpool: which component owns the equivalent
   (`sim/world.rs` + `Scheduler`, `network/sim/engine.rs`,
   `storage/sim/engine.rs`, `runner/process_manager.rs`) and whether moonpool
-  already does it, does it differently on purpose (TCP-level rather than
-  packet-level; one shared RNG stream; recovery mode after the chaos window),
-  or lacks it.
+  already does it, does it differently on purpose (connections and datagrams
+  rather than packets; one shared RNG stream; recovery mode after the chaos
+  window), or lacks it.
 - Name the knobs and probabilities the reference uses so the moonpool default
   can cite them (as `bit_flip_probability` cites `BUGGIFY_WITH_PROB(0.0001)`).
 - Say when the references are silent rather than filling the gap from memory.

@@ -18,11 +18,7 @@ use std::{
     io,
     net::IpAddr,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    task::{Context, Poll, Wake, Waker},
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 
@@ -43,9 +39,12 @@ use moonpool_sim::{
 mod driver;
 #[path = "common/poll_io.rs"]
 mod poll_io;
+#[path = "common/wakes.rs"]
+mod wakes;
 
 use driver::drive;
 use poll_io::{poll_read_once, poll_write_once};
+use wakes::counting_waker;
 
 fn client_ip() -> IpAddr {
     "10.0.1.1".parse().expect("valid test IP")
@@ -68,20 +67,6 @@ fn poll_close_once(stream: &mut (impl AsyncWrite + Unpin)) -> Poll<io::Result<()
     let waker = noop_waker();
     let mut context = Context::from_waker(&waker);
     Pin::new(stream).poll_close(&mut context)
-}
-
-struct WakeCounter(AtomicUsize);
-
-impl Wake for WakeCounter {
-    fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-fn counting_waker() -> (Arc<WakeCounter>, Waker) {
-    let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
-    let waker = Waker::from(Arc::clone(&counter));
-    (counter, waker)
 }
 
 fn config(window: usize, latency: Duration) -> NetworkConfiguration {
@@ -162,17 +147,17 @@ fn a_reader_that_never_reads_parks_the_writer_at_the_window() {
     assert_eq!(read(&mut server, 4096), Poll::Ready(4096));
     assert_eq!(sim.available_send_bytes(client.connection_id()), 4096);
     assert_eq!(
-        wake_count.0.load(Ordering::Relaxed),
+        wake_count.get(),
         0,
         "4 KiB of 64 KiB is a sliver: the writer stays parked"
     );
     // 20 KiB free against 44 KiB outstanding: still under the mark.
     assert_eq!(read(&mut server, 16 * 1024), Poll::Ready(16 * 1024));
-    assert_eq!(wake_count.0.load(Ordering::Relaxed), 0);
+    assert_eq!(wake_count.get(), 0);
     // 24 KiB free against 40 KiB outstanding: half of it, so the writer wakes.
     assert_eq!(read(&mut server, 4096), Poll::Ready(4096));
     assert_eq!(
-        wake_count.0.load(Ordering::Relaxed),
+        wake_count.get(),
         1,
         "the parked writer is woken once a third of the window is free"
     );
@@ -259,11 +244,7 @@ fn a_black_hole_fills_its_window_and_then_applies_backpressure() {
     let (wake_count, waker) = counting_waker();
     assert!(poll_write_with(&mut client, b"x", &waker).is_pending());
     assert_eq!(sim.outstanding_send_bytes(client.connection_id()), WINDOW);
-    assert_eq!(
-        wake_count.0.load(Ordering::Relaxed),
-        0,
-        "nothing will ever wake it"
-    );
+    assert_eq!(wake_count.get(), 0, "nothing will ever wake it");
     assert!(poll_read_once(&mut server, &mut buf).is_pending());
 }
 
@@ -282,7 +263,7 @@ fn an_abort_wakes_a_writer_parked_on_the_window() {
     // The abort discards the server's unread bytes at once, which frees
     // the window and wakes the writer; the reset itself reaches the client
     // only when the RST lands.
-    assert_eq!(wake_count.0.load(Ordering::Relaxed), 1);
+    assert_eq!(wake_count.get(), 1);
     sim.run_until_empty();
     assert!(
         matches!(poll_write_once(&mut client, b"x"), Poll::Ready(Err(_))),
@@ -309,11 +290,7 @@ fn a_peer_drop_with_unread_bytes_resets_and_frees_the_window() {
 
     drop(server);
 
-    assert_eq!(
-        wake_count.0.load(Ordering::Relaxed),
-        1,
-        "the writer is woken"
-    );
+    assert_eq!(wake_count.get(), 1, "the writer is woken");
     assert_eq!(sim.outstanding_send_bytes(client.connection_id()), 0);
     // The reset reaches the client when the RST lands.
     sim.run_until_empty();

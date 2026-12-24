@@ -18,7 +18,7 @@ use futures::{
 };
 use moonpool_sim::{
     NetworkConfiguration, NetworkProvider, SimWorld, TcpListenerTrait, buggify_init, buggify_reset,
-    reset_rng_call_count, rng_call_count,
+    network::DatagramChaos, reset_rng_call_count, rng_call_count,
 };
 
 #[path = "common/drive.rs"]
@@ -242,13 +242,15 @@ fn aborted_close_is_reported_as_connection_reset() {
 struct ReplayTrace {
     events: Vec<(Duration, String)>,
     faults: Vec<(u64, String)>,
+    draws: u64,
 }
 
-fn fault_replay(seed: u64) -> ReplayTrace {
+fn fault_replay(seed: u64, datagrams: DatagramChaos) -> ReplayTrace {
     buggify_reset();
     let mut config = NetworkConfiguration::fast_local();
     config.chaos.bit_flip_probability = 1.0;
     config.chaos.bit_flip_cooldown = Duration::ZERO;
+    config.chaos.datagrams = datagrams;
 
     let mut sim = SimWorld::new_with_network_config_and_seed(config, seed);
     buggify_init(1.0);
@@ -275,15 +277,20 @@ fn fault_replay(seed: u64) -> ReplayTrace {
             (record.time_ms, serialized)
         }));
     }
+    let draws = rng_call_count();
     buggify_reset();
 
-    ReplayTrace { events, faults }
+    ReplayTrace {
+        events,
+        faults,
+        draws,
+    }
 }
 
 #[test]
 fn same_seed_replays_network_events_and_faults_exactly() {
-    let first = fault_replay(0x5eed);
-    let second = fault_replay(0x5eed);
+    let first = fault_replay(0x5eed, DatagramChaos::disabled());
+    let second = fault_replay(0x5eed, DatagramChaos::disabled());
 
     assert_eq!(
         first, second,
@@ -295,5 +302,18 @@ fn same_seed_replays_network_events_and_faults_exactly() {
             .iter()
             .any(|(_, event)| event.contains("BitFlip")),
         "the replay must include an injected network fault"
+    );
+}
+
+/// A program that sends no datagram draws nothing for their faults, whatever
+/// they are: its seeds replay as if these faults did not exist.
+#[test]
+fn the_datagram_faults_leave_a_stream_alone() {
+    let certain = DatagramChaos {
+        loss_probability: 1.0,
+    };
+    assert_eq!(
+        fault_replay(0x5eed, DatagramChaos::disabled()),
+        fault_replay(0x5eed, certain)
     );
 }

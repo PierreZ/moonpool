@@ -112,10 +112,11 @@ pub fn families_of(key: &str) -> &'static [&'static str] {
         "partition_created" | "send_partition_created" | "recv_partition_created" => {
             &["network: partition"]
         }
-        "bit_flip" => &["network: bit_flip"],
+        "bit_flip" | "datagram_corrupted" => &["network: bit_flip"],
         "random_close" => &["network: random_close"],
         "connect_failed" | "connect_hang" => &["network: connect_failure"],
         "black_hole" => &["network: black_hole"],
+        "datagram_lost" => &["network: datagram_loss"],
         "storage_read_fault(eio)" => &["storage: read_eio"],
         "storage_read_fault(corruption)" | "storage_write_fault(corruption)" => {
             &["storage: corruption"]
@@ -234,6 +235,7 @@ mod tests {
             "random_close",
             "connect_failed",
             "black_hole",
+            "datagram_lost",
             "storage_read_fault(eio)",
             "storage_read_fault(corruption)",
             "storage_read_fault(misdirected)",

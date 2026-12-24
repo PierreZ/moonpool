@@ -2,7 +2,7 @@
 
 <!-- toc -->
 
-Moonpool puts every interaction between your code and the outside world behind six provider traits: `TimeProvider`, `TaskProvider`, `NetworkProvider`, `RandomProvider`, `StorageProvider` and `SystemProvider`. Each covers one category of I/O. Together they form a complete boundary around your application. Two traits sit outside the bundle: `UnixSocketProvider`, for code that talks to the programs of its own host, and `Resolver`, for code that resolves names. The `select!` macro completes the set.
+Moonpool puts every interaction between your code and the outside world behind six provider traits: `TimeProvider`, `TaskProvider`, `NetworkProvider`, `RandomProvider`, `StorageProvider` and `SystemProvider`. Each covers one category of I/O. Together they form a complete boundary around your application. Three traits sit outside the bundle: `DatagramProvider`, for code that sends UDP datagrams, `UnixSocketProvider`, for code that talks to the programs of its own host, and `Resolver`, for code that resolves names. The `select!` macro completes the set.
 
 Every provider trait is `Clone + Send + Sync + 'static`. The simulation runs on one thread, but the types are `Send`-bounded so your code stays ordinary: `Arc<RwLock<…>>`, `DashMap` and `Send` task spawning all work. The async methods use native async-fn-in-trait, declared as `-> impl Future<…> + Send` so the bound propagates. There is no `#[async_trait]` and no `?Send` in the provider layer.
 
@@ -77,6 +77,43 @@ A `write` that returned may still wait in a buffer of the stream: call `flush` b
 **Production**: `TokioNetworkProvider` wraps `tokio::net` through `tokio_util::compat`. Every connected and accepted stream has Nagle's algorithm disabled (`TCP_NODELAY`, best-effort), as FoundationDB's `Net2` does, because request-reply protocols write a small frame and wait for the answer.
 
 **Simulation**: `NetworkSimulation` owns listeners, connections, topology, faults, pending results and wakers. `bind`, `connect` and `accept` park until their scheduled latency expires. Established streams use in-memory buffers with deterministic delivery delays, TCP half-close and fault injection: connection drops, partitions, corruption. Binding port zero on a numeric address assigns a distinct dynamic port, and `local_addr()` returns it. A bare process IP is also a valid address. Dropping a stream with unread bytes resets the peer, as TCP does. `AsyncWrite::close` shuts down the write half only. Each listener has a bounded accept backlog, 128 by default, set per run with `SimulationBuilder::accept_backlog_capacity`. [Network Faults](../part3-building/10-network-faults.md) lists the fault families.
+
+## DatagramProvider
+
+The contract of DNS, QUIC, statsd or a UDP proxy starts at a datagram, not at a byte stream. The Tokio and the simulated network providers also implement `DatagramProvider`. It is no part of `NetworkProvider`, so a network provider without datagrams stays valid, and generic code asks for it with `where P::Network: DatagramProvider`:
+
+```rust,ignore
+pub trait DatagramProvider: Clone + Send + Sync + 'static {
+    type UdpSocket: DatagramSocket;
+
+    fn bind_udp(&self, addr: &str) -> impl Future<Output = io::Result<Self::UdpSocket>> + Send;
+}
+
+pub trait DatagramSocket: Send + Sync + 'static {
+    fn local_addr(&self) -> io::Result<SocketAddr>;
+    fn connect(&self, peer: SocketAddr) -> impl Future<Output = io::Result<()>> + Send;
+    fn send(&self, buf: &[u8]) -> impl Future<Output = io::Result<usize>> + Send;
+    fn send_to(&self, buf: &[u8], to: SocketAddr) -> impl Future<Output = io::Result<usize>> + Send;
+    fn recv_from(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<(usize, SocketAddr)>> + Send;
+
+    // The same calls for code that runs its own loop over many sockets.
+    fn poll_send(&self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>>;
+    fn poll_send_to(&self, cx: &mut Context<'_>, buf: &[u8], to: SocketAddr) -> Poll<io::Result<usize>>;
+    fn poll_recv_from(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<(usize, SocketAddr)>>;
+}
+```
+
+A datagram arrives whole or not at all, and a send that returned `Ok` does not mean that it arrived. Code that was written for streams breaks on three more rules:
+
+- A datagram longer than the buffer of the reader is **cut**, and the rest of it is lost.
+- The receive queue is **bounded**. A datagram that finds it full is lost, and nobody is told.
+- A connected socket hears its peer only. When nobody is bound to the address of the peer, the next call fails **once** with `ConnectionRefused` and does nothing else: a send that reports the refusal did not send. The socket stays usable. A socket that is not connected never learns of a refusal.
+
+Every method takes `&self`, so tasks can share one socket. Async calls wait side by side. The `poll_*` methods keep only the last waker of each direction, as Tokio's do. The trait has no multicast, no broadcast and no socket options. It has no local form yet, so the compio provider has no UDP socket.
+
+**Production**: `TokioNetworkProvider` binds a `tokio::net::UdpSocket`. Its `poll_recv_from` also wakes its task for a refusal. Tokio's own wakes it for a datagram only.
+
+**Simulation**: a process has one address, and its sockets bind that address or the unspecified one. `bind_udp` takes the latency of a `bind`. Datagrams cross the links that streams cross, but nobody repairs a loss for them. The receive queue holds 212,992 bytes, the default of Linux. `SimulationBuilder::udp_receive_buffer_bytes` sets it per run. [Network Faults](../part3-building/10-network-faults.md#datagrams) tells what happens to a datagram on its way.
 
 ## UnixSocketProvider
 

@@ -116,6 +116,8 @@ There is one hard rule: **the bundle must stay driven by the simulation.** The `
 
 ## What Stays Outside the Bundle
 
+UDP sockets are a separate trait, `DatagramProvider`, on the same network providers. Code asks for it with `where P::Network: DatagramProvider`, so a bundle whose network has no datagrams stays valid.
+
 Unix sockets are a separate trait, `UnixSocketProvider`, on the same network providers. Code asks for it with `where P::Network: UnixSocketProvider`, so a bundle whose network has no Unix sockets stays valid.
 
 Name resolution is a separate trait too, `Resolver`, with `TokioResolver` in production and `ScriptedResolver` in simulation. Most code never resolves a name, and code that does picks its resolver next to its providers. `moonpool_core::select!` is a macro, not a provider: it is tokio's own `select!` expansion with a seeded start offset once moonpool-sim is in the build graph. [The Six Providers](./07-provider-traits.md) lists every trait, method by method.

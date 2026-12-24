@@ -3,8 +3,8 @@
 use std::{
     collections::BTreeMap,
     io,
-    net::IpAddr,
-    task::{Poll, Waker},
+    net::{IpAddr, SocketAddr},
+    task::{Poll, Waker, ready},
     time::Duration,
 };
 use tracing::instrument;
@@ -13,7 +13,8 @@ use crate::{
     LocalityInfo, NetworkConfiguration, SimulationError, SimulationResult,
     network::sim::{
         AcceptWaiterId, CloseReason, ConnectWaiterId, ConnectionId, ListenerId, NetworkActions,
-        NetworkDelay, NetworkEvent, NetworkOperationId, PendingPublish, UnixStreamId,
+        NetworkDelay, NetworkEvent, NetworkOperationId, PendingPublish, UdpSocketId, UdpWaiter,
+        UnixStreamId,
     },
     sim::{Event, ScheduleId, SimWorld, wakers::WakeBatch, world::SimInner},
     storage::{StorageError, sim::FileId},
@@ -578,6 +579,71 @@ impl SimWorld {
             .is_partitioned(from, to, inner.scheduler_now())
     }
 
+    /// Bind a UDP socket on `addr` for the process at `owner`.
+    pub(crate) fn bind_udp(&self, addr: SocketAddr, owner: IpAddr) -> io::Result<UdpSocketId> {
+        self.inner.write().network.bind_udp(addr, owner)
+    }
+
+    pub(crate) fn udp_local_addr(&self, id: UdpSocketId) -> io::Result<SocketAddr> {
+        self.inner.read().network.udp_local_addr(id)
+    }
+
+    pub(crate) fn connect_udp(&self, id: UdpSocketId, peer: SocketAddr) -> io::Result<()> {
+        self.inner.write().network.connect_udp(id, peer)
+    }
+
+    /// Send one datagram to `to`, or to the peer of the socket.
+    pub(crate) fn poll_send_datagram(
+        &self,
+        id: UdpSocketId,
+        bytes: &[u8],
+        to: Option<SocketAddr>,
+        waiter: UdpWaiter,
+        waker: &Waker,
+    ) -> Poll<io::Result<usize>> {
+        let mut inner = self.inner.write();
+        let now = inner.scheduler_now();
+        let flow =
+            ready!(
+                inner
+                    .network
+                    .poll_datagram_flow(id, bytes.len(), to, waiter, waker, now)
+            )?;
+        // As for a stream, the datagram leaves after the CPU time of its send.
+        inner.cpu_charge_sent(bytes.len());
+        let offset = inner.cpu_offset();
+        let actions = inner
+            .network
+            .send_datagram(flow, bytes.to_vec(), now, offset);
+        inner.apply_network(actions);
+        Poll::Ready(Ok(bytes.len()))
+    }
+
+    pub(crate) fn poll_receive_datagram(
+        &self,
+        id: UdpSocketId,
+        buf: &mut [u8],
+        waiter: UdpWaiter,
+        waker: &Waker,
+    ) -> Poll<io::Result<(usize, SocketAddr)>> {
+        let mut inner = self.inner.write();
+        let now = inner.scheduler_now();
+        inner
+            .network
+            .poll_receive_datagram(id, buf, waiter, waker, now)
+    }
+
+    /// A pending async call on socket `id` ended or was dropped.
+    pub(crate) fn forget_udp_waiter(&self, id: UdpSocketId, waiter: UdpWaiter) {
+        self.inner.write().network.forget_udp_waiter(id, waiter);
+    }
+
+    /// Release the port a dropped UDP socket held.
+    pub(crate) fn close_udp(&self, id: UdpSocketId) {
+        let wakes = self.inner.write().network.close_udp(id);
+        self.release_wakes(wakes);
+    }
+
     /// Make the file of a Unix socket at `path` on the disk of `disk`, and
     /// listen behind it for the process at `owner`.
     pub(crate) fn bind_unix(&self, disk: IpAddr, path: &str, owner: IpAddr) -> io::Result<FileId> {
@@ -689,12 +755,13 @@ impl SimWorld {
 
     /// The process on `ip` died: each endpoint it owned closes, and its
     /// peers learn of it through the network, as `notice` says. Its
-    /// listeners are unbound. Its Unix sockets close at once: their peers are
-    /// on the same host.
+    /// listeners are unbound and its UDP sockets close, which nobody is told. Its
+    /// Unix sockets close at once: their peers are on the same host.
     pub fn kill_connections_for_ip(&self, ip: IpAddr, notice: super::DeathNotice) {
         self.network_transition_waking(|inner, now| {
             let (actions, mut wakes) = inner.network.kill_endpoints_for_ip(ip, notice, now);
             wakes.append(inner.network.unbind_listeners_for_ip(ip));
+            wakes.append(inner.network.close_udp_for_ip(ip));
             wakes.append(inner.network.close_unix_for_ip(ip));
             (actions, wakes)
         });

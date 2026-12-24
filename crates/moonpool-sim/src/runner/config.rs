@@ -119,8 +119,9 @@ impl ChaosMode {
     /// exploration recipes, because the constructors draw from `SIM_RNG` and
     /// every draw's position is part of a seed's schedule:
     ///
-    /// 1. network, then storage, in `build_sim_for_iteration`, on the
-    ///    configuration stream of the seed (after the process counts), and
+    /// 1. network, then storage, then the buggify knobs of both, then the
+    ///    datagram families of the network, in `build_sim_for_iteration`, on
+    ///    the configuration stream of the seed (after the process counts), and
     ///    **before** `SimWorld::new_with_network_config_and_seed` reseeds the
     ///    stream with the seed itself — so these draws are not counted in the
     ///    run's `rng_call_count`, an exploration breakpoint can never land on
@@ -169,8 +170,8 @@ impl ChaosMode {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Chaos {
     /// Network faults: clogs, partitions, bit flips, random closes, connect
-    /// failures, clock drift, buggified delays, slow IP pairs and black
-    /// holes (see [`NetworkFault`](crate::NetworkFault) and
+    /// failures, clock drift, buggified delays, slow IP pairs, black
+    /// holes and lost datagrams (see [`NetworkFault`](crate::NetworkFault) and
     /// [`ChaosConfiguration`](crate::ChaosConfiguration)).
     ///
     /// `Random` samples [`NetworkConfiguration::random_for_seed`](crate::NetworkConfiguration::random_for_seed);

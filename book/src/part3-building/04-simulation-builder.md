@@ -145,8 +145,9 @@ SimulationBuilder::new()
 | `cluster(config, f)` | One group laid out over `LocalityConfig` failure domains; the topology sets the count. | [Process Groups](./27-process-groups.md#cluster-failure-domains) |
 | `tags(dims)` | Round-robin tag dimensions over the last group. Returns `Result`. | [Process Groups](./27-process-groups.md#tags) |
 | `link_latency(config)` | Distance-dependent latency between `.cluster()` domains. | [Process Groups](./27-process-groups.md#cluster-failure-domains) |
-| `tcp_send_window_bytes(n)` | End-to-end byte window per stream direction, every seed. | [Network Faults](./10-network-faults.md#flow-control) |
-| `accept_backlog_capacity(n)` | Maximum unaccepted connections per listener. Must be positive. | [Network Faults](./10-network-faults.md#flow-control) |
+| `tcp_send_window_bytes(n)` | End-to-end byte window per stream direction, every seed. | [Network Faults](./10-network-faults.md#deployment-shape) |
+| `accept_backlog_capacity(n)` | Maximum unaccepted connections per listener. Must be positive. | [Network Faults](./10-network-faults.md#deployment-shape) |
+| `udp_receive_buffer_bytes(n)` | Receive queue of each UDP socket. Must be positive. | [Network Faults](./10-network-faults.md#datagrams) |
 | `network_fault_mask(mask)` | Keep only these network families after per-seed sampling. Draws nothing. | [Swarm Testing](./28-swarm-testing.md) |
 | `storage_fault_mask(mask)` | The storage twin of `network_fault_mask`. | [Swarm Testing](./28-swarm-testing.md) |
 | `tune_network_chaos(f)`, `tune_storage_chaos(f)` | Edit each sampled profile before the masks. Draws nothing. | [Swarm Testing](./28-swarm-testing.md) |
@@ -169,7 +170,7 @@ SimulationBuilder::new()
 | `enable_exploration(config)` | Frontier exploration from novel assertion outcomes. Needs the `exploration` feature. | [Multiverse Exploration](../part5-building-on-top/01-exploration.md) |
 | `run()` | Run the campaign. `Result<SimulationReport, SimulationError>`. | [Running and Observing](./05-running.md) |
 
-Three groups of methods consume no randomness: the masks, the deployment-shape settings (`tcp_send_window_bytes`, `accept_backlog_capacity`, `link_latency`) and `trace_level`. Adding them to a campaign changes no seed's schedule. Every `Chaos` surface, every ranged count and `swarm_operations` draw from the simulation stream in a fixed order, so adding one shifts every seed. That is intended, and [Seed-Driven Reproducibility](../part2-foundations/03-seeds.md) explains the one-stream rule behind it.
+Three groups of methods consume no randomness: the masks, the deployment-shape settings (`tcp_send_window_bytes`, `accept_backlog_capacity`, `udp_receive_buffer_bytes`, `link_latency`) and `trace_level`. Adding them to a campaign changes no seed's schedule. Every `Chaos` surface, every ranged count and `swarm_operations` draw from the simulation stream in a fixed order, so adding one shifts every seed. That is intended, and [Seed-Driven Reproducibility](../part2-foundations/03-seeds.md) explains the one-stream rule behind it.
 
 ## Putting It All Together
 

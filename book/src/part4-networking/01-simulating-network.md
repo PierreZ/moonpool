@@ -33,6 +33,10 @@ same line in `sim2.actor.cpp`: simulated connections can be delayed,
 corrupted or cut, and MTU discovery stays with the kernel. Moonpool draws it
 at the provider.
 
+An application whose contract does start at a datagram gets
+[UDP sockets](#a-datagram-process) on the same links, as in FoundationDB
+(`UDPSimSocket`).
+
 ## What We Simulate
 
 The network engine controls:
@@ -50,6 +54,8 @@ The network engine controls:
   protocol must bring its own integrity check.
 - **Connection lifecycle.** A graceful close delivers buffered bytes before
   EOF. An abrupt close shows as an I/O error or as a silent peer.
+- **Datagrams.** A UDP socket sends and receives whole datagrams, over links
+  that lose some of them and into a receive queue that overflows.
 - **Unix sockets.** They join the programs of one host, with a file for an
   address. No link is between them, so only the death of a peer, a full queue
   or a full buffer stops them.
@@ -58,16 +64,16 @@ Every decision comes from the seeded RNG. A connection that hangs on seed 73
 hangs the same way on every replay of seed 73. The fault families are listed
 in [Network Faults](../part3-building/10-network-faults.md): `Clog`,
 `Partition`, `BitFlip`, `RandomClose`, `ConnectFailure`, `ClockDrift`,
-`BuggifiedDelay`, `PairLatency` and `BlackHole`, each one maskable per seed
-with `network_fault_mask`.
+`BuggifiedDelay`, `PairLatency`, `BlackHole` and `DatagramLoss`, each one
+maskable per seed with `network_fault_mask`.
 
 ## Who Owns What
 
 The provider is a thin adapter over `NetworkSimulation`. That engine owns
-listeners, connection pairs, backlogs, Unix sockets, topology, partition
-state, faults, delayed-operation results and every network waker. It owns no
-clock and no private queue. The file of a Unix socket belongs to the storage
-engine, like every other name on a disk.
+listeners, connection pairs, backlogs, UDP and Unix sockets, topology,
+partition state, faults, delayed-operation results and every network waker. It
+owns no clock and no private queue. The file of a Unix socket belongs to the
+storage engine, like every other name on a disk.
 
 `SimWorld` runs one `Scheduler<Event>` for timers, network events, storage
 events and process lifecycle. A network transition returns ordered actions,
@@ -140,6 +146,61 @@ the point: the simulator exercises the code you ship, including its behaviour
 when a frame is truncated or a retry is ambiguous. For a typed request/reply layer written against these
 traits, see [Typed RPC with moonpool-rpc](./02-rpc.md).
 
+## A Datagram Process
+
+DNS, QUIC, statsd and a UDP proxy do not start at a byte stream. The same
+provider binds UDP sockets for them, through
+[`DatagramProvider`](../part2-foundations/07-provider-traits.md#datagramprovider).
+A server answers each datagram to the address it came from:
+
+```rust,ignore
+use moonpool_sim::{DatagramProvider, DatagramSocket};
+
+let addr = format!("{}:53", ctx.my_ip());
+let socket = ctx.network().bind_udp(&addr).await?;
+let mut question = [0_u8; 512];
+loop {
+    let (len, from) = socket.recv_from(&mut question).await?;
+    socket.send_to(&resolve(&question[..len]), from).await?;
+}
+```
+
+Nothing repairs a loss for a client, so it repeats itself. The simulated links
+lose datagrams to make sure that it does:
+
+```rust,ignore
+async fn ask<P: Providers>(
+    p: &P,
+    server: SocketAddr,
+    question: &[u8],
+    answer: &mut [u8],
+) -> io::Result<usize>
+where
+    P::Network: DatagramProvider,
+{
+    let socket = p.network().bind_udp("0.0.0.0:0").await?;
+    socket.connect(server).await?;
+    loop {
+        let attempt = async {
+            socket.send(question).await?;
+            socket.recv_from(answer).await
+        };
+        match p.time().timeout(Duration::from_secs(1), attempt).await {
+            Ok(Ok((len, _))) => return Ok(len),
+            // The server is down, and its host refused the question.
+            Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {}
+            Ok(Err(e)) => return Err(e),
+            // The question or the answer is lost.
+            Err(TimeError::Elapsed) => {}
+            Err(e) => return Err(io::Error::other(e)),
+        }
+    }
+}
+```
+
+[Datagrams](../part3-building/10-network-faults.md#datagrams) lists what can
+happen to one on its way.
+
 ## A Control Socket
 
 A server that takes its orders on a Unix socket finds a file at its path after a
@@ -178,6 +239,7 @@ Take that cleanup out of the server, and it stays down after a crash.
 
 - Packet routing between hosts
 - MTU and IP fragmentation
+- Multicast and broadcast, and the options of UDP sockets
 - Congestion windows and slow start
 - Unix sockets for datagrams, and file descriptors or credentials sent over a
   Unix socket
@@ -210,14 +272,15 @@ Application Code
 ┌─────────────┐
 │  Providers   │ ◄── trait bundle
 ├─────────────┤
-│ NetworkProv. │ ◄── connect(), bind(), accept()
+│ NetworkProv. │ ◄── connect(), bind(), accept(), bind_udp()
 └──────┬──────┘
        │
   ┌────┴─────┐
   │          │
   ▼          ▼
-Real TCP   SimWorld
-(tokio)    (Scheduler<Event>)
+Real       SimWorld
+sockets    (Scheduler<Event>)
+(tokio)
                 │
                 ▼
          NetworkSimulation

@@ -31,6 +31,7 @@
 //! | [`RandomProvider`] | Thread-local RNG | The run's one seeded stream | `random`, `random_range`, `random_bool` |
 //! | [`StorageProvider`] | Real filesystem, direct I/O | Simulated disk with faults | `open`, `rename`, `sync_dir`, positioned I/O |
 //! | [`SystemProvider`] | `getrusage`, `/proc` | Simulated CPU and disk counters | Cumulative CPU and disk busyness |
+//! | [`DatagramProvider`] (outside the bundle) | Real UDP | Simulated UDP with faults | `bind_udp`, `send_to`, `recv_from` |
 //! | [`UnixSocketProvider`] (outside the bundle) | Real Unix sockets | Simulated ones, with their files on the simulated disk | `bind_unix`, `connect_unix`, `pair_unix` |
 //! | [`Resolver`] (outside the bundle) | OS lookup | Scripted table | `host:port` to addresses |
 //!
@@ -103,6 +104,7 @@
 #![deny(clippy::unwrap_used)]
 
 mod block;
+mod datagram;
 mod error;
 pub mod metrics;
 mod network;
@@ -136,6 +138,11 @@ pub use tokio as __tokio;
 
 // The block-addressed view of one open file.
 pub use block::BlockFile;
+
+// Datagram sockets, next to the TCP traits of `NetworkProvider`.
+#[cfg(feature = "tokio-providers")]
+pub use datagram::TokioUdpSocket;
+pub use datagram::{DatagramProvider, DatagramSocket};
 
 // Error exports
 pub use error::{SimulationError, SimulationResult};

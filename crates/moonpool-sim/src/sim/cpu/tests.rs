@@ -12,8 +12,8 @@ use std::{
 
 use futures::io::{AsyncReadExt, AsyncWriteExt};
 use moonpool_core::{
-    NetworkProvider, OpenOptions, StorageFile, StorageProvider, SystemProvider, SystemSample,
-    TcpListenerTrait, TimeProvider, UnixSocketProvider,
+    DatagramProvider, DatagramSocket, NetworkProvider, OpenOptions, StorageFile, StorageProvider,
+    SystemProvider, SystemSample, TcpListenerTrait, TimeProvider, UnixSocketProvider,
 };
 
 use super::{CpuModel, Slowness};
@@ -933,6 +933,59 @@ fn a_close_and_a_reset_in_one_costly_poll_both_land() {
         let (end, after) = client.await.expect("client");
         assert_eq!(end, Ok(0), "the FIN lands first");
         assert!(after.is_err(), "the RST landed behind it: {after:?}");
+    });
+}
+
+/// Datagrams sent by one poll: each leaves once the CPU has paid for its bytes,
+/// so they land at that pace, in the order of the sends.
+#[test]
+fn a_burst_of_datagrams_lands_at_the_pace_of_its_bytes() {
+    const BURST: u8 = 4;
+    let poll_cost = Duration::from_micros(5);
+    let latency = Duration::from_micros(2);
+    // 1 ns per byte: 1 µs for a datagram of 1,000 bytes.
+    let mut sim = world(1, CpuModel::new(poll_cost, 1_000, 0));
+    let mut config = zero_latency();
+    config.write_latency = LatencyDistribution::Uniform {
+        start: latency,
+        end: latency,
+    };
+    sim.set_network_config(config);
+    Executor::new(1).block_on(async {
+        let network = sim.network_provider(CLIENT);
+        let time = sim.time_provider();
+        let receiver = spawn("receiver", async move {
+            let socket = network.bind_udp("10.0.0.1:53").await.expect("bind");
+            let mut landed = Vec::new();
+            let mut buf = [0_u8; 1_000];
+            for _ in 0..BURST {
+                socket.recv_from(&mut buf).await.expect("receive");
+                landed.push((buf[0], time.now()));
+            }
+            landed
+        });
+        let network = sim.network_provider(SERVER);
+        let time = sim.time_provider();
+        let sender = spawn_owned("sender", SERVER, async move {
+            let socket = network.bind_udp("10.0.1.1:0").await.expect("bind");
+            let to = "10.0.0.1:53".parse().expect("valid test address");
+            time.sleep(Duration::from_millis(1)).await.expect("sleep");
+            // The sleep ended with a poll that has paid its cost.
+            let started = time.now();
+            for number in 0..BURST {
+                socket.send_to(&[number; 1_000], to).await.expect("send");
+            }
+            started
+        });
+        run(&mut sim).await;
+        let started = sender.await.expect("sender");
+        let expected: Vec<(u8, Duration)> = (0..BURST)
+            .map(|number| {
+                let paid = Duration::from_micros(u64::from(number) + 1);
+                (number, started + paid + latency)
+            })
+            .collect();
+        assert_eq!(receiver.await.expect("receiver"), expected);
     });
 }
 

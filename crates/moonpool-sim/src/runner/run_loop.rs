@@ -519,8 +519,9 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// `Swarm` ⇒ `swarm_for_seed`.
     ///
     /// The Swarm network subset (if any) draws from the simulation stream
-    /// before the storage subset, keeping the per-seed draw order fixed and
-    /// reproducible (see the draw-order contract on [`ChaosMode::resolve`]).
+    /// before the storage subset, and the datagram subset after both, keeping
+    /// the per-seed draw order fixed and reproducible (see the draw-order
+    /// contract on [`ChaosMode::resolve`]).
     /// The caller's tunes, then its
     /// [`NetworkFaultMask`](crate::NetworkFaultMask) and
     /// [`StorageFaultMask`](crate::StorageFaultMask), are applied
@@ -555,6 +556,13 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
                 storage_config.apply_buggify_knobs();
             }
         }
+        // Last on this stream: no draw follows that these could move.
+        network_config.chaos.datagrams = ChaosMode::resolve(
+            network_chaos,
+            crate::network::DatagramChaos::disabled,
+            crate::network::DatagramChaos::random_for_seed,
+            crate::network::DatagramChaos::swarm_for_seed,
+        );
         // The caller's tunes edit an enabled surface's sampled profile. They
         // draw nothing, so replay does not change.
         if network_chaos.is_some() {
@@ -580,11 +588,16 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         if let Some(capacity) = self.accept_backlog_capacity {
             network_config.accept_backlog_capacity = capacity;
         }
+        if let Some(bytes) = self.udp_receive_buffer_bytes {
+            network_config.udp_receive_buffer_bytes = bytes;
+        }
         // Read-only: the families this seed can fire, after Swarm and the
-        // masks. It draws nothing.
+        // masks. It draws nothing. The network engine records the datagram
+        // families itself, with the first datagram.
         let families = (network_chaos.is_some() || storage_chaos.is_some()).then(|| {
+            let (network, _) = crate::NetworkFaultMask::of(&network_config.chaos).split_datagrams();
             crate::SimFaultEvent::ChaosFamilies {
-                network: crate::NetworkFaultMask::of(&network_config.chaos).names(),
+                network: network.names(),
                 storage: crate::StorageFaultMask::of(&storage_config).names(),
             }
         });

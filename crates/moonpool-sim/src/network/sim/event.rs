@@ -1,8 +1,8 @@
 //! Events handled by the simulated network engine.
 
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 
-use super::{ConnectionId, UnixStreamId};
+use super::{ConnectionId, DatagramId, UnixStreamId};
 use crate::storage::sim::FileId;
 
 /// Identifier for an in-flight network operation.
@@ -68,6 +68,19 @@ pub enum NetworkEvent {
     ProcessSendBuffer {
         /// Connection whose next buffered write should run.
         connection_id: ConnectionId,
+    },
+    /// A datagram reached the host it was sent to.
+    DatagramArrival {
+        /// The datagram that arrives.
+        datagram_id: DatagramId,
+    },
+    /// Let the datagrams of a host through again, on each side of its
+    /// interface where this remains the active deadline.
+    DatagramClogClear {
+        /// The host whose interface may be cleared.
+        ip: IpAddr,
+        /// Deadline of the clog that created this event.
+        expected_deadline: Duration,
     },
     /// One more connection of a Unix listener can be accepted.
     UnixConnection {

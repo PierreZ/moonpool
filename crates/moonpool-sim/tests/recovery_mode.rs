@@ -21,7 +21,7 @@ use std::{io::SeekFrom, net::IpAddr, pin::pin, task::Poll, time::Duration};
 
 use async_trait::async_trait;
 use futures::io::{AsyncReadExt, AsyncWriteExt};
-use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
+use moonpool_core::{DatagramProvider, DatagramSocket, OpenOptions, StorageFile, StorageProvider};
 use moonpool_sim::{
     Event, FaultContext, FaultInjector, LatencyDistribution, NetworkConfiguration, NetworkEvent,
     NetworkFaultMask, NetworkProvider, PartitionStrategy, Process, SECTOR_SIZE, SimContext,
@@ -93,6 +93,25 @@ fn recovery_mode_stops_new_random_partitions() {
         !sim.is_partitioned(ip(1), ip(2)) && !sim.is_partitioned(ip(2), ip(1)),
         "no new partition may be created after the recovery boundary"
     );
+}
+
+/// Losing datagrams is chaos: from the boundary on, a healthy link loses none.
+#[test]
+fn recovery_mode_stops_losing_datagrams() {
+    let mut config = NetworkConfiguration::fast_local();
+    config.chaos.datagrams.loss_probability = 1.0;
+    let mut sim = SimWorld::new_with_network_config_and_seed(config, 20_260_901);
+    let (near, far) = (sim.network_provider(ip(1)), sim.network_provider(ip(2)));
+    let sender = drive(&mut sim, near.bind_udp("10.0.1.1:0")).expect("bind");
+    let receiver = drive(&mut sim, far.bind_udp("10.0.1.2:53")).expect("bind");
+    let to = "10.0.1.2:53".parse().expect("valid test address");
+
+    drive(&mut sim, sender.send_to(b"lost", to)).expect("send");
+    sim.enter_recovery_mode();
+    drive(&mut sim, sender.send_to(b"arrives", to)).expect("send");
+    let mut buf = [0; 16];
+    let (len, _) = drive(&mut sim, receiver.recv_from(&mut buf)).expect("receive");
+    assert_eq!(&buf[..len], b"arrives");
 }
 
 /// The asymmetric cuts: `send_partitions` and `recv_partitions` are keyed by a
@@ -812,6 +831,7 @@ fn set_network_config_cannot_rearm_faults_after_recovery() {
     rearmed.chaos.partition_strategy = PartitionStrategy::IsolateSingle;
     rearmed.chaos.clog_rate = f64::INFINITY;
     rearmed.chaos.clock_drift_enabled = true;
+    rearmed.chaos.datagrams.loss_probability = 1.0;
     rearmed.connect_latency = LatencyDistribution::Uniform {
         start: CONNECT,
         end: CONNECT,
@@ -830,6 +850,10 @@ fn set_network_config_cannot_rearm_faults_after_recovery() {
         assert!(
             !config.chaos.clock_drift_enabled,
             "clock drift must not be re-armable after the boundary"
+        );
+        assert_zero(
+            config.chaos.datagrams.loss_probability,
+            "losing datagrams must not be re-armable after the boundary",
         );
         assert_eq!(
             config.connect_latency,

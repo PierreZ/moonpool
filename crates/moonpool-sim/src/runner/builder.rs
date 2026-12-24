@@ -111,7 +111,7 @@ pub(super) enum TimelineCapture {
 /// | The system under test | [`processes`](Self::processes), [`cluster`](Self::cluster), [`tags`](Self::tags) |
 /// | The test driver | [`workload_factory`](Self::workload_factory), [`workloads`](Self::workloads), [`workload`](Self::workload) |
 /// | Chaos | [`enable_chaos`](Self::enable_chaos), [`chaos_duration`](Self::chaos_duration), [`fault_factory`](Self::fault_factory), [`network_fault_mask`](Self::network_fault_mask), [`storage_fault_mask`](Self::storage_fault_mask), [`faults`](Self::faults), [`only`](Self::only), [`swarm_operations`](Self::swarm_operations) |
-/// | Deployment shape | [`link_latency`](Self::link_latency), [`tcp_send_window_bytes`](Self::tcp_send_window_bytes), [`accept_backlog_capacity`](Self::accept_backlog_capacity), [`max_spawns`](Self::max_spawns) |
+/// | Deployment shape | [`link_latency`](Self::link_latency), [`tcp_send_window_bytes`](Self::tcp_send_window_bytes), [`accept_backlog_capacity`](Self::accept_backlog_capacity), [`udp_receive_buffer_bytes`](Self::udp_receive_buffer_bytes), [`max_spawns`](Self::max_spawns) |
 /// | Checks and observation | [`invariant`](Self::invariant), [`invariant_fn`](Self::invariant_fn), [`trace_level`](Self::trace_level), [`capture_timeline`](Self::capture_timeline), [`metrics_factory`](Self::metrics_factory), [`check_determinism`](Self::check_determinism) |
 /// | Seeds and stopping | [`until_coverage_stable`](Self::until_coverage_stable), [`set_iterations`](Self::set_iterations), [`set_debug_seeds`](Self::set_debug_seeds), [`replay_timeline`](Self::replay_timeline), [`run_time_budget`](Self::run_time_budget), [`wall_clock_budget`](Self::wall_clock_budget), [`corpus_file`](Self::corpus_file), `enable_exploration` (feature `exploration`) |
 ///
@@ -164,6 +164,8 @@ pub struct SimulationBuilder<P: ProviderBundle = SimProviders> {
     pub(super) tcp_send_window_bytes: Option<usize>,
     /// Maximum unaccepted connections per listener; `None` keeps the default.
     pub(super) accept_backlog_capacity: Option<usize>,
+    /// Receive buffer of each UDP socket; `None` keeps the default.
+    pub(super) udp_receive_buffer_bytes: Option<usize>,
     /// Buggify-driven knob value-perturbation, enabled via [`Chaos::BuggifyKnobs`].
     /// Internal flag (not a public builder method) so the opt-in stays inside the
     /// `enable_chaos`/`Chaos` model.
@@ -286,6 +288,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             link_latency: None,
             tcp_send_window_bytes: None,
             accept_backlog_capacity: None,
+            udp_receive_buffer_bytes: None,
             buggify_knobs: false,
             swarm_operations: false,
             check_determinism: false,
@@ -572,6 +575,18 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     pub fn accept_backlog_capacity(mut self, capacity: usize) -> Self {
         assert!(capacity > 0, "accept backlog capacity must be positive");
         self.accept_backlog_capacity = Some(capacity);
+        self
+    }
+
+    /// Set the receive buffer of every UDP socket (see
+    /// [`NetworkConfiguration::udp_receive_buffer_bytes`](crate::NetworkConfiguration::udp_receive_buffer_bytes)).
+    ///
+    /// A small buffer makes a burst overflow it, so that a slow reader loses
+    /// datagrams in a short run. Deployment shape rather than chaos: applied
+    /// verbatim on every seed and consumes no draws.
+    #[must_use]
+    pub fn udp_receive_buffer_bytes(mut self, bytes: usize) -> Self {
+        self.udp_receive_buffer_bytes = Some(bytes);
         self
     }
 
@@ -1873,6 +1888,58 @@ mod tests {
             assert_eq!(config.accept_backlog_capacity, 3);
             assert_eq!(config.tcp_send_window_bytes, default_window);
         });
+    }
+
+    #[test]
+    fn udp_receive_buffer_builder_override_reaches_world() {
+        let sim = SimulationBuilder::new()
+            .udp_receive_buffer_bytes(9_000)
+            .build_sim_for_iteration(20_260_915);
+        let bytes = sim.with_network_config(|config| config.udp_receive_buffer_bytes);
+        assert_eq!(bytes, 9_000);
+    }
+
+    /// The datagram families came after the others, and their draws are the
+    /// last ones of the configuration stream. So everything else that a seed
+    /// samples is what it sampled before these families existed.
+    #[test]
+    fn the_datagram_families_move_no_other_draw() {
+        use crate::{NetworkConfiguration, StorageConfiguration};
+        let restart_stream = |seed| {
+            crate::sim::reset_sim_rng();
+            crate::sim::rng::set_sim_config_seed(seed);
+        };
+        for (mode, network, storage) in [
+            (
+                ChaosMode::Random,
+                NetworkConfiguration::random_for_seed as fn() -> NetworkConfiguration,
+                StorageConfiguration::random_for_seed as fn() -> StorageConfiguration,
+            ),
+            (
+                ChaosMode::Swarm,
+                NetworkConfiguration::swarm_for_seed,
+                StorageConfiguration::swarm_for_seed,
+            ),
+        ] {
+            let mut datagram_losses = 0;
+            for seed in 0..64 {
+                restart_stream(seed);
+                let mut network = network();
+                let storage = storage();
+
+                restart_stream(seed);
+                let sim = SimulationBuilder::new()
+                    .enable_chaos([Chaos::Network(mode), Chaos::Storage(mode)])
+                    .build_sim_for_iteration(seed);
+                let sampled = sim.with_network_config(Clone::clone);
+                datagram_losses += u32::from(sampled.chaos.datagrams.loss_probability > 0.0);
+                network.chaos.datagrams = sampled.chaos.datagrams.clone();
+                assert_eq!(sampled, network, "{mode:?}, seed {seed}");
+                let sampled = sim.with_storage_config(|config| format!("{config:?}"));
+                assert_eq!(sampled, format!("{storage:?}"), "{mode:?}, seed {seed}");
+            }
+            assert!(datagram_losses > 0, "{mode:?} never loses a datagram");
+        }
     }
 
     #[test]

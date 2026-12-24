@@ -14,7 +14,7 @@ use tracing::instrument;
 
 /// Create an `io::Error` for simulation shutdown.
 ///
-/// Used when the simulation world has been dropped but stream operations are still attempted.
+/// Used when the simulation world has been dropped but socket operations are still attempted.
 pub(super) fn sim_shutdown_error() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "simulation shutdown")
 }

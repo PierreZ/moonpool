@@ -1661,6 +1661,12 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "udp_receive_buffer_bytes must be positive")]
+    fn a_zero_udp_receive_buffer_is_rejected() {
+        rejected(|config| config.udp_receive_buffer_bytes = 0);
+    }
+
+    #[test]
     #[should_panic(expected = "tcp_send_window_bytes must be positive")]
     fn a_zero_send_window_is_rejected() {
         rejected(|config| config.tcp_send_window_bytes = 0);

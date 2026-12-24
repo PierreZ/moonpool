@@ -8,6 +8,8 @@ Moonpool injects network faults at the **TCP connection level**. FoundationDB ma
 
 TigerBeetle simulates packets, which is the right tool for testing a network stack. For an application on top of TCP, connection faults reach the code paths that fail in production.
 
+Some programs do see a packet: a DNS resolver, a QUIC stack, a UDP proxy. Their contract starts at a datagram, and a datagram can go missing. The simulated links carry UDP sockets too: see [Datagrams](#datagrams).
+
 ## Turning Faults On
 
 Every network fault lives in `NetworkConfiguration`, under its `chaos` field (a `ChaosConfiguration`). The builder picks a configuration per seed from the `Chaos::Network` entry:
@@ -16,7 +18,7 @@ Every network fault lives in `NetworkConfiguration`, under its `chaos` field (a 
 SimulationBuilder::new()
     .processes(3, || Box::new(Node::new()))
     .workload(Client)
-    // Each seed enables a random subset of the nine fault families.
+    // Each seed enables a random subset of the fault families.
     .enable_chaos([Chaos::Network(ChaosMode::Swarm), Chaos::BuggifyKnobs])
     .chaos_duration(Duration::from_secs(30))
 ```
@@ -25,19 +27,19 @@ SimulationBuilder::new()
 |-------|-----------------------------|
 | none | `NetworkConfiguration::without_chaos()`: the default latencies with every fault family off. Buggify sites in the code under test still fire. |
 | `Chaos::Network(ChaosMode::Random)` | `NetworkConfiguration::random_for_seed()`: every family on, with per-seed probabilities, durations and a per-seed `PartitionStrategy`. |
-| `Chaos::Network(ChaosMode::Swarm)` | `swarm_for_seed()`: the Random profile, then each of the nine families is switched off with 50% probability. The all-off subset is allowed. |
+| `Chaos::Network(ChaosMode::Swarm)` | `swarm_for_seed()`: the Random profile, then each family is switched off with 50% probability. The all-off subset is allowed. |
 
 `Chaos::BuggifyKnobs` composes on top. For a seed where a `buggify_knob!` site fires, one knob jumps to an extreme: 2 to 5 clogs per second, 0.5 to 2 partitions per second, random closes and black holes at 1% to 10%. A knob only spikes a family the seed already has. It never turns on a family the swarm turned off. See [Swarm Testing](28-swarm-testing.md) for why "a little of everything" finds fewer bugs than "a lot of a few".
 
 `NetworkConfiguration::fast_local()` is the no-chaos profile for unit tests, with microsecond latencies and `ChaosConfiguration::disabled()`.
 
-## The Nine Families
+## The Fault Families
 
 Each family is one `NetworkFault` variant, one bit of the swarm mask, and a few knobs on `ChaosConfiguration`.
 
 | `NetworkFault` | Knobs | What it finds |
 |----------------|-------|---------------|
-| `Clog` | `clog_rate` (clogs per simulated second), `clog_duration` (100 to 300 ms) | Code that assumes a write lands promptly. One IP's sends, receives or both stall on every connection, then resume in order (FoundationDB's `RandomClogging`). |
+| `Clog` | `clog_rate` (clogs per simulated second), `clog_duration` (100 to 300 ms) | Code that assumes a write lands promptly. One IP's sends, receives or both stall on every connection and UDP socket, then resume in order (FoundationDB's `RandomClogging`). |
 | `Partition` | `partition_rate` (partitions per simulated second), `partition_duration`, `partition_strategy` | Split brain, quorum loss, failure detectors. See below. |
 | `BitFlip` | `bit_flip_probability`, `bit_flip_min_bits`/`max_bits` (1 to 32), `bit_flip_cooldown` | Missing checksums. The flip count follows a power law. |
 | `RandomClose` | `random_close_probability`, `random_close_cooldown`, `random_close_explicit_ratio` (30%) | Reconnection and redelivery. 30% of closes return an error, 70% go silent, FoundationDB's ratio. A close that cuts the receive side discards the unread bytes, so the next read fails with `ConnectionReset`, never a clean EOF: a protocol that frames by EOF must not take a cut message as complete. A close that cuts the send side puts nothing on the wire; when the application then closes the stream, the close sends an RST, never a FIN, for the same reason, and a FIN that still waited behind the lost bytes does not go out. |
@@ -46,6 +48,7 @@ Each family is one `NetworkFault` variant, one bit of the swarm mask, and a few 
 | `BuggifiedDelay` | `buggified_delay_enabled`, `buggified_delay_max`, `buggified_delay_probability` (25%) | Timeouts. `TimeProvider::sleep` stretches by a power-law delay, only inside the chaos window. |
 | `PairLatency` | `max_pair_latency` (off at `ZERO..ZERO`) | A stably slow peer. Each ordered IP pair draws one extra latency at first contact and keeps it for the run (FoundationDB's `SimClogging`). |
 | `BlackHole` | `black_hole_probability`, `black_hole_cooldown`, `idle_drop_rate` | Requests without a deadline, and pooled connections without keep-alive. See below. |
+| `DatagramLoss` | `datagrams.loss_probability` | A protocol over UDP that sends once and waits forever. It strikes datagrams only, never a stream. See [Datagrams](#datagrams). |
 
 Bit flips are off in the default profile, because TCP delivers what was written: only a protocol that checksums its frames can tell a flip from data. FoundationDB flips bits only where `FlowTransport` verifies a packet checksum. If your protocol has no checksum (HTTP/2, gRPC), mask the family out.
 
@@ -71,9 +74,9 @@ A partition cuts one direction between two IPs. Random partitions arrive as a Po
 | `Bridge` | Two sides cut from each other, and one bridge node that still reaches both |
 | `RandomPairs` | Each pair of nodes cut with probability one half, both directions, drawn independently: usually a partial cut |
 
-`IsolateZone` and `IsolateDatacenter` read the [`.cluster()`](27-process-groups.md) topology. Without one they fall back to `Random`, so every seed can draw them. The asymmetric pair finds the split brain where a node hears every heartbeat but nobody hears its answers. Each arm records its own fault event (`SendPartitionCreated`, `RecvPartitionCreated`) on the timeline. `Bridge` and `RandomPairs` are partial partitions: reachability is no longer transitive. Two nodes that cannot talk share a peer that talks to both, so a leader can hear a majority whose members do not hear each other (Jepsen's `bridge` nemesis). `Bridge` needs three nodes and isolates one node with fewer. Every strategy picks among the IPs with an open connection, so a process with no connection is cut from no one. A sampled profile draws each of the nine strategies on one seed in nine.
+`IsolateZone` and `IsolateDatacenter` read the [`.cluster()`](27-process-groups.md) topology. Without one they fall back to `Random`, so every seed can draw them. The asymmetric pair finds the split brain where a node hears every heartbeat but nobody hears its answers. Each arm records its own fault event (`SendPartitionCreated`, `RecvPartitionCreated`) on the timeline. `Bridge` and `RandomPairs` are partial partitions: reachability is no longer transitive. Two nodes that cannot talk share a peer that talks to both, so a leader can hear a majority whose members do not hear each other (Jepsen's `bridge` nemesis). `Bridge` needs three nodes and isolates one node with fewer. Every strategy picks among the IPs with an open connection or a UDP socket, so a process with neither is cut from no one. A sampled profile draws each of the nine strategies on one seed in nine.
 
-A partition **stalls** bytes. It never drops them. A chunk queued or in flight on the cut direction freezes where it is and is re-timed by the length of the cut when the partition heals, with no new random draw. The peer reads the original bytes in order, or sees the connection fail. It never reads a later chunk in place of a missing one, which would corrupt the next frame of h2 on the same connection. A FIN is a chunk like any other, so the peer sees the last bytes, then EOF, never EOF first.
+A partition **stalls** the bytes of a stream. It never drops them. (It does drop [datagrams](#datagrams).) A chunk queued or in flight on the cut direction freezes where it is and is re-timed by the length of the cut when the partition heals, with no new random draw. The peer reads the original bytes in order, or sees the connection fail. It never reads a later chunk in place of a missing one, which would corrupt the next frame of h2 on the same connection. A FIN is a chunk like any other, so the peer sees the last bytes, then EOF, never EOF first.
 
 A scripted injector cuts and heals by hand:
 
@@ -123,6 +126,22 @@ So crashes exercise timeouts and failure detectors. `SimWorld::kill_connections_
 
 HTTP/1.1 chunked bodies and gRPC trailers both depend on reading after the peer's shutdown. A simulator with only aborts never finds those bugs.
 
+## Datagrams
+
+A UDP socket ([`DatagramProvider`](../part2-foundations/07-provider-traits.md#datagramprovider)) uses the links that streams use, with the same latency, the same slow pairs and the same gray failures. Each datagram takes one sample of the latency. Datagrams from one address to another arrive in the order they left.
+
+What differs is that nobody repairs a loss. A datagram goes missing in three ways, and its sender is never told:
+
+- **On the link.** While the `DatagramLoss` family is on, each datagram for another host rolls one coin as it leaves. A sampled profile loses 0.1 to 2% of them, and 5 to 30% on one seed in four.
+- **In a partition.** A cut loses each datagram that leaves or lands while it lasts. A stream gets its bytes at the heal. A datagram is gone.
+- **At a slow reader.** The receive queue of a socket holds 212,992 bytes, and each datagram takes its length plus 832 bytes of it, as on Linux. That is room for 256 empty datagrams. One that finds no room is lost. Set a small queue with `udp_receive_buffer_bytes`, and a short run reaches this case.
+
+The faults of the links strike datagrams as they strike streams. A clog holds them: a send waits, and a reader does not see what arrived until the clog ends. Bits flip in them, so a protocol with no checksum of its own takes damage for data. A host neither loses nor clogs what it sends to itself.
+
+A datagram for a port that nobody holds sends a **refusal** back, as ICMP does. Only a socket connected to that address hears it, one link latency later: its next call fails once with `ConnectionRefused`. The refusal can be lost on its way too, so a client that waits for it to notice a dead server waits forever on some seeds. When a process dies, its sockets close and nobody is told. What it sent still lands, and a datagram that reaches its host later is refused.
+
+A program that sends no datagram draws nothing for these faults, and its report does not list the family.
+
 ## Unix Sockets
 
 A Unix socket ([`UnixSocketProvider`](../part2-foundations/07-provider-traits.md#unixsocketprovider)) joins two programs of one host. No link is between them, so no fault family strikes it: nothing cuts it, clogs it or flips its bits, and no partition reaches it. Four things still go wrong, as they do on one machine:
@@ -134,13 +153,14 @@ A Unix socket ([`UnixSocketProvider`](../part2-foundations/07-provider-traits.md
 
 ## Deployment Shape
 
-Three builder settings describe the network rather than break it. They apply on every seed and draw no randomness:
+Four builder settings describe the network rather than break it. They apply on every seed and draw no randomness:
 
 | Builder method | Default | Effect |
 |----------------|---------|--------|
 | `.link_latency(LinkLatencyConfig)` | none | Per-distance one-way latency: `same_machine` 10 to 50 µs, `same_zone` 100 to 500 µs, `same_datacenter` 0.5 to 2 ms, `cross_datacenter` 20 to 80 ms. Each IP pair samples once at first contact. Needs a `.cluster()` topology. |
 | `.tcp_send_window_bytes(n)` | 64 KiB | The end-to-end byte window per direction. Credit returns only when the peer's application reads. A small window makes a slow reader back its writer up early. |
 | `.accept_backlog_capacity(n)` | 128 | Unaccepted connections per listener. A full backlog parks `connect()` until an `accept()` returns. A full Unix listener fails the next `connect_unix()`. |
+| `.udp_receive_buffer_bytes(n)` | 212,992 | Receive queue of each UDP socket. A small one makes a slow reader lose datagrams early. |
 
 A writer parks only when the window is full. It wakes once the free window is half of what is still outstanding, a third of the window when it filled, the mark Linux uses for a blocked writer. If every byte a reader frees woke the writer, a stream that stays full would move one or two bytes per write and spend a few simulation events on every byte (**silly-window syndrome**). Flow control is entropy-neutral: a `Pending` on a full window and the wake after a read draw nothing. Congestion control and retransmission are out of scope. The model is a reliable ordered byte stream with a bounded number of bytes outstanding.
 
@@ -157,6 +177,6 @@ SimulationBuilder::new()
 
 A mask only removes. `NetworkFaultMask::all()` is the default and changes nothing.
 
-At the `chaos_duration` cutoff the runner calls `SimWorld::enter_recovery_mode()`. It zeroes every fault probability, heals every partition and makes every machine healthy. It does not repair damage: flipped bytes stay flipped, a closed connection stays closed, a black hole stays open, and a pair latency already sampled stays slow. The quiet tail is where the reconnect has to happen. The [Configuration Reference](../appendix/03-configuration.md) lists the full boundary contract, and the [Fault Reference](../appendix/04-fault-reference.md) lists every knob.
+At the `chaos_duration` cutoff the runner calls `SimWorld::enter_recovery_mode()`. It zeroes every fault probability, heals every partition and makes every machine healthy. It does not repair damage: flipped bytes stay flipped, a lost datagram stays lost, a closed connection stays closed, a black hole stays open, and a pair latency already sampled stays slow. The quiet tail is where the reconnect has to happen. The [Configuration Reference](../appendix/03-configuration.md) lists the full boundary contract, and the [Fault Reference](../appendix/04-fault-reference.md) lists every knob.
 
 One FoundationDB result is worth keeping in mind when you write a [custom injector](31-custom-faults.md): **restoring connections in reverse order of disconnection finds more bugs than restoring them in order**. Will Wilson calls it swizzling, and nobody reasoned their way to it. The simulator tried both and the data decided.
