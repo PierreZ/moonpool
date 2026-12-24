@@ -1,6 +1,8 @@
 //! A batch: what one commit makes durable together, whole or not at all.
 
-use std::ops::{Bound, RangeBounds};
+use std::ops::{Bound, Range, RangeBounds};
+
+use moonpool_buggify::record::Stands;
 
 use crate::format::Id;
 use crate::key::Key;
@@ -19,6 +21,8 @@ pub(crate) enum Write<K> {
         /// write against it and writes it, never a fresh one. `None` for a
         /// caller's put, whose CRC is computed from its bytes.
         carried_crc: Option<u32>,
+        /// The other records that the entry holds too, for a simulation.
+        stands: Stands,
     },
     /// A tombstone for a range of keys, which holds at least one key.
     Clear {
@@ -69,12 +73,34 @@ impl<K: Key> Batch<K> {
     /// replica fills old positions while new ones arrive. Replaces what the
     /// key held.
     pub fn put(&mut self, key: K, stamp: u64, id: Id, payload: impl Into<Vec<u8>>) -> &mut Self {
+        self.push(key, stamp, id, payload.into(), Stands::Itself)
+    }
+
+    /// [`put`](Self::put) an entry that also holds the entries whose
+    /// [`Key::record_id`] is in `replaced`: a snapshot of a log, whose folded
+    /// entries the caller clears. The disk holds the same bytes as for a
+    /// `put`. In a simulation, damage in the entry then costs this copy of
+    /// each of them ([`moonpool_buggify::record::Stands`]), also after a
+    /// merge or a scrub writes the entry again.
+    pub fn put_for(
+        &mut self,
+        key: K,
+        stamp: u64,
+        id: Id,
+        payload: impl Into<Vec<u8>>,
+        replaced: Range<u64>,
+    ) -> &mut Self {
+        self.push(key, stamp, id, payload.into(), Stands::For(replaced))
+    }
+
+    fn push(&mut self, key: K, stamp: u64, id: Id, payload: Vec<u8>, stands: Stands) -> &mut Self {
         self.writes.push(Write::Put {
             key,
             stamp,
             id,
-            payload: payload.into(),
+            payload,
             carried_crc: None,
+            stands,
         });
         self
     }
@@ -89,6 +115,7 @@ impl<K: Key> Batch<K> {
             id,
             payload,
             carried_crc: Some(crc),
+            stands: Stands::AsBefore,
         });
     }
 

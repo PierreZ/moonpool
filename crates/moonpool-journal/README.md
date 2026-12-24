@@ -57,7 +57,7 @@ kv.commit(batch).await?;
 | `Key` | The sealed trait of the two key types: bytes on disk, compared as bytes |
 | `Journal::peek_meta` | Read a closed journal's metainfo without recovery, repair or sync (`u64` keys). Only an open makes the value safe to act on |
 | `Batch` | What one commit makes durable, whole or not at all: `put`, `clear`, `truncate_prefix`, `set_meta` |
-| `JournalConfig` | The size at which a data file rolls (`max_file_size`, bitcask's knob); the step by which the active files grow ahead with zeros (`grow_step`); the longest key (`max_key_len`); direct I/O; the shard the journal is one copy of (`shard`): each put is then declared to the simulator with `record!`, its key's record id the identifier (the position, or a 64-bit hash of a byte key), so damage costs one key, not the whole copy |
+| `JournalConfig` | The size at which a data file rolls (`max_file_size`, bitcask's knob); the step by which the active files grow ahead with zeros (`grow_step`); the longest key (`max_key_len`); direct I/O; the shard the journal is one copy of (`shard`): each put is then declared to the simulator with `record!`, its key's record id the identifier (the position, or a 64-bit hash of a byte key), so damage costs one key, not the whole copy, and a snapshot put with `Batch::put_for` costs each key that it replaced |
 | `Id` / `JournalId` | The caller's 24-byte identity per entry; the journal's own identity |
 | `State` / `Entry` / `Recovery` | What a key holds (`Live`, `Corrupt`, each with its stamp); an entry read back (key, stamp, id, payload); what opening found and repaired |
 | `Journal::layout` / `Layout` / `Region` | The file and byte range of a key's hint record, its copy in the key area (long keys), and its entry, for diagnostics |

@@ -20,11 +20,12 @@ use std::net::IpAddr;
 use std::ops::Range;
 use std::sync::Arc;
 
-use moonpool_buggify::record::Record;
+use moonpool_buggify::record::{Record, Stands};
 
 use super::engine::StorageEngine;
 use super::kept::Version;
 use super::state::{FileId, Unsaid};
+use crate::engine::Span;
 use crate::storage::faults::normalize_path;
 use crate::storage::image::FileImage;
 use crate::storage::keys::{Key, KeyMap, LOCATION_BITS, key_of, split_key};
@@ -53,6 +54,16 @@ struct Declaration {
     /// (`record::Location::kept`): it holds the record from the declaration
     /// on, and no end of the boot takes it back.
     held: bool,
+}
+
+/// A declaration that [`RecordBook::copy_damage`] found on a disk.
+struct Found<'a> {
+    number: u64,
+    declaration: &'a Declaration,
+    /// One of its locations is damaged.
+    damaged: bool,
+    /// Each of its locations is damaged.
+    spent: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -204,6 +215,11 @@ pub(crate) struct RecordBook {
     /// The declarations that had a hole when they were made (see
     /// `Location::absent`).
     holed: BTreeSet<u64>,
+    /// By identifier, what each declaration of a record holds beside the
+    /// record itself (`record::Stands`), as it was declared: from the first
+    /// one that holds others on. Few records do, so this is not a field of
+    /// each [`Declaration`].
+    standing: BTreeMap<u64, BTreeMap<u64, Option<Range<u64>>>>,
     /// The number of declarations after the last sweep of dead ones.
     swept_at: usize,
     /// Every shard, store and path named so far, kept once: a declaration
@@ -219,6 +235,9 @@ pub(crate) type RecordId = (Arc<str>, u64);
 pub(crate) struct RecordView {
     /// The records whose copy on this machine is damaged.
     pub(crate) damaged: BTreeSet<RecordId>,
+    /// The records that a damaged one holds too (`record::Stands`): this
+    /// machine has no copy of them either.
+    pub(crate) spans: BTreeSet<(Arc<str>, Span)>,
     /// The shards whose whole copy on this machine is lost: a second
     /// damaged location of one declaration (rule 3), or damage on bytes
     /// with no key in a directory where the shard has keys (rule 2).
@@ -251,6 +270,23 @@ pub(crate) struct RecordView {
 }
 
 impl RecordView {
+    /// Whether the record `id` of `shard` is damaged here, or held by a
+    /// damaged one.
+    pub(crate) fn loses(&self, record: &RecordId) -> bool {
+        let (shard, id) = record;
+        let mut spans = self.spans.iter();
+        self.damaged.contains(record) || spans.any(|(name, span)| name == shard && span.holds(*id))
+    }
+
+    /// The records of `shard` where the losses here begin or end.
+    pub(crate) fn turns(&self, shard: &Arc<str>) -> BTreeSet<u64> {
+        let alone = self.damaged.iter().filter(|(name, _)| name == shard);
+        let alone = alone.flat_map(|(_, id)| [Some(*id), id.checked_add(1)]);
+        let spans = self.spans.iter().filter(|(name, _)| name == shard);
+        let ends = spans.flat_map(|(_, span)| span.turns());
+        alone.flatten().chain(ends).collect()
+    }
+
     /// Whether the disk shows no damage and no loss at all.
     pub(crate) fn is_clean(&self) -> bool {
         *self == Self::default()
@@ -540,8 +576,19 @@ impl RecordBook {
             .collect();
         let store = self.intern(directory_of(&locations[0].path));
         let shard = self.intern(&record.shard);
+        let stands = match record.stands {
+            Stands::For(ids) => Some(ids),
+            // A rewrite takes the range of the copy that it goes on with
+            // (`goes_on`).
+            Stands::Itself | Stands::AsBefore => None,
+        }
+        .filter(|ids| !ids.is_empty());
         let number = self.next;
         self.next += 1;
+        if stands.is_some() || self.standing.contains_key(&record.id) {
+            let copies = self.standing.entry(record.id).or_default();
+            copies.insert(number, stands);
+        }
         self.declarations.insert(
             number,
             Declaration {
@@ -556,6 +603,42 @@ impl RecordBook {
         );
         self.pending.push(number);
         number
+    }
+
+    /// The earlier copies of the record of declaration `number` that its
+    /// owner finished writing in the same store, the last one first.
+    fn written_before(&self, number: u64) -> impl Iterator<Item = u64> + '_ {
+        let new = self.declarations.get(&number);
+        let copies = new.and_then(|new| self.standing.get(&new.id));
+        copies
+            .into_iter()
+            .flat_map(move |copies| copies.range(..number).rev())
+            .map(|(old, _)| *old)
+            .filter(|old| !self.is_pending(*old))
+            .filter(move |old| {
+                let old = self.declarations.get(old);
+                old.zip(new).is_some_and(|(old, new)| {
+                    !old.abandoned
+                        && old.owner == new.owner
+                        && old.shard == new.shard
+                        && old.store == new.store
+                })
+            })
+    }
+
+    /// The declaration `number` writes the copy `old` of the record `id`
+    /// again as it was: it holds what that one holds.
+    fn goes_on(&mut self, id: u64, (old, number): (u64, u64)) {
+        let stands = self.stands_of(id, old);
+        if let Some(copies) = self.standing.get_mut(&id) {
+            copies.insert(number, stands);
+            self.declarations.changed(number);
+        }
+    }
+
+    /// What the declaration `number` of the record `id` holds beside it.
+    fn stands_of(&self, id: u64, number: u64) -> Option<Range<u64>> {
+        self.standing.get(&id)?.get(&number)?.clone()
     }
 
     /// The path, the bytes and the key of each location of declaration
@@ -1024,6 +1107,10 @@ impl RecordBook {
         for numbers in [&mut self.adopting, &mut self.holed] {
             numbers.retain(|number| declarations.contains_key(number));
         }
+        self.standing.retain(|_, copies| {
+            copies.retain(|number, _| declarations.contains_key(number));
+            !copies.is_empty()
+        });
         self.swept_at = self.declarations.len();
     }
 
@@ -1352,9 +1439,8 @@ impl RecordBook {
     /// declaration of each record in each store, and a declaration that
     /// holds two bad locations costs the whole copy.
     fn copy_damage(&self, seen: &SeenDeclarations, fault: &Hypothesis, view: &mut RecordView) {
-        // The declarations that count as a copy or stand in the way of one:
-        // each with whether it is damaged, and damaged everywhere.
-        let mut found: Vec<(&Declaration, bool, bool)> = Vec::new();
+        // The declarations that count as a copy or stand in the way of one.
+        let mut found: Vec<Found<'_>> = Vec::new();
         for (number, seen) in seen.iter() {
             let Some(declaration) = self.declarations.get(&number) else {
                 continue;
@@ -1408,25 +1494,36 @@ impl RecordBook {
                 // landed is the copy it will be: damaged.
                 let damaged = (complete || writing) && hurt;
                 let spent = damaged && spent;
-                found.push((declaration, damaged, spent));
+                found.push(Found {
+                    number,
+                    declaration,
+                    damaged,
+                    spent,
+                });
             }
         }
         // The last complete declaration of each record in each store is its
         // copy. Only the records with some damage need the search.
         let damaged_ids: BTreeSet<u64> = found
             .iter()
-            .filter(|(_, damaged, _)| *damaged)
-            .map(|(declaration, _, _)| declaration.id)
+            .filter(|copy| copy.damaged)
+            .map(|copy| copy.declaration.id)
             .collect();
-        let mut copies: BTreeMap<(u64, &str, &str), (&Declaration, bool, bool)> = BTreeMap::new();
+        let mut copies: BTreeMap<(u64, &str, &str), Found<'_>> = BTreeMap::new();
         for copy in found {
-            let record = copy.0;
+            let record = copy.declaration;
             if damaged_ids.contains(&record.id) {
                 // In the order of the numbers: a later one replaces it.
                 copies.insert((record.id, &record.shard, &record.store), copy);
             }
         }
-        for ((id, ..), (declaration, damaged, spent)) in copies {
+        for ((id, ..), copy) in copies {
+            let Found {
+                number,
+                declaration,
+                damaged,
+                spent,
+            } = copy;
             if !damaged {
                 continue;
             }
@@ -1435,6 +1532,10 @@ impl RecordBook {
             for owner in owners {
                 if spent {
                     view.unreadable.insert(Arc::clone(&owner));
+                }
+                if let Some(ids) = self.stands_of(id, number) {
+                    let span = Span::new(id, ids);
+                    view.spans.insert((Arc::clone(&owner), span));
                 }
                 view.damaged.insert((owner, id));
             }
@@ -1492,6 +1593,7 @@ impl RecordBook {
             .filter(|(_, _, complete)| *complete)
             .map(|(number, declaration, _)| crate::storage::RecordCopy {
                 shard: declaration.shard.to_string(),
+                stands: self.stands_of(declaration.id, number),
                 id: declaration.id,
                 locations: declaration
                     .locations
@@ -2005,6 +2107,7 @@ impl RecordView {
     /// either view.
     pub(crate) fn join(mut self, other: &Self) -> Self {
         self.damaged.extend(other.damaged.iter().cloned());
+        self.spans.extend(other.spans.iter().cloned());
         self.whole.extend(other.whole.iter().cloned());
         self.ruined.extend(other.ruined.iter().cloned());
         self.unreadable.extend(other.unreadable.iter().cloned());
@@ -2033,7 +2136,17 @@ impl RecordView {
             self.damaged
                 .iter()
                 .filter(|(shard, _)| !whole.contains(shard))
-                .filter(|record| !base.damaged.contains(*record))
+                .filter(|record| !base.loses(record))
+                .cloned()
+                .collect()
+        };
+        let spans = if machine {
+            BTreeSet::new()
+        } else {
+            self.spans
+                .iter()
+                .filter(|(shard, _)| !whole.contains(shard))
+                .filter(|span| !base.spans.contains(*span))
                 .cloned()
                 .collect()
         };
@@ -2045,6 +2158,7 @@ impl RecordView {
             .collect();
         Self {
             damaged,
+            spans,
             whole,
             ruined,
             machine,
@@ -2224,10 +2338,43 @@ impl StorageEngine {
                 self.state.holds_store_again(ip, &location.path);
             }
         }
+        let rewrite = (record.stands == Stands::AsBefore).then_some(record.id);
         let number = self.state.records.declare(owner, record);
-        if let Some(ip) = owner {
-            self.adopt(ip, number);
+        let Some(ip) = owner else {
+            return;
+        };
+        // A repair in place goes on with the copy whose bytes it keeps, also
+        // when a crash cut that copy before its last location landed. Bytes
+        // that the code writes again say nothing: they can be left from a cut
+        // copy. A merge reads the last copy written whole, looked for before
+        // its keys move.
+        let last = rewrite.and_then(|_| self.copy_before(ip, number));
+        let kept = self.adopt(ip, number);
+        if let Some(id) = rewrite
+            && let Some(old) = kept.or(last)
+        {
+            self.state.records.goes_on(id, (old, number));
         }
+    }
+
+    /// The last copy of the record of declaration `number` that `ip` wrote
+    /// before it and that its disk still shows, all of it or a part, under
+    /// any name. The code can cut a copy off again (a batch that the disk had
+    /// no room for).
+    fn copy_before(&self, ip: IpAddr, number: u64) -> Option<u64> {
+        let copies: BTreeSet<u64> = self.state.records.written_before(number).collect();
+        if copies.is_empty() {
+            return None;
+        }
+        self.state
+            .path_to_file
+            .range((ip, String::new())..)
+            .take_while(|((owner, _), _)| *owner == ip)
+            .filter_map(|(_, file)| self.state.files.get(file))
+            .flat_map(|file| file.image.keys().runs())
+            .map(|(_, key)| split_key(key).0)
+            .filter(|shown| copies.contains(shown))
+            .max()
     }
 
     /// A new declaration of a record adopts the bytes that an earlier
@@ -2236,8 +2383,14 @@ impl StorageEngine {
     /// it, takes the new key, now and at the last sync, and counts as
     /// landed. The code says again what those bytes hold: it rewrites
     /// part of a record (a hint block) and keeps the rest where it is.
-    fn adopt(&mut self, ip: IpAddr, number: u64) {
-        for (path, bytes, key) in self.state.records.locations_of(number) {
+    /// Answers the last declaration whose bytes, as the disk shows them now,
+    /// it adopted at a location that the code keeps.
+    fn adopt(&mut self, ip: IpAddr, number: u64) -> Option<u64> {
+        let mut last = None;
+        for (index, (path, bytes, key)) in (self.state.records.locations_of(number))
+            .into_iter()
+            .enumerate()
+        {
             let Some(file_id) = self
                 .state
                 .path_to_file
@@ -2250,6 +2403,8 @@ impl StorageEngine {
                 continue;
             };
             let records = &self.state.records;
+            let kept = (records.declarations.get(&number))
+                .is_some_and(|declaration| declaration.locations[index].kept);
             // Landed are the bytes the disk shows now; a key left only in
             // the durable map (bytes overwritten since the last sync) moves
             // too, but those bytes do not hold the record.
@@ -2262,6 +2417,9 @@ impl StorageEngine {
                 for (run, old) in map.touching(bytes.clone()) {
                     if records.same_record(old, number) {
                         if visible {
+                            if kept {
+                                last = last.max(Some(split_key(old).0));
+                            }
                             taken.push(run);
                         }
                         old_keys.push(old);
@@ -2282,6 +2440,7 @@ impl StorageEngine {
                 .collect();
             self.state.records.adopted(key, &landed);
         }
+        last
     }
 
     /// The keys that a write of `len` bytes at `offset` to `file_id`, made
@@ -2431,6 +2590,194 @@ mod tests {
         }
     }
 
+    /// A merge holds what the copy that its owner can read holds: not what a
+    /// later copy says whose bytes are still to be written, or that the code
+    /// cut off again. With no copy left it holds only itself.
+    #[test]
+    fn a_merge_holds_what_the_copy_that_it_reads_holds() {
+        use moonpool_buggify::record::Stands;
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Later {
+            /// One location of the later copy is still to be written.
+            Pending,
+            /// The code cut the later copy off.
+            Cut,
+            /// The code cut every copy off, so there is nothing to hold.
+            Gone,
+            /// The file of the copy has another name now.
+            Renamed,
+        }
+        for later in [Later::Pending, Later::Cut, Later::Gone, Later::Renamed] {
+            let mut sim = world(5);
+            let provider = sim.storage_provider(ip());
+            owned(&mut sim, async move {
+                let file = provider
+                    .open("d/f", OpenOptions::create_write())
+                    .await
+                    .expect("open");
+                let put = async |sector: u64, stands| {
+                    let bytes = sector * SECTOR..(sector + 1) * SECTOR;
+                    moonpool_buggify::record!("s", 9, [("d/f", bytes)], stands = stands);
+                };
+                let write = async |sector: u64| {
+                    let at = sector * SECTOR;
+                    file.write_at(at, &[5; SECTOR_BYTES]).await.expect("write");
+                    file.sync_all().await.expect("sync");
+                };
+                put(0, Stands::For(1..3)).await;
+                write(0).await;
+                match later {
+                    Later::Pending => {
+                        let parts = [1, 4].map(|at| ("d/f", at * SECTOR..(at + 1) * SECTOR));
+                        moonpool_buggify::record!("s", 9, parts, stands = Stands::For(1..5));
+                        write(1).await;
+                    }
+                    Later::Cut => {
+                        put(1, Stands::For(1..5)).await;
+                        write(1).await;
+                        file.set_len(SECTOR).await.expect("cut");
+                        file.sync_all().await.expect("sync");
+                    }
+                    Later::Gone => {
+                        file.set_len(0).await.expect("cut");
+                        file.sync_all().await.expect("sync");
+                    }
+                    Later::Renamed => {
+                        provider.rename("d/f", "d/g").await.expect("rename");
+                        provider.sync_dir("d").await.expect("sync");
+                    }
+                }
+                let to = if later == Later::Renamed {
+                    "d/g"
+                } else {
+                    "d/f"
+                };
+                let bytes = 2 * SECTOR..3 * SECTOR;
+                moonpool_buggify::record!("s", 9, [(to, bytes)], stands = Stands::AsBefore);
+                write(2).await;
+            });
+            let copies = sim.record_copies(ip());
+            let held: Vec<_> = copies.into_iter().map(|copy| copy.stands).collect();
+            let read = (later != Later::Gone).then_some(1..3);
+            assert_eq!(held, [read], "{later:?}");
+        }
+    }
+
+    /// A boot ends before the last location of a second copy lands. A merge
+    /// that writes over what landed of it still holds what the first copy
+    /// holds: it reads that one.
+    #[test]
+    fn a_merge_over_a_cut_copy_holds_what_the_whole_one_holds() {
+        use moonpool_buggify::record::Stands;
+        for (at, cut) in [(1, 1..5), (1, 1..2), (2, 1..2)] {
+            let mut sim = world(5);
+            let provider = sim.storage_provider(ip());
+            owned(&mut sim, async move {
+                let file = provider
+                    .open("d/f", OpenOptions::create_write())
+                    .await
+                    .expect("open");
+                let whole = [("d/f", 0..SECTOR)];
+                moonpool_buggify::record!("s", 9, whole, stands = Stands::For(1..3));
+                file.write_at(0, &[5; SECTOR_BYTES]).await.expect("write");
+                let parts = [1, 4].map(|at| ("d/f", at * SECTOR..(at + 1) * SECTOR));
+                moonpool_buggify::record!("s", 9, parts, stands = Stands::For(cut));
+                file.write_at(SECTOR, &[5; SECTOR_BYTES])
+                    .await
+                    .expect("write");
+                file.sync_all().await.expect("sync");
+            });
+            let _ = sim.inner.write().storage.simulate_exit(ip());
+            let provider = sim.storage_provider(ip());
+            owned(&mut sim, async move {
+                let file = provider
+                    .open("d/f", OpenOptions::read_write())
+                    .await
+                    .expect("open");
+                let to = [("d/f", at * SECTOR..(at + 1) * SECTOR)];
+                moonpool_buggify::record!("s", 9, to, stands = Stands::AsBefore);
+                file.write_at(at * SECTOR, &[5; SECTOR_BYTES])
+                    .await
+                    .expect("write");
+                file.sync_all().await.expect("sync");
+            });
+            let copies = sim.record_copies(ip());
+            let held: Vec<_> = copies.into_iter().map(|copy| copy.stands).collect();
+            assert_eq!(held, [Some(1..3)], "over sector {at}");
+        }
+    }
+
+    /// A crash cuts a second copy after its entry landed. A repair that keeps
+    /// the entry holds what that copy holds, not what the older one does.
+    #[test]
+    fn a_repair_holds_what_the_bytes_that_it_keeps_hold() {
+        use moonpool_buggify::record::{Location, Stands};
+        let mut sim = world(5);
+        let provider = sim.storage_provider(ip());
+        owned(&mut sim, async move {
+            let file = provider
+                .open("d/f", OpenOptions::create_write())
+                .await
+                .expect("open");
+            let whole = [("d/f", 0..SECTOR)];
+            moonpool_buggify::record!("s", 9, whole, stands = Stands::For(1..3));
+            file.write_at(0, &[5; SECTOR_BYTES]).await.expect("write");
+            let parts = [1, 2].map(|at| ("d/f", at * SECTOR..(at + 1) * SECTOR));
+            moonpool_buggify::record!("s", 9, parts, stands = Stands::For(1..5));
+            file.write_at(2 * SECTOR, &[5; SECTOR_BYTES])
+                .await
+                .expect("write");
+            file.sync_all().await.expect("sync");
+        });
+        let _ = sim.inner.write().storage.simulate_exit(ip());
+        let provider = sim.storage_provider(ip());
+        owned(&mut sim, async move {
+            let file = provider
+                .open("d/f", OpenOptions::read_write())
+                .await
+                .expect("open");
+            let parts = [
+                Location::new("d/f", SECTOR..2 * SECTOR),
+                Location::kept("d/f", 2 * SECTOR..3 * SECTOR),
+            ];
+            moonpool_buggify::record!("s", 9, parts, stands = Stands::AsBefore);
+            file.write_at(SECTOR, &[5; SECTOR_BYTES])
+                .await
+                .expect("write");
+            file.sync_all().await.expect("sync");
+        });
+        let copies = sim.record_copies(ip());
+        let held: Vec<_> = copies.into_iter().map(|copy| copy.stands).collect();
+        assert_eq!(held, [Some(1..5)]);
+    }
+
+    /// What a copy holds beside its record is part of what a read of the disk
+    /// takes, so a change of it makes a kept read old.
+    #[test]
+    fn a_copy_that_goes_on_changes_the_version_of_its_disk() {
+        let mut book = super::RecordBook::default();
+        let mut declare = |stands| {
+            let record = moonpool_buggify::record::Record {
+                shard: "s".to_string(),
+                id: 9,
+                locations: vec![moonpool_buggify::record::Location {
+                    path: "d/f".to_string(),
+                    bytes: 0..SECTOR,
+                    kept: false,
+                }],
+                stands,
+                site: "test",
+            };
+            book.declare(Some(ip()), record)
+        };
+        let old = declare(moonpool_buggify::record::Stands::For(1..3));
+        let number = declare(moonpool_buggify::record::Stands::AsBefore);
+        let before = book.version_of(ip());
+        book.goes_on(9, (old, number));
+        assert_eq!(book.stands_of(9, number), Some(1..3));
+        assert_ne!(book.version_of(ip()), before);
+    }
+
     /// A declaration waits as long as a write of its owner can still come: not
     /// when it has no byte, and not when later ones took all its bytes.
     #[test]
@@ -2446,6 +2793,7 @@ mod tests {
                 shard: "s".to_string(),
                 id,
                 locations: vec![at],
+                stands: moonpool_buggify::record::Stands::Itself,
                 site: "test",
             };
             book.declare(Some(ip()), record)
@@ -2958,6 +3306,7 @@ mod tests {
             shard: "s".into(),
             id,
             locations: vec![moonpool_buggify::record::Location::new("d/one", 0..SECTOR)],
+            stands: moonpool_buggify::record::Stands::Itself,
             site: "test",
         };
         let other = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2));

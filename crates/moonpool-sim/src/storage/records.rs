@@ -17,6 +17,9 @@ pub struct RecordCopy {
     /// Each location, in the order of the declaration: the file's path and
     /// the bytes of the record there.
     pub locations: Vec<(String, Range<u64>)>,
+    /// The other records that this one holds too
+    /// ([`Stands`](moonpool_buggify::record::Stands)).
+    pub stands: Option<Range<u64>>,
     /// The number of the declaration that wrote this copy. The numbers of a
     /// run only grow, so another number is a copy written again.
     pub declaration: u64,

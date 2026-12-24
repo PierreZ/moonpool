@@ -45,6 +45,11 @@
 //!    identifier counts as kept. An unreadable sector costs every key in
 //!    its I/O block.
 //!
+//! A record can hold other records of its shard ([`Stands`]): a snapshot is
+//! the machine's copy of each slot that the code folded into it and deleted.
+//! While it is damaged, the machine holds none of them (rule 5 holds for each
+//! one).
+//!
 //! A store whose shard is empty holds no record, and still holds a copy:
 //! [`claim`] says that a file belongs to the machine's copy of a shard.
 //! While the disk holds that file, the copy is there; a wipe or a delete
@@ -129,8 +134,30 @@ pub struct Record {
     pub id: u64,
     /// Where the record lives.
     pub locations: Vec<Location>,
+    /// The other records of the shard that this one holds too.
+    pub stands: Stands,
     /// The call site, `file:line`.
     pub site: &'static str,
+}
+
+/// The other records of its shard that a record holds too: a snapshot
+/// stands for each slot that the code folded into it and then deleted.
+/// While such a record is damaged, the machine holds none of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Stands {
+    /// The record holds itself only.
+    #[default]
+    Itself,
+    /// The record also holds each record whose identifier is in the range. A
+    /// copy of one of them that the machine has beside it does not count: the
+    /// code gave it up for this record. This is also so for a copy written
+    /// later, so do not write a record of the range again.
+    For(Range<u64>),
+    /// The code writes the record again as it is. A repair in place names the
+    /// bytes that it keeps ([`Location::kept`]) and holds what the copy there
+    /// holds, also when a crash cut it. Any other one (a merge) holds what the
+    /// last copy written whole in the same store holds.
+    AsBefore,
 }
 
 /// The simulator's side of the records, installed per thread for a run.
@@ -338,9 +365,10 @@ mod tests {
         crate::record!("s", 43, [("j/1.hint", 128..192), ("j/1.data", 4096..8192)]);
         let dynamic = vec![(std::path::PathBuf::from("j/2.data"), 0..512)];
         crate::record!(String::from("s"), 44, dynamic,);
+        crate::record!("s", 45, [("j/3", 0..4)], stands = Stands::For(10..20));
         clear_sink();
         let seen = seen.borrow();
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 3);
         assert_eq!(seen[0].shard, "s");
         assert_eq!(seen[0].id, 43);
         assert_eq!(
@@ -351,6 +379,8 @@ mod tests {
             ]
         );
         assert_eq!(seen[1].locations, [Location::new("j/2.data", 0..512)]);
+        assert_eq!(seen[0].stands, Stands::Itself);
+        assert_eq!(seen[2].stands, Stands::For(10..20));
         assert!(seen[0].site.contains("record.rs"));
     }
 }

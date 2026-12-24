@@ -442,6 +442,13 @@ another, and count each loss against its own position, where a disk with
 no declaration costs the whole copy at the first fault (see
 [Aimed Faults](../part3-building/33-aimed-faults.md)).
 
+A log that folds its first positions into a snapshot and clears them puts the
+snapshot with `Batch::put_for(key, stamp, id, payload, replaced)`, where
+`replaced` is the range of record ids that it took the place of. The bytes on
+the disk are those of a `put`. In a simulation, damage in the snapshot then
+costs this copy of each of those positions, also after a merge, a scrub or an
+open wrote it again.
+
 ```rust
 use moonpool_journal::JournalConfig;
 

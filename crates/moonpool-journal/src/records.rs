@@ -56,20 +56,11 @@
 
 use std::ops::Range;
 
-use moonpool_buggify::record::Location;
+use moonpool_buggify::record::{Location, Stands};
 
 use crate::format::{ENTRY_HEADER_U64, Kind};
 use crate::key::Key;
 use crate::recover::Resolved;
-
-/// Declare the record `id` of `shard` at `locations`, written next.
-pub(crate) fn declare(shard: &str, id: u64, locations: &[(&str, Range<u64>)]) {
-    moonpool_buggify::record!(
-        shard,
-        id,
-        locations.iter().map(|(path, bytes)| (*path, bytes.clone()))
-    );
-}
 
 /// Declare the entry of each of `puts` in `data` as a record with no shard
 /// (an empty name, see `moonpool_buggify::record`): the journal names no
@@ -79,7 +70,12 @@ pub(crate) fn declare(shard: &str, id: u64, locations: &[(&str, Range<u64>)]) {
 /// leaves bytes that hold no record. A damaged entry does not read.
 pub(crate) fn declare_entries(data: &str, puts: &[Put]) {
     for put in puts {
-        declare("", put.id, &[(data, put.entry.clone())]);
+        moonpool_buggify::record!(
+            "",
+            put.id,
+            [(data, put.entry.clone())],
+            stands = put.stands.clone()
+        );
     }
 }
 
@@ -111,6 +107,7 @@ pub(crate) fn declare_growth(
 /// area (a long key), its entry.
 pub(crate) struct Put {
     pub id: u64,
+    pub stands: Stands,
     pub hint_at: u64,
     pub key_area: Option<Range<u64>>,
     pub entry: Range<u64>,
@@ -157,7 +154,7 @@ pub(crate) fn declare_puts(
         } else {
             Location::kept(data, entry)
         });
-        moonpool_buggify::record!(shard, put.id, locations);
+        moonpool_buggify::record!(shard, put.id, locations, stands = put.stands.clone());
     }
 }
 
@@ -189,6 +186,7 @@ pub(crate) fn declare_rewrite<K: Key>(
         .filter_map(|write| {
             Some(Put {
                 id: K::from_bytes(&write.key)?.record_id(),
+                stands: Stands::AsBefore,
                 hint_at: write.hint_at,
                 key_area: write.key_area(),
                 entry: write.offset..write.offset + write.ident.footprint(),

@@ -27,7 +27,7 @@ use std::sync::Arc;
 use super::engine::parent_directory;
 use super::records::{Holes, Hypothesis, RecordView, Rekey, directory_of, gaps_in, subtract};
 use super::state::{FileId, FileState, HandleId, LostEntry, Name, StorageState, Unsaid, Wait};
-use crate::engine::{Aim, Fault, Quorum, Refusal};
+use crate::engine::{Aim, Fault, Quorum, Refusal, Span};
 use crate::runner::shard::CopyMarks;
 use crate::storage::faults::normalize_path;
 use crate::storage::image::FileImage;
@@ -76,8 +76,10 @@ impl StorageState {
             if self.records.may_hold_holes(ip) {
                 marks.holed = self.lost_to_holes(ip, &now, &machine, (&marks.damaged, &records));
             }
-            for (shard, ids) in records {
-                marks.records.entry(shard).or_default().damaged = ids;
+            for (shard, lost) in records {
+                let marks = marks.records.entry(shard).or_default();
+                marks.damaged = lost.ids;
+                marks.damaged_spans = lost.spans;
             }
         }
         // A sector the crash tears keeps the keys of the last sync when it
@@ -122,8 +124,10 @@ impl StorageState {
         }
         let (whole, records) = self.costs_on(ip, &torn, &machine);
         marks.dirty = whole;
-        for (shard, ids) in records {
-            marks.records.entry(shard).or_default().dirty = ids;
+        for (shard, lost) in records {
+            let marks = marks.records.entry(shard).or_default();
+            marks.dirty = lost.ids;
+            marks.dirty_spans = lost.spans;
         }
         marks
     }
@@ -961,24 +965,39 @@ impl StorageState {
         }
         let (price, before) = self.price(ip, fault);
         let (whole, records) = self.costs_on(ip, &price, &machine);
-        let wholes = whole.iter().map(|shard| Fault::Damage(ip, shard.clone()));
-        let records = records.into_iter().flat_map(|(shard, ids)| {
-            ids.into_iter()
-                .map(move |id| Fault::Record(ip, shard.clone(), id))
-        });
         // Nothing changes a disk between the faults of one price, so each
         // shard is read off the disks once, before its first fault, not
         // once for each record.
-        let mut read = BTreeSet::new();
-        for fault in wholes.chain(records) {
-            if let Fault::Damage(_, shard) | Fault::Record(_, shard, _) = &fault
-                && !read.contains(shard)
-            {
-                self.refresh_from((Some(std::slice::from_ref(shard)), None));
-                read.insert(shard.clone());
-            }
-            if !self.fault_ok(&fault, count) {
+        let read = |shard: &String| {
+            self.refresh_from((Some(std::slice::from_ref(shard)), None));
+        };
+        for shard in &whole {
+            read(shard);
+            if !self.fault_ok(&Fault::Damage(ip, shard.clone()), count) {
                 return false;
+            }
+        }
+        for (shard, lost) in records {
+            read(&shard);
+            // The records that a lost one holds too: the ones to judge
+            // depend on what the other copies lost, which was read just now.
+            let name = Arc::from(shard.as_str());
+            // The engine does not know the records that a copy lost while it
+            // is lost whole: the disk says where these begin and end.
+            let turns = before.1.turns(&name);
+            let held = lost.spans.iter().flat_map(|span| {
+                let book = self.shards.as_ref();
+                let mut ids = book.map_or_else(BTreeSet::new, |book| book.stakes_in(&shard, span));
+                ids.extend(turns.iter().filter(|id| span.holds(**id)));
+                ids
+            });
+            // A record that the disk had lost before costs nothing new.
+            let held = held.filter(|id| !before.1.loses(&(Arc::clone(&name), *id)));
+            let ids: BTreeSet<u64> = lost.ids.iter().copied().chain(held).collect();
+            for id in ids {
+                if !self.fault_ok(&Fault::Record(ip, shard.clone(), id), count) {
+                    return false;
+                }
             }
         }
         // Damage on a copy that is damaged whole costs it nothing new, so
@@ -1110,7 +1129,7 @@ impl StorageState {
         ip: IpAddr,
         now: &Hypothesis,
         machine: &[String],
-        (whole, records): (&BTreeSet<String>, &BTreeMap<String, BTreeSet<u64>>),
+        (whole, records): (&BTreeSet<String>, &BTreeMap<String, Lost>),
     ) -> BTreeMap<String, BTreeSet<Option<u64>>> {
         let filled = Hypothesis {
             holes: Holes::Landed,
@@ -1121,11 +1140,12 @@ impl StorageState {
         for shard in whole.difference(&still_whole) {
             holed.entry(shard.clone()).or_default().insert(None);
         }
-        for (shard, ids) in records {
+        for (shard, lost) in records {
             let still = still.get(shard);
-            let ids = ids
+            let ids = lost
+                .ids
                 .iter()
-                .filter(|id| still.is_none_or(|still| !still.contains(id)));
+                .filter(|id| still.is_none_or(|still| !still.ids.contains(id)));
             for id in ids {
                 holed.entry(shard.clone()).or_default().insert(Some(*id));
             }
@@ -1143,7 +1163,7 @@ impl StorageState {
         ip: IpAddr,
         view: &RecordView,
         machine: &[String],
-    ) -> (BTreeSet<String>, BTreeMap<String, BTreeSet<u64>>) {
+    ) -> (BTreeSet<String>, BTreeMap<String, Lost>) {
         let (mut whole, records) = costs(view, machine, &|shard| self.repairs_of(shard));
         if !view.is_clean()
             && let Some(guard) = self.shards.as_ref().and_then(|book| book.guard_of(ip))
@@ -1818,6 +1838,14 @@ fn keys_with(file: &FileState, path: &str, keys: Keys) -> Vec<(Range<u64>, Key)>
     keys
 }
 
+/// The records of one shard that a disk loses on their own: `ids`, and what
+/// each of them holds too.
+#[derive(Debug, Clone, Default)]
+struct Lost {
+    ids: BTreeSet<u64>,
+    spans: BTreeSet<Span>,
+}
+
 /// What `view` costs the shards among `machine` (those with a copy on the
 /// disk): the shards whose whole copy it loses, and for the others the
 /// records it loses.
@@ -1835,7 +1863,7 @@ fn costs(
     view: &RecordView,
     machine: &[String],
     repairs: &dyn Fn(&str) -> bool,
-) -> (BTreeSet<String>, BTreeMap<String, BTreeSet<u64>>) {
+) -> (BTreeSet<String>, BTreeMap<String, Lost>) {
     let named =
         |set: &BTreeSet<std::sync::Arc<str>>, shard: &str| set.iter().any(|name| &**name == shard);
     let whole: BTreeSet<String> = machine
@@ -1855,13 +1883,21 @@ fn costs(
         })
         .cloned()
         .collect();
-    let mut records: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
-    for (shard, id) in &view.damaged {
+    // A record of a store that repairs nothing costs its whole copy when it
+    // does not read, and nothing while a twin reads.
+    let counts = |shard: &std::sync::Arc<str>| {
         let shard = shard.to_string();
-        // A record of a store that repairs nothing costs its whole copy
-        // when it does not read, and nothing while a twin reads.
-        if machine.contains(&shard) && !whole.contains(&shard) && repairs(&shard) {
-            records.entry(shard).or_default().insert(*id);
+        (machine.contains(&shard) && !whole.contains(&shard) && repairs(&shard)).then_some(shard)
+    };
+    let mut records: BTreeMap<String, Lost> = BTreeMap::new();
+    for (shard, id) in &view.damaged {
+        if let Some(shard) = counts(shard) {
+            records.entry(shard).or_default().ids.insert(*id);
+        }
+    }
+    for (shard, span) in &view.spans {
+        if let Some(shard) = counts(shard) {
+            records.entry(shard).or_default().spans.insert(span.clone());
         }
     }
     (whole, records)
@@ -1961,6 +1997,45 @@ mod tests {
 
     fn is_rule(verdict: &Result<(), Refusal>) -> bool {
         matches!(verdict, Err(Refusal::Rule { .. }))
+    }
+
+    /// B lost a snapshot that holds records 2 to 4. A fault on the snapshot of
+    /// A takes A's copy of each of them, also when A lost record 2 before and
+    /// is lost whole for now: records 3 and 4 come back with the copy.
+    #[test]
+    fn a_snapshot_costs_what_its_copy_had_not_lost_before() {
+        use moonpool_buggify::record::Stands;
+        for (record, whole) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (mut sim, _book) = world();
+            for (at, by) in [(A, 9), (B, 20), (C, 9)] {
+                let provider = sim.storage_provider(ip(at));
+                owned(&mut sim, at, async move {
+                    provider.create_dir_all("d").await.expect("mkdir");
+                    let file = provider
+                        .open("d/f", OpenOptions::create_write())
+                        .await
+                        .expect("open");
+                    let snapshot = [("d/f", 0..512)];
+                    moonpool_buggify::record!("s", by, snapshot, stands = Stands::For(2..5));
+                    file.write_at(0, &[7; 512]).await.expect("write");
+                    moonpool_buggify::record!("s", 2, [("d/f", 512..1024)]);
+                    file.write_at(512, &[7; 512]).await.expect("write");
+                    file.write_at(1024, &[7; 512]).await.expect("no key");
+                    file.sync_all().await.expect("sync");
+                    provider.sync_dir("d").await.expect("sync dir");
+                });
+            }
+            let rots = [(B, 0, true), (A, 512, record), (A, 1024, whole)];
+            for (at, byte, _) in rots.into_iter().filter(|(.., rots)| *rots) {
+                sim.corrupt_process_file_bytes(ip(at), "d/f", byte..byte + 1)
+                    .expect("rot");
+            }
+            sim.refresh_shard_copies(None);
+            let state = &sim.inner.read().storage.state;
+            let rot = Hypothesis::damage("d/f", 0..512);
+            let allowed = state.fault_allowed(ip(A), &rot, false);
+            assert!(!allowed, "record 2 lost: {record}, copy lost: {whole}");
+        }
     }
 
     #[test]
@@ -8407,6 +8482,7 @@ mod tests {
             shard: "s".into(),
             id: 7,
             locations: vec![moonpool_buggify::record::Location::new("d/one", 0..512)],
+            stands: moonpool_buggify::record::Stands::Itself,
             site: "test",
         };
         sim.inner
