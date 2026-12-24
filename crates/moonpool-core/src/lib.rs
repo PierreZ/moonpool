@@ -31,6 +31,7 @@
 //! | [`RandomProvider`] | Thread-local RNG | The run's one seeded stream | `random`, `random_range`, `random_bool` |
 //! | [`StorageProvider`] | Real filesystem, direct I/O | Simulated disk with faults | `open`, `rename`, `sync_dir`, positioned I/O |
 //! | [`SystemProvider`] | `getrusage`, `/proc` | Simulated CPU and disk counters | Cumulative CPU and disk busyness |
+//! | [`UnixSocketProvider`] (outside the bundle) | Real Unix sockets | Simulated ones, with their files on the simulated disk | `bind_unix`, `connect_unix`, `pair_unix` |
 //! | [`Resolver`] (outside the bundle) | OS lookup | Scripted table | `host:port` to addresses |
 //!
 //! [`Providers`] bundles the six provider types into one type parameter.
@@ -116,6 +117,7 @@ mod storage;
 mod system;
 mod task;
 mod time;
+mod unix;
 
 /// `select!` as tokio's macro, verbatim (production passthrough).
 ///
@@ -185,6 +187,11 @@ pub use time::CompioTimeProvider;
 #[cfg(feature = "tokio-providers")]
 pub use time::TokioTimeProvider;
 pub use time::{LocalTimeProvider, TimeError, TimeProvider};
+
+// Unix stream sockets, next to the TCP traits of `NetworkProvider`.
+#[cfg(all(feature = "tokio-providers", unix))]
+pub use unix::TokioUnixListener;
+pub use unix::{UnixListenerTrait, UnixSocketProvider, check_unix_path};
 
 /// Common imports for writing code against the provider traits.
 ///

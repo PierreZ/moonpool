@@ -14,7 +14,7 @@ chapter and a compatibility checklist attached.
 
 | Layer | Where | Rules |
 |---|---|---|
-| trait | `crates/moonpool-core/src/{time,task,network,random}.rs`, `storage/`, `system/` (`block.rs` is the `BlockFile` wrapper, not a provider) | native AFIT: `fn f(&self, ..) -> impl Future<Output = ..> + Send`; supertraits `Clone + Send + Sync + 'static`; associated types for streams and files (`futures::io`, never `tokio::io`) |
+| trait | `crates/moonpool-core/src/{time,task,network,unix,random}.rs`, `storage/`, `system/` (`block.rs` is the `BlockFile` wrapper, not a provider) | native AFIT: `fn f(&self, ..) -> impl Future<Output = ..> + Send`; supertraits `Clone + Send + Sync + 'static`; associated types for streams and files (`futures::io`, never `tokio::io`) |
 | tokio impl | the same file, `#[cfg(feature = "tokio-providers")]` (`TokioTimeProvider`, `TokioTaskProvider`, `TokioNetworkProvider`, `TokioRandomProvider`; `TokioStorageProvider` in `storage/tokio_impl.rs`, `TokioSystemProvider` in `system/`); `TokioProviders` in `providers.rs` | plain `async fn`; one feature for the whole backend |
 | sim impl | `crates/moonpool-sim/src/providers/{time,task,random}.rs`, `network/sim/provider.rs`, `storage/provider.rs`; `SimProviders` in `providers/sim_providers.rs` | every random choice from `SIM_RNG`; every wait through the `Scheduler`; storage and network completions as scheduled events, never inline |
 | bundle | `impl_providers_bundle!` in `providers.rs` | `Providers` has one associated type and accessor per slot; extend the macro, not the two structs by hand |

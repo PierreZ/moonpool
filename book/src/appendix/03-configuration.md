@@ -29,7 +29,7 @@ Every value on this page is read from the current source. The code wins when the
 | `swarm_operations()` | off | Draw a per-seed subset of each workload's operation alphabet. |
 | `link_latency(LinkLatencyConfig)` | none | Locality-aware link latency. |
 | `tcp_send_window_bytes(usize)` | 64 KiB | Byte window per stream direction. |
-| `accept_backlog_capacity(usize)` | 128 | Unaccepted connections per listener. Must be above 0. |
+| `accept_backlog_capacity(usize)` | 128 | Unaccepted connections per listener, TCP or Unix. Must be above 0. |
 | `invariant(impl Invariant)` | | Run a cursor-based check after every step. |
 | `invariant_fn(name, \|q, time_ms\| ..)` | | Closure form of `invariant`. |
 | `trace_level(LevelFilter)` | `INFO` | Capture level for the timeline. |

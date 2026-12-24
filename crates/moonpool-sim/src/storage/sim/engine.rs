@@ -321,6 +321,15 @@ impl StorageEngine {
         if options.is_create_new() && self.state.path_to_file.contains_key(&name) {
             return Err(StorageError::AlreadyExists { path });
         }
+        if let Some(file_id) = self.state.path_to_file.get(&name)
+            && self.state.sockets.contains_key(file_id)
+        {
+            return Err(StorageError::Os {
+                file_id: *file_id,
+                code: crate::storage::error::ENXIO,
+                message: format!("{path} is a Unix socket, and only a connect opens one"),
+            });
+        }
         // `Required` opens a file that is already there. Refusing to create
         // one keeps the simulated provider honest about what production does,
         // and keeps file bootstrap in the caller's protocol where it belongs.
@@ -347,8 +356,7 @@ impl StorageEngine {
             if !options.is_create() && !options.is_create_new() {
                 return Err(StorageError::NotFound { path });
             }
-            let file_id = FileId(self.state.next_file_id);
-            self.state.next_file_id += 1;
+            let file_id = self.state.next_file();
             // The coin is drawn first, so immunity never shifts the stream.
             let garbage_fill = sim_random::<f64>()
                 < self.state.config_for(owner_ip).garbage_fill_probability
@@ -576,6 +584,7 @@ impl StorageEngine {
         let open = self.state.open_files().any(|id| id == file_id);
         if !named && !open {
             self.state.files.remove(&file_id);
+            self.state.sockets.remove(&file_id);
         }
     }
 
@@ -614,8 +623,10 @@ impl StorageEngine {
         }
         if let Some(file) = self.state.files.get_mut(&file_id) {
             file.path = to;
+            // A file is there again. The one of a socket has nothing of what
+            // the name lost.
+            self.state.lost_entries.remove(&to_name);
         }
-        self.state.lost_entries.remove(&to_name);
         self.state.path_to_file.insert(to_name.clone(), file_id);
         self.state
             .note_store_moved_in(owner_ip, &from_name.1, &to_name.1);
@@ -947,18 +958,17 @@ impl StorageEngine {
                     .and_then(|(resolved, _)| (name == &resolved).then_some(*file_id))
             })
             .collect();
-        if file_ids.is_empty() {
-            return Err(StorageError::NotFound {
-                path: path.to_string(),
-            });
-        }
-        Ok(self
+        let files: Vec<&mut FileState> = self
             .state
             .files
             .iter_mut()
             .filter_map(|(file_id, file)| file_ids.contains(file_id).then_some(file))
             .map(|file| &mut **file)
-            .collect())
+            .collect();
+        if files.is_empty() {
+            return Err(not_found(path));
+        }
+        Ok(files)
     }
 
     /// Make every directory entry directly under `path` durable.
@@ -2369,6 +2379,7 @@ impl StorageEngine {
         let mut actions = StorageActions::default();
         self.fail_namespace_ops(ip, &mut actions);
         self.state.path_to_file.retain(|(owner, _), _| *owner != ip);
+        self.state.sockets.retain(|_, owner| *owner != ip);
         self.state
             .durable_paths
             .retain(|(owner, _), _| *owner != ip);

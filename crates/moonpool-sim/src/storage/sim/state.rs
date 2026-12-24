@@ -499,6 +499,11 @@ pub(crate) struct StorageState {
     /// judged without it. The end of the boot removes the entry.
     pub(crate) draining: BTreeSet<IpAddr>,
     pub(crate) files: BTreeMap<FileId, Versioned<FileState>>,
+    /// The files that are Unix sockets, each with the owner of its disk (see
+    /// `sockets.rs`). None of them is in `files`. A file with a name never
+    /// leaves the one map for the other, so the version of the names stands
+    /// for this one too.
+    pub(crate) sockets: BTreeMap<FileId, IpAddr>,
     pub(crate) handles: BTreeMap<HandleId, HandleState>,
     /// The namespace as it is now, one per process: a name is a path *on a
     /// process's disk*, so two processes resolving the same relative path
@@ -619,6 +624,7 @@ impl StorageState {
             kill_decided: BTreeSet::new(),
             draining: BTreeSet::new(),
             files: BTreeMap::new(),
+            sockets: BTreeMap::new(),
             handles: BTreeMap::new(),
             path_to_file: BTreeMap::new().into(),
             durable_paths: BTreeMap::new().into(),
@@ -649,6 +655,25 @@ impl StorageState {
             crash_reports: Vec::new(),
             barrier_violation_armed: false,
         }
+    }
+
+    /// The id of the next file made on any disk.
+    pub(crate) fn next_file(&mut self) -> FileId {
+        let file_id = FileId(self.next_file_id);
+        self.next_file_id += 1;
+        file_id
+    }
+
+    /// Whether the file of a Unix socket is at `name`.
+    pub(crate) fn is_socket(&self, name: &Name) -> bool {
+        self.path_to_file
+            .get(name)
+            .is_some_and(|file_id| self.sockets.contains_key(file_id))
+    }
+
+    /// Whether a file with bytes is at `name`.
+    pub(crate) fn is_file(&self, name: &Name) -> bool {
+        self.path_to_file.contains_key(name) && !self.is_socket(name)
     }
 
     /// The disk space the files `ip` owns use in all: the allocated bytes

@@ -277,7 +277,8 @@
 //! - [`network`]: [`SimNetworkProvider`], TCP-like streams with latency,
 //!   send windows ([`tcp_send_window_bytes`](SimulationBuilder::tcp_send_window_bytes)),
 //!   listener backlogs and distance-based latency
-//!   ([`link_latency`](SimulationBuilder::link_latency)).
+//!   ([`link_latency`](SimulationBuilder::link_latency)), and Unix sockets
+//!   ([`UnixSocketProvider`]).
 //! - [`storage`]: [`SimStorageProvider`] over one file image per file
 //!   ([`FileImage`]), with a barrier-bounded crash model: at a crash, each
 //!   sector written since the last sync resolves on its own to old, new, lost
@@ -340,7 +341,8 @@
 pub use moonpool_core::{
     Detach, DiskCounters, DiskSpace, NetworkProvider, OpenOptions, Providers, RandomProvider,
     Resolver, SimulationError, SimulationResult, StorageFile, StorageProvider, SystemProvider,
-    SystemSample, TaskProvider, TcpListenerTrait, TimeError, TimeProvider,
+    SystemSample, TaskProvider, TcpListenerTrait, TimeError, TimeProvider, UnixListenerTrait,
+    UnixSocketProvider, check_unix_path,
 };
 // Local (non-`Send`) provider traits: the sim backends implement them too, so
 // code written for a thread-per-core runtime runs under simulation.

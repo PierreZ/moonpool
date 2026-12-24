@@ -50,6 +50,9 @@ The network engine controls:
   protocol must bring its own integrity check.
 - **Connection lifecycle.** A graceful close delivers buffered bytes before
   EOF. An abrupt close shows as an I/O error or as a silent peer.
+- **Unix sockets.** They join the programs of one host, with a file for an
+  address. No link is between them, so only the death of a peer, a full queue
+  or a full buffer stops them.
 
 Every decision comes from the seeded RNG. A connection that hangs on seed 73
 hangs the same way on every replay of seed 73. The fault families are listed
@@ -61,9 +64,10 @@ with `network_fault_mask`.
 ## Who Owns What
 
 The provider is a thin adapter over `NetworkSimulation`. That engine owns
-listeners, connection pairs, backlogs, topology, partition state, faults,
-delayed-operation results and every network waker. It owns no clock and no
-private queue.
+listeners, connection pairs, backlogs, Unix sockets, topology, partition
+state, faults, delayed-operation results and every network waker. It owns no
+clock and no private queue. The file of a Unix socket belongs to the storage
+engine, like every other name on a disk.
 
 `SimWorld` runs one `Scheduler<Event>` for timers, network events, storage
 events and process lifecycle. A network transition returns ordered actions,
@@ -136,11 +140,47 @@ the point: the simulator exercises the code you ship, including its behaviour
 when a frame is truncated or a retry is ambiguous. For a typed request/reply layer written against these
 traits, see [Typed RPC with moonpool-rpc](./02-rpc.md).
 
+## A Control Socket
+
+A server that takes its orders on a Unix socket finds a file at its path after a
+crash. Nobody is behind that file, and the server deletes it before it listens:
+
+```rust,ignore
+use moonpool_sim::{StorageProvider, UnixListenerTrait, UnixSocketProvider};
+
+const SOCKET: &str = "control.sock";
+
+if ctx.storage().exists(SOCKET).await? {
+    ctx.storage().delete(SOCKET).await?;
+}
+let listener = ctx.network().bind_unix(SOCKET).await?;
+let mut stream = listener.accept().await?;
+```
+
+The tool that gives the orders runs on the same host and outlives the server. A
+workload plays it, on the disk of that server:
+
+```rust,ignore
+let tool = ctx.network().with_disk_of(server_ip);
+let mut stream = match tool.connect_unix(SOCKET).await {
+    Ok(stream) => stream,
+    // No file yet, or a stale one: the server is on its way back.
+    Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+        return Ok(Status::Down);
+    }
+    Err(e) => return Err(e.into()),
+};
+```
+
+Take that cleanup out of the server, and it stays down after a crash.
+
 ## What We Do Not Simulate
 
 - Packet routing between hosts
 - MTU and IP fragmentation
 - Congestion windows and slow start
+- Unix sockets for datagrams, and file descriptors or credentials sent over a
+  Unix socket
 - DNS resolution (hostnames reach the simulation only through a
   `moonpool_core::Resolver` the application supplies)
 - TLS handshakes inside the network engine (TLS runs above it, in

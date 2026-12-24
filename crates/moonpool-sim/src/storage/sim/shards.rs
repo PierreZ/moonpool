@@ -425,9 +425,9 @@ impl StorageState {
             .iter()
             .filter(|(name, entry)| {
                 // An older file under the name of a lost directory does not
-                // bring back what the directory took.
-                let named = self.path_to_file.contains_key(*name);
-                name.0 == ip && (entry.directory.is_some() || !named)
+                // bring back what the directory took, and the file of a
+                // socket brings nothing back.
+                name.0 == ip && (entry.directory.is_some() || !self.is_file(name))
             })
             .collect();
         let mut lost_keyed: BTreeMap<String, BTreeSet<std::sync::Arc<str>>> = BTreeMap::new();
@@ -522,11 +522,13 @@ impl StorageState {
             })
     }
 
-    /// Whether a file of `ip` has a name that is not durable.
+    /// Whether a file of `ip` that has bytes to lose has a name that is not
+    /// durable.
     fn has_fresh_name(&self, ip: IpAddr) -> bool {
         self.path_to_file
             .range((ip, String::new())..)
             .take_while(|((owner, _), _)| *owner == ip)
+            .filter(|(_, file_id)| !self.sockets.contains_key(file_id))
             .any(|(name, file_id)| self.durable_paths.get(name) != Some(file_id))
     }
 
@@ -594,11 +596,21 @@ impl StorageState {
             .values()
             .filter(|op| may_land(op.owner_ip, op.wait))
         {
+            let named = |path: &str| (ip, normalize_path(path));
             let paths: Vec<&String> = match &op.op {
                 super::state::NamespaceOp::Open { path, options }
                     if options.is_create() || options.is_create_new() =>
                 {
                     vec![path]
+                }
+                // The file of a socket has nothing to lose, and neither has
+                // the name it moves to, unless it takes the place of a file.
+                super::state::NamespaceOp::Delete { path } if self.is_socket(&named(path)) => {
+                    Vec::new()
+                }
+                super::state::NamespaceOp::Rename { from, to } if self.is_socket(&named(from)) => {
+                    let replaced = self.is_file(&named(to)).then_some(to);
+                    replaced.into_iter().collect()
                 }
                 super::state::NamespaceOp::Delete { path } => vec![path],
                 super::state::NamespaceOp::Rename { from, to } => vec![from, to],
@@ -1437,17 +1449,22 @@ impl StorageState {
     /// The code synced `directory` of `ip`. A lost entry there ends when
     /// its store is gone by the code's own act: the code deleted every file
     /// with a record or a claim that the crash left, the directory holds no
-    /// file, and the disk holds no other record or claim of the store's
-    /// shards. Those copies then read empty ([`Engine::unkeyed`]), so they
-    /// stay lost. A crash that left no such file left nothing to delete:
-    /// that loss stays.
+    /// file but those of sockets, and the disk holds no other record or claim
+    /// of the store's shards. Those copies then read empty
+    /// ([`Engine::unkeyed`]), so they stay lost. A crash that left no such
+    /// file left nothing to delete: that loss stays.
     ///
     /// [`Engine::unkeyed`]: crate::engine::Engine::unkeyed
     pub(crate) fn forget_deleted_store(&mut self, ip: IpAddr, directory: &str) {
         let here = |(owner, path): &Name| *owner == ip && parent_directory(path) == directory;
+        let holds_a_file = |names: &BTreeMap<Name, FileId>| {
+            names
+                .iter()
+                .any(|(name, file_id)| here(name) && !self.sockets.contains_key(file_id))
+        };
         if !self.lost_entries.keys().any(here)
-            || self.path_to_file.keys().any(here)
-            || self.durable_paths.keys().any(here)
+            || holds_a_file(&self.path_to_file)
+            || holds_a_file(&self.durable_paths)
         {
             return;
         }
@@ -3486,6 +3503,77 @@ mod tests {
         }
         assert!(!book.knows_damaged(ip(A), "u"));
         assert_eq!(book.tick(Duration::from_millis(1)), Vec::new());
+    }
+
+    /// The code of A binds a Unix socket to `path`.
+    fn bind_on_a(sim: &SimWorld, path: &str) {
+        sim.bind_unix(ip(A), path, ip(A)).expect("bind");
+    }
+
+    /// The file of a socket has no bytes. A crash takes one back, and brings a
+    /// deleted one back, though `t` has no room and nothing says whose files
+    /// they are: no copy pays.
+    #[test]
+    fn the_file_of_a_socket_costs_no_store() {
+        let (mut sim, book) = losing_names(1.0);
+        bind_on_a(&sim, "old");
+        sync_dirs(&mut sim, &["."]);
+        delete_on_a(&mut sim, "old", false);
+        bind_on_a(&sim, "d/new");
+        declare_on_a(&book, "t", None);
+        crash_judged(&mut sim);
+        let world = sim.inner.read();
+        let state = &world.storage.state;
+        let has = |path: &str| state.is_socket(&(ip(A), path.to_string()));
+        assert!(has("old") && !has("d/new"));
+        assert!(state.lost_entries.is_empty());
+        drop(world);
+        assert!(!book.knows_damaged(ip(A), "t"));
+        assert_eq!(book.tick(Duration::from_millis(1)), Vec::new());
+    }
+
+    /// A crash takes a directory with a socket in it. The socket says nothing
+    /// of whose store that was, and nothing is what it holds: the directory
+    /// counts as an empty one, and beside a store of `s` the loss costs `s`
+    /// alone. `t` has no room.
+    #[test]
+    fn a_socket_in_a_lost_directory_costs_no_store() {
+        const STORE: &[TestFile] = &[("new/x/f", Said::Record(1))];
+        for (files, costs) in [(&[][..], false), (STORE, true)] {
+            let (mut sim, book) = losing_names(1.0);
+            write_in_new(&mut sim, &["new/x", "new/run"], files);
+            bind_on_a(&sim, "new/run/sock");
+            declare_on_a(&book, "t", None);
+            crash_judged(&mut sim);
+            assert!(!has_directory(&sim, "new"), "a store: {costs}");
+            assert!(!book.knows_damaged(ip(A), "t"), "a store: {costs}");
+            assert_eq!(book.knows_damaged(ip(A), "s"), costs);
+            assert_eq!(book.tick(Duration::from_millis(1)), Vec::new());
+        }
+    }
+
+    /// Nothing that a crash could take is in the name of a socket, nor in its
+    /// delete or its rename in flight. A rename that puts it in the place of a
+    /// file is another matter.
+    #[test]
+    fn a_crash_has_nothing_to_take_from_a_socket() {
+        let dirty = |sim: &SimWorld| sim.inner.read().storage.state.copy_marks(ip(A)).dirty;
+        for (to, costs) in [(None, false), (Some("d/moved"), false), (Some("d/f"), true)] {
+            let (mut sim, _book) = world();
+            write_on_a(&mut sim, &[("d/f", Said::Record(1))], true);
+            bind_on_a(&sim, "d/sock");
+            assert_eq!(dirty(&sim), BTreeSet::new(), "a new name");
+            let disk = sim.storage_provider(ip(A));
+            let mut change = std::pin::pin!(async {
+                match to {
+                    None => disk.delete("d/sock").await,
+                    Some(to) => disk.rename("d/sock", to).await,
+                }
+            });
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(change.as_mut().poll(&mut context).is_pending(), "in flight");
+            assert_eq!(dirty(&sim).contains("s"), costs, "to {to:?}");
+        }
     }
 
     /// The code still writes a record that names no shard when the power
@@ -7915,24 +8003,52 @@ mod tests {
     /// crash. The price of the entry is the one of the crash at each step:
     /// it never costs `t`, though the directory holds no key any more. Once
     /// the directory is synced the entry is gone, and the copy of the
-    /// store's own shard is still lost: it is empty, not damaged.
+    /// store's own shard is still lost: it is empty, not damaged. A socket
+    /// in the directory is no file of the store.
     #[test]
     fn a_deleted_store_takes_its_lost_entries_with_it() {
-        let (mut sim, book) = lost_entries_on_a(LATE, &[("d/f", Said::Record(1))]);
-        only_s_pays(&book);
-        delete_on_a(&mut sim, "d/f", false);
-        only_s_pays(&book);
-        assert!(
-            book.knows_damaged(ip(A), "s"),
-            "a crash may undo the delete"
-        );
-        let provider = sim.storage_provider(ip(A));
-        owned(&mut sim, A, async move {
-            provider.sync_dir("d").await.expect("sync dir");
-        });
-        sim.refresh_shard_copies(None);
-        only_s_pays(&book);
-        assert!(!book.knows_damaged(ip(A), "s"), "the store is gone");
+        for socket in [false, true] {
+            let (mut sim, book) = lost_entries_on_a(LATE, &[("d/f", Said::Record(1))]);
+            if socket {
+                bind_on_a(&sim, "d/sock");
+            }
+            only_s_pays(&book);
+            delete_on_a(&mut sim, "d/f", false);
+            only_s_pays(&book);
+            assert!(
+                book.knows_damaged(ip(A), "s"),
+                "a crash may undo the delete"
+            );
+            sync_dirs(&mut sim, &["d"]);
+            sim.refresh_shard_copies(None);
+            only_s_pays(&book);
+            assert!(!book.knows_damaged(ip(A), "s"), "the store is gone");
+        }
+    }
+
+    /// The copy counts as repaired where a crash took a name once a file is
+    /// there again. The file of a socket brings nothing back, bound there or
+    /// moved there.
+    #[test]
+    fn a_socket_at_a_lost_name_repairs_nothing() {
+        for (put, repairs) in [("bind", false), ("rename", false), ("write", true)] {
+            let (mut sim, book) = lost_entries_on_a(LATE, &[("d/f", Said::Record(1))]);
+            match put {
+                "bind" => bind_on_a(&sim, "d/late"),
+                "rename" => {
+                    bind_on_a(&sim, "d/sock");
+                    let provider = sim.storage_provider(ip(A));
+                    owned(&mut sim, A, async move {
+                        let moved = provider.rename("d/sock", "d/late").await;
+                        moved.expect("rename");
+                    });
+                }
+                _ => write_on_a(&mut sim, LATE, true),
+            }
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.knows_damaged(ip(A), "s"), !repairs, "{put}");
+            assert!(!book.knows_damaged(ip(A), "t"), "{put}");
+        }
     }
 
     /// How the code of A puts a store in `d` again after it gave one up.

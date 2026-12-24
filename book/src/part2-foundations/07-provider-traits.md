@@ -2,7 +2,7 @@
 
 <!-- toc -->
 
-Moonpool puts every interaction between your code and the outside world behind six provider traits: `TimeProvider`, `TaskProvider`, `NetworkProvider`, `RandomProvider`, `StorageProvider` and `SystemProvider`. Each covers one category of I/O. Together they form a complete boundary around your application. A seventh trait, `Resolver`, sits outside the bundle for code that resolves names. The `select!` macro completes the set.
+Moonpool puts every interaction between your code and the outside world behind six provider traits: `TimeProvider`, `TaskProvider`, `NetworkProvider`, `RandomProvider`, `StorageProvider` and `SystemProvider`. Each covers one category of I/O. Together they form a complete boundary around your application. Two traits sit outside the bundle: `UnixSocketProvider`, for code that talks to the programs of its own host, and `Resolver`, for code that resolves names. The `select!` macro completes the set.
 
 Every provider trait is `Clone + Send + Sync + 'static`. The simulation runs on one thread, but the types are `Send`-bounded so your code stays ordinary: `Arc<RwLock<…>>`, `DashMap` and `Send` task spawning all work. The async methods use native async-fn-in-trait, declared as `-> impl Future<…> + Send` so the bound propagates. There is no `#[async_trait]` and no `?Send` in the provider layer.
 
@@ -77,6 +77,41 @@ A `write` that returned may still wait in a buffer of the stream: call `flush` b
 **Production**: `TokioNetworkProvider` wraps `tokio::net` through `tokio_util::compat`. Every connected and accepted stream has Nagle's algorithm disabled (`TCP_NODELAY`, best-effort), as FoundationDB's `Net2` does, because request-reply protocols write a small frame and wait for the answer.
 
 **Simulation**: `NetworkSimulation` owns listeners, connections, topology, faults, pending results and wakers. `bind`, `connect` and `accept` park until their scheduled latency expires. Established streams use in-memory buffers with deterministic delivery delays, TCP half-close and fault injection: connection drops, partitions, corruption. Binding port zero on a numeric address assigns a distinct dynamic port, and `local_addr()` returns it. A bare process IP is also a valid address. Dropping a stream with unread bytes resets the peer, as TCP does. `AsyncWrite::close` shuts down the write half only. Each listener has a bounded accept backlog, 128 by default, set per run with `SimulationBuilder::accept_backlog_capacity`. [Network Faults](../part3-building/10-network-faults.md) lists the fault families.
+
+## UnixSocketProvider
+
+Many servers take their orders on a Unix socket: a command line tool on the same host writes a request, and the server answers. The Tokio and the simulated network providers also implement `UnixSocketProvider`. It is no part of `NetworkProvider`, so a network provider without Unix sockets stays valid, and generic code asks for it with `where P::Network: UnixSocketProvider`:
+
+```rust,ignore
+pub trait UnixSocketProvider: Clone + Send + Sync + 'static {
+    type UnixStream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+    type UnixListener: UnixListenerTrait<UnixStream = Self::UnixStream>;
+
+    fn bind_unix(&self, path: &str) -> impl Future<Output = io::Result<Self::UnixListener>> + Send;
+    fn connect_unix(&self, path: &str) -> impl Future<Output = io::Result<Self::UnixStream>> + Send;
+    fn pair_unix(&self) -> io::Result<(Self::UnixStream, Self::UnixStream)>;
+}
+
+pub trait UnixListenerTrait: Send + Sync + 'static {
+    type UnixStream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
+    fn accept(&self) -> impl Future<Output = io::Result<Self::UnixStream>> + Send;
+}
+```
+
+The bytes are those of a stream. The address is a **file**, and that is what programs forget:
+
+- `bind_unix` makes the file. Only the program deletes it, with `StorageProvider::delete`. The drop of the listener leaves it there, and so does the death of the process.
+- While anything is at the path, a bind there fails with `AddrInUse`. A server that crashed has to delete its own stale file before it can listen again.
+- A connect fails with `ConnectionRefused` when the file is there and nobody listens behind it. It fails with `NotFound` when there is no file. A server can tell a stale file from a live server that way.
+- A connect does not wait for room in the queue of the listener. When the queue is full, it fails with `WouldBlock`.
+- The peer learns of a close at once. Its next write fails with `BrokenPipe`, and its reads still return what was written before.
+
+`pair_unix` makes two streams that are connected to each other, with no file, as `socketpair(2)` does. A path has 107 bytes at most, the limit of Linux. `check_unix_path` refuses a longer one on every backend. The trait has no datagram sockets, no names without a file, no credentials of the peer, and passes no file descriptors.
+
+**Production**: `TokioNetworkProvider` binds and connects the Unix sockets of `tokio::net`, on Unix systems.
+
+**Simulation**: the file is on the simulated disk of the process, and `StorageProvider` finds it there. `bind_unix` and `connect_unix` take the latencies of `bind` and `connect`. Each write takes one `write_latency` to land. A process sees its own disk only, so it never finds the socket of another one. A workload that plays the command line tool of a server asks for the disk of that server, with `ctx.network().with_disk_of(ip)`. [Network Faults](../part3-building/10-network-faults.md#unix-sockets) tells what can go wrong between the two.
 
 ## RandomProvider
 

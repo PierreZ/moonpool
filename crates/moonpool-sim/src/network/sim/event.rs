@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use super::ConnectionId;
+use super::{ConnectionId, UnixStreamId};
+use crate::storage::sim::FileId;
 
 /// Identifier for an in-flight network operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -67,6 +68,16 @@ pub enum NetworkEvent {
     ProcessSendBuffer {
         /// Connection whose next buffered write should run.
         connection_id: ConnectionId,
+    },
+    /// One more connection of a Unix listener can be accepted.
+    UnixConnection {
+        /// The file of the listening socket.
+        socket: FileId,
+    },
+    /// The oldest bytes on their way to one end of a Unix connection landed.
+    UnixDelivery {
+        /// The end that can read them.
+        stream_id: UnixStreamId,
     },
 }
 

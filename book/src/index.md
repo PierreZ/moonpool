@@ -49,7 +49,7 @@ This page is a map of the book. Each entry links to one chapter and says what it
 - [The Provider Pattern](./part2-foundations/04-provider-pattern.md): the `Providers` bundle; `TokioProviders` and `SimProviders`.
 - [Quick Start: Swapping Implementations](./part2-foundations/05-providers-quickstart.md): one generic function, run on Tokio and in the simulator; the forbidden calls.
 - [Deep Dive: Why Providers Exist](./part2-foundations/06-providers-deepdive.md): why not mocks, "never more permissive", static dispatch.
-- [The Six Providers](./part2-foundations/07-provider-traits.md): Time, Task, Network, Random, Storage and System, plus `Resolver` and `select!`.
+- [The Six Providers](./part2-foundations/07-provider-traits.md): Time, Task, Network, Random, Storage and System, plus `UnixSocketProvider`, `Resolver` and `select!`.
 - [Same Code in Production and Simulation](./part2-foundations/12-same-code.md): no Sim* wrappers; `hint!`, `buggify!` and `cpu_charge` are no-ops in production; lean release builds.
 - [System Under Test vs Test Driver](./part2-foundations/08-process-workload.md): why `Process` and `Workload` are two traits.
 - [Process: Your Server](./part2-foundations/09-process.md): the factory, reboots, the context, `crash_self`.

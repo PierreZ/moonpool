@@ -560,11 +560,13 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         self
     }
 
-    /// Set the maximum unaccepted TCP connections per listener for every seed.
+    /// Set the maximum unaccepted connections per listener for every seed, for
+    /// TCP and for Unix sockets.
     ///
     /// A full listener backlog makes `connect()` wait until an `accept()`
-    /// returns a connection. This deployment-shape setting consumes no RNG
-    /// draws. `capacity` must be greater than zero.
+    /// returns a connection, and `connect_unix()` fail with `WouldBlock`. This
+    /// deployment-shape setting consumes no RNG draws. `capacity` must be
+    /// greater than zero.
     #[must_use]
     #[instrument(skip(self))]
     pub fn accept_backlog_capacity(mut self, capacity: usize) -> Self {

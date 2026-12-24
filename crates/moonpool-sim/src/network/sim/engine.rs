@@ -26,6 +26,7 @@ use super::{
         BoundListener, CloseReason, ConnectionFlags, ConnectionState, DeathNotice, NetworkState,
         SendChunk, SendWindow,
     },
+    unix::UnixNetwork,
 };
 
 #[derive(Debug, Default)]
@@ -118,6 +119,8 @@ pub(crate) struct NetworkSimulation {
     operation_waiters: WakerRegistry<NetworkOperationId>,
     /// Shown every delivery of stream bytes.
     pub(super) taps: TapSlot,
+    /// The Unix sockets, and the bytes between them.
+    pub(super) unix: UnixNetwork,
 }
 
 /// Holds the installed [`NetworkTap`](crate::network::NetworkTap)s in a
@@ -175,6 +178,7 @@ impl NetworkSimulation {
             accept_reservations: BTreeMap::new(),
             accept_ready_at: BTreeMap::new(),
             operation_waiters: WakerRegistry::default(),
+            unix: UnixNetwork::default(),
         }
     }
 
@@ -1066,6 +1070,12 @@ impl NetworkSimulation {
                 self.handle_process_send_buffer(connection_id, now, &mut actions, &mut wakes);
                 wakes.append(self.reap_if_finished(connection_id));
             }
+            NetworkEvent::UnixConnection { socket } => {
+                self.handle_unix_connection(socket, &mut wakes);
+            }
+            NetworkEvent::UnixDelivery { stream_id } => {
+                self.handle_unix_delivery(stream_id, &mut wakes);
+            }
         }
         (actions, wakes)
     }
@@ -1107,6 +1117,7 @@ impl NetworkSimulation {
         for connection in connections {
             wakes.append(self.close_aborted(connection));
         }
+        wakes.append(self.close_all_unix());
         wakes.extend(self.waiters.reads.drain().map(|(_, waker)| waker));
         for waiters in [
             &mut self.waiters.write_clogs,

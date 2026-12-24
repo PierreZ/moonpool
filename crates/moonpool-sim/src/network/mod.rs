@@ -1,10 +1,16 @@
-//! Network simulation: TCP-like streams over logical time, and their faults.
+//! Network simulation: TCP-like streams over logical time, and their faults,
+//! and the Unix sockets of a host.
 //!
 //! Code reaches the network through [`NetworkProvider`](crate::NetworkProvider).
 //! In simulation the provider is a [`SimNetworkProvider`]: `bind`, `connect`
 //! and `accept` complete after a simulated latency, and stream bytes travel
 //! through the network engine in chunks, with a bounded send window per
 //! direction and a bounded accept backlog per listener.
+//!
+//! The same provider implements [`UnixSocketProvider`](crate::UnixSocketProvider)
+//! for programs of one host. No link is between them, so no fault family strikes
+//! their bytes. The file of a socket is on the simulated disk and outlives the
+//! process that made it.
 //!
 //! # Configuration
 //!

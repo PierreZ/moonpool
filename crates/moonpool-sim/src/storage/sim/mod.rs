@@ -11,6 +11,7 @@ mod namespace_ops;
 mod price_oracle_tests;
 mod records;
 mod shards;
+mod sockets;
 mod state;
 mod units;
 
