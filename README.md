@@ -303,6 +303,9 @@ and under the simulator in its own `#[test]`.
 ### Networking and RPC
 
 - Raw TCP over `NetworkProvider`: test your own protocol byte for byte.
+- Unix sockets over `UnixSocketProvider`, for a program that takes its orders
+  on its own host. The file of a socket is on the simulated disk and outlives
+  its process, so a server that forgets to delete it stays down there too.
 - `moonpool-rpc`: typed dynamic endpoints, delivery modes, reply streams,
   per-endpoint admission queues, buggify points inside the runtime,
   `#[service]` derive and TLS (mutual TLS included, simulated by

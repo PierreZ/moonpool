@@ -19,7 +19,6 @@ pub(crate) trait Fixtures {
 
     /// A filesystem path for a logical file name. Tokio places it under a
     /// private `TempDir` so tests stay isolated and self-cleaning.
-    #[cfg(feature = "tokio-providers")]
     fn path(&self, name: &str) -> String;
 
     /// An address that nobody is listening on, where `connect()` must fail.
@@ -53,7 +52,6 @@ impl Fixtures for TokioFixtures {
         listener_local_addr.to_string()
     }
 
-    #[cfg(feature = "tokio-providers")]
     fn path(&self, name: &str) -> String {
         self.dir
             .path()
@@ -87,7 +85,6 @@ impl Fixtures for SimFixtures {
         listener_local_addr.to_string()
     }
 
-    #[cfg(feature = "tokio-providers")]
     fn path(&self, name: &str) -> String {
         name.to_string()
     }

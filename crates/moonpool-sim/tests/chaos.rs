@@ -27,3 +27,5 @@ mod partial_read;
 mod random_close;
 #[path = "chaos/swarm.rs"]
 mod swarm;
+#[path = "chaos/unix.rs"]
+mod unix;

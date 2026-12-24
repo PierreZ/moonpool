@@ -13,7 +13,7 @@ use std::{
 use futures::io::{AsyncReadExt, AsyncWriteExt};
 use moonpool_core::{
     NetworkProvider, OpenOptions, StorageFile, StorageProvider, SystemProvider, SystemSample,
-    TcpListenerTrait, TimeProvider,
+    TcpListenerTrait, TimeProvider, UnixSocketProvider,
 };
 
 use super::{CpuModel, Slowness};
@@ -933,6 +933,56 @@ fn a_close_and_a_reset_in_one_costly_poll_both_land() {
         let (end, after) = client.await.expect("client");
         assert_eq!(end, Ok(0), "the FIN lands first");
         assert!(after.is_err(), "the RST landed behind it: {after:?}");
+    });
+}
+
+/// Writes to a Unix socket in one poll: each one leaves once the CPU has paid
+/// for its bytes, so they land at that pace.
+#[test]
+fn a_burst_of_unix_writes_lands_at_the_pace_of_its_bytes() {
+    const BURST: u8 = 4;
+    let poll_cost = Duration::from_micros(5);
+    let latency = Duration::from_micros(2);
+    // 1 ns per byte: 1 µs for a write of 1,000 bytes.
+    let mut sim = world(1, CpuModel::new(poll_cost, 1_000, 0));
+    let mut config = zero_latency();
+    config.write_latency = LatencyDistribution::Uniform {
+        start: latency,
+        end: latency,
+    };
+    sim.set_network_config(config);
+    Executor::new(1).block_on(async {
+        let network = sim.network_provider(SERVER);
+        let (mut near, mut far) = network.pair_unix().expect("pair_unix");
+        let time = sim.time_provider();
+        let reader = spawn("reader", async move {
+            let mut landed = Vec::new();
+            let mut buf = [0_u8; 1_000];
+            for _ in 0..BURST {
+                far.read_exact(&mut buf).await.expect("read");
+                landed.push((buf[0], time.now()));
+            }
+            landed
+        });
+        let time = sim.time_provider();
+        let writer = spawn_owned("writer", SERVER, async move {
+            time.sleep(Duration::from_millis(1)).await.expect("sleep");
+            // The sleep ended with a poll that has paid its cost.
+            let started = time.now();
+            for number in 0..BURST {
+                near.write_all(&[number; 1_000]).await.expect("write");
+            }
+            started
+        });
+        run(&mut sim).await;
+        let started = writer.await.expect("writer");
+        let expected: Vec<(u8, Duration)> = (0..BURST)
+            .map(|number| {
+                let paid = Duration::from_micros(u64::from(number) + 1);
+                (number, started + paid + latency)
+            })
+            .collect();
+        assert_eq!(reader.await.expect("reader"), expected);
     });
 }
 

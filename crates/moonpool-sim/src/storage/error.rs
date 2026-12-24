@@ -162,9 +162,10 @@ pub enum StorageError {
     },
 
     /// A simulated OS error, with the code that the kernel returns: an
-    /// injected fault is [`EIO`] and a full disk is [`ENOSPC`]. It converts
-    /// with `io::Error::from_raw_os_error`, so `raw_os_error()` and
-    /// `kind()` are the ones that a real failure gives.
+    /// injected fault is [`EIO`], a full disk is [`ENOSPC`], and the open of
+    /// the file of a Unix socket is [`ENXIO`]. It converts with
+    /// `io::Error::from_raw_os_error`, so `raw_os_error()` and `kind()` are
+    /// the ones that a real failure gives.
     #[error("OS error {code} on {file_id:?}: {message}")]
     Os {
         /// The file that encountered the error.
@@ -189,6 +190,9 @@ pub enum StorageError {
 
 /// The `EIO` code (Linux and macOS): an I/O error of the device.
 pub const EIO: i32 = 5;
+
+/// The `ENXIO` code (Linux): the file is a Unix socket, which no open opens.
+pub const ENXIO: i32 = 6;
 
 /// The `ENOSPC` code (Linux and macOS): no space left on the device.
 pub const ENOSPC: i32 = 28;

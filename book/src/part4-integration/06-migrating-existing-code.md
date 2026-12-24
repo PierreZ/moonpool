@@ -58,6 +58,8 @@ equivalent.
 | `tokio::fs` / `std::fs` | `providers.storage().open(path, OpenOptions)` plus `exists`, `delete`, `rename`, `sync_dir` |
 | `tokio::net::TcpListener::bind(addr)` | `providers.network().bind(addr).await` |
 | `tokio::net::TcpStream::connect(addr)` | `providers.network().connect(addr).await` |
+| `tokio::net::UnixListener::bind(path)` | `providers.network().bind_unix(path).await` (`UnixSocketProvider`) |
+| `tokio::net::UnixStream::connect(path)` | `providers.network().connect_unix(path).await` |
 | `getrusage`, `/proc/stat`, `/proc/diskstats` | `providers.system().sample(data_dir)` |
 
 Two type changes ride along. `time().sleep` returns `Result<(), TimeError>`,

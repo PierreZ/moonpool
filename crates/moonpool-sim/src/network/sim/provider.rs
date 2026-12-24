@@ -1,9 +1,12 @@
 use super::stream::{SimTcpListener, SimTcpStream};
-use crate::NetworkProvider;
+use super::unix_socket::{SimUnixListener, SimUnixStream};
 use crate::WeakSimWorld;
 use crate::buggify;
-use crate::network::ConnectFailureMode;
+use crate::network::{
+    ConnectFailureMode, LatencyDistribution, NetworkConfiguration, sample_latency,
+};
 use crate::sim::rng::sim_random;
+use crate::{NetworkProvider, SimWorld, UnixSocketProvider, check_unix_path};
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
@@ -114,13 +117,62 @@ pub struct SimNetworkProvider {
     /// IP address of the process that owns connections initiated through
     /// this provider.
     local_ip: IpAddr,
+    /// IP address of the process on whose disk the paths of its Unix sockets
+    /// are.
+    disk_ip: IpAddr,
 }
 
 impl SimNetworkProvider {
     /// Create a new simulated network provider scoped to a process IP.
     #[must_use]
     pub fn new(sim: WeakSimWorld, local_ip: IpAddr) -> Self {
-        Self { sim, local_ip }
+        Self {
+            sim,
+            local_ip,
+            disk_ip: local_ip,
+        }
+    }
+
+    /// The same provider for a program on the host of the process at `ip`: the
+    /// paths of its Unix sockets are on the disk of that process.
+    ///
+    /// Two processes of a simulation never share a disk, so none finds the
+    /// socket of another. A workload that plays the command line tool of a
+    /// server takes this provider to reach it, and outlives the server when a
+    /// fault kills it.
+    ///
+    /// ```rust
+    /// # use moonpool_sim::{SimContext, UnixSocketProvider};
+    /// # async fn status(ctx: &SimContext, server: std::net::IpAddr) -> std::io::Result<()> {
+    /// let on_server = ctx.network().with_disk_of(server);
+    /// let stream = on_server.connect_unix("run/server.sock").await?;
+    /// # drop(stream);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_disk_of(&self, ip: IpAddr) -> Self {
+        Self {
+            disk_ip: ip,
+            ..self.clone()
+        }
+    }
+
+    /// Wait out a latency that `of` picks from the configuration.
+    async fn wait_latency(
+        &self,
+        of: impl FnOnce(&NetworkConfiguration) -> &LatencyDistribution,
+    ) -> io::Result<SimWorld> {
+        let sim = self
+            .sim
+            .upgrade()
+            .map_err(|_| io::Error::other("simulation shutdown"))?;
+        let delay = sim.with_network_config(|config| sample_latency(of(config)));
+        sim.network_delay(delay)
+            .map_err(io::Error::other)?
+            .await
+            .map_err(io::Error::other)?;
+        Ok(sim)
     }
 }
 
@@ -130,19 +182,7 @@ impl NetworkProvider for SimNetworkProvider {
 
     #[instrument(skip(self))]
     async fn bind(&self, addr: &str) -> io::Result<Self::TcpListener> {
-        let sim = self
-            .sim
-            .upgrade()
-            .map_err(|_| io::Error::other("simulation shutdown"))?;
-
-        // Get bind delay from network configuration and schedule bind completion event
-        let delay =
-            sim.with_network_config(|config| crate::network::sample_latency(&config.bind_latency));
-
-        sim.network_delay(delay)
-            .map_err(io::Error::other)?
-            .await
-            .map_err(io::Error::other)?;
+        let sim = self.wait_latency(|config| &config.bind_latency).await?;
         // One live listener per address, as the operating system enforces:
         // a second bind fails with `AddrInUse` until the first is dropped.
         let (id, resolved) = sim
@@ -248,8 +288,7 @@ impl NetworkProvider for SimNetworkProvider {
         }
 
         // Get connect delay from network configuration and schedule connection event
-        let delay = sim
-            .with_network_config(|config| crate::network::sample_latency(&config.connect_latency));
+        let delay = sim.with_network_config(|config| sample_latency(&config.connect_latency));
 
         // Create a connection pair for bidirectional communication, using this
         // process's real IP as the client's local address (port is irrelevant,
@@ -283,5 +322,38 @@ impl NetworkProvider for SimNetworkProvider {
 
         let stream = SimTcpStream::new(self.sim.clone(), client_id);
         Ok(stream)
+    }
+}
+
+impl UnixSocketProvider for SimNetworkProvider {
+    type UnixStream = SimUnixStream;
+    type UnixListener = SimUnixListener;
+
+    #[instrument(skip(self))]
+    async fn bind_unix(&self, path: &str) -> io::Result<Self::UnixListener> {
+        check_unix_path(path)?;
+        let sim = self.wait_latency(|config| &config.bind_latency).await?;
+        // The file and the listener appear together, in the poll that returns
+        // them: a bind that is dropped before leaves nothing.
+        let socket = sim.bind_unix(self.disk_ip, path, self.local_ip)?;
+        Ok(SimUnixListener::new(self.sim.clone(), socket))
+    }
+
+    #[instrument(skip(self))]
+    async fn connect_unix(&self, path: &str) -> io::Result<Self::UnixStream> {
+        check_unix_path(path)?;
+        let sim = self.wait_latency(|config| &config.connect_latency).await?;
+        let id = sim.connect_unix(self.disk_ip, path, self.local_ip)?;
+        Ok(SimUnixStream::new(self.sim.clone(), id))
+    }
+
+    fn pair_unix(&self) -> io::Result<(Self::UnixStream, Self::UnixStream)> {
+        let sim = self
+            .sim
+            .upgrade()
+            .map_err(|_| io::Error::other("simulation shutdown"))?;
+        let (left, right) = sim.pair_unix(self.local_ip);
+        let stream = |id| SimUnixStream::new(self.sim.clone(), id);
+        Ok((stream(left), stream(right)))
     }
 }

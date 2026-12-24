@@ -19,6 +19,8 @@ use crate::{
 enum NamespaceEntry {
     Missing,
     File(FileId),
+    /// The file of a Unix socket: a name with no bytes.
+    Socket(FileId),
     Directory,
 }
 
@@ -139,32 +141,17 @@ impl StorageEngine {
         self.refresh_file_paths(ip);
 
         // Whatever survived is what is on the disk now — for this process's
-        // files only. Another process's unsynced entries are not made durable
+        // names only. Another process's unsynced entries are not made durable
         // by this crash.
-        let mine = self.files_owned_by(ip);
+        let surviving = self.state.names_of(ip);
         self.state
             .durable_paths
-            .retain(|_, file_id| !mine.contains(file_id));
-        let surviving: Vec<(Name, FileId)> = self
-            .state
-            .path_to_file
-            .iter()
-            .filter(|(_, file_id)| mine.contains(file_id))
-            .map(|(name, file_id)| (name.clone(), *file_id))
-            .collect();
-        for (name, file_id) in surviving {
-            self.state.durable_paths.insert(name, file_id);
-        }
+            .retain(|(owner, _), _| *owner != ip);
+        self.state.durable_paths.extend(surviving.files);
         self.state
             .durable_directories
             .retain(|(owner, _)| *owner != ip);
-        self.state.durable_directories.extend(
-            self.state
-                .directories
-                .iter()
-                .filter(|(owner, _)| *owner == ip)
-                .cloned(),
-        );
+        self.state.durable_directories.extend(surviving.directories);
     }
 
     /// Resolve each unsynced name as one complete entry type. A file replaced
@@ -249,7 +236,12 @@ impl StorageEngine {
                 }
             }
             let taken = self.taken_with(name);
-            let free = names_stores && self.is_empty_directory(name);
+            let free = match (self.namespace_entry(name, false), durable) {
+                // The file of a socket goes, or it comes back.
+                (NamespaceEntry::Socket(_), _)
+                | (NamespaceEntry::Missing, NamespaceEntry::Socket(_)) => true,
+                _ => names_stores && self.is_empty_directory(name),
+            };
             if (taken.is_none() && !free) || matches!(durable, NamespaceEntry::File(_)) {
                 loss.damage.push((name.1.clone(), 0..u64::MAX));
                 loss.lost.push(name.1.clone());
@@ -274,18 +266,21 @@ impl StorageEngine {
     }
 
     /// Whether `name` is a directory with no file in it, at any depth, and
-    /// none that a crash lost there.
+    /// none that a crash lost there. The file of a socket has nothing to
+    /// lose, so a directory that holds no other one is empty.
     fn is_empty_directory(&self, name: &Name) -> bool {
         let inside = format!("{}/", name.1);
         let start = (name.0, inside.clone());
-        let is_inside = |found: Option<&Name>| {
-            found.is_some_and(|(owner, path)| *owner == name.0 && path.starts_with(&inside))
-        };
-        let file = self.state.path_to_file.range(start.clone()..).next();
+        let is_inside = |(owner, path): &Name| *owner == name.0 && path.starts_with(&inside);
+        let mut files = self
+            .state
+            .path_to_file
+            .range(start.clone()..)
+            .take_while(|(name, _)| is_inside(name));
         let lost = self.state.lost_entries.range(start..).next();
         self.state.directories.contains(name)
-            && !is_inside(file.map(|(name, _)| name))
-            && !is_inside(lost.map(|(name, _)| name))
+            && files.all(|(_, file_id)| self.state.sockets.contains_key(file_id))
+            && !lost.is_some_and(|(name, _)| is_inside(name))
     }
 
     /// What the name is that the disk loses.
@@ -339,6 +334,7 @@ impl StorageEngine {
             .path_to_file
             .range(start.clone()..)
             .take_while(|(name, _)| is_inside(name))
+            .filter(|(_, file_id)| !self.state.sockets.contains_key(file_id))
         {
             let store = stores.entry(directory_of(path)).or_default();
             if let Some(file) = self.state.files.get(file_id) {
@@ -403,7 +399,9 @@ impl StorageEngine {
             [false, true]
                 .into_iter()
                 .filter_map(|durable| match self.namespace_entry(name, durable) {
-                    NamespaceEntry::File(file_id) => Some(file_id),
+                    NamespaceEntry::File(file_id) | NamespaceEntry::Socket(file_id) => {
+                        Some(file_id)
+                    }
                     NamespaceEntry::Missing | NamespaceEntry::Directory => None,
                 })
                 .collect()
@@ -434,6 +432,7 @@ impl StorageEngine {
     /// Put the durable entry back at `name`. A loss that
     /// [`loss_of`](Self::loss_of) calls free leaves no lost entry.
     fn roll_back_entry(&mut self, name: Name, names_stores: bool) {
+        let visible = self.namespace_entry(&name, false);
         let durable = self.namespace_entry(&name, true);
         self.state.record_fault(StorageFaultRecord {
             path: name.1.clone(),
@@ -503,8 +502,13 @@ impl StorageEngine {
             NamespaceEntry::Directory => {
                 self.state.directories.insert(name);
             }
-            NamespaceEntry::Missing => {
-                if !paid {
+            NamespaceEntry::Missing | NamespaceEntry::Socket(_) => {
+                if let NamespaceEntry::Socket(file_id) = durable {
+                    self.state.path_to_file.insert(name.clone(), file_id);
+                }
+                let had_bytes =
+                    matches!(visible, NamespaceEntry::File(_) | NamespaceEntry::Directory);
+                if had_bytes && !paid {
                     gone.empty = holds_nothing;
                     if holds_nothing && names_stores {
                         assert_reachable!("disk: a crash took an empty directory back");
@@ -523,7 +527,11 @@ impl StorageEngine {
             (&self.state.path_to_file, &*self.state.directories)
         };
         if let Some(file_id) = files.get(name) {
-            NamespaceEntry::File(*file_id)
+            if self.state.sockets.contains_key(file_id) {
+                NamespaceEntry::Socket(*file_id)
+            } else {
+                NamespaceEntry::File(*file_id)
+            }
         } else if directories.contains(name) {
             NamespaceEntry::Directory
         } else {
@@ -591,5 +599,8 @@ impl StorageEngine {
         self.state
             .files
             .retain(|file_id, file| file.owner_ip != ip || linked.contains(file_id));
+        self.state
+            .sockets
+            .retain(|file_id, owner| *owner != ip || linked.contains(file_id));
     }
 }

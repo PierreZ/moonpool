@@ -931,7 +931,9 @@ pub struct NetworkConfiguration {
     /// Pending connections and connections reserved by an `accept()` still
     /// waiting on its latency both occupy a slot. When all slots are occupied,
     /// new `connect()` calls wait until an accept completes or the listener
-    /// disappears. Must be greater than zero. Default 128.
+    /// disappears. It bounds the queue of a Unix listener too, where the next
+    /// `connect_unix()` fails with `WouldBlock`, as on Linux. Must be greater
+    /// than zero. Default 128.
     pub accept_backlog_capacity: usize,
 
     /// Chaos injection configuration

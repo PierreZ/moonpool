@@ -123,6 +123,15 @@ So crashes exercise timeouts and failure detectors. `SimWorld::kill_connections_
 
 HTTP/1.1 chunked bodies and gRPC trailers both depend on reading after the peer's shutdown. A simulator with only aborts never finds those bugs.
 
+## Unix Sockets
+
+A Unix socket ([`UnixSocketProvider`](../part2-foundations/07-provider-traits.md#unixsocketprovider)) joins two programs of one host. No link is between them, so no fault family strikes it: nothing cuts it, clogs it or flips its bits, and no partition reaches it. Four things still go wrong, as they do on one machine:
+
+- **The peer dies.** Its sockets close at that instant, whatever killed it. The other end reads what was written before. Then it gets the end of the stream, or `ConnectionReset` if the dead process left bytes unread.
+- **The file stays.** The next run of a server finds the file of the last one, and its bind fails with `AddrInUse` until it deletes that file. [Attrition](09-attrition.md) asks this question at every reboot. A server that never deletes the file never comes back.
+- **The queue is full.** `accept_backlog_capacity` bounds it, and the next connect fails with `WouldBlock`.
+- **The reader is slow.** The send buffer holds 212,992 bytes, and Linux counts its own overhead in them: 278 writes of one byte fill it. A write that finds too little room is short. The next one waits until three quarters of the buffer are free.
+
 ## Deployment Shape
 
 Three builder settings describe the network rather than break it. They apply on every seed and draw no randomness:
@@ -131,7 +140,7 @@ Three builder settings describe the network rather than break it. They apply on 
 |----------------|---------|--------|
 | `.link_latency(LinkLatencyConfig)` | none | Per-distance one-way latency: `same_machine` 10 to 50 µs, `same_zone` 100 to 500 µs, `same_datacenter` 0.5 to 2 ms, `cross_datacenter` 20 to 80 ms. Each IP pair samples once at first contact. Needs a `.cluster()` topology. |
 | `.tcp_send_window_bytes(n)` | 64 KiB | The end-to-end byte window per direction. Credit returns only when the peer's application reads. A small window makes a slow reader back its writer up early. |
-| `.accept_backlog_capacity(n)` | 128 | Unaccepted connections per listener. A full backlog parks `connect()` until an `accept()` returns. |
+| `.accept_backlog_capacity(n)` | 128 | Unaccepted connections per listener. A full backlog parks `connect()` until an `accept()` returns. A full Unix listener fails the next `connect_unix()`. |
 
 A writer parks only when the window is full. It wakes once the free window is half of what is still outstanding, a third of the window when it filled, the mark Linux uses for a blocked writer. If every byte a reader frees woke the writer, a stream that stays full would move one or two bytes per write and spend a few simulation events on every byte (**silly-window syndrome**). Flow control is entropy-neutral: a `Pending` on a full window and the wake after a read draw nothing. Congestion control and retransmission are out of scope. The model is a reliable ordered byte stream with a bounded number of bytes outstanding.
 

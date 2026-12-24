@@ -1,6 +1,6 @@
 //! Tokio runner: executes each generic contract against `TokioProviders` on a
-//! real current-thread runtime. A sim runner that calls the *same* contract
-//! bodies against `SimProviders` is the planned follow-up.
+//! real current-thread runtime. `run_sim.rs` calls the *same* bodies of the
+//! network contracts against the simulation.
 
 use crate::contract_bundle::bundle_contract;
 use crate::contract_network::network_contract;
@@ -8,6 +8,8 @@ use crate::contract_random::random_contract;
 use crate::contract_storage::storage_contract;
 use crate::contract_task::task_contract;
 use crate::contract_time::time_contract;
+#[cfg(target_os = "linux")]
+use crate::contract_unix::unix_contract;
 use crate::fixtures::TokioFixtures;
 use moonpool_core::TokioProviders;
 
@@ -42,6 +44,14 @@ fn tokio_network_contract() {
         &TokioProviders::new(),
         &TokioFixtures::new(),
     ));
+}
+
+/// On Linux only: it is the system that the simulation copies, and others have
+/// their own errors and a shorter limit for a path.
+#[cfg(target_os = "linux")]
+#[test]
+fn tokio_unix_contract() {
+    rt().block_on(unix_contract(&TokioProviders::new(), &TokioFixtures::new()));
 }
 
 #[test]

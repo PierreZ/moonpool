@@ -1,15 +1,22 @@
 //! Thin locked facade over the scheduler-independent network engine.
 
-use std::{collections::BTreeMap, io, net::IpAddr, task::Waker, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    net::IpAddr,
+    task::{Poll, Waker},
+    time::Duration,
+};
 use tracing::instrument;
 
 use crate::{
     LocalityInfo, NetworkConfiguration, SimulationError, SimulationResult,
     network::sim::{
         AcceptWaiterId, CloseReason, ConnectWaiterId, ConnectionId, ListenerId, NetworkActions,
-        NetworkDelay, NetworkEvent, NetworkOperationId, PendingPublish,
+        NetworkDelay, NetworkEvent, NetworkOperationId, PendingPublish, UnixStreamId,
     },
     sim::{Event, ScheduleId, SimWorld, wakers::WakeBatch, world::SimInner},
+    storage::{StorageError, sim::FileId},
 };
 
 impl SimWorld {
@@ -571,13 +578,124 @@ impl SimWorld {
             .is_partitioned(from, to, inner.scheduler_now())
     }
 
+    /// Make the file of a Unix socket at `path` on the disk of `disk`, and
+    /// listen behind it for the process at `owner`.
+    pub(crate) fn bind_unix(&self, disk: IpAddr, path: &str, owner: IpAddr) -> io::Result<FileId> {
+        let mut inner = self.inner.write();
+        let socket = inner
+            .storage
+            .bind_socket(disk, path)
+            .map_err(|error| match error {
+                StorageError::AlreadyExists { path } => io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("cannot bind {path}: there is a file at this path"),
+                ),
+                error => error.into(),
+            })?;
+        inner.network.listen_unix(socket, owner);
+        Ok(socket)
+    }
+
+    /// Connect the process at `owner` to whoever listens at `path` on the disk
+    /// of `disk`.
+    pub(crate) fn connect_unix(
+        &self,
+        disk: IpAddr,
+        path: &str,
+        owner: IpAddr,
+    ) -> io::Result<UnixStreamId> {
+        let mut inner = self.inner.write();
+        let now = inner.scheduler_now();
+        let file = inner.storage.file_at(disk, path)?;
+        let (id, actions) = inner.network.connect_unix(file, owner, now)?;
+        inner.apply_network(actions);
+        Ok(id)
+    }
+
+    pub(crate) fn pair_unix(&self, owner: IpAddr) -> (UnixStreamId, UnixStreamId) {
+        self.inner.write().network.pair_unix(owner)
+    }
+
+    pub(crate) fn poll_accept_unix(
+        &self,
+        socket: FileId,
+        call: u64,
+        waker: &Waker,
+    ) -> Poll<io::Result<UnixStreamId>> {
+        self.inner
+            .write()
+            .network
+            .poll_accept_unix(socket, call, waker)
+    }
+
+    /// A pending accept of the listener behind `socket` ended or was dropped.
+    pub(crate) fn forget_unix_accept(&self, socket: FileId, call: u64) {
+        self.inner.write().network.forget_unix_accept(socket, call);
+    }
+
+    pub(crate) fn poll_read_unix(
+        &self,
+        id: UnixStreamId,
+        buf: &mut [u8],
+        context_waker: &Waker,
+    ) -> Poll<io::Result<usize>> {
+        let mut wakes = WakeBatch::default();
+        let result = self
+            .inner
+            .write()
+            .network
+            .poll_read_unix(id, buf, context_waker, &mut wakes);
+        self.release_wakes(wakes);
+        result
+    }
+
+    pub(crate) fn poll_write_unix(
+        &self,
+        id: UnixStreamId,
+        bytes: &[u8],
+        waker: &Waker,
+    ) -> Poll<io::Result<usize>> {
+        let mut inner = self.inner.write();
+        let now = inner.scheduler_now();
+        let mut actions = NetworkActions::default();
+        let result = inner
+            .network
+            .poll_write_unix(id, bytes, now, waker, &mut actions);
+        if let Poll::Ready(Ok(sent)) = &result {
+            // As over TCP, the bytes leave after the CPU time of their send.
+            inner.cpu_charge_sent(*sent);
+        }
+        inner.apply_network(actions);
+        result
+    }
+
+    /// Shut down the writes of one end of a Unix connection.
+    pub(crate) fn shut_down_unix(&self, id: UnixStreamId) {
+        let wakes = self.inner.write().network.shut_down_unix(id);
+        self.release_wakes(wakes);
+    }
+
+    /// Close the end that a dropped Unix stream held.
+    pub(crate) fn close_unix_stream(&self, id: UnixStreamId) {
+        let wakes = self.inner.write().network.close_unix_stream(id);
+        self.release_wakes(wakes);
+    }
+
+    /// Stop listening behind the file of a dropped Unix listener.
+    pub(crate) fn close_unix_listener(&self, socket: FileId) {
+        let wakes = self.inner.write().network.close_unix_listener(socket);
+        self.release_wakes(wakes);
+    }
+
     /// The process on `ip` died: each endpoint it owned closes, and its
     /// peers learn of it through the network, as `notice` says. Its
-    /// listeners are unbound.
+    /// listeners are unbound. Its Unix sockets close at once: their peers are
+    /// on the same host.
     pub fn kill_connections_for_ip(&self, ip: IpAddr, notice: super::DeathNotice) {
         self.network_transition_waking(|inner, now| {
             let (actions, mut wakes) = inner.network.kill_endpoints_for_ip(ip, notice, now);
             wakes.append(inner.network.unbind_listeners_for_ip(ip));
+            wakes.append(inner.network.close_unix_for_ip(ip));
             (actions, wakes)
         });
     }
