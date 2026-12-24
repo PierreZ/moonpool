@@ -122,6 +122,11 @@ pub struct FileCrashReport {
     /// [`CrashOutcome::KeptOld`]. Bytes that held nothing durable are left
     /// out: a torn tail, zeros with no key, and all past the durable end.
     pub rolled_back: Vec<Range<u64>>,
+    /// The sectors that resolved as [`CrashOutcome::KeptOld`], held something
+    /// durable, and lost more than [`rolled_back`](Self::rolled_back) can
+    /// tell: they hold no key, or the lost write changed zeros with no key
+    /// after its writeback failed.
+    pub rolled_back_whole: Vec<u64>,
     /// The file's unsynced length change was reverted, in whole or in part
     /// (an unsynced growth can come back at a length between the two).
     pub length_reverted: bool,

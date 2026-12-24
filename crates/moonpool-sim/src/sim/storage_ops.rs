@@ -655,7 +655,8 @@ impl SimWorld {
     ///
     /// The bytes change in the durable image (and in the visible one where
     /// no unsynced write covers them), each flipped by a nonzero XOR mask that
-    /// depends on its offset alone: no randomness is drawn. The durability
+    /// depends on its offset alone: no randomness is drawn. A byte that is
+    /// already flipped stays so until a write. The durability
     /// stamp is updated, so a later crash does not report the change as a
     /// lost synced write. This is the byte-granular way to damage one copy
     /// of one record on one replica, for a scenario whose outcome is known
