@@ -7283,6 +7283,89 @@ mod tests {
         assert!(shown(&sim).is_clean());
     }
 
+    /// Write records 1 and 2 of `s` in place on A with one write, as a
+    /// journal does: after a short one, again from the start of the sector
+    /// where the disk stopped. Then sync them. Gives back how many bytes the
+    /// program wrote more than one time.
+    fn write_in_blocks(sim: &mut SimWorld) -> usize {
+        sim.set_process_storage_config(
+            ip(A),
+            StorageConfiguration {
+                short_transfer_probability: 0.7,
+                ..StorageConfiguration::fast_local()
+            },
+        );
+        let provider = sim.storage_provider(ip(A));
+        let twice = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let result = std::sync::Arc::clone(&twice);
+        owned(sim, A, async move {
+            let options = OpenOptions::read_write().create(true);
+            let file = provider.open("d/two", options).await.expect("open");
+            moonpool_buggify::record!("s", 1, [("d/two", 0..700)]);
+            moonpool_buggify::record!("s", 2, [("d/two", 700..2048)]);
+            let mut at = 0;
+            while at < 2048 {
+                let bytes = vec![9; 2048 - at];
+                let stop = at + file.write_at(at as u64, &bytes).await.expect("write");
+                at = stop / 512 * 512;
+                result.fetch_add(stop - at, std::sync::atomic::Ordering::Relaxed);
+            }
+            file.sync_all().await.expect("sync");
+            provider.sync_dir("d").await.expect("sync dir");
+        });
+        twice.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The program finishes a short write from an earlier byte, so it writes
+    /// some bytes two times. Every record of the write is whole after it: a
+    /// crash tears none, and later damage on one costs that record. (Seed
+    /// 8861661472964538298 of the paros cell, level rot.)
+    #[test]
+    fn a_short_write_finished_from_an_earlier_byte_keeps_its_records() {
+        let (mut sim, _book) = world();
+        for machine in [A, B, C] {
+            write_record(&mut sim, machine, "d/f", Some(3), true);
+        }
+        let mut twice = 0;
+        for _ in 0..20 {
+            twice += write_in_blocks(&mut sim);
+            sim.simulate_crash_for_process(ip(A), true);
+            assert!(shown(&sim).is_clean());
+            for (at, id) in [(0, 1), (600, 1), (800, 2), (1100, 2), (2000, 2)] {
+                let hit = Hypothesis::damage("d/two", at..at + 1);
+                let view = sim.inner.read().storage.state.record_view(ip(A), &hit);
+                assert_eq!(view.damaged, BTreeSet::from([("s".into(), id)]), "{at}");
+                assert!(view.whole.is_empty(), "byte {at} has a record");
+            }
+        }
+        assert!(twice > 0, "some bytes were written two times");
+    }
+
+    /// A write that does not go on with the short one takes its place: of a
+    /// later boot, or one that ends somewhere else. The bytes hold the record
+    /// no more.
+    #[test]
+    fn another_write_over_a_short_one_takes_its_record_away() {
+        for (new_boot, len) in [(true, 512), (false, 300)] {
+            let (mut sim, _book, moved) = half_a_record();
+            if new_boot {
+                sim.simulate_exit_for_process(ip(A));
+            }
+            sim.set_process_storage_config(ip(A), StorageConfiguration::fast_local());
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let file = provider.open("d/f", options).await.expect("open");
+                file.write_at(0, &vec![4; len]).await.expect("write");
+            });
+            let inner = sim.inner.read();
+            let state = &inner.storage.state;
+            let image = &state.files[&state.path_to_file[&(ip(A), "d/f".to_string())]].image;
+            let left = image.keys().overlapping(0..len.min(moved) as u64).count();
+            assert_eq!(left, 0, "a new boot: {new_boot}");
+        }
+    }
+
     /// Once the end of a boot is decided, the disk makes no write of it
     /// short, and the half record it had counts at once.
     #[test]

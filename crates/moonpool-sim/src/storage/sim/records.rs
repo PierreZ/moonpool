@@ -2444,12 +2444,13 @@ impl StorageEngine {
     }
 
     /// The keys that a write of `len` bytes at `offset` to `file_id`, made
-    /// now by the task being polled, gives its bytes.
+    /// now by the task being polled, gives its bytes. It finishes a short
+    /// write that put the bytes `again` there before: they keep their keys.
     pub(super) fn write_keys(
         &mut self,
         file_id: FileId,
-        offset: u64,
-        len: usize,
+        (offset, len): (u64, usize),
+        again: Range<u64>,
     ) -> Vec<(Range<u64>, Key)> {
         let Some(file) = self.state.files.get(&file_id) else {
             return Vec::new();
@@ -2457,7 +2458,14 @@ impl StorageEngine {
         let end = offset.saturating_add(len as u64);
         let writer = crate::executor::current_owner();
         let records = &mut self.state.records;
-        let keys = records.keys_for_write(writer, &file.path, offset..end);
+        let mut keys = records.keys_for_write(writer, &file.path, offset..end);
+        let kept: Vec<(Range<u64>, Key)> = (file.image.keys().overlapping(again))
+            .flat_map(|(run, key)| gaps_in(&keys, run).map(move |part| (part, key)))
+            .collect();
+        if !kept.is_empty() {
+            keys.extend(kept);
+            keys.sort_by_key(|(run, _)| run.start);
+        }
         if !keys.is_empty() && writer.is_some_and(|writer| writer != file.owner_ip) {
             records.declarations.shared.get_or_insert_with(Version::new);
         }

@@ -52,6 +52,8 @@ pub(crate) struct FileState {
     /// The short writes whose rest no later write covered yet (see
     /// `half_written.rs`).
     pub(crate) short_writes: Vec<super::half_written::ShortWrite>,
+    /// The short writes that the running boot has not finished yet.
+    pub(super) unfinished: Vec<super::half_written::Unfinished>,
     /// The sectors where a crash left bytes that nobody wrote, not even as
     /// zeros, each with whether a write that is not durable yet covers it.
     pub(crate) garbage: BTreeMap<u64, bool>,
