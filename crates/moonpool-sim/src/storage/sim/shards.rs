@@ -3427,6 +3427,44 @@ mod tests {
         }
     }
 
+    /// Two records share a sector. A latent fault makes one byte of it read
+    /// wrong, so it damages the record that holds this byte and not the other
+    /// one. A write to the sector ends the fault. (Seed 3305625495427139026 of
+    /// `sim-shards`.)
+    #[test]
+    fn a_latent_fault_damages_the_one_record_that_reads_wrong() {
+        let mut struck = BTreeSet::new();
+        for value in 1..20 {
+            let (mut sim, book) = world();
+            declare_on_all(&book, "s", Keep::Majority, None);
+            for id in [1, 2] {
+                write_beside(&mut sim, A, id, (value, true));
+            }
+            let file_id = {
+                let mut world = sim.inner.write();
+                let file_id = world.storage.state.path_to_file[&(ip(A), "d/two".to_string())];
+                world.storage.plant_latent(file_id, 0);
+                file_id
+            };
+            let wrong: BTreeSet<u64> = {
+                let world = sim.inner.read();
+                let image = &world.storage.state.files[&file_id].image;
+                let mut bytes = [0; 400];
+                image.read(0, &mut bytes).expect("read");
+                (0..400)
+                    .filter(|at| bytes[*at] != value)
+                    .map(|at| at as u64 / 200 + 1)
+                    .collect()
+            };
+            assert_eq!(wrong.len(), 1, "one byte reads wrong");
+            assert_eq!(records_damaged_on_a(&sim), wrong, "value {value}");
+            struck.extend(wrong);
+            write_beside(&mut sim, A, 1, (value + 1, true));
+            assert_eq!(records_damaged_on_a(&sim), BTreeSet::new(), "whole");
+        }
+        assert_eq!(struck, BTreeSet::from([1, 2]), "both records get a turn");
+    }
+
     /// A crash keeps the length of an unsynced append, and garbage where the
     /// append was. Those bytes were never durable, so a shorter append over
     /// them leaves no damage behind.

@@ -1943,9 +1943,8 @@ impl StorageEngine {
     /// Plant a random latent fault on one sector.
     pub(super) fn plant_latent(&mut self, file_id: FileId, sector: u64) {
         if let Some(file) = self.state.files.get_mut(&file_id) {
-            file.image.corrupt(sector..sector + 1);
+            file.image.plant_latent(sector);
         }
-        self.mark_damaged(file_id, sector..sector + 1);
     }
 
     /// Mark sectors a random fault left holding the wrong bytes.
