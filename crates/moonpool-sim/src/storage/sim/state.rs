@@ -10,6 +10,7 @@ use std::{
 use moonpool_core::{IoConstraints, OpenOptions};
 
 use super::OperationId;
+use super::kept::Versioned;
 use super::records::directory_of;
 use crate::storage::{
     DiskCapacity, FaultFocus, FileCrashReport, FileImage, StorageConfiguration, StorageFaultRecord,
@@ -427,7 +428,13 @@ pub(crate) enum Unsaid {
     Record,
 }
 
+/// What the code of each machine claimed for its files, by normalized path.
+type Claims = BTreeMap<IpAddr, BTreeMap<String, BTreeSet<Arc<str>>>>;
+
 /// Mutable storage data owned by [`super::StorageEngine`].
+///
+/// The engine keeps its last read of each disk. A field that such a read takes
+/// has its version in `DiskVersion` (see `kept.rs`).
 #[derive(Debug)]
 pub(crate) struct StorageState {
     pub(crate) next_file_id: u64,
@@ -452,27 +459,27 @@ pub(crate) struct StorageState {
     /// place): the disk makes no write of theirs short, because the end was
     /// judged without it. The end of the boot removes the entry.
     pub(crate) draining: BTreeSet<IpAddr>,
-    pub(crate) files: BTreeMap<FileId, FileState>,
+    pub(crate) files: BTreeMap<FileId, Versioned<FileState>>,
     pub(crate) handles: BTreeMap<HandleId, HandleState>,
     /// The namespace as it is now, one per process: a name is a path *on a
     /// process's disk*, so two processes resolving the same relative path
     /// reach two files, as two machines would.
-    pub(crate) path_to_file: BTreeMap<Name, FileId>,
+    pub(crate) path_to_file: Versioned<BTreeMap<Name, FileId>>,
     /// The namespace as it would survive a crash: entries promoted here by a
     /// directory sync. A create, delete, or rename changes `path_to_file`
     /// immediately and reaches this map only when the directory holding it is
     /// synced — file data durability and directory-entry durability are two
     /// different things.
-    pub(crate) durable_paths: BTreeMap<Name, FileId>,
+    pub(crate) durable_paths: Versioned<BTreeMap<Name, FileId>>,
     /// Visible directories, excluding the implicit relative and absolute roots.
-    pub(crate) directories: BTreeSet<Name>,
+    pub(crate) directories: Versioned<BTreeSet<Name>>,
     /// Directory entries made durable by syncing their parent directory.
     pub(crate) durable_directories: BTreeSet<Name>,
-    pub(crate) pending_ops: BTreeMap<OperationId, PendingStorageOp>,
+    pub(crate) pending_ops: BTreeMap<OperationId, Versioned<PendingStorageOp>>,
     /// Namespace operations in flight (open, delete, rename,
     /// `create_dir_all`, `sync_dir`): they hold no handle, and they take
     /// effect when their completion runs.
-    pub(crate) namespace_ops: BTreeMap<OperationId, PendingNamespaceOp>,
+    pub(crate) namespace_ops: BTreeMap<OperationId, Versioned<PendingNamespaceOp>>,
     /// Per-process disk queue: the time the disk finishes the work already
     /// submitted to it. A new operation starts its service at this time or
     /// later, so parallel operations wait for each other, as on a real
@@ -501,13 +508,13 @@ pub(crate) struct StorageState {
     /// (`moonpool_buggify::record::claim`), by normalized path, each with
     /// every shard claimed on it: while the disk holds one, the machine
     /// holds those copies. A wipe forgets them.
-    pub(crate) claims: BTreeMap<IpAddr, BTreeMap<String, BTreeSet<Arc<str>>>>,
+    pub(crate) claims: Versioned<Claims>,
     /// The files that each machine's code claimed for a family of shards
     /// (`moonpool_buggify::record::claim_family`), by normalized path, each
     /// with every name prefix claimed on it: while the disk holds one, the
     /// machine holds a copy of every shard it is a member of whose name
     /// starts with one of them. A wipe forgets them.
-    pub(crate) families: BTreeMap<IpAddr, BTreeMap<String, BTreeSet<Arc<str>>>>,
+    pub(crate) families: Versioned<Claims>,
     /// The claims that [`keep_owners`](Self::keep_owners) added for a shard
     /// that ended: the machine, the file and the shard.
     pub(crate) kept_owners: BTreeSet<(Name, Arc<str>)>,
@@ -515,22 +522,24 @@ pub(crate) struct StorageState {
     /// (`moonpool_buggify::record::give_up`), normalized: no file there
     /// holds a copy, until the code declares or claims one there again. A
     /// crash keeps them, a wipe forgets them.
-    pub(crate) given_up: BTreeMap<IpAddr, BTreeSet<String>>,
+    pub(crate) given_up: Versioned<BTreeMap<IpAddr, BTreeSet<String>>>,
     /// The files beside a record that the device or the end of a boot cut
     /// ([`note_cut`](Self::note_cut)), each with the number of the next
     /// file then: a record made durable in a later file ends the cut
     /// ([`end_fenced_cuts`](Self::end_fenced_cuts)).
-    pub(crate) cut_files: BTreeMap<(IpAddr, Arc<str>), FileId>,
+    pub(crate) cut_files: Versioned<BTreeMap<(IpAddr, Arc<str>), FileId>>,
     /// The units of writes that are not durable and whole
     /// (`moonpool_buggify::record::unit`).
-    pub(crate) units: Vec<super::units::Unit>,
+    pub(crate) units: Vec<Versioned<super::units::Unit>>,
+    /// What the engine read off each disk (see `kept.rs`).
+    pub(crate) kept: super::kept::KeptReads,
     /// The files that the code reads together, with the owner of the disk
     /// (see `units.rs`).
-    pub(crate) linked: BTreeSet<(IpAddr, Vec<std::sync::Arc<str>>)>,
+    pub(crate) linked: Versioned<BTreeSet<(IpAddr, Vec<std::sync::Arc<str>>)>>,
     /// Names whose directory entry a crash lost: a machine that holds a
     /// copy shows it damaged until a file is there again, or until the code
     /// deleted the whole store ([`forget_deleted_store`](Self::forget_deleted_store)).
-    pub(crate) lost_entries: BTreeMap<Name, LostEntry>,
+    pub(crate) lost_entries: Versioned<BTreeMap<Name, LostEntry>>,
     /// Machines no storage fault may touch (see [`immune`](Self::immune)).
     pub(crate) immune: BTreeSet<IpAddr>,
     /// Every fault the disk has injected, oldest first, drained by the caller.
@@ -572,9 +581,9 @@ impl StorageState {
             draining: BTreeSet::new(),
             files: BTreeMap::new(),
             handles: BTreeMap::new(),
-            path_to_file: BTreeMap::new(),
-            durable_paths: BTreeMap::new(),
-            directories: BTreeSet::new(),
+            path_to_file: BTreeMap::new().into(),
+            durable_paths: BTreeMap::new().into(),
+            directories: BTreeSet::new().into(),
             durable_directories: BTreeSet::new(),
             pending_ops: BTreeMap::new(),
             namespace_ops: BTreeMap::new(),
@@ -587,14 +596,15 @@ impl StorageState {
             focus: BTreeMap::new(),
             shards: None,
             records: super::records::RecordBook::default(),
-            claims: BTreeMap::new(),
-            families: BTreeMap::new(),
+            claims: BTreeMap::new().into(),
+            families: BTreeMap::new().into(),
             kept_owners: BTreeSet::new(),
-            given_up: BTreeMap::new(),
-            cut_files: BTreeMap::new(),
+            given_up: BTreeMap::new().into(),
+            cut_files: BTreeMap::new().into(),
             units: Vec::new(),
-            linked: BTreeSet::new(),
-            lost_entries: BTreeMap::new(),
+            kept: super::kept::KeptReads::default(),
+            linked: BTreeSet::new().into(),
+            lost_entries: BTreeMap::new().into(),
             immune: BTreeSet::new(),
             fault_records: Vec::new(),
             crash_reports: Vec::new(),

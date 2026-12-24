@@ -19,11 +19,9 @@
 //! it makes to that view ([`Hypothesis`]), and lands only when the rule
 //! allows each copy it costs.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::ops::Range;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use super::engine::parent_directory;
@@ -34,67 +32,6 @@ use crate::runner::shard::CopyMarks;
 use crate::storage::faults::normalize_path;
 use crate::storage::image::FileImage;
 use crate::storage::keys::{Key, KeyMap, split_key};
-
-/// What the disks showed during one question to the rule.
-///
-/// Nothing changes a disk while the engine answers, but one answer reads the
-/// same disks many times: once for each shard a fault costs, and again for
-/// each part of a range ([`StorageState::allowed_sectors`]). This keeps what
-/// the first read gave. The book can change between two reads, since a read
-/// tells it which copies are empty, so a machine is read again when what the
-/// book says of it changed.
-#[derive(Default)]
-struct DiskReads(RefCell<BTreeMap<IpAddr, DiskRead>>);
-
-/// What one disk showed, and what the book said of its machine then.
-struct DiskRead {
-    book: BookFacts,
-    marks: Option<Rc<CopyMarks>>,
-    now: Option<Rc<(Hypothesis, RecordView)>>,
-}
-
-/// All that a read of a disk takes from the shard book, besides which shards
-/// repair damage: only a declaration changes that.
-#[derive(PartialEq, Eq)]
-struct BookFacts {
-    shards: Vec<String>,
-    guard: Option<String>,
-    crashing: bool,
-}
-
-impl DiskReads {
-    /// What `field` keeps for `ip`, from `read` when nothing is kept or the
-    /// book changed.
-    fn get<T>(
-        &self,
-        state: &StorageState,
-        ip: IpAddr,
-        field: impl Fn(&mut DiskRead) -> &mut Option<Rc<T>>,
-        read: impl FnOnce() -> T,
-    ) -> Rc<T> {
-        let book = state.book_facts(ip);
-        if let Some(kept) = self.0.borrow_mut().get_mut(&ip)
-            && kept.book == book
-            && let Some(value) = field(kept)
-        {
-            return Rc::clone(value);
-        }
-        let value = Rc::new(read());
-        let mut reads = self.0.borrow_mut();
-        let empty = |book| DiskRead {
-            book,
-            marks: None,
-            now: None,
-        };
-        if reads.get(&ip).is_none_or(|kept| kept.book != book) {
-            reads.insert(ip, empty(book));
-        }
-        if let Some(kept) = reads.get_mut(&ip) {
-            *field(kept) = Some(Rc::clone(&value));
-        }
-        value
-    }
-}
 
 impl StorageState {
     /// What `ip`'s disk shows now: the shards whose whole copy is damaged
@@ -453,8 +390,11 @@ impl StorageState {
         {
             file.given_up = false;
         }
-        if let Some(directories) = self.given_up.get_mut(&ip) {
-            directories.remove(directory_of(&normalize_path(path)));
+        let path = normalize_path(path);
+        if self.is_given_up(ip, &path)
+            && let Some(directories) = self.given_up.get_mut(&ip)
+        {
+            directories.remove(directory_of(&path));
         }
     }
 
@@ -573,7 +513,7 @@ impl StorageState {
                     !self.records.shards_alive_in(&file.image).is_empty()
                 };
                 !(claims.is_empty() && families.is_empty())
-                    || self.files.get(file_id).is_some_and(keyed)
+                    || self.files.get(file_id).is_some_and(|file| keyed(file))
             })
     }
 
@@ -591,7 +531,7 @@ impl StorageState {
     fn disk_after_crash(&self, ip: IpAddr, mut now: Hypothesis, names_kept: bool) -> Hypothesis {
         let size = crate::storage::SECTOR_SIZE as u64;
         let fresh_sectors = self.fresh_sectors(ip);
-        for ((owner, path), file_id) in &self.path_to_file {
+        for ((owner, path), file_id) in self.path_to_file.iter() {
             if *owner != ip {
                 continue;
             }
@@ -880,13 +820,8 @@ impl StorageState {
     }
 
     /// What `fault` costs on `ip`'s disk now, and what the disk shows now.
-    fn price(
-        &self,
-        reads: &DiskReads,
-        ip: IpAddr,
-        fault: &Hypothesis,
-    ) -> (RecordView, Rc<(Hypothesis, RecordView)>) {
-        let before = reads.get(
+    fn price(&self, ip: IpAddr, fault: &Hypothesis) -> (RecordView, Arc<(Hypothesis, RecordView)>) {
+        let before = self.kept.get(
             self,
             ip,
             |kept| &mut kept.now,
@@ -1017,18 +952,6 @@ impl StorageState {
     /// answer in the report: a judgement that decides a fault by itself
     /// counts; a check that only steers a draw does not.
     pub(crate) fn fault_allowed(&self, ip: IpAddr, fault: &Hypothesis, count: bool) -> bool {
-        self.fault_allowed_on(&DiskReads::default(), ip, fault, count)
-    }
-
-    /// [`fault_allowed`](Self::fault_allowed), on what `reads` already
-    /// holds of the disks.
-    fn fault_allowed_on(
-        &self,
-        reads: &DiskReads,
-        ip: IpAddr,
-        fault: &Hypothesis,
-        count: bool,
-    ) -> bool {
         if self.immune(ip) {
             return false;
         }
@@ -1036,7 +959,7 @@ impl StorageState {
         if machine.is_empty() || fault.is_empty() {
             return true;
         }
-        let (price, before) = self.price(reads, ip, fault);
+        let (price, before) = self.price(ip, fault);
         let (whole, records) = self.costs_on(ip, &price, &machine);
         let wholes = whole.iter().map(|shard| Fault::Damage(ip, shard.clone()));
         let records = records.into_iter().flat_map(|(shard, ids)| {
@@ -1051,7 +974,7 @@ impl StorageState {
             if let Fault::Damage(_, shard) | Fault::Record(_, shard, _) = &fault
                 && !read.contains(shard)
             {
-                self.refresh_from(reads, (Some(std::slice::from_ref(shard)), None));
+                self.refresh_from((Some(std::slice::from_ref(shard)), None));
                 read.insert(shard.clone());
             }
             if !self.fault_ok(&fault, count) {
@@ -1077,9 +1000,9 @@ impl StorageState {
             return true;
         }
         if count {
-            self.refresh_from(reads, (Some(&piled), None));
+            self.refresh_from((Some(&piled), None));
         } else if piled.iter().any(|shard| !book.knows_damaged(ip, shard)) {
-            self.refresh_from(reads, (Some(&piled), Some(ip)));
+            self.refresh_from((Some(&piled), Some(ip)));
         }
         piled.into_iter().all(|shard| {
             let fault = Fault::Damage(ip, shard);
@@ -1124,8 +1047,7 @@ impl StorageState {
             rekey: rekey.cloned(),
             ..Hypothesis::default()
         };
-        let reads = DiskReads::default();
-        if self.fault_allowed_on(&reads, owner, &fault(&sectors), false) {
+        if self.fault_allowed(owner, &fault(&sectors), false) {
             return sectors.into_iter().collect();
         }
         // The walk takes the sectors in order. When the rule allows a whole
@@ -1143,7 +1065,7 @@ impl StorageState {
         while let Some(run) = runs.pop() {
             let before = taken.len();
             taken.extend(&run);
-            if self.fault_allowed_on(&reads, owner, &fault(&taken), false) {
+            if self.fault_allowed(owner, &fault(&taken), false) {
                 continue;
             }
             taken.truncate(before);
@@ -1175,7 +1097,7 @@ impl StorageState {
         if self.strikes(ip, fault) && machine.iter().any(|shard| !self.repairs_of(shard)) {
             return true;
         }
-        let (price, _) = self.price(&DiskReads::default(), ip, fault);
+        let (price, _) = self.price(ip, fault);
         let (whole, _) = self.costs_on(ip, &price, &machine);
         whole.iter().any(|shard| !self.repairs_of(shard))
     }
@@ -1260,7 +1182,7 @@ impl StorageState {
     /// copy of it.
     pub(crate) fn family_files_of(&self, shard: &str) -> Vec<Name> {
         let mut found = Vec::new();
-        for (ip, files) in &self.families {
+        for (ip, files) in self.families.iter() {
             let mut claimed = files
                 .iter()
                 .filter(|(_, prefixes)| prefixes.iter().any(|prefix| shard.starts_with(&**prefix)))
@@ -1320,7 +1242,7 @@ impl StorageState {
     /// `shard`, which ended, pays for what the store of `name` lost: for the
     /// names of its family that a crash took, and for its damage.
     fn keep_owner(&mut self, name: &Name, shard: &std::sync::Arc<str>) {
-        for ((owner, _), entry) in &mut self.lost_entries {
+        for ((owner, _), entry) in self.lost_entries.iter_mut() {
             let of_family = |prefix: &std::sync::Arc<str>| shard.starts_with(&**prefix);
             if *owner == name.0 && entry.owners.is_empty() && entry.families.iter().any(of_family) {
                 entry.owners.insert(std::sync::Arc::clone(shard));
@@ -1437,7 +1359,7 @@ impl StorageState {
                 self.lost_entries.remove(&name);
             }
             // The same for the part of a lost directory with no owner.
-            for ((owner, _), entry) in &mut self.lost_entries {
+            for ((owner, _), entry) in self.lost_entries.iter_mut() {
                 if *owner == ip && entry.directory.is_some() {
                     entry.directory = Some(Unsaid::Nothing);
                 }
@@ -1473,7 +1395,7 @@ impl StorageState {
         if !(owners.is_empty() && families.is_empty()) {
             self.forget_empty_directories(ip);
         }
-        for ((owner, lost), entry) in &mut self.lost_entries {
+        for ((owner, lost), entry) in self.lost_entries.iter_mut() {
             let beside = *owner == ip && directory_of(lost) == directory_of(path);
             if beside && entry.directory.is_none() {
                 entry
@@ -1567,28 +1489,18 @@ impl StorageState {
     /// Read every copy of the shards `names` (every shard for `None`) off
     /// the disks into the engine.
     pub(crate) fn refresh_shards(&self, names: Option<&[String]>) {
-        if let Some(book) = &self.shards {
-            book.refresh((names, None), &|ip| self.copy_marks(ip));
-        }
+        self.refresh_from((names, None));
     }
 
-    /// Read the copies of `names` (every shard for `None`) into the engine,
-    /// on every machine or on `only`, from what `reads` holds of the disks.
-    fn refresh_from(&self, reads: &DiskReads, (names, only): (Option<&[String]>, Option<IpAddr>)) {
+    /// [`refresh_shards`](Self::refresh_shards), on every machine or on
+    /// `only`.
+    fn refresh_from(&self, (names, only): (Option<&[String]>, Option<IpAddr>)) {
         if let Some(book) = &self.shards {
             book.refresh((names, only), &|ip| {
-                let marks = reads.get(self, ip, |kept| &mut kept.marks, || self.copy_marks(ip));
+                let read = || self.copy_marks(ip);
+                let marks = self.kept.get(self, ip, |disk| &mut disk.marks, read);
                 CopyMarks::clone(&marks)
             });
-        }
-    }
-
-    /// What a read of `ip`'s disk takes from the shard book.
-    fn book_facts(&self, ip: IpAddr) -> BookFacts {
-        BookFacts {
-            shards: self.machine_shards(ip),
-            guard: self.shards.as_ref().and_then(|book| book.guard_of(ip)),
-            crashing: self.shards.as_ref().is_some_and(|book| book.crashing(ip)),
         }
     }
 
@@ -1962,9 +1874,11 @@ mod tests {
     use moonpool_buggify::shard::{Declaration, Keep, Replica, replicas};
     use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 
+    use std::sync::Arc;
+
+    use super::Hypothesis;
     use super::Keys;
     use super::parent_directory;
-    use super::{DiskReads, Hypothesis};
     use crate::engine::{Fault, Refusal};
     use crate::runner::shard::{GroupConfig, GroupFaults, ShardBook};
     use crate::storage::{SECTOR_SIZE, StorageFaultKind, sim::FileId};
@@ -5178,7 +5092,7 @@ mod tests {
         let state = &world.storage.state;
         let size = SECTOR_SIZE as u64;
         let (mut damaged, mut beside) = (BTreeSet::new(), BTreeSet::new());
-        for ((machine, path), file_id) in &state.path_to_file {
+        for ((machine, path), file_id) in state.path_to_file.iter() {
             let file = &state.files[file_id];
             let store = file.given_up || state.is_all_in_store(*machine, path, *file_id, Keys::Now);
             for sector in 0..file.image.size().div_ceil(size) {
@@ -8547,30 +8461,27 @@ mod tests {
     }
 
     #[test]
-    fn a_disk_is_read_again_only_when_the_book_changed() {
+    fn a_disk_is_read_again_only_when_it_or_the_book_changed() {
         let (mut sim, book) = world();
         write_unsynced(&mut sim, A, "data");
-        let reads = DiskReads::default();
-        let shards = |machine| {
+        write_unsynced(&mut sim, B, "data");
+        let read = |sim: &SimWorld, machine| {
             let inner = sim.inner.read();
             let state = &inner.storage.state;
-            let mut read = false;
-            let marks = reads.get(
-                state,
-                ip(machine),
-                |kept| &mut kept.marks,
-                || {
-                    read = true;
-                    state.copy_marks(ip(machine))
-                },
-            );
-            (read, marks.dirty.clone())
+            let marks = || state.copy_marks(ip(machine));
+            (state.kept).get(state, ip(machine), |disk| &mut disk.marks, marks)
         };
         let one = BTreeSet::from(["s".to_string()]);
-        assert_eq!(shards(A), (true, one.clone()), "the first read");
-        assert_eq!(shards(A), (false, one), "kept: nothing changed");
-        assert_eq!(shards(B), (true, BTreeSet::new()), "another disk");
+        let first = [A, B].map(|machine| read(&sim, machine));
+        assert_eq!(first[0].dirty, one, "the first read");
+        assert!(Arc::ptr_eq(&first[0], &read(&sim, A)), "nothing changed");
+        sync(&mut sim, A, "data");
+        let synced = read(&sim, A);
+        assert_eq!(synced.dirty, BTreeSet::new(), "A's disk changed");
+        assert!(Arc::ptr_eq(&first[1], &read(&sim, B)), "B's disk did not");
+        write_unsynced(&mut sim, A, "data");
         // A second shard on the same disk: what was read no longer holds.
+        assert_eq!(read(&sim, A).dirty, one, "a new write");
         book.declare(
             Some(ip(A)),
             Duration::ZERO,
@@ -8584,7 +8495,109 @@ mod tests {
             },
         );
         let both = BTreeSet::from(["s".to_string(), "t".to_string()]);
-        assert_eq!(shards(A), (true, both), "the book changed");
+        assert_eq!(read(&sim, A).dirty, both, "the book changed");
+    }
+
+    /// A batch is torn, and damage is beside it. The store reads on while
+    /// the code still writes the batch. Once the code closes a file of it,
+    /// the batch stays torn, and no byte of the disk changed.
+    #[test]
+    fn a_disk_is_read_again_when_the_code_leaves_a_torn_batch() {
+        let mut sim = pairs();
+        let open = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (files, provider) = (Arc::clone(&open), sim.storage_provider(ip(A)));
+        owned(&mut sim, A, async move {
+            for (path, bytes) in BATCH {
+                let options = OpenOptions::read_write();
+                let file = provider.open(path, options).await.expect("open");
+                file.write_at(bytes.start, &[0; 1024]).await.expect("grow");
+                file.sync_all().await.expect("sync");
+                files.lock().expect("one thread").push(file);
+            }
+            moonpool_buggify::record::unit(|| BATCH);
+            let data = files.lock().expect("one thread").remove(0);
+            data.write_at(1024, &[7; 512]).await.expect("half of it");
+            data.sync_all().await.expect("sync");
+            files.lock().expect("one thread").push(data);
+        });
+        sim.corrupt_process_file_bytes(ip(A), "d/hint", 512..513)
+            .expect("a file of A");
+        let damaged = |sim: &SimWorld| kept_marks(sim).damaged.contains("s");
+        assert!(!damaged(&sim), "the code still writes the batch");
+        open.lock().expect("one thread").clear();
+        assert!(damaged(&sim), "the batch stays torn");
+    }
+
+    /// The marks of A's disk, as the engine keeps them.
+    fn kept_marks(sim: &SimWorld) -> crate::runner::shard::CopyMarks {
+        let inner = sim.inner.read();
+        let state = &inner.storage.state;
+        let marks = || state.copy_marks(ip(A));
+        (state.kept)
+            .get(state, ip(A), |disk| &mut disk.marks, marks)
+            .as_ref()
+            .clone()
+    }
+
+    /// A task of B writes half of a record on the disk of A, and A's copy
+    /// shows damage. The end of B's boot abandons the record, so the damage
+    /// is on bytes of no record, though nothing of A changed.
+    #[test]
+    fn a_disk_is_read_again_when_the_task_of_another_machine_ends() {
+        let (mut sim, _) = world();
+        write_unsynced(&mut sim, A, "data");
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, B, async move {
+            let file = provider.open("data", OpenOptions::read_write()).await;
+            let file = file.expect("open");
+            moonpool_buggify::record!("s", 1, [("data", 0..1024)]);
+            file.write_at(0, &[7; 512]).await.expect("half of it");
+            file.sync_all().await.expect("sync");
+            std::mem::forget(file);
+        });
+        sim.corrupt_process_file_bytes(ip(A), "data", 0..1)
+            .expect("a file of A");
+        let before = kept_marks(&sim);
+        assert!(!before.damaged.contains("s"), "one record is damaged");
+        sim.simulate_exit_for_process(ip(B));
+        let after = kept_marks(&sim);
+        assert!(after.damaged.contains("s"), "bytes of no record");
+    }
+
+    /// What a disk shows can change with no file, name or record that does:
+    /// the engine reads the disk again also then.
+    #[test]
+    fn a_disk_is_read_again_when_only_its_machine_changed() {
+        type Change = fn(&mut crate::storage::sim::StorageEngine);
+        let changes: [(&str, bool, Change); 5] = [
+            ("the disk fails", false, |storage| {
+                drop(storage.fail_disk(ip(A)));
+            }),
+            ("a claim", false, |storage| {
+                storage.claim_file(ip(A), "s", "data");
+            }),
+            ("a claim of a family", false, |storage| {
+                storage.claim_family(ip(A), "s", "data");
+            }),
+            ("a kill is decided", true, |storage| {
+                storage.decide_kill(ip(A));
+            }),
+            ("a drain is decided", true, |storage| {
+                storage.decide_drain(ip(A));
+            }),
+        ];
+        for (name, half_written, change) in changes {
+            let sim = if half_written {
+                half_a_record().0
+            } else {
+                let (mut sim, _) = world();
+                write_unsynced(&mut sim, A, "data");
+                sim
+            };
+            let before = kept_marks(&sim);
+            change(&mut sim.inner.write().storage);
+            assert_ne!(kept_marks(&sim), before, "{name}");
+        }
     }
 
     #[test]

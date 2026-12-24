@@ -29,6 +29,7 @@ use std::net::IpAddr;
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::kept::Versioned;
 use super::records::{directory_of, subtract};
 use super::state::{FileId, HandleId, PendingOpType, StorageState};
 use crate::storage::faults::normalize_path;
@@ -108,6 +109,11 @@ impl Unit {
         }
     }
 
+    /// Whether the unit is on the disk of `ip`.
+    pub(super) fn is_of(&self, ip: IpAddr) -> bool {
+        self.owner == ip
+    }
+
     fn leave(&mut self, next: FileId) {
         if !self.left {
             self.left = true;
@@ -158,7 +164,10 @@ impl StorageState {
             })
             .collect();
         let files: Vec<Arc<str>> = parts.iter().map(|part| Arc::clone(&part.path)).collect();
-        self.linked.insert((owner, files));
+        let link = (owner, files);
+        if !self.linked.contains(&link) {
+            self.linked.insert(link);
+        }
         let mut units = std::mem::take(&mut self.units);
         units.retain(|unit| {
             let over = unit.owner == owner
@@ -169,13 +178,14 @@ impl StorageState {
                 });
             !over
         });
-        units.push(Unit {
+        let next = FileId(self.next_file_id);
+        units.push(Versioned::from(Unit {
             owner,
             parts,
             grows,
-            next: FileId(self.next_file_id),
+            next,
             left: false,
-        });
+        }));
         self.units = units;
     }
 
@@ -302,15 +312,22 @@ impl StorageState {
                     }))
         });
         self.units = units;
-        let mut linked = std::mem::take(&mut self.linked);
-        linked.retain(|(ip, files)| {
-            *ip != owner
-                || files.iter().any(|path| {
-                    let name = (owner, path.to_string());
-                    self.path_to_file.contains_key(&name) || self.durable_paths.contains_key(&name)
-                })
-        });
-        self.linked = linked;
+        let gone: Vec<_> = self
+            .linked
+            .iter()
+            .filter(|(ip, files)| {
+                *ip == owner
+                    && !files.iter().any(|path| {
+                        let name = (owner, path.to_string());
+                        self.path_to_file.contains_key(&name)
+                            || self.durable_paths.contains_key(&name)
+                    })
+            })
+            .cloned()
+            .collect();
+        for link in &gone {
+            self.linked.remove(link);
+        }
     }
 
     /// The disk of `ip` is empty: nothing is left of its units.

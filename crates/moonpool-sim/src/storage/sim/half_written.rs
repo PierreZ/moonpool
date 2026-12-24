@@ -229,7 +229,9 @@ impl StorageState {
     pub(super) fn note_garbage(&mut self, file_id: FileId, durable: u64, report: &FileCrashReport) {
         use crate::storage::faults::CrashOutcome::{KeptNew, KeptOld};
         let end = durable.div_ceil(crate::storage::SECTOR_SIZE as u64);
-        if let Some(file) = self.files.get_mut(&file_id) {
+        if let Some(FileState { image, garbage, .. }) =
+            self.files.get_mut(&file_id).map(|file| &mut **file)
+        {
             let lost = report
                 .resolutions
                 .iter()
@@ -239,8 +241,8 @@ impl StorageState {
                     _ => true,
                 })
                 .map(|resolution| resolution.sector);
-            for sector in lost.filter(|sector| !file.image.reads_zeros(*sector)) {
-                file.garbage.insert(sector, false);
+            for sector in lost.filter(|sector| !image.reads_zeros(*sector)) {
+                garbage.insert(sector, false);
             }
         }
     }
@@ -253,7 +255,7 @@ impl StorageState {
             short_writes,
             garbage,
             ..
-        }) = self.files.get_mut(&file_id)
+        }) = self.files.get_mut(&file_id).map(|file| &mut **file)
         {
             let end = image.size().div_ceil(crate::storage::SECTOR_SIZE as u64);
             garbage.retain(|sector, rewritten| {

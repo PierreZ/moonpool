@@ -10,6 +10,7 @@
 
 use std::{net::IpAddr, time::Duration};
 
+use super::kept::Versioned;
 use super::{
     OperationId, StorageEvent,
     engine::{StorageActions, StorageCompletion, StorageEngine, service_time},
@@ -63,12 +64,12 @@ impl StorageEngine {
             matches!(op, NamespaceOp::SyncDir { .. }).then(|| self.state.names_of(owner_ip));
         self.state.namespace_ops.insert(
             operation_id,
-            PendingNamespaceOp {
+            Versioned::from(PendingNamespaceOp {
                 owner_ip,
                 op,
                 synced,
                 wait: if parked { Wait::Parked } else { Wait::Awaited },
-            },
+            }),
         );
         if parked {
             if failed {
@@ -94,7 +95,10 @@ impl StorageEngine {
     /// and writes, not the metadata operations that cause them.
     fn take_namespace(&mut self, operation_id: OperationId) -> Option<PendingNamespaceOp> {
         self.leave_queue(operation_id);
-        self.state.namespace_ops.remove(&operation_id)
+        self.state
+            .namespace_ops
+            .remove(&operation_id)
+            .map(Versioned::into_inner)
     }
 
     /// Whether `operation_id` is a namespace operation still in flight.

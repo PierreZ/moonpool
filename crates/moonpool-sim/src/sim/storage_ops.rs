@@ -9,13 +9,16 @@ use tracing::instrument;
 
 use crate::storage::{
     StorageConfiguration, StorageError,
-    sim::{HandleId, NamespaceOp, OperationId, StorageActions, StorageCompletion, StorageEvent},
+    sim::{
+        HandleId, NamespaceOp, OperationId, StorageActions, StorageCompletion, StorageEngine,
+        StorageEvent,
+    },
 };
 
 use super::{
     events::Event,
     wakers::WakeBatch,
-    world::{SimInner, SimWorld},
+    world::{SimInner, SimWorld, WorldLock},
 };
 
 /// Applies storage effects to the global scheduler and fault journal while the
@@ -57,6 +60,35 @@ pub(crate) fn apply_storage_actions(inner: &mut SimInner, actions: StorageAction
     wakes
 }
 
+/// Whether the unit tests check what the engine keeps of each disk around
+/// this event: around two in a row of 64, because each test has a time
+/// limit.
+fn checks_kept_reads(inner: &SimInner) -> bool {
+    inner.events_processed % 64 < 2
+}
+
+/// `change` of the storage. In the unit tests, what the engine keeps of each
+/// disk is checked before and after it when `checks`.
+fn checked<R>(inner: &mut SimInner, checks: bool, change: impl FnOnce(&mut SimInner) -> R) -> R {
+    let check = |inner: &SimInner| {
+        if cfg!(test) && checks {
+            inner.storage.check_kept_reads();
+        }
+    };
+    check(inner);
+    let result = change(inner);
+    check(inner);
+    result
+}
+
+impl WorldLock<SimInner> {
+    /// One change of what a disk shows that has no effect outside the
+    /// storage.
+    pub(crate) fn change_storage<R>(&self, change: impl FnOnce(&mut StorageEngine) -> R) -> R {
+        checked(&mut self.write(), true, |inner| change(&mut inner.storage))
+    }
+}
+
 /// Handles one exact storage completion without invoking a waker under lock.
 pub(crate) fn handle_storage_event(
     inner: &mut SimInner,
@@ -65,7 +97,8 @@ pub(crate) fn handle_storage_event(
 ) {
     let now = inner.now();
     inner.storage.set_clock(now);
-    let actions = inner.storage.handle_event(event);
+    let checks = checks_kept_reads(inner);
+    let actions = checked(inner, checks, |inner| inner.storage.handle_event(event));
     wakes.append(apply_storage_actions(inner, actions));
 }
 
@@ -81,7 +114,8 @@ impl SimWorld {
             let mut inner = self.inner.write();
             let now = inner.now();
             inner.storage.set_clock(now);
-            let (result, actions) = transition(&mut inner);
+            let checks = checks_kept_reads(&inner);
+            let (result, actions) = checked(&mut inner, checks, transition);
             (result, apply_storage_actions(&mut inner, actions))
         };
         self.release_wakes(wakes);
@@ -216,7 +250,8 @@ impl SimWorld {
     }
 
     pub(crate) fn drop_file_cache(&self, handle_id: HandleId) -> Result<(), StorageError> {
-        self.inner.write().storage.drop_cache(handle_id)
+        self.inner
+            .change_storage(|storage| storage.drop_cache(handle_id))
     }
 
     pub(crate) fn schedule_allocate(
@@ -283,7 +318,8 @@ impl SimWorld {
         if let Some(book) = &book {
             book.set_world(self.downgrade());
         }
-        self.inner.write().storage.set_shard_book(book);
+        self.inner
+            .change_storage(|storage| storage.set_shard_book(book));
     }
 
     /// Whether the fault engine allows the boot of `ip` to end with no
@@ -337,7 +373,8 @@ impl SimWorld {
         };
         declare();
         if any_kept || !before.is_empty() {
-            self.inner.write().storage.keep_owners(shard, &before);
+            self.inner
+                .change_storage(|storage| storage.keep_owners(shard, &before));
         }
     }
 
@@ -430,17 +467,18 @@ impl SimWorld {
     /// The kill of `ip` is decided, and lands a scheduler tick later: what
     /// the process still does to its disk in that tick never reaches it.
     pub(crate) fn decide_kill(&self, ip: IpAddr) {
-        self.inner.write().storage.decide_kill(ip);
+        self.inner.change_storage(|storage| storage.decide_kill(ip));
     }
 
     /// The boot of `ip` will end with its page cache, and runs until then.
     pub(crate) fn decide_drain(&self, ip: IpAddr) {
-        self.inner.write().storage.decide_drain(ip);
+        self.inner
+            .change_storage(|storage| storage.decide_drain(ip));
     }
 
     /// A new boot of `ip` starts.
     pub(crate) fn boot_starts(&self, ip: IpAddr) {
-        self.inner.write().storage.boot_starts(ip);
+        self.inner.change_storage(|storage| storage.boot_starts(ip));
     }
 
     /// Record `fault` in the fault engine with no judgement: a fault the
@@ -806,7 +844,8 @@ impl SimWorld {
         path: &str,
         target: crate::storage::EioTarget,
     ) -> Result<(), StorageError> {
-        self.inner.write().storage.clear_file_eio(path, target)
+        self.inner
+            .change_storage(|storage| storage.clear_file_eio(path, target))
     }
 
     /// Mutate a *durable* sector of `path` out of band, bypassing the crash
