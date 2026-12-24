@@ -40,6 +40,18 @@ pub(crate) struct ShortWrite {
     pub(super) left: bool,
 }
 
+/// A short write whose program still has to write the rest. It may start
+/// again before the place where the disk stopped (a journal writes whole
+/// blocks), and it writes the same bytes there: they still hold the records
+/// that the first write put there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unfinished {
+    /// The bytes that the disk moved.
+    moved: Range<u64>,
+    /// Where the write was to end.
+    end: u64,
+}
+
 impl ShortWrite {
     /// The bytes that make a record of `image` half written: the rest of the
     /// write, where it carries the key of a location that the write reached.
@@ -161,6 +173,49 @@ impl StorageState {
         found
     }
 
+    /// The program writes `asked` in `file_id`, and the disk moves `len` bytes
+    /// of it. Gives back the ones that an earlier short write put there, when
+    /// this write goes on with it: it starts where the disk moved bytes, or
+    /// just after, and ends at the same place. Any other write over its bytes
+    /// ends that short write.
+    pub(super) fn go_on_with(
+        &mut self,
+        file_id: FileId,
+        asked: &Range<u64>,
+        len: usize,
+    ) -> Range<u64> {
+        let mut again = asked.start..asked.start;
+        let stop = asked.start.saturating_add(len as u64);
+        let Some(file) = self.files.get(&file_id) else {
+            return again;
+        };
+        if file.unfinished.is_empty() && stop == asked.end {
+            return again;
+        }
+        let mut unfinished = file.unfinished.clone();
+        let mut moved = asked.start..stop;
+        unfinished.retain(|short| {
+            if short.end == asked.end
+                && (short.moved.start..=short.moved.end).contains(&asked.start)
+            {
+                again.end = short.moved.end.min(stop);
+                moved.end = short.moved.end.max(stop);
+                return false;
+            }
+            short.end <= asked.start || asked.end <= short.moved.start
+        });
+        if stop < asked.end {
+            unfinished.push(Unfinished {
+                moved,
+                end: asked.end,
+            });
+        }
+        if let Some(file) = self.files.get_mut(&file_id) {
+            file.unfinished = unfinished;
+        }
+        again
+    }
+
     /// A write of `len` bytes landed at `offset` of `file_id`, and the disk
     /// did not move the bytes `rest` of it.
     pub(super) fn note_landed(
@@ -196,6 +251,7 @@ impl StorageState {
         self.draining.remove(&ip);
         self.leave_units_of(ip);
         for file in self.files.values_mut().filter(|file| file.owner_ip == ip) {
+            file.unfinished.clear();
             for short in &mut file.short_writes {
                 short.left = true;
             }

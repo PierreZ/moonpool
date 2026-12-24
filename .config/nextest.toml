@@ -20,8 +20,9 @@ filter = 'package(moonpool-sim) and binary(fault_engine)'
 slow-timeout = { period = "10s", terminate-after = 6 }
 
 # The order test of the fault engine runs every order of three events and
-# 2,000 random orders of sixty, each against a model: about 11 s in the debug
-# profile locally. A wider budget for that binary, still far short of a hang.
+# 2,000 random orders of sixty (in four tests), each against a model: about 5 s
+# per test in the debug profile locally. A wider budget for that binary, still
+# far short of a hang.
 [[profile.default.overrides]]
 filter = 'package(moonpool-sim) and binary(fault_engine_orders)'
 slow-timeout = { period = "10s", terminate-after = 6 }

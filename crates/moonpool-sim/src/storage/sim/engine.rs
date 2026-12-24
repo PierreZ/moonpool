@@ -366,6 +366,7 @@ impl StorageEngine {
                     owner_ip,
                     writeback: WritebackErrors::default(),
                     short_writes: Vec::new(),
+                    unfinished: Vec::new(),
                     garbage: BTreeMap::new(),
                     given_up: false,
                     struck: BTreeSet::new(),
@@ -1157,6 +1158,7 @@ impl StorageEngine {
         let immune = self.file_immune(file_id);
         let parks = self.parks_mutation(owner_ip);
         let mut rest = Vec::new();
+        let asked = offset..offset.saturating_add(data.len() as u64);
         if !parks {
             // A boot whose end is decided writes whole: the end was judged
             // without the record that a short write would leave half written.
@@ -1177,7 +1179,8 @@ impl StorageEngine {
             }
         }
         let len = data.len();
-        let keys = self.write_keys(file_id, offset, len);
+        let again = self.state.go_on_with(file_id, &asked, len);
+        let keys = self.write_keys(file_id, (offset, len), again);
         let pending = PendingStorageOp {
             handle_id,
             file_id,
