@@ -174,7 +174,9 @@ fn run(name: &'static str, disk: Disk, writer: Writer, seeds: usize) -> Run {
 
 fn main() -> ExitCode {
     campaign::main([
-        run("faulty", Disk::Faulty, Writer::Random, 50),
+        // A refused merge copy comes about 10 times in 50 seeds, but in a few of
+        // them only: a run of 50 can miss it.
+        run("faulty", Disk::Faulty, Writer::Random, 100),
         // More seeds: a seed is cheap, and the path this disk is for (a failed
         // writeback, then a restart that keeps the page cache, then a power
         // loss) needs three rare things in one seed.
@@ -183,7 +185,7 @@ fn main() -> ExitCode {
             .must_reach([STRANDED_KEPT]),
         // Damage aimed by the journal's own declarations: the keys are true.
         run("keyed", Disk::Keyed, Writer::Random, 200).must_reach(KEYED_MUST_REACH),
-        run("chain-faulty", Disk::Faulty, Writer::Chain, 50),
+        run("chain-faulty", Disk::Faulty, Writer::Chain, 100),
         run("chain-honest", Disk::Honest, Writer::Chain, 200).must_reach(FULL_DISK_MUST_REACH),
     ])
 }
