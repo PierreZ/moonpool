@@ -163,7 +163,7 @@ The safe answer is the one PostgreSQL chose: treat a sync error as data loss and
 
 At every sync, each committed sector is stamped with a CRC of the bytes the caller was told are durable. That is FoundationDB's `AsyncFileWriteChecker`. After a crash, a stamped sector that no longer matches is a **simulator bug**, and the run fails with an assertion.
 
-Unless the barrier-violation family is armed. With `barrier_violation_probability > 0`, a sync occasionally **lies** about a sector, and the oracle flips to must-detect mode: the loss is recorded as an expected `StorageFaultKind::LostSyncedWrite`. This family is how a consumer proves that cluster-level recovery heals a single lying disk, the fsyncgate class of bug. `SimWorld::corrupt_durable_out_of_band(path, sector)` plants a deliberate violation to test the oracle itself.
+Unless the barrier-violation family is armed. With `barrier_violation_probability > 0`, a sync occasionally **lies** about a sector, and the oracle flips to must-detect mode: the loss is recorded as an expected `StorageFaultKind::LostSyncedWrite`. The loss shows at a crash, or earlier: when a failed writeback stranded the sector and the program drops the cache (`drop_cache`), the old bytes read at once. This family is how a consumer proves that cluster-level recovery heals a single lying disk, the fsyncgate class of bug. `SimWorld::corrupt_durable_out_of_band(path, sector)` plants a deliberate violation to test the oracle itself.
 
 The stamp covers the synced prefix of a file's last partial sector. Growing the file makes the rest of the sector addressable and unsynced, and leaves the stamped prefix alone. A shrink inside a sector narrows the stamp to the bytes that survived.
 

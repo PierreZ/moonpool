@@ -1978,6 +1978,41 @@ fn a_commit_declares_its_batch_as_one_unit_on_the_bytes_it_writes() {
     });
 }
 
+/// An open that writes the hints of the last batch back says the batch again,
+/// with the entries as bytes that it keeps: it read them whole, also when a
+/// crash tore their padding. The simulator then takes a tear of these hints
+/// for the one fault that the next open repairs.
+#[test]
+fn an_open_declares_the_entries_it_keeps_beside_the_hints_it_writes_back() {
+    runtime().block_on(async {
+        let mut sim = sim(64);
+        let journal = create(&mut sim).await;
+        let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+        let units = Units::default();
+        moonpool_buggify::record::set_sink(Box::new(UnitsSaid(units.clone())));
+        let journal = put(&mut sim, journal, &[(2, 1, 100), (3, 1, 5000)]).await;
+        moonpool_buggify::record::clear_sink();
+        let batch = units.take().pop().expect("a batch");
+        drop(journal);
+        moonpool_buggify::record::set_sink(Box::new(UnitsSaid(units.clone())));
+        let opened = reopen(&mut sim).await.map(|_| ());
+        moonpool_buggify::record::clear_sink();
+        opened.expect("reopen");
+        let again = units.take();
+        let [again] = &again[..] else {
+            panic!("the last batch is said once: {again:?}");
+        };
+        for part in &batch {
+            let kept = part.path.ends_with(".data");
+            let part = moonpool_buggify::record::Location {
+                kept,
+                ..part.clone()
+            };
+            assert!(again.contains(&part), "{part:?} in {again:?}");
+        }
+    });
+}
+
 type Said = (String, std::ops::Range<u64>);
 
 /// Keeps each growth that the code declared: the zeros, and the bytes that

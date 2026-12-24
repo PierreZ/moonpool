@@ -1780,12 +1780,13 @@ impl super::state::StorageState {
         let ends = fault.ends_boot();
         let repairs = |shard: &String| self.repairs_of(shard);
         // A store that repairs pays for wrong bytes with no record anyway.
-        let (exposed, linked) =
+        let (exposed, beside_torn, linked) =
             if self.linked.is_empty() || self.machine_shards(ip).iter().all(repairs) {
-                (BTreeMap::new(), Vec::new())
+                (BTreeMap::new(), BTreeMap::new(), Vec::new())
             } else {
                 (
                     self.exposed_by_units(ip, ends, fault.crash),
+                    self.exposed_by_units(ip, false, false),
                     self.linked_files(ip),
                 )
             };
@@ -1804,6 +1805,7 @@ impl super::state::StorageState {
                 left,
                 cut,
                 exposed,
+                beside_torn,
                 linked,
                 ..fault.clone()
             };
@@ -1903,10 +1905,18 @@ pub(crate) struct Hypothesis {
     ///
     /// [`StorageState::exposed_by_units`]: super::state::StorageState::exposed_by_units
     pub(crate) exposed: BTreeMap<Arc<str>, Vec<Range<u64>>>,
+    /// Those of [`Self::exposed`] beside a part that is torn already, in a
+    /// unit that the code left. There, a write that this crash tears is damage
+    /// too: a later boot wrote the other part again. A length change is not:
+    /// a crash takes it back or keeps it, and tears no byte.
+    pub(crate) beside_torn: BTreeMap<Arc<str>, Vec<Range<u64>>>,
     /// The wrong bytes that the fault itself writes, by normalized path. Not
     /// what a crash tears, and not a write that a failed writeback stranded:
     /// both only take a write back.
     pub(crate) strikes: Vec<(String, Range<u64>)>,
+    /// The writes that a crash or a dropped cache tears, by normalized path.
+    /// [`Self::damage`] also holds the whole file of a length change.
+    pub(crate) tears: Vec<(String, Range<u64>)>,
     /// The files that the code reads together
     /// ([`StorageState::linked_files`] fills it in).
     ///
@@ -2007,7 +2017,10 @@ impl Hypothesis {
             return Some(true);
         }
         self.bare_damage_in(path, image, runs).then(|| {
+            let mut beside_torn = self.beside_torn.get(path).into_iter().flatten();
             self.cut.contains(path)
+                || beside_torn
+                    .any(|within| self.strikes_bare(&self.tears, path, image, runs, within))
                 || self.exposed.get(path).into_iter().flatten().any(|within| {
                     self.bare_mark_in(path, image, runs, within)
                         || self.strikes_bare(&self.strikes, path, image, runs, within)

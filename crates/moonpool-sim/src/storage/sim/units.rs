@@ -126,7 +126,10 @@ impl StorageState {
     /// The code of `owner` writes `locations` next, as one unit, and reads
     /// their files together from now on ([`Self::linked_files`]). A unit
     /// still being written on the same bytes is over, and so is one in the
-    /// same files that never put a byte there (the code cut it away).
+    /// same files that never put a byte there (the code cut it away). A part
+    /// that the code keeps ([`moonpool_buggify::record::Location::kept`]) is
+    /// whole, in the earlier units on it too: the code read it. Their other
+    /// parts stay as they are until a write lands there.
     pub(crate) fn declare_unit(
         &mut self,
         owner: IpAddr,
@@ -155,14 +158,26 @@ impl StorageState {
         locations: impl Iterator<Item = &'a moonpool_buggify::record::Location>,
         grows: bool,
     ) {
-        let parts: Vec<Part> = locations
-            .filter(|at| !at.bytes.is_empty())
-            .map(|at| Part {
+        let mut kept = Vec::new();
+        let mut parts = Vec::new();
+        for at in locations.filter(|at| !at.bytes.is_empty()) {
+            let part = Part {
                 path: normalize_path(&at.path).into(),
                 bytes: at.bytes.clone(),
-                missing: vec![at.bytes.clone()],
-            })
-            .collect();
+                missing: if at.kept {
+                    Vec::new()
+                } else {
+                    vec![at.bytes.clone()]
+                },
+            };
+            if at.kept {
+                kept.push(part.clone());
+            }
+            parts.push(part);
+        }
+        for part in &kept {
+            self.keep_part(owner, part);
+        }
         let files: Vec<Arc<str>> = parts.iter().map(|part| Arc::clone(&part.path)).collect();
         let link = (owner, files);
         if !self.linked.contains(&link) {
@@ -189,6 +204,21 @@ impl StorageState {
         self.units = units;
     }
 
+    /// The code of `owner` read `kept` whole and writes no more of it: what
+    /// an earlier unit misses there is no tear, and what a crash left in its
+    /// whole sectors is no garbage.
+    fn keep_part(&mut self, owner: IpAddr, kept: &Part) {
+        let name = (owner, kept.path.to_string());
+        let Some(file_id) = self.path_to_file.get(&name).copied() else {
+            return;
+        };
+        self.unit_bytes_landed(file_id, &kept.bytes);
+        if let Some(file) = self.files.get_mut(&file_id) {
+            let sectors = kept.bytes.start.div_ceil(SECTOR)..kept.bytes.end / SECTOR;
+            file.garbage.retain(|sector, _| !sectors.contains(sector));
+        }
+    }
+
     /// Whether something of `unit` is on the disk or on its way there.
     fn holds_any(&self, unit: &Unit) -> bool {
         unit.parts.iter().any(|part| {
@@ -196,7 +226,8 @@ impl StorageState {
         })
     }
 
-    /// A write put `moved` in the file `file_id`.
+    /// A write put `moved` in the file `file_id`, or the code read these bytes
+    /// whole and keeps them.
     pub(super) fn unit_bytes_landed(&mut self, file_id: FileId, moved: &Range<u64>) {
         self.on_parts_in(file_id, |unit, at| {
             let part = &mut unit.parts[at];
