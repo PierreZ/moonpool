@@ -77,9 +77,11 @@
 //!   check judges the engine there.
 //! - **A wipe takes no copy that a new rule asks for**, when the rule comes
 //!   before the wipe lands.
-//! - **It heals.** Once the faults have stopped for a while, no move is
-//!   open, every node that a shard names is a member and reads every record
-//!   at the last version on a new turn, and the engine counts no copy lost.
+//! - **It heals.** The faults run in one window or in two, and after each one
+//!   the engine checks that every shard is within its rule again. Once the
+//!   last window has ended for a while, no move is open, every node that a
+//!   shard names is a member and reads every record at the last version on a
+//!   new turn, and the engine counts no copy lost.
 //!
 //! The engine admits a disk error at the price of a crash and keeps that
 //! room until the machine restarts, so two nodes that live on after one hold
@@ -96,7 +98,7 @@ use moonpool_sim::shard::Keep;
 use moonpool_sim::{
     FaultContext, FaultInjector, OpenOptions, Process, RandomProvider, RebootKind, SimContext,
     SimStorageProvider, SimulationResult, StorageFile, StorageProvider, TimeProvider, Workload,
-    assert_always, assert_reachable, assert_sometimes, record, shard,
+    assert_always, assert_reachable, assert_sometimes, chaos_ended_at, record, shard,
 };
 
 use crate::support::unless_shutdown;
@@ -115,16 +117,22 @@ const SLOTS: [[usize; 2]; 4] = [[512, 1536], [512, 1536], [200, 1536], [200, 700
 /// The bytes of a label.
 const LABEL: usize = 512;
 
-/// How long the faults run: the builder's `chaos_duration`.
+/// How long the faults run in one window: the builder's `chaos_duration`.
 pub const CHAOS: Duration = Duration::from_secs(30);
 
 /// How long before the end the nodes must have read every record again: a few
 /// turns.
 const LAST_LOOK: Duration = Duration::from_secs(3);
 
-/// The quiet tail after the faults. It outlasts the longest recovery delay
-/// of a reboot (10 s), with room to write a copy again and to end a move.
-const TAIL: Duration = Duration::from_secs(20);
+/// The quiet gap between two windows of faults. It outlasts the longest
+/// recovery delay of a reboot (10 s), with room to write a copy again and to
+/// end a move.
+pub const GAP: Duration = Duration::from_secs(20);
+
+/// The quiet tail after the last window. Without the [`LAST_LOOK`] it is still
+/// longer than a [`GAP`]: a quiet time of that length says that no window
+/// follows.
+const TAIL: Duration = Duration::from_secs(24);
 
 /// The state key of what the nodes share.
 const CLUSTER: &str = "shards_cluster";
@@ -1375,15 +1383,16 @@ impl Workload for ShardWorkload {
         let cluster = Cluster::shared(ctx);
         let count = cluster.names().len();
         let random = ctx.random();
-        let mut elapsed = Duration::ZERO;
-        while elapsed < CHAOS + TAIL.saturating_sub(LAST_LOOK) {
+        loop {
             let pause = Duration::from_millis(random.random_range(20..300));
             let _ = ctx.time().sleep(pause).await;
-            elapsed += pause;
             let shard = random.random_range(0..count);
-            if elapsed >= CHAOS {
-                // The quiet tail: a move that is open ends, and no new one
-                // starts.
+            if let Some(ended) = chaos_ended_at() {
+                if ctx.time().now().saturating_sub(ended) + LAST_LOOK >= TAIL {
+                    break;
+                }
+                // The faults are quiet: a move that is open ends, and no new
+                // one starts.
                 cluster.with(shard, ShardState::end_move);
                 continue;
             }

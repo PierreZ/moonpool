@@ -1967,8 +1967,8 @@ impl Workload for JournalWorkload {
 
     /// The copy flip on every seed, not on the activation coin: it fires
     /// only on a merge that copies a live entry, at the site's rate, and a
-    /// run of 50 seeds must reach a refused copy. On the coin, the hash
-    /// chain on a faulty disk reached it 1 to 13 times per run and missed
+    /// run of 100 seeds must reach a refused copy. On the coin, the hash
+    /// chain on a faulty disk reached it 1 to 13 times in 50 seeds and missed
     /// it on some runs (CI, base seed 1797124739443568942).
     async fn setup(&mut self, _ctx: &SimContext) -> SimulationResult<()> {
         moonpool_sim::set_activation(moonpool_journal::COPY_FLIP, true);

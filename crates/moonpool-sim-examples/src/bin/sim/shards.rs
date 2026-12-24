@@ -6,8 +6,8 @@
 //! some of them repair no damage, and a node goes on or crashes itself after a
 //! disk error. Rot aimed by the records, crashes
 //! and wipes, storage faults, power loss, slow or frozen nodes and clocks
-//! that disagree run for 30 seconds. A red seed is a fault of the fault
-//! engine or of the simulated disk.
+//! that disagree run for 30 seconds, in some seeds twice with a quiet gap
+//! between. A red seed is a fault of the fault engine or of the simulated disk.
 
 use std::process::ExitCode;
 
@@ -16,7 +16,7 @@ use moonpool_sim::{
     Attrition, AttritionScope, Chaos, ChaosMode, GrayFailure, GroupFaults, Outage, Pause,
     SimulationBuilder, StorageFault, StorageFaultMask,
 };
-use moonpool_sim_examples::shards::{CHAOS, NODES, ShardNode, ShardStrike, ShardWorkload};
+use moonpool_sim_examples::shards::{CHAOS, GAP, NODES, ShardNode, ShardStrike, ShardWorkload};
 
 /// What the run must reach.
 const MUST_REACH: [&str; 21] = [
@@ -88,6 +88,7 @@ fn simulation(seeds: usize) -> SimulationBuilder {
         )
         .fault_factory(|| Box::new(ShardStrike))
         .chaos_duration(CHAOS)
+        .chaos_rounds(1..=2, GAP..=GAP)
         .set_iterations(seeds)
 }
 
