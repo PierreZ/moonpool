@@ -11,10 +11,9 @@
 //! unreadable sector, a synced write that a lying sync lost) marks it whole,
 //! and any write to the sector ends that mark: which of its bytes are wrong is
 //! not known, and a mark that outlives the damage would be one no store can
-//! repair. A latent fault is a third kind: a read shows one wrong byte, which
-//! follows from the bytes of the sector, so the image finds it when it asks
-//! ([`DamageMarks::latent_in`]), and any write to the sector ends the fault. A
-//! sector can have several marks.
+//! repair. A latent fault is a third kind: one byte of the sector reads wrong,
+//! the mark is on that byte, and any write to the sector ends the fault with
+//! its mark. A sector can have several marks.
 //!
 //! A mark says that the store may act as if the bytes are wrong, not that a
 //! read shows it: a misdirected read marks bytes that are right, and a mark
@@ -119,8 +118,9 @@ impl Spans {
 pub(super) struct DamageMarks {
     /// The sectors marked whole.
     whole: SectorBitSet,
-    /// The sectors with a latent fault: one byte of each reads wrong.
-    latent: SectorBitSet,
+    /// By sector with a latent fault, the file offset of the one byte that
+    /// reads wrong.
+    latent: BTreeMap<u64, u64>,
     /// The bytes marked one by one.
     spans: Spans,
     /// Among [`spans`](Self::spans), the bytes that a fault flipped in place
@@ -133,7 +133,7 @@ impl DamageMarks {
     pub(super) fn new() -> Self {
         Self {
             whole: SectorBitSet::new(0),
-            latent: SectorBitSet::new(0),
+            latent: BTreeMap::new(),
             spans: Spans::default(),
             flipped: Spans::default(),
         }
@@ -143,14 +143,14 @@ impl DamageMarks {
     pub(super) fn resize(&mut self, len: u64) {
         let sectors = len.div_ceil(SECTOR);
         self.whole.resize(as_index(sectors));
-        self.latent.resize(as_index(sectors));
+        self.latent.retain(|_, at| *at < len);
         self.spans.resize(len, sectors);
         self.flipped.resize(len, sectors);
     }
 
     pub(super) fn is_marked(&self, sector: u64) -> bool {
         let index = as_index(sector);
-        self.whole.is_set(index) || self.latent.is_set(index) || self.has_spans(sector)
+        self.whole.is_set(index) || self.latent.contains_key(&sector) || self.has_spans(sector)
     }
 
     /// Whether `sector` has wrong bytes that are known one by one.
@@ -165,49 +165,42 @@ impl DamageMarks {
 
     /// Whether any sector is marked.
     pub(super) fn any(&self) -> bool {
-        let all = 0..self.whole.len() as u64;
-        !self.spans.0.is_empty() || self.whole.any_in(all.clone()) || self.latent.any_in(all)
+        !self.spans.0.is_empty()
+            || !self.latent.is_empty()
+            || self.whole.any_in(0..self.whole.len() as u64)
     }
 
     /// The marked sectors, in ascending order.
     pub(super) fn sectors(&self) -> Vec<u64> {
         let mut sectors: Vec<u64> = self.whole.iter_ones().collect();
-        sectors.extend(self.latent.iter_ones());
+        sectors.extend(self.latent.keys());
         sectors.extend(self.spans.0.keys());
         sectors.sort_unstable();
         sectors.dedup();
         sectors
     }
 
-    /// The marked bytes from `at` on: with a latent fault, all of its sector.
+    /// The marked bytes from `at` on.
     pub(super) fn past(&self, at: u64) -> Vec<Range<u64>> {
         self.whole
             .iter_ones()
-            .chain(self.latent.iter_ones())
             .map(|sector| sector * SECTOR..(sector + 1) * SECTOR)
+            .chain(self.latent.values().map(|at| *at..at + 1))
             .chain(self.spans.0.values().flatten().cloned())
             .map(|bytes| bytes.start.max(at)..bytes.end)
             .filter(|bytes| !bytes.is_empty())
             .collect()
     }
 
-    /// The sectors with a byte of `bytes` that have a latent fault.
-    pub(super) fn latent_in(&self, bytes: &Range<u64>) -> impl Iterator<Item = u64> + '_ {
-        let sectors = if bytes.is_empty() {
-            0..0
-        } else {
-            bytes.start / SECTOR..bytes.end.div_ceil(SECTOR)
-        };
-        sectors.filter(|sector| self.latent.is_set(as_index(*sector)))
-    }
-
-    /// Whether a marked byte is in `bytes`, but for the byte of a latent fault
-    /// ([`latent_in`](Self::latent_in)).
+    /// Whether a marked byte is in `bytes`.
     pub(super) fn overlaps(&self, bytes: &Range<u64>) -> bool {
         !bytes.is_empty()
             && (self
                 .whole
                 .any_in(bytes.start / SECTOR..bytes.end.div_ceil(SECTOR))
+                || (self.latent)
+                    .range(bytes.start / SECTOR..bytes.end.div_ceil(SECTOR))
+                    .any(|(_, at)| bytes.contains(at))
                 || self.spans.overlaps(bytes))
     }
 
@@ -220,9 +213,11 @@ impl DamageMarks {
         self.whole.set(as_index(sector));
     }
 
-    /// `sector` has a latent fault.
-    pub(super) fn mark_latent(&mut self, sector: u64) {
-        self.latent.set(as_index(sector));
+    /// `sector` has a latent fault, on the byte at `at` of the file.
+    pub(super) fn mark_latent(&mut self, sector: u64, at: u64) {
+        if as_index(sector) < self.whole.len() {
+            self.latent.insert(sector, at);
+        }
     }
 
     /// Mark `bytes`, all inside `sector`. Nothing between them and another
@@ -257,7 +252,7 @@ impl DamageMarks {
 
     pub(super) fn clear(&mut self, sector: u64) {
         self.whole.clear(as_index(sector));
-        self.latent.clear(as_index(sector));
+        self.latent.remove(&sector);
         self.spans.0.remove(&sector);
         self.flipped.0.remove(&sector);
     }
@@ -267,7 +262,7 @@ impl DamageMarks {
     pub(super) fn written(&mut self, sector: u64, bytes: &Range<u64>) -> bool {
         let marked = self.is_marked(sector);
         self.whole.clear(as_index(sector));
-        self.latent.clear(as_index(sector));
+        self.latent.remove(&sector);
         self.spans.remove(sector, bytes);
         self.flipped.remove(sector, bytes);
         marked
@@ -302,8 +297,8 @@ impl DamageMarks {
         if from.whole.is_set(as_index(sector)) {
             self.whole.set(as_index(sector));
         }
-        if from.latent.is_set(as_index(sector)) {
-            self.latent.set(as_index(sector));
+        if let Some(at) = from.latent.get(&sector) {
+            self.mark_latent(sector, *at);
         }
         if as_index(sector) < self.whole.len() {
             self.spans.copy_sector(&from.spans, sector);
@@ -315,7 +310,7 @@ impl DamageMarks {
     pub(super) fn same_on(&self, other: &Self, sector: u64) -> bool {
         let index = as_index(sector);
         self.whole.is_set(index) == other.whole.is_set(index)
-            && self.latent.is_set(index) == other.latent.is_set(index)
+            && self.latent.get(&sector) == other.latent.get(&sector)
             && self.spans.0.get(&sector) == other.spans.0.get(&sector)
     }
 }

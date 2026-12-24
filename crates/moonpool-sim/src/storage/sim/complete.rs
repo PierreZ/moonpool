@@ -997,6 +997,14 @@ impl StorageEngine {
         } else {
             Vec::new()
         };
+        let whole: BTreeSet<u64> = if revert {
+            let dirty = file.image.dirty_sectors().into_iter();
+            dirty
+                .filter(|sector| file.image.loses_the_whole(*sector, true))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         let sectors = file.image.fail_writeback(revert, &weigh);
         if revert {
             // The bytes are gone from the cache: the disk shows the copy
@@ -1006,8 +1014,8 @@ impl StorageEngine {
             // would outlive a crash that keeps these bytes, and no store
             // writes again what it reads right.
             for sector in &sectors {
-                if !file.image.is_dirty(*sector) {
-                    file.image.mark_rolled_back_whole(*sector);
+                if whole.contains(sector) && !file.image.is_dirty(*sector) {
+                    file.image.mark_damaged(*sector..*sector + 1);
                 }
             }
             // A write beside the bytes that the cache dropped ends the mark of
