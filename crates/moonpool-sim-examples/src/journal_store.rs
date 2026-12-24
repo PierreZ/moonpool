@@ -452,6 +452,31 @@ impl Store {
         each!(self, j => j.pairs())
     }
 
+    /// Whether the journal needs a merge.
+    pub(crate) fn needs_merge(&self) -> bool {
+        each!(self, j => j.needs_merge())
+    }
+
+    /// The bytes that the batches take, and those of them that are live.
+    pub(crate) fn sizes(&self) -> (u64, u64) {
+        each!(self, j => (j.written_bytes(), j.live_bytes()))
+    }
+
+    /// The bytes that the live writes take, from where each one lies.
+    pub(crate) fn live_regions(&self) -> u64 {
+        fn len(region: &moonpool_journal::Region) -> u64 {
+            region.bytes.end - region.bytes.start
+        }
+        each!(self, j => j
+            .keys()
+            .filter_map(|(key, _)| j.layout(key))
+            .map(|at| {
+                // An entry is padded to 8 bytes.
+                len(&at.record) + at.key.as_ref().map_or(0, len) + len(&at.entry).next_multiple_of(8)
+            })
+            .sum())
+    }
+
     /// The live positions and their states, in order.
     pub(crate) fn positions(&self) -> Vec<(u64, State)> {
         each!(self, j => j.keys().map(|(k, s)| (k.position(), s)).collect())

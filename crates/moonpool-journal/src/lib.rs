@@ -139,7 +139,10 @@
 //!   pairs into the active pair, as one batch, then deletes each pair that
 //!   holds nothing live, once the metainfo that lets it go is durable:
 //!   bitcask's merge. Each call goes on from a cursor in the oldest pair's
-//!   hint file, so it costs the records it passes, not the keydir. A
+//!   hint file, so it costs the records it passes, not the keydir.
+//!   [`Journal::needs_merge`] says when it is worth its writes, and the
+//!   active pair is then closed first when at least half of the bytes are in
+//!   it. A
 //!   damaged entry is reported ([`Merge::damaged`]) and keeps its pair. A
 //!   copy keeps its original payload CRC, and the commit refuses bytes that
 //!   changed in memory since the merge read them
@@ -333,7 +336,7 @@ pub use batch::Batch;
 pub use error::{CommitError, Durable, OpenError, ReadError};
 pub use format::{BLOCK, ID_SIZE, INLINE_KEY, Id, MAX_BATCH_RECORDS, META_MAX, RECORD_SIZE};
 pub use journal::{
-    COPY_FLIP, Entry, Journal, JournalConfig, JournalId, Layout, Merge, Recovery, Region, Scrub,
-    ScrubError, State, destroy,
+    COPY_FLIP, Entry, Journal, JournalConfig, JournalId, Layout, MERGE_BATCH, MERGE_DEAD_PERCENT,
+    Merge, Recovery, Region, SMALL_PAIRS, Scrub, ScrubError, State, destroy,
 };
 pub use key::{Key, MAX_KEY};

@@ -112,14 +112,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use moonpool_journal::{
-    BLOCK, CommitError, Durable, ID_SIZE, Id, JournalConfig, JournalId, OpenError, RECORD_SIZE,
-    Recovery,
+    BLOCK, CommitError, Durable, ID_SIZE, Id, JournalConfig, JournalId, MERGE_BATCH, OpenError,
+    RECORD_SIZE, Recovery,
 };
 use moonpool_journal::{Merge, ReadError, Scrub, ScrubError, State};
 use moonpool_sim::{
     FaultContext, FaultFocus, FaultInjector, Process, RandomProvider, RebootKind, RecordCopy,
     RecordDamage, SimContext, SimulationResult, StorageFault, StorageFaultMask, StorageProvider,
-    TimeProvider, Workload, assert_always, assert_reachable, assert_sometimes,
+    TimeProvider, Workload, assert_always, assert_reachable, assert_sometimes, assert_unreachable,
 };
 
 use crate::journal_edges::Edges;
@@ -1517,7 +1517,13 @@ async fn maintain(
     let mut damaged = if ctx.random().random_bool(0.5) {
         let merge = merge(ctx, journal, ledger, (disk, budget)).await?;
         full = merge.is_none();
-        merge.unwrap_or_default().damaged
+        let mut damaged = merge.unwrap_or_default().damaged;
+        if !full && journal.needs_merge() && ctx.random().random_bool(0.5) {
+            let due = merge_while_due(ctx, journal, ledger, (disk, budget)).await?;
+            full = due.is_none();
+            damaged.extend(due.unwrap_or_default());
+        }
+        damaged
     } else {
         match journal.scrub(budget).await {
             Ok(scrub) => {
@@ -1538,6 +1544,13 @@ async fn maintain(
         }
     };
     check_files(ctx, journal).await?;
+    let (written, live) = journal.sizes();
+    let regions = journal.live_regions();
+    assert_always!(
+        live == regions && live <= written,
+        "the live bytes of a journal are those of its live writes, inside its batches",
+        { "written" => written, "live" => live, "regions" => regions }
+    );
     damaged.extend(check_live(journal, ledger, disk).await?);
     damaged.sort_unstable_by_key(|(position, _)| *position);
     damaged.dedup();
@@ -1644,6 +1657,51 @@ async fn merge(
         assert_reachable!("a merge walked the keydir for a pair its hints did not cover");
     }
     Ok(Some(merge))
+}
+
+/// Merge while the journal says that it needs a merge. Return the damaged
+/// entries found, or `None`: the disk had no room.
+///
+/// The budget is one that ends the need, so the merges that are enough follow
+/// from the size of the journal: each one copies [`MERGE_BATCH`] bytes or
+/// frees a pair, and
+/// the pairs before the active one and then the active one are inputs. A
+/// journal that stays due after them would make a store merge for ever.
+async fn merge_while_due(
+    ctx: &SimContext,
+    journal: &mut Store,
+    ledger: &Ledger,
+    (disk, budget): (Disk, u64),
+) -> Result<Option<Vec<(u64, Id)>>, Ended> {
+    let budget = budget.max(MERGE_BATCH);
+    let (written, _) = journal.sizes();
+    let inputs = written / MERGE_BATCH + u64::try_from(journal.pairs().len()).unwrap_or(u64::MAX);
+    let enough = 2 * inputs + 4;
+    let mut merges = 0;
+    // One call in ten does nothing: it refuses a copy that changed in memory.
+    for _ in 0..10 * enough {
+        if merges == enough {
+            break;
+        }
+        let Some(merge) = merge(ctx, journal, ledger, (disk, budget)).await? else {
+            return Ok(None);
+        };
+        if merge.copied > 0 || merge.pairs_removed > 0 {
+            merges += 1;
+        }
+        if !merge.damaged.is_empty() {
+            return Ok(Some(merge.damaged));
+        }
+        if !journal.needs_merge() {
+            assert_reachable!("merges ended the need for a merge");
+            return Ok(Some(Vec::new()));
+        }
+    }
+    assert_unreachable!(
+        "a journal with no damaged live entry needs no merge after enough of them",
+        { "enough" => enough, "budget" => budget, "pairs" => format!("{:?}", journal.pairs()), "sizes" => format!("{:?}", journal.sizes()) }
+    );
+    Ok(Some(Vec::new()))
 }
 
 /// A merge with no limit on its budget, that met no damaged entry, copied

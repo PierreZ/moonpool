@@ -120,8 +120,9 @@ fn simulation(disk: Disk, writer: Writer, seeds: usize) -> SimulationBuilder {
 }
 
 /// What every run must reach.
-const MUST_REACH: [&str; 4] = [
+const MUST_REACH: [&str; 5] = [
     "a merge deleted a pair",
+    "merges ended the need for a merge",
     "a scrub finished a pass",
     "a merge refused a copy that changed in memory",
     "a commit found the disk full",
