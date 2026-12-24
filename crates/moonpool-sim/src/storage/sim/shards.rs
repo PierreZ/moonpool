@@ -5320,6 +5320,88 @@ mod tests {
         }
     }
 
+    /// Three machines, each with one record on two files of its store, `d/x`
+    /// and `d/y`. The declaration names the shard "s", or no shard at all in
+    /// a store that "s" claims, as the header of a journal does.
+    fn a_record_on_two_files(repairs: bool, claimed: bool) -> (SimWorld, ShardBook) {
+        let (mut sim, book) = world();
+        declare_on_all(&book, "s", Keep::Majority, Some(repairs));
+        for machine in [A, B, C] {
+            let provider = sim.storage_provider(ip(machine));
+            owned(&mut sim, machine, async move {
+                provider.create_dir_all("d").await.expect("mkdir");
+                if claimed {
+                    moonpool_buggify::record::claim("s", "d/x");
+                }
+                let shard = if claimed { "" } else { "s" };
+                moonpool_buggify::record!(shard, 1, [("d/x", 0..512), ("d/y", 0..512)]);
+                for path in ["d/x", "d/y"] {
+                    let options = OpenOptions::create_write();
+                    let file = provider.open(path, options).await.expect("open");
+                    file.write_at(0, &[7; 8192]).await.expect("write");
+                    file.sync_all().await.expect("sync");
+                }
+                provider.sync_dir("d").await.expect("sync dir");
+                provider.sync_dir(".").await.expect("sync dir");
+            });
+        }
+        (sim, book)
+    }
+
+    /// A record with two locations, and a read of one of them from the wrong
+    /// place. A store that repairs nothing goes on with the other location,
+    /// and the disk is right: when the store reads the location right, rot on
+    /// the other one costs one location, not the copy. A store that repairs
+    /// damage may still hold the record lost in memory. (Seed
+    /// 1034817748166208814 of `sim-shards`.)
+    #[test]
+    fn a_right_read_ends_a_wrong_one_where_nothing_repairs() {
+        for (repairs, claimed) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("repairs {repairs}, claimed {claimed}");
+            let (mut sim, book) = a_record_on_two_files(repairs, claimed);
+            read_on_a(&mut sim, "d/x", 0..512, true);
+            sim.corrupt_process_file_bytes(ip(A), "d/y", 0..512)
+                .expect("rot");
+            sim.refresh_shard_copies(None);
+            let a = BTreeSet::from([ip(A)]);
+            assert_eq!(book.lost("s"), a, "{case}: both are bad");
+            read_on_a(&mut sim, "d/x", 0..256, false);
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), a, "{case}: one half is right");
+            read_on_a(&mut sim, "d/x", 0..512, false);
+            sim.refresh_shard_copies(None);
+            let lost = if repairs { a } else { BTreeSet::new() };
+            assert_eq!(book.lost("s"), lost, "{case}: read right");
+        }
+    }
+
+    /// A store that repairs nothing read both locations of a record wrong, so
+    /// it refused its copy for good. A right read of one of them afterwards
+    /// does not bring the copy back, and neither does the next boot.
+    #[test]
+    fn a_right_read_does_not_bring_a_refused_copy_back() {
+        for claimed in [false, true] {
+            for right in ["d/x", "d/y"] {
+                let case = format!("claimed {claimed}, {right} read right");
+                let (mut sim, book) = a_record_on_two_files(false, claimed);
+                sim.refresh_shard_copies(None);
+                let a = BTreeSet::from([ip(A)]);
+                read_on_a(&mut sim, "d/x", 0..512, true);
+                sim.refresh_shard_copies(None);
+                assert_eq!(book.lost("s"), BTreeSet::new(), "{case}: one is left");
+                read_on_a(&mut sim, "d/y", 0..512, true);
+                sim.refresh_shard_copies(None);
+                assert_eq!(book.lost("s"), a, "{case}: none is left");
+                read_on_a(&mut sim, right, 0..512, false);
+                sim.refresh_shard_copies(None);
+                assert_eq!(book.lost("s"), a, "{case}: refused");
+                sim.simulate_exit_for_process(ip(A));
+                sim.refresh_shard_copies(None);
+                assert_eq!(book.lost("s"), a, "{case}: the next boot");
+            }
+        }
+    }
+
     /// A record in a new file, in a directory that no crash keeps yet, is
     /// still a record: a store that repairs nothing refuses it for good.
     #[test]

@@ -1,7 +1,8 @@
 //! The damage marks of one image of a file: the bytes a random fault left
 //! wrong, until the store writes them again, or the bytes a boot read wrong
 //! from a disk that is right, until that boot ends or reads them right (a
-//! record waits for a write or the end of the boot).
+//! record that the store may hold lost in memory waits for a write or the end
+//! of the boot).
 //!
 //! A fault that names the bytes it broke (a write the disk lost or put
 //! elsewhere, a torn sector, a sector that a crash or a failed writeback
@@ -147,6 +148,11 @@ impl DamageMarks {
     /// Whether `sector` has wrong bytes that are known one by one.
     pub(super) fn has_spans(&self, sector: u64) -> bool {
         self.spans.0.contains_key(&sector)
+    }
+
+    /// The bytes of `bytes`, all inside `sector`, that are marked one by one.
+    pub(super) fn spans_in(&self, sector: u64, bytes: &Range<u64>) -> Vec<Range<u64>> {
+        self.spans.within(sector, bytes)
     }
 
     /// Whether any sector is marked.

@@ -1636,6 +1636,47 @@ impl super::state::StorageState {
         self.records.copies(files)
     }
 
+    /// Whether the code on `ip` may hold the record of `key` lost in memory
+    /// after a read showed it wrong, until it writes the record again. Not
+    /// when every shard that the record counts for repairs nothing: such a
+    /// store goes on with another location. An abandoned record, and one
+    /// that counts for no shard, may be held.
+    pub(super) fn may_hold_lost(&self, ip: IpAddr, key: Key) -> bool {
+        let declaration = self.records.declarations.get(&split_key(key).0);
+        let Some(declaration) = declaration.filter(|declaration| !declaration.abandoned) else {
+            return true;
+        };
+        if !declaration.shard.is_empty() {
+            return self.repairs_of(&declaration.shard);
+        }
+        // The owners of a record with no shard (see `owners`).
+        let mut owners = (self.claimed_files(ip).into_iter())
+            .filter(|(path, _)| *directory_of(&normalize_path(path)) == *declaration.store)
+            .peekable();
+        owners.peek().is_none() || owners.any(|(_, shard)| self.repairs_of(&shard))
+    }
+
+    /// A wrong read of `asked`, in a file of `ip`, cost the copy of a store
+    /// that repairs nothing: no location of a record there is left. The store
+    /// refuses the copy also on the other locations that it read wrong
+    /// before, so their marks stay as well.
+    pub(super) fn refuse_misread(&mut self, ip: IpAddr, asked: &[(Range<u64>, Key)]) {
+        let numbers: BTreeSet<u64> = asked.iter().map(|(_, key)| split_key(*key).0).collect();
+        for file in self.files.values_mut() {
+            if file.owner_ip != ip || !file.image.has_misread() {
+                continue;
+            }
+            let runs = file.image.keys().runs();
+            let runs: Vec<Range<u64>> = runs
+                .filter(|(_, key)| numbers.contains(&split_key(*key).0))
+                .map(|(bytes, _)| bytes)
+                .collect();
+            for bytes in runs {
+                file.image.keep_misread(bytes);
+            }
+        }
+    }
+
     /// The files of `ip`'s disk that a task claimed, once for each shard it
     /// claimed the file for: by name (`record::claim`), or by a family
     /// (`record::claim_family`), for each shard with a copy on `ip` whose

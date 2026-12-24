@@ -1234,6 +1234,16 @@ impl FileImage {
         }
     }
 
+    /// What the program read wrong in `bytes` counts as damaged until the code
+    /// writes it, also after a right read and after the boot.
+    pub(crate) fn keep_misread(&mut self, bytes: Range<u64>) {
+        for (sector, within) in by_sector(bytes) {
+            for wrong in self.misread.spans_in(sector, &within) {
+                self.mark_damaged_bytes(wrong);
+            }
+        }
+    }
+
     /// Whether the program read any byte wrong in this boot, and nothing
     /// ended that.
     pub(crate) fn has_misread(&self) -> bool {
