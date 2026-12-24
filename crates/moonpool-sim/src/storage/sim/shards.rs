@@ -5176,15 +5176,21 @@ mod tests {
 
     #[test]
     fn a_give_up_ends_the_strikes_of_the_files_left_there() {
-        let (mut sim, book) = manifests_beside_stores();
-        assert!(damage_manifest(&sim, A));
-        sim.refresh_shard_copies(None);
-        assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]));
-        owned(&mut sim, A, async {
-            moonpool_buggify::record::give_up("e");
-        });
-        sim.refresh_shard_copies(None);
-        assert_eq!(book.lost("s"), BTreeSet::new());
+        for misread in [false, true] {
+            let (mut sim, book) = if misread {
+                a_manifest_read_wrong()
+            } else {
+                manifests_beside_stores()
+            };
+            assert!(misread || damage_manifest(&sim, A));
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]), "{misread}");
+            owned(&mut sim, A, async {
+                moonpool_buggify::record::give_up("e");
+            });
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), BTreeSet::new(), "{misread}");
+        }
     }
 
     /// The cache keeps the new bytes, the disk does not hold them, and the
@@ -5284,7 +5290,8 @@ mod tests {
                 for at in damaged_now.difference(&damaged) {
                     let marked = |(file_id, sector): &(FileId, u64)| {
                         let world = sim.inner.read();
-                        world.storage.state.files[file_id].struck.contains(sector)
+                        let file = &world.storage.state.files[file_id];
+                        file.struck.contains(sector) || file.misread.contains(sector)
                     };
                     assert!(
                         action == 1
@@ -5391,8 +5398,8 @@ mod tests {
     /// Sectors of files of any machine.
     type Sectors = BTreeSet<(FileId, u64)>;
 
-    /// The damaged sectors of every file, and the sectors with no key in the
-    /// files of no store.
+    /// The sectors of every file that are damaged or were read wrong, and the
+    /// sectors with no key in the files of no store.
     fn damage_beside_stores(sim: &SimWorld) -> (Sectors, Sectors) {
         let world = sim.inner.read();
         let state = &world.storage.state;
@@ -5402,7 +5409,7 @@ mod tests {
             let file = &state.files[file_id];
             let store = file.given_up || state.is_all_in_store(*machine, path, *file_id, Keys::Now);
             for sector in 0..file.image.size().div_ceil(size) {
-                if file.image.damage_marked(sector) {
+                if file.image.damage_marked(sector) || file.image.is_misread(sector) {
                     damaged.insert((*file_id, sector));
                 }
                 let bytes = sector * size..(sector + 1) * size;

@@ -2315,6 +2315,7 @@ impl StorageEngine {
             if let Some(file) = self.state.files.get_mut(&file_id) {
                 file.given_up = true;
                 file.struck.clear();
+                file.misread.clear();
             }
         }
         // The same for a file whose name a crash took before, alone or with

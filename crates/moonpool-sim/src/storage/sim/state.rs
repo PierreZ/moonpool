@@ -97,7 +97,8 @@ impl FileState {
 
     /// The program read `bytes` of the file right. What it read wrong there
     /// before is over, where no record is: it has the right bytes now, and a
-    /// store that it deleted on the wrong ones is gone from the disk. A record
+    /// store that it deleted on the wrong ones is gone from the disk (the
+    /// engine sees that for a store with a record or a claim). A record
     /// read wrong keeps its mark: a store may hold it lost in memory until it
     /// writes it again.
     ///
