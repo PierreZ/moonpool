@@ -1204,7 +1204,8 @@ impl FileImage {
     }
 
     /// Mark `bytes` as read wrong by the program, on a disk that holds them
-    /// right: they count as damaged until a write covers them or the boot ends
+    /// right: they count as damaged until a write covers them, the program
+    /// reads them right ([`read_again`](Self::read_again)), or the boot ends
     /// ([`end_boot`](Self::end_boot)).
     pub(crate) fn mark_misread(&mut self, bytes: Range<u64>) {
         for (sector, within) in by_sector(bytes) {
@@ -1219,6 +1220,12 @@ impl FileImage {
         for sector in bytes.start / size..bytes.end.div_ceil(size) {
             self.misread.written(sector, &bytes);
         }
+    }
+
+    /// Whether the program read any byte wrong in this boot, and nothing
+    /// ended that.
+    pub(crate) fn has_misread(&self) -> bool {
+        self.misread.any()
     }
 
     /// Whether the program read a byte of `sector` wrong in this boot, and

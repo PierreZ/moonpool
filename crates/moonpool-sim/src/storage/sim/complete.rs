@@ -141,7 +141,7 @@ impl StorageEngine {
 
     /// The `len` bytes that the file holds at `served`, for the read
     /// `pending`. A read served from where it asked ends what the program
-    /// read wrong there ([`FileState::end_misread_strikes`](super::state::FileState::end_misread_strikes)).
+    /// read wrong there ([`FileState::end_misread`](super::state::FileState::end_misread)).
     fn read_image(
         &mut self,
         pending: &PendingStorageOp,
@@ -151,7 +151,7 @@ impl StorageEngine {
         let file =
             self.state
                 .files
-                .get_mut(&pending.file_id)
+                .get(&pending.file_id)
                 .ok_or(StorageError::InvalidFileHandle {
                     handle_id: pending.handle_id,
                 })?;
@@ -163,8 +163,13 @@ impl StorageEngine {
                 kind: error.kind(),
                 message: error.to_string(),
             })?;
-        if served == pending.offset {
-            file.end_misread_strikes(&(served..served + len as u64));
+        // Only a file with such bytes changes: the engine reads a disk again
+        // when a file of it changed.
+        if served == pending.offset
+            && file.image.has_misread()
+            && let Some(file) = self.state.files.get_mut(&pending.file_id)
+        {
+            file.end_misread(&(served..served + len as u64));
         }
         Ok(data)
     }
@@ -188,7 +193,7 @@ impl StorageEngine {
     /// write them. The mark of a store that repairs nothing outlives the boot:
     /// it stands for the refusal, not for what the program remembers.
     /// Bytes of a file of no store (the manifest of a machine) strike the
-    /// machine ([`FileState::struck`](super::state::FileState::struck)) only
+    /// machine ([`FileState::misread`](super::state::FileState::misread)) only
     /// until the program reads them right or its boot ends: a program that
     /// reads its manifest once more goes on with the right one, and never
     /// writes it.
@@ -233,7 +238,7 @@ impl StorageEngine {
                 .is_some();
             if unrepaired && !struck.is_empty() && !holds_records {
                 file.image.mark_misread(asked);
-                self.state.note_strike(file_id, struck);
+                file.misread.extend(struck);
                 assert_reachable!("disk fault: a misdirected read struck a file of no store");
             } else if unrepaired {
                 file.image.mark_damaged_bytes(asked);

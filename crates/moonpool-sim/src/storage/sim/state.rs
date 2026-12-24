@@ -11,7 +11,7 @@ use moonpool_core::{IoConstraints, OpenOptions};
 
 use super::OperationId;
 use super::kept::Versioned;
-use super::records::directory_of;
+use super::records::{directory_of, gaps_in};
 use crate::storage::{
     DiskCapacity, FaultFocus, FileCrashReport, FileImage, StorageConfiguration, StorageFaultRecord,
     WritebackErrorReporting,
@@ -65,55 +65,61 @@ pub(crate) struct FileState {
     /// manifest of a machine). Such a fault costs every shard on the
     /// machine its copy, also one whose code repairs no damage, until the
     /// code writes the sectors again and syncs them, or the directory of the
-    /// file is a store. A sector that the program only read wrong, on a disk
-    /// that holds it right, counts until the program reads it right or its
-    /// boot ends. Only the fault that
+    /// file is a store. Only the fault that
     /// lands sets it, so nothing that the code or a crash does later makes
     /// old damage cost more.
     pub(crate) struck: BTreeSet<u64>,
+    /// The sectors that the program read wrong while the file was in no
+    /// store, on a disk that holds them right. They cost what
+    /// [`struck`](Self::struck) costs, until the code writes them, reads them
+    /// right, or ends its boot. They are apart, so damage that costs nothing
+    /// (a crash) on the same sector does not make them last.
+    pub(crate) misread: BTreeSet<u64>,
 }
 
 impl FileState {
     /// Whether a sector struck in no store is still damaged, in the cache or
     /// on the disk, or is still missing on the disk after a failed writeback.
     pub(crate) fn is_struck(&self) -> bool {
+        let image = &self.image;
         self.struck
             .iter()
-            .any(|sector| still_struck(&self.image, *sector))
+            .any(|sector| still_struck(image, *sector))
+            || self.misread.iter().any(|sector| image.is_misread(*sector))
     }
 
     /// Forget the struck sectors that the code repaired.
     pub(crate) fn forget_repaired_strikes(&mut self) {
         let image = &self.image;
         self.struck.retain(|sector| still_struck(image, *sector));
+        self.misread.retain(|sector| image.is_misread(*sector));
     }
 
-    /// The program read `bytes` of the file right. Where it read a struck
-    /// sector wrong before, that is over: it has the right bytes now, and
-    /// what it did on the wrong ones (a store that it deleted) shows on the
-    /// disk by itself. A record read wrong keeps its mark: a store may hold
-    /// it lost in memory until it writes it again.
+    /// The program read `bytes` of the file right. What it read wrong there
+    /// before is over, where no record is: it has the right bytes now, and a
+    /// store that it deleted on the wrong ones is gone from the disk. A record
+    /// read wrong keeps its mark: a store may hold it lost in memory until it
+    /// writes it again.
     ///
-    /// The limit: one task of the program can still act on the wrong bytes
-    /// when another one reads them right. A fault admitted in between, and
-    /// then the delete, put the shard below its rule, and the run is red for
-    /// the code's own loss. That is a false alarm, never a missed fault.
-    pub(crate) fn end_misread_strikes(&mut self, bytes: &std::ops::Range<u64>) {
-        let size = crate::storage::SECTOR_SIZE as u64;
-        let sectors = bytes.start / size..bytes.end.div_ceil(size);
-        let struck: Vec<u64> = self.struck.range(sectors).copied().collect();
-        for sector in struck {
-            let from = bytes.start.max(sector * size);
-            self.image
-                .read_again(from..bytes.end.min((sector + 1) * size));
+    /// The limit: a program can still act on the wrong bytes after this, when
+    /// another of its tasks read them right, or when it keeps in memory what
+    /// it decided on them (a store that it does not run until its next boot).
+    /// The engine counts that copy, and can admit a fault on another one. The
+    /// run can then be red with no fault of the code: a false alarm, never a
+    /// missed one.
+    pub(crate) fn end_misread(&mut self, bytes: &std::ops::Range<u64>) {
+        let keyed: Vec<_> = self.image.keys().overlapping(bytes.clone()).collect();
+        for gap in gaps_in(&keyed, bytes.clone()) {
+            self.image.read_again(gap);
         }
-        self.forget_repaired_strikes();
+        let image = &self.image;
+        self.misread.retain(|sector| image.is_misread(*sector));
     }
 
     /// The boot that read the file ends, and what it read wrong with it.
     pub(crate) fn end_boot(&mut self) {
         self.image.end_boot();
-        self.forget_repaired_strikes();
+        self.misread.clear();
     }
 
     /// The code opened the file: it is in use again, so new damage in it has
@@ -124,7 +130,7 @@ impl FileState {
 }
 
 fn still_struck(image: &FileImage, sector: u64) -> bool {
-    image.damage_marked(sector) || image.is_stranded(sector) || image.is_misread(sector)
+    image.damage_marked(sector) || image.is_stranded(sector)
 }
 
 /// Writeback errors of one file, counted like the kernel's `errseq_t`.

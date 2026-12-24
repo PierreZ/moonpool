@@ -370,6 +370,7 @@ impl StorageEngine {
                     garbage: BTreeMap::new(),
                     given_up: false,
                     struck: BTreeSet::new(),
+                    misread: BTreeSet::new(),
                 }),
             );
             // A file is there again: the name no longer counts as lost,
