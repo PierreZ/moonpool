@@ -4,12 +4,13 @@
 //! record waits for a write or the end of the boot).
 //!
 //! A fault that names the bytes it broke (a write the disk lost or put
-//! elsewhere, a torn sector, flipped bytes) marks exactly those, so a write
-//! to the rest of the sector leaves them marked. A fault that names only the
-//! sector (a latent error, a writeback that failed, a lie of a sync) marks
-//! it whole, and any write to the sector ends that mark: which of its bytes
-//! are wrong is not known, and a mark that outlives the damage would be one
-//! no store can repair.
+//! elsewhere, a torn sector, a sector that a crash or a failed writeback
+//! rolled back, flipped bytes) marks exactly those, so a write to the rest of
+//! the sector leaves them marked. A fault that names only the sector (a
+//! latent error, a synced write that a lying sync lost) marks it whole, and
+//! any write to the sector ends that mark: which of its bytes are wrong is not
+//! known, and a mark that outlives the damage would be one no store can
+//! repair. A sector can have both marks.
 //!
 //! A mark says that the store may act as if the bytes are wrong, not that a
 //! read shows it: a misdirected read marks bytes that are right, and a mark

@@ -1034,9 +1034,12 @@ impl FileImage {
                     outcome
                 };
                 let outcome = self.apply_outcome(sector, outcome, cut);
-                if outcome == CrashOutcome::KeptOld {
+                let rolled_back = if outcome == CrashOutcome::KeptOld {
                     self.roll_back_marks(sector, weight);
-                }
+                    self.rolled_back_in(sector)
+                } else {
+                    Vec::new()
+                };
                 let torn_tail =
                     start >= durable_end || (fresh && outcome != CrashOutcome::LatentFault);
                 if torn_tail && outcome != CrashOutcome::KeptNew {
@@ -1048,6 +1051,15 @@ impl FileImage {
                     self.damaged.clear(sector);
                     self.durable_damaged.clear(sector);
                     self.durable_keys.clear(start..start + SECTOR_SIZE as u64);
+                } else {
+                    // A growth that survived put the fill pattern past the
+                    // durable end: those bytes had no old value.
+                    report.rolled_back.extend(
+                        rolled_back
+                            .into_iter()
+                            .map(|bytes| bytes.start..bytes.end.min(durable_end))
+                            .filter(|bytes| !bytes.is_empty()),
+                    );
                 }
                 note_outcome_reachable(outcome, self.fill.garbage);
                 report.resolutions.push(SectorResolution {
@@ -1680,6 +1692,33 @@ impl FileImage {
             || self.durable_damaged.is_marked(sector)
             || self.durable_unreadable.is_set(index)
             || self.durable_faults.is_set(index)
+    }
+
+    /// The bytes of `sector` that differ between the unsynced write on it and
+    /// the durable image: the ones that a rollback takes from the store. A
+    /// durable zero with no key counts as grown space that held nothing, so
+    /// losing the write there damages nothing. A real zero in a file with no
+    /// keys looks the same, and only the mark of its whole sector covers it.
+    pub(crate) fn rolled_back_in(&self, sector: u64) -> Vec<Range<u64>> {
+        let shared = self.shared_bounds(sector);
+        let keyed: Vec<Range<u64>> = self
+            .durable_keys
+            .overlapping(shared.start as u64..shared.end as u64)
+            .map(|(bytes, _)| bytes)
+            .collect();
+        let mut runs: Vec<Range<u64>> = Vec::new();
+        for at in shared {
+            let (old, new) = (self.committed[at], self.visible[at]);
+            let at = at as u64;
+            if old == new || (old == 0 && !keyed.iter().any(|bytes| bytes.contains(&at))) {
+                continue;
+            }
+            match runs.last_mut() {
+                Some(run) if run.end == at => run.end += 1,
+                _ => runs.push(at..at + 1),
+            }
+        }
+        runs
     }
 
     /// Whether the unsynced write on `sector` left it as it was: the whole

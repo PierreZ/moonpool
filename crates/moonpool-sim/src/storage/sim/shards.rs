@@ -1769,16 +1769,20 @@ impl StorageState {
             .collect()
     }
 
-    /// After a crash of `owner`: mark damaged every sector of `path` that
+    /// After a crash of `owner`: mark damaged every sector of the file that
     /// held something durable before the crash
     /// ([`SectorResolution::held`](crate::storage::faults::SectorResolution::held))
     /// and that the crash did not keep new, when the machine holds a copy
     /// of some shard. The copy stays damaged until the store rewrites,
-    /// truncates or deletes those bytes.
+    /// truncates or deletes those bytes. A mark on a whole sector ends with
+    /// any write there, so the bytes that the crash rolled back
+    /// ([`FileCrashReport::rolled_back`](crate::storage::faults::FileCrashReport::rolled_back))
+    /// also get a mark of their own: a write of the record beside them does
+    /// not repair them.
     pub(crate) fn mark_torn_copies(
         &mut self,
         owner: IpAddr,
-        path: &str,
+        file_id: FileId,
         report: &crate::storage::faults::FileCrashReport,
     ) {
         if self.machine_shards(owner).is_empty() {
@@ -1799,15 +1803,14 @@ impl StorageState {
         if torn.is_empty() {
             return;
         }
-        let Some(file) = self
-            .path_to_file
-            .get(&(owner, path.to_string()))
-            .and_then(|file_id| self.files.get_mut(file_id))
-        else {
+        let Some(file) = self.files.get_mut(&file_id) else {
             return;
         };
         for sector in torn {
             file.image.mark_damaged(sector..sector + 1);
+        }
+        for bytes in &report.rolled_back {
+            file.image.mark_damaged_bytes(bytes.clone());
         }
         crate::assert_reachable!("fault engine: a crash tore a copy");
     }
@@ -3333,6 +3336,153 @@ mod tests {
     fn crash_judged(sim: &mut SimWorld) {
         sim.simulate_crash_for_process(ip(A), true);
         sim.refresh_shard_copies(None);
+    }
+
+    /// `owner` writes record 1 or 2 of `s` with every byte `value`, in the one
+    /// sector of `d/two` that they share, and syncs it when `synced`.
+    fn write_beside(sim: &mut SimWorld, owner: &str, id: u64, (value, synced): (u8, bool)) {
+        let provider = sim.storage_provider(ip(owner));
+        let bytes = (id - 1) * 200..id * 200;
+        owned(sim, owner, async move {
+            provider.create_dir_all("d").await.expect("mkdir");
+            let options = OpenOptions::new().read(true).write(true).create(true);
+            let file = provider.open("d/two", options).await.expect("open");
+            moonpool_buggify::record!("s", id, [("d/two", bytes.clone())]);
+            file.write_at(bytes.start, &[value; 200])
+                .await
+                .expect("write");
+            if synced {
+                file.sync_all().await.expect("sync");
+                provider.sync_dir("d").await.expect("sync dir");
+            }
+        });
+    }
+
+    /// The records of `s` that the engine counts as damaged on A.
+    fn records_damaged_on_a(sim: &SimWorld) -> BTreeSet<u64> {
+        let world = sim.inner.read();
+        let view = world
+            .storage
+            .state
+            .record_view(ip(A), &Hypothesis::default());
+        view.damaged.iter().map(|(_, id)| *id).collect()
+    }
+
+    /// Two records share a sector. A crash, or a writeback that fails, gives
+    /// one of them its old bytes back, and the code then writes the other
+    /// again: that repairs no byte of the first, which stays damaged until the
+    /// code writes it again. (Seed 15121764477364851725 of `sim-shards`.)
+    #[test]
+    fn a_write_beside_a_rolled_back_record_does_not_repair_it() {
+        for crash in [true, false] {
+            let (mut sim, book) = world();
+            let quiet = StorageConfiguration {
+                clean_crash_probability: 0.0,
+                // Every dirty sector keeps its old bytes.
+                correlated_rollback_probability: 1.0,
+                length_survives_crash_probability: 1.0,
+                ..StorageConfiguration::fast_local()
+            };
+            sim.set_storage_config(quiet.clone());
+            declare_on_all(&book, "s", Keep::Majority, None);
+            for machine in [A, B, C] {
+                write_beside(&mut sim, machine, 1, (1, true));
+                write_beside(&mut sim, machine, 2, (2, true));
+            }
+            sim.refresh_shard_copies(None);
+            if !crash {
+                sim.set_storage_config(StorageConfiguration {
+                    writeback_error_probability: 1.0,
+                    writeback_error_revert_probability: 1.0,
+                    ..quiet.clone()
+                });
+            }
+            write_beside(&mut sim, A, 2, (3, false));
+            if crash {
+                crash_judged(&mut sim);
+            }
+            sim.set_storage_config(quiet);
+            let two = BTreeSet::from([2]);
+            assert!(
+                records_damaged_on_a(&sim).is_superset(&two),
+                "crash {crash}: lost"
+            );
+            write_beside(&mut sim, A, 1, (4, false));
+            assert_eq!(
+                records_damaged_on_a(&sim),
+                two,
+                "crash {crash}: not repaired"
+            );
+            write_beside(&mut sim, A, 2, (5, false));
+            assert_eq!(
+                records_damaged_on_a(&sim),
+                BTreeSet::new(),
+                "crash {crash}: whole"
+            );
+        }
+    }
+
+    /// A crash keeps the length of an unsynced append, and garbage where the
+    /// append was. Those bytes were never durable, so a shorter append over
+    /// them leaves no damage behind.
+    #[test]
+    fn garbage_past_the_durable_end_is_no_rolled_back_record() {
+        let (mut sim, book) = world();
+        sim.set_storage_config(StorageConfiguration {
+            clean_crash_probability: 0.0,
+            correlated_rollback_probability: 1.0,
+            length_survives_crash_probability: 1.0,
+            garbage_fill_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        });
+        declare_on_all(&book, "s", Keep::Majority, None);
+        write_beside(&mut sim, A, 1, (1, true));
+        write_beside(&mut sim, A, 2, (2, false));
+        crash_judged(&mut sim);
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let options = OpenOptions::read_write();
+            let file = provider.open("d/two", options).await.expect("open");
+            assert_eq!(file.size().await.expect("size"), 400, "the length stays");
+            moonpool_buggify::record!("s", 3, [("d/two", 200..300)]);
+            file.write_at(200, &[3; 100]).await.expect("write");
+            file.sync_all().await.expect("sync");
+        });
+        let world = sim.inner.read();
+        let state = &world.storage.state;
+        let view = state.record_view(ip(A), &Hypothesis::default());
+        assert!(view.is_clean(), "no damage is left: {view:?}");
+    }
+
+    /// The program deletes a file, keeps it open, and makes a new one of the
+    /// same name. A crash takes a write to the deleted file: the new file
+    /// loses nothing.
+    #[test]
+    fn a_crash_of_a_deleted_file_marks_no_file_of_its_name() {
+        let (mut sim, book) = world();
+        sim.set_storage_config(StorageConfiguration {
+            clean_crash_probability: 0.0,
+            correlated_rollback_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        });
+        declare_on_all(&book, "s", Keep::Majority, None);
+        write_beside(&mut sim, A, 1, (1, true));
+        let provider = sim.storage_provider(ip(A));
+        let (keep, kept) = futures::channel::oneshot::channel();
+        owned(&mut sim, A, async move {
+            let options = OpenOptions::read_write();
+            let old = provider.open("d/two", options).await.expect("open");
+            provider.delete("d/two").await.expect("delete");
+            provider.sync_dir("d").await.expect("sync dir");
+            assert!(keep.send(old).is_ok(), "the test holds the file");
+        });
+        write_beside(&mut sim, A, 1, (2, true));
+        let old = futures::executor::block_on(kept).expect("the old file");
+        crate::executor::Executor::new(0).block_on(sim.drive(async {
+            old.write_at(0, &[9; 200]).await.expect("write");
+        }));
+        crash_judged(&mut sim);
+        assert_eq!(records_damaged_on_a(&sim), BTreeSet::new());
     }
 
     /// The directories and the files that A made, whether the store of `t`

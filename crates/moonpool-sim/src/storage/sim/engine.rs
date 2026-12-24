@@ -2262,7 +2262,7 @@ impl StorageEngine {
                 )
             };
             if !keep_cache {
-                self.state.mark_torn_copies(ip, &path, &report);
+                self.state.mark_torn_copies(ip, *file_id, &report);
             }
             let taken = if keep_cache {
                 BTreeSet::new()

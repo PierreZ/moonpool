@@ -117,6 +117,11 @@ pub struct FileCrashReport {
     pub clean_kept: Vec<u64>,
     /// Per-sector resolutions of the sectors dirty at crash time.
     pub resolutions: Vec<SectorResolution>,
+    /// The durable bytes that kept their old value where the lost write had
+    /// put another one, in the sectors that resolved as
+    /// [`CrashOutcome::KeptOld`]. Bytes that held nothing durable are left
+    /// out: a torn tail, zeros with no key, and all past the durable end.
+    pub rolled_back: Vec<Range<u64>>,
     /// The file's unsynced length change was reverted, in whole or in part
     /// (an unsynced growth can come back at a length between the two).
     pub length_reverted: bool,
