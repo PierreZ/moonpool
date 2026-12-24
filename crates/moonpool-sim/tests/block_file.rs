@@ -105,6 +105,36 @@ fn short_transfers_are_looped_over() {
     });
 }
 
+/// The same on a file with direct I/O, where a transfer resumes on a 4 KiB
+/// boundary: the disk cuts it at any byte, so the next one can stop before the
+/// one that it goes on with. (Seed 1427476667020852063 of the paros cell,
+/// level rot.)
+#[test]
+fn short_transfers_are_looped_over_with_direct_io() {
+    local_runtime().block_on(async {
+        let mut config = StorageConfiguration::fast_local();
+        config.short_transfer_probability = 0.5;
+        let mut sim = SimWorld::new();
+        sim.set_storage_config(config);
+
+        let result: std::io::Result<()> = run_on(&mut sim, |provider| async move {
+            let file = open_direct(&provider, "choppy.db", OpenOptions::read_write()).await?;
+            let blocks = BlockFile::new(file, BLOCK)?;
+            for round in 0..100 {
+                let mut written = blocks.buffer(2)?;
+                written.as_mut_slice().fill(round);
+                blocks.write_blocks(0, written.as_slice()).await?;
+                let mut read = blocks.buffer(2)?;
+                blocks.read_blocks(0, read.as_mut_slice()).await?;
+                assert_eq!(read.as_slice(), written.as_slice());
+            }
+            Ok(())
+        })
+        .await;
+        result.expect("every transfer ends whole");
+    });
+}
+
 /// Reading a range the file does not have is `UnexpectedEof`, not a short
 /// read and not a buffer half-filled with stale bytes.
 #[test]

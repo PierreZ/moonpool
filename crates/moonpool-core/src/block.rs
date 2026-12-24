@@ -77,6 +77,14 @@ use crate::StorageFile;
 use crate::storage::invalid_input;
 use crate::{AlignedBuf, IoConstraints, LocalStorageFile};
 
+/// How many transfers in a row may bring nothing new before a transfer fails.
+///
+/// A transfer resumes on an alignment boundary, so a short one can stop before
+/// the first byte that is still missing. A real or simulated disk goes further
+/// at one of the next tries. A file that never does would keep the loop here
+/// for ever.
+const MAX_STALLED: usize = 16;
+
 /// A block-addressed view of one open file.
 ///
 /// `F` is the file this borrows its bytes, durability, and alignment from:
@@ -223,14 +231,18 @@ impl<F: LocalStorageFile> BlockFile<F> {
     /// bytes in between. On an unconstrained file that boundary *is* the
     /// frontier, so nothing is ever read twice.
     ///
+    /// That request may be short too, and stop before the frontier. It is
+    /// issued again: a short transfer is no error, and the next one can go
+    /// further. Only a file that does this many times in a row is refused.
+    ///
     /// # Errors
     ///
     /// [`io::ErrorKind::InvalidInput`] for a buffer that is not a whole number
     /// of blocks or does not meet the file's memory alignment,
     /// [`io::ErrorKind::UnexpectedEof`] if the file ends inside the range,
-    /// [`io::ErrorKind::InvalidData`] if the file's short transfers are finer
-    /// than its own alignment allows a caller to resume from, and any error
-    /// the file itself reports.
+    /// [`io::ErrorKind::InvalidData`] if many transfers in a row stop before
+    /// the first byte that is still missing, and any error the file itself
+    /// reports.
     pub async fn read_blocks(&self, block_index: u64, buf: &mut [u8]) -> io::Result<()> {
         let start = self.range(block_index, buf.len())?;
         self.check_buffer(buf)?;
@@ -279,6 +291,7 @@ impl<F: LocalStorageFile> BlockFile<F> {
         mut done: usize,
     ) -> io::Result<()> {
         let len = buf.len();
+        let mut stalled = 0;
         while done < len {
             // Resume from the step boundary at or below the frontier, not from
             // the frontier itself. A short transfer may stop anywhere the
@@ -293,14 +306,20 @@ impl<F: LocalStorageFile> BlockFile<F> {
                 .read_at(start + from as u64, &mut buf[from..])
                 .await?;
             let reached = from + moved;
-            if reached <= done {
-                // The read stalled: either the file ends inside the range, or
-                // its short transfers stop finer than its own alignment lets a
-                // caller resume from. Only its length tells the two apart, and
-                // this is the error path, so the extra query is free.
-                return Err(self.stalled_read_error(block_index, done, len).await);
+            if reached > done {
+                done = reached;
+                stalled = 0;
+                continue;
             }
-            done = reached;
+            // The read brought nothing new: either the file ends inside the
+            // range, or this transfer stopped short of the frontier. Only the
+            // length of the file tells the two apart, and this is a rare path,
+            // so the extra query is free.
+            stalled += 1;
+            let error = self.stalled_read_error(block_index, done, len).await;
+            if moved == 0 || stalled == MAX_STALLED || error.kind() != io::ErrorKind::InvalidData {
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -324,9 +343,9 @@ impl<F: LocalStorageFile> BlockFile<F> {
     /// [`io::ErrorKind::InvalidInput`] for a buffer that is not a whole number
     /// of blocks or does not meet the file's memory alignment,
     /// [`io::ErrorKind::WriteZero`] if the file stops accepting bytes,
-    /// [`io::ErrorKind::InvalidData`] if the file's short transfers are finer
-    /// than its own alignment allows a caller to resume from, and any error
-    /// the file itself reports.
+    /// [`io::ErrorKind::InvalidData`] if many transfers in a row stop before
+    /// the first byte that is still missing, and any error the file itself
+    /// reports.
     pub async fn write_blocks(&self, block_index: u64, buf: &[u8]) -> io::Result<()> {
         self.transfer_blocks(block_index, buf, false).await
     }
@@ -418,9 +437,8 @@ impl<F: LocalStorageFile> BlockFile<F> {
         if moved == 0 {
             return Err(write_zero(block_index, 0, len));
         }
-        let done = self.advance(0, 0, moved, "write")?;
-        if done < len {
-            self.transfer_from(block_index, start, buf.as_slice(), done, durable)
+        if moved < len {
+            self.transfer_from(block_index, start, buf.as_slice(), moved, durable)
                 .await?;
         }
         Ok(buf)
@@ -437,6 +455,7 @@ impl<F: LocalStorageFile> BlockFile<F> {
         durable: bool,
     ) -> io::Result<()> {
         let len = buf.len();
+        let mut stalled = 0;
         while done < len {
             // As in `read_blocks`: resume on a step boundary, rewriting the
             // bytes between it and the frontier. Rewriting them is safe — they
@@ -451,7 +470,25 @@ impl<F: LocalStorageFile> BlockFile<F> {
             if moved == 0 {
                 return Err(write_zero(block_index, done, len));
             }
-            done = self.advance(done, from, moved, "write")?;
+            let reached = from + moved;
+            if reached > done {
+                done = reached;
+                stalled = 0;
+                continue;
+            }
+            // It stopped before the frontier. The next one can go further.
+            stalled += 1;
+            if stalled == MAX_STALLED {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{stalled} short writes in a row left a {len}-byte transfer at block \
+                         {block_index} at {done} bytes, which the file's {}-byte alignment \
+                         cannot resume past",
+                        self.transfer_step
+                    ),
+                ));
+            }
         }
         Ok(())
     }
@@ -534,9 +571,9 @@ impl<F: LocalStorageFile> BlockFile<F> {
     /// A file that simply ends inside the requested range is the ordinary
     /// case, and reports [`io::ErrorKind::UnexpectedEof`] exactly as a
     /// zero-length read does. A file long enough to satisfy the range that
-    /// still cannot advance is describing a contract it cannot keep: its short
-    /// transfers stop finer than its own alignment allows the next request to
-    /// resume from, so no caller could ever complete the transfer.
+    /// did not advance moved a transfer that stopped before the frontier: that
+    /// is [`io::ErrorKind::InvalidData`], for the caller to try again or, after
+    /// [`MAX_STALLED`] of them, to give up.
     async fn stalled_read_error(&self, block_index: u64, done: usize, len: usize) -> io::Error {
         let start = block_index.saturating_mul(self.block_size as u64);
         let end = start.saturating_add(len as u64);
@@ -554,31 +591,6 @@ impl<F: LocalStorageFile> BlockFile<F> {
                 format!("file ended {done} bytes into a {len}-byte read at block {block_index}"),
             ),
         }
-    }
-
-    /// Fold one completed transfer into the frontier.
-    ///
-    /// # Errors
-    ///
-    /// A transfer that delivers nothing past the frontier cannot be continued:
-    /// the next request would start at the same boundary and ask for the same
-    /// bytes, so looping would spin forever. That is a file whose short
-    /// transfers are finer than its own alignment allows a caller to resume
-    /// from, which is a contradiction in its contract rather than a condition
-    /// to retry.
-    fn advance(&self, done: usize, from: usize, moved: usize, verb: &str) -> io::Result<usize> {
-        let reached = from + moved;
-        if reached <= done {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "a {moved}-byte short {verb} from offset {from} left the transfer at {done} \
-                     bytes, which the file's {}-byte alignment cannot resume past",
-                    self.transfer_step
-                ),
-            ));
-        }
-        Ok(reached)
     }
 
     /// Check the caller's buffer against the file's constraints, before the
