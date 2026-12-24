@@ -5,7 +5,7 @@
 //! network addressing and storage paths. `Fixtures` captures exactly that seam
 //! so the same contract can run against both.
 
-#[cfg(feature = "tokio-providers")]
+#[cfg(any(feature = "tokio-providers", feature = "compio-providers"))]
 use tempfile::TempDir;
 
 /// Environmental knobs a contract needs that differ per runtime.
@@ -27,14 +27,14 @@ pub(crate) trait Fixtures {
     fn unbound_addr(&self) -> Option<String>;
 }
 
-/// Fixtures for the real Tokio runtime: loopback sockets + a temp directory.
-#[cfg(feature = "tokio-providers")]
-pub(crate) struct TokioFixtures {
+/// Fixtures for the runtimes on the real system, Tokio and compio: loopback sockets + a temp directory.
+#[cfg(any(feature = "tokio-providers", feature = "compio-providers"))]
+pub(crate) struct OsFixtures {
     dir: TempDir,
 }
 
-#[cfg(feature = "tokio-providers")]
-impl TokioFixtures {
+#[cfg(any(feature = "tokio-providers", feature = "compio-providers"))]
+impl OsFixtures {
     pub(crate) fn new() -> Self {
         Self {
             dir: TempDir::new().expect("failed to create temp dir"),
@@ -42,8 +42,8 @@ impl TokioFixtures {
     }
 }
 
-#[cfg(feature = "tokio-providers")]
-impl Fixtures for TokioFixtures {
+#[cfg(any(feature = "tokio-providers", feature = "compio-providers"))]
+impl Fixtures for OsFixtures {
     fn bind_addr(&self) -> String {
         "127.0.0.1:0".to_string()
     }

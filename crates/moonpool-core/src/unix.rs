@@ -1,5 +1,6 @@
 //! Unix stream sockets: [`UnixSocketProvider`] and [`UnixListenerTrait`], with
-//! `TokioUnixListener` for production.
+//! `TokioUnixListener` for production. [`LocalUnixSocketProvider`] and
+//! [`LocalUnixListener`] are their local forms, for compio.
 //!
 //! Many servers take their orders on a Unix socket, from the programs of their
 //! own host. Its bytes are those of a stream, and its address is a file. That
@@ -103,6 +104,74 @@ pub trait UnixListenerTrait: Send + Sync + 'static {
     fn accept(&self) -> impl Future<Output = io::Result<Self::UnixStream>> + Send;
 }
 
+/// Local (non-`Send`) form of [`UnixSocketProvider`], for thread-per-core
+/// runtimes whose sockets and futures cannot leave their thread.
+///
+/// The same contract without any `Send` or `Sync` bound. Every
+/// [`UnixSocketProvider`] implements it through a blanket impl, so the Tokio and
+/// simulated providers get it for free. `CompioNetworkProvider` implements only
+/// this one. As with [`LocalNetworkProvider`](crate::LocalNetworkProvider), a
+/// concrete provider can have both traits' methods under the same names: import
+/// one trait per module.
+pub trait LocalUnixSocketProvider: Clone + 'static {
+    /// The stream type for this provider. See
+    /// [`UnixSocketProvider::UnixStream`].
+    type UnixStream: AsyncRead + AsyncWrite + Unpin + 'static;
+    /// The listener type for this provider.
+    type UnixListener: LocalUnixListener<UnixStream = Self::UnixStream>;
+
+    /// Create a listener bound to `path`, and the file of its socket there. See
+    /// [`UnixSocketProvider::bind_unix`].
+    fn bind_unix(&self, path: &str) -> impl Future<Output = io::Result<Self::UnixListener>>;
+
+    /// Connect to the listener bound to `path`. See
+    /// [`UnixSocketProvider::connect_unix`].
+    fn connect_unix(&self, path: &str) -> impl Future<Output = io::Result<Self::UnixStream>>;
+
+    /// Create two streams connected to each other, with no path. See
+    /// [`UnixSocketProvider::pair_unix`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`io::Error`] if the system has no socket left to give.
+    fn pair_unix(&self) -> io::Result<(Self::UnixStream, Self::UnixStream)>;
+}
+
+/// Local (non-`Send`) form of [`UnixListenerTrait`]. Every
+/// [`UnixListenerTrait`] implements it through a blanket impl.
+pub trait LocalUnixListener: 'static {
+    /// The stream type that this listener produces.
+    type UnixStream: AsyncRead + AsyncWrite + Unpin + 'static;
+
+    /// Accept a single incoming connection. See [`UnixListenerTrait::accept`].
+    fn accept(&self) -> impl Future<Output = io::Result<Self::UnixStream>>;
+}
+
+impl<N: UnixSocketProvider> LocalUnixSocketProvider for N {
+    type UnixStream = N::UnixStream;
+    type UnixListener = N::UnixListener;
+
+    fn bind_unix(&self, path: &str) -> impl Future<Output = io::Result<Self::UnixListener>> {
+        UnixSocketProvider::bind_unix(self, path)
+    }
+
+    fn connect_unix(&self, path: &str) -> impl Future<Output = io::Result<Self::UnixStream>> {
+        UnixSocketProvider::connect_unix(self, path)
+    }
+
+    fn pair_unix(&self) -> io::Result<(Self::UnixStream, Self::UnixStream)> {
+        UnixSocketProvider::pair_unix(self)
+    }
+}
+
+impl<L: UnixListenerTrait> LocalUnixListener for L {
+    type UnixStream = L::UnixStream;
+
+    fn accept(&self) -> impl Future<Output = io::Result<Self::UnixStream>> {
+        UnixListenerTrait::accept(self)
+    }
+}
+
 /// Refuse a `path` that cannot name the file of a socket: an empty one, one
 /// with a zero byte, or one longer than 107 bytes, the most that Linux takes.
 ///
@@ -172,6 +241,133 @@ impl UnixListenerTrait for TokioUnixListener {
         Ok(stream.compat())
     }
 }
+
+/// The compio backend. The sockets are non-blocking ones, and compio only waits
+/// for them to be ready. Its `AsyncStream` adapter, which the TCP streams use,
+/// keeps written bytes in a buffer of its own: a write to a peer that closed
+/// would succeed there, and [`UnixSocketProvider`] promises `BrokenPipe`.
+#[cfg(all(feature = "compio-providers", unix))]
+mod compio_backend {
+    use super::{LocalUnixListener, LocalUnixSocketProvider, check_unix_path};
+    use compio::runtime::fd::PollFd;
+    use futures::io::{AsyncRead, AsyncWrite};
+    use socket2::{Domain, SockAddr, Socket, Type};
+    use std::{
+        future::{Future, poll_fn, ready},
+        io,
+        os::unix::net,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    /// The Unix stream type of
+    /// [`CompioNetworkProvider`](crate::CompioNetworkProvider).
+    ///
+    /// A stream dropped while a read or a write waits closes once the runtime
+    /// has taken that wait back, at its next turn.
+    #[derive(Debug)]
+    pub struct CompioUnixStream(PollFd<net::UnixStream>);
+
+    impl CompioUnixStream {
+        fn new(stream: net::UnixStream) -> io::Result<Self> {
+            stream.set_nonblocking(true)?;
+            PollFd::new(stream).map(Self)
+        }
+
+        /// The connect of `std` holds the thread while the queue of the
+        /// listener is full. This one fails with `WouldBlock`.
+        fn connect(path: &str) -> io::Result<Self> {
+            check_unix_path(path)?;
+            let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+            socket.set_nonblocking(true)?;
+            socket.connect(&SockAddr::unix(path)?)?;
+            Self::new(socket.into())
+        }
+    }
+
+    impl AsyncRead for CompioUnixStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for CompioUnixStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_close(cx)
+        }
+    }
+
+    /// The listener that
+    /// [`CompioNetworkProvider`](crate::CompioNetworkProvider) binds to a path.
+    ///
+    /// Accepts that wait at the same time take turns, because compio wakes one
+    /// task per socket. As a stream does, a listener dropped while an accept
+    /// waits closes at the next turn of the runtime.
+    #[derive(Debug)]
+    pub struct CompioUnixListener {
+        turn: futures::lock::Mutex<()>,
+        inner: PollFd<net::UnixListener>,
+    }
+
+    impl CompioUnixListener {
+        fn bind(path: &str) -> io::Result<Self> {
+            check_unix_path(path)?;
+            let listener = net::UnixListener::bind(path)?;
+            listener.set_nonblocking(true)?;
+            Ok(Self {
+                turn: futures::lock::Mutex::new(()),
+                inner: PollFd::new(listener)?,
+            })
+        }
+    }
+
+    impl LocalUnixListener for CompioUnixListener {
+        type UnixStream = CompioUnixStream;
+
+        async fn accept(&self) -> io::Result<CompioUnixStream> {
+            let _turn = self.turn.lock().await;
+            let accept = |listener: &net::UnixListener| listener.accept();
+            let (stream, _) = poll_fn(|cx| self.inner.poll_accept_with(cx, accept)).await?;
+            CompioUnixStream::new(stream)
+        }
+    }
+
+    impl LocalUnixSocketProvider for crate::CompioNetworkProvider {
+        type UnixStream = CompioUnixStream;
+        type UnixListener = CompioUnixListener;
+
+        fn bind_unix(&self, path: &str) -> impl Future<Output = io::Result<CompioUnixListener>> {
+            ready(CompioUnixListener::bind(path))
+        }
+
+        fn connect_unix(&self, path: &str) -> impl Future<Output = io::Result<CompioUnixStream>> {
+            ready(CompioUnixStream::connect(path))
+        }
+
+        fn pair_unix(&self) -> io::Result<(CompioUnixStream, CompioUnixStream)> {
+            let (left, right) = net::UnixStream::pair()?;
+            Ok((CompioUnixStream::new(left)?, CompioUnixStream::new(right)?))
+        }
+    }
+}
+#[cfg(all(feature = "compio-providers", unix))]
+pub use compio_backend::{CompioUnixListener, CompioUnixStream};
 
 #[cfg(test)]
 mod tests {

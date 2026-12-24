@@ -329,6 +329,7 @@
 //! | Feature | Default | Effect |
 //! |---------|---------|--------|
 //! | `tokio-providers` | on | Re-exports the production bundle (`TokioProviders` and its parts) so one test can drive the same code under both |
+//! | `compio-providers` | off | Runs the Unix socket contract of the tests on compio too. Tests only |
 //! | `exploration` | on | Fork-based multiverse exploration through `moonpool-explorer` (uses `libc`, never on wasm) |
 //!
 //! With `--no-default-features` the crate builds for `wasm32`. Assertion

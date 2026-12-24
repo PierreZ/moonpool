@@ -20,6 +20,9 @@ categories.workspace = true
 # sim (`--no-default-features`), which runs tasks on the moonpool executor.
 default = ["tokio-providers", "exploration"]
 tokio-providers = ["moonpool-core/tokio-providers"]
+# Runs the Unix socket contract of `tests/conformance.rs` over `CompioProviders`.
+# Tests only; the simulation needs no backend.
+compio-providers = ["moonpool-core/compio-providers"]
 # Multiverse exploration (fork and mmap on unix; in process only on wasm). When off, assertion
 # accounting still works via the in-process heap table from moonpool-assertions, so
 # UntilAllSometimesReached / CoveragePlateau / contract validation are unaffected.
@@ -78,6 +81,8 @@ linkme = "0.3"
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "tracing"] }
 tempfile = "3"
+# The runtime `tests/conformance/run_compio.rs` drives the contract on.
+compio = { version = "0.19", default-features = false, features = ["runtime", "io-uring", "polling"] }
 
 [lints]
 workspace = true

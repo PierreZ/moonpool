@@ -10,7 +10,7 @@ use crate::contract_task::task_contract;
 use crate::contract_time::time_contract;
 #[cfg(target_os = "linux")]
 use crate::contract_unix::unix_contract;
-use crate::fixtures::TokioFixtures;
+use crate::fixtures::OsFixtures;
 use moonpool_core::TokioProviders;
 
 /// Build a current-thread runtime with IO and time enabled (the production shape).
@@ -40,10 +40,7 @@ fn tokio_random_contract() {
 
 #[test]
 fn tokio_network_contract() {
-    rt().block_on(network_contract(
-        &TokioProviders::new(),
-        &TokioFixtures::new(),
-    ));
+    rt().block_on(network_contract(&TokioProviders::new(), &OsFixtures::new()));
 }
 
 /// On Linux only: it is the system that the simulation copies, and others have
@@ -51,21 +48,15 @@ fn tokio_network_contract() {
 #[cfg(target_os = "linux")]
 #[test]
 fn tokio_unix_contract() {
-    rt().block_on(unix_contract(&TokioProviders::new(), &TokioFixtures::new()));
+    rt().block_on(unix_contract(&TokioProviders::new(), &OsFixtures::new()));
 }
 
 #[test]
 fn tokio_storage_contract() {
-    rt().block_on(storage_contract(
-        &TokioProviders::new(),
-        &TokioFixtures::new(),
-    ));
+    rt().block_on(storage_contract(&TokioProviders::new(), &OsFixtures::new()));
 }
 
 #[test]
 fn tokio_bundle_contract() {
-    rt().block_on(bundle_contract(
-        &TokioProviders::new(),
-        &TokioFixtures::new(),
-    ));
+    rt().block_on(bundle_contract(&TokioProviders::new(), &OsFixtures::new()));
 }

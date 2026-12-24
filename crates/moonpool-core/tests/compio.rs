@@ -13,8 +13,8 @@ use moonpool_core::{
     AlignedBuf, CompioNetworkProvider, CompioProviders, CompioStorageProvider,
     CompioSystemProvider, CompioTaskProvider, CompioTimeProvider, Detach, DirectIo, FileCursor,
     LocalNetworkProvider, LocalProviders, LocalStorageFile, LocalStorageProvider,
-    LocalTaskProvider, LocalTcpListener, LocalTimeProvider, OpenOptions, Resolver, SystemProvider,
-    ThreadProviders, TimeError,
+    LocalTaskProvider, LocalTcpListener, LocalTimeProvider, LocalUnixListener,
+    LocalUnixSocketProvider, OpenOptions, Resolver, SystemProvider, ThreadProviders, TimeError,
 };
 use tempfile::TempDir;
 
@@ -614,5 +614,91 @@ fn the_longest_duration_waits() {
             time.timeout(short, time.sleep(Duration::MAX)).await,
             Err(TimeError::Elapsed)
         );
+    });
+}
+
+/// A drop while an operation waits still closes the socket: the end of the
+/// stream reaches the peer, and nobody listens behind the file.
+#[cfg(unix)]
+#[test]
+fn a_unix_socket_dropped_while_it_waits_closes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = scratch(&dir, "socket");
+    run(async {
+        let (network, time) = (CompioNetworkProvider::new(), CompioTimeProvider::new());
+        let moment = Duration::from_millis(1);
+        let (mut left, mut right) = network.pair_unix().expect("pair_unix");
+        let waited = time.timeout(moment, left.read(&mut [0])).await;
+        assert!(matches!(waited, Err(TimeError::Elapsed)));
+        drop(left);
+        let end = time
+            .timeout(Duration::from_secs(5), right.read(&mut [0]))
+            .await
+            .expect("the peer closed");
+        assert_eq!(end.expect("read"), 0);
+
+        let listener = network.bind_unix(&path).await.expect("bind_unix");
+        let waited = time.timeout(moment, listener.accept()).await;
+        assert!(matches!(waited, Err(TimeError::Elapsed)));
+        drop(listener);
+        time.sleep(moment).await.expect("sleep");
+        let refused = network.connect_unix(&path).await.expect_err("nobody");
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+    });
+}
+
+/// A connect to a listener whose queue is full fails, and does not hold the
+/// thread. Linux only: macOS refuses the connection there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_connect_to_a_full_unix_listener_does_not_wait() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = scratch(&dir, "socket");
+    run(async {
+        use socket2::{Domain, SockAddr, Socket, Type};
+        // A queue of its own length: the one of a provider takes thousands.
+        let listener = Socket::new(Domain::UNIX, Type::STREAM, None).expect("socket");
+        let address = SockAddr::unix(&path).expect("address");
+        listener.bind(&address).expect("bind");
+        listener.listen(1).expect("listen");
+
+        let network = CompioNetworkProvider::new();
+        let mut connected = Vec::new();
+        let refused = loop {
+            match network.connect_unix(&path).await {
+                Ok(stream) => connected.push(stream),
+                Err(error) => break error,
+            }
+        };
+        assert!(!connected.is_empty());
+        assert_eq!(refused.kind(), std::io::ErrorKind::WouldBlock);
+    });
+}
+
+/// Two tasks accept on one Unix listener, and each one gets a connection.
+#[cfg(unix)]
+#[test]
+fn two_tasks_accept_on_one_unix_listener() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = scratch(&dir, "socket");
+    run(async {
+        let (network, time) = (CompioNetworkProvider::new(), CompioTimeProvider::new());
+        let listener = Rc::new(network.bind_unix(&path).await.expect("bind_unix"));
+        let accepts = [0, 1].map(|_| {
+            let listener = Rc::clone(&listener);
+            CompioTaskProvider.spawn_local_task("accept", async move {
+                listener.accept().await.expect("accept");
+            })
+        });
+        // Both wait before anybody connects.
+        time.sleep(Duration::from_millis(1)).await.expect("sleep");
+        let first = network.connect_unix(&path).await.expect("connect_unix");
+        let second = network.connect_unix(&path).await.expect("connect_unix");
+        for accept in accepts {
+            let accepted = time.timeout(Duration::from_secs(5), accept).await;
+            let ended = accepted.expect("an accept was never woken");
+            ended.expect("the task ends");
+        }
+        drop((first, second));
     });
 }

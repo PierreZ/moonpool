@@ -120,7 +120,8 @@ and under the simulator in its own `#[test]`.
   `SimProviders` for simulation. `SimulationBuilder::with_providers` swaps
   in your own providers.
 - Local (non-`Send`) forms of the traits for thread-per-core runtimes:
-  `LocalStorageProvider`, `LocalNetworkProvider`, `LocalTimeProvider`,
+  `LocalStorageProvider`, `LocalNetworkProvider`,
+  `LocalUnixSocketProvider`, `LocalTimeProvider`,
   `LocalTaskProvider`, the `LocalProviders` bundle, and `ThreadProviders`
   (a local bundle with a local task slot). Tokio and the simulator
   implement them too, so local code runs under simulation.

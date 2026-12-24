@@ -36,7 +36,8 @@ tokio-providers = [
 # where the kernel allows it and fall back to polling where it does not
 # (a seccomp profile, an old kernel). libc supplies O_DIRECT, O_APPEND, the
 # statx alignment query and the OS counters; rand/thread_rng backs the random
-# provider, which is the same type as the Tokio one and needs no Tokio.
+# provider, which is the same type as the Tokio one and needs no Tokio. socket2
+# makes the non-blocking connect of a Unix socket, which std has not.
 compio-providers = [
     "dep:compio",
     "compio/runtime",
@@ -47,6 +48,7 @@ compio-providers = [
     "compio/io-uring",
     "compio/polling",
     "dep:libc",
+    "dep:socket2",
     "rand/thread_rng",
 ]
 # `moonpool_core::select!` as a verbatim re-export of tokio's macro (production).
@@ -61,6 +63,7 @@ compio = { version = "0.19", default-features = false, optional = true }
 futures = "0.3"
 libc = { version = "0.2", optional = true }
 rand = { version = "0.10", default-features = false }
+socket2 = { version = "0.6", optional = true }
 thiserror = "2.0"
 tokio = { version = "1.54", default-features = false, optional = true }
 tokio-util = { version = "0.7", features = ["compat"], optional = true }

@@ -158,6 +158,11 @@ jobs:
           nix develop --command cargo clippy -p moonpool-core --features compio-providers --all-targets -- --deny warnings
           nix develop --command cargo nextest run -p moonpool-core --features compio-providers
           nix develop --command cargo test -p moonpool-core --features compio-providers --doc
+      # The Unix socket contract over compio, on the kernel.
+      - name: moonpool-sim conformance on compio
+        run: |
+          nix develop --command cargo clippy -p moonpool-sim --features compio-providers --all-targets -- --deny warnings
+          nix develop --command cargo nextest run -p moonpool-sim --features compio-providers -E 'test(compio)'
       # The journal over compio, behind the same off-by-default feature.
       - name: moonpool-journal on compio
         run: |
