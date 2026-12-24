@@ -37,7 +37,7 @@ Keep four distinctions, because code hides behind their opposites:
 3. **Growing a file is not preallocation.**
 4. **File durability is not directory-entry durability.** `sync_all` makes the bytes and the length survive. Only `StorageProvider::sync_dir(parent)` makes the **name** survive.
 
-A file has no stream API and no cursor. `read_at` and `write_at` name their offset. Both return the count moved, which may be short. `BlockFile` exists to loop over short transfers so a pager does not, and `FileCursor` does the same for code that reads or writes a file in sequence.
+A file has no stream API and no cursor. `read_at` and `write_at` name their offset. Both return the count moved, which may be short. `BlockFile` exists to loop over short transfers so a pager does not (also when one stops before the bytes that an earlier one moved, which a file with direct I/O can do), and `FileCursor` does the same for code that reads or writes a file in sequence.
 
 ### Zero copy: owned buffers
 

@@ -12,6 +12,7 @@
 //! quietly serving it, so a `BlockFile` that issued one would fail rather than
 //! pass by luck.
 
+use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -45,8 +46,8 @@ struct Request {
 struct FakeState {
     bytes: Vec<u8>,
     requests: Vec<Request>,
-    /// Transfers served so far; the first one is short.
-    served: usize,
+    /// How many bytes the next transfers move; every later one is complete.
+    short: VecDeque<usize>,
 }
 
 /// A `StorageFile` with non-trivial constraints and an awkward first transfer.
@@ -68,6 +69,7 @@ impl AwkwardFile {
         Self {
             state: Arc::new(Mutex::new(FakeState {
                 bytes: vec![0; size],
+                short: VecDeque::from([SHORT_COUNT]),
                 ..FakeState::default()
             })),
             constraints,
@@ -81,7 +83,7 @@ impl AwkwardFile {
     }
 
     /// Record a request, refuse it if misaligned, and decide how many bytes it
-    /// moves: the first transfer is short, every later one is complete.
+    /// moves: the first transfers are short, every later one is complete.
     fn admit(&self, offset: u64, buf: &[u8]) -> io::Result<usize> {
         let aligned = self.constraints.check(offset, buf).is_ok();
         let mut state = self.state();
@@ -96,12 +98,10 @@ impl AwkwardFile {
                 "misaligned request refused by the device",
             ));
         }
-        state.served += 1;
-        Ok(if state.served == 1 {
-            SHORT_COUNT.min(buf.len())
-        } else {
-            buf.len()
-        })
+        Ok(state
+            .short
+            .pop_front()
+            .map_or(buf.len(), |moved| moved.min(buf.len())))
     }
 }
 
@@ -286,6 +286,68 @@ async fn a_short_read_is_completed_without_an_invalid_request() {
     let state = recorder.state();
     assert_every_request_aligned(&state);
     assert_eq!(state.requests.len(), 2, "{:?}", state.requests);
+}
+
+/// The second transfer can be short too, and stop before the first one did:
+/// it starts again from the boundary below. That is no error, and the next
+/// one completes it, for a write and a read, borrowed and owned.
+#[tokio::test]
+async fn a_second_short_transfer_that_stops_earlier_is_tried_again() {
+    let expected = pattern(BLOCK);
+    for owned in [false, true] {
+        let (recorder, blocks) = awkward_blocks(0);
+        recorder.state().short = VecDeque::from([1100, 864, 512]);
+        let mut page = blocks.buffer(1).expect("buffer allocation");
+        page.as_mut_slice().copy_from_slice(&expected);
+        if owned {
+            blocks.write_blocks_aligned(0, page).await.map(drop)
+        } else {
+            blocks.write_blocks(0, page.as_slice()).await
+        }
+        .expect("the write goes on");
+        assert_eq!(recorder.state().bytes, expected);
+        assert_eq!(recorder.state().requests.len(), 4);
+
+        recorder.state().short = VecDeque::from([1100, 864, 512]);
+        let mut page = blocks.buffer(1).expect("buffer allocation");
+        let read = if owned {
+            blocks.read_blocks_aligned(0, page).await
+        } else {
+            blocks
+                .read_blocks(0, page.as_mut_slice())
+                .await
+                .map(|()| page)
+        }
+        .expect("the read goes on");
+        assert_eq!(read.as_slice(), expected);
+        let state = recorder.state();
+        assert_eq!(state.requests.len(), 8);
+        assert_every_request_aligned(&state);
+    }
+}
+
+/// A file that never goes further does not keep the loop for ever, and a file
+/// that moves nothing is refused at once.
+#[tokio::test]
+async fn a_transfer_that_never_goes_further_fails() {
+    for (stuck_at, write_kind, tries) in [
+        (864, io::ErrorKind::InvalidData, 17),
+        (0, io::ErrorKind::WriteZero, 2),
+    ] {
+        let short = || std::iter::once(1100).chain([stuck_at; 50]).collect();
+        let (recorder, blocks) = awkward_blocks(BLOCK);
+        let mut page = blocks.buffer(1).expect("buffer allocation");
+        recorder.state().short = short();
+        let write = blocks.write_blocks(0, page.as_slice()).await;
+        assert_eq!(write.expect_err("the write stops").kind(), write_kind);
+        assert_eq!(recorder.state().requests.len(), tries);
+
+        recorder.state().short = short();
+        let read = blocks.read_blocks(0, page.as_mut_slice()).await;
+        let kind = read.expect_err("the read stops").kind();
+        assert_eq!(kind, io::ErrorKind::InvalidData);
+        assert_eq!(recorder.state().requests.len(), 2 * tries);
+    }
 }
 
 /// A transfer that starts at a later block still resumes on a boundary the
