@@ -1007,7 +1007,7 @@ impl StorageEngine {
             // writes again what it reads right.
             for sector in &sectors {
                 if !file.image.is_dirty(*sector) {
-                    file.image.mark_damaged(*sector..*sector + 1);
+                    file.image.mark_rolled_back_whole(*sector);
                 }
             }
             // A write beside the bytes that the cache dropped ends the mark of

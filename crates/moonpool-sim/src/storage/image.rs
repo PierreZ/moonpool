@@ -1731,6 +1731,20 @@ impl FileImage {
         runs
     }
 
+    /// Mark the whole of `sector` after a rollback, unless it holds a key. In
+    /// a sector with keys, [`rolled_back_in`](Self::rolled_back_in) names each
+    /// byte that the store lost. The other records there read as before, and a
+    /// store never writes again what it reads right, so a mark on them would
+    /// stay for ever. With no key, a lost zero looks like space that held
+    /// nothing, and only this mark tells the loss.
+    pub(crate) fn mark_rolled_back_whole(&mut self, sector: u64) {
+        let size = SECTOR_SIZE as u64;
+        let bytes = sector * size..(sector + 1) * size;
+        if self.keys.overlapping(bytes).next().is_none() {
+            self.mark_damaged(sector..sector + 1);
+        }
+    }
+
     /// Whether the unsynced write on `sector` left it as it was: the whole
     /// sector is durable, holds the same bytes in both images, and carries
     /// the same latent fault, unreadable and damage marks in both. A write

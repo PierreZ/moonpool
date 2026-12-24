@@ -1769,16 +1769,17 @@ impl StorageState {
             .collect()
     }
 
-    /// After a crash of `owner`: mark damaged every sector of the file that
-    /// held something durable before the crash
-    /// ([`SectorResolution::held`](crate::storage::faults::SectorResolution::held))
-    /// and that the crash did not keep new, when the machine holds a copy
-    /// of some shard. The copy stays damaged until the store rewrites,
-    /// truncates or deletes those bytes. A mark on a whole sector ends with
-    /// any write there, so the bytes that the crash rolled back
-    /// ([`FileCrashReport::rolled_back`](crate::storage::faults::FileCrashReport::rolled_back))
-    /// also get a mark of their own: a write of the record beside them does
-    /// not repair them.
+    /// After a crash of `owner`: mark damaged what the crash rolled back in
+    /// the sectors of the file that held something durable
+    /// ([`SectorResolution::held`](crate::storage::faults::SectorResolution::held)),
+    /// when the machine holds a copy of some shard. The copy stays damaged
+    /// until the store rewrites, truncates or deletes those bytes. The marks
+    /// are on the bytes that changed
+    /// ([`FileCrashReport::rolled_back`](crate::storage::faults::FileCrashReport::rolled_back)):
+    /// a write of the record beside them does not repair them, and that
+    /// record is not damaged. A sector with no key gets a mark on the whole
+    /// of it. The other outcomes of a crash mark their own bytes on the
+    /// image.
     pub(crate) fn mark_torn_copies(
         &mut self,
         owner: IpAddr,
@@ -1795,7 +1796,7 @@ impl StorageState {
             .resolutions
             .iter()
             .filter(|resolution| {
-                resolution.outcome != crate::storage::faults::CrashOutcome::KeptNew
+                resolution.outcome == crate::storage::faults::CrashOutcome::KeptOld
                     && resolution.held
             })
             .map(|resolution| resolution.sector)
@@ -1807,7 +1808,7 @@ impl StorageState {
             return;
         };
         for sector in torn {
-            file.image.mark_damaged(sector..sector + 1);
+            file.image.mark_rolled_back_whole(sector);
         }
         for bytes in &report.rolled_back {
             file.image.mark_damaged_bytes(bytes.clone());
@@ -3371,7 +3372,10 @@ mod tests {
     /// Two records share a sector. A crash, or a writeback that fails, gives
     /// one of them its old bytes back, and the code then writes the other
     /// again: that repairs no byte of the first, which stays damaged until the
-    /// code writes it again. (Seed 15121764477364851725 of `sim-shards`.)
+    /// code writes it again. (Seed 15121764477364851725 of `sim-shards`.) The
+    /// other record never lost a byte, so nothing marks it, not even before
+    /// that write: a store that repairs nothing never writes it for that.
+    /// (Seed 136196905261404835 of `sim-shards`.)
     #[test]
     fn a_write_beside_a_rolled_back_record_does_not_repair_it() {
         for crash in [true, false] {
@@ -3403,9 +3407,10 @@ mod tests {
             }
             sim.set_storage_config(quiet);
             let two = BTreeSet::from([2]);
-            assert!(
-                records_damaged_on_a(&sim).is_superset(&two),
-                "crash {crash}: lost"
+            assert_eq!(
+                records_damaged_on_a(&sim),
+                two,
+                "crash {crash}: only the record that lost its bytes"
             );
             write_beside(&mut sim, A, 1, (4, false));
             assert_eq!(
