@@ -1978,6 +1978,84 @@ fn a_commit_declares_its_batch_as_one_unit_on_the_bytes_it_writes() {
     });
 }
 
+type Said = (String, std::ops::Range<u64>);
+
+/// Keeps each growth that the code declared: the zeros, and the bytes that
+/// must be sound beside garbage in them.
+struct GrowthsSaid(std::rc::Rc<std::cell::RefCell<Vec<[Said; 2]>>>);
+
+impl moonpool_buggify::record::Sink for GrowthsSaid {
+    fn declare(&self, _: moonpool_buggify::record::Record) {}
+
+    fn grow(
+        &self,
+        zeros: &moonpool_buggify::record::Location,
+        beside: &moonpool_buggify::record::Location,
+    ) {
+        let said = [zeros, beside].map(|at| (at.path.clone(), at.bytes.clone()));
+        self.0.borrow_mut().push(said);
+    }
+}
+
+/// A commit that grows a file with zeros says where garbage in them can stop
+/// an open: anywhere in the hint file, beside the next entry header, and in
+/// that header, beside the free slots of the hint file. The first batch of a
+/// pair does it too. Zeros past the next header stop nothing.
+#[test]
+fn a_commit_declares_the_zeros_it_grows_each_file_with() {
+    runtime().block_on(async {
+        let mut sim = sim(63);
+        // With a step this large, a batch of two blocks grows its file too.
+        let config = JournalConfig {
+            grow_step: 64 << 10,
+            max_file_size: 256 << 10,
+            ..config()
+        };
+        let created = run(&mut sim, move |provider| async move {
+            Journal::<_>::create(provider, DIR, JOURNAL, config, b"born").await
+        });
+        let mut journal = created.await.expect("create");
+        let said = std::rc::Rc::<std::cell::RefCell<Vec<[Said; 2]>>>::default();
+        let mut held = [4096, 4096];
+        let mut seen = [0; 3];
+        for position in 1..=24 {
+            // Some entries are larger than the zeros that are left.
+            let len = if position % 3 == 0 { 5000 } else { 100 };
+            moonpool_buggify::record::set_sink(Box::new(GrowthsSaid(said.clone())));
+            journal = put(&mut sim, journal, &[(position, 1, len)]).await;
+            moonpool_buggify::record::clear_sink();
+            assert_eq!(journal.pairs(), [1], "one pair holds them all");
+            let ((hint, hint_at), _) = spots(&journal, position);
+            let (data, header) = header_spot(&journal, position);
+            let [next_hint, next] = [hint_at, header].map(|at| at / 4096 * 4096);
+            let now = [&data, &hint].map(|path| {
+                let bytes = sim.process_file_durable_bytes(ip(), path);
+                bytes.expect("a file of the pair").len() as u64
+            });
+            let entry = (data.clone(), next..next + 72);
+            let mut expected = Vec::new();
+            // A write that ends where its file ends appended, with no zeros.
+            let zeros_in_data = now[0] > held[0] && now[0] > next + 4096 * (1 + len as u64 / 4096);
+            if zeros_in_data && next == held[0] {
+                expected.push([entry.clone(), (hint.clone(), next_hint..held[1])]);
+                seen[0] += 1;
+            } else if zeros_in_data {
+                seen[1] += 1;
+            }
+            if now[1] > held[1] {
+                expected.push([(hint, held[1]..now[1]), entry]);
+                seen[2] += 1;
+            }
+            assert_eq!(said.take(), expected, "batch {position}: {held:?}, {now:?}");
+            if position == 1 {
+                assert!(seen[2] > 0, "the first batch of a pair");
+            }
+            held = now;
+        }
+        assert!(seen.iter().all(|times| *times > 0), "{seen:?}");
+    });
+}
+
 /// Keeps whether the code gave its store up.
 struct GivenUp(std::rc::Rc<std::cell::Cell<bool>>);
 

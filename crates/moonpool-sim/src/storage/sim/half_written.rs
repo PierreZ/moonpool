@@ -212,6 +212,12 @@ impl StorageState {
             for (sector, rewritten) in &mut file.garbage {
                 *rewritten &= !sectors.contains(sector);
             }
+            // A write past the durable end is gone, and its length may stay.
+            for sector in sectors {
+                if file.image.reads_fill_garbage(*sector) {
+                    file.garbage.insert(*sector, false);
+                }
+            }
         }
         self.unit_bytes_taken(file_id, sectors);
         self.settle_short_writes(file_id);

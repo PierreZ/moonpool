@@ -1877,6 +1877,20 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         Ok(())
     }
 
+    /// Whether the journal says its units of writes ([`crate::records`]).
+    fn declares_units(&self) -> bool {
+        (self.config.shard.is_some() || self.config.declares_unnamed())
+            && moonpool_buggify::record::is_active()
+    }
+
+    /// The paths of the data file and the hint file of pair `file`.
+    fn paths(&self, file: u64) -> (String, String) {
+        (
+            format!("{}/{}", self.dir, data_name(file)),
+            format!("{}/{}", self.dir, hint_name(file)),
+        )
+    }
+
     /// Declare a batch as one unit of writes in the two files of its pair,
     /// and the puts of it as records of the journal's shard, when it
     /// names one ([`crate::records`]): each put's hint record, its key in
@@ -1891,13 +1905,10 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         (writes, located): (&[Write<K>], &[Located]),
         (slots_end, hint_end, data_end): (u64, u64, u64),
     ) {
-        if (self.config.shard.is_none() && !self.config.declares_unnamed())
-            || !moonpool_buggify::record::is_active()
-        {
+        if !self.declares_units() {
             return;
         }
-        let data = format!("{}/{}", self.dir, data_name(file));
-        let hint = format!("{}/{}", self.dir, hint_name(file));
+        let (data, hint) = self.paths(file);
         moonpool_buggify::record::unit(|| {
             [
                 (&data, self.data_end..data_end),
@@ -1973,6 +1984,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             self.reserved = true;
         }
         let pair = &self.pairs[&active];
+        let units = self.declares_units().then(|| self.paths(active));
+        let (next, hint_len) = ((data.0, hint.0), self.hint_grown);
         let mut grown = false;
         for (file, end, (from, to), hints) in [
             (&pair.data, &mut self.data_grown, data, false),
@@ -1993,6 +2006,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             let large = to - from > self.config.grow_step / 4;
             if !large && target > to {
                 let zeros = block_buf(usize_of(target - *end));
+                if let Some(paths) = &units {
+                    records::declare_growth(paths, next, hint_len, *end..target, hints);
+                }
                 match write_blocks_durable(file, *end / BLOCK_U64, zeros).await {
                     Ok(_) => {
                         *end = target;
@@ -2008,6 +2024,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 // next open to write these hints, and the disk may be full
                 // by then: they get their blocks before any entry lands.
                 let zeros = block_buf(usize_of(to - *end));
+                if let Some(paths) = &units {
+                    records::declare_growth(paths, next, hint_len, *end..to, hints);
+                }
                 write_blocks_durable(file, *end / BLOCK_U64, zeros).await?;
                 grown = true;
             }

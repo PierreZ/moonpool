@@ -44,6 +44,9 @@ pub struct RpcStats {
     pub checksum_failures: u64,
     /// Of those, peers that speak no supported protocol version.
     pub version_rejections: u64,
+    /// Connections whose peer did not complete the handshake in time (frozen,
+    /// slow or cut off): not a protocol violation.
+    pub handshake_timeouts: u64,
     /// Connections whose stream ended inside a frame: a cut, not a
     /// protocol violation.
     pub truncated_sessions: u64,
@@ -239,6 +242,7 @@ pub(crate) struct Counters {
     pub(crate) adopted_connections: AtomicU64,
     pub(crate) replaced_connections: AtomicU64,
     pub(crate) pings_sent: AtomicU64,
+    pub(crate) handshake_timeouts: AtomicU64,
     pub(crate) ping_timeouts: AtomicU64,
     pub(crate) idle_closes: AtomicU64,
     pub(crate) unverified_listen_addresses: AtomicU64,
@@ -363,6 +367,7 @@ impl Counters {
             adopted_connections: load(&self.adopted_connections),
             replaced_connections: load(&self.replaced_connections),
             pings_sent: load(&self.pings_sent),
+            handshake_timeouts: load(&self.handshake_timeouts),
             ping_timeouts: load(&self.ping_timeouts),
             idle_closes: load(&self.idle_closes),
             unverified_listen_addresses: load(&self.unverified_listen_addresses),

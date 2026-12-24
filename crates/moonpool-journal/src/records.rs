@@ -47,7 +47,9 @@
 //! Both kinds of journal say each batch, tombstones included, as one unit
 //! of writes in the two files (`moonpool_buggify::record::unit`): an open
 //! that reads a torn last batch cannot tell damage beside it from a second
-//! fault in an acknowledged one.
+//! fault in an acknowledged one. They also say each growth of a file
+//! ([`declare_growth`]), because a crash can leave garbage in place of the
+//! zeros.
 //!
 //! Outside a simulation, and when the journal names no shard and claims
 //! nothing, nothing is declared and the arguments are not evaluated.
@@ -56,7 +58,7 @@ use std::ops::Range;
 
 use moonpool_buggify::record::Location;
 
-use crate::format::Kind;
+use crate::format::{ENTRY_HEADER_U64, Kind};
 use crate::key::Key;
 use crate::recover::Resolved;
 
@@ -78,6 +80,30 @@ pub(crate) fn declare(shard: &str, id: u64, locations: &[(&str, Range<u64>)]) {
 pub(crate) fn declare_entries(data: &str, puts: &[Put]) {
     for put in puts {
         declare("", put.id, &[(data, put.entry.clone())]);
+    }
+}
+
+/// Declare the zeros written next at `zeros`, past the end of one file of the
+/// pair at the paths `(data, hint)`: of the hint file with `in_hint`, or
+/// else of the data file. The `next` batch starts at `(data, hint)`, and the
+/// hint file is `hint_len` bytes long.
+///
+/// An open looks for a last batch whose hints were written: any damage in the
+/// hint file past the last batch, beside a next entry header that is not
+/// zeros. Garbage from a growth can be the one or the other. No open reads
+/// zeros of the data file that start past the next header.
+pub(crate) fn declare_growth(
+    (data, hint): &(String, String),
+    next: (u64, u64),
+    hint_len: u64,
+    zeros: Range<u64>,
+    in_hint: bool,
+) {
+    let header = next.0..next.0 + ENTRY_HEADER_U64;
+    if in_hint {
+        moonpool_buggify::record::grow(|| [(hint, zeros), (data, header)]);
+    } else if zeros.start == next.0 {
+        moonpool_buggify::record::grow(|| [(data, header), (hint, next.1..hint_len)]);
     }
 }
 

@@ -1680,12 +1680,12 @@ pub(crate) struct Hypothesis {
     /// [`StorageState::cut_files_of`]: super::state::StorageState::cut_files_of
     pub(crate) cut: BTreeSet<Arc<str>>,
     /// The files beside a torn part of a unit of writes, now or with this
-    /// fault, each with the byte from which damage costs the copy
+    /// fault, each with the bytes where damage costs the copy
     /// ([`StorageState::exposed_by_units`] fills it in). What a crash itself
     /// tears is not that damage: the code writes one part after the other.
     ///
     /// [`StorageState::exposed_by_units`]: super::state::StorageState::exposed_by_units
-    pub(crate) exposed: BTreeMap<Arc<str>, u64>,
+    pub(crate) exposed: BTreeMap<Arc<str>, Vec<Range<u64>>>,
     /// The wrong bytes that the fault itself writes, by normalized path. Not
     /// what a crash tears, and not a write that a failed writeback stranded:
     /// both only take a write back.
@@ -1791,9 +1791,9 @@ impl Hypothesis {
         }
         self.bare_damage_in(path, image, runs).then(|| {
             self.cut.contains(path)
-                || self.exposed.get(path).is_some_and(|from| {
-                    self.bare_mark_in(path, image, runs, *from)
-                        || self.strikes_bare(&self.strikes, path, image, runs, *from)
+                || self.exposed.get(path).into_iter().flatten().any(|within| {
+                    self.bare_mark_in(path, image, runs, within)
+                        || self.strikes_bare(&self.strikes, path, image, runs, within)
                 })
         })
     }
@@ -1831,8 +1831,8 @@ impl Hypothesis {
     /// Whether a damaged byte of `path` (marked on `image`, or struck by
     /// the fault) carries none of `runs`.
     fn bare_damage_in(&self, path: &str, image: &FileImage, runs: &[(Range<u64>, Key)]) -> bool {
-        self.bare_mark_in(path, image, runs, 0)
-            || self.strikes_bare(&self.damage, path, image, runs, 0)
+        self.bare_mark_in(path, image, runs, &(0..u64::MAX))
+            || self.strikes_bare(&self.damage, path, image, runs, &(0..u64::MAX))
     }
 
     /// The end of `path` as the fault's own write leaves it.
@@ -1847,14 +1847,14 @@ impl Hypothesis {
             .max(image.size())
     }
 
-    /// Whether a damage mark of `image` is on bytes at `from` or later that
+    /// Whether a damage mark of `image` is on bytes `within` a range that
     /// carry none of `runs`.
     fn bare_mark_in(
         &self,
         path: &str,
         image: &FileImage,
         runs: &[(Range<u64>, Key)],
-        from: u64,
+        within: &Range<u64>,
     ) -> bool {
         let size = crate::storage::SECTOR_SIZE as u64;
         let visible = self.visible_end(path, image);
@@ -1862,12 +1862,13 @@ impl Hypothesis {
         // unsynced length may survive it, and a sector the crash keeps new
         // keeps its marks. The price takes that worse side.
         image.damaged_sectors().into_iter().any(|sector| {
-            let bytes = (sector * size).max(from)..((sector + 1) * size).min(visible);
+            let bytes = (sector * size).max(within.start)
+                ..((sector + 1) * size).min(visible).min(within.end);
             bytes.start < bytes.end && gaps_in(runs, bytes).any(|gap| image.damage_overlaps(gap))
         })
     }
 
-    /// Whether one of `strikes` hits bytes of `path` at `from` or later that
+    /// Whether one of `strikes` hits bytes of `path` `within` a range that
     /// carry none of `runs`.
     fn strikes_bare(
         &self,
@@ -1875,7 +1876,7 @@ impl Hypothesis {
         path: &str,
         image: &FileImage,
         runs: &[(Range<u64>, Key)],
-        from: u64,
+        within: &Range<u64>,
     ) -> bool {
         let end = if self.crash {
             image.durable_size()
@@ -1883,7 +1884,8 @@ impl Hypothesis {
             self.visible_end(path, image)
         };
         strikes.iter().filter(|(at, _)| at == path).any(|(_, hit)| {
-            gaps_in(runs, hit.start.max(from)..hit.end.min(end))
+            let end = hit.end.min(end).min(within.end);
+            gaps_in(runs, hit.start.max(within.start)..end)
                 .next()
                 .is_some()
         })
@@ -2088,6 +2090,16 @@ impl StorageEngine {
         locations: &[moonpool_buggify::record::Location],
     ) {
         self.state.declare_unit(owner, locations);
+    }
+
+    /// Keep a [`grow`](moonpool_buggify::record::grow) of a task of `owner`.
+    pub(crate) fn declare_growth(
+        &mut self,
+        owner: IpAddr,
+        zeros: &moonpool_buggify::record::Location,
+        beside: &moonpool_buggify::record::Location,
+    ) {
+        self.state.declare_growth(owner, zeros, beside);
     }
 
     /// Keep a [`give_up`](moonpool_buggify::record::give_up) of a task of

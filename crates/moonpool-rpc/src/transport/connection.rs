@@ -36,6 +36,9 @@ pub(crate) enum CloseReason {
     Checksum(String),
     /// The peer speaks no protocol version this build supports.
     Version(String),
+    /// The peer did not complete this step of the handshake in time. It is
+    /// frozen, slow or cut off: a failure, but not a protocol violation.
+    HandshakeTimeout(&'static str),
     /// Nothing arrived within the ping timeout.
     PingTimeout,
     /// Closed from this side (control budget exceeded, a reply that cannot

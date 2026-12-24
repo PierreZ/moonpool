@@ -132,6 +132,7 @@ impl MetricsSource for RpcMetrics {
             counter("truncated_sessions", stats.truncated_sessions),
             counter("drained_connections", stats.drained_connections),
             counter("calls_cut_by_replacement", stats.calls_cut_by_replacement),
+            counter("handshake_timeouts", stats.handshake_timeouts),
             counter("ping_timeouts", stats.ping_timeouts),
             counter("idle_closes", stats.idle_closes),
             counter("streams_opened", stats.streams_opened),

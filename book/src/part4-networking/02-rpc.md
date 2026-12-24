@@ -184,7 +184,9 @@ written calls get their replies, and the monitor closes it once nothing is
 owed. A healthy peer never fails a call because of the tie-break
 (`RpcStats::drained_connections`, `calls_cut_by_replacement`). A session cut
 inside a frame counts as `truncated_sessions`, not as a protocol violation,
-because a network failure is not a peer that broke the protocol. All of this timing
+because a network failure is not a peer that broke the protocol. A peer that
+does not answer the handshake in time counts as `handshake_timeouts` for the
+same reason. All of this timing
 is one plain struct, `PeerPolicy`, inside `RpcConfig`, so the simulation
 pushes every field to an extreme on some seeds.
 

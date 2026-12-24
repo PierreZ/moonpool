@@ -852,6 +852,10 @@ impl<P: RpcProviders> Shared<P> {
                 Counters::bump(&self.counters.truncated_sessions);
                 tracing::debug!(peer = %connection.peer(), %detail, "rpc session cut inside a frame");
             }
+            CloseReason::HandshakeTimeout(step) => {
+                Counters::bump(&self.counters.handshake_timeouts);
+                tracing::warn!(peer = %connection.peer(), %step, "rpc peer did not answer the handshake in time, connection closed");
+            }
             CloseReason::PingTimeout => {
                 Counters::bump(&self.counters.ping_timeouts);
                 tracing::debug!(peer = %connection.peer(), "rpc connection failed its ping");
