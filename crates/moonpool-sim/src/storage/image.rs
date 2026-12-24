@@ -36,11 +36,11 @@
 //! Faults are applied on read, never stored in the pristine bytes, and every
 //! corruption is seeded from the sector it damages: a latent fault flips one
 //! bit at a position inside the sector that depends only on the sector index
-//! and its content when the fault strikes, and stays there. Re-reading a damaged sector returns the same damaged
-//! bytes whatever the range of the read, so a retry never heals and a read
-//! split in parts sees the same damage as one whole read. A read that does
-//! not cover the damaged byte returns clean bytes. All randomness comes from
-//! the simulation's one stream.
+//! and its content when the fault strikes, and stays there. Re-reading a
+//! damaged sector returns the same damaged bytes whatever the range of the
+//! read, so a retry never heals and a read split in parts sees the same
+//! damage as one whole read. A read that does not cover the damaged byte
+//! returns clean bytes. All randomness comes from the simulation's one stream.
 //!
 //! ## Durable damage
 //!
@@ -1198,17 +1198,22 @@ impl FileImage {
     }
 
     /// Plant a latent read fault on `sectors`: reads return deterministically
-    /// corrupted bytes until the sectors are rewritten.
+    /// corrupted bytes until the sectors are rewritten. A sector that has one
+    /// keeps it: another in its place would repair the byte of the first.
     #[instrument(level = "trace", skip(self))]
     pub fn corrupt(&mut self, sectors: Range<u64>) {
         for sector in sectors {
             let held = self.visible_bounds(sector);
-            let Some((at, bit)) = latent_flip(sector, &self.visible[held.clone()]) else {
+            let new = || {
+                latent_flip(sector, &self.visible[held.clone()])
+                    .map(|(at, bit)| (held.start + at, bit))
+            };
+            let Some(flip) = self.faults.on(sector).or_else(new) else {
                 continue;
             };
-            self.faults.set(sector, (held.start + at, bit));
+            self.faults.set(sector, flip);
             if !self.dirty.is_set(as_index(sector)) {
-                self.durable_faults.set(sector, (held.start + at, bit));
+                self.durable_faults.set(sector, flip);
             }
         }
     }
@@ -3079,7 +3084,8 @@ mod tests {
     }
 
     /// Rot meets a latent fault in one sector: the byte that the latent fault
-    /// damaged reads wrong until a write, wherever the rot strikes.
+    /// damaged reads wrong until a write, wherever the rot strikes, and also
+    /// when a second latent fault strikes the sector after it.
     #[test]
     fn rot_never_repairs_a_latent_fault() {
         let read = |image: &FileImage| {
@@ -3102,6 +3108,12 @@ mod tests {
                 assert!(image.corrupt_bytes(rot));
                 let now = read(&image)[struck];
                 assert_ne!(now, wrote[struck], "content {content}, byte {struck}");
+                image.corrupt(0..1);
+                let now = read(&image)[struck];
+                assert_ne!(
+                    now, wrote[struck],
+                    "twice, content {content}, byte {struck}"
+                );
             }
         }
     }
@@ -3224,7 +3236,7 @@ mod tests {
         const SECTORS: u64 = 3;
         let size = SECTORS * SECTOR_SIZE as u64;
         let (mut rotted, mut rotted_again) = (0, 0);
-        for seed in 0..1_500 {
+        for seed in 0..2_000 {
             seeded(seed);
             let mut image = image(0);
             let mut steps = Vec::new();
