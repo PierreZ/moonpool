@@ -47,7 +47,9 @@
 //! Both kinds of journal say each batch, tombstones included, as one unit
 //! of writes in the two files (`moonpool_buggify::record::unit`): an open
 //! that reads a torn last batch cannot tell damage beside it from a second
-//! fault in an acknowledged one. They also say each growth of a file
+//! fault in an acknowledged one. The open says the last batch again when it
+//! writes the hints back, with the entries as bytes that it keeps. They also
+//! say each growth of a file
 //! ([`declare_growth`]), because a crash can leave garbage in place of the
 //! zeros.
 //!

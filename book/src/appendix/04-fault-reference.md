@@ -72,7 +72,7 @@ A crash (any `RebootKind::Crash`, `CrashAndWipe`, `crash_self`, or a disk crash 
 | `KeptOld` | The sector holds the bytes before the write, with any latent fault or damage those bytes had. A sector whose fault weight is zero at the crash stays healed. |
 | `KeptNew` | The write survived. A write that put the bytes the sector already held always resolves here, with its `record!` keys. |
 | `Lost` | The sector holds the fill pattern (`garbage_fill_probability` chooses garbage over zeros). |
-| `LatentFault` | The sector reads back with one flipped bit until rewritten. The bit is at a fixed position in the sector: a read that covers it sees the same damage whatever its range, and damage to the rest of the sector does not move it. |
+| `LatentFault` | The sector reads back with one flipped bit until rewritten. The bit is at a fixed position in the sector: a read that covers it sees the same damage whatever its range, and damage to the rest of the sector does not move it. Only a write ends it: when a shrink cuts the bad byte off and a crash brings the old length back, the byte reads wrong again. |
 | `Shorn` | Part of the sector is old, part new. |
 
 `clean_crash_probability` makes some crashes lose nothing. `correlated_rollback_probability` and `correlated_rollback_max_run` roll back a run of adjacent sectors together. `length_survives_crash_probability` decides whether an unsynced `set_len` survives. `FileCrashReport` lists the outcome per sector (`clean_kept` lists the sectors a clean crash kept); `SimWorld::take_storage_crash_reports()` drains them.

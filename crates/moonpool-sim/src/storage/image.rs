@@ -203,41 +203,69 @@ fn set_bits(words: impl Iterator<Item = u64>) -> impl Iterator<Item = u64> {
     })
 }
 
-/// The latent read faults of one image of a file: by sector, the offset in the
-/// file of the one byte that reads wrong, and the bit of it that a read flips.
+/// The latent read faults of one image of a file: by offset in the file, a
+/// byte that reads wrong, and the bit of it that a read flips.
 ///
 /// Both are fixed when the fault is planted. The bytes beside it can change
 /// with no write to the sector (rot, a new length), and the wrong byte must
 /// not move with them: it would damage another record, and nobody judged that.
 #[derive(Debug, Clone, Default)]
-struct LatentFaults(BTreeMap<u64, (usize, u8)>);
+struct LatentFaults(BTreeMap<usize, u8>);
 
 impl LatentFaults {
-    /// The byte and the bit that read wrong in `sector`.
-    fn on(&self, sector: u64) -> Option<(usize, u8)> {
-        self.0.get(&sector).copied()
+    /// The bytes and the bits that read wrong in `bytes` of the file.
+    fn within(&self, bytes: Range<usize>) -> impl Iterator<Item = (usize, u8)> + '_ {
+        self.0
+            .range(bytes.start..bytes.end.max(bytes.start))
+            .map(|(at, bit)| (*at, *bit))
     }
 
-    fn set(&mut self, sector: u64, flip: (usize, u8)) {
-        self.0.insert(sector, flip);
+    /// The bytes and the bits that read wrong in `sector`.
+    fn on(&self, sector: u64) -> impl Iterator<Item = (usize, u8)> + '_ {
+        self.within(clamp_sector(sector, usize::MAX))
+    }
+
+    fn any_on(&self, sector: u64) -> bool {
+        self.on(sector).next().is_some()
+    }
+
+    fn set(&mut self, (at, bit): (usize, u8)) {
+        self.0.insert(at, bit);
     }
 
     fn clear(&mut self, sector: u64) {
-        self.0.remove(&sector);
+        let ended: Vec<(usize, u8)> = self.on(sector).collect();
+        for (at, _) in ended {
+            self.0.remove(&at);
+        }
     }
 
     /// The file has `len` bytes now: the faults past them end.
     fn resize(&mut self, len: usize) {
-        self.0.retain(|_, (at, _)| *at < len);
+        self.0.split_off(&len);
     }
 
-    /// Hold on `sector` what `from` holds there, in an image of `len` bytes.
-    fn copy_sector(&mut self, from: &Self, sector: u64, len: usize) {
-        match from.on(sector).filter(|(at, _)| *at < len) {
-            Some(flip) => self.set(sector, flip),
-            None => self.clear(sector),
-        }
+    /// Hold on `sector` what `from` holds there, in an image of `len` bytes,
+    /// and what this holds in `kept`, all inside `sector`.
+    fn copy_around(&mut self, from: &Self, sector: u64, len: usize, kept: &[Range<usize>]) {
+        let kept: Vec<(usize, u8)> = kept
+            .iter()
+            .flat_map(|bytes| self.within(bytes.clone()))
+            .collect();
+        self.clear(sector);
+        self.0.extend(from.on(sector).filter(|(at, _)| *at < len));
+        self.0.extend(kept);
     }
+}
+
+/// What [`FileImage::drop_cache`] took from the file.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DroppedCache {
+    /// The sectors that read their durable bytes again.
+    pub sectors: Vec<u64>,
+    /// Those of them whose dropped bytes a sync had reported durable: a lying
+    /// sync, whose cost shows here and not at the next crash.
+    pub lost_synced: Vec<u64>,
 }
 
 /// Deterministic fill for never-written and lost sectors: zeros or per-sector
@@ -493,13 +521,9 @@ impl FileImage {
         let start = as_index(offset);
         buf.copy_from_slice(&self.visible[start..start + buf.len()]);
 
-        for sector in super::faults::sector_range(offset, buf.len()) {
-            // The read shows the flip only when it covers that byte.
-            if let Some((at, bit)) = self.faults.on(sector)
-                && (start..start + buf.len()).contains(&at)
-            {
-                buf[at - start] ^= 1 << bit;
-            }
+        // The read shows a flip only when it covers that byte.
+        for (at, bit) in self.faults.within(start..start + buf.len()) {
+            buf[at - start] ^= 1 << bit;
         }
         Ok(())
     }
@@ -766,6 +790,7 @@ impl FileImage {
         } else {
             self.committed[range.clone()].copy_from_slice(&self.visible[range.clone()]);
             self.commit_keys(sector);
+            self.heal_immune(sector, weight);
             self.commit_marks(sector, &range);
             if range == self.visible_bounds(sector) {
                 self.dirty.clear(index);
@@ -880,7 +905,7 @@ impl FileImage {
             let held = self.visible.get(as_index(bytes.start)..as_index(bytes.end));
             let meant = &data[as_index(start - offset)..as_index(bytes.end - offset)];
             let index = as_index(sector);
-            let faulty = self.faults.on(sector).is_some()
+            let faulty = self.faults.any_on(sector)
                 || self.unreadable.is_set(index)
                 || self.damage_overlaps(bytes.clone());
             start = bytes.end;
@@ -899,14 +924,22 @@ impl FileImage {
     /// the fill pattern, as a never-written extent does. A sector a sync
     /// will flush stays. A sector whose durable bytes are the ones of its
     /// write loses nothing, as in [`fail_writeback`](Self::fail_writeback):
-    /// it keeps the keys of the write. Returns the sectors it dropped.
+    /// it keeps the keys of the write.
+    ///
+    /// A dropped sector that a sync lied about loses what the sync reported
+    /// durable, unless the device holds the same bytes. That is judged here, as
+    /// at a crash: nothing holds the lost bytes any more, and the store can
+    /// read the old ones at once.
     #[instrument(level = "trace", skip(self))]
-    pub fn drop_cache(&mut self) -> Vec<u64> {
+    pub fn drop_cache(&mut self) -> DroppedCache {
         let (same, dropped) = self.lost_of(self.stranded.iter_ones().collect(), Vec::new());
         for sector in same {
             self.land_stranded(sector);
         }
+        let mut lost_synced = Vec::new();
         for &sector in &dropped {
+            let taken = self.rolled_back_in(sector);
+            let whole = taken.is_empty() || self.loses_the_whole(sector, true);
             let shared = self.shared_bounds(sector);
             let visible = self.visible_bounds(sector);
             let fill = self.fill.sector(sector);
@@ -928,8 +961,27 @@ impl FileImage {
             if shared == self.visible_bounds(sector) {
                 self.dirty.clear(as_index(sector));
             }
+            if self.lied.is_set(as_index(sector)) {
+                self.lied.clear(as_index(sector));
+                let stamp = self.oracle.get(&sector).copied();
+                if stamp.is_some_and(|stamp| self.keeps_stamp(sector, stamp) == Some(false)) {
+                    assert_reachable!("disk: a dropped cache lost a synced write");
+                    self.oracle.remove(&sector);
+                    if whole {
+                        self.mark_durably(sector);
+                    }
+                    for bytes in taken {
+                        self.damaged.mark_bytes(sector, bytes.clone());
+                        self.durable_damaged.mark_bytes(sector, bytes);
+                    }
+                    lost_synced.push(sector);
+                }
+            }
         }
-        dropped
+        DroppedCache {
+            sectors: dropped,
+            lost_synced,
+        }
     }
 
     /// The device holds the bytes of the stranded `sector` after all: a sync
@@ -945,7 +997,7 @@ impl FileImage {
     fn restore_marks(&mut self, sector: u64) {
         let index = as_index(sector);
         self.faults
-            .copy_sector(&self.durable_faults, sector, self.visible.len());
+            .copy_around(&self.durable_faults, sector, self.visible.len(), &[]);
         copy_bit(&self.durable_unreadable, &mut self.unreadable, index);
         self.damaged.copy_sector(&self.durable_damaged, sector);
         // The durable image can be longer: a shrink not yet durable.
@@ -1018,11 +1070,11 @@ impl FileImage {
         if sim_random::<f64>() < config.clean_crash_probability {
             assert_reachable!("disk crash: clean crash preserved every unsynced write");
             report.clean = true;
-            report.clean_kept = self.keep_unstranded(dirty, weight);
+            report.clean_kept = self.keep_unstranded(dirty.clone(), weight);
         } else {
             let window = correlated_window(&dirty, config);
             let mut correlated_fired = false;
-            for sector in dirty {
+            for &sector in &dirty {
                 let in_window = window.as_ref().is_some_and(|w| w.contains(&sector));
                 correlated_fired |= in_window;
                 let index = as_index(sector);
@@ -1092,6 +1144,10 @@ impl FileImage {
             if correlated_fired {
                 assert_reachable!("disk crash: correlated rollback of a sector run");
             }
+        }
+
+        for sector in dirty {
+            self.heal_immune(sector, weight);
         }
 
         // Converge: the surviving durable image is what the reboot sees.
@@ -1208,12 +1264,15 @@ impl FileImage {
                 latent_flip(sector, &self.visible[held.clone()])
                     .map(|(at, bit)| (held.start + at, bit))
             };
-            let Some(flip) = self.faults.on(sector).or_else(new) else {
-                continue;
-            };
-            self.faults.set(sector, flip);
+            if !self.faults.any_on(sector)
+                && let Some(flip) = new()
+            {
+                self.faults.set(flip);
+            }
             if !self.dirty.is_set(as_index(sector)) {
-                self.durable_faults.set(sector, flip);
+                for flip in self.faults.on(sector) {
+                    self.durable_faults.set(flip);
+                }
             }
         }
     }
@@ -1222,10 +1281,10 @@ impl FileImage {
     /// with the mark of the one byte that reads wrong.
     pub(crate) fn plant_latent(&mut self, sector: u64) {
         self.corrupt(sector..sector + 1);
-        if let Some((at, _)) = self.faults.on(sector) {
-            self.damaged.mark_latent(sector, at as u64);
+        for (at, _) in self.faults.on(sector) {
+            self.damaged.mark_latent(at as u64);
             if !self.dirty.is_set(as_index(sector)) {
-                self.durable_damaged.mark_latent(sector, at as u64);
+                self.durable_damaged.mark_latent(at as u64);
             }
         }
     }
@@ -1324,12 +1383,10 @@ impl FileImage {
             return false;
         }
         let size = SECTOR_SIZE as u64;
-        let mut sectors = bytes.start / size..bytes.end.div_ceil(size);
-        self.unreadable_in(sectors.clone())
+        let flips = &mut (self.faults).within(as_index(bytes.start)..as_index(bytes.end));
+        self.unreadable_in(bytes.start / size..bytes.end.div_ceil(size))
             || self.damaged.flipped_in(bytes)
-            || sectors.any(|sector| {
-                (self.faults.on(sector)).is_some_and(|(at, _)| bytes.contains(&(at as u64)))
-            })
+            || flips.next().is_some()
     }
 
     /// The damaged durable bytes that a shrink cut off and no sync made
@@ -1377,7 +1434,7 @@ impl FileImage {
     /// Whether a sector currently carries a latent read fault.
     #[must_use]
     pub fn is_corrupt(&self, sector: u64) -> bool {
-        self.faults.on(sector).is_some()
+        self.faults.any_on(sector)
     }
 
     /// Make reads and/or writes touching `sectors` fail with an I/O error
@@ -1749,7 +1806,7 @@ impl FileImage {
             || self.durable_keys.overlapping(keyed).next().is_some()
             || self.durable_damaged.is_marked(sector)
             || self.durable_unreadable.is_set(index)
-            || self.durable_faults.on(sector).is_some()
+            || self.durable_faults.any_on(sector)
     }
 
     /// The bytes of `sector` that differ between the unsynced write on it and
@@ -1821,7 +1878,7 @@ impl FileImage {
         !shared.is_empty()
             && shared == self.visible_bounds(sector)
             && self.committed[shared.clone()] == self.visible[shared]
-            && self.durable_faults.on(sector) == self.faults.on(sector)
+            && (self.durable_faults.on(sector)).eq(self.faults.on(sector))
             && same(&self.durable_unreadable, &self.unreadable)
             && self.durable_damaged.same_on(&self.damaged, sector)
     }
@@ -1890,15 +1947,15 @@ impl FileImage {
     /// the whole sector names no byte: it ends here, as with any write.
     fn commit_marks(&mut self, sector: u64, copied: &Range<usize>) {
         let index = as_index(sector);
-        self.durable_faults
-            .copy_sector(&self.faults, sector, self.committed.len());
         copy_bit(&self.unreadable, &mut self.durable_unreadable, index);
         let durable = self.committed_bounds(sector);
         let kept = [
             durable.start..copied.start.clamp(durable.start, durable.end),
             copied.end.clamp(durable.start, durable.end)..durable.end,
-        ]
-        .map(|bytes| bytes.start as u64..bytes.end as u64);
+        ];
+        self.durable_faults
+            .copy_around(&self.faults, sector, self.committed.len(), &kept);
+        let kept = kept.map(|bytes| bytes.start as u64..bytes.end as u64);
         self.durable_damaged
             .copy_around(&self.damaged, sector, &kept);
         // The visible image can be longer.
@@ -1945,14 +2002,32 @@ impl FileImage {
         }
     }
 
+    /// An immune `sector` (its weight is zero) never gets a latent fault back:
+    /// the ones of the device that a write healed, or that a shrink cut off,
+    /// end here. The bytes below them are right.
+    fn heal_immune(&mut self, sector: u64, weight: &dyn Fn(u64) -> f64) {
+        if !self.durable_faults.any_on(sector) || weight(sector) > 0.0 {
+            return;
+        }
+        let gone: Vec<usize> = self
+            .durable_faults
+            .on(sector)
+            .map(|(at, _)| at)
+            .filter(|at| !self.faults.0.contains_key(at))
+            .collect();
+        for at in gone {
+            self.durable_faults.0.remove(&at);
+            self.durable_damaged.end_latent_at(at as u64);
+        }
+    }
+
     /// Whether a crash must land the unsynced write on `sector`: the sector
     /// is immune (its weight is zero), and its durable bytes are wrong. A
     /// crash that kept them would bring back damage that the write healed.
     /// Old or new are both legal, so it lands new, bytes and marks together.
     fn must_heal(&self, sector: u64, weight: &dyn Fn(u64) -> f64) -> bool {
         let index = as_index(sector);
-        let latent =
-            self.durable_faults.on(sector).is_some() || self.durable_unreadable.is_set(index);
+        let latent = self.durable_faults.any_on(sector) || self.durable_unreadable.is_set(index);
         let wrong = self.durable_damaged.has_spans(sector)
             || (!latent && self.durable_damaged.is_marked(sector));
         wrong && weight(sector) <= 0.0
@@ -2050,6 +2125,16 @@ impl FileImage {
         outcome
     }
 
+    /// Whether the durable bytes of `sector` are the ones of `stamp`. `None`
+    /// when a truncation cut a part of them off.
+    fn keeps_stamp(&self, sector: u64, (crc, stamped_len): (u32, usize)) -> Option<bool> {
+        // The sector can be longer than its stamp: a later grow made more
+        // of it addressable. Only the stamped prefix was ever claimed
+        // durable, so only the stamped prefix is held to the claim.
+        let stamped = self.committed[self.committed_bounds(sector)].get(..stamped_len)?;
+        Some(crc32c::crc32c(stamped) == crc)
+    }
+
     /// Verify that every sector a sync reported durable still holds what the
     /// caller was told, and report the ones a lying sync lost.
     ///
@@ -2064,20 +2149,15 @@ impl FileImage {
             .filter(|(sector, _)| !self.stranded.is_set(as_index(**sector)))
             .map(|(s, stamp)| (*s, *stamp))
             .collect();
-        for (sector, (crc, stamped_len)) in stamps {
-            let range = self.committed_bounds(sector);
-            if range.len() < stamped_len {
+        for (sector, stamp) in stamps {
+            let Some(kept) = self.keeps_stamp(sector, stamp) else {
                 // The sector shrank away with a surviving truncation; the
                 // length resolution accounted for it, and comparing a
                 // different number of bytes would be meaningless.
                 self.oracle.remove(&sector);
                 continue;
-            }
-            // The sector can be longer than its stamp: a later grow made more
-            // of it addressable. Only the stamped prefix was ever claimed
-            // durable, so only the stamped prefix is held to the claim.
-            let stamped = range.start..range.start + stamped_len;
-            if crc32c::crc32c(&self.committed[stamped]) == crc {
+            };
+            if kept {
                 continue;
             }
             assert!(
@@ -2532,7 +2612,7 @@ mod tests {
             assert_eq!(image.fail_writeback(false, &always_eligible), vec![1]);
             sync_now(&mut image, &StorageConfiguration::fast_local());
             if drops {
-                assert_eq!(image.drop_cache(), Vec::<u64>::new());
+                assert_eq!(image.drop_cache(), super::DroppedCache::default());
             } else {
                 assert!(
                     image
@@ -2619,13 +2699,20 @@ mod tests {
         sync_now(&mut image, &config);
         image.write(size, &[4; SECTOR_SIZE]);
 
-        assert_eq!(image.drop_cache(), vec![0], "a sector written again stays");
+        assert_eq!(
+            image.drop_cache().sectors,
+            vec![0],
+            "a sector written again stays"
+        );
         let mut buf = [0u8; SECTOR_SIZE];
         image.read(0, &mut buf).expect("read");
         assert_eq!(buf, [1; SECTOR_SIZE], "the durable bytes come back");
         image.read(size, &mut buf).expect("read");
         assert_eq!(buf, [4; SECTOR_SIZE], "a dirty sector keeps its write");
-        assert!(image.drop_cache().is_empty(), "nothing is stranded now");
+        assert!(
+            image.drop_cache().sectors.is_empty(),
+            "nothing is stranded now"
+        );
     }
 
     #[test]
@@ -2937,6 +3024,128 @@ mod tests {
         assert_eq!(report.lost_synced, vec![0], "the crash reports the lie");
     }
 
+    /// A synced write that the sync lied about, then a failed writeback and a
+    /// dropped cache: the synced bytes are lost at once. The crash after it
+    /// finds nothing that the simulator got wrong (#906).
+    #[test]
+    fn a_dropped_cache_loses_a_lied_and_stranded_sector() {
+        seeded(12);
+        let honest = StorageConfiguration::fast_local();
+        let lying = StorageConfiguration {
+            barrier_violation_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        };
+        let mut image = FileImage::new(0, 42, true);
+        image.write(0, &[1; SECTOR_SIZE]);
+        sync_now(&mut image, &honest);
+        image.write(0, &[2; SECTOR_SIZE]);
+        assert_eq!(sync_now(&mut image, &lying), vec![0]);
+        assert_eq!(image.fail_writeback(false, &always_eligible), vec![0]);
+        let dropped = image.drop_cache();
+        assert_eq!((dropped.sectors, dropped.lost_synced), (vec![0], vec![0]));
+        assert_eq!(image.visible_bytes(), [1; SECTOR_SIZE], "the old bytes");
+        assert!(image.damage_overlaps(0..1), "the synced write is lost");
+        let report = image.crash("f", &clean_crash(), true, &always_eligible);
+        assert!(report.lost_synced.is_empty(), "the drop reported it");
+    }
+
+    /// A lied and stranded sector whose durable bytes are the ones that the
+    /// sync reported: the drop loses nothing, so the next crash still has to
+    /// leave them alone.
+    #[test]
+    fn a_dropped_cache_keeps_the_stamp_of_the_same_bytes() {
+        let honest = StorageConfiguration::fast_local();
+        let lying = StorageConfiguration {
+            barrier_violation_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        };
+        let losing = StorageConfiguration {
+            clean_crash_probability: 0.0,
+            crash_lost_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        };
+        for seed in 0..16 {
+            seeded(seed);
+            let mut image = FileImage::new(0, 42, true);
+            image.write(0, &[1; 100]);
+            sync_now(&mut image, &honest);
+            image.write(0, &[1; 100]);
+            assert_eq!(sync_now(&mut image, &lying), vec![0]);
+            image.set_len(300);
+            image.fail_writeback(false, &always_eligible);
+            let dropped = image.drop_cache();
+            assert_eq!((dropped.sectors, dropped.lost_synced), (vec![0], vec![]));
+            image.crash("f", &losing, true, &always_eligible);
+            assert_eq!(image.visible_bytes()[..100], [1; 100], "seed {seed}");
+        }
+    }
+
+    /// The drop marks the bytes that the lie cost, and not the ones beside
+    /// them, which read right.
+    #[test]
+    fn a_dropped_cache_marks_only_the_bytes_that_the_lie_cost() {
+        seeded(13);
+        let lying = StorageConfiguration {
+            barrier_violation_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        };
+        let mut image = synced_sector();
+        image.rekey(0..SECTOR_SIZE as u64, &[(0..100, key_of(1, 0))]);
+        image.write(0, &[2; 10]);
+        sync_now(&mut image, &lying);
+        image.fail_writeback(false, &always_eligible);
+        assert_eq!(image.drop_cache().lost_synced, vec![0]);
+        assert!(image.damage_overlaps(0..10));
+        assert!(!image.damage_overlaps(10..SECTOR_SIZE as u64));
+    }
+
+    /// Only a write ends a latent fault: new lengths write nothing, so a crash
+    /// that brings the old length back brings a cut fault back (#905). On an
+    /// immune sector none comes back.
+    #[test]
+    fn a_new_length_and_a_crash_keep_a_latent_fault() {
+        let config = StorageConfiguration {
+            clean_crash_probability: 0.5,
+            crash_lost_probability: 0.0,
+            crash_latent_fault_probability: 0.0,
+            shorn_write_probability: 0.0,
+            ..StorageConfiguration::fast_local()
+        };
+        let (mut kept, mut healed) = (0, 0);
+        for seed in 0..2_000 {
+            seeded(seed);
+            let mut image = image(0);
+            let len = sim_random_range(1..SECTOR_SIZE);
+            let value = sim_random_range(1_u8..200);
+            image.write(0, &vec![value; len]);
+            sync_now(&mut image, &StorageConfiguration::fast_local());
+            image.plant_latent(0);
+            let (at, _) = image.faults.on(0).next().expect("a fault");
+            let rewritten = sim_random_bool(0.3);
+            if rewritten {
+                image.write(0, &vec![value; len]);
+            }
+            image.set_len(len as u64 + 100);
+            let cut = sim_random_range(1..len as u64 + 1);
+            image.set_len(cut);
+            let weight = f64::from(u8::from(sim_random_bool(0.5)));
+            image.crash("f", &config, false, &|_| weight);
+
+            let visible = !rewritten && (at as u64) < cut;
+            let back = image.size() > at as u64;
+            let marked = image.damage_overlaps(at as u64..at as u64 + 1);
+            assert_eq!(image.is_corrupt(0), marked, "seed {seed}");
+            if weight <= 0.0 && !visible {
+                healed += u32::from(back);
+                assert!(!marked, "seed {seed}: byte {at} is damaged again");
+            } else if !rewritten && back {
+                kept += u32::from(!visible);
+                assert!(marked, "seed {seed}: byte {at} reads right");
+            }
+        }
+        assert!(kept > 0 && healed > 0, "{kept} kept, {healed} healed");
+    }
+
     /// A sync that lies about a sector in the grown region leaves the fill
     /// pattern under it, so a rollback reads the fill (#474).
     #[test]
@@ -2973,7 +3182,7 @@ mod tests {
         assert!(image.corrupt_bytes(46..47));
         image.write(0, &[1; SECTOR_SIZE]);
         assert_eq!(image.fail_writeback(false, &always_eligible), vec![0]);
-        assert_eq!(image.drop_cache(), vec![0]);
+        assert_eq!(image.drop_cache().sectors, vec![0]);
         let mut buf = [0u8; SECTOR_SIZE];
         image.read(0, &mut buf).expect("read");
         assert_ne!(buf, [1; SECTOR_SIZE], "the rotted durable bytes come back");
@@ -3130,7 +3339,7 @@ mod tests {
         image.write(0, &[2; SECTOR_SIZE]);
         assert!(image.corrupt_bytes(46..47));
         assert_eq!(image.fail_writeback(false, &always_eligible), vec![0]);
-        assert_eq!(image.drop_cache(), vec![0]);
+        assert_eq!(image.drop_cache().sectors, vec![0]);
         let mut buf = [0u8; SECTOR_SIZE];
         image.read(0, &mut buf).expect("read");
         assert_ne!(buf, [1; SECTOR_SIZE], "the rotted bytes come back");
@@ -3227,10 +3436,48 @@ mod tests {
         assert!(!image.has_damage(), "the byte is gone, and so is its mark");
     }
 
+    /// Both images hold an odd byte exactly where they say that a fault flipped
+    /// one, and a mark where a byte reads wrong: exactly there when no crash of
+    /// the run `tears`. A latent fault in `torn` has no mark. Returns the
+    /// number of odd bytes.
+    fn rotted_bytes(
+        image: &FileImage,
+        torn: &super::BTreeSet<usize>,
+        tears: bool,
+        why: &str,
+    ) -> u64 {
+        let mut rotted = 0;
+        for (name, bytes, marks, faults) in [
+            ("file", &image.visible, &image.damaged, &image.faults),
+            (
+                "device",
+                &image.committed,
+                &image.durable_damaged,
+                &image.durable_faults,
+            ),
+        ] {
+            for (at, byte) in bytes.iter().enumerate() {
+                let here = at as u64..at as u64 + 1;
+                let odd = byte % 2 == 1;
+                let latent = faults.0.contains_key(&at) && !torn.contains(&at);
+                let marked = marks.overlaps(&here);
+                let right = odd == marks.flipped_in(&here)
+                    && (marked || !(odd || latent))
+                    && (tears || marked == (odd || latent));
+                assert!(right, "{name}, byte {at}, {why}");
+                rotted += u64::from(odd);
+            }
+        }
+        rotted
+    }
+
     /// Random runs in which rot is the only fault that makes new bytes: both
     /// images hold a rotted byte exactly where they say that a fault flipped
     /// one, and with no torn or lost sector, exactly where a mark is. Every
     /// write is even and rot flips the lowest bit, so a rotted byte is odd.
+    /// Latent faults strike too: with no torn or lost sector, each has its
+    /// mark, and the device loses one only by a write to its sector or by its
+    /// length.
     ///
     /// Eight tests of 250 seeds each call it, so they run side by side and
     /// each one stays well inside the test time limit on a slow runner.
@@ -3243,13 +3490,30 @@ mod tests {
             let mut image = image(0);
             let mut steps = Vec::new();
             let tears = seed % 2 == 1;
+            // The latent faults that nothing may have ended on the device.
+            let mut planted = super::BTreeSet::new();
+            // The latent faults that a crash left past the durable end: that
+            // write was never durable, so it keeps no mark.
+            let mut torn = super::BTreeSet::new();
             for _ in 0..sim_random_range(3_u64..16) {
                 let at = sim_random_range(0..size);
                 let len = sim_random_range(1..(size - at).min(700) + 1);
-                let step = sim_random_range(0_u32..10);
+                let step = sim_random_range(0_u32..12);
                 steps.push((step, at, len));
+                let grown_to = match step {
+                    0..3 => at + len,
+                    8 => at,
+                    _ => 0,
+                };
+                if grown_to > image.size() {
+                    // The new bytes are zeros, also where a shrink cut a fault.
+                    planted.retain(|at| (*at as u64) < image.size());
+                }
+                let mut immune = false;
                 match step {
                     0..3 => {
+                        let written = super::super::faults::sector_range(at, as_index(len));
+                        planted.retain(|at| !written.contains(&((at / SECTOR_SIZE) as u64)));
                         let value = sim_random_range(1_u8..100) * 2;
                         image.write(at, &vec![value; as_index(len)]);
                     }
@@ -3265,12 +3529,18 @@ mod tests {
                     }
                     6 => {
                         let weight = f64::from(u8::from(sim_random_bool(0.7)));
+                        immune = weight <= 0.0;
                         image.fail_writeback(sim_random_bool(0.5), &|_| weight);
                     }
                     7 => {
                         image.drop_cache();
                     }
                     8 => image.set_len(at),
+                    9 => {
+                        let sector = at / SECTOR_SIZE as u64;
+                        image.plant_latent(sector);
+                        planted.extend(image.durable_faults.on(sector).map(|(at, _)| at));
+                    }
                     _ => {
                         let config = StorageConfiguration {
                             clean_crash_probability: 0.3,
@@ -3280,23 +3550,26 @@ mod tests {
                             ..StorageConfiguration::fast_local()
                         };
                         let weight = f64::from(u8::from(sim_random_bool(0.7)));
+                        immune = weight <= 0.0;
+                        let end = as_index(image.durable_size());
                         image.crash("f", &config, false, &|_| weight);
+                        torn.extend(
+                            (image.faults.0.range(end..).map(|(at, _)| *at))
+                                .filter(|at| !image.damage_overlaps(*at as u64..*at as u64 + 1)),
+                        );
                     }
                 }
-                for (name, bytes, marks) in [
-                    ("file", &image.visible, &image.damaged),
-                    ("device", &image.committed, &image.durable_damaged),
-                ] {
-                    for (at, byte) in bytes.iter().enumerate() {
-                        let here = at as u64..at as u64 + 1;
-                        let odd = byte % 2 == 1;
-                        let why = || format!("seed {seed}, {name}, byte {at}: {steps:?}");
-                        assert_eq!(odd, marks.flipped_in(&here), "{}", why());
-                        assert!(tears || odd == marks.overlaps(&here), "{}", why());
-                        assert!(!odd || marks.overlaps(&here), "{}", why());
-                        rotted += u64::from(odd);
-                    }
+                torn.retain(|at| {
+                    image.faults.0.contains_key(at) || image.durable_faults.0.contains_key(at)
+                });
+                // An immune sector heals, and a tear can lose the bytes.
+                planted.retain(|at| !immune && !tears && *at < image.committed.len());
+                for at in &planted {
+                    let held = image.durable_faults.0.contains_key(at);
+                    assert!(held, "seed {seed}, latent byte {at}: {steps:?}");
                 }
+                let why = format!("seed {seed}: {steps:?}");
+                rotted += rotted_bytes(&image, &torn, tears, &why);
             }
         }
         assert!(rotted > 0 && rotted_again > 0);

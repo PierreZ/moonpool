@@ -464,7 +464,7 @@ impl StorageState {
         // and the sector then reads its durable bytes. Until the code
         // writes it again, the write it holds counts as lost.
         let size = crate::storage::SECTOR_SIZE as u64;
-        let damage = self
+        let damage: Vec<(String, Range<u64>)> = self
             .path_to_file
             .range((ip, String::new())..)
             .take_while(|((owner, _), _)| *owner == ip)
@@ -480,6 +480,7 @@ impl StorageState {
         lost_keyed.extend(taken.lost_keyed);
         lost_owned.extend(taken.lost_owned);
         Hypothesis {
+            tears: damage.clone(),
             damage,
             lost: unowned,
             lost_keyed,
@@ -562,11 +563,14 @@ impl StorageState {
                 if file.image.is_unreadable_below(sector) {
                     now.unreadable.push((path.clone(), bytes.clone()));
                 }
+                now.tears.push((path.clone(), bytes.clone()));
                 now.damage.push((path.clone(), bytes));
             }
         }
         // A crash can keep the first part of a short write.
-        now.damage.extend(self.half_written(ip, true));
+        let half_written = self.half_written(ip, true);
+        now.tears.extend(half_written.iter().cloned());
+        now.damage.extend(half_written);
         // An operation in flight may still land before the kill does, and
         // the crash then tears what it wrote: a write's bytes, a length
         // change's file, a name it adds or takes away. A parked one never
@@ -583,6 +587,7 @@ impl StorageState {
             match op.op_type {
                 super::state::PendingOpType::Write => {
                     let end = op.offset.saturating_add(op.len as u64);
+                    now.tears.push((file.path.clone(), op.offset..end));
                     now.damage.push((file.path.clone(), op.offset..end));
                 }
                 super::state::PendingOpType::SetLen | super::state::PendingOpType::Allocate => {
@@ -7368,6 +7373,134 @@ mod tests {
             written_again += 1;
         }
         assert!(written_again > 0);
+    }
+
+    /// A crash tore the entries of a batch. The next boot writes the hints
+    /// again, and a second crash can tear them too: a store that repairs
+    /// nothing refuses that. The second crash pays for it, so the copy is
+    /// never lost for free (issue #908). When the code says that it read the
+    /// entries whole, and keeps them, the tear costs nothing.
+    #[test]
+    fn a_second_crash_pays_for_the_hints_beside_torn_entries() {
+        let mut lost = 0;
+        for seed in 0..48 {
+            for keeps in [false, true] {
+                let mut sim = pairs();
+                let config = StorageConfiguration {
+                    clean_crash_probability: 0.0,
+                    crash_lost_probability: 0.5,
+                    ..StorageConfiguration::fast_local()
+                };
+                sim.set_process_storage_config(ip(A), config);
+                crate::sim::rng::set_sim_seed(seed);
+                batch(&mut sim, Stop::Entries, false);
+                sim.simulate_crash_for_process(ip(A), true);
+                if exposed(&sim, NOW) != HINTS {
+                    continue;
+                }
+                let provider = sim.storage_provider(ip(A));
+                owned(&mut sim, A, async move {
+                    let options = OpenOptions::read_write();
+                    let hint = provider.open("d/hint", options).await.expect("open");
+                    if keeps {
+                        let [(data, entries), hints] = BATCH;
+                        moonpool_buggify::record::unit(|| {
+                            let entries = moonpool_buggify::record::Location::kept(data, entries);
+                            [entries, hints.into()]
+                        });
+                    }
+                    hint.write_at(512, &[6; 1024]).await.expect("hints");
+                    hint.sync_all().await.expect("sync");
+                    hint.write_at(512, &[7; 1024]).await.expect("hints again");
+                    std::mem::forget(hint);
+                });
+                sim.refresh_shard_copies(None);
+                let case = format!("seed {seed}, keeps {keeps}");
+                let marks = |sim: &SimWorld| sim.inner.read().storage.state.copy_marks(ip(A));
+                assert!(marks(&sim).damaged.is_empty(), "{case}");
+                assert!(sim.admit_fault(&Fault::Wipe(ip(C))).is_ok(), "A and B stay");
+                let paid = sim.admit_fault(&Fault::Reboot(ip(A))).is_ok();
+                assert_eq!(paid, keeps, "{case}: the price of the second crash");
+                sim.simulate_crash_for_process(ip(A), true);
+                let torn = !marks(&sim).damaged.is_empty();
+                assert!(!(keeps && torn), "{case}: the entries are whole");
+                lost += u32::from(torn);
+            }
+        }
+        assert!(lost > 0, "some second crash loses the copy");
+    }
+
+    /// A crash tore the hints of a batch, and the next boot says the batch
+    /// again with the entries that it keeps. The hints stay torn until the
+    /// write that puts them back lands, so damage on the entries costs.
+    #[test]
+    fn hints_stay_torn_until_the_write_beside_kept_entries_lands() {
+        let mut seen = 0;
+        for seed in 0..24 {
+            let config = StorageConfiguration {
+                clean_crash_probability: 0.0,
+                crash_lost_probability: 0.5,
+                ..StorageConfiguration::fast_local()
+            };
+            let mut sim = pairs();
+            sim.set_process_storage_config(ip(A), config);
+            crate::sim::rng::set_sim_seed(seed);
+            batch(&mut sim, Stop::Hints, true);
+            sim.simulate_crash_for_process(ip(A), true);
+            if exposed(&sim, NOW) != ENTRIES {
+                continue;
+            }
+            for lands in [false, true] {
+                let provider = sim.storage_provider(ip(A));
+                owned(&mut sim, A, async move {
+                    let options = OpenOptions::read_write();
+                    let hint = provider.open("d/hint", options).await.expect("open");
+                    let [(data, entries), hints] = BATCH;
+                    moonpool_buggify::record::unit(|| {
+                        let entries = moonpool_buggify::record::Location::kept(data, entries);
+                        [entries, hints.into()]
+                    });
+                    if lands {
+                        hint.write_at(512, &[7; 1024]).await.expect("hints");
+                        hint.sync_all().await.expect("sync");
+                    }
+                });
+                let left: &[(&str, u64)] = if lands { &[] } else { &ENTRIES };
+                assert_eq!(exposed(&sim, NOW), left, "seed {seed}, lands {lands}");
+            }
+            seen += 1;
+        }
+        assert!(seen > 0, "some crash tears the hints");
+    }
+
+    /// The code cuts the hint file beside entries that a crash tore, as a
+    /// journal does when it drops the batch. A crash takes the cut back or
+    /// keeps it, and tears no byte: it costs nothing.
+    #[test]
+    fn a_cut_of_the_hints_beside_torn_entries_costs_no_crash() {
+        let mut sim = torn_batch();
+        assert_eq!(exposed(&sim, NOW), HINTS);
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let options = OpenOptions::read_write();
+            let hint = provider.open("d/hint", options).await.expect("open");
+            let mut cut = Box::pin(async move { hint.set_len(512).await });
+            std::future::poll_fn(|context| {
+                assert!(cut.as_mut().poll(context).is_pending(), "in flight");
+                std::task::Poll::Ready(())
+            })
+            .await;
+            std::mem::forget(cut);
+        });
+        sim.refresh_shard_copies(None);
+        let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+        assert!(
+            marks.damaged.is_empty() && marks.dirty.is_empty(),
+            "{marks:?}"
+        );
+        sim.simulate_crash_for_process(ip(A), true);
+        let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+        assert!(marks.damaged.is_empty(), "{marks:?}");
     }
 
     /// The end of a boot that can tear the batch pays for the damage that is

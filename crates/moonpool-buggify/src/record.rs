@@ -280,8 +280,14 @@ pub fn claim_family(prefix: &str, path: impl AsRef<Path>) {
 /// newer file of the directory. The files also stay linked: damage in both
 /// costs the copy.
 ///
+/// A later boot that read one part whole, and writes the others again, says
+/// the unit again with that part as a [`Location::kept`]: bytes there that
+/// never landed are no hole then, as they are in a record. Without it, the
+/// part counts as torn while some of its bytes never landed, also bytes that
+/// the code never reads (a padding).
+///
 /// Inert outside a simulation, where the locations are not evaluated.
-pub fn unit<P: AsRef<Path>, const N: usize>(locations: impl FnOnce() -> [(P, Range<u64>); N]) {
+pub fn unit<L: Into<Location>, const N: usize>(locations: impl FnOnce() -> [L; N]) {
     SINK.with(|slot| {
         if let Some(sink) = slot.borrow().as_ref() {
             sink.unit(&self::locations(locations()));

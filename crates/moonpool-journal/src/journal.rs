@@ -9,6 +9,7 @@ use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::ops::{Bound, Range, RangeBounds};
 
+use moonpool_buggify::record::Location;
 use moonpool_core::{AlignedBuf, BlockFile, DirectIo, LocalStorageFile, LocalStorageProvider};
 
 use crate::batch::{Batch, Write, holds_nothing};
@@ -1160,6 +1161,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         let mut rewritten = false;
         for (at, bytes, writes, rebuilt) in batches {
             self.declare_rewrite(number, &writes, at, &Rewritten::IntactEntries);
+            self.declare_hints_again(number, &writes, at..at + u64_of(bytes.len()));
             let mut buf = block_buf(bytes.len());
             buf.as_mut_slice().copy_from_slice(&bytes);
             write_blocks_durable(&self.pairs[&number].hint, at / BLOCK_U64, buf).await?;
@@ -2019,6 +2021,29 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             format!("{}/{}", self.dir, data_name(file)),
             format!("{}/{}", self.dir, hint_name(file)),
         )
+    }
+
+    /// Declare the unit of a batch again as its hint region `hints` is
+    /// written back, beside entries that read whole: not when one of them is
+    /// damaged. A crash may have torn
+    /// the padding of these entries, which no read checks: without this, a
+    /// simulator takes the entries for torn, and a tear of the hints for a
+    /// second fault.
+    fn declare_hints_again(&self, file: u64, writes: &[Resolved], hints: Range<u64>) {
+        let (Some(first), Some(last)) = (writes.first(), writes.last()) else {
+            return;
+        };
+        if !self.declares_units() || writes.iter().any(|write| write.damaged) {
+            return;
+        }
+        let end = align_up(last.offset + last.ident.footprint(), BLOCK_U64);
+        let (data, hint) = self.paths(file);
+        moonpool_buggify::record::unit(|| {
+            [
+                Location::kept(&data, first.offset..end),
+                Location::new(&hint, hints),
+            ]
+        });
     }
 
     /// Declare a batch as one unit of writes in the two files of its pair,

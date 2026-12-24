@@ -2087,9 +2087,17 @@ impl StorageEngine {
             .files
             .get_mut(&file_id)
             .ok_or(StorageError::InvalidFileHandle { handle_id })?;
-        let owner_ip = file.owner_ip;
+        let (owner_ip, path) = (file.owner_ip, file.path.clone());
         let before = file.image.keys().clone();
-        let dropped = file.image.drop_cache().into_iter().collect();
+        let dropped = file.image.drop_cache();
+        for sector in dropped.lost_synced {
+            self.state.record_fault(StorageFaultRecord {
+                path: path.clone(),
+                kind: StorageFaultKind::LostSyncedWrite,
+                sectors: Some(sector..sector + 1),
+            });
+        }
+        let dropped = dropped.sectors.into_iter().collect();
         self.state.take_back_writes(file_id, &dropped);
         self.state.note_taken_from(owner_ip, file_id, &before);
         Ok(())
