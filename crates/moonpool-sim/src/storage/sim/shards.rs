@@ -1426,7 +1426,7 @@ impl StorageState {
         families: &BTreeSet<std::sync::Arc<str>>,
     ) {
         if !(owners.is_empty() && families.is_empty()) {
-            self.forget_empty_directories(ip);
+            self.forget_empty_entries(ip);
         }
         for ((owner, lost), entry) in self.lost_entries.iter_mut() {
             let beside = *owner == ip && directory_of(lost) == directory_of(path);
@@ -1439,9 +1439,9 @@ impl StorageState {
         }
     }
 
-    /// The code of `ip` names a store: a directory that a crash took back
-    /// with no file in it was none, and never costs a copy again.
-    fn forget_empty_directories(&mut self, ip: IpAddr) {
+    /// The code of `ip` names a store: a name that a crash took back and that
+    /// held nothing was none, and never costs a copy again.
+    fn forget_empty_entries(&mut self, ip: IpAddr) {
         self.lost_entries
             .retain(|(owner, _), entry| *owner != ip || !entry.empty);
     }
@@ -3607,6 +3607,58 @@ mod tests {
             });
             let marks = sim.inner.read().storage.state.copy_marks(ip(A));
             assert_eq!(marks.damaged.contains("t"), costs, "{dirs:?}: deleted");
+        }
+    }
+
+    /// The code creates the files of a new store, and its boot ends before the
+    /// first byte. The crash takes the names back, one at a time: they held
+    /// nothing, so the copy of `t` in another directory is whole, also when
+    /// its first record comes after the crash. It costs every shard when one
+    /// of the files has a byte, or when the directory held an unnamed file
+    /// with bytes before. (Seeds 16870624438811769283 and
+    /// 8684912864246011867 of `sim-shards`.)
+    #[test]
+    fn a_new_file_with_no_byte_that_a_crash_takes_back_costs_no_store() {
+        const META: &[TestFile] = &[("meta", Said::OtherRecord(1))];
+        for (old, bytes, costs) in [(false, 0, false), (false, 1, true), (true, 0, true)] {
+            for named_before in [false, true] {
+                let case = format!("old {old}, bytes {bytes}, named before {named_before}");
+                let (mut sim, book) = world();
+                if named_before {
+                    write_on_a(&mut sim, META, true);
+                }
+                if old {
+                    write_on_a(&mut sim, &[("d/old", Said::Nothing)], true);
+                }
+                let provider = sim.storage_provider(ip(A));
+                owned(&mut sim, A, async move {
+                    provider.create_dir_all("d").await.expect("mkdir");
+                    provider.sync_dir(".").await.expect("sync dir");
+                    for path in ["d/x", "d/y"] {
+                        let options = OpenOptions::create_write();
+                        let file = provider.open(path, options).await.expect("open");
+                        if path == "d/y" && bytes > 0 {
+                            file.write_at(0, &[7; 1]).await.expect("write");
+                            file.sync_all().await.expect("sync");
+                        }
+                    }
+                });
+                sim.set_storage_config(StorageConfiguration {
+                    unsynced_dir_entry_loss_probability: 1.0,
+                    ..StorageConfiguration::fast_local()
+                });
+                crash_judged(&mut sim);
+                let files = sim.inner.read().storage.state.path_to_file.clone();
+                for path in ["d/x", "d/y"] {
+                    assert!(!files.contains_key(&(ip(A), path.to_string())), "{case}");
+                }
+                if !named_before {
+                    write_on_a(&mut sim, META, true);
+                }
+                declare_on_a(&book, "t", None);
+                sim.refresh_shard_copies(None);
+                assert_eq!(book.knows_damaged(ip(A), "t"), costs, "{case}");
+            }
         }
     }
 

@@ -424,8 +424,9 @@ pub(crate) struct LostEntry {
     /// and stands for them, so it is a store of its own: it shares no owner
     /// with the entries lost beside it.
     pub(crate) directory: Option<Unsaid>,
-    /// Set for a directory with no file in it. The entry ends as soon as the
-    /// machine names a store (`StorageState::names_stores`).
+    /// Set for a name that held nothing: a directory with no file in it, or
+    /// a file with no byte yet. The entry ends as soon as the machine names a
+    /// store (`StorageState::names_stores`).
     pub(crate) empty: bool,
     /// What the name was.
     pub(crate) was: LostName,

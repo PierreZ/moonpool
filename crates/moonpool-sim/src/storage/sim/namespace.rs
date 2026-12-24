@@ -210,8 +210,8 @@ impl StorageEngine {
 
     /// What the crash of `ip` costs when it loses the `unit` of names.
     /// `names_stores`: whether the code said whose its files are
-    /// ([`StorageState::names_stores`]); an empty directory then held
-    /// nothing, and its loss is free.
+    /// ([`StorageState::names_stores`]); a name that
+    /// [held nothing](Self::held_nothing) is then free to lose.
     fn loss_of(&self, ip: IpAddr, unit: &[Name], names_stores: bool) -> Hypothesis {
         let mut loss = Hypothesis::default();
         for name in unit {
@@ -240,7 +240,7 @@ impl StorageEngine {
                 // The file of a socket goes, or it comes back.
                 (NamespaceEntry::Socket(_), _)
                 | (NamespaceEntry::Missing, NamespaceEntry::Socket(_)) => true,
-                _ => names_stores && self.is_empty_directory(name),
+                _ => names_stores && self.held_nothing(name),
             };
             if (taken.is_none() && !free) || matches!(durable, NamespaceEntry::File(_)) {
                 loss.damage.push((name.1.clone(), 0..u64::MAX));
@@ -265,9 +265,37 @@ impl StorageEngine {
         false
     }
 
-    /// Whether `name` is a directory with no file in it, at any depth, and
-    /// none that a crash lost there. The file of a socket has nothing to
-    /// lose, so a directory that holds no other one is empty.
+    /// Whether `name` stands for nothing that the code wrote: an empty
+    /// directory, or a new file with no byte in it, in a directory that is
+    /// empty but for such files. The first files of a store are there before
+    /// its first record, which says whose store it is. An empty file beside
+    /// one with bytes, in the same directory or below it, may say something
+    /// by its name alone, and so may one in the root, which every store
+    /// shares.
+    fn held_nothing(&self, name: &Name) -> bool {
+        let file = self.state.path_to_file.get(name);
+        file.map_or_else(
+            || self.is_empty_directory(name),
+            |file_id| {
+                let directory = (name.0, directory_of(&name.1).to_string());
+                self.is_blank(name, *file_id) && self.is_empty_directory(&directory)
+            },
+        )
+    }
+
+    /// Whether the file `name` has nothing to lose: the file of a socket, or
+    /// one with no byte, now and on the disk, that the code did not claim.
+    fn is_blank(&self, name: &Name, file_id: FileId) -> bool {
+        let file = self.state.files.get(&file_id);
+        let [claims, families] = self.state.claims_of(name.0, &name.1);
+        self.state.sockets.contains_key(&file_id)
+            || file.is_some_and(|file| file.image.size() == 0 && file.image.durable_size() == 0)
+                && claims.is_empty()
+                && families.is_empty()
+    }
+
+    /// Whether `name` is a directory with no file in it, at any depth, but
+    /// [blank ones](Self::is_blank), and none that a crash lost there.
     fn is_empty_directory(&self, name: &Name) -> bool {
         let inside = format!("{}/", name.1);
         let start = (name.0, inside.clone());
@@ -277,10 +305,14 @@ impl StorageEngine {
             .path_to_file
             .range(start.clone()..)
             .take_while(|(name, _)| is_inside(name));
-        let lost = self.state.lost_entries.range(start..).next();
+        let mut lost = self
+            .state
+            .lost_entries
+            .range(start..)
+            .take_while(|(name, _)| is_inside(name));
         self.state.directories.contains(name)
-            && files.all(|(_, file_id)| self.state.sockets.contains_key(file_id))
-            && !lost.is_some_and(|(name, _)| is_inside(name))
+            && files.all(|(name, file_id)| self.is_blank(name, *file_id))
+            && lost.all(|(_, entry)| entry.empty)
     }
 
     /// What the name is that the disk loses.
@@ -447,7 +479,7 @@ impl StorageEngine {
             });
         let paid = self.in_lost_directory(&name);
         let taken = self.taken_with(&name);
-        let holds_nothing = self.is_empty_directory(&name);
+        let holds_nothing = self.held_nothing(&name);
         let mut gone = LostEntry {
             was: self.kind_of(&name),
             ..LostEntry::default()
@@ -511,7 +543,7 @@ impl StorageEngine {
                 if had_bytes && !paid {
                     gone.empty = holds_nothing;
                     if holds_nothing && names_stores {
-                        assert_reachable!("disk: a crash took an empty directory back");
+                        assert_reachable!("disk: a crash took back a name that held nothing");
                     } else if !(given_up && gone.names_no_shard()) {
                         self.state.lost_entries.insert(name, taken.unwrap_or(gone));
                     }
