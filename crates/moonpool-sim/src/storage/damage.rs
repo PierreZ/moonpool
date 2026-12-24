@@ -207,18 +207,12 @@ impl DamageMarks {
         self.spans.add(sector, bytes);
     }
 
-    /// Mark `bytes`, all inside `sector`, that a fault flipped with a mask
-    /// that depends on the offset alone: a second flip of a byte gives the
-    /// right byte back, and its mark stays.
+    /// Mark `bytes`, all inside `sector`, that a fault flipped in place.
     pub(super) fn mark_flipped(&mut self, sector: u64, bytes: Range<u64>) {
         if bytes.is_empty() || as_index(sector) >= self.whole.len() {
             return;
         }
-        let back = self.flipped.within(sector, &bytes);
         self.flipped.add(sector, bytes.clone());
-        for bytes in back {
-            self.flipped.remove(sector, &bytes);
-        }
         self.mark_bytes(sector, bytes);
     }
 
