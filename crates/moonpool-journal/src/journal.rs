@@ -43,6 +43,19 @@ pub use scrub::{Scrub, ScrubError};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct JournalId(pub u128);
 
+/// The share of dead bytes, in percent, from which a journal needs a merge
+/// ([`Journal::needs_merge`]): the default of bitcask's `frag_merge_trigger`.
+pub const MERGE_DEAD_PERCENT: u64 = 60;
+
+/// The least budget with which merges end the need for them
+/// ([`Journal::needs_merge`]). The copies of a smaller one can be mostly
+/// padding, which is as dead as what the merge frees.
+pub const MERGE_BATCH: u64 = 64 << 10;
+
+/// The pairs that a journal may have whatever their size, before it needs a
+/// merge ([`Journal::needs_merge`]).
+pub const SMALL_PAIRS: u64 = 4;
+
 /// How a journal writes its files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JournalConfig {
@@ -50,6 +63,12 @@ pub struct JournalConfig {
     /// bitcask's `max_file_size`. A batch never splits across pairs, so a
     /// data file may pass it by one batch. Default: 64 MiB.
     pub max_file_size: u64,
+    /// The bytes that the batches of a journal take on the disk from which
+    /// a merge for its dead bytes is due ([`Journal::needs_merge`]). Below
+    /// it, a merge frees too little space to be worth its writes. At least
+    /// [`MERGE_BATCH`]: the padding of a few batches is most of a smaller
+    /// journal, and no merge takes it away. Default: 8 MiB.
+    pub merge_from: u64,
     /// Direct-I/O policy for the data and hint files. The meta file is always
     /// open for direct I/O where the file system has it: each write of it is
     /// read back from the device.
@@ -109,6 +128,7 @@ impl JournalConfig {
     pub fn small() -> Self {
         Self {
             max_file_size: 64 << 10,
+            merge_from: 128 << 10,
             grow_step: 16 << 10,
             ..Self::default()
         }
@@ -129,6 +149,7 @@ impl Default for JournalConfig {
     fn default() -> Self {
         Self {
             max_file_size: 64 << 20,
+            merge_from: 8 << 20,
             direct_io: DirectIo::Disabled,
             grow_step: 256 << 10,
             shard: None,
@@ -218,6 +239,9 @@ fn check_config(config: &JournalConfig) -> Result<(), OpenError> {
         return Err(OpenError::InvalidConfig(
             "grow_step is not a multiple of BLOCK in 4 * BLOCK..=MAX_FILE_SIZE",
         ));
+    }
+    if config.merge_from < MERGE_BATCH {
+        return Err(OpenError::InvalidConfig("merge_from is below MERGE_BATCH"));
     }
     if config.max_key_len > MAX_KEY {
         return Err(OpenError::InvalidConfig("max_key_len is above MAX_KEY"));
@@ -346,6 +370,14 @@ impl Located {
         self.file == file && self.hint_at == write.hint_at && self.offset == write.offset
     }
 
+    /// The bytes that belong to this write alone: its entry, its hint
+    /// record, and its key when that one is in the key area. The padding of
+    /// its batch is not in it.
+    fn bytes(&self) -> u64 {
+        let key = self.key_at.map_or(0, |_| u64::from(self.ident.key_len));
+        self.ident.footprint() + RECORD_U64 + key
+    }
+
     /// The entry this write expects in its data file.
     fn want(&self) -> Want {
         Want {
@@ -370,6 +402,12 @@ impl From<(u64, &Resolved)> for Located {
     }
 }
 
+/// The bytes of the batches in a pair whose files end at these offsets: all
+/// but the header block of each file.
+fn batch_bytes(data_end: u64, hint_end: u64) -> u64 {
+    (data_end + hint_end).saturating_sub(2 * BLOCK_U64)
+}
+
 /// The keys of a tombstone's bounds, in the key type.
 type KeyRange<K> = (Bound<K>, Bound<K>);
 
@@ -383,11 +421,13 @@ fn decode_range<K: Key>(range: ByteRange<'_>) -> Option<KeyRange<K>> {
     Some((decode(range.0)?, decode(range.1)?))
 }
 
-/// The keydir: what each key holds, and how many keys point into each
-/// pair. Bitcask's in-memory hash map (`bitcask_nifs` keydir), sorted.
+/// The keydir: what each key holds, how many keys point into each pair, and
+/// the bytes of all live writes. Bitcask's in-memory hash map (`bitcask_nifs` keydir), sorted.
 struct Keydir<K> {
     slots: BTreeMap<K, Located>,
     refs: BTreeMap<u64, usize>,
+    /// The sum of [`Located::bytes`] over `slots`.
+    live_bytes: u64,
 }
 
 impl<K> Default for Keydir<K> {
@@ -395,6 +435,7 @@ impl<K> Default for Keydir<K> {
         Self {
             slots: BTreeMap::new(),
             refs: BTreeMap::new(),
+            live_bytes: 0,
         }
     }
 }
@@ -422,16 +463,19 @@ impl<K: Key> Keydir<K> {
 
     fn insert(&mut self, key: K, at: Located) {
         *self.refs.entry(at.file).or_default() += 1;
+        self.live_bytes += at.bytes();
         if let Some(old) = self.slots.insert(key, at) {
-            self.unref(old.file);
+            self.release(&old);
         }
     }
 
-    fn unref(&mut self, file: u64) {
-        if let Some(count) = self.refs.get_mut(&file) {
+    /// Count `old`, which no key points at any more, as dead.
+    fn release(&mut self, old: &Located) {
+        self.live_bytes -= old.bytes();
+        if let Some(count) = self.refs.get_mut(&old.file) {
             *count -= 1;
             if *count == 0 {
-                self.refs.remove(&file);
+                self.refs.remove(&old.file);
             }
         }
     }
@@ -447,7 +491,7 @@ impl<K: Key> Keydir<K> {
             .collect();
         for key in gone {
             if let Some(old) = self.slots.remove(&key) {
-                self.unref(old.file);
+                self.release(&old);
             }
         }
     }
@@ -1700,6 +1744,91 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     pub fn holds_stale_damage(&self) -> bool {
         self.stale
             .is_some_and(|pair| self.pairs.contains_key(&pair))
+    }
+
+    /// The bytes that the batches take in the files of the journal, live and
+    /// dead ones and their padding: not the headers, the metainfo, nor the
+    /// zeros that the active files grow ahead.
+    #[must_use]
+    pub fn written_bytes(&self) -> u64 {
+        self.closed_bytes() + self.active_bytes()
+    }
+
+    /// The part of [`written_bytes`](Self::written_bytes) that a live key
+    /// still needs.
+    #[must_use]
+    pub fn live_bytes(&self) -> u64 {
+        self.keydir.live_bytes
+    }
+
+    /// Whether a [`merge`](Self::merge) is worth its writes, bitcask's
+    /// `needs_merge/2`. It is when one of these holds:
+    ///
+    /// - The batches take at least [`JournalConfig::merge_from`] bytes, and
+    ///   [`MERGE_DEAD_PERCENT`] percent of them or more are dead (bitcask's
+    ///   `frag_merge_trigger`). The padding of a batch counts as dead,
+    ///   because a merge packs many small batches into one.
+    /// - It has many more pairs than its bytes fill, and less than
+    ///   [`JournalConfig::merge_from`] live bytes. Each open starts a pair,
+    ///   so a journal that is opened often and written little collects small
+    ///   ones, and each holds two open files. The small pairs are the newest
+    ///   and a merge takes the oldest first, so in a journal with more live
+    ///   bytes this rule would copy large live pairs to be rid of a small
+    ///   one: there, only dead bytes count.
+    /// - It [holds stale damage](Self::holds_stale_damage), which goes only
+    ///   with its pair.
+    ///
+    /// Call [`merge`](Self::merge) once after a commit when this is true,
+    /// with a budget of [`MERGE_BATCH`] or more, and above the size of a
+    /// commit, so that the merge gains on the commits. A loop that merges
+    /// with such a budget until this is false ends, except in two cases,
+    /// where it must stop: a merge
+    /// that reports a damaged entry ([`Merge::damaged`]) goes no further
+    /// before the caller writes that entry again, and a merge on a full disk
+    /// ([`CommitError::NoSpace`]) frees nothing.
+    #[must_use]
+    pub fn needs_merge(&self) -> bool {
+        self.holds_stale_damage() || self.needs_merge_for_dead_bytes() || self.has_small_pairs()
+    }
+
+    fn needs_merge_for_dead_bytes(&self) -> bool {
+        let written = self.written_bytes();
+        let dead = written.saturating_sub(self.live_bytes());
+        written >= self.config.merge_from
+            && u128::from(dead) * 100 >= u128::from(written) * u128::from(MERGE_DEAD_PERCENT)
+    }
+
+    /// Whether a journal of few live bytes has more pairs than two for each
+    /// file size of bytes, and [`SMALL_PAIRS`] more.
+    fn has_small_pairs(&self) -> bool {
+        if self.live_bytes() >= self.config.merge_from {
+            return false;
+        }
+        let filled = self.written_bytes() / self.config.max_file_size.max(1);
+        u64_of(self.pairs.len()) > SMALL_PAIRS + 2 * filled
+    }
+
+    /// Whether a merge closes the active pair first, so that it is an input
+    /// like the others: it holds stale damage, or at least half of the
+    /// bytes of a journal that needs a merge for its dead ones.
+    fn closes_active_pair(&self) -> bool {
+        self.stale.is_some_and(|pair| pair == self.active_pair())
+            || (self.needs_merge_for_dead_bytes() && self.active_bytes() >= self.closed_bytes())
+    }
+
+    /// The bytes of the batches in the active pair.
+    fn active_bytes(&self) -> u64 {
+        batch_bytes(self.data_end, self.hint_end)
+    }
+
+    /// The bytes of the batches in the pairs before the active one: the
+    /// header of each pair says where the one before it ends.
+    fn closed_bytes(&self) -> u64 {
+        self.pairs
+            .values()
+            .skip(1)
+            .map(|pair| batch_bytes(pair.header.prev_data_end, pair.header.prev_hint_end))
+            .sum()
     }
 
     /// The oldest pair that must stay: the oldest any key points into,

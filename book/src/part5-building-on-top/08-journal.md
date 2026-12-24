@@ -317,8 +317,26 @@ caller writes the position again or clears it. `Merge::done` says that only
 the active pair is left. Do not loop until it holds: live data larger than
 one pair never fits in the active pair, so such a loop copies it for ever.
 Loop until the pairs that were old at the start are gone from
-`Journal::pairs`. The caller decides when to merge: bitcask's fragmentation and dead-bytes triggers (`needs_merge`) are
-not here.
+`Journal::pairs`.
+
+`Journal::needs_merge` says when a merge is worth its writes, as bitcask's
+function of the same name does. It is true when 60 % of the bytes that the
+batches take (`written_bytes`) are not those of live entries (`live_bytes`),
+from `JournalConfig::merge_from` bytes on. The padding of a batch counts as
+dead: a commit of one small record takes a block in each file, nearly all of
+it padding, and a merge packs many such records into one batch. It is also
+true when a journal with few live bytes collected many small pairs, since
+each open starts one, and while it holds stale damage. Such a journal often
+has most of its bytes in the active pair, so the merge closes that pair first
+when it holds at least half of them. Call `merge` once after a commit when
+`needs_merge` is true:
+
+```rust,ignore
+journal.commit(batch).await?;
+if journal.needs_merge() {
+    journal.merge(1 << 20).await?;
+}
+```
 
 A call finds the live entries by walking the oldest pair's hint file with a
 cursor that survives between calls, and by asking the keydir of each hint

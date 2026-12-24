@@ -455,7 +455,7 @@ async fn turn(
             cluster.with(|state| state.found_bad(&me, found));
         }
         // Damage on a dead record goes only with its pair.
-        1 if journal.pairs().len() > 3 || journal.holds_stale_damage() => {
+        1 if journal.needs_merge() => {
             journal
                 .merge(ctx.random().random_range(4096..262_144))
                 .await?;

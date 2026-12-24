@@ -10,8 +10,8 @@ use std::task::Poll;
 
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_journal::{
-    Batch, COPY_FLIP, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, Merge,
-    OpenError, ReadError, Recovery, Scrub, ScrubError, State, destroy,
+    Batch, COPY_FLIP, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId,
+    MERGE_BATCH, Merge, OpenError, ReadError, Recovery, Scrub, ScrubError, State, destroy,
 };
 use moonpool_sim::{
     DiskCapacity, SimStorageProvider, SimWorld, StorageConfiguration, WritebackErrorReporting,
@@ -2333,6 +2333,188 @@ async fn four_hint_blocks(sim: &mut SimWorld) -> J {
     let (journal, _) = reopen(sim).await.expect("reopen");
     assert_eq!(journal.pairs(), vec![1, 2]);
     journal
+}
+
+/// Commit `position` alone, small, and merge while the journal says that a
+/// merge is due, as a store does after each commit.
+async fn put_and_keep_small(sim: &mut SimWorld, journal: J, at: (u64, u64, usize)) -> J {
+    let mut journal = put(sim, journal, &[at]).await;
+    for calls in 0.. {
+        if !journal.needs_merge() {
+            break;
+        }
+        assert!(calls < 100, "a merge stays due: {:?}", journal.pairs());
+        journal = merge(sim, journal, 16 << 10).await.0;
+    }
+    journal
+}
+
+/// Batches of one small record are nearly all padding: a journal merged when
+/// it says so stays small, with one position written again and again and with
+/// many positions, and every entry reads its value.
+#[test]
+fn a_journal_merged_when_due_stays_small_under_small_batches() {
+    runtime().block_on(async {
+        let mut sim = sim(97);
+        let mut journal = create(&mut sim).await;
+        let from = config().merge_from;
+        for version in 1..=300 {
+            journal = put_and_keep_small(&mut sim, journal, (1, version, 50)).await;
+        }
+        for position in 10..310 {
+            journal = put_and_keep_small(&mut sim, journal, (position, 1, 50)).await;
+        }
+        // 600 batches of two blocks took 4.8 MB. Of what is left, less than
+        // 60 % is dead.
+        let most = from.max(journal.live_bytes() * 5 / 2) + (16 << 10);
+        assert!(
+            journal.written_bytes() <= most,
+            "{} bytes for {} live ones",
+            journal.written_bytes(),
+            journal.live_bytes()
+        );
+        let written = (journal.written_bytes(), journal.live_bytes());
+        let (mut journal, _) = reopen(&mut sim).await.expect("open");
+        assert_eq!(
+            (journal.written_bytes(), journal.live_bytes()),
+            written,
+            "an open counts what the life before it counted"
+        );
+        for (position, version) in (10..310).map(|p| (p, 1)).chain([(1, 300)]) {
+            let (back, read) = read(&mut sim, journal, position).await;
+            journal = back;
+            assert_eq!(read.expect("read"), payload(position, version, 50));
+        }
+    });
+}
+
+/// Live bytes alone never make a merge due, whatever their size, and dead
+/// bytes do only from their share on.
+#[test]
+fn a_merge_is_due_for_dead_bytes_and_not_for_live_ones() {
+    runtime().block_on(async {
+        let mut sim = sim(98);
+        let mut journal = create(&mut sim).await;
+        for position in 1..=100 {
+            journal = put(&mut sim, journal, &[(position, 1, 30_000)]).await;
+            assert!(!journal.needs_merge(), "at {position}");
+        }
+        assert!(journal.pairs().len() > 8, "many full pairs");
+        let mut dead = 0;
+        while !journal.needs_merge() {
+            dead += 1;
+            journal = commit(&mut sim, journal, {
+                let mut batch = Batch::new();
+                batch.clear(dead..=dead, 0);
+                batch
+            })
+            .await
+            .expect("commit");
+        }
+        // Each clear is a batch of its own, and its padding is dead too.
+        assert!((40..=60).contains(&dead), "due at {dead} dead of 100");
+        let live = journal.live_bytes();
+        for _ in 0..200 {
+            if !journal.needs_merge() {
+                break;
+            }
+            journal = merge(&mut sim, journal, 64 << 10).await.0;
+        }
+        assert!(!journal.needs_merge());
+        assert_eq!(journal.live_bytes(), live, "a merge keeps what is live");
+    });
+}
+
+/// Each open starts a pair: a journal opened many times and hardly written
+/// needs a merge for the count of its pairs, and one merge is enough.
+#[test]
+fn a_merge_is_due_for_many_small_pairs() {
+    runtime().block_on(async {
+        let mut sim = sim(99);
+        let mut journal = create(&mut sim).await;
+        let mut opens = 0;
+        while !journal.needs_merge() {
+            opens += 1;
+            assert!(opens < 10, "{:?}", journal.pairs());
+            journal = reopen(&mut sim).await.expect("open").0;
+            journal = put(&mut sim, journal, &[(opens + 1, 1, 50)]).await;
+        }
+        let (journal, _) = merge(&mut sim, journal, 64 << 10).await;
+        assert!(!journal.needs_merge());
+        assert_eq!(journal.pairs().len(), 1);
+    });
+}
+
+/// Merges with the least budget the journal asks for end the need for them,
+/// whatever the size of the entries.
+#[test]
+fn merges_of_the_least_budget_end_the_need_for_them() {
+    runtime().block_on(async {
+        for (entries, len) in [(60, 4030), (100, 2100), (1000, 50)] {
+            for budget in [MERGE_BATCH, 3 * MERGE_BATCH] {
+                let mut sim = sim(100);
+                let mut journal = create(&mut sim).await;
+                let mut version = 0;
+                while !journal.needs_merge() {
+                    version += 1;
+                    for from in (0..entries).step_by(20) {
+                        let puts: Vec<_> = (from..from + 20).map(|p| (p, version, len)).collect();
+                        journal = put(&mut sim, journal, &puts).await;
+                    }
+                }
+                let mut calls = 0;
+                while journal.needs_merge() {
+                    calls += 1;
+                    assert!(calls < 50, "{entries} of {len}, budget {budget}");
+                    journal = merge(&mut sim, journal, budget).await.0;
+                }
+            }
+        }
+    });
+}
+
+/// The padding of a few batches is most of a tiny journal: a config that
+/// asks for a merge there is refused, because no merge would end the need.
+#[test]
+fn a_merge_from_below_one_batch_of_copies_is_refused() {
+    runtime().block_on(async {
+        let mut sim = sim(102);
+        for merge_from in [0, MERGE_BATCH - 1] {
+            let bad = JournalConfig {
+                merge_from,
+                ..config()
+            };
+            let refused = run(&mut sim, move |provider| async move {
+                Journal::<_>::create(provider, DIR, JOURNAL, bad, b"")
+                    .await
+                    .map(|_| ())
+            })
+            .await;
+            assert!(
+                matches!(refused, Err(OpenError::InvalidConfig(_))),
+                "{merge_from}: {refused:?}"
+            );
+        }
+    });
+}
+
+/// A journal with many live bytes that is opened often is not copied to be
+/// rid of the small pairs that the opens leave.
+#[test]
+fn small_pairs_behind_large_live_ones_make_no_merge_due() {
+    runtime().block_on(async {
+        let mut sim = sim(101);
+        let mut journal = create(&mut sim).await;
+        for from in [0, 20, 40] {
+            let puts: Vec<_> = (from..from + 20).map(|p| (p, 1, 4000)).collect();
+            journal = put(&mut sim, journal, &puts).await;
+        }
+        for position in 100..115 {
+            journal = reopen(&mut sim).await.expect("open").0;
+            journal = put(&mut sim, journal, &[(position, 1, 50)]).await;
+            assert!(!journal.needs_merge(), "{:?}", journal.pairs());
+        }
+    });
 }
 
 #[test]

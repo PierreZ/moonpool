@@ -281,6 +281,13 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// budget of 0 still makes progress, and it goes on where the last one
     /// stopped: the records it passed are not read again.
     ///
+    /// The active pair is closed first, and becomes an input, when it holds
+    /// [stale damage](Self::holds_stale_damage), or at least half of the
+    /// bytes of a journal that [needs a merge](Self::needs_merge) for its
+    /// dead bytes. A budget of [`MERGE_BATCH`](crate::MERGE_BATCH) or more
+    /// is what ends that need: the copies of a smaller one are mostly
+    /// padding.
+    ///
     /// The copies are one batch, committed like any other: a crash leaves
     /// all of them or none, and the old entries stay live until the batch is
     /// durable. A pair is deleted only after the metainfo that lets it go is
@@ -305,9 +312,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         if self.poisoned {
             return Err(CommitError::Poisoned);
         }
-        if self.stale.is_some_and(|pair| pair == self.active_pair()) {
-            // Stale damage in the active pair: close it, so that it is an
-            // input like the others.
+        if self.closes_active_pair() {
             self.poisoned = true;
             match self.roll().await {
                 Ok(()) => self.poisoned = false,

@@ -111,7 +111,13 @@ kv.commit(batch).await?;
   so it costs the records it passes, not the size of the keydir. Loop
   until the pairs that were old at the start are gone, not until only one
   pair is left. A damaged
-  entry is reported and keeps its pair.
+  entry is reported and keeps its pair. `needs_merge()` says when a merge
+  is worth its writes: 60 % of the bytes that the batches take are dead or
+  padding (bitcask's `frag_merge_trigger`), from `merge_from` bytes on
+  (8 MiB). A commit of one small record is nearly all padding, and a merge
+  packs many of them into one batch. It says so too when a journal with
+  few live bytes collected many small pairs (each open starts one), and when
+  a dead record is damaged.
 - **Scrub.** `scrub(budget)` reads the journal back from the device in
   steps: it rewrites a damaged metainfo or file header copy from the value
   the open holds, writes a damaged reserve again, rebuilds a damaged hint
