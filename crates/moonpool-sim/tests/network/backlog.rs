@@ -47,7 +47,8 @@ impl Wake for WakeCount {
     }
 }
 
-fn counting_waker(count: &Arc<AtomicUsize>) -> Waker {
+/// A waker that counts how often it is woken.
+pub(crate) fn counting_waker(count: &Arc<AtomicUsize>) -> Waker {
     Waker::from(Arc::new(WakeCount(Arc::clone(count))))
 }
 

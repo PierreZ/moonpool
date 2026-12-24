@@ -8,15 +8,26 @@
 //! reset, never a clean EOF. A listener bound by a name is served by the
 //! machine that bound it, so faults on that machine reach its connections.
 
+use crate::backlog::counting_waker;
 use crate::poll_io::{poll_read_once, poll_write_once};
 use crate::sync_drive::drive;
-use futures::io::AsyncReadExt;
+use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use moonpool_sim::{
     DeathNotice, LatencyDistribution, NetworkConfiguration, NetworkProvider, SimWorld,
     TcpListenerTrait, buggify_init, buggify_reset, network::sim::SimTcpStream,
     reset_rng_call_count, rng_call_count,
 };
-use std::{io, net::IpAddr, task::Poll, time::Duration};
+use std::{
+    io,
+    net::IpAddr,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
 
 /// Every chunk lands this long after it is put on the wire.
 const LATENCY: Duration = Duration::from_millis(10);
@@ -147,6 +158,43 @@ fn a_random_receive_close_is_a_reset_not_an_eof() {
         Poll::Ready(Err(error)) => assert_eq!(error.kind(), io::ErrorKind::ConnectionReset),
         other => panic!("expected a reset, got {other:?}"),
     }
+}
+
+/// A random close wakes whoever waits on the side it cut, also those who wait
+/// for a clog to clear: a poll fails at once, so a task that sleeps through the
+/// clog learns of the close later than one that polls again.
+#[test]
+fn a_random_close_wakes_a_clogged_reader_and_writer() {
+    let (mut sim, mut client, mut server) = connected();
+    let mut config = NetworkConfiguration::fast_local();
+    config.chaos.clog_duration = Duration::from_secs(1)..Duration::from_secs(2);
+    sim.set_network_config(config);
+    sim.clog_write(client.connection_id());
+    sim.clog_read(server.connection_id());
+
+    let (writer, reader) = (Arc::default(), Arc::default());
+    let waits = Pin::new(&mut client).poll_write(
+        &mut Context::from_waker(&counting_waker(&writer)),
+        b"parked",
+    );
+    assert!(waits.is_pending());
+    let waits = Pin::new(&mut server).poll_read(
+        &mut Context::from_waker(&counting_waker(&reader)),
+        &mut [0_u8; 1],
+    );
+    assert!(waits.is_pending());
+
+    sim.close_connection_asymmetric(client.connection_id(), true, true);
+    let woken = |count: &AtomicUsize| count.load(Ordering::SeqCst);
+    assert_eq!((woken(&writer), woken(&reader)), (1, 1));
+    assert!(matches!(
+        poll_write_once(&mut client, b"late"),
+        Poll::Ready(Err(_))
+    ));
+    assert!(matches!(
+        poll_read_once(&mut server, &mut [0_u8; 1]),
+        Poll::Ready(Err(_))
+    ));
 }
 
 /// A listener bound by a name is served by the machine that bound it, so a
