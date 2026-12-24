@@ -1186,10 +1186,11 @@ fn shorten(mut path: Vec<Event>) -> (String, Vec<Event>) {
     (broken, path)
 }
 
-#[test]
-fn long_random_orders_are_judged_right() {
+/// One quarter of the random orders. Four tests share the seeds, so that a
+/// machine with several cores runs them side by side.
+fn random_orders_are_judged_right(quarter: usize) {
     let alphabet = alphabet();
-    for seed in 0..budget().1 {
+    for seed in (0..budget().1).skip(quarter).step_by(4) {
         let mut rng = Rng(seed);
         // Half of the seeds have no damage that nobody admitted.
         let rot = rng.below(2) == 0;
@@ -1212,4 +1213,24 @@ fn long_random_orders_are_judged_right() {
             }
         }
     }
+}
+
+#[test]
+fn long_random_orders_are_judged_right_first_quarter() {
+    random_orders_are_judged_right(0);
+}
+
+#[test]
+fn long_random_orders_are_judged_right_second_quarter() {
+    random_orders_are_judged_right(1);
+}
+
+#[test]
+fn long_random_orders_are_judged_right_third_quarter() {
+    random_orders_are_judged_right(2);
+}
+
+#[test]
+fn long_random_orders_are_judged_right_fourth_quarter() {
+    random_orders_are_judged_right(3);
 }
