@@ -333,7 +333,7 @@ impl StorageState {
                 .take_while(|((owner, _), _)| *owner == ip);
             for ((_, path), file_id) in of_machine {
                 let file = self.files.get(file_id);
-                if file.is_some_and(|file| !file.struck.is_empty()) {
+                if file.is_some_and(|file| !file.struck.is_empty() || !file.misread.is_empty()) {
                     struck.entry(*file_id).or_insert(path.as_str());
                 }
             }
@@ -359,6 +359,7 @@ impl StorageState {
             if let Some(file) = self.files.get_mut(&file_id) {
                 if in_store {
                     file.struck.clear();
+                    file.misread.clear();
                 } else {
                     file.forget_repaired_strikes();
                 }
@@ -4966,17 +4967,230 @@ mod tests {
         assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]));
     }
 
-    #[test]
-    fn a_give_up_ends_the_strikes_of_the_files_left_there() {
+    /// A read `bytes` of `path` on A, from the wrong place when `misdirected`.
+    fn read_on_a(sim: &mut SimWorld, path: &'static str, bytes: Range<u64>, misdirected: bool) {
+        sim.set_storage_config(StorageConfiguration {
+            misdirect_read_probability: f64::from(u8::from(misdirected)),
+            ..StorageConfiguration::fast_local()
+        });
+        let provider = sim.storage_provider(ip(A));
+        owned(sim, A, async move {
+            let options = OpenOptions::read_write();
+            let file = provider.open(path, options).await.expect("open");
+            let len = usize::try_from(bytes.end - bytes.start).expect("fits");
+            file.read_at(bytes.start, &mut vec![0; len])
+                .await
+                .expect("read");
+        });
+        sim.set_storage_config(StorageConfiguration::fast_local());
+        let landed = sim.take_storage_fault_records();
+        let landed = (landed.iter()).any(|record| record.kind == StorageFaultKind::MisdirectedRead);
+        assert_eq!(landed, misdirected);
+    }
+
+    /// Three machines, and A read the first 1024 bytes of its manifest of
+    /// 8 KiB from the wrong place.
+    fn a_manifest_read_wrong() -> (SimWorld, ShardBook) {
         let (mut sim, book) = manifests_beside_stores();
-        assert!(damage_manifest(&sim, A));
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let options = OpenOptions::create_write();
+            let file = provider.open("e/big", options).await.expect("open");
+            file.write_at(0, &[7; 8192]).await.expect("write");
+            file.sync_all().await.expect("sync");
+            provider.sync_dir("e").await.expect("sync dir");
+        });
+        read_on_a(&mut sim, "e/big", 0..1024, true);
         sim.refresh_shard_copies(None);
-        assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]));
-        owned(&mut sim, A, async {
-            moonpool_buggify::record::give_up("e");
+        assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]), "A read it wrong");
+        (sim, book)
+    }
+
+    /// The disk held the right bytes all the time. A program that reads its
+    /// manifest once more goes on with the right one, and never writes it.
+    /// Rot on the same bytes is on the disk, and stays. (paros parosd-sim,
+    /// #2143: the scrub of a machine read the header of its manifest twice,
+    /// and each copy on that machine counted lost to the end of the run.)
+    #[test]
+    fn a_manifest_read_wrong_and_then_right_strikes_no_more() {
+        for rot in [false, true] {
+            let (mut sim, book) = a_manifest_read_wrong();
+            read_on_a(&mut sim, "e/big", 4096..8192, false);
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]), "other bytes");
+            read_on_a(&mut sim, "e/big", 0..512, false);
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]), "one half");
+            if rot {
+                sim.corrupt_process_file_bytes(ip(A), "e/big", 0..1024)
+                    .expect("rot");
+            }
+            read_on_a(&mut sim, "e/big", 0..1024, false);
+            sim.refresh_shard_copies(None);
+            let lost = if rot { vec![ip(A)] } else { Vec::new() };
+            assert_eq!(book.lost("s"), lost.into_iter().collect(), "rot: {rot}");
+        }
+    }
+
+    /// A right read ends only what it gave back: 100 bytes of a sector leave
+    /// the rest of the sector as it was.
+    #[test]
+    fn a_right_read_of_a_part_of_a_sector_ends_only_that_part() {
+        let (mut sim, book) = a_manifest_read_wrong();
+        for (bytes, lost) in [(0..100, true), (100..1000, true), (1000..1024, false)] {
+            read_on_a(&mut sim, "e/big", bytes.clone(), false);
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s").contains(&ip(A)), lost, "{bytes:?}");
+        }
+    }
+
+    /// What a crash does to a manifest that the code did not sync costs
+    /// nothing, also on bytes that the program read wrong before or after.
+    #[test]
+    fn free_crash_damage_does_not_make_a_misread_last() {
+        for misread_first in [true, false] {
+            let (mut sim, book) = if misread_first {
+                a_manifest_read_wrong()
+            } else {
+                manifests_beside_stores()
+            };
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write().create(true);
+                let file = provider.open("e/big", options).await.expect("open");
+                if !misread_first {
+                    file.write_at(0, &[7; 8192]).await.expect("write");
+                    file.sync_all().await.expect("sync");
+                    provider.sync_dir("e").await.expect("sync dir");
+                }
+                file.write_at(0, &[8; 100]).await.expect("write");
+            });
+            sim.set_storage_config(StorageConfiguration {
+                crash_lost_probability: 1.0,
+                ..StorageConfiguration::fast_local()
+            });
+            sim.simulate_crash_for_process(ip(A), true);
+            sim.set_storage_config(StorageConfiguration::fast_local());
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), BTreeSet::new(), "{misread_first}");
+            read_on_a(&mut sim, "e/big", 0..1024, true);
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]), "{misread_first}");
+            read_on_a(&mut sim, "e/big", 0..1024, false);
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), BTreeSet::new(), "{misread_first}");
+        }
+    }
+
+    /// A record in a new file, in a directory that no crash keeps yet, is
+    /// still a record: a store that repairs nothing refuses it for good.
+    #[test]
+    fn a_record_read_wrong_beside_no_store_stays_lost() {
+        let (mut sim, book) = manifests_beside_stores();
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            provider.create_dir_all("n").await.expect("mkdir");
+            let options = OpenOptions::create_write();
+            let file = provider.open("n/mix", options).await.expect("open");
+            moonpool_buggify::record!("s", 2, [("n/mix", 0..100)]);
+            file.write_at(0, &[7; 8192]).await.expect("write");
+            file.sync_all().await.expect("sync");
         });
         sim.refresh_shard_copies(None);
         assert_eq!(book.lost("s"), BTreeSet::new());
+        read_on_a(&mut sim, "n/mix", 0..512, true);
+        read_on_a(&mut sim, "n/mix", 0..512, false);
+        sim.simulate_exit_for_process(ip(A));
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]));
+    }
+
+    /// A read with no fault leaves the version of the disk as it is, so the
+    /// engine does not read the disk again.
+    #[test]
+    fn a_read_with_no_fault_changes_no_file() {
+        let (mut sim, _book) = manifests_beside_stores();
+        let versions = |sim: &SimWorld| {
+            let world = sim.inner.read();
+            let files = world.storage.state.files.values();
+            files
+                .map(super::super::kept::Versioned::version)
+                .collect::<Vec<_>>()
+        };
+        let (opened, open) = std::sync::mpsc::channel();
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let options = OpenOptions::read_only();
+            let file = provider.open("e/manifest", options).await.expect("open");
+            opened.send(file).expect("the test waits for it");
+        });
+        let file = open.recv().expect("the job opened it");
+        let before = versions(&sim);
+        owned(&mut sim, A, async move {
+            file.read_at(0, &mut [0; 8]).await.expect("read");
+            // The handle stays open: a close changes the file.
+            std::mem::forget(file);
+        });
+        assert_eq!(versions(&sim), before);
+    }
+
+    /// A program that deletes its store on a manifest that it read wrong has
+    /// lost its copy, also when it reads the manifest right afterwards.
+    #[test]
+    fn a_store_deleted_on_a_manifest_read_wrong_stays_lost() {
+        let (mut sim, book) = a_manifest_read_wrong();
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            provider.delete("d/f").await.expect("delete");
+            provider.sync_dir("d").await.expect("sync dir");
+        });
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]), "before");
+        read_on_a(&mut sim, "e/big", 0..1024, false);
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]), "after");
+        assert!(is_rule(&book.check(&Fault::Wipe(ip(B)))));
+    }
+
+    /// The next boot reads the manifest again, however the last one ended.
+    /// Damage that lands on those bytes later is a fault of its own.
+    #[test]
+    fn a_manifest_read_wrong_strikes_no_more_after_its_boot() {
+        let ends: [fn(&SimWorld); 3] = [
+            |sim| sim.simulate_exit_for_process(ip(A)),
+            |sim| sim.simulate_crash_for_process(ip(A), true),
+            |sim| sim.simulate_kill_keep_cache_for_process(ip(A)),
+        ];
+        for end in ends {
+            let (sim, book) = a_manifest_read_wrong();
+            end(&sim);
+            let is_struck = |sim: &SimWorld| sim.inner.read().storage.state.is_struck(ip(A));
+            assert!(!is_struck(&sim));
+            for file in sim.inner.write().storage.state.files.values_mut() {
+                file.image.mark_damaged(0..2);
+            }
+            assert!(!is_struck(&sim), "an ended strike never comes back");
+            drop(book);
+        }
+    }
+
+    #[test]
+    fn a_give_up_ends_the_strikes_of_the_files_left_there() {
+        for misread in [false, true] {
+            let (mut sim, book) = if misread {
+                a_manifest_read_wrong()
+            } else {
+                manifests_beside_stores()
+            };
+            assert!(misread || damage_manifest(&sim, A));
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]), "{misread}");
+            owned(&mut sim, A, async {
+                moonpool_buggify::record::give_up("e");
+            });
+            sim.refresh_shard_copies(None);
+            assert_eq!(book.lost("s"), BTreeSet::new(), "{misread}");
+        }
     }
 
     /// The cache keeps the new bytes, the disk does not hold them, and the
@@ -5076,7 +5290,8 @@ mod tests {
                 for at in damaged_now.difference(&damaged) {
                     let marked = |(file_id, sector): &(FileId, u64)| {
                         let world = sim.inner.read();
-                        world.storage.state.files[file_id].struck.contains(sector)
+                        let file = &world.storage.state.files[file_id];
+                        file.struck.contains(sector) || file.misread.contains(sector)
                     };
                     assert!(
                         action == 1
@@ -5183,8 +5398,8 @@ mod tests {
     /// Sectors of files of any machine.
     type Sectors = BTreeSet<(FileId, u64)>;
 
-    /// The damaged sectors of every file, and the sectors with no key in the
-    /// files of no store.
+    /// The sectors of every file that are damaged or were read wrong, and the
+    /// sectors with no key in the files of no store.
     fn damage_beside_stores(sim: &SimWorld) -> (Sectors, Sectors) {
         let world = sim.inner.read();
         let state = &world.storage.state;
@@ -5194,7 +5409,7 @@ mod tests {
             let file = &state.files[file_id];
             let store = file.given_up || state.is_all_in_store(*machine, path, *file_id, Keys::Now);
             for sector in 0..file.image.size().div_ceil(size) {
-                if file.image.damage_marked(sector) {
+                if file.image.damage_marked(sector) || file.image.is_misread(sector) {
                     damaged.insert((*file_id, sector));
                 }
                 let bytes = sector * size..(sector + 1) * size;

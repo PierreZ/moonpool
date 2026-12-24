@@ -1204,12 +1204,34 @@ impl FileImage {
     }
 
     /// Mark `bytes` as read wrong by the program, on a disk that holds them
-    /// right: they count as damaged until a write covers them or the boot ends
+    /// right: they count as damaged until a write covers them, the program
+    /// reads them right ([`read_again`](Self::read_again)), or the boot ends
     /// ([`end_boot`](Self::end_boot)).
     pub(crate) fn mark_misread(&mut self, bytes: Range<u64>) {
         for (sector, within) in by_sector(bytes) {
             self.misread.mark_bytes(sector, within);
         }
+    }
+
+    /// The program read `bytes` again and got what the file holds: what it
+    /// read wrong there before is over.
+    pub(crate) fn read_again(&mut self, bytes: Range<u64>) {
+        let size = SECTOR_SIZE as u64;
+        for sector in bytes.start / size..bytes.end.div_ceil(size) {
+            self.misread.written(sector, &bytes);
+        }
+    }
+
+    /// Whether the program read any byte wrong in this boot, and nothing
+    /// ended that.
+    pub(crate) fn has_misread(&self) -> bool {
+        self.misread.any()
+    }
+
+    /// Whether the program read a byte of `sector` wrong in this boot, and
+    /// nothing ended that ([`mark_misread`](Self::mark_misread)).
+    pub(crate) fn is_misread(&self, sector: u64) -> bool {
+        self.misread.is_marked(sector)
     }
 
     /// The process that read the file is gone, and what it read wrong with it:
