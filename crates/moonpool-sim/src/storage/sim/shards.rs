@@ -5554,6 +5554,32 @@ mod tests {
         }
     }
 
+    /// A fault strikes the part of the entry that never landed. The record is
+    /// damaged there already, and the journal reads the others, so the copy
+    /// stays. Damage behind the entry is in no record, and costs the copy.
+    #[test]
+    fn damage_in_a_hole_costs_the_record_only() {
+        for (at, whole) in [(600, false), (1100, true)] {
+            let (mut sim, _book) = cut_record();
+            say_again(&mut sim, true);
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let data = provider.open("d/data", options).await.expect("open");
+                data.write_at(1024, &[0; 512]).await.expect("grow");
+                data.sync_all().await.expect("sync");
+            });
+            sim.corrupt_process_file_bytes(ip(A), "d/data", at..at + 1)
+                .expect("rot");
+            assert!(says_damaged(&sim), "at {at}");
+            assert_eq!(
+                sim.record_damage(ip(A)).costs_copy_of("s"),
+                whole,
+                "at {at}"
+            );
+        }
+    }
+
     /// The hint is the one bad location then: the journal rebuilds it from
     /// the header of the entry.
     #[test]
@@ -6002,6 +6028,45 @@ mod tests {
         assert!(!rot_allowed(&sim, "d/hint"), "an older file fences nothing");
         write_pair(&mut sim, 12, ["d/new.data", "d/new.hint"]);
         assert!(rot_allowed(&sim, "d/hint"), "the new pair fences the batch");
+    }
+
+    /// A crash cuts an entry in a store that repairs nothing, and a fault
+    /// strikes the empty hint beside it. The next open keeps the entry, as it
+    /// can be one that the program acknowledged, and the store refuses its
+    /// copy. That is the price of the fault, and no act of the code. (#843.)
+    #[test]
+    fn a_kept_entry_beside_a_damaged_hint_is_the_loss_of_the_fault() {
+        use moonpool_buggify::record::Location;
+
+        let (sim, book) = world();
+        let mut sim = pairs_in((sim, book.clone()));
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let options = OpenOptions::read_write();
+            let data = provider.open("d/data", options).await.expect("open");
+            data.write_at(1024, &[0; 1024]).await.expect("grow");
+            data.sync_all().await.expect("sync");
+            moonpool_buggify::record!("s", 2, [("d/data", 1024..2048)]);
+            data.write_at(1024, &[7; 512]).await.expect("write");
+            data.sync_all().await.expect("sync");
+        });
+        sim.simulate_crash_for_process(ip(A), true);
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::new(), "a cut entry is no record");
+        let placed = sim.corrupt_process_file_bytes_gated(ip(A), "d/hint", 512..513);
+        assert!(placed.expect("the hint file"), "B and C stay");
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]), "the price");
+        assert!(
+            sim.admit_fault(&Fault::Wipe(ip(C))).is_err(),
+            "B alone is too few"
+        );
+        owned(&mut sim, A, async {
+            moonpool_buggify::record!("s", 2, [Location::kept("d/data", 1024..2048)]);
+        });
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]), "the open keeps it");
+        assert_eq!(book.tick(Duration::from_millis(1)), Vec::new());
     }
 
     /// A store that repairs nothing reads around wrong bytes in the zeros of

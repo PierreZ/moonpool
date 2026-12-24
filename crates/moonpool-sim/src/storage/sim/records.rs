@@ -953,6 +953,37 @@ impl RecordBook {
         self.swept_at = self.declarations.len();
     }
 
+    /// Add to `runs`, the keys on `path`, the holes of the records that the
+    /// code keeps there: no write brought them a key, and the record is
+    /// damaged there already, so damage in a hole costs nothing more.
+    fn add_holes_in(&self, path: &str, seen: &SeenDeclarations, runs: &mut KeyRuns) {
+        if self.holed.is_empty() {
+            return;
+        }
+        let mut holes = Vec::new();
+        for (number, seen) in seen
+            .iter()
+            .filter(|(number, _)| self.holed.contains(number))
+        {
+            let Some(declaration) = self.declarations.get(&number) else {
+                continue;
+            };
+            for (index, location) in declaration.locations.iter().enumerate() {
+                let carried = seen.at(u16::try_from(index).unwrap_or(u16::MAX)).0;
+                if *location.path == *path && location.shows_hole(carried) {
+                    let key = key_of(number, index);
+                    holes.extend(location.absent.iter().map(|part| (part.clone(), key)));
+                }
+            }
+        }
+        for (hole, key) in holes {
+            // Another record can stand in the hole since.
+            let free: Vec<Range<u64>> = gaps_in(runs, hole).collect();
+            runs.extend(free.into_iter().map(|part| (part, key)));
+            runs.sort_by_key(|(run, _)| run.start);
+        }
+    }
+
     /// The shards of the keys in each directory of `files`: of the keys that
     /// count, and of the `abandoned` ones, which count as no key (rule 6).
     /// A record with no shard keys the shards claimed in its directory.
@@ -1042,7 +1073,7 @@ impl RecordBook {
             if !fault.may_hurt(path, image) {
                 continue;
             }
-            let kept: Vec<(Range<u64>, Key)> = runs
+            let mut kept: Vec<(Range<u64>, Key)> = runs
                 .iter()
                 .filter(|(_, key)| {
                     let number = split_key(*key).0;
@@ -1050,6 +1081,7 @@ impl RecordBook {
                 })
                 .cloned()
                 .collect();
+            self.add_holes_in(path, &seen, &mut kept);
             if let Some(unreadable) = fault.bare_in(path, image, &kept) {
                 bare_files.insert(normalize_path(path));
                 let damage = bare_damage.entry(directory_of(path).to_string());
