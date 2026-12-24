@@ -221,8 +221,11 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 | `max_pair_latency` | 0 to 0 (off) | 0 to 0..100 ms |
 | `partition_strategy` | `Random` | one of the 9 strategies |
 | `datagrams.loss_probability` | 0.000005 | 0.001 to 0.02; on one seed in four, 0.05 to 0.30 (drawn by the builder, see below) |
+| `datagrams.duplication_probability` | 0.0 | as the loss, with draws of its own |
+| `datagrams.reordering_probability` | 0.0 | as the loss, with draws of its own |
+| `datagrams.lateness` | 1 ms to 10 ms | from 0.1..5 ms, 1..500 ms wide |
 
-`disabled()` zeroes every probability and turns every flag off. `swarm_for_seed()` draws `random_for_seed()` then 9 coins (0.5 each) that keep or drop clog, partition, bit flip, random close, connect failure, clock drift, buggified delay, pair latency and black hole. Both leave `datagrams` off: the builder draws it last, with `DatagramChaos::random_for_seed()` or `swarm_for_seed()` (one more coin), so it moves no other draw of the seed. `apply_buggify_knobs()` (under `Chaos::BuggifyKnobs`) spikes clog to 2..5 per second, partition to 0.5..2 per second, random close to 0.01..0.1, black hole to 0.01..0.1, and bit flip to 0.001..0.01. It spikes a family only when it was already above 0, so a family the swarm turned off stays off.
+`disabled()` zeroes every probability and turns every flag off. `swarm_for_seed()` draws `random_for_seed()` then 9 coins (0.5 each) that keep or drop clog, partition, bit flip, random close, connect failure, clock drift, buggified delay, pair latency and black hole. Both leave `datagrams` off: the builder draws it last, with `DatagramChaos::random_for_seed()` or `swarm_for_seed()` (three more coins, one per family), so it moves no other draw of the seed. `apply_buggify_knobs()` (under `Chaos::BuggifyKnobs`) spikes clog to 2..5 per second, partition to 0.5..2 per second, random close to 0.01..0.1, black hole to 0.01..0.1, and bit flip to 0.001..0.01. It spikes a family only when it was already above 0, so a family the swarm turned off stays off.
 
 `PartitionStrategy`: `Random`, `UniformSize`, `IsolateSingle`, `IsolateZone`, `IsolateDatacenter`, `AsymmetricSend`, `AsymmetricRecv`, `Bridge`, `RandomPairs`. `ConnectFailureMode`: `Disabled`, `AlwaysFail`, `Probabilistic`.
 

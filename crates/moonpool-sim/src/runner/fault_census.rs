@@ -117,6 +117,8 @@ pub fn families_of(key: &str) -> &'static [&'static str] {
         "connect_failed" | "connect_hang" => &["network: connect_failure"],
         "black_hole" => &["network: black_hole"],
         "datagram_lost" => &["network: datagram_loss"],
+        "datagram_duplicated" => &["network: datagram_duplication"],
+        "datagram_reordered" => &["network: datagram_reordering"],
         "storage_read_fault(eio)" => &["storage: read_eio"],
         "storage_read_fault(corruption)" | "storage_write_fault(corruption)" => {
             &["storage: corruption"]
@@ -236,6 +238,8 @@ mod tests {
             "connect_failed",
             "black_hole",
             "datagram_lost",
+            "datagram_duplicated",
+            "datagram_reordered",
             "storage_read_fault(eio)",
             "storage_read_fault(corruption)",
             "storage_read_fault(misdirected)",

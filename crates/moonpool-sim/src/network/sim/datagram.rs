@@ -5,6 +5,7 @@
 //!     |  waits while the interface of the host is clogged
 //!     |  lost if the link is cut, or by the loss coin
 //! in flight               DatagramNetwork::in_flight
+//!     |  twice, or late and out of order, by their coins
 //!     |  DatagramArrival event, after the latency of the link
 //!     |  lost if the link is cut now, or if the receive queue is full
 //! receive queue           UdpSocketState::queue
@@ -32,7 +33,7 @@ use std::{
 use crate::{
     assert_reachable,
     chaos::fault_events::SimFaultEvent,
-    network::config::NetworkFaultMask,
+    network::config::{NetworkFaultMask, sample_duration},
     sim::{
         rng::sim_random_bool,
         wakers::{WakeBatch, WakerRegistry},
@@ -77,10 +78,15 @@ impl DatagramFlow {
     fn is_local(self) -> bool {
         self.from.ip() == self.to.ip()
     }
+
+    /// Both addresses, as the fault events write them.
+    fn ends(self) -> (String, String) {
+        (self.from.to_string(), self.to.to_string())
+    }
 }
 
 /// What is on the link.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Payload {
     /// The bytes of a datagram.
     Data(Vec<u8>),
@@ -188,8 +194,8 @@ pub(super) struct DatagramNetwork {
     /// host.
     ports: BTreeMap<SocketAddr, UdpSocketId>,
     in_flight: BTreeMap<DatagramId, (DatagramFlow, Payload)>,
-    /// When the last datagram of each flow lands. The next one lands after it:
-    /// a link keeps the order.
+    /// When the last datagram of each flow lands, among those that keep their
+    /// order. The next one lands after it.
     last_arrivals: BTreeMap<DatagramFlow, Duration>,
     clogs: BTreeMap<IpAddr, HostClog>,
     next_socket_id: u64,
@@ -281,6 +287,12 @@ fn destination(owner: IpAddr, to: SocketAddr) -> io::Result<SocketAddr> {
     // that gives its peers `0.0.0.0` makes them write to themselves.
     let ip = if ip.is_unspecified() { owner } else { ip };
     Ok(SocketAddr::new(ip, to.port()))
+}
+
+/// Roll the coin of one family for a datagram. Draws nothing while the family
+/// is off, nor for a datagram that stays on its host.
+fn strikes(flow: DatagramFlow, probability: f64) -> bool {
+    !flow.is_local() && probability > 0.0 && sim_random_bool(probability)
 }
 
 impl NetworkSimulation {
@@ -402,7 +414,8 @@ impl NetworkSimulation {
         }
     }
 
-    /// Put `payload` on the link, unless the link loses it.
+    /// Send `payload` over the link, which may lose it, carry it twice, or let
+    /// it fall behind.
     fn launch(
         &mut self,
         flow: DatagramFlow,
@@ -411,24 +424,59 @@ impl NetworkSimulation {
         offset: Duration,
         actions: &mut NetworkActions,
     ) {
-        if self.cuts_datagram(flow, now) || self.loses_datagram(flow, actions) {
+        if self.cuts_datagram(flow, now) {
+            return;
+        }
+        let chaos = self.state.config.chaos.datagrams.clone();
+        if strikes(flow, chaos.loss_probability) {
+            assert_reachable!("network: a datagram is lost");
+            let (from, to) = flow.ends();
+            actions.record(SimFaultEvent::DatagramLost { from, to });
             return;
         }
         // The first datagram between two hosts fixes the extra latency of
         // their link, as the first connection does.
         self.pair_base_latency(flow.from.ip(), flow.to.ip());
         let quality = self.link_quality_between(Some(flow.from.ip()), Some(flow.to.ip()));
-        let sampled = now
-            .saturating_add(offset)
-            .saturating_add(self.sample_segment_delay(quality));
-        let arrival = self
-            .datagrams
-            .last_arrivals
-            .get(&flow)
-            .map_or(sampled, |last| {
-                sampled.max(last.saturating_add(Duration::from_nanos(1)))
-            });
-        self.datagrams.last_arrivals.insert(flow, arrival);
+        let departure = now.saturating_add(offset);
+        let arrival = departure.saturating_add(self.sample_segment_delay(quality));
+        if strikes(flow, chaos.duplication_probability) {
+            assert_reachable!("network: a datagram arrives twice");
+            let (from, to) = flow.ends();
+            actions.record(SimFaultEvent::DatagramDuplicated { from, to });
+            let late = departure
+                .saturating_add(self.sample_segment_delay(quality))
+                .saturating_add(sample_duration(&chaos.lateness));
+            self.put_datagram_in_flight(flow, payload.clone(), late, offset, actions);
+        }
+        let arrival = if strikes(flow, chaos.reordering_probability) {
+            assert_reachable!("network: a datagram falls behind");
+            let (from, to) = flow.ends();
+            actions.record(SimFaultEvent::DatagramReordered { from, to });
+            arrival.saturating_add(sample_duration(&chaos.lateness))
+        } else {
+            let arrival = self
+                .datagrams
+                .last_arrivals
+                .get(&flow)
+                .map_or(arrival, |last| {
+                    arrival.max(last.saturating_add(Duration::from_nanos(1)))
+                });
+            self.datagrams.last_arrivals.insert(flow, arrival);
+            arrival
+        };
+        self.put_datagram_in_flight(flow, payload, arrival, offset, actions);
+    }
+
+    /// Schedule the landing of `payload` at `arrival`.
+    fn put_datagram_in_flight(
+        &mut self,
+        flow: DatagramFlow,
+        payload: Payload,
+        arrival: Duration,
+        offset: Duration,
+        actions: &mut NetworkActions,
+    ) {
         let datagram_id = DatagramId(self.datagrams.next_datagram_id);
         self.datagrams.next_datagram_id += 1;
         self.datagrams
@@ -450,21 +498,6 @@ impl NetworkSimulation {
         cut
     }
 
-    /// Roll the loss coin for one datagram. Draws nothing while the family is
-    /// off, nor for a datagram that stays on its host.
-    fn loses_datagram(&self, flow: DatagramFlow, actions: &mut NetworkActions) -> bool {
-        let probability = self.state.config.chaos.datagrams.loss_probability;
-        if flow.is_local() || probability <= 0.0 || !sim_random_bool(probability) {
-            return false;
-        }
-        assert_reachable!("network: a datagram is lost");
-        actions.record(SimFaultEvent::DatagramLost {
-            from: flow.from.to_string(),
-            to: flow.to.to_string(),
-        });
-        true
-    }
-
     pub(super) fn handle_datagram_arrival(
         &mut self,
         id: DatagramId,
@@ -475,7 +508,8 @@ impl NetworkSimulation {
         let Some((flow, payload)) = self.datagrams.in_flight.remove(&id) else {
             return;
         };
-        // Nothing of this flow is still on its way: forget it.
+        // No datagram that keeps the order of its flow is still on its way:
+        // forget it.
         if self
             .datagrams
             .last_arrivals
@@ -530,9 +564,10 @@ impl NetworkSimulation {
         }
         if let Some(flip_count) = self.maybe_flip_bits(&mut bytes, now) {
             assert_reachable!("network: bits flip in a datagram");
+            let (from, to) = flow.ends();
             actions.record(SimFaultEvent::DatagramCorrupted {
-                from: flow.from.to_string(),
-                to: flow.to.to_string(),
+                from,
+                to,
                 flip_count,
             });
         }

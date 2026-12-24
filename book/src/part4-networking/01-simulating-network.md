@@ -55,7 +55,8 @@ The network engine controls:
 - **Connection lifecycle.** A graceful close delivers buffered bytes before
   EOF. An abrupt close shows as an I/O error or as a silent peer.
 - **Datagrams.** A UDP socket sends and receives whole datagrams, over links
-  that lose some of them and into a receive queue that overflows.
+  that lose, double and reorder some of them, and into a receive queue that
+  overflows.
 - **Unix sockets.** They join the programs of one host, with a file for an
   address. No link is between them, so only the death of a peer, a full queue
   or a full buffer stops them.
@@ -64,8 +65,9 @@ Every decision comes from the seeded RNG. A connection that hangs on seed 73
 hangs the same way on every replay of seed 73. The fault families are listed
 in [Network Faults](../part3-building/10-network-faults.md): `Clog`,
 `Partition`, `BitFlip`, `RandomClose`, `ConnectFailure`, `ClockDrift`,
-`BuggifiedDelay`, `PairLatency`, `BlackHole` and `DatagramLoss`, each one
-maskable per seed with `network_fault_mask`.
+`BuggifiedDelay`, `PairLatency`, `BlackHole`, `DatagramLoss`,
+`DatagramDuplication` and `DatagramReordering`, each one maskable per seed
+with `network_fault_mask`.
 
 ## Who Owns What
 
@@ -165,8 +167,10 @@ loop {
 }
 ```
 
-Nothing repairs a loss for a client, so it repeats itself. The simulated links
-lose datagrams to make sure that it does:
+Nothing repairs a loss for a client, so it repeats itself. An answer can also
+come twice, or after the next question. This client takes a new port for each
+question, so a late answer finds nobody. The simulated links lose, double and
+reorder datagrams to make sure that it does both:
 
 ```rust,ignore
 async fn ask<P: Providers>(

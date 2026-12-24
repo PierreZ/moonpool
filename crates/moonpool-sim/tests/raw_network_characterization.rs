@@ -311,6 +311,9 @@ fn same_seed_replays_network_events_and_faults_exactly() {
 fn the_datagram_faults_leave_a_stream_alone() {
     let certain = DatagramChaos {
         loss_probability: 1.0,
+        duplication_probability: 1.0,
+        reordering_probability: 1.0,
+        ..DatagramChaos::disabled()
     };
     assert_eq!(
         fault_replay(0x5eed, DatagramChaos::disabled()),

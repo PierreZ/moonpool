@@ -14,7 +14,7 @@ the others.
 
 | Surface | Config type and sampling | Applied in | Masked by |
 |---|---|---|---|
-| network | `network/config.rs`: the chaos section of `NetworkConfiguration` with `default()`, `random_for_seed()`, `swarm_for_seed()` | `network/sim/engine.rs`, `delivery.rs`, `faults.rs`, `datagram.rs` (+ `delay.rs`, `stream.rs`) | `NetworkFault` enum + `NetworkFaultMask` (a `u16` of bits: `Clog`, `Partition`, `BitFlip`, `RandomClose`, `ConnectFailure`, `ClockDrift`, `BuggifiedDelay`, `PairLatency`, `BlackHole`, `DatagramLoss`), set with `SimulationBuilder::network_fault_mask` |
+| network | `network/config.rs`: the chaos section of `NetworkConfiguration` with `default()`, `random_for_seed()`, `swarm_for_seed()` | `network/sim/engine.rs`, `delivery.rs`, `faults.rs`, `datagram.rs` (+ `delay.rs`, `stream.rs`) | `NetworkFault` enum + `NetworkFaultMask` (a `u16` of bits: `Clog`, `Partition`, `BitFlip`, `RandomClose`, `ConnectFailure`, `ClockDrift`, `BuggifiedDelay`, `PairLatency`, `BlackHole`, `DatagramLoss`, `DatagramDuplication`, `DatagramReordering`), set with `SimulationBuilder::network_fault_mask` |
 | storage | `storage/config.rs`: `StorageConfiguration` with `random_for_seed()`, `swarm_for_seed()` | `storage/sim/engine.rs`, `complete.rs`, `namespace.rs` | the swarm subset drawn per seed |
 | attrition | `runner/process.rs`: `Attrition` (six fields) with `swarm_for_seed()`, `AttritionScope` | `runner/fault_injector.rs` (`AttritionInjector`), `runner/process_manager.rs` | the fault engine (`engine.rs`, `runner/shard.rs`): every reboot, hold-down, wipe and storage fault asks it, per group `.faults(..)` and `.only(&[Kind])` |
 | knobs | `Chaos::BuggifyKnobs` perturbs enabled network and storage knobs to extremes | the config samplers | per-seed buggify activation |
@@ -30,7 +30,7 @@ and the next "only bit flips".
    `Net2.actor.cpp` for connection-level faults, `AsyncFileNonDurable` and
    `AsyncFileChaos.h` for storage, TigerBeetle's `packet_simulator.zig` for
    packet-level ideas (moonpool stays at the level an application sees:
-   connection faults on TCP, lost datagrams on UDP, no packets). Copy the
+   connection faults on TCP, whole datagrams on UDP, no packets). Copy the
    probability and cooldown shape they use and cite it in the field's doc,
    as `bit_flip_probability` cites `BUGGIFY_WITH_PROB(0.0001)`.
 2. **Add the knob** to the config struct with a documented default, then to

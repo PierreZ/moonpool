@@ -49,6 +49,8 @@ Each family is one `NetworkFault` variant, one bit of the swarm mask, and a few 
 | `PairLatency` | `max_pair_latency` (off at `ZERO..ZERO`) | A stably slow peer. Each ordered IP pair draws one extra latency at first contact and keeps it for the run (FoundationDB's `SimClogging`). |
 | `BlackHole` | `black_hole_probability`, `black_hole_cooldown`, `idle_drop_rate` | Requests without a deadline, and pooled connections without keep-alive. See below. |
 | `DatagramLoss` | `datagrams.loss_probability` | A protocol over UDP that sends once and waits forever. It strikes datagrams only, never a stream. See [Datagrams](#datagrams). |
+| `DatagramDuplication` | `datagrams.duplication_probability`, `datagrams.lateness` | A request that is applied two times. An old answer that is taken for the answer to a new question. |
+| `DatagramReordering` | `datagrams.reordering_probability`, `datagrams.lateness` | Code that takes the last datagram to arrive for the last one sent. |
 
 Bit flips are off in the default profile, because TCP delivers what was written: only a protocol that checksums its frames can tell a flip from data. FoundationDB flips bits only where `FlowTransport` verifies a packet checksum. If your protocol has no checksum (HTTP/2, gRPC), mask the family out.
 
@@ -128,7 +130,7 @@ HTTP/1.1 chunked bodies and gRPC trailers both depend on reading after the peer'
 
 ## Datagrams
 
-A UDP socket ([`DatagramProvider`](../part2-foundations/07-provider-traits.md#datagramprovider)) uses the links that streams use, with the same latency, the same slow pairs and the same gray failures. Each datagram takes one sample of the latency. Datagrams from one address to another arrive in the order they left.
+A UDP socket ([`DatagramProvider`](../part2-foundations/07-provider-traits.md#datagramprovider)) uses the links that streams use, with the same latency, the same slow pairs and the same gray failures. Each datagram takes one sample of the latency. Datagrams from one address to another arrive in the order they left, except those that a fault holds back.
 
 What differs is that nobody repairs a loss. A datagram goes missing in three ways, and its sender is never told:
 
@@ -136,11 +138,18 @@ What differs is that nobody repairs a loss. A datagram goes missing in three way
 - **In a partition.** A cut loses each datagram that leaves or lands while it lasts. A stream gets its bytes at the heal. A datagram is gone.
 - **At a slow reader.** The receive queue of a socket holds 212,992 bytes, and each datagram takes its length plus 832 bytes of it, as on Linux. That is room for 256 empty datagrams. One that finds no room is lost. Set a small queue with `udp_receive_buffer_bytes`, and a short run reaches this case.
 
-The faults of the links strike datagrams as they strike streams. A clog holds them: a send waits, and a reader does not see what arrived until the clog ends. Bits flip in them, so a protocol with no checksum of its own takes damage for data. A host neither loses nor clogs what it sends to itself.
+TCP also drops a second copy and restores the order. Nobody does that for a datagram, and two more families show it:
+
+- **Twice.** While the `DatagramDuplication` family is on, some datagrams arrive a second time. The copy travels on its own and comes late.
+- **Out of order.** While the `DatagramReordering` family is on, some datagrams come late, and those sent after them do not wait.
+
+`datagrams.lateness` says how late: 1 to 10 ms by default, and up to half a second in a sampled profile. That is long enough for a copy to come after the answer to the first one, or after the next question. A sampled profile draws the probability of each family as it draws the loss.
+
+The faults of the links strike datagrams as they strike streams. A clog holds them: a send waits, and a reader does not see what arrived until the clog ends. Bits flip in them, so a protocol with no checksum of its own takes damage for data. A host does not lose, double, hold back or clog what it sends to itself.
 
 A datagram for a port that nobody holds sends a **refusal** back, as ICMP does. Only a socket connected to that address hears it, one link latency later: its next call fails once with `ConnectionRefused`. The refusal can be lost on its way too, so a client that waits for it to notice a dead server waits forever on some seeds. When a process dies, its sockets close and nobody is told. What it sent still lands, and a datagram that reaches its host later is refused.
 
-A program that sends no datagram draws nothing for these faults, and its report does not list the family.
+A program that sends no datagram draws nothing for these faults, and its report does not list the three families.
 
 ## Unix Sockets
 

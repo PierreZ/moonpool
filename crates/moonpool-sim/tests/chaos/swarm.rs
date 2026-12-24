@@ -196,17 +196,31 @@ fn the_datagram_families_come_with_the_first_datagram() {
         .map(|(network, _)| network.as_str())
         .partition(|network| network.contains("datagram"));
     assert_eq!(others.len(), 20, "one record per seed");
-    assert!(datagrams.iter().all(|network| *network == "datagram_loss"));
-    assert!(
-        (1..20).contains(&datagrams.len()),
-        "the swarm leaves the family off on some seeds: {}",
-        datagrams.len()
-    );
-    assert_eq!(
-        report.families_never_struck.get("network: datagram_loss"),
-        Some(&(datagrams.len() as u64)),
-        "a datagram that stays on its host meets no loss"
-    );
+    let names: Vec<&str> = datagrams
+        .iter()
+        .flat_map(|names| names.split(','))
+        .collect();
+    let mut on = 0;
+    for family in [
+        "datagram_loss",
+        "datagram_duplication",
+        "datagram_reordering",
+    ] {
+        let seeds = names.iter().filter(|name| **name == family).count();
+        assert!(
+            (1..20).contains(&seeds),
+            "the swarm leaves {family} off on some seeds: {seeds}"
+        );
+        assert_eq!(
+            report
+                .families_never_struck
+                .get(&format!("network: {family}")),
+            Some(&(seeds as u64)),
+            "a datagram that stays on its host meets no fault"
+        );
+        on += seeds;
+    }
+    assert_eq!(on, names.len(), "nothing else is in that record: {names:?}");
 }
 
 /// A run without network or storage chaos records no `chaos_families` event.

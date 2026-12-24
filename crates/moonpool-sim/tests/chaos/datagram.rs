@@ -12,6 +12,7 @@ use moonpool_sim::{
     buggify_reset, network::sim::SimUdpSocket, rng_call_count,
 };
 use std::{
+    collections::BTreeSet,
     io::{self, ErrorKind},
     net::{IpAddr, SocketAddr},
     pin::pin,
@@ -73,29 +74,75 @@ fn cross(chaos: &DatagramChaos, seed: u64, count: u32) -> (Vec<u32>, Vec<SimFaul
     (arrived, faults(&sim))
 }
 
+/// How many of 1,000 datagrams met a fault with one chance in four.
+fn quarter_of(faults: &[SimFaultEvent], kind: &str) -> usize {
+    let struck = faults.iter().filter(|fault| fault.kind() == kind).count();
+    assert!((200..300).contains(&struck), "{struck} of 1,000 {kind}");
+    let expected = [kind, "chaos_families"];
+    assert!(faults.iter().all(|fault| expected.contains(&fault.kind())));
+    struck
+}
+
 #[test]
 fn the_seed_chooses_the_datagrams_that_are_lost() {
     let chaos = DatagramChaos {
         loss_probability: 0.25,
+        ..DatagramChaos::disabled()
     };
     let (arrived, faults) = cross(&chaos, 7, 1_000);
-    let lost = faults
-        .iter()
-        .filter(|fault| fault.kind() == "datagram_lost");
-    let lost = lost.count();
-    assert!((200..300).contains(&lost), "{lost} of 1,000 lost");
+    let lost = quarter_of(&faults, "datagram_lost");
     assert_eq!(arrived.len(), 1_000 - lost, "each loss is on the timeline");
     assert!(arrived.is_sorted(), "a loss changes no order");
     assert_eq!(cross(&chaos, 7, 1_000).0, arrived);
     assert_ne!(cross(&chaos, 8, 1_000).0, arrived);
 }
 
-/// What a host sends to itself never reaches a link, so nothing loses it, and
-/// nothing is drawn for it.
+/// The second copy travels on its own. It arrives late, and the first copies
+/// arrive as if there were no other.
+#[test]
+fn a_datagram_can_arrive_twice() {
+    let chaos = DatagramChaos {
+        duplication_probability: 0.25,
+        ..DatagramChaos::disabled()
+    };
+    let (arrived, faults) = cross(&chaos, 7, 1_000);
+    let doubled = quarter_of(&faults, "datagram_duplicated");
+    assert_eq!(arrived.len(), 1_000 + doubled, "each copy is recorded");
+    let (first, second) = arrived.split_at(1_000);
+    assert!(first.iter().copied().eq(0..1_000));
+    assert!(!second.is_sorted(), "each copy is late by its own draw");
+    let distinct: BTreeSet<&u32> = second.iter().collect();
+    assert_eq!(distinct.len(), doubled, "nothing arrives three times");
+}
+
+/// A datagram that falls behind arrives after those sent later. The others keep
+/// their order, and none is lost.
+#[test]
+fn a_datagram_can_fall_behind() {
+    let chaos = DatagramChaos {
+        reordering_probability: 0.25,
+        ..DatagramChaos::disabled()
+    };
+    let (arrived, faults) = cross(&chaos, 7, 1_000);
+    let behind = quarter_of(&faults, "datagram_reordered");
+    let (in_order, late) = arrived.split_at(1_000 - behind);
+    assert!(in_order.is_sorted());
+    assert!(!late.is_sorted(), "each one is late by its own draw");
+    let distinct: BTreeSet<&u32> = arrived.iter().collect();
+    assert_eq!(distinct.len(), 1_000);
+}
+
+/// What a host sends to itself never reaches a link, so no fault of a link
+/// strikes it, and nothing is drawn for it.
 #[test]
 fn a_host_does_not_lose_its_own_datagrams() {
     let mut config = NetworkConfiguration::fast_local();
-    config.chaos.datagrams.loss_probability = 1.0;
+    config.chaos.datagrams = DatagramChaos {
+        loss_probability: 1.0,
+        duplication_probability: 1.0,
+        reordering_probability: 1.0,
+        ..DatagramChaos::disabled()
+    };
     let mut sim = SimWorld::new_with_network_config_and_seed(config, 7);
     let (socket, addr) = bind(&mut sim, 1);
     let (_, other) = bind(&mut sim, 2);
@@ -260,7 +307,12 @@ fn a_program_that_repeats_itself_survives_every_fault() {
         .expect("simulation configuration is valid");
     assert_eq!(report.failed_runs, 0, "{report}");
     assert!(report.coverage_violations.is_empty(), "{report}");
-    for fault in ["datagram_lost", "datagram_corrupted"] {
+    for fault in [
+        "datagram_lost",
+        "datagram_duplicated",
+        "datagram_reordered",
+        "datagram_corrupted",
+    ] {
         assert!(report.fault_census.contains_key(fault), "{fault}: {report}");
     }
 }

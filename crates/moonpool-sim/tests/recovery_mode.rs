@@ -17,16 +17,22 @@
 //! taken deterministically rather than sampled.
 
 use moonpool_core::FileCursor;
-use std::{io::SeekFrom, net::IpAddr, pin::pin, task::Poll, time::Duration};
+use std::{
+    io::SeekFrom,
+    net::IpAddr,
+    pin::pin,
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use futures::io::{AsyncReadExt, AsyncWriteExt};
 use moonpool_core::{DatagramProvider, DatagramSocket, OpenOptions, StorageFile, StorageProvider};
 use moonpool_sim::{
-    Event, FaultContext, FaultInjector, LatencyDistribution, NetworkConfiguration, NetworkEvent,
-    NetworkFaultMask, NetworkProvider, PartitionStrategy, Process, SECTOR_SIZE, SimContext,
-    SimWorld, SimulationBuilder, SimulationError, SimulationResult, StorageConfiguration,
-    TcpListenerTrait, TimeProvider, Workload, chaos_ended_at,
+    DatagramChaos, Event, FaultContext, FaultInjector, LatencyDistribution, NetworkConfiguration,
+    NetworkEvent, NetworkFaultMask, NetworkProvider, PartitionStrategy, Process, SECTOR_SIZE,
+    SimContext, SimWorld, SimulationBuilder, SimulationError, SimulationResult,
+    StorageConfiguration, TcpListenerTrait, TimeProvider, Workload, chaos_ended_at,
 };
 
 #[path = "common/drive.rs"]
@@ -95,11 +101,21 @@ fn recovery_mode_stops_new_random_partitions() {
     );
 }
 
-/// Losing datagrams is chaos: from the boundary on, a healthy link loses none.
+/// Every fault that strikes datagrams, on each of them.
+fn every_datagram_fault() -> DatagramChaos {
+    DatagramChaos {
+        loss_probability: 1.0,
+        duplication_probability: 1.0,
+        reordering_probability: 1.0,
+        ..DatagramChaos::disabled()
+    }
+}
+
+/// From the boundary on, each datagram arrives once and in its place.
 #[test]
-fn recovery_mode_stops_losing_datagrams() {
+fn recovery_mode_stops_the_datagram_faults() {
     let mut config = NetworkConfiguration::fast_local();
-    config.chaos.datagrams.loss_probability = 1.0;
+    config.chaos.datagrams = every_datagram_fault();
     let mut sim = SimWorld::new_with_network_config_and_seed(config, 20_260_901);
     let (near, far) = (sim.network_provider(ip(1)), sim.network_provider(ip(2)));
     let sender = drive(&mut sim, near.bind_udp("10.0.1.1:0")).expect("bind");
@@ -108,10 +124,18 @@ fn recovery_mode_stops_losing_datagrams() {
 
     drive(&mut sim, sender.send_to(b"lost", to)).expect("send");
     sim.enter_recovery_mode();
-    drive(&mut sim, sender.send_to(b"arrives", to)).expect("send");
+    for datagram in [b"one", b"two"] {
+        drive(&mut sim, sender.send_to(datagram, to)).expect("send");
+    }
     let mut buf = [0; 16];
-    let (len, _) = drive(&mut sim, receiver.recv_from(&mut buf)).expect("receive");
-    assert_eq!(&buf[..len], b"arrives");
+    for datagram in [b"one", b"two"] {
+        let (len, _) = drive(&mut sim, receiver.recv_from(&mut buf)).expect("receive");
+        assert_eq!(&buf[..len], datagram);
+    }
+    sim.run_until_empty();
+    let mut context = Context::from_waker(Waker::noop());
+    let more = receiver.poll_recv_from(&mut context, &mut buf);
+    assert!(more.is_pending(), "nothing comes twice: {more:?}");
 }
 
 /// The asymmetric cuts: `send_partitions` and `recv_partitions` are keyed by a
@@ -831,7 +855,7 @@ fn set_network_config_cannot_rearm_faults_after_recovery() {
     rearmed.chaos.partition_strategy = PartitionStrategy::IsolateSingle;
     rearmed.chaos.clog_rate = f64::INFINITY;
     rearmed.chaos.clock_drift_enabled = true;
-    rearmed.chaos.datagrams.loss_probability = 1.0;
+    rearmed.chaos.datagrams = every_datagram_fault();
     rearmed.connect_latency = LatencyDistribution::Uniform {
         start: CONNECT,
         end: CONNECT,
@@ -851,9 +875,10 @@ fn set_network_config_cannot_rearm_faults_after_recovery() {
             !config.chaos.clock_drift_enabled,
             "clock drift must not be re-armable after the boundary"
         );
-        assert_zero(
-            config.chaos.datagrams.loss_probability,
-            "losing datagrams must not be re-armable after the boundary",
+        assert_eq!(
+            config.chaos.datagrams,
+            DatagramChaos::disabled(),
+            "no datagram fault must be re-armable after the boundary"
         );
         assert_eq!(
             config.connect_latency,

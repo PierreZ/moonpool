@@ -21,6 +21,8 @@ export const NOTES = {
   PairLatency: ["One slow path between two machines.", "A slow peer that holds a quorum round back. A timeout that is tuned for the fast path."],
   BlackHole: ["A connection that stays open and delivers nothing: a half-open connection, a dead middlebox.", "A wait with no timeout. A peer that is believed alive with no heartbeat."],
   DatagramLoss: ["A UDP datagram that a router or a full queue drops: nobody sends it again.", "A question that is sent once. A handshake that hangs when one datagram is lost."],
+  DatagramDuplication: ["A UDP datagram that the network delivers two times.", "A request that is applied two times. An old answer that is taken for the answer to a new question."],
+  DatagramReordering: ["A UDP datagram that takes a slower path than those sent after it.", "Code that takes the last datagram to arrive for the last one sent."],
   // StorageFault
   Corruption: ["Bit rot and bad sectors.", "A record that is read without a checksum."],
   ReadEio: ["A sector the disk can no longer read: it fails every read until it is written again.", "A store that takes an unreadable block for an empty one, or never repairs it."],

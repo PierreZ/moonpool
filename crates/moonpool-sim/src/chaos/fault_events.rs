@@ -189,6 +189,22 @@ pub enum SimFaultEvent {
         /// The address it was for.
         to: String,
     },
+    /// The network carried a datagram twice: it arrives, and a second copy of
+    /// it arrives later.
+    DatagramDuplicated {
+        /// The address it left from.
+        from: String,
+        /// The address it was for.
+        to: String,
+    },
+    /// The network let a datagram fall behind: it arrives late, and those sent
+    /// after it do not wait for it.
+    DatagramReordered {
+        /// The address it left from.
+        from: String,
+        /// The address it was for.
+        to: String,
+    },
     /// Bit flip corruption injected in a UDP datagram.
     DatagramCorrupted {
         /// The address it left from.
@@ -391,6 +407,8 @@ impl SimFaultEvent {
             Self::BlackHole { .. } => "black_hole",
             Self::BitFlip { .. } => "bit_flip",
             Self::DatagramLost { .. } => "datagram_lost",
+            Self::DatagramDuplicated { .. } => "datagram_duplicated",
+            Self::DatagramReordered { .. } => "datagram_reordered",
             Self::DatagramCorrupted { .. } => "datagram_corrupted",
             Self::StorageReadFault { .. } => "storage_read_fault",
             Self::StorageWriteFault { .. } => "storage_write_fault",

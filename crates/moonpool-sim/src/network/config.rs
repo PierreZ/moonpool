@@ -52,6 +52,9 @@
 //! | Fault | Config Field | Default | Real-World Scenario |
 //! |-------|--------------|---------|---------------------|
 //! | Datagram loss | `datagrams.loss_probability` | 0.0005% | Retransmission, request timeouts, probes that get no answer |
+//! | Datagram duplication | `datagrams.duplication_probability` | 0 (off) | Requests that must be idempotent, an answer that comes again later |
+//! | Datagram reordering | `datagrams.reordering_probability` | 0 (off) | Sequence numbers, an answer that comes after the next question |
+//! | Lateness | `datagrams.lateness` | 1-10 ms | How late the second copy and the datagram out of order are |
 //!
 //! ## Partial Write/Read Simulation
 //!
@@ -95,6 +98,8 @@
 //! - Clock drift: FDB sim2.actor.cpp:1058-1064
 //! - Connect failures: FDB sim2.actor.cpp:1243-1250
 //! - Datagram loss: FDB sim2.actor.cpp:2714 (`UDPSimSocket`, `randomDropPacket`)
+//! - Datagram duplication: `TigerBeetle` `packet_simulator.zig` (`packet_replay_probability`)
+//! - Datagram reordering: FDB sim2.actor.cpp:2748 (each datagram takes a random delay of its own)
 
 use crate::locality::LinkClass;
 use crate::sim::rng::{
@@ -227,11 +232,15 @@ pub enum NetworkFault {
     BlackHole,
     /// Datagrams lost on their way. Streams never lose anything.
     DatagramLoss,
+    /// Datagrams that arrive twice.
+    DatagramDuplication,
+    /// Datagrams that arrive after some of those that were sent later.
+    DatagramReordering,
 }
 
 impl NetworkFault {
     /// Every network fault family, in mask order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Clog,
         Self::Partition,
         Self::BitFlip,
@@ -242,6 +251,8 @@ impl NetworkFault {
         Self::PairLatency,
         Self::BlackHole,
         Self::DatagramLoss,
+        Self::DatagramDuplication,
+        Self::DatagramReordering,
     ];
 
     /// The family's name in `snake_case`, as the `chaos_families` fault
@@ -259,6 +270,8 @@ impl NetworkFault {
             Self::PairLatency => "pair_latency",
             Self::BlackHole => "black_hole",
             Self::DatagramLoss => "datagram_loss",
+            Self::DatagramDuplication => "datagram_duplication",
+            Self::DatagramReordering => "datagram_reordering",
         }
     }
 
@@ -274,6 +287,8 @@ impl NetworkFault {
             Self::PairLatency => 1 << 7,
             Self::BlackHole => 1 << 8,
             Self::DatagramLoss => 1 << 9,
+            Self::DatagramDuplication => 1 << 10,
+            Self::DatagramReordering => 1 << 11,
         }
     }
 }
@@ -308,10 +323,12 @@ impl Default for NetworkFaultMask {
 }
 
 impl NetworkFaultMask {
-    const ALL: u16 = (1 << 10) - 1;
+    const ALL: u16 = (1 << 12) - 1;
 
     /// The families that strike datagrams only.
-    const DATAGRAMS: u16 = NetworkFault::DatagramLoss.bit();
+    const DATAGRAMS: u16 = NetworkFault::DatagramLoss.bit()
+        | NetworkFault::DatagramDuplication.bit()
+        | NetworkFault::DatagramReordering.bit();
 
     /// Retain every selected network fault family.
     #[must_use]
@@ -371,6 +388,14 @@ impl NetworkFaultMask {
                 NetworkFault::DatagramLoss,
                 chaos.datagrams.loss_probability > 0.0,
             ),
+            (
+                NetworkFault::DatagramDuplication,
+                chaos.datagrams.duplication_probability > 0.0,
+            ),
+            (
+                NetworkFault::DatagramReordering,
+                chaos.datagrams.reordering_probability > 0.0,
+            ),
         ];
         on.into_iter()
             .filter(|(_, on)| *on)
@@ -429,6 +454,12 @@ impl NetworkFaultMask {
         }
         if !self.contains(NetworkFault::DatagramLoss) {
             chaos.datagrams.loss_probability = 0.0;
+        }
+        if !self.contains(NetworkFault::DatagramDuplication) {
+            chaos.datagrams.duplication_probability = 0.0;
+        }
+        if !self.contains(NetworkFault::DatagramReordering) {
+            chaos.datagrams.reordering_probability = 0.0;
         }
     }
 }
@@ -857,7 +888,7 @@ impl ChaosConfiguration {
     /// ([`SimWorld::enter_recovery_mode`](crate::SimWorld::enter_recovery_mode)):
     /// after this call the engine samples no new partitions, clogs, bit flips,
     /// spontaneous closes, black holes, connect failures, clock drift, sleep
-    /// delays, per-pair latency degradations, or datagram losses. It is exactly
+    /// delays, per-pair latency degradations, or datagram faults. It is exactly
     /// [`NetworkFaultMask::none()`](crate::NetworkFaultMask::none) applied to
     /// this configuration and consumes no randomness.
     ///
@@ -890,12 +921,36 @@ pub struct DatagramChaos {
     /// their link, and when they find the receive queue full
     /// ([`NetworkConfiguration::udp_receive_buffer_bytes`]).
     pub loss_probability: f64,
+
+    /// Probability that a datagram for another host arrives twice (0.0 - 1.0).
+    /// One draw per datagram that is not lost, while it is above zero. The
+    /// second copy travels on its own and is late by a draw of
+    /// [`lateness`](Self::lateness): it can come after the answer to the first.
+    /// `TigerBeetle` ref: `packet_simulator.zig` `packet_replay_probability`.
+    /// FDB has no duplicates.
+    pub duplication_probability: f64,
+
+    /// Probability that a datagram for another host leaves the order of its
+    /// flow (0.0 - 1.0). One draw per datagram that is not lost, while it is
+    /// above zero. It is late by a draw of [`lateness`](Self::lateness), and
+    /// those sent after it do not wait for it. All the others arrive in the
+    /// order they were sent.
+    /// FDB orders no datagram: each takes a random delay of its own, 2 ms at
+    /// most - see sim2.actor.cpp:2748
+    pub reordering_probability: f64,
+
+    /// How much later than usual the second copy of a datagram arrives, and
+    /// the datagram that left the order of its flow.
+    pub lateness: Range<Duration>,
 }
 
 impl Default for DatagramChaos {
     fn default() -> Self {
         Self {
             loss_probability: 0.000_005,
+            duplication_probability: 0.0, // Off by default: opt-in, like clogs and partitions
+            reordering_probability: 0.0,  // Off by default, for the same reason
+            lateness: Duration::from_millis(1)..Duration::from_millis(10),
         }
     }
 }
@@ -906,22 +961,31 @@ impl DatagramChaos {
     pub fn disabled() -> Self {
         Self {
             loss_probability: 0.0,
+            ..Self::default()
         }
     }
 
     /// Create a randomized configuration for seed-based testing.
     #[must_use]
     pub fn random_for_seed() -> Self {
-        Self {
-            // One seed in four has a bad link, which loses 5 to 30% of the
-            // datagrams. The others lose 0.1 to 2%. Never zero, so the swarm
-            // mask alone decides whether the family is off, and both arms
-            // draw once, so the draw count is fixed.
-            loss_probability: if sim_random_range(0..4) == 0 {
+        // On one seed in four a family strikes 5 to 30% of the datagrams, on
+        // the others 0.1 to 2%. Never zero, so the swarm mask alone decides
+        // whether the family is off, and both arms draw once, so the draw
+        // count is fixed.
+        let probability = || {
+            if sim_random_range(0..4) == 0 {
                 f64::from(sim_random_range(5..31)) / 100.0
             } else {
                 f64::from(sim_random_range(1..21)) / 1000.0
-            },
+            }
+        };
+        Self {
+            loss_probability: probability(),
+            duplication_probability: probability(),
+            reordering_probability: probability(),
+            // Up to half a second: past the timer after which a program
+            // repeats its request.
+            lateness: floor_and_width_micros(100..5_000, 1_000..500_000),
         }
     }
 
@@ -931,8 +995,14 @@ impl DatagramChaos {
     #[must_use]
     pub fn swarm_for_seed() -> Self {
         let mut chaos = Self::random_for_seed();
-        if !sim_random_bool(0.5) {
-            chaos.loss_probability = 0.0;
+        for probability in [
+            &mut chaos.loss_probability,
+            &mut chaos.duplication_probability,
+            &mut chaos.reordering_probability,
+        ] {
+            if !sim_random_bool(0.5) {
+                *probability = 0.0;
+            }
         }
         chaos
     }
@@ -1569,7 +1639,12 @@ mod swarm_tests {
             buggified_delay_enabled: true,
             max_pair_latency: Duration::ZERO..Duration::from_millis(1),
             black_hole_probability: 1.0,
-            datagrams: DatagramChaos::default(),
+            datagrams: DatagramChaos {
+                loss_probability: 1.0,
+                duplication_probability: 1.0,
+                reordering_probability: 1.0,
+                ..DatagramChaos::disabled()
+            },
             ..ChaosConfiguration::disabled()
         };
         assert_eq!(NetworkFaultMask::of(&everything), NetworkFaultMask::all());
@@ -1581,20 +1656,32 @@ mod swarm_tests {
         }
     }
 
-    /// About half of the swarm seeds lose datagrams, a few of them many.
+    /// About half of the swarm seeds have each datagram family on, and a few
+    /// of them strike many datagrams.
     #[test]
-    fn the_swarm_samples_the_loss_of_datagrams() {
-        let (mut on, mut heavy) = (0, 0);
+    fn the_swarm_samples_each_datagram_family() {
+        let (mut on, mut heavy) = ([0; 3], [0; 3]);
         for seed in 0..400_u64 {
             reset_sim_rng();
             set_sim_seed(seed);
-            let loss = DatagramChaos::swarm_for_seed().loss_probability;
-            assert!((0.0..=0.3).contains(&loss), "seed {seed}: {loss}");
-            on += u32::from(loss > 0.0);
-            heavy += u32::from(loss >= 0.05);
+            let chaos = DatagramChaos::swarm_for_seed();
+            let families = [
+                chaos.loss_probability,
+                chaos.duplication_probability,
+                chaos.reordering_probability,
+            ];
+            for (family, probability) in families.into_iter().enumerate() {
+                assert!((0.0..=0.3).contains(&probability), "seed {seed}");
+                on[family] += u32::from(probability > 0.0);
+                heavy[family] += u32::from(probability >= 0.05);
+            }
+            let lateness = chaos.lateness;
+            assert!(Duration::ZERO < lateness.start, "seed {seed}");
+            assert!(lateness.start < lateness.end, "seed {seed}");
         }
-        assert!((150..250).contains(&on), "{on} seeds of 400 lose datagrams");
-        assert!((25..75).contains(&heavy), "{heavy} seeds of 400 lose many");
+        assert!(on.iter().all(|on| (150..250).contains(on)), "{on:?}");
+        let few = |heavy| (25..75).contains(heavy);
+        assert!(heavy.iter().all(few), "{heavy:?}");
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! statsd, gossip membership or a UDP proxy it starts at a datagram. The Tokio
 //! and the simulated network providers implement both traits. In simulation,
 //! datagrams use the links that streams use, and nobody repairs a loss for
-//! them.
+//! them, drops a second copy or puts them back in order.
 //!
 //! ```rust
 //! use moonpool_core::{DatagramProvider, DatagramSocket};

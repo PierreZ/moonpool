@@ -103,7 +103,7 @@ pub trait DatagramSocket: Send + Sync + 'static {
 }
 ```
 
-A datagram arrives whole or not at all, and a send that returned `Ok` does not mean that it arrived. Code that was written for streams breaks on three more rules:
+A datagram arrives whole or not at all. It can arrive twice, or after one that was sent later. A send that returned `Ok` does not mean that it arrived. Code that was written for streams breaks on three more rules:
 
 - A datagram longer than the buffer of the reader is **cut**, and the rest of it is lost.
 - The receive queue is **bounded**. A datagram that finds it full is lost, and nobody is told.
@@ -113,7 +113,7 @@ Every method takes `&self`, so tasks can share one socket. Async calls wait side
 
 **Production**: `TokioNetworkProvider` binds a `tokio::net::UdpSocket`. Its `poll_recv_from` also wakes its task for a refusal. Tokio's own wakes it for a datagram only.
 
-**Simulation**: a process has one address, and its sockets bind that address or the unspecified one. `bind_udp` takes the latency of a `bind`. Datagrams cross the links that streams cross, but nobody repairs a loss for them. The receive queue holds 212,992 bytes, the default of Linux. `SimulationBuilder::udp_receive_buffer_bytes` sets it per run. [Network Faults](../part3-building/10-network-faults.md#datagrams) tells what happens to a datagram on its way.
+**Simulation**: a process has one address, and its sockets bind that address or the unspecified one. `bind_udp` takes the latency of a `bind`. Datagrams cross the links that streams cross, but nobody repairs a loss for them, drops a second copy or puts them back in order. The receive queue holds 212,992 bytes, the default of Linux. `SimulationBuilder::udp_receive_buffer_bytes` sets it per run. [Network Faults](../part3-building/10-network-faults.md#datagrams) tells what happens to a datagram on its way.
 
 ## UnixSocketProvider
 

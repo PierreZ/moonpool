@@ -37,6 +37,8 @@
 //! | [`PairLatency`](NetworkFault::PairLatency) | One IP pair stays slow for the whole run |
 //! | [`BlackHole`](NetworkFault::BlackHole) | Sends on a connection vanish silently and forever |
 //! | [`DatagramLoss`](NetworkFault::DatagramLoss) | A UDP datagram never arrives |
+//! | [`DatagramDuplication`](NetworkFault::DatagramDuplication) | A UDP datagram arrives twice |
+//! | [`DatagramReordering`](NetworkFault::DatagramReordering) | A UDP datagram arrives after later ones |
 //!
 //! A partition loses the datagrams that cross it, where it holds the bytes of
 //! a stream. A clog holds both, and bits flip in both.

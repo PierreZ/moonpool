@@ -170,8 +170,9 @@ impl ChaosMode {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Chaos {
     /// Network faults: clogs, partitions, bit flips, random closes, connect
-    /// failures, clock drift, buggified delays, slow IP pairs, black
-    /// holes and lost datagrams (see [`NetworkFault`](crate::NetworkFault) and
+    /// failures, clock drift, buggified delays, slow IP pairs, black holes,
+    /// and datagrams lost, doubled or out of order (see
+    /// [`NetworkFault`](crate::NetworkFault) and
     /// [`ChaosConfiguration`](crate::ChaosConfiguration)).
     ///
     /// `Random` samples [`NetworkConfiguration::random_for_seed`](crate::NetworkConfiguration::random_for_seed);

@@ -197,7 +197,7 @@
 //!
 //! | Surface | What it does |
 //! |---------|--------------|
-//! | [`Chaos::Network`] | Partitions, clogs, bit flips, random closes, connect failures, clock drift, black holes, lost datagrams ([`NetworkConfiguration`], [`ChaosConfiguration`]) |
+//! | [`Chaos::Network`] | Partitions, clogs, bit flips, random closes, connect failures, clock drift, black holes, datagrams lost, doubled or out of order ([`NetworkConfiguration`], [`ChaosConfiguration`]) |
 //! | [`Chaos::Storage`] | Corruption, `EIO`, misdirected and phantom writes, sync failures, crash damage to unsynced sectors, disk stalls, disk failure ([`StorageConfiguration`]) |
 //! | [`Chaos::Attrition`] | Kills, wipes and restarts processes; the fault engine admits each one ([`Attrition`], [`AttritionScope`]) |
 //! | [`Chaos::Outage`] | A correlated power loss of whole process groups ([`Outage`]) |

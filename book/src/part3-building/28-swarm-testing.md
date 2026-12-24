@@ -72,7 +72,7 @@ SimulationBuilder::new()
     .tune_storage_chaos(|storage| storage.shorn_write_probability = 0.05)
 ```
 
-The `NetworkFault` families are `Clog`, `Partition`, `BitFlip`, `RandomClose`, `ConnectFailure`, `ClockDrift`, `BuggifiedDelay`, `PairLatency`, `BlackHole` and `DatagramLoss`. The `StorageFault` families are `Corruption`, `ReadEio`, `WriteEio`, `Misdirect`, `PhantomWrite`, `SyncFailure`, `ShortTransfer`, `DirEntryLoss`, `CrashDamage`, `Degradation`, `DiskFailure`, `DroppedMutationDiscard` and `WritebackError`. Partial reads and writes are TCP behaviour driven by buggify, not a family, so no mask touches them.
+The `NetworkFault` families are `Clog`, `Partition`, `BitFlip`, `RandomClose`, `ConnectFailure`, `ClockDrift`, `BuggifiedDelay`, `PairLatency`, `BlackHole`, `DatagramLoss`, `DatagramDuplication` and `DatagramReordering`. The `StorageFault` families are `Corruption`, `ReadEio`, `WriteEio`, `Misdirect`, `PhantomWrite`, `SyncFailure`, `ShortTransfer`, `DirEntryLoss`, `CrashDamage`, `Degradation`, `DiskFailure`, `DroppedMutationDiscard` and `WritebackError`. Partial reads and writes are TCP behaviour driven by buggify, not a family, so no mask touches them.
 
 `NetworkFault::ALL` and `StorageFault::ALL` list the families, and `name()` gives each one in `snake_case` (`bit_flip`, `sync_failure`). `NetworkFaultMask::of(&chaos)` and `StorageFaultMask::of(&config)` go the other way: the families a sampled profile has on. `names()` writes a mask as a comma-separated list.
 

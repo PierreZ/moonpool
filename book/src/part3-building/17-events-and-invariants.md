@@ -176,7 +176,7 @@ The `kind` values, with their fields:
 | | `random_close` | `connection_id` |
 | | `black_hole` | `connection_id`, `direction` (`send`, `recv`, `both`) |
 | | `bit_flip` | `connection_id`, `flip_count` |
-| | `datagram_lost` | `from`, `to` (socket addresses) |
+| | `datagram_lost`, `datagram_duplicated`, `datagram_reordered` | `from`, `to` (socket addresses) |
 | | `datagram_corrupted` | `from`, `to`, `flip_count` |
 | | `connect_failed` | `from`, `to`, `error` |
 | | `connect_hang` | `from`, `to` |

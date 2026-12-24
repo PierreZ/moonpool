@@ -20,6 +20,8 @@ Enabled by `Chaos::Network(mode)`, limited by `network_fault_mask`. Each family 
 | `PairLatency` | `1 << 7` | One IP pair gets permanent extra latency. | `max_pair_latency` |
 | `BlackHole` | `1 << 8` | A connection whose sends vanish silently and forever. The idle drop black-holes an idle connection in simulated time. | `black_hole_probability`, `black_hole_cooldown`, `idle_drop_rate` |
 | `DatagramLoss` | `1 << 9` | A datagram for another host is lost as it leaves. One draw per datagram, none for a program that sends no datagram. | `datagrams.loss_probability` |
+| `DatagramDuplication` | `1 << 10` | A datagram for another host arrives, and a second copy arrives late. One draw per datagram that is not lost. | `datagrams.duplication_probability`, `datagrams.lateness` |
+| `DatagramReordering` | `1 << 11` | A datagram for another host arrives late, and those sent after it do not wait. One draw per datagram that is not lost. | `datagrams.reordering_probability`, `datagrams.lateness` |
 
 UDP sockets use the links that streams use. A clog holds their datagrams, bits flip in them, and a partition loses them, where it stalls the bytes of a stream. A datagram that finds the receive queue full (`udp_receive_buffer_bytes`) is lost too. That is the reader's doing, not a fault, so it records no event.
 
@@ -174,7 +176,7 @@ The engine records `SimFaultEvent`s. The runner merges them into the trace under
 | `send_partition_created`, `send_partition_healed`, `recv_partition_created`, `recv_partition_healed` | one-sided partitions |
 | `interface_clogged` | clogs |
 | `random_close`, `black_hole`, `bit_flip` | connection faults |
-| `datagram_lost`, `datagram_corrupted` | a datagram lost by its family, or hit by a bit flip (`from`, `to`, and `flip_count` for the flip) |
+| `datagram_lost`, `datagram_duplicated`, `datagram_reordered`, `datagram_corrupted` | a datagram struck by its family, or hit by a bit flip (`from`, `to`, and `flip_count` for the flip) |
 | `storage_read_fault`, `storage_write_fault`, `storage_sync_fault` | storage I/O faults; a read fault's `read_kind` is `eio`, `corruption`, `misdirected` or `corruption+misdirected`, a write fault's `write_kind` is `eio`, `corruption`, `misdirected`, `corruption+misdirected`, `phantom`, `full` or `writeback`; a scripted fault has `scripted = true` |
 | `storage_short_transfer` | a read or write moved fewer bytes than asked (`ip`, `requested`, `moved`) |
 | `storage_dir_entry_lost` | a crash lost an unsynced directory entry (`ip`, `path`) |
