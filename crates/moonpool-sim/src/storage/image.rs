@@ -3231,12 +3231,14 @@ mod tests {
     /// images hold a rotted byte exactly where they say that a fault flipped
     /// one, and with no torn or lost sector, exactly where a mark is. Every
     /// write is even and rot flips the lowest bit, so a rotted byte is odd.
-    #[test]
-    fn a_mark_follows_the_rot_through_random_runs() {
+    ///
+    /// Eight tests of 250 seeds each call it, so they run side by side and
+    /// each one stays well inside the test time limit on a slow runner.
+    fn a_mark_follows_the_rot(first: u64) {
         const SECTORS: u64 = 3;
         let size = SECTORS * SECTOR_SIZE as u64;
         let (mut rotted, mut rotted_again) = (0, 0);
-        for seed in 0..2_000 {
+        for seed in first..first + 250 {
             seeded(seed);
             let mut image = image(0);
             let mut steps = Vec::new();
@@ -3298,6 +3300,46 @@ mod tests {
             }
         }
         assert!(rotted > 0 && rotted_again > 0);
+    }
+
+    #[test]
+    fn a_mark_follows_the_rot_seeds_0_to_249() {
+        a_mark_follows_the_rot(0);
+    }
+
+    #[test]
+    fn a_mark_follows_the_rot_seeds_250_to_499() {
+        a_mark_follows_the_rot(250);
+    }
+
+    #[test]
+    fn a_mark_follows_the_rot_seeds_500_to_749() {
+        a_mark_follows_the_rot(500);
+    }
+
+    #[test]
+    fn a_mark_follows_the_rot_seeds_750_to_999() {
+        a_mark_follows_the_rot(750);
+    }
+
+    #[test]
+    fn a_mark_follows_the_rot_seeds_1000_to_1249() {
+        a_mark_follows_the_rot(1000);
+    }
+
+    #[test]
+    fn a_mark_follows_the_rot_seeds_1250_to_1499() {
+        a_mark_follows_the_rot(1250);
+    }
+
+    #[test]
+    fn a_mark_follows_the_rot_seeds_1500_to_1749() {
+        a_mark_follows_the_rot(1500);
+    }
+
+    #[test]
+    fn a_mark_follows_the_rot_seeds_1750_to_1999() {
+        a_mark_follows_the_rot(1750);
     }
 
     /// Rot past an unsynced shrink, then a writeback that reverts the cache:
