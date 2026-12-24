@@ -23,6 +23,7 @@ use std::sync::Arc;
 use moonpool_buggify::record::Record;
 
 use super::engine::StorageEngine;
+use super::kept::Version;
 use super::state::{FileId, Unsaid};
 use crate::storage::faults::normalize_path;
 use crate::storage::image::FileImage;
@@ -121,6 +122,68 @@ impl Location {
     }
 }
 
+/// The declarations of a run by number, with the version of those of each
+/// owner (see `kept.rs`).
+#[derive(Debug, Default)]
+struct Declarations {
+    by_number: BTreeMap<u64, Declaration>,
+    versions: BTreeMap<Option<IpAddr>, Version>,
+    /// The version of all of them, once a task of one machine wrote a
+    /// record on the disk of another: a disk then shows declarations of any
+    /// owner.
+    shared: Option<Version>,
+}
+
+impl std::ops::Deref for Declarations {
+    type Target = BTreeMap<u64, Declaration>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.by_number
+    }
+}
+
+impl Declarations {
+    fn touch(
+        versions: &mut BTreeMap<Option<IpAddr>, Version>,
+        shared: &mut Option<Version>,
+        owner: Option<IpAddr>,
+    ) {
+        versions.insert(owner, Version::new());
+        if shared.is_some() {
+            *shared = Some(Version::new());
+        }
+    }
+
+    /// Declaration `number`, or whether it is pending, changed.
+    fn changed(&mut self, number: u64) {
+        if let Some(declaration) = self.by_number.get(&number) {
+            Self::touch(&mut self.versions, &mut self.shared, declaration.owner);
+        }
+    }
+
+    fn edit(&mut self, number: u64) -> Option<&mut Declaration> {
+        self.changed(number);
+        self.by_number.get_mut(&number)
+    }
+
+    fn insert(&mut self, number: u64, declaration: Declaration) {
+        self.by_number.insert(number, declaration);
+        self.changed(number);
+    }
+
+    /// Forget every declaration but `numbers`.
+    fn keep_only(&mut self, numbers: &BTreeSet<u64>) {
+        let (versions, shared) = (&mut self.versions, &mut self.shared);
+        self.by_number.retain(|number, declaration| {
+            let kept = numbers.contains(number);
+            if !kept {
+                Self::touch(versions, shared, declaration.owner);
+            }
+            kept
+        });
+    }
+}
+
 /// Every declaration of a run, and the ones still waiting for their
 /// writes.
 #[derive(Debug, Default)]
@@ -128,7 +191,7 @@ pub(crate) struct RecordBook {
     /// The number of the next declaration.
     next: u64,
     /// Every declaration that may still have a key on some disk, by number.
-    declarations: BTreeMap<u64, Declaration>,
+    declarations: Declarations,
     /// The declarations with a location that no write has covered yet, in
     /// the order of the calls, which is the order of the numbers.
     pending: Vec<u64>,
@@ -428,6 +491,17 @@ impl RecordBook {
         )
     }
 
+    /// The version of the declarations that the disk of `ip` can show: those
+    /// of `ip` and those with no owner, or all of them (see
+    /// `Declarations::shared`).
+    pub(super) fn version_of(&self, ip: IpAddr) -> [Option<Version>; 2] {
+        let declarations = &self.declarations;
+        if declarations.shared.is_some() {
+            return [declarations.shared, None];
+        }
+        [Some(ip), None].map(|owner| declarations.versions.get(&owner).copied())
+    }
+
     /// Keep a `record!` call made by a task of `owner`, and give back its
     /// number.
     pub(crate) fn declare(&mut self, owner: Option<IpAddr>, record: Record) -> u64 {
@@ -530,7 +604,7 @@ impl RecordBook {
             let (number, index) = split_key(key);
             if let Some(location) = self
                 .declarations
-                .get_mut(&number)
+                .edit(number)
                 .and_then(|declaration| declaration.locations.get_mut(usize::from(index)))
             {
                 location.retired = true;
@@ -545,7 +619,7 @@ impl RecordBook {
         let (number, index) = split_key(key);
         if let Some(location) = self
             .declarations
-            .get_mut(&number)
+            .edit(number)
             .and_then(|declaration| declaration.locations.get_mut(usize::from(index)))
         {
             for run in bytes {
@@ -570,7 +644,7 @@ impl RecordBook {
                 self.adopting.insert(number);
             }
         }
-        if let Some(declaration) = self.declarations.get_mut(&number)
+        if let Some(declaration) = self.declarations.edit(number)
             && declaration
                 .locations
                 .iter()
@@ -609,6 +683,7 @@ impl RecordBook {
             });
             if !waits && let Ok(at) = self.pending.binary_search(&number) {
                 self.pending.remove(at);
+                self.declarations.changed(number);
             }
         }
     }
@@ -640,12 +715,12 @@ impl RecordBook {
         // is later, and its key wins.
         let declarations = &mut self.declarations;
         self.adopting.retain(|number| {
-            let Some(declaration) = declarations.get_mut(number) else {
-                return false;
-            };
-            if declaration.owner != owner {
+            if declarations.get(number).is_some_and(|by| by.owner != owner) {
                 return true;
             }
+            let Some(declaration) = declarations.edit(*number) else {
+                return false;
+            };
             let mut left = false;
             for (index, location) in declaration.locations.iter_mut().enumerate() {
                 if *location.path == *path {
@@ -702,12 +777,12 @@ impl RecordBook {
     ) {
         let mut touched = Vec::new();
         for number in &self.pending {
-            let Some(declaration) = self.declarations.get_mut(number) else {
-                continue;
-            };
-            if declaration.owner != owner {
+            if (self.declarations.get(number)).is_none_or(|by| by.owner != owner) {
                 continue;
             }
+            let Some(declaration) = self.declarations.edit(*number) else {
+                continue;
+            };
             for (index, location) in declaration.locations.iter_mut().enumerate() {
                 if *location.path != *path {
                     continue;
@@ -743,7 +818,7 @@ impl RecordBook {
             let (number, index) = split_key(*key);
             let Some(location) = self
                 .declarations
-                .get_mut(&number)
+                .edit(number)
                 .and_then(|declaration| declaration.locations.get_mut(usize::from(index)))
             else {
                 continue;
@@ -762,27 +837,26 @@ impl RecordBook {
     /// the end of a grace period): its pending declarations end, and the writes they wait for never come.
     pub(crate) fn crashed(&mut self, ip: IpAddr) {
         let declarations = &mut self.declarations;
-        self.pending
-            .retain(|number| match declarations.get_mut(number) {
-                Some(declaration) if declaration.owner == Some(ip) => {
-                    declaration.abandoned = true;
-                    false
-                }
-                _ => true,
-            });
+        let is_of_boot = |declarations: &Declarations, number: &u64| {
+            (declarations.get(number)).is_some_and(|declaration| declaration.owner == Some(ip))
+        };
+        self.pending.retain(|number| {
+            let of_boot = is_of_boot(declarations, number);
+            if of_boot && let Some(declaration) = declarations.edit(*number) {
+                declaration.abandoned = true;
+            }
+            !of_boot
+        });
         // A new boot writes nothing it declared before.
-        let declarations = &mut self.declarations;
-        self.adopting
-            .retain(|number| match declarations.get_mut(number) {
-                Some(declaration) if declaration.owner == Some(ip) => {
-                    for location in &mut declaration.locations {
-                        location.adopted.clear();
-                    }
-                    false
+        self.adopting.retain(|number| {
+            let of_boot = is_of_boot(declarations, number);
+            if of_boot && let Some(declaration) = declarations.edit(*number) {
+                for location in &mut declaration.locations {
+                    location.adopted.clear();
                 }
-                Some(_) => true,
-                None => false,
-            });
+            }
+            !of_boot && declarations.contains_key(number)
+        });
     }
 
     /// The declarations keyed on `images` that a location does not hold
@@ -924,7 +998,7 @@ impl RecordBook {
     /// Abandon the declarations `numbers` (see [`Declaration::abandoned`]).
     pub(crate) fn abandon(&mut self, numbers: Vec<u64>) {
         for number in numbers {
-            if let Some(declaration) = self.declarations.get_mut(&number) {
+            if let Some(declaration) = self.declarations.edit(number) {
                 declaration.abandoned = true;
             }
         }
@@ -945,7 +1019,7 @@ impl RecordBook {
                 live.extend(map.runs().map(|(_, key)| split_key(key).0));
             }
         }
-        self.declarations.retain(|number, _| live.contains(number));
+        self.declarations.keep_only(&live);
         let declarations = &self.declarations;
         for numbers in [&mut self.adopting, &mut self.holed] {
             numbers.retain(|number| declarations.contains_key(number));
@@ -1610,7 +1684,7 @@ pub(crate) enum Holes {
 /// A fault the book prices, as the bytes it changes: what it would damage,
 /// the files it would take away, and the keys of the write it rides on.
 /// The default changes nothing: the disk as it is.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Hypothesis {
     /// Byte ranges, by normalized path, that the fault leaves holding the
     /// wrong bytes.
@@ -1699,7 +1773,7 @@ pub(crate) struct Hypothesis {
 
 /// A write as the record book prices it: its normalized path, its bytes,
 /// and the keys it gives them.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Rekey {
     /// The normalized path of the file.
     pub(crate) path: String,
@@ -2016,6 +2090,14 @@ impl StorageEngine {
     /// it: also a file that lost its directory entry, and a write a failed
     /// writeback stranded in the cache.
     pub(crate) fn record_damage(&self, ip: IpAddr) -> crate::storage::RecordDamage {
+        let read = || self.read_record_damage(ip);
+        let kept = &self.state.kept;
+        kept.get(&self.state, ip, |disk| &mut disk.damage, read)
+            .as_ref()
+            .clone()
+    }
+
+    fn read_record_damage(&self, ip: IpAddr) -> crate::storage::RecordDamage {
         let mut damage = self
             .state
             .record_view(ip, &self.state.disk_now(ip))
@@ -2111,7 +2193,7 @@ impl StorageEngine {
         let names = self.state.path_to_file.iter();
         // A crash can bring a deleted file back.
         let left: BTreeSet<super::state::FileId> = names
-            .chain(&self.state.durable_paths)
+            .chain(self.state.durable_paths.iter())
             .filter(|((ip, path), _)| *ip == owner && directory_of(path) == directory)
             .map(|(_, file_id)| *file_id)
             .collect();
@@ -2214,9 +2296,13 @@ impl StorageEngine {
             return Vec::new();
         };
         let end = offset.saturating_add(len as u64);
-        self.state
-            .records
-            .keys_for_write(crate::executor::current_owner(), &file.path, offset..end)
+        let writer = crate::executor::current_owner();
+        let records = &mut self.state.records;
+        let keys = records.keys_for_write(writer, &file.path, offset..end);
+        if !keys.is_empty() && writer.is_some_and(|writer| writer != file.owner_ip) {
+            records.declarations.shared.get_or_insert_with(Version::new);
+        }
+        keys
     }
 
     /// A write of `len` bytes at `offset` to `file_id` landed (or the disk

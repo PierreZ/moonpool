@@ -1069,7 +1069,7 @@ impl moonpool_buggify::record::Sink for RecordSink {
         if let Some(inner) = self.0.upgrade()
             && let Some(owner) = crate::executor::current_owner()
         {
-            inner.write().storage.claim_file(owner, shard, path);
+            inner.change_storage(|storage| storage.claim_file(owner, shard, path));
         }
     }
 
@@ -1077,7 +1077,7 @@ impl moonpool_buggify::record::Sink for RecordSink {
         if let Some(inner) = self.0.upgrade()
             && let Some(owner) = crate::executor::current_owner()
         {
-            inner.write().storage.claim_family(owner, prefix, path);
+            inner.change_storage(|storage| storage.claim_family(owner, prefix, path));
         }
     }
 
@@ -1085,7 +1085,7 @@ impl moonpool_buggify::record::Sink for RecordSink {
         if let Some(inner) = self.0.upgrade()
             && let Some(owner) = crate::executor::current_owner()
         {
-            inner.write().storage.declare_unit(owner, locations);
+            inner.change_storage(|storage| storage.declare_unit(owner, locations));
         }
     }
 
@@ -1097,7 +1097,7 @@ impl moonpool_buggify::record::Sink for RecordSink {
         if let Some(inner) = self.0.upgrade()
             && let Some(owner) = crate::executor::current_owner()
         {
-            inner.write().storage.declare_growth(owner, zeros, beside);
+            inner.change_storage(|storage| storage.declare_growth(owner, zeros, beside));
         }
     }
 
@@ -1105,7 +1105,7 @@ impl moonpool_buggify::record::Sink for RecordSink {
         if let Some(inner) = self.0.upgrade()
             && let Some(owner) = crate::executor::current_owner()
         {
-            inner.write().storage.give_up_store(owner, directory);
+            inner.change_storage(|storage| storage.give_up_store(owner, directory));
         }
     }
 }

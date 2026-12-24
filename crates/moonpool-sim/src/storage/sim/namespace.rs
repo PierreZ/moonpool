@@ -520,7 +520,7 @@ impl StorageEngine {
         let (files, directories) = if durable {
             (&self.state.durable_paths, &self.state.durable_directories)
         } else {
-            (&self.state.path_to_file, &self.state.directories)
+            (&self.state.path_to_file, &*self.state.directories)
         };
         if let Some(file_id) = files.get(name) {
             NamespaceEntry::File(*file_id)
@@ -565,7 +565,7 @@ impl StorageEngine {
     /// crash oracle has examined its bytes and it is discarded.
     fn refresh_file_paths(&mut self, ip: IpAddr) {
         let mut canonical = BTreeMap::<FileId, String>::new();
-        for ((owner, path), file_id) in &self.state.path_to_file {
+        for ((owner, path), file_id) in self.state.path_to_file.iter() {
             if *owner == ip {
                 canonical.entry(*file_id).or_insert_with(|| path.clone());
             }

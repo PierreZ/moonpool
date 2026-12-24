@@ -241,7 +241,7 @@ fn guard_name(group: &str) -> String {
 }
 
 /// What a disk shows for the copies it holds.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CopyMarks {
     /// The shards whose whole copy is damaged.
     pub(crate) damaged: BTreeSet<String>,

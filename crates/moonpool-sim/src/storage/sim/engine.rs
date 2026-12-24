@@ -10,6 +10,7 @@ use std::{
 
 use moonpool_core::{DirectIo, IoConstraints, OpenOptions};
 
+use super::kept::Versioned;
 use super::{
     DiskDegradationState, DiskEpisodeKind, FileId, HandleId, OperationId, StorageEvent,
     state::{
@@ -359,7 +360,7 @@ impl StorageEngine {
             }
             self.state.files.insert(
                 file_id,
-                FileState {
+                Versioned::from(FileState {
                     path: path.clone(),
                     image: FileImage::new(initial_size, sim_random::<u64>(), garbage_fill),
                     owner_ip,
@@ -368,7 +369,7 @@ impl StorageEngine {
                     garbage: BTreeMap::new(),
                     given_up: false,
                     struck: BTreeSet::new(),
-                },
+                }),
             );
             // A file is there again: the name no longer counts as lost,
             // also once the code deletes it.
@@ -863,6 +864,7 @@ impl StorageEngine {
         self.state
             .files
             .get_mut(&file_id)
+            .map(|file| &mut **file)
             .ok_or_else(|| not_found(path))
     }
 
@@ -953,6 +955,7 @@ impl StorageEngine {
             .files
             .iter_mut()
             .filter_map(|(file_id, file)| file_ids.contains(file_id).then_some(file))
+            .map(|file| &mut **file)
             .collect())
     }
 
@@ -1639,7 +1642,7 @@ impl StorageEngine {
             .entry(pending.owner_ip)
             .or_default()
             .start(now);
-        self.state.pending_ops.insert(operation_id, pending);
+        self.state.pending_ops.insert(operation_id, pending.into());
         Ok(operation_id)
     }
 
@@ -1653,7 +1656,7 @@ impl StorageEngine {
             .get_mut(&pending.owner_ip)
             .expect("an in-flight operation has disk activity")
             .finish(now);
-        Some(pending)
+        Some(pending.into_inner())
     }
 
     /// Count one completed read or write in its disk's activity.
@@ -1842,7 +1845,7 @@ impl StorageEngine {
                 .entry(pending.owner_ip)
                 .or_default()
                 .start(self.state.clock);
-            self.state.pending_ops.insert(operation_id, pending);
+            self.state.pending_ops.insert(operation_id, pending.into());
             return actions;
         }
         if let Some(handle) = self.state.handles.get_mut(&pending.handle_id) {
