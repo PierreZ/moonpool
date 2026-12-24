@@ -6298,7 +6298,11 @@ mod tests {
         };
         files
             .iter()
-            .map(|(path, from)| (named(path).expect("a file of the batch"), *from))
+            .map(|(path, within)| {
+                let first = within.iter().map(|bytes| bytes.start).min();
+                let path = named(path).expect("a file of the batch");
+                (path, first.expect("some bytes"))
+            })
             .collect()
     }
 
@@ -6634,6 +6638,159 @@ mod tests {
                     assert_eq!(second, !costs, "{case}");
                 }
             }
+        }
+    }
+
+    /// The next entry header of A's journal, and its free hint slots.
+    const HEADER: (&str, Range<u64>) = ("d/data", 1024..1096);
+    const SLOTS: (&str, Range<u64>) = ("d/hint", 512..1536);
+
+    /// A grows a file with zeros, as a journal does before a batch, and
+    /// syncs nothing: garbage at `zeros` costs beside damage at `beside`.
+    /// The other file holds durable zeros up to 2048.
+    fn growth(
+        sim: &mut SimWorld,
+        zeros: (&'static str, Range<u64>),
+        beside: (&'static str, Range<u64>),
+    ) {
+        let provider = sim.storage_provider(ip(A));
+        owned(sim, A, async move {
+            let options = OpenOptions::read_write();
+            let other = provider.open(beside.0, options.clone()).await;
+            let other = other.expect("open");
+            let held = vec![0; usize::try_from(2048 - beside.1.start).expect("small")];
+            other.write_at(beside.1.start, &held).await.expect("zeros");
+            other.sync_all().await.expect("sync");
+            let file = provider.open(zeros.0, options).await.expect("open");
+            let start = zeros.1.start;
+            moonpool_buggify::record::grow(|| [zeros, beside]);
+            file.write_at(start, &[0; 4096]).await.expect("grow");
+            std::mem::forget((other, file));
+        });
+        sim.refresh_shard_copies(None);
+    }
+
+    /// The two growths of a journal: `(zeros, beside)`.
+    fn growths() -> [[(&'static str, Range<u64>); 2]; 2] {
+        [[("d/hint", 512..4608), HEADER], [HEADER, SLOTS]]
+    }
+
+    /// Whether the rule allows one wrong byte of A at `at` of `path`.
+    fn byte_rot_allowed(sim: &SimWorld, path: &str, at: u64) -> bool {
+        let world = sim.inner.read();
+        let rot = Hypothesis::damage(path, at..at + 1);
+        world.storage.state.fault_allowed(ip(A), &rot, true)
+    }
+
+    /// A crash cuts a growth. An open of a journal refuses garbage in the
+    /// zeros beside damage where the next batch starts, because the two look
+    /// like an acknowledged batch. It reads on when the zeros are there in
+    /// part, and beside damage anywhere else. (Issue #835.)
+    #[test]
+    fn garbage_where_a_file_grew_has_a_price_beside_the_next_batch() {
+        let mut seen = BTreeSet::new();
+        for [zeros, beside] in growths() {
+            for (fill, seed) in (0..24).flat_map(|seed| [(0.0, seed), (1.0, seed)]) {
+                let config = StorageConfiguration {
+                    clean_crash_probability: 0.0,
+                    correlated_rollback_probability: 0.0,
+                    crash_lost_probability: 0.5,
+                    length_survives_crash_probability: 0.5,
+                    garbage_fill_probability: fill,
+                    ..StorageConfiguration::fast_local()
+                };
+                let (sim, book) = world();
+                sim.set_process_storage_config(ip(A), config);
+                let mut sim = pairs_in((sim, book));
+                sim.refresh_shard_copies(None);
+                assert!(sim.admit_fault(&Fault::Wipe(ip(C))).is_ok(), "A and B stay");
+                crate::sim::rng::set_sim_seed(seed);
+                growth(&mut sim, zeros.clone(), beside.clone());
+                assert!(byte_rot_allowed(&sim, beside.0, beside.1.start), "it runs");
+                sim.simulate_crash_for_process(ip(A), true);
+                let disk = sim.process_file_durable_bytes(ip(A), zeros.0);
+                let disk = disk.expect("a file");
+                let garbage = (0u64..)
+                    .zip(&disk)
+                    .any(|(at, byte)| zeros.1.contains(&at) && *byte != 0);
+                let case = format!("{zeros:?}, fill {fill}, seed {seed}");
+                let [first, last, past] = [beside.1.start, beside.1.end - 1, beside.1.end]
+                    .map(|at| byte_rot_allowed(&sim, beside.0, at));
+                assert_eq!([first, last, past], [!garbage, !garbage, true], "{case}");
+                seen.insert((zeros.0, garbage));
+            }
+        }
+        assert_eq!(seen.len(), 4, "each growth with garbage and without");
+    }
+
+    /// A crash that can leave garbage where a file grew pays for the damage
+    /// where the next batch starts, and that damage pays for a crash that is
+    /// decided. An exit that keeps the cache leaves zeros.
+    #[test]
+    fn a_crash_that_can_cut_a_growth_pays_for_the_damage_beside_it() {
+        for [zeros, beside] in growths() {
+            for (at, costs) in [(beside.1.start, true), (beside.1.end, false)] {
+                let rot = |sim: &SimWorld| {
+                    sim.corrupt_process_file_bytes_gated(ip(A), beside.0, at..at + 1)
+                        .expect("a file of A")
+                };
+                let case = format!("{zeros:?}, rot at {at}");
+                let mut sim = pairs_at_the_edge();
+                growth(&mut sim, zeros.clone(), beside.clone());
+                assert!(rot(&sim), "{case}: the store runs");
+                assert!(sim.exit_allowed(ip(A), false), "{case}");
+                let crash = sim.admit_fault(&Fault::Reboot(ip(A)));
+                assert_eq!(crash.is_err(), costs, "{case}");
+
+                let mut sim = pairs_at_the_edge();
+                growth(&mut sim, zeros.clone(), beside.clone());
+                assert!(sim.admit_fault(&Fault::Reboot(ip(A))).is_ok(), "{case}");
+                assert_eq!(rot(&sim), !costs, "{case}: a crash is decided");
+            }
+        }
+    }
+
+    /// A writeback of the zeros fails, a later sync makes the new length
+    /// durable, and the program drops its cache: the file shows its fill
+    /// pattern where it grew, with no crash. A crash decided later changes
+    /// nothing.
+    #[test]
+    fn a_growth_the_device_took_back_leaves_garbage_with_no_crash() {
+        for (fill, garbage) in [(0.0, false), (1.0, true)] {
+            let sound = StorageConfiguration {
+                garbage_fill_probability: fill,
+                ..StorageConfiguration::fast_local()
+            };
+            let failing = StorageConfiguration {
+                writeback_error_probability: 1.0,
+                writeback_error_revert_probability: 0.0,
+                ..sound.clone()
+            };
+            let (sim, book) = world();
+            sim.set_process_storage_config(ip(A), sound.clone());
+            let mut sim = pairs_in((sim, book));
+            sim.set_process_storage_config(ip(A), failing);
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let hint = provider.open("d/hint", options).await.expect("open");
+                moonpool_buggify::record::grow(|| [("d/hint", 512..4608), HEADER]);
+                hint.write_at(512, &[0; 4096]).await.expect("grow");
+                hint.sync_all().await.expect_err("the writeback fails");
+            });
+            sim.set_process_storage_config(ip(A), sound);
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let hint = provider.open("d/hint", options).await.expect("open");
+                hint.sync_all().await.expect("the length");
+                hint.drop_cache().await.expect("drop the cache");
+            });
+            let disk = sim.process_file_durable_bytes(ip(A), "d/hint");
+            let disk = disk.expect("a file");
+            assert_eq!(disk[512..].iter().any(|byte| *byte != 0), garbage);
+            let costs: &[_] = if garbage { &[("d/data", 1024)] } else { &[] };
+            assert_eq!(exposed(&sim, NOW), costs, "fill {fill}");
         }
     }
 

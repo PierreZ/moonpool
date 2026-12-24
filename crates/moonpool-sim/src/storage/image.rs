@@ -402,6 +402,14 @@ impl FileImage {
         self.visible[bounds].iter().all(|byte| *byte == 0)
     }
 
+    /// Whether `sector` shows garbage in place of bytes that it never held:
+    /// the fill pattern of the file, when it is not zeros.
+    pub(crate) fn reads_fill_garbage(&self, sector: u64) -> bool {
+        let bounds = self.visible_bounds(sector);
+        let len = bounds.len();
+        self.fill.garbage && len > 0 && self.visible[bounds] == self.fill.sector(sector)[..len]
+    }
+
     /// Whether a read touching `sectors` meets a latent sector error.
     #[must_use]
     pub fn unreadable_in(&self, sectors: Range<u64>) -> bool {

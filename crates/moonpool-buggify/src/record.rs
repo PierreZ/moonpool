@@ -53,7 +53,8 @@
 //! the code lists on a machine where it never runs again stays lost.
 //!
 //! [`unit()`] says that the next writes, in more than one file, are one batch:
-//! the code reads the parts together after a cut.
+//! the code reads the parts together after a cut. [`grow`] says that the next
+//! write makes room for such a batch with zeros.
 //!
 //! [`give_up`] says that the code drops the store of a directory for good,
 //! before it deletes the first file: the files left there hold no copy, also
@@ -155,6 +156,12 @@ pub trait Sink {
         let _ = locations;
     }
 
+    /// A [`grow`] call ran: the caller writes zeros at `zeros` next, and
+    /// garbage there costs its copy together with damage at `beside`.
+    fn grow(&self, zeros: &Location, beside: &Location) {
+        let _ = (zeros, beside);
+    }
+
     /// A [`give_up`] call ran: no file in `directory` holds a copy of a
     /// shard on the caller's machine any more.
     fn give_up(&self, directory: &str) {
@@ -251,6 +258,27 @@ pub fn unit<P: AsRef<Path>, const N: usize>(locations: impl FnOnce() -> [(P, Ran
     SINK.with(|slot| {
         if let Some(sink) = slot.borrow().as_ref() {
             sink.unit(&self::locations(locations()));
+        }
+    });
+}
+
+/// The next write puts zeros at `zeros`, past the end of a file, to hold a
+/// later [`unit()`]. A crash or a failed write can leave garbage there, and the
+/// code reads that, beside wrong bytes at `beside` in another file of the
+/// store, as a second fault in an acknowledged unit: even a store that repairs
+/// nothing refuses to open. Say it just before the write.
+///
+/// Only garbage has a price. A growth that is not there, or there in part,
+/// says that no unit was written. The price ends as the one of a unit does,
+/// and when the code declares a unit that covers `beside`. The two files stay
+/// linked, as the files of a unit.
+///
+/// Inert outside a simulation, where the locations are not evaluated.
+pub fn grow<P: AsRef<Path>>(locations: impl FnOnce() -> [(P, Range<u64>); 2]) {
+    SINK.with(|slot| {
+        if let Some(sink) = slot.borrow().as_ref() {
+            let [zeros, beside] = locations();
+            sink.grow(&zeros.into(), &beside.into());
         }
     });
 }

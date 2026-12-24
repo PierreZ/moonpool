@@ -18,6 +18,11 @@
 //! so only a part that is there in part has a price. The price is on the
 //! bytes from the start of the unit to the end of the other file: an open
 //! reads there whether anything was written after the last whole batch.
+//!
+//! Before a batch, the code grows a file with zeros
+//! (`moonpool_buggify::record::grow`). Such a growth is a unit too, with
+//! another price: only garbage in the zeros costs, and only beside damage on
+//! the bytes that the code names, because the zeros say nothing else.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -70,7 +75,11 @@ impl Part {
 #[derive(Debug, Clone)]
 pub(crate) struct Unit {
     owner: IpAddr,
+    /// The parts of a batch, or the zeros of a growth and then the bytes
+    /// that must be sound beside garbage in them.
     parts: Vec<Part>,
+    /// The unit is a growth.
+    grows: bool,
     /// The number of the next file: when the code declared the unit, and
     /// then when it left it.
     next: FileId,
@@ -80,6 +89,25 @@ pub(crate) struct Unit {
 }
 
 impl Unit {
+    /// The parts that cost something when they are torn.
+    fn written(&self) -> &[Part] {
+        if self.grows {
+            &self.parts[..1]
+        } else {
+            &self.parts
+        }
+    }
+
+    /// The bytes of `part` where damage costs beside another torn part. An
+    /// open reads a torn batch to the end of the file.
+    fn exposed_in(&self, part: &Part) -> Range<u64> {
+        if self.grows {
+            part.bytes.clone()
+        } else {
+            part.bytes.start..u64::MAX
+        }
+    }
+
     fn leave(&mut self, next: FileId) {
         if !self.left {
             self.left = true;
@@ -98,8 +126,30 @@ impl StorageState {
         owner: IpAddr,
         locations: &[moonpool_buggify::record::Location],
     ) {
+        self.follow_unit(owner, locations.iter(), false);
+    }
+
+    /// The code of `owner` writes `zeros` next, and garbage there costs its
+    /// copy together with damage at `beside`. It replaces a unit as
+    /// [`declare_unit`](Self::declare_unit) does.
+    pub(crate) fn declare_growth(
+        &mut self,
+        owner: IpAddr,
+        zeros: &moonpool_buggify::record::Location,
+        beside: &moonpool_buggify::record::Location,
+    ) {
+        if !zeros.bytes.is_empty() {
+            self.follow_unit(owner, [zeros, beside].into_iter(), true);
+        }
+    }
+
+    fn follow_unit<'a>(
+        &mut self,
+        owner: IpAddr,
+        locations: impl Iterator<Item = &'a moonpool_buggify::record::Location>,
+        grows: bool,
+    ) {
         let parts: Vec<Part> = locations
-            .iter()
             .filter(|at| !at.bytes.is_empty())
             .map(|at| Part {
                 path: normalize_path(&at.path).into(),
@@ -122,6 +172,7 @@ impl StorageState {
         units.push(Unit {
             owner,
             parts,
+            grows,
             next: FileId(self.next_file_id),
             left: false,
         });
@@ -244,8 +295,8 @@ impl StorageState {
             unit.owner != owner
                 || (unit.parts.iter().any(|part| self.is_named(unit, part))
                     && (!unit.left || self.holds_any(unit))
-                    && unit.parts.iter().any(|part| {
-                        !part.missing.is_empty()
+                    && unit.written().iter().any(|part| {
+                        !(part.missing.is_empty() || unit.grows && unit.left)
                             || self.is_garbage(unit, part)
                             || self.is_volatile(unit, part)
                     }))
@@ -290,9 +341,10 @@ impl StorageState {
             })
     }
 
-    /// Whether some of `part` of `unit` is there, and not all of it.
+    /// Whether some of `part` of `unit` is there, and not all of it. Zeros
+    /// that a growth put there in part read as no growth.
     fn is_torn(&self, unit: &Unit, part: &Part) -> bool {
-        self.is_garbage(unit, part) || !(part.missing.is_empty() || part.is_absent())
+        self.is_garbage(unit, part) || !(unit.grows || part.missing.is_empty() || part.is_absent())
     }
 
     /// Whether the file of `part` has a name, now or after a crash.
@@ -343,8 +395,8 @@ impl StorageState {
     }
 
     /// Where wrong bytes cost a store of `owner` that repairs nothing,
-    /// because of a unit: in each file beside a part that is torn, from the
-    /// first byte of the unit there. A unit still being written counts only
+    /// because of a unit: in each file beside a part that is torn, on the
+    /// bytes of [`Unit::exposed_in`]. A unit still being written counts only
     /// when the boot `ends`, and with a `crash` also a part that the crash
     /// can tear.
     pub(super) fn exposed_by_units(
@@ -352,13 +404,17 @@ impl StorageState {
         owner: IpAddr,
         ends: bool,
         crash: bool,
-    ) -> BTreeMap<Arc<str>, u64> {
-        let mut exposed: BTreeMap<Arc<str>, u64> = BTreeMap::new();
+    ) -> BTreeMap<Arc<str>, Vec<Range<u64>>> {
+        let mut exposed: BTreeMap<Arc<str>, Vec<Range<u64>>> = BTreeMap::new();
         for unit in self.units.iter().filter(|unit| unit.owner == owner) {
-            for torn in &unit.parts {
+            for torn in unit.written() {
                 let costs = (self.is_torn(unit, torn) && (unit.left || ends))
                     || (crash && self.is_volatile(unit, torn))
-                    || (ends && !unit.left && self.may_land(unit, torn, crash));
+                    // A growth cut with no crash leaves zeros, in part.
+                    || (ends
+                        && !unit.left
+                        && (crash || !unit.grows)
+                        && self.may_land(unit, torn, crash));
                 if !costs || self.file_of(unit, torn).is_none() {
                     continue;
                 }
@@ -366,10 +422,8 @@ impl StorageState {
                     if self.file_of(unit, part).is_none() {
                         continue;
                     }
-                    let from = exposed
-                        .entry(Arc::clone(&part.path))
-                        .or_insert(part.bytes.start);
-                    *from = part.bytes.start.min(*from);
+                    let within = exposed.entry(Arc::clone(&part.path)).or_default();
+                    within.push(unit.exposed_in(part));
                 }
             }
         }
