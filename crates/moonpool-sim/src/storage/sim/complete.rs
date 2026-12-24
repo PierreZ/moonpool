@@ -165,11 +165,15 @@ impl StorageEngine {
             })?;
         // Only a file with such bytes changes: the engine reads a disk again
         // when a file of it changed.
-        if served == pending.offset
-            && file.image.has_misread()
-            && let Some(file) = self.state.files.get_mut(&pending.file_id)
-        {
-            file.end_misread(&(served..served + len as u64));
+        if served == pending.offset && file.image.has_misread() {
+            let bytes = served..served + len as u64;
+            let keyed = file.image.keys().overlapping(bytes.clone());
+            let held: Vec<_> = keyed
+                .filter(|(_, key)| self.state.may_hold_lost(file.owner_ip, *key))
+                .collect();
+            if let Some(file) = self.state.files.get_mut(&pending.file_id) {
+                file.end_misread(&bytes, &held);
+            }
         }
         Ok(data)
     }
@@ -185,13 +189,17 @@ impl StorageEngine {
     /// counts the verdict: nothing else judges this fault. The disk keeps
     /// its bytes, but the program acts on what it read: a store that
     /// repairs nothing (`shard!(.., repairs = false)`) refuses its copy for
-    /// good, and a store that repairs damage may hold the record lost in
-    /// memory until it fetches it again (a journal node marks the slot
-    /// faulty). So the records asked for stay marked damaged until the code
-    /// writes them again or its boot ends, and the engine keeps counting what
-    /// the read cost. The next boot reads them right, and has no reason to
-    /// write them. The mark of a store that repairs nothing outlives the boot:
-    /// it stands for the refusal, not for what the program remembers.
+    /// good when no other location of a record is left, and a store that
+    /// repairs damage may hold the record lost in memory until it fetches it
+    /// again (a journal node marks the slot faulty). So the records asked for
+    /// stay marked damaged until the code writes them again or its boot ends,
+    /// and the engine keeps counting what the read cost. The next boot reads
+    /// them right, and has no reason to write them. A store that repairs
+    /// nothing and still has its copy went on with another location, so there
+    /// a right read ends the mark too. When the read cost such a store its
+    /// whole copy, the marks on all the locations of the record that it read
+    /// wrong outlive the boot: they stand for the refusal, not for what the
+    /// program remembers.
     /// Bytes of a file of no store (the manifest of a machine) strike the
     /// machine ([`FileState::misread`](super::state::FileState::misread)) only
     /// until the program reads them right or its boot ends: a program that
@@ -241,8 +249,10 @@ impl StorageEngine {
                 file.misread.extend(struck);
                 assert_reachable!("disk fault: a misdirected read struck a file of no store");
             } else if unrepaired {
+                let records: Vec<_> = file.image.keys().overlapping(asked.clone()).collect();
                 file.image.mark_damaged_bytes(asked);
                 self.state.note_strike(file_id, struck);
+                self.state.refuse_misread(owner_ip, &records);
                 assert_reachable!(
                     "disk fault: a misdirected read cost a copy that repairs nothing"
                 );
@@ -979,12 +989,31 @@ impl StorageEngine {
             return;
         };
         let before = file.image.keys().clone();
+        let rolled_back: Vec<(u64, Vec<Range<u64>>)> = if revert {
+            let dirty = file.image.dirty_sectors().into_iter();
+            dirty
+                .map(|sector| (sector, file.image.rolled_back_in(sector)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let sectors = file.image.fail_writeback(revert, &weigh);
         if revert {
             // The bytes are gone from the cache: the disk shows the copy
             // damaged until the store writes them again.
             for sector in &sectors {
                 file.image.mark_damaged(*sector..*sector + 1);
+            }
+            // A write beside the bytes that the cache dropped ends the mark of
+            // the sector and does not bring them back. A sector that is still
+            // dirty was not reverted, and one that lost nothing has no such
+            // bytes.
+            for (sector, bytes) in rolled_back {
+                if !file.image.is_dirty(sector) {
+                    for bytes in bytes {
+                        file.image.mark_damaged_bytes(bytes);
+                    }
+                }
             }
         }
         file.writeback.count += 1;

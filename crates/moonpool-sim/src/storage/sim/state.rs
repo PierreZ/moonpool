@@ -100,17 +100,26 @@ impl FileState {
     /// store that it deleted on the wrong ones is gone from the disk (the
     /// engine sees that for a store with a record or a claim). A record
     /// read wrong keeps its mark: a store may hold it lost in memory until it
-    /// writes it again.
+    /// writes it again. `held` are the parts of `bytes` with such a record.
+    /// A record that counts only for shards that repair nothing is not among
+    /// them ([`StorageState::may_hold_lost`]): that store
+    /// went on with another location, never writes this one again, and holds
+    /// nothing lost.
     ///
     /// The limit: a program can still act on the wrong bytes after this, when
     /// another of its tasks read them right, or when it keeps in memory what
-    /// it decided on them (a store that it does not run until its next boot).
+    /// it decided on them (a store that it does not run until its next boot,
+    /// or a copy that it refused because rot took the other location between
+    /// the two reads).
     /// The engine counts that copy, and can admit a fault on another one. The
     /// run can then be red with no fault of the code: a false alarm, never a
     /// missed one.
-    pub(crate) fn end_misread(&mut self, bytes: &std::ops::Range<u64>) {
-        let keyed: Vec<_> = self.image.keys().overlapping(bytes.clone()).collect();
-        for gap in gaps_in(&keyed, bytes.clone()) {
+    pub(crate) fn end_misread(
+        &mut self,
+        bytes: &std::ops::Range<u64>,
+        held: &[(std::ops::Range<u64>, crate::storage::keys::Key)],
+    ) {
+        for gap in gaps_in(held, bytes.clone()) {
             self.image.read_again(gap);
         }
         let image = &self.image;
@@ -415,8 +424,9 @@ pub(crate) struct LostEntry {
     /// and stands for them, so it is a store of its own: it shares no owner
     /// with the entries lost beside it.
     pub(crate) directory: Option<Unsaid>,
-    /// Set for a directory with no file in it. The entry ends as soon as the
-    /// machine names a store (`StorageState::names_stores`).
+    /// Set for a name that held nothing: a directory with no file in it, or
+    /// a file with no byte yet. The entry ends as soon as the machine names a
+    /// store (`StorageState::names_stores`).
     pub(crate) empty: bool,
     /// What the name was.
     pub(crate) was: LostName,

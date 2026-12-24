@@ -120,6 +120,8 @@ Every simulated file keeps two images: the **durable** bytes as of the last succ
 
 A sector whose unsynced write put the bytes it already held (the zeros of a block's padding) is always `KeptNew`: kept old and kept new read the same, so the sector keeps the write and the `record!` keys it gave. Rolled back, it would read right and still be counted torn until the store wrote it again, which a store never does for bytes it reads as right.
 
+A sector that did keep its old bytes counts as damaged for the fault engine, and the durable bytes that got their old value back stay damaged until the store writes *them* again, truncates them or deletes the file. Two records can share a sector: a write of one does not repair the other. The same holds for a failed writeback that reverts the cache.
+
 Three knobs shape the whole crash. `clean_crash_probability` (10%, FoundationDB's number) keeps every unsynced write. `correlated_rollback_probability` (25%) rolls back a contiguous run of up to `correlated_rollback_max_run` sectors together, the erase-block damage Zheng measured at FAST'13. `length_survives_crash_probability` (50%) decides whether an unsynced `set_len` holds. This is what makes "the later record landed while the earlier one is partial" reachable, which is the case journal recovery exists for.
 
 A lost sector reads the file's **fill pattern**. `garbage_fill_probability` draws it per file: zeros on some, garbage on others (50/50 under `random_for_seed`). Zeros are the dangerous real case (SATA `RZAT`, NVMe `DLFEAT`, unwritten extents), so recovery that infers "never written" from "reads as zero" has to be driven red on both.
