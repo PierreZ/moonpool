@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
-use moonpool_journal::{Batch, Id, Journal, JournalConfig, JournalId};
+use moonpool_journal::{Batch, CommitError, Id, Journal, JournalConfig, JournalId};
 use moonpool_sim::{
     FaultContext, FaultInjector, Process, RebootKind, SimContext, SimStorageProvider,
     SimulationBuilder, SimulationError, SimulationResult, StateHandle, TimeProvider, Workload,
@@ -68,14 +68,23 @@ fn snapshot(replaced: Range<u64>) -> Batch {
 /// What the record [`SNAPSHOT`] holds in each copy of it on the disk.
 type Held = Vec<Option<Range<u64>>>;
 
+/// Simulated time after which a wait ends the run: a machine that stopped
+/// answers no more, and the run must say so and not wait for ever.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 async fn wait_for<T: Clone + Send + Sync + 'static>(
     state: &StateHandle,
     time: &impl TimeProvider,
     key: &str,
 ) -> SimulationResult<T> {
+    let end = time.now() + PATIENCE;
     loop {
         if let Some(value) = state.get::<T>(key) {
             return Ok(value);
+        }
+        if time.now() > end {
+            let none = format!("nobody said \"{key}\" in {PATIENCE:?}");
+            return Err(SimulationError::InvalidState(none));
         }
         time.sleep(Duration::from_millis(5)).await.map_err(failed)?;
     }
@@ -140,7 +149,15 @@ impl Process for Machine {
             journal.commit(batch(key, 3000)).await.map_err(failed)?;
         }
         let before = journal.layout(SNAPSHOT).expect("live").entry.path;
-        while !journal.merge(1 << 20).await.map_err(failed)?.done {}
+        loop {
+            match journal.merge(1 << 20).await {
+                Ok(merged) if merged.done => break,
+                // The journal flips a bit of a copy in memory now and then:
+                // it refuses the copies, writes nothing, and merges again.
+                Ok(_) | Err(CommitError::CopyChanged { .. }) => {}
+                Err(error) => return Err(failed(error)),
+            }
+        }
         assert_ne!(journal.layout(SNAPSHOT).expect("live").entry.path, before);
         Self::done(ctx, "merge").await?;
 
