@@ -1035,22 +1035,7 @@ impl FileImage {
                     protected,
                     weight,
                 );
-                let outcome = if outcome == CrashOutcome::KeptOld && self.write_left_alone(sector) {
-                    // The unsynced write put the bytes the sector already
-                    // held, with the same marks: kept old and kept new read
-                    // the same, so the crash keeps the write, with its
-                    // keys. Rolled back, the
-                    // sector would read as the write meant and still carry
-                    // the keys of the last sync, and the fault engine would
-                    // count it torn until the store wrote those bytes again,
-                    // which a store never does for bytes it reads as right
-                    // (the zeros of a block's padding).
-                    CrashOutcome::KeptNew
-                } else if outcome == CrashOutcome::KeptOld && self.must_heal(sector, weight) {
-                    CrashOutcome::KeptNew
-                } else {
-                    outcome
-                };
+                let outcome = self.keep_or_roll_back(sector, outcome, weight);
                 let start = sector * SECTOR_SIZE as u64;
                 let fresh = start < durable_end && fresh.contains(&sector);
                 let durable = start < durable_end && !fresh;
@@ -1904,6 +1889,31 @@ impl FileImage {
         // The visible image can be longer.
         self.durable_damaged.resize(self.committed.len() as u64);
         copy_bit(&self.allocated, &mut self.durable_allocated, index);
+    }
+
+    /// What a crash that drew `outcome` for `sector` does there: it keeps the
+    /// write new instead of old in two cases.
+    fn keep_or_roll_back(
+        &self,
+        sector: u64,
+        outcome: CrashOutcome,
+        weight: &dyn Fn(u64) -> f64,
+    ) -> CrashOutcome {
+        if outcome != CrashOutcome::KeptOld {
+            return outcome;
+        }
+        // The unsynced write put the bytes the sector already held, with the
+        // same marks: kept old and kept new read the same, so the crash keeps
+        // the write, with its keys. Rolled back, the sector would read as the
+        // write meant and still carry the keys of the last sync, and the
+        // fault engine would count it torn until the store wrote those bytes
+        // again, which a store never does for bytes it reads as right (the
+        // zeros of a block's padding).
+        if self.write_left_alone(sector) || self.must_heal(sector, weight) {
+            CrashOutcome::KeptNew
+        } else {
+            outcome
+        }
     }
 
     /// A sector that kept its old bytes across a crash: its marks return to
