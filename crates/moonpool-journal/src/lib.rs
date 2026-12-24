@@ -97,8 +97,11 @@
 //!   live.
 //! - **Metainfo.** The caller's node-unique state (a promise, a vote, a
 //!   format marker) is up to [`META_MAX`] bytes, kept in two copies in its
-//!   own file. [`Journal::peek_meta`] reads it from a closed journal without
-//!   recovery.
+//!   own file. Both are read back before a commit answers, and before an
+//!   open that repaired one gives the value (from the device, where the file
+//!   system has direct I/O), so one fault after that never brings an older
+//!   one back. [`Journal::peek_meta`] reads it from a closed journal without
+//!   recovery, and gives no such promise.
 //! - **Damage is evidence.** [`State::Corrupt`], [`ReadError::Damaged`] and
 //!   the evidence variants of [`OpenError`] ([`OpenError::is_evidence`])
 //!   report damage with the identity of the lost entry. [`Recovery`] lists

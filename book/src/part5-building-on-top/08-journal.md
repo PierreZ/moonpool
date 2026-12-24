@@ -142,7 +142,8 @@ cleared.
 ```text
 write(entries) durable        one pwritev2(RWF_DSYNC) on Linux
 write(hint records) durable
-[metainfo copy A durable; copy B durable]   if the batch sets it or raises the floor
+[metainfo copy A durable; copy B durable;   if the batch sets it or raises the floor
+ both read back from the device]
 ```
 
 A hint record is written only once every entry of its batch is durable, so
@@ -151,6 +152,22 @@ batch, so a crash can leave a batch durable without its metainfo, never the
 metainfo without its batch: the caller may put in the metainfo anything that
 is true only once the batch is on disk. The metainfo also records the
 **high-water mark**, the last batch it proves durable.
+
+**Both metainfo copies are read back** before the commit answers, and one that
+does not hold the new value is written again. One misdirected write breaks both
+copies at once: the write of copy B that lands on copy A damages the new value
+there and leaves the old one, valid, in copy B. Without the read, the next open
+takes the old value (a promise the caller already gave away) and sees nothing
+wrong. Two files would not prevent that, because a device can put a write
+anywhere. A crash before the read is over can lose only a value that nobody was
+told is durable. The creation, an open that finds one bad copy and the scrub
+check both in the same way. A device that does not keep both copies, however
+often they are written, fails the commit or the open with an I/O error: with
+one good copy left, the next fault would take the value. The meta file is open for direct I/O where the file
+system has it, so the read comes from the device and not from the page cache.
+Where it has none (tmpfs, or a system that is not Linux) the check may read the
+cache, and the cache inside a drive is out of reach everywhere. The two reads
+cost about 0.2 ms on a cloud disk, for a commit that writes the metainfo only.
 
 A failed commit poisons the journal. `CommitError::Io` says through
 `Durable` whether the batch may be on disk anyway, and the caller reopens. A
