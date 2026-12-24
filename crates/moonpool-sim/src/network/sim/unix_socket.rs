@@ -11,7 +11,7 @@ use std::{
 use futures::io::{AsyncRead, AsyncWrite};
 
 use super::{UnixStreamId, stream::sim_shutdown_error};
-use crate::{UnixListenerTrait, WeakSimWorld, storage::sim::FileId};
+use crate::{StreamReadiness, UnixListenerTrait, WeakSimWorld, storage::sim::FileId};
 
 /// A simulated Unix stream.
 ///
@@ -24,17 +24,24 @@ use crate::{UnixListenerTrait, WeakSimWorld, storage::sim::FileId};
 pub struct SimUnixStream {
     sim: WeakSimWorld,
     id: UnixStreamId,
+    /// Whether the last read waited, or found fewer bytes than it asked for, see
+    /// [`StreamReadiness`].
+    drained: bool,
 }
 
 impl SimUnixStream {
     pub(crate) fn new(sim: WeakSimWorld, id: UnixStreamId) -> Self {
-        Self { sim, id }
+        Self {
+            sim,
+            id,
+            drained: false,
+        }
     }
 }
 
 impl AsyncRead for SimUnixStream {
     fn poll_read(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
@@ -42,7 +49,9 @@ impl AsyncRead for SimUnixStream {
             return Poll::Ready(Ok(0));
         }
         let sim = self.sim.upgrade().map_err(|_| sim_shutdown_error())?;
-        sim.poll_read_unix(self.id, buf, cx.waker())
+        let read = sim.poll_read_unix(self.id, buf, cx.waker());
+        self.drained = !matches!(read, Poll::Ready(Ok(taken)) if taken == buf.len());
+        read
     }
 }
 
@@ -65,6 +74,26 @@ impl AsyncWrite for SimUnixStream {
         let sim = self.sim.upgrade().map_err(|_| sim_shutdown_error())?;
         sim.shut_down_unix(self.id);
         Poll::Ready(Ok(()))
+    }
+}
+
+/// Answers as a TCP stream of the simulation does: it takes no byte and draws
+/// nothing, and it says that it is ready to read until a read waits or finds
+/// fewer bytes than it asked for. After a write that found too little room, it
+/// waits until the buffer is a quarter full, the mark at which `epoll` reports a
+/// Unix socket of Linux.
+impl StreamReadiness for SimUnixStream {
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let sim = self.sim.upgrade().map_err(|_| sim_shutdown_error())?;
+        if !self.drained {
+            return Poll::Ready(Ok(()));
+        }
+        sim.poll_unix_read_ready(self.id, cx.waker()).map(Ok)
+    }
+
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let sim = self.sim.upgrade().map_err(|_| sim_shutdown_error())?;
+        sim.poll_unix_write_ready(self.id, cx.waker()).map(Ok)
     }
 }
 

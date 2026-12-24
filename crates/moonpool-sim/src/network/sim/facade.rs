@@ -402,6 +402,11 @@ impl SimWorld {
         self.inner.read().network.is_in_flight_held(id)
     }
 
+    /// Whether the window of `id` is free enough to wake a writer parked on it.
+    pub(crate) fn has_send_room(&self, id: ConnectionId) -> bool {
+        self.inner.read().network.has_send_room(id)
+    }
+
     pub(crate) fn register_send_buffer_waker(&self, id: ConnectionId, waker: &Waker) -> bool {
         self.inner.write().network.register_send_buffer(id, waker)
     }
@@ -735,6 +740,14 @@ impl SimWorld {
         }
         inner.apply_network(actions);
         result
+    }
+
+    pub(crate) fn poll_unix_read_ready(&self, id: UnixStreamId, waker: &Waker) -> Poll<()> {
+        self.inner.write().network.poll_unix_read_ready(id, waker)
+    }
+
+    pub(crate) fn poll_unix_write_ready(&self, id: UnixStreamId, waker: &Waker) -> Poll<()> {
+        self.inner.write().network.poll_unix_write_ready(id, waker)
     }
 
     /// Shut down the writes of one end of a Unix connection.

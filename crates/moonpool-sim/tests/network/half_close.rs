@@ -10,12 +10,19 @@
 
 use crate::poll_io::{poll_read_once, poll_write_once};
 use crate::sync_drive::drive;
-use futures::io::{AsyncReadExt, AsyncWriteExt};
+use crate::wakes::counting_waker;
+use futures::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use moonpool_sim::{
     NetworkConfiguration, NetworkProvider, SimWorld, TcpListenerTrait, buggify_reset,
     network::sim::{CloseReason, SimTcpStream},
 };
-use std::{io, net::IpAddr, task::Poll, time::Duration};
+use std::{
+    io,
+    net::IpAddr,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 fn client_ip() -> IpAddr {
     "10.0.1.1".parse().expect("valid test IP")
@@ -26,7 +33,7 @@ fn server_ip() -> IpAddr {
 }
 
 /// An established, settled connection between `10.0.1.1` and `10.0.1.2`.
-fn connected() -> (SimWorld, SimTcpStream, SimTcpStream) {
+pub(crate) fn connected() -> (SimWorld, SimTcpStream, SimTcpStream) {
     buggify_reset();
     let mut sim =
         SimWorld::new_with_network_config_and_seed(NetworkConfiguration::fast_local(), 20_260_911);
@@ -86,6 +93,35 @@ fn a_write_after_the_shutdown_is_refused() {
     let mut reply = vec![0_u8; 19];
     drive(&mut sim, client.read_exact(&mut reply)).expect("and the client still reads");
     assert_eq!(&reply, b"still open this way");
+}
+
+/// A writer learns of the shutdown of its own side at once, whether it waits for
+/// room or for the end of a clog: `shutdown(SHUT_WR)` makes a socket writable.
+#[test]
+fn the_shutdown_wakes_a_writer_that_waits() {
+    for clogged in [false, true] {
+        let (mut sim, mut client, _server) = connected();
+        let id = client.connection_id();
+        if clogged {
+            let mut config = NetworkConfiguration::fast_local();
+            config.chaos.clog_duration = Duration::from_secs(1)..Duration::from_secs(2);
+            sim.set_network_config(config);
+            sim.clog_write(id);
+        } else {
+            let window = vec![0; sim.send_window_bytes(id)];
+            drive(&mut sim, client.write_all(&window)).expect("the window takes it");
+        }
+        let (count, waker) = counting_waker();
+        let cx = &mut Context::from_waker(&waker);
+        assert!(Pin::new(&mut client).poll_write(cx, b"parked").is_pending());
+
+        drive(&mut sim, client.close()).expect("write shutdown succeeds");
+        assert_eq!(count.get(), 1, "clogged: {clogged}");
+        assert!(matches!(
+            poll_write_once(&mut client, b"late"),
+            Poll::Ready(Err(_))
+        ));
+    }
 }
 
 /// Dropping a stream whose send side is already shut completes the close:

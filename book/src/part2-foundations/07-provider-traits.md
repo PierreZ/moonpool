@@ -74,6 +74,17 @@ The stream types are `futures::io::AsyncRead + AsyncWrite`, the runtime-agnostic
 
 A `write` that returned may still wait in a buffer of the stream: call `flush` before you wait for the answer.
 
+Code that runs its own loop over many sockets, as a reactor does over `epoll`, asks which stream can make progress before it moves a byte. The Tokio and the simulated streams, over TCP and over Unix sockets, also implement `StreamReadiness`, and generic code asks for it with `where N::TcpStream: StreamReadiness`:
+
+```rust,ignore
+pub trait StreamReadiness {
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+}
+```
+
+`Ready` means that a read or a write is worth a try. It may still answer `Pending`: a stream stays ready until a read or a write waits or comes back short, so one read to its last byte may still claim to be ready, and a new one may do so before anything arrived. After a write that found too little room for its bytes, the stream is ready again once a good part of the room is back, as on Linux: a third of the window over TCP, three quarters of the buffer over a Unix socket. Asking takes no byte and draws nothing from the seed. Reading ahead into a private buffer instead would give room back to the peer before the application has read anything. compio completes operations and has no readiness to report, so its streams do not implement the trait.
+
 **Production**: `TokioNetworkProvider` wraps `tokio::net` through `tokio_util::compat`. Every connected and accepted stream has Nagle's algorithm disabled (`TCP_NODELAY`, best-effort), as FoundationDB's `Net2` does, because request-reply protocols write a small frame and wait for the answer.
 
 **Simulation**: `NetworkSimulation` owns listeners, connections, topology, faults, pending results and wakers. `bind`, `connect` and `accept` park until their scheduled latency expires. Established streams use in-memory buffers with deterministic delivery delays, TCP half-close and fault injection: connection drops, partitions, corruption. Binding port zero on a numeric address assigns a distinct dynamic port, and `local_addr()` returns it. A bare process IP is also a valid address. Dropping a stream with unread bytes resets the peer, as TCP does. `AsyncWrite::close` shuts down the write half only. Each listener has a bounded accept backlog, 128 by default, set per run with `SimulationBuilder::accept_backlog_capacity`. [Network Faults](../part3-building/10-network-faults.md) lists the fault families.

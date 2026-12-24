@@ -2,7 +2,7 @@ use super::{
     AcceptWaiterId, CloseReason, NetworkDelay,
     types::{ConnectionId, ListenerId},
 };
-use crate::{TcpListenerTrait, WeakSimWorld};
+use crate::{StreamReadiness, TcpListenerTrait, WeakSimWorld};
 use futures::io::{AsyncRead, AsyncWrite};
 use std::{
     future::Future,
@@ -129,12 +129,26 @@ pub struct SimTcpStream {
     /// connection table. Used to route read/write operations to the correct
     /// connection buffers and waker registrations.
     connection_id: ConnectionId,
+
+    /// Whether the last read waited, or found fewer bytes than it asked for.
+    /// Until then the stream claims to be ready to read, see
+    /// [`StreamReadiness`].
+    drained: bool,
+
+    /// Whether a write found the window too small for its bytes. The stream is
+    /// then ready to write again once the window is free enough.
+    window_filled: bool,
 }
 
 impl SimTcpStream {
     /// Create a new simulated TCP stream
     pub(crate) fn new(sim: WeakSimWorld, connection_id: ConnectionId) -> Self {
-        Self { sim, connection_id }
+        Self {
+            sim,
+            connection_id,
+            drained: false,
+            window_filled: false,
+        }
     }
 
     /// Get the connection ID (for test introspection and chaos injection)
@@ -177,6 +191,13 @@ impl SimTcpStream {
         None
     }
 
+    /// Note whether a write filled the window, for
+    /// [`StreamReadiness::poll_write_ready`].
+    fn note_window(&mut self, sim: &crate::sim::SimWorld, filled: bool) {
+        let still_filled = self.window_filled && !sim.has_send_room(self.connection_id);
+        self.window_filled = still_filled || filled;
+    }
+
     /// Run the write-clog checks after the backpressure decision and before
     /// any chaos roll: a clogged write is a no-progress poll and draws
     /// nothing.
@@ -215,7 +236,7 @@ impl Drop for SimTcpStream {
 impl AsyncRead for SimTcpStream {
     #[instrument(level = "trace", skip(self, cx, buf))]
     fn poll_read(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
@@ -226,6 +247,7 @@ impl AsyncRead for SimTcpStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        self.drained = true;
 
         let sim = self.sim.upgrade().map_err(|_| sim_shutdown_error())?;
 
@@ -293,6 +315,7 @@ impl AsyncRead for SimTcpStream {
         );
 
         debug_assert!(bytes_read > 0, "readable connection returned no bytes");
+        self.drained = bytes_read < buf.len();
         tracing::trace!(
             "SimTcpStream::poll_read connection_id={} returning data: '{}'",
             self.connection_id.0,
@@ -394,7 +417,7 @@ impl SimTcpStream {
 impl AsyncWrite for SimTcpStream {
     #[instrument(level = "trace", skip(self, cx, buf))]
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, io::Error>> {
@@ -413,6 +436,7 @@ impl AsyncWrite for SimTcpStream {
         // end-to-end (queued + in flight + unread at the peer), so this is
         // where a slow reader shows up as backpressure.
         let available = sim.available_send_bytes(self.connection_id);
+        self.note_window(&sim, buf.len() > available);
         if available == 0 {
             tracing::debug!(
                 "SimTcpStream::poll_write connection_id={} window full (needed={}), waiting",
@@ -460,7 +484,7 @@ impl AsyncWrite for SimTcpStream {
 
     #[instrument(level = "trace", skip(self, cx, bufs))]
     fn poll_write_vectored(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<Result<usize, io::Error>> {
@@ -478,6 +502,7 @@ impl AsyncWrite for SimTcpStream {
         // writev(2) partial-accept semantics: if there's SOME room, accept what
         // fits and report a short count; only block when there is NO room at all.
         let available = sim.available_send_bytes(self.connection_id);
+        self.note_window(&sim, available == 0);
         if available == 0 {
             if !sim.register_send_buffer_waker(self.connection_id, cx.waker()) {
                 return Poll::Ready(Err(sim_shutdown_error()));
@@ -539,6 +564,66 @@ impl AsyncWrite for SimTcpStream {
         );
         sim.shutdown_send(self.connection_id);
 
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Answers from the conditions that `poll_read` and `poll_write` check, in the
+/// same order, but it is not an I/O operation: it takes no byte and rolls no
+/// chaos, so polling it more or less often does not change what a seed does.
+///
+/// Both answers follow Tokio 1.55 on Linux where they differ from what the
+/// operation would do, because code that takes the answer for a promise must
+/// break here too:
+///
+/// - A stream says that it is ready to read until a read waits, or finds fewer
+///   bytes than it asked for. A new stream says so with nothing to read, and so
+///   does one whose last read filled its buffer.
+/// - A window that a write found too small is ready to write again once a third
+///   of it is free, the mark at which `epoll` reports the socket and a parked
+///   writer wakes. A write tried before that still takes what fits. A vectored
+///   write that is cut short does not count: only one that waits does.
+impl StreamReadiness for SimTcpStream {
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let id = self.connection_id;
+        let sim = self.sim.upgrade().map_err(|_| sim_shutdown_error())?;
+        // Whatever closed the receive side, a read says so at once.
+        if !self.drained || sim.is_recv_closed(id) {
+            return Poll::Ready(Ok(()));
+        }
+        if sim.is_read_clogged(id) {
+            if !sim.register_read_clog_waker(id, cx.waker()) {
+                return Poll::Ready(Err(sim_shutdown_error()));
+            }
+            return Poll::Pending;
+        }
+        if sim.has_readable_data(id) || sim.is_remote_fin_received(id) {
+            return Poll::Ready(Ok(()));
+        }
+        if !sim.register_read_waker(id, cx.waker()) {
+            return Poll::Ready(Err(sim_shutdown_error()));
+        }
+        Poll::Pending
+    }
+
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let id = self.connection_id;
+        let sim = self.sim.upgrade().map_err(|_| sim_shutdown_error())?;
+        if sim.is_send_closed(id) {
+            return Poll::Ready(Ok(()));
+        }
+        if self.window_filled && !sim.has_send_room(id) {
+            if !sim.register_send_buffer_waker(id, cx.waker()) {
+                return Poll::Ready(Err(sim_shutdown_error()));
+            }
+            return Poll::Pending;
+        }
+        if sim.is_write_clogged(id) {
+            if !sim.register_clog_waker(id, cx.waker()) {
+                return Poll::Ready(Err(sim_shutdown_error()));
+            }
+            return Poll::Pending;
+        }
         Poll::Ready(Ok(()))
     }
 }

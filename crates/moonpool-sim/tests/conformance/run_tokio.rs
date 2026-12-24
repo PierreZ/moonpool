@@ -4,7 +4,9 @@
 
 use crate::contract_bundle::bundle_contract;
 use crate::contract_datagram::datagram_contract;
-use crate::contract_network::network_contract;
+#[cfg(target_os = "linux")]
+use crate::contract_network::unix_readiness_contract;
+use crate::contract_network::{network_contract, readiness_contract};
 use crate::contract_random::random_contract;
 use crate::contract_storage::storage_contract;
 use crate::contract_task::task_contract;
@@ -44,12 +46,27 @@ fn tokio_network_contract() {
     rt().block_on(network_contract(&TokioProviders::new(), &OsFixtures::new()));
 }
 
+#[test]
+fn tokio_readiness_contract() {
+    rt().block_on(readiness_contract(
+        &TokioProviders::new(),
+        &OsFixtures::new(),
+    ));
+}
+
 /// On Linux only: it is the system that the simulation copies, and others have
 /// their own errors and a shorter limit for a path.
 #[cfg(target_os = "linux")]
 #[test]
 fn tokio_unix_contract() {
     rt().block_on(unix_contract(&TokioProviders::new(), &OsFixtures::new()));
+}
+
+/// On Linux only, as the contract above.
+#[cfg(target_os = "linux")]
+#[test]
+fn tokio_unix_readiness_contract() {
+    rt().block_on(unix_readiness_contract(&TokioProviders::new()));
 }
 
 #[test]
