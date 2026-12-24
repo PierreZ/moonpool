@@ -359,7 +359,7 @@ async fn drive_inbound<P: RpcProviders, U: SessionUpgrade<P>>(
             run_session(&shared, &connection, stream).await
         }
         Ok(Err(error)) => CloseReason::Protocol(format!("upgrade failed: {error}")),
-        Err(_) => CloseReason::Protocol("upgrade timed out".into()),
+        Err(_) => CloseReason::HandshakeTimeout("upgrade"),
     };
     shared.close_connection(&connection, reason);
 }
@@ -517,7 +517,7 @@ async fn handshake_deadline<P: RpcProviders>(
 ) -> CloseReason {
     let _ = shared.time().sleep(timeout).await;
     if !connection.is_established() {
-        return CloseReason::Protocol("handshake timed out".into());
+        return CloseReason::HandshakeTimeout("hello");
     }
     futures::future::pending().await
 }

@@ -1210,6 +1210,30 @@ async fn an_oversized_first_frame_is_refused_at_once() {
     server_driver.abort();
 }
 
+/// A peer that connects and then says nothing (a frozen process) broke no
+/// protocol: its session ends as a handshake timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_peer_is_a_handshake_timeout_and_no_violation() {
+    let mut config = fast();
+    config.handshake_timeout = Duration::from_millis(100);
+    let (server, server_driver) = listen(config).await;
+    let address = server.address().expect("listening");
+    let _silent = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    assert!(
+        eventually(|| server
+            .stats()
+            .is_some_and(|stats| stats.handshake_timeouts == 1))
+        .await,
+        "{:?}",
+        server.stats()
+    );
+    let stats = server.stats().expect("running");
+    assert_eq!(stats.protocol_violations, 0, "{stats:?}");
+    server_driver.abort();
+}
+
 /// A session claiming another host's address is served but never becomes
 /// the connection to that address; a same-host claim is adopted (the
 /// documented residual); the peer table stays bounded.

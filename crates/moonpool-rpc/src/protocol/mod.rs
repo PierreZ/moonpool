@@ -32,7 +32,9 @@
 //! (plus [`RpcStats::checksum_failures`](crate::RpcStats::checksum_failures)
 //! for corruption, or
 //! [`RpcStats::version_rejections`](crate::RpcStats::version_rejections) for
-//! an unsupported peer) counts it.
+//! an unsupported peer) counts it. A peer that sends no Hello in time broke
+//! no rule: [`RpcStats::handshake_timeouts`](crate::RpcStats::handshake_timeouts)
+//! counts it.
 
 mod cursor;
 pub mod frame;

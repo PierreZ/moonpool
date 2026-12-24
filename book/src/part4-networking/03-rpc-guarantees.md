@@ -151,6 +151,9 @@ A few fields to watch:
   that wait by sustained failure.
 - `streams_producing` with `producer_window_reserved` stuck: consumers that
   stopped reading. The inbound idle timeout and its ping probe release them.
+- `handshake_timeouts` climbing: a peer accepts or opens connections and then
+  does not answer. It is frozen, slow or cut off. `protocol_violations` counts
+  only peers that sent something wrong.
 - `injected_*` counters: the runtime's own buggify points (see the next
   chapter). Always zero outside a simulation.
 - `ResourceProbe::outstanding()` after a shutdown: every gauge an owner still
