@@ -5015,17 +5015,16 @@ mod tests {
     /// random, scripted damage lands where the rule allows it, and machines
     /// crash when the rule allows that. A file of no store is struck only by
     /// a fault that is no crash, each fault that damages one there strikes it,
-    /// and no strike takes a copy that the rule needs. Many seeds; none is
-    /// pinned.
-    #[test]
-    fn a_strike_costs_what_its_price_said_and_only_a_fault_strikes() {
+    /// and no strike takes a copy that the rule needs. Many seeds, in
+    /// [`LANDING_PARTS`] tests so that each one is short; none is pinned.
+    fn a_strike_costs_what_its_price_said(part: u64) {
         const FILES: [&str; 6] = ["m/a", "m/b", "d/a", "d/b", "e/a", "e/b"];
         let first = std::time::UNIX_EPOCH
             .elapsed()
             .expect("after 1970")
             .as_secs()
             * 1000;
-        for seed in first..first + LANDING_SEEDS {
+        for seed in (first..first + LANDING_SEEDS).filter(|seed| seed % LANDING_PARTS == part) {
             let (mut sim, book) = random_world(seed);
             let draw = |below: usize| crate::sim_random_range(0..below);
             sim.refresh_shard_copies(None);
@@ -5109,6 +5108,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// How many tests share the seeds of
+    /// [`a_strike_costs_what_its_price_said`].
+    const LANDING_PARTS: u64 = 4;
+
+    #[test]
+    fn a_strike_costs_what_its_price_said_and_only_a_fault_strikes_0() {
+        a_strike_costs_what_its_price_said(0);
+    }
+
+    #[test]
+    fn a_strike_costs_what_its_price_said_and_only_a_fault_strikes_1() {
+        a_strike_costs_what_its_price_said(1);
+    }
+
+    #[test]
+    fn a_strike_costs_what_its_price_said_and_only_a_fault_strikes_2() {
+        a_strike_costs_what_its_price_said(2);
+    }
+
+    #[test]
+    fn a_strike_costs_what_its_price_said_and_only_a_fault_strikes_3() {
+        a_strike_costs_what_its_price_said(3);
     }
 
     /// Machines A, B and C with a copy of `s`, whose code repairs no damage,
