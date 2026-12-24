@@ -1698,10 +1698,12 @@ impl NetworkSimulation {
         let mut wakes = WakeBatch::default();
         if close_send {
             wakes.push(self.waiters.reads.take(&id));
+            Self::take_waiter(&mut self.waiters.write_clogs, id, &mut wakes);
             Self::take_waiter(&mut self.waiters.send_buffers, id, &mut wakes);
         }
         if close_recv && let Some(peer) = paired {
             wakes.push(self.waiters.reads.take(&peer));
+            Self::take_waiter(&mut self.waiters.read_clogs, peer, &mut wakes);
             self.discard_receive_buffer(peer, &mut wakes);
         }
         wakes
