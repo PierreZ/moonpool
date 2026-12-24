@@ -2168,7 +2168,7 @@ impl StorageEngine {
     /// operation on a handle of its files takes effect any more. With
     /// `close_files`, every handle closes too, so an unlinked file the
     /// process still held is gone with it. What the boot read wrong from a
-    /// disk that is right ends here too ([`FileImage::end_boot`]).
+    /// disk that is right ends here too ([`FileState::end_boot`]).
     fn end_in_flight_io(
         &mut self,
         ip: IpAddr,
@@ -2178,7 +2178,7 @@ impl StorageEngine {
     ) {
         for file_id in file_ids {
             if let Some(file) = self.state.files.get_mut(file_id) {
-                file.image.end_boot();
+                file.end_boot();
             }
         }
         self.fail_namespace_ops(ip, actions);

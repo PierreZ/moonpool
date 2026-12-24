@@ -121,21 +121,7 @@ impl StorageEngine {
         );
         let misdirected = read_offset != pending.offset;
 
-        let mut data = vec![0; len];
-        let file =
-            self.state
-                .files
-                .get(&pending.file_id)
-                .ok_or(StorageError::InvalidFileHandle {
-                    handle_id: pending.handle_id,
-                })?;
-        file.image
-            .read(read_offset, &mut data)
-            .map_err(|error| StorageError::Io {
-                file_id: pending.file_id,
-                kind: error.kind(),
-                message: error.to_string(),
-            })?;
+        let data = self.read_image(pending, read_offset, len)?;
 
         let read_kind = match (read_faulted, misdirected) {
             (true, true) => Some("corruption+misdirected"),
@@ -151,6 +137,36 @@ impl StorageEngine {
             });
         }
         Ok(StorageCompletion::Read(data))
+    }
+
+    /// The `len` bytes that the file holds at `served`, for the read
+    /// `pending`. A read served from where it asked ends what the program
+    /// read wrong there ([`FileState::end_misread_strikes`](super::state::FileState::end_misread_strikes)).
+    fn read_image(
+        &mut self,
+        pending: &PendingStorageOp,
+        served: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, StorageError> {
+        let file =
+            self.state
+                .files
+                .get_mut(&pending.file_id)
+                .ok_or(StorageError::InvalidFileHandle {
+                    handle_id: pending.handle_id,
+                })?;
+        let mut data = vec![0; len];
+        file.image
+            .read(served, &mut data)
+            .map_err(|error| StorageError::Io {
+                file_id: pending.file_id,
+                kind: error.kind(),
+                message: error.to_string(),
+            })?;
+        if served == pending.offset {
+            file.end_misread_strikes(&(served..served + len as u64));
+        }
+        Ok(data)
     }
 
     /// The offset a `len`-byte read at `offset` is served from: `offset`,
@@ -171,6 +187,11 @@ impl StorageEngine {
     /// the read cost. The next boot reads them right, and has no reason to
     /// write them. The mark of a store that repairs nothing outlives the boot:
     /// it stands for the refusal, not for what the program remembers.
+    /// Bytes of a file of no store (the manifest of a machine) strike the
+    /// machine ([`FileState::struck`](super::state::FileState::struck)) only
+    /// until the program reads them right or its boot ends: a program that
+    /// reads its manifest once more goes on with the right one, and never
+    /// writes it.
     /// This holds also on a machine that no shard names now: its store
     /// reads its records before a declaration takes the machine in.
     fn misdirect_read(
@@ -204,7 +225,17 @@ impl StorageEngine {
         let ranges = std::slice::from_ref(&asked);
         let struck = self.state.strike(owner_ip, path, ranges, Keys::Now);
         if let Some(file) = self.state.files.get_mut(&file_id) {
-            if unrepaired {
+            let holds_records = file
+                .image
+                .keys()
+                .overlapping(asked.clone())
+                .next()
+                .is_some();
+            if unrepaired && !struck.is_empty() && !holds_records {
+                file.image.mark_misread(asked);
+                self.state.note_strike(file_id, struck);
+                assert_reachable!("disk fault: a misdirected read struck a file of no store");
+            } else if unrepaired {
                 file.image.mark_damaged_bytes(asked);
                 self.state.note_strike(file_id, struck);
                 assert_reachable!(

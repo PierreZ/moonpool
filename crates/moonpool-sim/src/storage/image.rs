@@ -1212,6 +1212,21 @@ impl FileImage {
         }
     }
 
+    /// The program read `bytes` again and got what the file holds: what it
+    /// read wrong there before is over.
+    pub(crate) fn read_again(&mut self, bytes: Range<u64>) {
+        let size = SECTOR_SIZE as u64;
+        for sector in bytes.start / size..bytes.end.div_ceil(size) {
+            self.misread.written(sector, &bytes);
+        }
+    }
+
+    /// Whether the program read a byte of `sector` wrong in this boot, and
+    /// nothing ended that ([`mark_misread`](Self::mark_misread)).
+    pub(crate) fn is_misread(&self, sector: u64) -> bool {
+        self.misread.is_marked(sector)
+    }
+
     /// The process that read the file is gone, and what it read wrong with it:
     /// the next boot reads the right bytes. Damage on the disk stays.
     pub(crate) fn end_boot(&mut self) {
