@@ -50,7 +50,9 @@ pub struct JournalConfig {
     /// bitcask's `max_file_size`. A batch never splits across pairs, so a
     /// data file may pass it by one batch. Default: 64 MiB.
     pub max_file_size: u64,
-    /// Direct-I/O policy for the data and hint files.
+    /// Direct-I/O policy for the data and hint files. The meta file is always
+    /// open for direct I/O where the file system has it: each write of it is
+    /// read back from the device.
     pub direct_io: DirectIo,
     /// The step, in bytes, by which the active data and hint files grow
     /// ahead of the batches: zeros, written durable, before a batch lands
@@ -787,6 +789,10 @@ async fn read_header<F: LocalStorageFile>(
 impl<P: LocalStorageProvider> Journal<P, u64> {
     /// The metainfo of a closed journal, of any key type, read only: no
     /// sync, no repair, nothing created. `Ok(None)` where there is no meta file.
+    ///
+    /// Do not act on the value as on a promise that holds: a crash inside a
+    /// commit can leave the new metainfo in one copy, where one fault still
+    /// takes it. Only an open makes it safe.
     ///
     /// # Errors
     /// [`OpenError::MetaLost`] when both copies are damaged; any I/O error.
@@ -1526,7 +1532,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// The entries go to the active data file on a fresh block, durable;
     /// then their hint records (and the batch's key area) to the hint file
     /// on a fresh block, durable; then, when the batch changes the metainfo
-    /// or the floor, the two metainfo copies one after the other. A hint
+    /// or the floor, the two metainfo copies one after the other, and both
+    /// read back from the device. A hint
     /// record is written only once every entry of its batch is durable, so
     /// an intact hint proves its entry was written.
     ///

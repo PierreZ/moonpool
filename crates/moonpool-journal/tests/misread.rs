@@ -6,167 +6,18 @@
 //! read in turn, with bytes that are garbage and with zeros, the bytes of a
 //! place that was never written.
 
-use std::cell::Cell;
-use std::io;
+#[path = "support/device.rs"]
+#[expect(dead_code, reason = "this test makes no wrong write")]
+mod device;
+
 use std::path::Path;
 use std::rc::Rc;
 
-use moonpool_core::{
-    AlignedBuf, IoConstraints, LocalStorageFile, LocalStorageProvider, OpenOptions,
-    TokioStorageProvider,
-};
+use device::{Faults, FaultyProvider, Reads, Wrong};
+use moonpool_core::TokioStorageProvider;
 use moonpool_journal::{Batch, ID_SIZE, Journal, JournalConfig, JournalId, Recovery};
 
 const JOURNAL: JournalId = JournalId(7);
-
-/// The bytes a wrong read gives.
-#[derive(Clone, Copy, Debug)]
-enum Wrong {
-    Garbage,
-    Zeros,
-}
-
-/// Counts the reads and answers the one numbered `target` wrong.
-#[derive(Clone)]
-struct Reads {
-    count: Rc<Cell<u64>>,
-    target: u64,
-    wrong: Wrong,
-}
-
-impl Reads {
-    fn serve(&self, buf: &mut [u8]) {
-        let number = self.count.get();
-        self.count.set(number + 1);
-        if number == self.target {
-            match self.wrong {
-                Wrong::Garbage => buf.iter_mut().for_each(|byte| *byte ^= 0x5A),
-                Wrong::Zeros => buf.fill(0),
-            }
-        }
-    }
-}
-
-/// `TokioStorageProvider` with one wrong read.
-#[derive(Clone)]
-struct Misreads {
-    inner: TokioStorageProvider,
-    reads: Reads,
-}
-
-struct MisreadFile {
-    inner: <TokioStorageProvider as LocalStorageProvider>::File,
-    reads: Reads,
-}
-
-impl LocalStorageProvider for Misreads {
-    type File = MisreadFile;
-
-    async fn open(&self, path: &str, options: OpenOptions) -> io::Result<MisreadFile> {
-        Ok(MisreadFile {
-            inner: LocalStorageProvider::open(&self.inner, path, options).await?,
-            reads: self.reads.clone(),
-        })
-    }
-
-    async fn exists(&self, path: &str) -> io::Result<bool> {
-        LocalStorageProvider::exists(&self.inner, path).await
-    }
-
-    async fn delete(&self, path: &str) -> io::Result<()> {
-        LocalStorageProvider::delete(&self.inner, path).await
-    }
-
-    async fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        LocalStorageProvider::rename(&self.inner, from, to).await
-    }
-
-    async fn create_dir_all(&self, path: &str) -> io::Result<()> {
-        LocalStorageProvider::create_dir_all(&self.inner, path).await
-    }
-
-    async fn list_dir(&self, path: &str) -> io::Result<Vec<String>> {
-        LocalStorageProvider::list_dir(&self.inner, path).await
-    }
-
-    async fn sync_dir(&self, path: &str) -> io::Result<()> {
-        LocalStorageProvider::sync_dir(&self.inner, path).await
-    }
-}
-
-impl LocalStorageFile for MisreadFile {
-    async fn sync_all(&self) -> io::Result<()> {
-        LocalStorageFile::sync_all(&self.inner).await
-    }
-
-    async fn sync_data(&self) -> io::Result<()> {
-        LocalStorageFile::sync_data(&self.inner).await
-    }
-
-    fn constraints(&self) -> IoConstraints {
-        LocalStorageFile::constraints(&self.inner)
-    }
-
-    fn is_direct_io(&self) -> bool {
-        LocalStorageFile::is_direct_io(&self.inner)
-    }
-
-    async fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let read = LocalStorageFile::read_at(&self.inner, offset, buf).await?;
-        self.reads.serve(&mut buf[..read]);
-        Ok(read)
-    }
-
-    async fn read_at_aligned(
-        &self,
-        offset: u64,
-        buf: AlignedBuf,
-    ) -> io::Result<(usize, AlignedBuf)> {
-        let (read, mut buf) = LocalStorageFile::read_at_aligned(&self.inner, offset, buf).await?;
-        self.reads.serve(&mut buf.as_mut_slice()[..read]);
-        Ok((read, buf))
-    }
-
-    async fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<usize> {
-        LocalStorageFile::write_at(&self.inner, offset, buf).await
-    }
-
-    async fn write_at_durable(&self, offset: u64, buf: &[u8]) -> io::Result<usize> {
-        LocalStorageFile::write_at_durable(&self.inner, offset, buf).await
-    }
-
-    async fn write_at_aligned(
-        &self,
-        offset: u64,
-        buf: AlignedBuf,
-    ) -> io::Result<(usize, AlignedBuf)> {
-        LocalStorageFile::write_at_aligned(&self.inner, offset, buf).await
-    }
-
-    async fn write_at_durable_aligned(
-        &self,
-        offset: u64,
-        buf: AlignedBuf,
-    ) -> io::Result<(usize, AlignedBuf)> {
-        LocalStorageFile::write_at_durable_aligned(&self.inner, offset, buf).await
-    }
-
-    async fn size(&self) -> io::Result<u64> {
-        LocalStorageFile::size(&self.inner).await
-    }
-
-    async fn set_len(&self, size: u64) -> io::Result<()> {
-        LocalStorageFile::set_len(&self.inner, size).await
-    }
-
-    async fn allocate(&self, len: u64) -> io::Result<()> {
-        LocalStorageFile::allocate(&self.inner, len).await
-    }
-
-    async fn drop_cache(&self) -> io::Result<()> {
-        LocalStorageFile::drop_cache(&self.inner).await
-    }
-}
 
 /// The keys of the journal under test: short ones and long ones.
 fn keys() -> Vec<Vec<u8>> {
@@ -218,9 +69,12 @@ async fn open_and_read(dir: &str, target: u64, wrong: Wrong) -> (Recovery<Vec<u8
         target,
         wrong,
     };
-    let provider = Misreads {
+    let provider = FaultyProvider {
         inner: TokioStorageProvider::new(),
-        reads: reads.clone(),
+        faults: Faults {
+            reads: Some(reads.clone()),
+            writes: None,
+        },
     };
     let case = format!("read {target} gives {wrong:?}");
     let (mut journal, recovery) =

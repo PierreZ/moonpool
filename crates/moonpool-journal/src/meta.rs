@@ -4,16 +4,25 @@
 //! The copies are written **one after the other**, each followed by a sync,
 //! and only once the commit's batch is durable. At most
 //! one copy is ever in flight, so a crash tears at most the one being
-//! written, and after a complete write both hold the same value, so a single
-//! rotted copy never rolls the metainfo back (`LogCabin` and canonical/raft
-//! alternate between their copies instead, which costs one write per update
-//! and loses that guarantee).
+//! written. Then both are **read back from the device**, and one that does
+//! not hold the value is written again: only then is the value acknowledged.
+//! So both copies of an acknowledged value were whole, and one fault since
+//! never rolls the metainfo back (`LogCabin` and canonical/raft alternate
+//! between their copies instead, which costs one write per update and loses
+//! that guarantee).
+//!
+//! The read is needed because one misdirected write breaks both copies: the
+//! write of copy B that lands on copy A damages the new value there and
+//! leaves the old one, valid, in copy B. The next open would take the old
+//! value and see nothing wrong. Two files would not prevent it: a device can
+//! put a write anywhere. A crash before the read is over loses only a value
+//! that nobody was told is durable.
 //!
 //! Opening picks the valid copy with the higher sequence number and rewrites
 //! the other from it; two valid copies of one sequence that disagree are
 //! damage, and so are two damaged copies: [`OpenError::MetaLost`].
 
-use moonpool_core::{BlockFile, LocalStorageFile, LocalStorageProvider, OpenOptions};
+use moonpool_core::{BlockFile, DirectIo, LocalStorageFile, LocalStorageProvider, OpenOptions};
 
 use crate::format::{
     BLOCK, BLOCK_U64, META_BETWEEN, META_COPY, META_COPY_B_AT, META_FILE_BLOCKS, Meta, VERSION,
@@ -26,6 +35,11 @@ use crate::{JournalId, OpenError};
 
 pub(crate) const META_NAME: &str = "meta";
 pub(crate) const META_TMP: &str = "meta.tmp";
+
+/// How often [`MetaFile::settle`] reads the copies before it gives up on the
+/// device. A sound device needs one round and a single fault two; the bound
+/// only ends the loop on a device that keeps nothing.
+const SETTLE_ROUNDS: u32 = 64;
 
 /// Which copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,10 +119,13 @@ impl<F: LocalStorageFile> MetaFile<F> {
             .rename(&temporary, &format!("{dir}/{META_NAME}"))
             .await?;
         provider.sync_dir(dir).await?;
-        Ok(Self {
+        let meta_file = Self {
             file: open_file(provider, dir).await?,
             record: record.then(|| format!("{dir}/{META_NAME}")),
-        })
+        };
+        // One write held both copies: the device may have lost it whole.
+        meta_file.settle(meta).await?;
+        Ok(meta_file)
     }
 
     /// Open the meta file and choose its current value. `Ok(None)`: there
@@ -139,18 +156,20 @@ impl<F: LocalStorageFile> MetaFile<F> {
             record: record.then(|| format!("{dir}/{META_NAME}")),
         };
         let (meta, stale) = meta_file.choose(journal).await?;
-        if let Some(copy) = stale {
-            meta_file.write_durable(copy, &meta).await?;
+        if stale {
+            // The caller acts on this value, so it is held to what an update
+            // is: a crash may have left it in one copy only.
+            meta_file.settle(&meta).await?;
         }
-        Ok(Some((meta_file, meta, stale.is_some())))
+        Ok(Some((meta_file, meta, stale)))
     }
 
-    /// The current value and the copy that is stale, if one is: the valid
+    /// The current value, and whether a copy does not hold it: the valid
     /// copy with the higher sequence number. Two damaged copies, or two valid
     /// copies of one sequence that disagree, are [`OpenError::MetaLost`]. With
     /// no valid copy, an intact copy of another version is
     /// [`OpenError::UnsupportedVersion`]: a copy of this version wins over it.
-    async fn choose(&self, journal: JournalId) -> Result<(Meta, Option<Copy>), OpenError> {
+    async fn choose(&self, journal: JournalId) -> Result<(Meta, bool), OpenError> {
         let a = self.read(Copy::A).await?;
         let b = self.read(Copy::B).await?;
         let (a, b) = match (a, b) {
@@ -163,11 +182,11 @@ impl<F: LocalStorageFile> MetaFile<F> {
             (a, b) => (a.ok(), b.ok()),
         };
         let (meta, stale) = match (a, b) {
-            (Some(a), Some(b)) if a == b => (a, None),
+            (Some(a), Some(b)) if a == b => (a, false),
             (Some(a), Some(b)) if a.seq == b.seq => return Err(OpenError::MetaLost),
-            (Some(a), Some(b)) if a.seq > b.seq => (a, Some(Copy::B)),
-            (Some(a), None) => (a, Some(Copy::B)),
-            (_, Some(b)) => (b, Some(Copy::A)),
+            (Some(a), Some(b)) if a.seq > b.seq => (a, true),
+            (Some(a), None) => (a, true),
+            (_, Some(b)) => (b, true),
             (None, None) => return Err(OpenError::MetaLost),
         };
         if meta.journal != journal {
@@ -184,7 +203,10 @@ impl<F: LocalStorageFile> MetaFile<F> {
     /// The clean cached pages are dropped first, so a copy whose write
     /// failed (fsyncgate) is not read as written. Without a sync, a
     /// predecessor's unsynced copy may still be read: the open that follows
-    /// makes it durable before it reads it.
+    /// makes it durable before it reads it. A crash between the two copies of
+    /// an update leaves the new value in one of them, which nobody was told
+    /// is durable and which one fault can still take: only an open makes it
+    /// safe to act on.
     pub async fn peek<P: LocalStorageProvider<File = F>>(
         provider: &P,
         dir: &str,
@@ -237,21 +259,58 @@ impl<F: LocalStorageFile> MetaFile<F> {
     /// go. A meta file that is whole gets no write.
     pub async fn scrub(&self, held: &Meta) -> std::io::Result<u32> {
         read_from_device(&self.file).await?;
-        let mut repaired = 0;
-        for copy in [Copy::A, Copy::B] {
-            if self.read(copy).await?.ok().as_ref() != Some(held) {
-                self.write_durable(copy, held).await?;
-                repaired += 1;
-            }
-        }
+        let repaired = self.settle(held).await?;
         if !is_filled(&self.file, META_COPY as u64, META_BETWEEN).await? {
             write_filler(&self.file, META_COPY as u64 / BLOCK_U64, META_BETWEEN).await?;
         }
         Ok(repaired)
     }
 
+    /// Read both copies from the device until both hold `held`, and write
+    /// each that does not again, one copy at a time. Returns how many writes
+    /// that took.
+    ///
+    /// Every write of a copy ends here before its value counts as durable:
+    /// the device can report success for a write that it put elsewhere, on
+    /// the other copy too, or nowhere.
+    ///
+    /// The read has to come from the device: the page cache holds what was
+    /// written, not what the device did with it. The file is open for direct
+    /// I/O where the file system has it ([`open_file`]), which passes the
+    /// cache by. Elsewhere the cached pages are dropped first. None of them
+    /// is dirty, since each write of the file was durable on return, but the
+    /// kernel may keep some, and off Linux it keeps all: there the check can
+    /// read the cache and see nothing wrong. The cache inside a drive is a
+    /// limit too: no portable call reads past it.
+    ///
+    /// # Errors
+    /// Any I/O error, and a device on which the copies do not settle in
+    /// [`SETTLE_ROUNDS`] rounds, one good copy or not: the next fault would
+    /// take the value.
+    async fn settle(&self, held: &Meta) -> std::io::Result<u32> {
+        let mut rewritten = 0;
+        for _ in 0..SETTLE_ROUNDS {
+            self.file.get_ref().drop_cache().await?;
+            let before = rewritten;
+            for copy in [Copy::A, Copy::B] {
+                if self.read(copy).await?.ok().as_ref() != Some(held) {
+                    self.write_durable(copy, held).await?;
+                    rewritten += 1;
+                }
+            }
+            if rewritten == before {
+                return Ok(rewritten);
+            }
+        }
+        Err(std::io::Error::other(format!(
+            "the device does not keep both copies of the metainfo: \
+             written again {rewritten} times in {SETTLE_ROUNDS} rounds"
+        )))
+    }
+
     /// Replace the value: copy A, durable, then copy B, durable, so at most
-    /// one copy is ever in flight. Each copy is one durable write where a
+    /// one copy is ever in flight, then both read back
+    /// ([`settle`](Self::settle)). Each copy is one durable write where a
     /// write and a sync were two. The file never changes size, and every
     /// write to it is durable before the call that made it returns (a failed
     /// one poisons the journal, and the next open syncs first), so each copy
@@ -259,18 +318,29 @@ impl<F: LocalStorageFile> MetaFile<F> {
     /// block is the whole barrier.
     pub async fn update(&self, meta: &Meta) -> std::io::Result<()> {
         self.write_durable(Copy::A, meta).await?;
-        self.write_durable(Copy::B, meta).await
+        self.write_durable(Copy::B, meta).await?;
+        self.settle(meta).await?;
+        Ok(())
     }
 }
 
+/// Open the meta file, for direct I/O where the file system has it: the
+/// copies are read back after each write, and the page cache would answer
+/// for the device ([`MetaFile::settle`]). A device whose direct I/O needs
+/// more than a [`BLOCK`] of alignment gets a buffered file.
 async fn open_file<P: LocalStorageProvider>(
     provider: &P,
     dir: &str,
 ) -> std::io::Result<BlockFile<P::File>> {
-    let file = provider
-        .open(&format!("{dir}/{META_NAME}"), OpenOptions::read_write())
-        .await?;
-    BlockFile::new(file, BLOCK)
+    let path = format!("{dir}/{META_NAME}");
+    let direct = OpenOptions::read_write().direct_io(DirectIo::Optional);
+    if let Ok(file) = BlockFile::new(provider.open(&path, direct).await?, BLOCK) {
+        return Ok(file);
+    }
+    BlockFile::new(
+        provider.open(&path, OpenOptions::read_write()).await?,
+        BLOCK,
+    )
 }
 
 /// Remove a meta file a crashed `create` left under its temporary name.

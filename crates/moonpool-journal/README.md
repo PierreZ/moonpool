@@ -55,7 +55,7 @@ kv.commit(batch).await?;
 |---|---|
 | `Journal<P, K = u64>` | `create`, `open` (recover), `commit`, `read`, `replay`, `keys`, over any `LocalStorageProvider`; `Send` when `P` is. `K` is `u64` (positions) or `Vec<u8>` (byte keys up to `MAX_KEY`, 4 KiB) |
 | `Key` | The sealed trait of the two key types: bytes on disk, compared as bytes |
-| `Journal::peek_meta` | Read a closed journal's metainfo without recovery, repair or sync (`u64` keys) |
+| `Journal::peek_meta` | Read a closed journal's metainfo without recovery, repair or sync (`u64` keys). Only an open makes the value safe to act on |
 | `Batch` | What one commit makes durable, whole or not at all: `put`, `clear`, `truncate_prefix`, `set_meta` |
 | `JournalConfig` | The size at which a data file rolls (`max_file_size`, bitcask's knob); the step by which the active files grow ahead with zeros (`grow_step`); the longest key (`max_key_len`); direct I/O; the shard the journal is one copy of (`shard`): each put is then declared to the simulator with `record!`, its key's record id the identifier (the position, or a 64-bit hash of a byte key), so damage costs one key, not the whole copy |
 | `Id` / `JournalId` | The caller's 24-byte identity per entry; the journal's own identity |
@@ -79,7 +79,10 @@ kv.commit(batch).await?;
   from the front the file pairs that hold nothing live.
 - **Metainfo.** The caller's node-unique state (a promise, a vote) is up to
   4 KiB, in two copies in its own file. A crash can leave a batch durable
-  without its metainfo, never the metainfo without its batch.
+  without its metainfo, never the metainfo without its batch. A commit
+  reads both copies back before it answers, and writes a wrong one again, so
+  that one misdirected write cannot leave the old value behind. The read
+  comes from the device where the file system has direct I/O.
 - **Two faults are evidence, not a crash.** A hint record and its entry both
   damaged in a batch that something else proves durable (an intact hint of
   the batch, a damaged hint that was written, a later batch, the next pair's
