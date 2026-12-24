@@ -1769,16 +1769,18 @@ impl StorageState {
             .collect()
     }
 
-    /// After a crash of `owner`: mark damaged every sector of the file that
-    /// held something durable before the crash
-    /// ([`SectorResolution::held`](crate::storage::faults::SectorResolution::held))
-    /// and that the crash did not keep new, when the machine holds a copy
-    /// of some shard. The copy stays damaged until the store rewrites,
-    /// truncates or deletes those bytes. A mark on a whole sector ends with
-    /// any write there, so the bytes that the crash rolled back
-    /// ([`FileCrashReport::rolled_back`](crate::storage::faults::FileCrashReport::rolled_back))
-    /// also get a mark of their own: a write of the record beside them does
-    /// not repair them.
+    /// After a crash of `owner`: mark damaged what the crash rolled back in
+    /// the sectors of the file that held something durable
+    /// ([`SectorResolution::held`](crate::storage::faults::SectorResolution::held)),
+    /// when the machine holds a copy of some shard. The copy stays damaged
+    /// until the store rewrites, truncates or deletes those bytes. The marks
+    /// are on the bytes that changed
+    /// ([`FileCrashReport::rolled_back`](crate::storage::faults::FileCrashReport::rolled_back)):
+    /// a write of the record beside them does not repair them, and that
+    /// record is not damaged. A sector where these bytes do not tell the loss
+    /// ([`FileCrashReport::rolled_back_whole`](crate::storage::faults::FileCrashReport::rolled_back_whole))
+    /// gets a mark on the whole of it. The other outcomes of a crash mark
+    /// their own bytes on the image.
     pub(crate) fn mark_torn_copies(
         &mut self,
         owner: IpAddr,
@@ -1788,26 +1790,14 @@ impl StorageState {
         if self.machine_shards(owner).is_empty() {
             return;
         }
-        // A sector that held nothing durable (past the durable end, or
-        // durable zeros with no key) loses only a write that was never
-        // durable: what the crash leaves there is a torn write, not damage.
-        let torn: Vec<u64> = report
-            .resolutions
-            .iter()
-            .filter(|resolution| {
-                resolution.outcome != crate::storage::faults::CrashOutcome::KeptNew
-                    && resolution.held
-            })
-            .map(|resolution| resolution.sector)
-            .collect();
-        if torn.is_empty() {
+        if report.rolled_back.is_empty() && report.rolled_back_whole.is_empty() {
             return;
         }
         let Some(file) = self.files.get_mut(&file_id) else {
             return;
         };
-        for sector in torn {
-            file.image.mark_damaged(sector..sector + 1);
+        for sector in &report.rolled_back_whole {
+            file.image.mark_damaged(*sector..*sector + 1);
         }
         for bytes in &report.rolled_back {
             file.image.mark_damaged_bytes(bytes.clone());
@@ -3371,7 +3361,10 @@ mod tests {
     /// Two records share a sector. A crash, or a writeback that fails, gives
     /// one of them its old bytes back, and the code then writes the other
     /// again: that repairs no byte of the first, which stays damaged until the
-    /// code writes it again. (Seed 15121764477364851725 of `sim-shards`.)
+    /// code writes it again. (Seed 15121764477364851725 of `sim-shards`.) The
+    /// other record never lost a byte, so nothing marks it, not even before
+    /// that write: a store that repairs nothing never writes it for that.
+    /// (Seed 136196905261404835 of `sim-shards`.)
     #[test]
     fn a_write_beside_a_rolled_back_record_does_not_repair_it() {
         for crash in [true, false] {
@@ -3403,9 +3396,10 @@ mod tests {
             }
             sim.set_storage_config(quiet);
             let two = BTreeSet::from([2]);
-            assert!(
-                records_damaged_on_a(&sim).is_superset(&two),
-                "crash {crash}: lost"
+            assert_eq!(
+                records_damaged_on_a(&sim),
+                two,
+                "crash {crash}: only the record that lost its bytes"
             );
             write_beside(&mut sim, A, 1, (4, false));
             assert_eq!(
@@ -3418,6 +3412,137 @@ mod tests {
                 records_damaged_on_a(&sim),
                 BTreeSet::new(),
                 "crash {crash}: whole"
+            );
+        }
+    }
+
+    /// The records of `d/two` on A with a byte that is not `value`.
+    fn records_read_wrong_on_a(sim: &SimWorld, value: u8) -> BTreeSet<u64> {
+        let world = sim.inner.read();
+        let state = &world.storage.state;
+        let image = &state.files[&state.path_to_file[&(ip(A), "d/two".to_string())]].image;
+        let mut bytes = [0; 400];
+        image.read(0, &mut bytes).expect("read");
+        (0..400)
+            .filter(|at| bytes[*at] != value)
+            .map(|at| at as u64 / 200 + 1)
+            .collect()
+    }
+
+    /// Two records share a sector. A latent fault makes one byte of it read
+    /// wrong, so it damages the record that holds this byte and not the other
+    /// one. (Seed 3305625495427139026 of `sim-shards`.) The wrong byte stays
+    /// where it is when rot or a new length changes the sector around it: the
+    /// engine judged no fault on the other record. A write to the sector ends
+    /// the fault.
+    #[test]
+    fn a_latent_fault_damages_the_one_record_that_reads_wrong() {
+        let mut struck = BTreeSet::new();
+        for value in 1..20 {
+            for change in ["none", "rot", "grow", "shrink"] {
+                let (mut sim, book) = world();
+                declare_on_all(&book, "s", Keep::Majority, None);
+                for id in [1, 2] {
+                    write_beside(&mut sim, A, id, (value, true));
+                }
+                let provider = sim.storage_provider(ip(A));
+                let resize = move |sim: &mut SimWorld, size: u64| {
+                    let provider = provider.clone();
+                    owned(sim, A, async move {
+                        let options = OpenOptions::read_write();
+                        let file = provider.open("d/two", options).await.expect("open");
+                        file.set_len(size).await.expect("set_len");
+                    });
+                };
+                resize(&mut sim, 500);
+                {
+                    let mut world = sim.inner.write();
+                    let name = (ip(A), "d/two".to_string());
+                    let file_id = world.storage.state.path_to_file[&name];
+                    world.storage.plant_latent(file_id, 0);
+                }
+                let wrong = records_read_wrong_on_a(&sim, value);
+                match (change, wrong.first()) {
+                    ("rot", Some(id)) => {
+                        let mut world = sim.inner.write();
+                        let state = &mut world.storage.state;
+                        let file_id = state.path_to_file[&(ip(A), "d/two".to_string())];
+                        let image = &mut state.files.get_mut(&file_id).expect("file").image;
+                        let at = (id - 1) * 200;
+                        assert!(image.corrupt_bytes(at..at + 1), "rot lands");
+                    }
+                    ("grow", _) => resize(&mut sim, 1024),
+                    ("shrink", _) => resize(&mut sim, 450),
+                    _ => {}
+                }
+                assert_eq!(
+                    records_read_wrong_on_a(&sim, value),
+                    wrong,
+                    "{change}: the wrong byte stays, value {value}"
+                );
+                assert_eq!(records_damaged_on_a(&sim), wrong, "{change}: value {value}");
+                struck.extend(wrong);
+                for id in [1, 2] {
+                    write_beside(&mut sim, A, id, (value, true));
+                }
+                assert_eq!(records_damaged_on_a(&sim), BTreeSet::new(), "whole");
+            }
+        }
+        assert_eq!(struck, BTreeSet::from([1, 2]), "both records get a turn");
+    }
+
+    /// A record is durable, and the rest of its sector holds zeros. The
+    /// writeback of a second record on these zeros fails, and a later sync
+    /// reports success. When the bytes are gone (the cache dropped them, or a
+    /// crash did), the engine still counts the loss: with no key left on the
+    /// zeros, it is on the whole sector, until a write there.
+    #[test]
+    fn a_failed_write_over_zeros_beside_a_record_is_a_loss() {
+        for revert in [true, false] {
+            let (mut sim, book) = world();
+            let quiet = StorageConfiguration {
+                clean_crash_probability: 0.0,
+                correlated_rollback_probability: 1.0,
+                length_survives_crash_probability: 1.0,
+                ..StorageConfiguration::fast_local()
+            };
+            sim.set_storage_config(quiet.clone());
+            declare_on_all(&book, "s", Keep::Majority, None);
+            for machine in [A, B, C] {
+                write_beside(&mut sim, machine, 1, (1, true));
+                let provider = sim.storage_provider(ip(machine));
+                owned(&mut sim, machine, async move {
+                    let options = OpenOptions::read_write();
+                    let file = provider.open("d/two", options).await.expect("open");
+                    file.set_len(512).await.expect("set_len");
+                    file.sync_all().await.expect("sync");
+                });
+            }
+            sim.refresh_shard_copies(None);
+            sim.set_storage_config(StorageConfiguration {
+                writeback_error_probability: 1.0,
+                writeback_error_revert_probability: f64::from(u8::from(revert)),
+                ..quiet.clone()
+            });
+            write_beside(&mut sim, A, 2, (2, false));
+            sim.set_storage_config(quiet);
+            if !revert {
+                crash_judged(&mut sim);
+            }
+            assert_eq!(
+                records_read_wrong_on_a(&sim, 1),
+                BTreeSet::from([2]),
+                "revert {revert}: the write is gone"
+            );
+            assert!(
+                !records_damaged_on_a(&sim).is_empty(),
+                "revert {revert}: the loss counts"
+            );
+            write_beside(&mut sim, A, 2, (3, false));
+            assert_eq!(
+                records_damaged_on_a(&sim),
+                BTreeSet::new(),
+                "revert {revert}: whole"
             );
         }
     }
@@ -5090,6 +5215,51 @@ mod tests {
         sim.refresh_shard_copies(None);
         assert_eq!(book.lost("s"), BTreeSet::new());
         (sim, book)
+    }
+
+    /// The code appends to a manifest, and the writeback fails and drops what
+    /// the cache can read again from the disk. An append has no old bytes, so
+    /// the cache keeps it, and it counts as lost until a crash settles it.
+    /// Sectors that the crash keeps read right, and the code never writes them
+    /// again: they are no damage. (`parosd-sim`, seed top 6409403287988265196.)
+    #[test]
+    fn an_append_that_a_crash_keeps_after_a_failed_writeback_is_no_damage() {
+        let (mut sim, book) = manifests_beside_stores();
+        let quiet = StorageConfiguration {
+            clean_crash_probability: 0.0,
+            correlated_rollback_probability: 0.0,
+            length_survives_crash_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        };
+        sim.set_storage_config(StorageConfiguration {
+            writeback_error_probability: 1.0,
+            writeback_error_revert_probability: 1.0,
+            ..quiet.clone()
+        });
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let options = OpenOptions::read_write();
+            let file = provider.open("e/manifest", options).await.expect("open");
+            let end = file.size().await.expect("size");
+            file.write_at(end, &[9; 8 * 512]).await.expect("write");
+        });
+        sim.refresh_shard_copies(None);
+        let a = BTreeSet::from([ip(A)]);
+        assert_eq!(book.lost("s"), a, "the append is only in the cache");
+        sim.set_storage_config(quiet);
+        crash_judged(&mut sim);
+        let world = sim.inner.read();
+        let state = &world.storage.state;
+        let file_id = state.path_to_file[&(ip(A), "e/manifest".to_string())];
+        let image = &state.files[&file_id].image;
+        let kept = image
+            .visible_bytes()
+            .chunks(512)
+            .filter(|sector| *sector == [9; 512]);
+        assert!(kept.count() > 0, "the crash kept a part of the append");
+        assert!(!image.has_damage(), "and it reads right");
+        drop(world);
+        assert_eq!(book.lost("s"), BTreeSet::new());
     }
 
     /// The code gives up a store and starts a new one in its directory, with

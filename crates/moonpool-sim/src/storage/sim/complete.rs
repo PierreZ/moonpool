@@ -997,17 +997,30 @@ impl StorageEngine {
         } else {
             Vec::new()
         };
+        let whole: BTreeSet<u64> = if revert {
+            let dirty = file.image.dirty_sectors().into_iter();
+            dirty
+                .filter(|sector| file.image.loses_the_whole(*sector, true))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         let sectors = file.image.fail_writeback(revert, &weigh);
         if revert {
             // The bytes are gone from the cache: the disk shows the copy
-            // damaged until the store writes them again.
+            // damaged until the store writes them again. A sector that is
+            // still dirty was not reverted: it holds the new bytes, stranded,
+            // and counts as lost for as long as it is (`disk_now`). A mark
+            // would outlive a crash that keeps these bytes, and no store
+            // writes again what it reads right.
             for sector in &sectors {
-                file.image.mark_damaged(*sector..*sector + 1);
+                if whole.contains(sector) && !file.image.is_dirty(*sector) {
+                    file.image.mark_damaged(*sector..*sector + 1);
+                }
             }
             // A write beside the bytes that the cache dropped ends the mark of
-            // the sector and does not bring them back. A sector that is still
-            // dirty was not reverted, and one that lost nothing has no such
-            // bytes.
+            // the sector and does not bring them back. One that lost nothing
+            // has no such bytes.
             for (sector, bytes) in rolled_back {
                 if !file.image.is_dirty(sector) {
                     for bytes in bytes {
