@@ -2003,7 +2003,9 @@ fn an_open_declares_the_entries_it_keeps_beside_the_hints_it_writes_back() {
             panic!("the last batch is said once: {again:?}");
         };
         for part in &batch {
-            let kept = part.path.ends_with(".data");
+            let kept = std::path::Path::new(&part.path)
+                .extension()
+                .is_some_and(|kind| kind == "data");
             let part = moonpool_buggify::record::Location {
                 kept,
                 ..part.clone()
