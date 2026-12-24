@@ -503,14 +503,29 @@ macro_rules! shard {
 /// `AsRef<Path>` and `bytes` a `Range<u64>`. Say it just before the writes
 /// of those bytes: each location takes its key when the write that covers
 /// it lands. Outside a simulation the arguments are not evaluated.
+///
+/// A record that also holds other records of the shard says which, with
+/// `stands` ([`Stands`](crate::record::Stands)): a snapshot of slots 0 to 42
+/// that the code then deletes is
+/// `record!(shard, id, locations, stands = Stands::For(0..43))`. Damage in
+/// it costs the machine's copy of each of them.
 #[macro_export]
 macro_rules! record {
     ($shard:expr, $id:expr, $locations:expr $(,)?) => {
+        $crate::record!(
+            $shard,
+            $id,
+            $locations,
+            stands = $crate::record::Stands::Itself
+        )
+    };
+    ($shard:expr, $id:expr, $locations:expr, stands = $stands:expr $(,)?) => {
         if $crate::record::is_active() {
             $crate::record::declare_at($crate::record::Record {
                 shard: ::std::string::ToString::to_string(&$shard),
                 id: $id,
                 locations: $crate::record::locations($locations),
+                stands: $stands,
                 site: concat!(file!(), ":", line!()),
             });
         }

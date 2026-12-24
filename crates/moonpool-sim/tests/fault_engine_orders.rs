@@ -861,6 +861,7 @@ impl World {
             records: Records {
                 damaged: one(copy.record_damaged && !copy.damaged),
                 dirty: one(copy.record_dirty),
+                ..Records::default()
             },
             ..CopyRead::default()
         };
@@ -876,6 +877,7 @@ impl World {
         let records = Records {
             damaged: one(copy.record_damaged),
             dirty: one(copy.record_dirty),
+            ..Records::default()
         };
         self.engine.set_records(ip(m), NAMES[S], records);
     }

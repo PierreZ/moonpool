@@ -3,7 +3,7 @@
 //! A small world: three machines, two shards (one with two stores on each
 //! machine), three identifiers. A random
 //! program declares records with `record!` and writes them (sometimes only
-//! some locations land), rewrites sectors with no key, and damages sectors
+//! some locations land; some records hold others too), rewrites sectors with no key, and damages sectors
 //! out of band. After each step, every candidate fault (one damaged sector,
 //! or one file taken away) on every machine is judged twice: by the
 //! simulator ([`StorageState::fault_allowed`]) and by a plain model of the
@@ -18,7 +18,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::IpAddr;
+use std::ops::Range;
 
+use moonpool_buggify::record::Stands;
 use moonpool_buggify::shard::Keep;
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 
@@ -75,6 +77,10 @@ struct Decl {
     id: u64,
     /// `(path, sector)` of each location.
     locations: Vec<(&'static str, u64)>,
+    /// The machine that declared it.
+    m: usize,
+    /// The other records that it holds too.
+    stands: Range<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -229,9 +235,11 @@ fn view(
             }
         }
     }
-    for ((shard, _, id), (_, hurt)) in copies {
+    for ((shard, _, id), (number, hurt)) in copies {
         if hurt {
             out.damaged.insert((shard, id));
+            let held = decls[number].stands.clone();
+            out.damaged.extend(held.map(|id| (shard, id)));
         }
     }
     out
@@ -349,7 +357,7 @@ fn world(seed: u64) -> SimWorld {
 }
 
 /// What one owned task of a machine declares before its writes.
-type Declared = Option<(&'static str, u64, Vec<(&'static str, std::ops::Range<u64>)>)>;
+type Declared = Option<(&'static str, u64, Vec<(&'static str, Range<u64>)>, Stands)>;
 
 /// On machine `m`, in a task the machine owns: declare `record` (if any),
 /// then write each of `writes` (a path and a sector) with its own write,
@@ -388,8 +396,8 @@ async fn writer(
 ) {
     {
         {
-            if let Some((shard, id, locations)) = record {
-                moonpool_buggify::record!(shard, id, locations);
+            if let Some((shard, id, locations, stands)) = record {
+                moonpool_buggify::record!(shard, id, locations, stands = stands);
             }
             for (path, sector) in writes {
                 let file = provider
@@ -434,6 +442,33 @@ fn model_write(disk: &mut Disk, decls: &[Decl], path: &'static str, sector: u64)
     }
 }
 
+/// The records that a new declaration of the record `id` of `shard` holds
+/// too, in the store of the file `home` on machine `m`: those it names, or
+/// those of the last copy there that waits for no write and has a key on the
+/// disk. No declaration of the test keeps a location (`Location::kept`).
+fn model_stands(
+    disk: &Disk,
+    decls: &[Decl],
+    (m, shard, home, id): (usize, &str, &str, u64),
+    stands: &Stands,
+) -> Range<u64> {
+    match stands {
+        Stands::Itself => 0..0,
+        Stands::For(ids) => ids.clone(),
+        Stands::AsBefore => decls
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(number, _)| !disk.pending.iter().any(|(n, _)| n == number))
+            .filter(|(number, _)| disk.keys.values().any(|(n, _)| n == number))
+            .find(|(_, decl)| {
+                (decl.m, decl.shard, decl.id) == (m, shard, id)
+                    && dir(decl.locations[0].0) == dir(home)
+            })
+            .map_or(0..0, |(_, decl)| decl.stands.clone()),
+    }
+}
+
 /// The model's side of a declaration: each location that an earlier
 /// declaration of the same record, in the same store, keys takes the new
 /// key, lands, and the earlier location is retired.
@@ -462,7 +497,7 @@ fn step(sim: &mut SimWorld, rng: &mut Rng, decls: &mut Vec<Decl>, disks: &mut [D
     let m = usize::try_from(rng.below(MACHINES as u64)).expect("small");
     match rng.below(10) {
         0..=5 => {
-            let (shard, home) = if m < 2 && rng.chance(40) {
+            let (shard, mut home) = if m < 2 && rng.chance(40) {
                 ("t", "b/y")
             } else if rng.chance(30) {
                 ("s", "c/w")
@@ -481,6 +516,7 @@ fn step(sim: &mut SimWorld, rng: &mut Rng, decls: &mut Vec<Decl>, disks: &mut [D
                 shard = again.shard;
                 id = again.id;
                 locations.clone_from(&again.locations);
+                home = locations[0].0;
             } else if rng.chance(50) {
                 let other = if rng.chance(50) && home == "a/x" {
                     "a/z"
@@ -492,13 +528,26 @@ fn step(sim: &mut SimWorld, rng: &mut Rng, decls: &mut Vec<Decl>, disks: &mut [D
                     locations.push(second);
                 }
             }
+            // Sometimes the record holds others too, and sometimes it is
+            // written again as it was.
+            let stands = match rng.below(10) {
+                0..=3 => {
+                    let (one, other) = (rng.below(IDS + 1), rng.below(IDS + 1));
+                    Stands::For(one.min(other)..one.max(other))
+                }
+                4 | 5 => Stands::AsBefore,
+                _ => Stands::Itself,
+            };
             let number = decls.len();
+            let held = model_stands(&disks[m], decls, (m, shard, home, id), &stands);
             decls.push(Decl {
                 shard,
                 id,
                 locations: locations.clone(),
+                m,
+                stands: held,
             });
-            let declared: Vec<(&'static str, std::ops::Range<u64>)> = locations
+            let declared: Vec<(&'static str, Range<u64>)> = locations
                 .iter()
                 .map(|(path, sector)| (*path, sector * SECTOR..(sector + 1) * SECTOR))
                 .collect();
@@ -514,7 +563,7 @@ fn step(sim: &mut SimWorld, rng: &mut Rng, decls: &mut Vec<Decl>, disks: &mut [D
             for (path, sector) in &landed {
                 model_write(&mut disks[m], decls, path, *sector);
             }
-            write(sim, m, Some((shard, id, declared)), landed);
+            write(sim, m, Some((shard, id, declared, stands)), landed);
         }
         6 | 7 => {
             let path = FILES[usize::try_from(rng.below(4)).expect("small")];

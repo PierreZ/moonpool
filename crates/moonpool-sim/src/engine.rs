@@ -72,10 +72,10 @@
 //! that nobody explains when the copies it keeps, plus the copies its code
 //! lost, are fewer than its rule needs ([`Engine::unexplained_breaches`]).
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
+use std::ops::Range;
 
 pub use moonpool_buggify::shard::Keep;
 
@@ -299,6 +299,117 @@ pub struct Records {
     pub damaged: BTreeSet<u64>,
     /// The records that hold writes not synced: a crash may tear them.
     pub dirty: BTreeSet<u64>,
+    /// The records that a [`damaged`](Self::damaged) one holds too.
+    pub damaged_spans: BTreeSet<Span>,
+    /// The records that a [`dirty`](Self::dirty) one holds too.
+    pub dirty_spans: BTreeSet<Span>,
+}
+
+/// The records that one record holds beside itself
+/// ([`moonpool_buggify::record::Stands`]): a copy that lost the record `by`
+/// lost each of them. A copy can lose too many of them to list, so the
+/// engine judges a span on the records where the losses change
+/// (`Shard::turns`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Span {
+    by: u64,
+    from: u64,
+    to: u64,
+}
+
+impl Span {
+    /// The record `by` holds each of `ids` too.
+    #[must_use]
+    pub fn new(by: u64, ids: std::ops::Range<u64>) -> Self {
+        Self {
+            by,
+            from: ids.start,
+            to: ids.end,
+        }
+    }
+
+    /// Its first record and the one after its last.
+    pub(crate) fn turns(&self) -> [u64; 2] {
+        [self.from, self.to]
+    }
+
+    /// Whether `id` is one of the records.
+    pub(crate) fn holds(&self, id: u64) -> bool {
+        (self.from..self.to).contains(&id)
+    }
+}
+
+/// A part of a copy that is lost, for who lost it ([`Shard::settle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Loss {
+    /// The whole copy. A part with no entry of its own is lost with it.
+    Whole,
+    /// The records from the first up to the second, which a lost record
+    /// holds. These ranges of one copy never meet.
+    Held(u64, u64),
+    /// One record that is lost itself.
+    Record(u64),
+}
+
+/// What a copy lost just now, for the question who took it
+/// ([`Shard::settle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    /// The whole copy.
+    Whole,
+    /// A record that is lost itself.
+    Record(u64),
+    /// What the damaged record holds.
+    HeldBy(u64),
+    /// What only a write that a crash tears holds.
+    Torn,
+}
+
+impl Taken {
+    /// Whether it is lost by one of the `damaged` records.
+    fn by_damage(self, damaged: &BTreeSet<u64>) -> bool {
+        match self {
+            Self::Whole | Self::Torn => false,
+            Self::Record(id) | Self::HeldBy(id) => damaged.contains(&id),
+        }
+    }
+}
+
+impl Loss {
+    /// Whether it is a range of held records with `id` in it.
+    fn holds(self, id: u64) -> bool {
+        matches!(self, Self::Held(from, to) if (from..to).contains(&id))
+    }
+
+    /// Its first record and the one after its last (`None`: the whole copy).
+    fn turns(self) -> [Option<u64>; 2] {
+        match self {
+            Self::Whole => [None; 2],
+            Self::Held(from, to) => [Some(from), Some(to)],
+            Self::Record(id) => [Some(id), id.checked_add(1)],
+        }
+    }
+}
+
+/// The parts of `ids` that no range of `parts` holds.
+fn besides(ids: Range<u64>, parts: &BTreeMap<Loss, Cause>) -> Vec<Loss> {
+    let mut left = Vec::new();
+    let mut from = ids.start;
+    for loss in parts.keys() {
+        if let Loss::Held(start, end) = *loss
+            && end > from
+            && start < ids.end
+        {
+            if start > from {
+                left.push(Loss::Held(from, start));
+            }
+            from = end;
+        }
+    }
+    if from < ids.end {
+        left.push(Loss::Held(from, ids.end));
+    }
+    left
 }
 
 /// What one read of a disk shows for the machine's copy of a shard
@@ -322,7 +433,18 @@ pub struct CopyRead {
 
 impl Records {
     fn is_empty(&self) -> bool {
-        self.damaged.is_empty() && self.dirty.is_empty()
+        *self == Self::default()
+    }
+
+    /// Every span, of a damaged record or of a write not synced.
+    fn spans(&self) -> impl Iterator<Item = &Span> {
+        self.damaged_spans.iter().chain(&self.dirty_spans)
+    }
+
+    /// The spans of the records that are lost, on a machine that is `live`.
+    fn lost_spans(&self, live: Live) -> impl Iterator<Item = &Span> {
+        let torn = (live == Live::Crashing).then_some(&self.dirty_spans);
+        self.damaged_spans.iter().chain(torn.into_iter().flatten())
     }
 }
 
@@ -420,10 +542,8 @@ struct Shard {
     /// runs ([`Engine::set_repairs`]). When it does not, any damage loses
     /// the copy for good: a damaged copy is ruined.
     repairs: bool,
-    /// Who lost each copy that is lost now (`None`), and each record that a
-    /// copy lost on its own (`Some`). A record with no entry of its own is
-    /// lost with its whole copy, by the same cause.
-    causes: BTreeMap<(IpAddr, Option<u64>), Cause>,
+    /// Who lost each part of a copy that is lost now.
+    causes: BTreeMap<(IpAddr, Loss), Cause>,
     /// The copies whose disk may show damage that was judged already, with
     /// who caused it ([`Engine::expect_damage`]).
     expected: BTreeMap<IpAddr, Cause>,
@@ -473,12 +593,20 @@ impl Shard {
         lost(live, copy) || id.is_some_and(|id| record_lost(live, self.records.get(&ip), id))
     }
 
-    /// Who lost `ip`'s copy of the record `id` (`None`: the whole copy);
-    /// `None` when it is not lost.
+    /// Who lost `ip`'s copy of the record `id` (`None`: the whole copy): the
+    /// first loss that took it.
     fn cause_of(&self, ip: IpAddr, id: Option<u64>) -> Option<Cause> {
-        self.causes
-            .get(&(ip, id))
-            .or_else(|| self.causes.get(&(ip, None)))
+        let record = id.and_then(|id| {
+            let mut parts = self
+                .causes
+                .range((ip, Loss::Whole)..)
+                .take_while(|((at, _), _)| *at == ip);
+            let held = parts.find(|((_, loss), _)| loss.holds(id));
+            held.map(|(_, cause)| cause)
+                .or_else(|| self.causes.get(&(ip, Loss::Record(id))))
+        });
+        record
+            .or_else(|| self.causes.get(&(ip, Loss::Whole)))
             .copied()
     }
 
@@ -486,61 +614,148 @@ impl Shard {
     /// `cause` for each loss that is new, and forget each that is back. A
     /// loss that goes on keeps its cause, also when a second fault piles on
     /// it and the first one heals. Answers the new losses of the code.
-    fn settle(
-        &mut self,
-        ip: IpAddr,
-        live: Live,
-        cause: impl Fn(Option<u64>) -> Cause,
-    ) -> Vec<Option<u64>> {
+    fn settle(&mut self, ip: IpAddr, live: Live, cause: impl Fn(Taken) -> Cause) -> Vec<Loss> {
+        let old: Vec<(Loss, Cause)> = (self.causes.iter())
+            .filter(|((at, _), _)| *at == ip)
+            .map(|((_, loss), cause)| (*loss, *cause))
+            .collect();
+        self.causes.retain(|(at, _), _| *at != ip);
         if !self.holds(ip) {
-            self.causes.retain(|(at, _), _| *at != ip);
             return Vec::new();
         }
         let whole = lost(live, self.copies.get(&ip).copied().unwrap_or_default());
-        let whole_before = self.causes.get(&(ip, None)).copied();
-        let records: BTreeSet<u64> = self
-            .records
-            .get(&ip)
+        let whole_before = (old.iter())
+            .find(|(loss, _)| *loss == Loss::Whole)
+            .map(|(_, cause)| *cause);
+        let now = self.records.get(&ip);
+        let records: BTreeSet<u64> = now
             .into_iter()
-            .flat_map(|records| records.damaged.iter().chain(&records.dirty).copied())
-            .filter(|id| record_lost(live, self.records.get(&ip), *id))
+            .flat_map(|now| now.damaged.iter().chain(&now.dirty).copied())
+            .filter(|id| record_lost(live, now, *id))
             .collect();
-        self.causes
-            .retain(|(at, id), _| *at != ip || whole || id.is_some_and(|id| records.contains(&id)));
+        let spans: Vec<Span> = now
+            .into_iter()
+            .flat_map(|now| now.lost_spans(live).cloned())
+            .collect();
+
+        // What was lost before and still is keeps its cause.
+        let mut parts: BTreeMap<Loss, Cause> = BTreeMap::new();
+        for (loss, by) in &old {
+            match loss {
+                _ if whole => {
+                    parts.insert(*loss, *by);
+                }
+                Loss::Whole => {}
+                Loss::Record(id) => {
+                    if records.contains(id) {
+                        parts.insert(*loss, *by);
+                    }
+                }
+                Loss::Held(from, to) => {
+                    for span in &spans {
+                        let still = (*from).max(span.from)..(*to).min(span.to);
+                        for part in besides(still, &parts) {
+                            parts.insert(part, *by);
+                        }
+                    }
+                }
+            }
+        }
+        // A record lost alone that a lost record holds now too, and one that a
+        // lost record held and that is damaged itself now: the first loss took
+        // it.
+        let first = |id: u64| {
+            let held = old.iter().find(|(loss, _)| loss.holds(id));
+            held.or_else(|| old.iter().find(|(loss, _)| *loss == Loss::Record(id)))
+                .map(|(_, by)| *by)
+                .or(whole_before)
+        };
+        for (loss, by) in &old {
+            if let Loss::Record(id) = loss
+                && spans.iter().any(|span| span.holds(*id))
+            {
+                for part in besides(*id..*id + 1, &parts) {
+                    parts.insert(part, *by);
+                }
+            }
+        }
+        // The rest is lost now.
         let mut news = Vec::new();
         for id in records {
-            if let Entry::Vacant(entry) = self.causes.entry((ip, Some(id))) {
-                let by = whole_before.unwrap_or_else(|| cause(Some(id)));
-                entry.insert(by);
-                news.push((Some(id), by));
+            parts.entry(Loss::Record(id)).or_insert_with(|| {
+                first(id).unwrap_or_else(|| {
+                    let by = cause(Taken::Record(id));
+                    news.push((Loss::Record(id), by));
+                    by
+                })
+            });
+        }
+        // The damaged records first: a torn write of the same record takes
+        // only what it holds more.
+        for span in &spans {
+            let taken = if now.is_some_and(|now| now.damaged_spans.contains(span)) {
+                Taken::HeldBy(span.by)
+            } else {
+                Taken::Torn
+            };
+            for part in besides(span.from..span.to, &parts) {
+                let by = whole_before.unwrap_or_else(|| {
+                    let by = cause(taken);
+                    news.push((part, by));
+                    by
+                });
+                parts.insert(part, by);
             }
         }
         if whole && whole_before.is_none() {
-            let by = cause(None);
-            self.causes.insert((ip, None), by);
-            news.push((None, by));
+            let by = cause(Taken::Whole);
+            parts.insert(Loss::Whole, by);
+            news.push((Loss::Whole, by));
         }
-        news.retain(|(id, by)| *by == Cause::Code && (id.is_none() || whole_before.is_none()));
-        news.into_iter().map(|(id, _)| id).collect()
+        (self.causes).extend(parts.into_iter().map(|(loss, by)| ((ip, loss), by)));
+        news.retain(|(_, by)| *by == Cause::Code);
+        news.into_iter().map(|(loss, _)| loss).collect()
     }
 
     /// What a cause can be kept for: the whole copy (`None`), each record at
-    /// stake, and each record whose cause is kept past its repair, on a copy
-    /// that is still lost.
+    /// stake, and each record where a cause begins or ends: a copy that is
+    /// lost whole keeps the causes of its records, and shows no record.
     fn noted(&self) -> BTreeSet<Option<u64>> {
         std::iter::once(None)
             .chain(self.at_stake().into_iter().map(Some))
-            .chain(self.causes.keys().map(|(_, id)| *id))
+            .chain(self.causes.keys().flat_map(|(_, loss)| loss.turns()))
             .collect()
     }
 
     /// The records some copy shows lost on their own: each is judged apart
-    /// from the whole copies.
+    /// from the whole copies. Of a span, each record where the losses can
+    /// change ([`turns`](Self::turns)): the first one alone is not enough,
+    /// because a copy that has lost that one can still hold the others.
     fn at_stake(&self) -> BTreeSet<u64> {
-        self.records
-            .values()
+        let spans: Vec<&Span> = self.records.values().flat_map(Records::spans).collect();
+        let mut ids: BTreeSet<u64> = (self.records.values())
             .flat_map(|records| records.damaged.iter().chain(&records.dirty).copied())
-            .collect()
+            .collect();
+        if !spans.is_empty() {
+            let mut turns = self.turns();
+            turns.retain(|id| spans.iter().any(|span| span.holds(*id)));
+            ids.append(&mut turns);
+        }
+        ids
+    }
+
+    /// The records where the copies that lost one can be others than those
+    /// that lost the record before it: between two of these, every record is
+    /// lost by the same copies.
+    fn turns(&self) -> BTreeSet<u64> {
+        let mut turns = BTreeSet::new();
+        for records in self.records.values() {
+            for id in records.damaged.iter().chain(&records.dirty) {
+                turns.extend([Some(*id), id.checked_add(1)].into_iter().flatten());
+            }
+            turns.extend(records.spans().flat_map(|span| [span.from, span.to]));
+        }
+        turns
     }
 }
 
@@ -783,7 +998,9 @@ impl Engine {
     /// once every set of the shard `name` that lists the copy is within its
     /// rule again, the loss is judged like any other and hides no later one.
     /// A copy whose crash is paid for does not count here: its room is
-    /// taken, and a rule that rests on it breaks as that crash lands.
+    /// taken, and a rule that rests on it breaks as that crash lands. A range
+    /// of held records is judged record by record: one in breach hides no
+    /// loss of another.
     fn forgive(&mut self, name: &str) {
         let Some(shard) = self.shards.get(name) else {
             return;
@@ -801,20 +1018,38 @@ impl Engine {
                     self.kept_of(shard, &firm, id) < shard.keep.needs(set.len())
                 })
         };
-        let over: Vec<(IpAddr, Option<u64>)> = shard
-            .causes
-            .iter()
-            .filter(|(_, cause)| **cause == Cause::Code)
-            .map(|(at, _)| *at)
-            .filter(|(ip, id)| match id {
-                Some(_) => !short(*ip, *id),
-                None => !ids.iter().any(|id| short(*ip, *id)),
-            })
-            .collect();
-        if let Some(shard) = self.shards.get_mut(name) {
-            for at in over {
-                shard.causes.insert(at, Cause::Judged);
+        let turns = shard.turns();
+        let cause = |short| if short { Cause::Code } else { Cause::Judged };
+        let mut judged: BTreeMap<(IpAddr, Loss), Cause> = BTreeMap::new();
+        for ((ip, loss), by) in &shard.causes {
+            let (ip, by) = (*ip, *by);
+            match *loss {
+                _ if by != Cause::Code => {
+                    judged.insert((ip, *loss), by);
+                }
+                Loss::Whole => {
+                    let short = ids.iter().any(|id| short(ip, *id));
+                    judged.insert((ip, *loss), cause(short));
+                }
+                Loss::Record(id) => {
+                    judged.insert((ip, *loss), cause(short(ip, Some(id))));
+                }
+                Loss::Held(from, to) => {
+                    // The neighbours with one answer stay one range.
+                    let (mut start, mut now) = (from, short(ip, Some(from)));
+                    for id in turns.range(from..to).copied() {
+                        let next = short(ip, Some(id));
+                        if next != now {
+                            judged.insert((ip, Loss::Held(start, id)), cause(now));
+                            (start, now) = (id, next);
+                        }
+                    }
+                    judged.insert((ip, Loss::Held(start, to)), cause(now));
+                }
             }
+        }
+        if let Some(shard) = self.shards.get_mut(name) {
+            shard.causes = judged;
         }
     }
 
@@ -845,9 +1080,9 @@ impl Engine {
             .records
             .get(&ip)
             .map_or_else(BTreeSet::new, |records| records.damaged.clone());
-        self.settle_copy(ip, name, |id| {
+        self.settle_copy(ip, name, |taken| {
             let listed = copy.empty || copy.damaged;
-            if listed || id.is_some_and(|id| damaged.contains(&id)) {
+            if listed || taken.by_damage(&damaged) {
                 Cause::Code
             } else {
                 machine
@@ -928,10 +1163,9 @@ impl Engine {
     fn dirty_anywhere(&self, ip: IpAddr) -> bool {
         self.shards.values().any(|shard| {
             shard.copies.get(&ip).is_some_and(|copy| copy.dirty)
-                || shard
-                    .records
-                    .get(&ip)
-                    .is_some_and(|records| !records.dirty.is_empty())
+                || shard.records.get(&ip).is_some_and(|records| {
+                    !(records.dirty.is_empty() && records.dirty_spans.is_empty())
+                })
         })
     }
 
@@ -1581,6 +1815,18 @@ impl Engine {
         None
     }
 
+    /// The records of the shard `name` to judge when a copy loses `span`:
+    /// its first one, and each one in it where the losses of the copies can
+    /// change. They answer for every record of it.
+    #[must_use]
+    pub fn stakes_in(&self, name: &str, span: &Span) -> BTreeSet<u64> {
+        let mut ids = BTreeSet::from([span.from]);
+        if let Some(shard) = self.shards.get(name) {
+            ids.extend(shard.turns().into_iter().filter(|id| span.holds(*id)));
+        }
+        ids
+    }
+
     /// Apply `fault` if the rule allows it.
     ///
     /// # Errors
@@ -1781,8 +2027,9 @@ impl Engine {
             }
             if let Some(records) = shard.records.get_mut(&ip) {
                 records.dirty.clear();
+                records.dirty_spans.clear();
                 if wiped {
-                    records.damaged.clear();
+                    *records = Records::default();
                 }
                 if records.is_empty() {
                     shard.records.remove(&ip);
@@ -1958,10 +2205,15 @@ impl Engine {
             self.version += 1;
         }
         let write = self.write_cause(ip, name);
-        self.settle_copy(ip, name, |id| {
-            if holed.contains(&id) {
+        self.settle_copy(ip, name, |taken| {
+            let hole = match taken {
+                Taken::Whole => holed.contains(&None),
+                Taken::Record(id) | Taken::HeldBy(id) => holed.contains(&Some(id)),
+                Taken::Torn => false,
+            };
+            if hole {
                 Cause::Code
-            } else if id.map_or(damaged, |id| hurt.contains(&id)) {
+            } else if taken.by_damage(&hurt) || (taken == Taken::Whole && damaged) {
                 damage
             } else {
                 write
@@ -2082,7 +2334,7 @@ impl Engine {
     /// The state of `ip`'s copy of the shard `name` changed: keep who lost
     /// it ([`Shard::settle`]). A new loss of the code that every set has
     /// room for is judged as a fault of the engine is: it uses the room.
-    fn settle_copy(&mut self, ip: IpAddr, name: &str, cause: impl Fn(Option<u64>) -> Cause) {
+    fn settle_copy(&mut self, ip: IpAddr, name: &str, cause: impl Fn(Taken) -> Cause) {
         let live = self.live(ip);
         let Some(shard) = self.shards.get_mut(name) else {
             return;
@@ -2092,8 +2344,8 @@ impl Engine {
             self.forgive(name);
             return;
         }
-        for id in &news {
-            shard.causes.insert((ip, *id), Cause::Judged);
+        for loss in &news {
+            shard.causes.insert((ip, *loss), Cause::Judged);
         }
         let fits = self.shards.get(name).is_some_and(|shard| {
             shard
@@ -2102,8 +2354,8 @@ impl Engine {
                 .all(|(_, set)| self.has_room(name, shard, set, ip))
         });
         if !fits && let Some(shard) = self.shards.get_mut(name) {
-            for id in news {
-                shard.causes.insert((ip, id), Cause::Code);
+            for loss in news {
+                shard.causes.insert((ip, loss), Cause::Code);
             }
         }
         self.forgive(name);
@@ -2161,8 +2413,8 @@ impl Engine {
         } else {
             shard.records.insert(ip, records);
         }
-        self.settle_copy(ip, name, |id| {
-            if id.is_some_and(|id| damaged.contains(&id)) {
+        self.settle_copy(ip, name, |taken| {
+            if taken.by_damage(&damaged) {
                 damage
             } else {
                 write
@@ -2182,7 +2434,9 @@ impl Engine {
 /// Whether one record of a copy whose other records are whole is lost.
 fn record_lost(live: Live, records: Option<&Records>, id: u64) -> bool {
     records.is_some_and(|records| {
-        records.damaged.contains(&id) || (live == Live::Crashing && records.dirty.contains(&id))
+        records.damaged.contains(&id)
+            || (live == Live::Crashing && records.dirty.contains(&id))
+            || records.lost_spans(live).any(|span| span.holds(id))
     })
 }
 
@@ -2597,6 +2851,532 @@ mod tests {
         );
     }
 
+    /// Records damaged with what each holds too.
+    fn holding(spans: &[(u64, std::ops::Range<u64>)]) -> Records {
+        Records {
+            damaged: spans.iter().map(|(by, _)| *by).collect(),
+            damaged_spans: spans
+                .iter()
+                .map(|(by, ids)| Span::new(*by, ids.clone()))
+                .collect(),
+            ..Records::default()
+        }
+    }
+
+    /// A shard `s` that keeps two of its three copies.
+    fn two_of_three() -> Engine {
+        let mut e = engine(3);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        e
+    }
+
+    fn ids_of(ids: &[u64]) -> Records {
+        Records {
+            damaged: ids.iter().copied().collect(),
+            ..Records::default()
+        }
+    }
+
+    /// The loss of the records `ids` with the record `by` that holds them:
+    /// each one listed, or as a span. The engine must judge both the same.
+    fn lost_with(by: u64, ids: std::ops::Range<u64>, listed: bool) -> Records {
+        if listed {
+            Records {
+                damaged: ids.chain([by]).collect(),
+                ..Records::default()
+            }
+        } else {
+            holding(&[(by, ids)])
+        }
+    }
+
+    /// Two copies lost the same records with two different holders, and the
+    /// third one has lost the first of these records: it still has the last
+    /// copy of the others.
+    #[test]
+    fn a_copy_that_lost_the_first_held_record_keeps_the_others() {
+        for listed in [true, false] {
+            let mut e = engine(4);
+            let all = [ip(1), ip(2), ip(3), ip(4)];
+            e.declare("s", Some(Keep::AtLeast(1)), all, None)
+                .expect("rule given");
+            e.set_records(ip(2), "s", lost_with(9, 2..5, listed));
+            e.set_records(ip(3), "s", lost_with(10, 2..5, listed));
+            e.apply(&Fault::Reboot(ip(4))).expect("a pause");
+            e.crash_landed(ip(4));
+            e.apply(&Fault::Record(ip(1), "s".to_string(), 2))
+                .expect("copy 4 comes back");
+            assert!(e.check(&Fault::Wipe(ip(1))).is_err(), "listed: {listed}");
+        }
+    }
+
+    /// The records to judge for a new span are all those where the losses of
+    /// the shard can change inside it.
+    #[test]
+    fn a_span_is_judged_past_the_records_its_copy_lost_before() {
+        let mut e = two_of_three();
+        e.set_records(ip(2), "s", holding(&[(9, 2..5)]));
+        let read = CopyRead {
+            records: ids_of(&[2]),
+            holed: [Some(2)].into(),
+            ..CopyRead::default()
+        };
+        e.copy_read(ip(1), "s", read);
+        assert!(e.check(&Fault::Record(ip(1), "s".to_string(), 3)).is_err());
+        let refused = |id| e.check(&Fault::Record(ip(1), "s".to_string(), id)).is_err();
+        assert!(
+            e.stakes_in("s", &Span::new(10, 2..5))
+                .into_iter()
+                .any(refused)
+        );
+        assert!(e.stakes_in("s", &Span::new(10, 2..9)).contains(&5));
+    }
+
+    /// The code lost records 2 to 4, and record 3 is in breach by that. A
+    /// loss of record 4 that nobody judged is not explained by it.
+    #[test]
+    fn a_held_record_in_breach_hides_no_loss_of_another_one() {
+        for listed in [true, false] {
+            let mut e = two_of_three();
+            e.copy_read(ip(2), "s", CopyRead::default());
+            e.apply(&Fault::Record(ip(2), "s".to_string(), 3))
+                .expect("room");
+            let records = lost_with(9, 2..5, listed);
+            let holed = records.damaged.iter().map(|id| Some(*id)).collect();
+            let read = CopyRead {
+                records,
+                holed,
+                ..CopyRead::default()
+            };
+            e.copy_read(ip(1), "s", read);
+            assert_eq!(e.unexplained_breaches(), Vec::new(), "listed: {listed}");
+            let read = CopyRead {
+                records: ids_of(&[3, 4]),
+                ..CopyRead::default()
+            };
+            e.copy_read(ip(2), "s", read);
+            assert!(!e.unexplained_breaches().is_empty(), "listed: {listed}");
+        }
+    }
+
+    /// A copy shows a damaged record and a write of the same record that
+    /// holds more. A crash of the code loses what only the write holds.
+    #[test]
+    fn a_torn_span_has_the_cause_of_its_crash() {
+        for listed in [true, false] {
+            let mut e = two_of_three();
+            e.copy_read(ip(1), "s", CopyRead::default());
+            e.expect_damage(ip(1));
+            let damaged = CopyRead {
+                records: holding(&[(9, 1..3)]),
+                ..CopyRead::default()
+            };
+            e.copy_read(ip(1), "s", damaged);
+            e.expect_nothing();
+            e.apply(&Fault::Record(ip(2), "s".to_string(), 4))
+                .expect("room");
+            e.record(&Fault::Reboot(ip(1)));
+            let mut records = holding(&[(9, 1..3)]);
+            records.dirty = [9].into();
+            if listed {
+                records.dirty.extend([3, 4]);
+            } else {
+                records.dirty_spans = [Span::new(9, 1..5)].into();
+            }
+            let torn = CopyRead {
+                records,
+                ..CopyRead::default()
+            };
+            e.copy_read(ip(1), "s", torn);
+            assert!(!e.below_rule().is_empty(), "record 4 has one copy");
+            assert_eq!(e.unexplained_breaches(), Vec::new(), "listed: {listed}");
+        }
+    }
+
+    /// The code lost the first of the records that two copies lost before, and
+    /// a loss of the whole copy that nobody judged takes the others. The end
+    /// of the first loss shows on no disk then.
+    #[test]
+    fn a_whole_loss_after_a_held_one_is_judged_past_its_end() {
+        for listed in [true, false] {
+            let mut e = engine(3);
+            e.declare("s", Some(Keep::AtLeast(1)), [ip(1), ip(2), ip(3)], None)
+                .expect("rule given");
+            for (at, by) in [(2, 20), (3, 22)] {
+                e.expect_damage(ip(at));
+                let read = CopyRead {
+                    records: lost_with(by, 2..9, listed),
+                    ..CopyRead::default()
+                };
+                e.copy_read(ip(at), "s", read);
+                e.expect_nothing();
+            }
+            e.copy_read(ip(1), "s", CopyRead::default());
+            let records = lost_with(21, 2..5, listed);
+            let holed = records.damaged.iter().map(|id| Some(*id)).collect();
+            let read = CopyRead {
+                records,
+                holed,
+                ..CopyRead::default()
+            };
+            e.copy_read(ip(1), "s", read);
+            assert_eq!(e.unexplained_breaches(), Vec::new(), "listed: {listed}");
+            let read = CopyRead {
+                damaged: true,
+                ..CopyRead::default()
+            };
+            e.copy_read(ip(1), "s", read);
+            assert!(!e.unexplained_breaches().is_empty(), "listed: {listed}");
+        }
+    }
+
+    /// What the disk of one machine shows in [`spans_and_lists_agree`]: the
+    /// damaged records that hold others, the damaged ones that hold only
+    /// themselves, and the writes not synced.
+    #[derive(Debug, Clone, Default)]
+    struct Shown {
+        damaged: BTreeSet<Span>,
+        alone: BTreeSet<u64>,
+        dirty: BTreeSet<Span>,
+        whole: bool,
+    }
+
+    impl Shown {
+        fn records(&self, listed: bool) -> Records {
+            if self.whole {
+                // As the disk does: a copy lost whole shows no record.
+                return Records::default();
+            }
+            let ids = |spans: &BTreeSet<Span>| -> BTreeSet<u64> {
+                let held = spans.iter().filter(|_| listed);
+                let held = held.flat_map(|span| span.from..span.to);
+                spans.iter().map(|span| span.by).chain(held).collect()
+            };
+            let mut records = Records {
+                damaged: ids(&self.damaged),
+                dirty: ids(&self.dirty),
+                ..Records::default()
+            };
+            records.damaged.extend(&self.alone);
+            if !listed {
+                records.damaged_spans = self.damaged.clone();
+                records.dirty_spans = self.dirty.clone();
+            }
+            records
+        }
+    }
+
+    /// The numbers of a random test, from a seed.
+    fn numbers(mut state: u64) -> impl FnMut(u64) -> u64 {
+        move |below| {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (z ^ (z >> 31)) % below
+        }
+    }
+
+    /// Two engines, each with whether it reads the records as a list, and the
+    /// disks that both of them see.
+    struct Twins {
+        engines: [(bool, Engine); 2],
+        disks: Vec<Shown>,
+        machines: u8,
+    }
+
+    impl Twins {
+        fn each(&mut self, mut act: impl FnMut(&mut Engine)) {
+            self.engines.iter_mut().for_each(|(_, e)| act(e));
+        }
+
+        fn both_allow(&self, fault: &Fault) -> bool {
+            self.engines.iter().all(|(_, e)| e.check(fault).is_ok())
+        }
+
+        /// A declaration, with or without a move, or one member that joins or
+        /// leaves.
+        fn change_members(&mut self, at: IpAddr, next: &mut impl FnMut(u64) -> u64) {
+            let machines = self.machines;
+            let mut some = || -> Vec<IpAddr> {
+                let all = (1..=machines).map(ip);
+                all.filter(|_| next(4) > 0).collect()
+            };
+            let (members, moves) = (some(), some());
+            match next(4) {
+                0 => self.each(|e| e.remove_member("s", at)),
+                1 => self.each(|e| e.add_member("s", at)),
+                kind => self.each(|e| {
+                    let moves = (kind == 2).then(|| moves.clone());
+                    e.declare("s", None, members.clone(), moves)
+                        .expect("it has a rule");
+                }),
+            }
+        }
+
+        /// A fault takes the machine `last` down, one that the engines judge or
+        /// one of the code, and the machine comes back.
+        fn crash(&mut self, last: u8, next: &mut impl FnMut(u64) -> u64, seen: (u64, u64)) {
+            let at = ip(last);
+            let fault = match next(3) {
+                0 => Fault::Reboot(at),
+                1 => Fault::Stop(at),
+                _ => Fault::Wipe(at),
+            };
+            if next(2) == 0 {
+                self.each(|e| e.record(&fault));
+            } else if self.both_allow(&fault) {
+                self.each(|e| e.applied(&fault));
+            } else {
+                return;
+            }
+            self.compare(seen);
+            self.each(|e| {
+                e.crash_landed(at);
+                e.restarted(at);
+                e.keyed(at, "s");
+            });
+            let disk = &mut self.disks[usize::from(last) - 1];
+            disk.dirty.clear();
+            if matches!(fault, Fault::Wipe(_)) {
+                *disk = Shown::default();
+            }
+        }
+
+        /// Both engines read the disk of `last`. The code itself lost what
+        /// `holed` names, and somebody `judged` new damage.
+        fn read(&mut self, last: u8, holed: Option<&Span>, judged: bool) {
+            let (at, disk) = (ip(last), &self.disks[usize::from(last) - 1]);
+            for (listed, e) in &mut self.engines {
+                if judged {
+                    e.expect_damage(at);
+                }
+                let holed = holed.iter().filter(|_| !disk.whole).flat_map(|span| {
+                    let held = (span.from..span.to).filter(|_| *listed);
+                    held.chain([span.by]).map(Some)
+                });
+                let read = CopyRead {
+                    damaged: disk.whole,
+                    records: disk.records(*listed),
+                    holed: holed.collect(),
+                    ..CopyRead::default()
+                };
+                e.copy_read(at, "s", read);
+                e.expect_nothing();
+            }
+        }
+
+        /// Both engines give the same answers. Whether the shard is below its
+        /// rule, and whether nobody explains it.
+        fn compare(&self, seen: (u64, u64)) -> (bool, bool) {
+            let [spans, lists] = self.engines.each_ref().map(|(_, e)| {
+                let faults = (1..=self.machines).flat_map(|last| {
+                    let kinds = [Fault::Reboot, Fault::Stop, Fault::Wipe];
+                    let machine = kinds.map(|kind| kind(ip(last)));
+                    let whole = Fault::Damage(ip(last), "s".to_string());
+                    let one = move |id| Fault::Record(ip(last), "s".to_string(), id);
+                    let records = (0..=IDS).map(one);
+                    machine.into_iter().chain([whole]).chain(records)
+                });
+                let allowed: Vec<Fault> = faults.filter(|fault| e.check(fault).is_ok()).collect();
+                let below = !e.below_rule().is_empty();
+                (allowed, below, !e.unexplained_breaches().is_empty())
+            });
+            assert_eq!(spans, lists, "(seed, step): {seen:?}");
+            (spans.1, spans.2)
+        }
+    }
+
+    /// The records of [`spans_and_lists_agree`] that others can hold.
+    const IDS: u64 = 8;
+
+    /// Two engines see the same random run. The one reads what a record holds
+    /// as a span, the other one as a list of records. They must allow the same
+    /// faults, and find the same breaches with the same explanation.
+    #[test]
+    fn spans_and_lists_agree() {
+        let (mut below, mut explained) = (0, 0);
+        for seed in 0..40 {
+            let mut next = numbers(seed);
+            let keep = [Keep::AtLeast(1), Keep::Majority][usize::from(next(2) == 0)];
+            let machines = 3 + u8::try_from(next(2)).expect("small");
+            let mut twins = Twins {
+                engines: [false, true].map(|listed| (listed, engine(machines))),
+                disks: vec![Shown::default(); usize::from(machines)],
+                machines,
+            };
+            twins.each(|e| {
+                e.declare("s", Some(keep), (1..=machines).map(ip), None)
+                    .expect("rule given");
+            });
+            for step in 0..40 {
+                let last = 1 + u8::try_from(next(u64::from(machines))).expect("small");
+                let disk = &mut twins.disks[usize::from(last) - 1];
+                let from = next(IDS - 1);
+                let span = Span::new(20 + next(3), from..from + 1 + next(IDS - from));
+                let (mut holed, mut judged) = (None, false);
+                match next(13) {
+                    what @ 0..=2 => {
+                        judged = what == 0;
+                        holed = (what == 1).then(|| span.clone());
+                        disk.damaged.insert(span);
+                    }
+                    3 => {
+                        disk.dirty.insert(span);
+                    }
+                    4 => {
+                        disk.damaged.pop_first();
+                    }
+                    5 => {
+                        disk.alone.pop_first();
+                        disk.dirty.pop_last();
+                    }
+                    6 => {
+                        // Judged, by nobody, or healed.
+                        judged = next(2) == 0;
+                        disk.whole = !disk.whole;
+                    }
+                    7 | 8 => {
+                        let id = next(IDS);
+                        let fault = Fault::Record(ip(last), "s".to_string(), id);
+                        if twins.both_allow(&fault) {
+                            twins.each(|e| e.applied(&fault));
+                            twins.disks[usize::from(last) - 1].alone.insert(id);
+                        }
+                    }
+                    9 | 10 => twins.change_members(ip(last), &mut next),
+                    _ => twins.crash(last, &mut next, (seed, step)),
+                }
+                twins.read(last, holed.as_ref(), judged);
+                let breach = twins.compare((seed, step));
+                below += u32::from(breach.0);
+                explained += u32::from(breach.0 && !breach.1);
+            }
+        }
+        // The runs are worth it: many breaches, and some that the code made.
+        assert!(below > 100 && explained > 20, "{below}, {explained}");
+    }
+
+    #[test]
+    fn a_damaged_record_loses_each_record_it_holds_and_no_other() {
+        let mut e = two_of_three();
+        let rot = |id| Fault::Record(ip(2), "s".to_string(), id);
+        e.set_records(ip(1), "s", holding(&[(9, 2..5)]));
+        for id in [2, 4, 9] {
+            assert!(e.check(&rot(id)).is_err(), "copy 1 lost record {id}");
+        }
+        for id in [1, 5, 8] {
+            assert!(e.check(&rot(id)).is_ok(), "copy 1 holds record {id}");
+        }
+        // The record is written again: what it holds is back.
+        e.set_records(ip(1), "s", Records::default());
+        assert!(e.check(&rot(4)).is_ok());
+    }
+
+    /// The code damages a snapshot whose held record had no copy to spare.
+    /// The snapshot itself has room, and the breach is still the code's.
+    #[test]
+    fn a_loss_of_the_code_explains_a_breach_of_a_record_it_held() {
+        let mut e = two_of_three();
+        e.apply(&Fault::Record(ip(2), "s".to_string(), 3))
+            .expect("copies 1 and 3 hold record 3");
+        let hole = CopyRead {
+            records: holding(&[(9, 2..5)]),
+            holed: [Some(9)].into(),
+            ..CopyRead::default()
+        };
+        e.copy_read(ip(1), "s", hole);
+        assert!(!e.below_rule().is_empty(), "record 3 has one copy");
+        assert_eq!(e.unexplained_breaches(), Vec::new());
+        // The engine's own loss is gone, so the code's is judged as any other.
+        // A first read shows copy 2 whole, so that the declaration is not to
+        // blame for what a later read shows.
+        e.set_records(ip(2), "s", Records::default());
+        e.repaired(ip(2), "s");
+        e.set_records(ip(2), "s", holding(&[(3, 0..0)]));
+        assert!(
+            !e.unexplained_breaches().is_empty(),
+            "it hides no later one"
+        );
+    }
+
+    /// The code lost a snapshot, and with it a record with no copy to spare.
+    /// What a disk shows later on the same copy, the old bytes of that record
+    /// or another snapshot that held it, took nothing more.
+    #[test]
+    fn a_later_loss_keeps_the_cause_of_the_first() {
+        for later in [(3, 0..0), (8, 2..4)] {
+            let mut e = two_of_three();
+            e.apply(&Fault::Record(ip(2), "s".to_string(), 3))
+                .expect("copies 1 and 3 hold record 3");
+            let mut read = |spans: &[(u64, std::ops::Range<u64>)]| {
+                let read = CopyRead {
+                    records: holding(spans),
+                    holed: [Some(9)].into(),
+                    ..CopyRead::default()
+                };
+                e.copy_read(ip(1), "s", read);
+                assert!(!e.below_rule().is_empty(), "record 3 has one copy");
+                assert_eq!(e.unexplained_breaches(), Vec::new(), "{spans:?}");
+            };
+            read(&[(9, 2..5)]);
+            read(&[later.clone(), (9, 2..5)]);
+            // The first loss is repaired and record 3 is still lost.
+            read(std::slice::from_ref(&later));
+            // The same when one read shows both.
+            read(&[(9, 2..5)]);
+            read(&[later]);
+        }
+    }
+
+    /// The code lost a record with no copy to spare. A snapshot that holds it
+    /// is damaged later, and the record's own bytes are written again: it is
+    /// still lost, by the code.
+    #[test]
+    fn a_snapshot_damaged_later_keeps_the_cause_of_a_record() {
+        let mut e = two_of_three();
+        e.apply(&Fault::Record(ip(2), "s".to_string(), 3))
+            .expect("copies 1 and 3 hold record 3");
+        for spans in [&[(3, 0..0)][..], &[(3, 0..0), (9, 2..5)], &[(9, 2..5)]] {
+            let read = CopyRead {
+                records: holding(spans),
+                holed: [Some(3)].into(),
+                ..CopyRead::default()
+            };
+            e.copy_read(ip(1), "s", read);
+            assert!(!e.below_rule().is_empty(), "record 3 has one copy");
+            assert_eq!(e.unexplained_breaches(), Vec::new(), "{spans:?}");
+        }
+    }
+
+    /// Two copies that lost different records at their first ones can have
+    /// lost one record both.
+    #[test]
+    fn two_spans_that_meet_break_the_rule() {
+        for (ids, meets) in [(3..8, true), (0..3, true), (5..8, false), (0..2, false)] {
+            let mut e = two_of_three();
+            e.set_records(ip(1), "s", holding(&[(9, 2..5)]));
+            e.set_records(ip(2), "s", holding(&[(10, ids.clone())]));
+            assert_eq!(!e.below_rule().is_empty(), meets, "{ids:?} and 2..5");
+        }
+    }
+
+    #[test]
+    fn a_crash_that_tears_a_record_loses_what_it_holds() {
+        let mut e = two_of_three();
+        let torn = holding(&[(9, 2..5)]);
+        let writes = Records {
+            dirty: torn.damaged,
+            dirty_spans: torn.damaged_spans,
+            ..Records::default()
+        };
+        e.set_records(ip(1), "s", writes);
+        e.apply(&Fault::Record(ip(2), "s".to_string(), 3))
+            .expect("copies 1 and 3 hold record 3");
+        assert!(e.check(&Fault::Reboot(ip(1))).is_err(), "it may tear it");
+    }
+
     #[test]
     fn a_dirty_record_counts_under_a_decided_crash() {
         let mut e = engine(3);
@@ -2608,6 +3388,7 @@ mod tests {
             Records {
                 damaged: BTreeSet::new(),
                 dirty: [7].into(),
+                ..Records::default()
             },
         );
         e.apply(&Fault::Record(ip(2), "s".to_string(), 7))
@@ -3459,6 +4240,7 @@ mod tests {
             let damaged = Records {
                 damaged: [1].into(),
                 dirty: BTreeSet::new(),
+                ..Records::default()
             };
             e.set_records(ip(1), "s", damaged);
         };
@@ -3571,6 +4353,7 @@ mod tests {
             records: Records {
                 damaged: BTreeSet::from([id]),
                 dirty: BTreeSet::new(),
+                ..Records::default()
             },
             ..CopyRead::default()
         };

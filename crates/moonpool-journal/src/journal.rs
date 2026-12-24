@@ -156,6 +156,7 @@ fn identify<K: Key>(
             id,
             payload,
             carried_crc,
+            ..
         } => {
             let bytes = key.to_bytes();
             (
@@ -1919,8 +1920,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             .iter()
             .zip(located)
             .filter_map(|(write, at)| match write {
-                Write::Put { key, .. } => Some(records::Put {
+                Write::Put { key, stands, .. } => Some(records::Put {
                     id: key.record_id(),
+                    stands: stands.clone(),
                     hint_at: at.hint_at,
                     key_area: at
                         .key_at

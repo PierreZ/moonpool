@@ -36,7 +36,7 @@ use std::time::Duration;
 use moonpool_buggify::shard::{Declaration, Keep, Replica, Sink};
 
 use crate::chaos::state_handle::StateHandle;
-use crate::engine::{Aim, CopyRead, Engine, Fault, Kind, Live, Quorum, Refusal};
+use crate::engine::{Aim, CopyRead, Engine, Fault, Kind, Live, Quorum, Refusal, Span};
 use crate::providers::ScriptedResolver;
 use crate::sim::WeakSimWorld;
 
@@ -800,6 +800,12 @@ impl ShardBook {
         self.lock().unjudged = unjudged;
     }
 
+    /// The records of `shard` to judge when a copy loses `span`
+    /// ([`Engine::stakes_in`]).
+    pub(crate) fn stakes_in(&self, shard: &str, span: &Span) -> BTreeSet<u64> {
+        self.lock().engine.stakes_in(shard, span)
+    }
+
     /// Whether the code of `name` repairs damage in its copies
     /// ([`Engine::repairs`]).
     pub(crate) fn repairs(&self, name: &str) -> bool {
@@ -1186,6 +1192,7 @@ mod tests {
                         crate::engine::Records {
                             damaged: damaged.iter().copied().collect(),
                             dirty: BTreeSet::new(),
+                            ..crate::engine::Records::default()
                         },
                     );
                 }
