@@ -173,6 +173,7 @@ Exploration needs factory workloads (`workload_factory` or `workloads`).
 | Feature | Default | Effect |
 |---------|---------|--------|
 | `tokio-providers` | on | Re-exports `TokioProviders` so one test can drive the same code in production mode and in simulation |
+| `compio-providers` | off | Runs the Unix socket contract of the tests on compio too. Tests only |
 | `exploration` | on | Fork-based exploration through `moonpool-explorer` (uses `libc`) |
 
 With `--no-default-features` the crate builds for `wasm32`. Every chaos

@@ -109,7 +109,7 @@ The bytes are those of a stream. The address is a **file**, and that is what pro
 
 `pair_unix` makes two streams that are connected to each other, with no file, as `socketpair(2)` does. A path has 107 bytes at most, the limit of Linux. `check_unix_path` refuses a longer one on every backend. The trait has no datagram sockets, no names without a file, no credentials of the peer, and passes no file descriptors.
 
-**Production**: `TokioNetworkProvider` binds and connects the Unix sockets of `tokio::net`, on Unix systems.
+**Production**: `TokioNetworkProvider` binds and connects the Unix sockets of `tokio::net`, on Unix systems. `CompioNetworkProvider` does the same on compio, through [`LocalUnixSocketProvider`](#local-providers).
 
 **Simulation**: the file is on the simulated disk of the process, and `StorageProvider` finds it there. `bind_unix` and `connect_unix` take the latencies of `bind` and `connect`. Each write takes one `write_latency` to land. A process sees its own disk only, so it never finds the socket of another one. A workload that plays the command line tool of a server asks for the disk of that server, with `ctx.network().with_disk_of(ip)`. [Network Faults](../part3-building/10-network-faults.md#unix-sockets) tells what can go wrong between the two.
 
@@ -232,6 +232,7 @@ A thread-per-core runtime (compio, monoio) pins every task, file and socket to o
 |-------------|--------------|--------------|
 | `LocalStorageProvider`, `LocalStorageFile` | `StorageProvider`, `StorageFile` | yes |
 | `LocalNetworkProvider`, `LocalTcpListener` | `NetworkProvider`, `TcpListenerTrait` | yes |
+| `LocalUnixSocketProvider`, `LocalUnixListener` | `UnixSocketProvider`, `UnixListenerTrait` | yes |
 | `LocalTimeProvider` | `TimeProvider` | yes (`timeout` takes a `!Send` future) |
 | `LocalTaskProvider` (`spawn_local_task`) | `TaskProvider` | no |
 | `LocalProviders` (no task slot) | `Providers` | yes |
@@ -256,7 +257,7 @@ Every `Send` backend implements the local traits through the blanket impls, so t
 |------|-------|
 | `CompioTaskProvider` | `compio::runtime::spawn`; the handle detaches on drop, as Tokio's does |
 | `CompioTimeProvider` | compio's timer; `timer()` equals `now()`; a ready future wins over a ready timeout |
-| `CompioNetworkProvider` | compio TCP behind compio's `AsyncStream` adapter (`futures::io`), `TCP_NODELAY` set; a dropped `accept` loses no connection |
+| `CompioNetworkProvider` | compio TCP behind compio's `AsyncStream` adapter (`futures::io`), `TCP_NODELAY` set; a dropped `accept` loses no connection. Unix sockets are non-blocking ones, without the adapter, so that a write learns at once that the peer closed |
 | `CompioStorageProvider` | each positioned transfer, sync and size query is one driver operation; the `*_aligned` forms hand the caller's `AlignedBuf` to the kernel |
 | `CompioSystemProvider` | the Tokio provider's OS counters; `run_loop_busy` is the CPU time of the calling thread (sample from the runtime's thread) |
 | `CompioProviders` | a `LocalProviders` and `ThreadProviders` bundle (random: the thread-local RNG) |

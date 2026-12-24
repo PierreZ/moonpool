@@ -191,7 +191,12 @@ pub use time::{LocalTimeProvider, TimeError, TimeProvider};
 // Unix stream sockets, next to the TCP traits of `NetworkProvider`.
 #[cfg(all(feature = "tokio-providers", unix))]
 pub use unix::TokioUnixListener;
-pub use unix::{UnixListenerTrait, UnixSocketProvider, check_unix_path};
+#[cfg(all(feature = "compio-providers", unix))]
+pub use unix::{CompioUnixListener, CompioUnixStream};
+pub use unix::{
+    LocalUnixListener, LocalUnixSocketProvider, UnixListenerTrait, UnixSocketProvider,
+    check_unix_path,
+};
 
 /// Common imports for writing code against the provider traits.
 ///

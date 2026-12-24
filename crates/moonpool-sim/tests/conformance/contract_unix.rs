@@ -7,7 +7,7 @@ use futures::{
     io::{AsyncReadExt, AsyncWriteExt},
 };
 use moonpool_core::{
-    OpenOptions, Providers, StorageProvider, UnixListenerTrait, UnixSocketProvider,
+    LocalProviders, LocalStorageProvider, LocalUnixListener, LocalUnixSocketProvider, OpenOptions,
 };
 use std::{
     future::poll_fn,
@@ -16,11 +16,11 @@ use std::{
     task::Poll,
 };
 
-/// Assert everything the documentation of [`UnixSocketProvider`] says, with
+/// Assert everything the documentation of [`UnixSocketProvider`](moonpool_core::UnixSocketProvider) says, with
 /// the storage provider of the same process to look at the files.
-pub(crate) async fn unix_contract<P: Providers, F: Fixtures>(p: &P, fixtures: &F)
+pub(crate) async fn unix_contract<P: LocalProviders, F: Fixtures>(p: &P, fixtures: &F)
 where
-    P::Network: UnixSocketProvider,
+    P::Network: LocalUnixSocketProvider,
 {
     let (net, disk) = (p.network(), p.storage());
     the_file_outlives_the_listener(net, disk, &fixtures.path("stale")).await;
@@ -39,7 +39,7 @@ fn kind<T>(result: io::Result<T>) -> Option<ErrorKind> {
 }
 
 /// A connection to a new listener at `path`: the client, and the server.
-async fn connected<N: UnixSocketProvider>(
+async fn connected<N: LocalUnixSocketProvider>(
     net: &N,
     path: &str,
 ) -> (N::UnixListener, N::UnixStream, N::UnixStream) {
@@ -55,7 +55,7 @@ async fn read<S: futures::AsyncRead + Unpin>(stream: &mut S) -> io::Result<Vec<u
     Ok(buf[..len].to_vec())
 }
 
-async fn the_file_outlives_the_listener<N: UnixSocketProvider, S: StorageProvider>(
+async fn the_file_outlives_the_listener<N: LocalUnixSocketProvider, S: LocalStorageProvider>(
     net: &N,
     disk: &S,
     path: &str,
@@ -85,8 +85,8 @@ async fn the_file_outlives_the_listener<N: UnixSocketProvider, S: StorageProvide
 
 async fn a_path_without_a_listener_fails<P, S, F>(net: &P, disk: &S, fixtures: &F)
 where
-    P: UnixSocketProvider,
-    S: StorageProvider,
+    P: LocalUnixSocketProvider,
+    S: LocalStorageProvider,
     F: Fixtures,
 {
     let (file, directory) = (fixtures.path("file"), fixtures.path("directory"));
@@ -163,8 +163,8 @@ where
 
 async fn a_listener_follows_its_file<N, S, F>(net: &N, disk: &S, fixtures: &F)
 where
-    N: UnixSocketProvider,
-    S: StorageProvider,
+    N: LocalUnixSocketProvider,
+    S: LocalStorageProvider,
     F: Fixtures,
 {
     let (old, new) = (fixtures.path("old"), fixtures.path("new"));
@@ -195,7 +195,7 @@ where
     assert_eq!(kind(refused), Some(ErrorKind::ConnectionRefused));
 }
 
-async fn bytes_go_both_ways<N: UnixSocketProvider>(net: &N, path: &str) {
+async fn bytes_go_both_ways<N: LocalUnixSocketProvider>(net: &N, path: &str) {
     let listener = net.bind_unix(path).await.expect("bind_unix");
     // A connection takes bytes before it is accepted, and the oldest one is
     // accepted first.
@@ -220,7 +220,7 @@ async fn bytes_go_both_ways<N: UnixSocketProvider>(net: &N, path: &str) {
     assert_eq!(read(&mut left).await.expect("read"), b"to the left");
 }
 
-async fn a_shutdown_ends_one_direction<N: UnixSocketProvider>(net: &N) {
+async fn a_shutdown_ends_one_direction<N: LocalUnixSocketProvider>(net: &N) {
     let (mut left, mut right) = net.pair_unix().expect("pair_unix");
     left.write_all(b"last").await.expect("write_all");
     left.close().await.expect("close");
@@ -237,7 +237,7 @@ async fn a_shutdown_ends_one_direction<N: UnixSocketProvider>(net: &N) {
     assert_eq!(read(&mut left).await.expect("the end"), b"");
 }
 
-async fn a_close_is_seen_at_once<N: UnixSocketProvider>(net: &N) {
+async fn a_close_is_seen_at_once<N: LocalUnixSocketProvider>(net: &N) {
     let (mut left, mut right) = net.pair_unix().expect("pair_unix");
     right.write_all(b"goodbye").await.expect("write_all");
     drop(right);
@@ -259,7 +259,10 @@ async fn a_close_is_seen_at_once<N: UnixSocketProvider>(net: &N) {
     assert_eq!(read(&mut left).await.expect("the end"), b"");
 }
 
-async fn a_connection_that_nobody_accepted_is_reset<N: UnixSocketProvider>(net: &N, path: &str) {
+async fn a_connection_that_nobody_accepted_is_reset<N: LocalUnixSocketProvider>(
+    net: &N,
+    path: &str,
+) {
     let listener = net.bind_unix(path).await.expect("bind_unix");
     let mut client = net.connect_unix(path).await.expect("connect_unix");
     let mut other = net.connect_unix(path).await.expect("connect_unix");
@@ -272,7 +275,7 @@ async fn a_connection_that_nobody_accepted_is_reset<N: UnixSocketProvider>(net: 
     assert_eq!(kind(client.write(b"x").await), Some(ErrorKind::BrokenPipe));
 }
 
-async fn a_slow_reader_holds_the_writer<N: UnixSocketProvider>(net: &N) {
+async fn a_slow_reader_holds_the_writer<N: LocalUnixSocketProvider>(net: &N) {
     let (mut writer, mut reader) = net.pair_unix().expect("pair_unix");
     let bytes: Vec<u8> = (0..=u8::MAX).cycle().take(1 << 20).collect();
     let accepted = writer.write(&bytes).await.expect("write");
@@ -296,7 +299,7 @@ async fn a_slow_reader_holds_the_writer<N: UnixSocketProvider>(net: &N) {
 
 /// Several accepts can wait on one listener, and one that is dropped takes no
 /// connection with it.
-async fn accepts_wait_side_by_side<N: UnixSocketProvider>(net: &N, path: &str) {
+async fn accepts_wait_side_by_side<N: LocalUnixSocketProvider>(net: &N, path: &str) {
     let listener = net.bind_unix(path).await.expect("bind_unix");
     {
         let mut dropped = pin!(listener.accept());
