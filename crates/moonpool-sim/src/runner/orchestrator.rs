@@ -216,7 +216,14 @@ struct Windows {
     later: std::collections::VecDeque<LaterWindow>,
     /// While the run is in a quiet gap: the injectors of the window after it.
     gap_injectors: Option<Vec<Box<dyn FaultInjector>>>,
+    /// While the run is in a quiet gap: the latest time at which the next
+    /// window starts, when a new shard still waits for its first records.
+    latest_start: Duration,
 }
+
+/// How often the end of a quiet gap looks again at a shard that still waits
+/// for its first records.
+const FIRST_RECORDS_POLL: Duration = Duration::from_millis(10);
 
 impl Windows {
     fn new(current: CancellationToken, later: Vec<LaterWindow>) -> Self {
@@ -224,6 +231,7 @@ impl Windows {
             current,
             later: later.into(),
             gap_injectors: None,
+            latest_start: Duration::ZERO,
         }
     }
 }
@@ -1022,6 +1030,18 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
             // and the faults stopped already at the window's end.
             Self::end_in_gap(chaos_shutdown);
             return true;
+        } else if windows.gap_injectors.is_some()
+            && sim.current_time() < windows.latest_start
+            && sim.shards_wait_for_first_records()
+        {
+            // The code declared a shard so late that its first records are
+            // not on the disks yet. No fault took anything, so there is
+            // nothing to judge before they are, or before the bound.
+            assert_reachable!("phase: a chaos window waits for the first records of a shard");
+            let next = sim.current_time().saturating_add(FIRST_RECORDS_POLL);
+            let next = next.min(windows.latest_start);
+            sim.stop_at_chaos_end(next);
+            *chaos_cutoff = Some(next);
         } else if let Some(injectors) = windows.gap_injectors.take() {
             // An injector of an earlier window had the whole gap to
             // wind down; one still running would strike in the new
@@ -1042,7 +1062,9 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
         } else if let Some(next) = windows.later.pop_front().filter(|_| !winding_down) {
             Self::start_gap(sim, &windows.current, process_manager);
             windows.gap_injectors = Some(next.injectors);
-            *chaos_cutoff = Some(sim.current_time().saturating_add(next.gap_before));
+            let gap_ends = sim.current_time().saturating_add(next.gap_before);
+            windows.latest_start = gap_ends.saturating_add(next.gap_before);
+            *chaos_cutoff = Some(gap_ends);
         } else {
             Self::end_chaos(sim, chaos_shutdown, process_manager);
             return true;

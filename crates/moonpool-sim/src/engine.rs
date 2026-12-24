@@ -533,6 +533,8 @@ struct Shard {
     /// since: damage the first read finds there was on the disk before
     /// the code listed the copy, so the code is its cause.
     fresh: BTreeSet<IpAddr>,
+    /// The machines the code listed whose copy never held a record since.
+    unborn: BTreeSet<IpAddr>,
     /// The records of each copy that are lost on their own.
     records: BTreeMap<IpAddr, Records>,
     /// Whether the code names the shard's records with `record!`: some
@@ -557,6 +559,7 @@ impl Shard {
             sets: vec![BTreeSet::new()],
             copies: BTreeMap::new(),
             fresh: BTreeSet::new(),
+            unborn: BTreeSet::new(),
             records: BTreeMap::new(),
             keyed: false,
             repairs: true,
@@ -940,6 +943,8 @@ impl Engine {
             .collect();
         shard.fresh.extend(added.iter().copied());
         shard.fresh.retain(|ip| listed.contains(ip));
+        shard.unborn.extend(added.iter().copied());
+        shard.unborn.retain(|ip| listed.contains(ip));
         shard.causes.retain(|(ip, _), _| listed.contains(ip));
         shard.expected.retain(|ip, _| listed.contains(ip));
         // A shard whose records the code names (`record!`): a machine this
@@ -1421,6 +1426,36 @@ impl Engine {
             }
         }
         out
+    }
+
+    /// Whether a set is below its rule, and each one that is would be within
+    /// it if the copies that the code listed and that never held a record
+    /// since held one: the code still writes the first records there. A copy
+    /// that a fault or the code took is not one of them.
+    pub(crate) fn only_unborn_below_rule(&self) -> bool {
+        let mut waits = false;
+        for (name, shard) in &self.shards {
+            for (_, set) in shard.sets() {
+                let needs = shard.keep.needs(set.len());
+                let keeps = self.kept(name, set);
+                if keeps >= needs {
+                    continue;
+                }
+                let unborn = set.iter().filter(|ip| {
+                    let copy = shard.copies.get(ip).copied().unwrap_or_default();
+                    let born = Copy {
+                        empty: false,
+                        ..copy
+                    };
+                    copy.empty && shard.unborn.contains(ip) && !lost(self.live(**ip), born)
+                });
+                if keeps + unborn.count() < needs {
+                    return false;
+                }
+                waits = true;
+            }
+        }
+        waits
     }
 
     /// The copies of `set` that keep every record: over the records some
@@ -2015,6 +2050,9 @@ impl Engine {
             machine.live = Live::Down;
         }
         for shard in self.shards.values_mut() {
+            if wiped {
+                shard.unborn.remove(&ip);
+            }
             if wiped && shard.holds(ip) {
                 shard.copies.entry(ip).or_default().empty = true;
             }
@@ -2063,6 +2101,7 @@ impl Engine {
             shard.keyed = true;
             self.version += 1;
         }
+        shard.unborn.remove(&ip);
         if let Some(copy) = shard.copies.get_mut(&ip)
             && copy.empty
         {

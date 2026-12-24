@@ -405,6 +405,17 @@ impl SimWorld {
         }
     }
 
+    /// Whether some shard is below its rule, and only because the code still
+    /// writes the first records of new copies. Draws no randomness.
+    pub(crate) fn shards_wait_for_first_records(&self) -> bool {
+        let inner = self.inner.read();
+        let Some(book) = inner.storage.shard_book() else {
+            return false;
+        };
+        inner.storage.refresh_shard_names(None);
+        book.only_unborn_below_rule()
+    }
+
     /// After the faults stop: assert that every shard is back within its
     /// rule, so every shard can advance again. Draws no randomness.
     pub(crate) fn check_shards_settled(&self) {
