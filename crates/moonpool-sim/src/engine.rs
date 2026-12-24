@@ -309,7 +309,7 @@ pub struct Records {
 /// ([`moonpool_buggify::record::Stands`]): a copy that lost the record `by`
 /// lost each of them. A copy can lose too many of them to list, so the
 /// engine judges a span on the records where the losses change
-/// ([`Shard::turns`]).
+/// (`Shard::turns`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Span {
     by: u64,
