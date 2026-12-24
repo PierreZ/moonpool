@@ -11,9 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_sim::{
-    FaultContext, FaultInjector, SimContext, SimulationBuilder, SimulationError, SimulationResult,
-    TimeProvider, Workload, chaos_ended_at, chaos_window, in_chaos,
+    FaultContext, FaultInjector, Keep, Process, RebootKind, SimContext, SimulationBuilder,
+    SimulationError, SimulationResult, TimeProvider, Workload, chaos_ended_at, chaos_window,
+    in_chaos, record, shard,
 };
 
 const WINDOW: Duration = Duration::from_secs(5);
@@ -308,4 +310,110 @@ fn the_builder_refuses_windows_it_cannot_run() {
             .chaos_rounds(2..=2, Duration::ZERO..=Duration::ZERO),
     );
     assert!(no_gap.contains("quiet gap range above zero"), "{no_gap}");
+}
+
+/// One of three replicas of the shard `s`, whose records the code names. The
+/// first one holds `s` alone. It lists all three 100 ms before the quiet gap
+/// ends, and the two others write their first record `after` that.
+struct Newborn {
+    after: Duration,
+    /// The third replica stops itself in the gap, for good.
+    stops: bool,
+}
+
+/// When the new copies are listed.
+const LISTED: Duration = Duration::from_millis(7_900);
+
+async fn write_first_record(ctx: &SimContext, id: u64) -> SimulationResult<()> {
+    let options = OpenOptions::create_write();
+    let file = ctx.storage().open("data", options).await?;
+    record!("s", id, [("data", 0..512)]);
+    file.write_at(0, &[7; 512]).await?;
+    file.sync_all().await?;
+    ctx.storage().sync_dir(".").await?;
+    Ok(())
+}
+
+#[async_trait]
+impl Process for Newborn {
+    fn name(&self) -> &'static str {
+        "newborn"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        let ip = |last: u8| format!("10.0.1.{last}");
+        let me = (1..=3)
+            .find(|at| ctx.my_ip() == ip(*at))
+            .expect("a replica");
+        if me == 1 {
+            shard!("s", keep = Keep::AtLeast(1), members = vec![ip(1)]);
+            write_first_record(ctx, 1).await?;
+        }
+        let first = if me == 1 { LISTED } else { LISTED + self.after };
+        let now = ctx.time().now();
+        if me == 3 && self.stops {
+            let _ = ctx.time().sleep(LISTED.saturating_sub(now)).await;
+            ctx.crash_self(RebootKind::Crash, None)?;
+        } else if ctx.time().sleep(first.saturating_sub(now)).await.is_ok() {
+            if me == 1 {
+                let members = vec![ip(1), ip(2), ip(3)];
+                shard!("s", keep = Keep::AtLeast(3), members = members);
+            } else {
+                write_first_record(ctx, me.into()).await?;
+            }
+        }
+        ctx.shutdown().cancelled().await;
+        Ok(())
+    }
+}
+
+/// Two windows with a gap of 3 s between them, and the shard above. Gives
+/// back when the second window started, and whether the check of the shards
+/// failed.
+fn run_newborn(after: Duration, stops: bool) -> (Duration, bool) {
+    let samples: Shared<Vec<Sample>> = Arc::default();
+    let gap = Duration::from_secs(3);
+    let report = SimulationBuilder::new()
+        .processes(3, move || Box::new(Newborn { after, stops }))
+        .workload(Sampler(samples.clone()))
+        .chaos_duration(WINDOW)
+        .chaos_rounds(2..=2, gap..=gap)
+        .set_iterations(1)
+        .set_debug_seeds(vec![1])
+        .run()
+        .expect("simulation configuration is valid");
+    let red = (report.assertion_violations.iter())
+        .any(|broken| broken.contains("every shard is back within its rule"));
+    let samples = lock(&samples);
+    let second = samples.iter().find(|sample| sample.window == 1);
+    (second.expect("a second window").at, red)
+}
+
+/// A shard that the code declares just before a gap ends has copies with no
+/// record yet. No fault took them: the next window waits for the records.
+/// With no end to that, the shard fails the run after one more gap. A shard
+/// that is below its rule for another reason fails it at once.
+#[test]
+fn a_window_waits_for_the_first_records_of_a_new_shard() {
+    let gap_ends = WINDOW + Duration::from_secs(3);
+    assert_eq!(LISTED + Duration::from_millis(100), gap_ends);
+    let near = |at: Duration, want: Duration| {
+        assert!(
+            at >= want && at < want + Duration::from_millis(250),
+            "{at:?} is not just after {want:?}"
+        );
+    };
+
+    let after = Duration::from_secs(1);
+    let (second, red) = run_newborn(after, false);
+    assert!(!red, "the records land while the window waits");
+    near(second, LISTED + after);
+
+    let (second, red) = run_newborn(Duration::from_secs(20), false);
+    assert!(red, "a shard that is never born");
+    near(second, gap_ends + Duration::from_secs(3));
+
+    let (second, red) = run_newborn(after, true);
+    assert!(red, "a copy that is down for good");
+    near(second, gap_ends);
 }

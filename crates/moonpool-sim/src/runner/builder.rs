@@ -1048,7 +1048,10 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// and the damage already done stays. At the end of each gap the fault
     /// engine asserts that every shard is back within its rule, as it does
     /// after the last quiet tail: the system under test must converge in
-    /// every gap, so pick gaps as long as it needs to heal. Then the next
+    /// every gap, so pick gaps as long as it needs to heal. When the code
+    /// declared a shard so late that new copies hold no record yet, and only
+    /// that puts it below its rule, the next window waits for the records, at
+    /// most as long as the gap was. Then the next
     /// window starts every fault source again. A disk size limit comes back
     /// only from that window's injector. An injector gets the gap after its
     /// window to wind down; one still running when the next window starts

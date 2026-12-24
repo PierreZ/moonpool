@@ -947,6 +947,13 @@ impl ShardBook {
         pure(|| book.engine.below_rule())
     }
 
+    /// Whether every set below its rule only waits for the first records of
+    /// new copies ([`Engine::only_unborn_below_rule`](crate::engine::Engine)).
+    pub(crate) fn only_unborn_below_rule(&self) -> bool {
+        let book = self.lock();
+        pure(|| book.engine.only_unborn_below_rule())
+    }
+
     /// Each shard's run so far, by name.
     pub(crate) fn reports(&self) -> BTreeMap<String, ShardReport> {
         self.lock().reports.clone()
