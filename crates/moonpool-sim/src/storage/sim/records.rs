@@ -838,9 +838,11 @@ impl RecordBook {
         path: &str,
         bytes: Range<u64>,
     ) -> Vec<(Range<u64>, Key)> {
-        let mut map = KeyMap::default();
-        // Adopted bytes first: a pending declaration over the same bytes
-        // is later, and its key wins.
+        // The parts of the bytes that each declaration claims, by its number.
+        // An earlier one may still wait for a write that failed, beside a
+        // later one that adopted the same bytes.
+        let mut claims: Vec<(Key, Range<u64>)> = Vec::new();
+        let covered = |part: &Range<u64>| part.start.max(bytes.start)..part.end.min(bytes.end);
         let declarations = &mut self.declarations;
         self.adopting.retain(|number| {
             if declarations.get(number).is_some_and(|by| by.owner != owner) {
@@ -853,12 +855,7 @@ impl RecordBook {
             for (index, location) in declaration.locations.iter_mut().enumerate() {
                 if *location.path == *path {
                     let key = key_of(*number, index);
-                    for part in &location.adopted {
-                        let covered = part.start.max(bytes.start)..part.end.min(bytes.end);
-                        if !covered.is_empty() {
-                            map.assign(covered, key);
-                        }
-                    }
+                    claims.extend(location.adopted.iter().map(|part| (key, covered(part))));
                     location.adopted = location
                         .adopted
                         .iter()
@@ -877,17 +874,16 @@ impl RecordBook {
                 continue;
             }
             for (index, location) in declaration.locations.iter().enumerate() {
-                if *location.path != *path {
-                    continue;
-                }
-                let key = key_of(*number, index);
-                for part in &location.unwritten {
-                    let covered = part.start.max(bytes.start)..part.end.min(bytes.end);
-                    if !covered.is_empty() {
-                        map.assign(covered, key);
-                    }
+                if *location.path == *path {
+                    let key = key_of(*number, index);
+                    claims.extend(location.unwritten.iter().map(|part| (key, covered(part))));
                 }
             }
+        }
+        claims.sort_by_key(|(key, _)| split_key(*key).0);
+        let mut map = KeyMap::default();
+        for (key, part) in claims.into_iter().filter(|(_, part)| !part.is_empty()) {
+            map.assign(part, key);
         }
         let keys: Vec<(Range<u64>, Key)> = map.runs().collect();
         self.overtake(owner, path, &bytes, &keys);
@@ -3302,6 +3298,43 @@ mod tests {
             view(&sim).whole.contains("s"),
             "two bad locations cost the copy"
         );
+    }
+
+    /// A write that fails leaves its declaration waiting, and the code goes on
+    /// in the same boot: a journal opens again, keeps the entry and writes the
+    /// hint back. The bytes then belong to the later declaration, so damage
+    /// there costs the record. (`sim-journal` keyed 2230182024572263752.)
+    #[test]
+    fn a_write_after_a_failed_one_belongs_to_the_later_declaration() {
+        use moonpool_buggify::record::Location;
+
+        let mut sim = world(11);
+        let provider = sim.storage_provider(ip());
+        owned(&mut sim, async move {
+            let hint = provider.open("d/hint", OpenOptions::create_write());
+            let hint = hint.await.expect("open");
+            let data = provider.open("d/data", OpenOptions::create_write());
+            let data = data.await.expect("open");
+            moonpool_buggify::record!("s", 0, [("d/hint", 0..SECTOR), ("d/data", 0..SECTOR)]);
+            data.write_at(0, &[2; SECTOR_BYTES]).await.expect("write");
+            data.sync_all().await.expect("sync");
+            // The write of the hint never comes, as after an I/O error.
+            moonpool_buggify::record!(
+                "s",
+                0,
+                [
+                    Location::new("d/hint", 0..SECTOR),
+                    Location::kept("d/data", 0..SECTOR)
+                ]
+            );
+            hint.write_at(0, &[1; SECTOR_BYTES]).await.expect("write");
+            hint.sync_all().await.expect("sync");
+        });
+        assert_eq!(view(&sim), RecordView::default());
+        corrupt(&sim, "d/hint", 0);
+        assert_eq!(view(&sim).damaged, damaged(&[("s", 0)]));
+        corrupt(&sim, "d/data", 0);
+        assert!(view(&sim).whole.contains("s"), "both locations are bad");
     }
 
     #[test]
