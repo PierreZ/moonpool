@@ -332,6 +332,10 @@ pub struct FileImage {
     /// hold them lost. It forgets that with its boot
     /// ([`end_boot`](Self::end_boot)).
     misread: DamageMarks,
+    /// The bytes that cost the program its copy in this boot
+    /// ([`refuse`](Self::refuse)): a store that refused its copy on them may
+    /// hold that in memory, so a right read in the same boot ends nothing.
+    refused_now: DamageMarks,
     /// By offset in the file, the bytes that the disk serves wrong for some
     /// boots ([`corrupt_reads`](Self::corrupt_reads)). The marks say which of
     /// them a write or a rot took over since.
@@ -426,6 +430,7 @@ impl FileImage {
             damaged: DamageMarks::new(),
             durable_damaged: DamageMarks::new(),
             misread: DamageMarks::new(),
+            refused_now: DamageMarks::new(),
             wrong_reads: BTreeMap::new(),
             oracle: BTreeMap::new(),
             fill,
@@ -1344,13 +1349,78 @@ impl FileImage {
         }
     }
 
-    /// What the program read wrong in `bytes` counts as damaged until the code
-    /// writes it, also after a right read and after the boot.
+    /// What the program read wrong in `bytes` cost it its copy
+    /// ([`refuse`](Self::refuse)).
     pub(crate) fn keep_misread(&mut self, bytes: Range<u64>) {
         for (sector, within) in by_sector(bytes) {
             for wrong in self.misread.spans_in(sector, &within) {
-                self.mark_damaged_bytes(wrong);
+                self.refuse(sector, wrong);
             }
+        }
+    }
+
+    /// The program read `bytes` wrong, on a disk that holds them right, and
+    /// that cost it its copy ([`refuse`](Self::refuse)).
+    pub(crate) fn mark_refused(&mut self, bytes: Range<u64>) {
+        for (sector, within) in by_sector(bytes) {
+            self.refuse(sector, within);
+        }
+    }
+
+    /// The program read `bytes`, all inside `sector`, wrong, and no location of
+    /// a record was left to it: a store that repairs nothing may refuse its
+    /// copy for good. They count as damaged until the code writes them, or
+    /// until a later boot reads them right
+    /// ([`end_refusals`](Self::end_refusals)). A byte that the disk holds too,
+    /// beside a write not synced, counts there as well: a crash that takes the
+    /// write back leaves that byte as the program read it.
+    fn refuse(&mut self, sector: u64, bytes: Range<u64>) {
+        for at in bytes.clone() {
+            if self.is_on_disk(at) {
+                self.durable_damaged.mark_refused(sector, at..at + 1);
+            }
+        }
+        self.damaged.mark_refused(sector, bytes.clone());
+        self.refused_now.mark_bytes(sector, bytes);
+    }
+
+    /// Whether the disk holds the byte at `at` as the cache does, for the same
+    /// declaration. What a fault serves wrong for some boots is no difference.
+    fn is_on_disk(&self, at: u64) -> bool {
+        let byte = at..at + 1;
+        let index = as_index(at);
+        let held = |bytes: &[u8], marks: &DamageMarks| {
+            let flip = if marks.passing_in(&byte) {
+                flip_mask(at)
+            } else {
+                0
+            };
+            bytes.get(index).map(|held| held ^ flip)
+        };
+        let key = |keys: &KeyMap| keys.overlapping(byte.clone()).next().map(|(_, key)| key);
+        held(&self.visible, &self.damaged) == held(&self.committed, &self.durable_damaged)
+            && key(&self.keys) == key(&self.durable_keys)
+    }
+
+    /// Whether a read cost the program its copy, and nothing ended that.
+    pub(crate) fn has_refusals(&self) -> bool {
+        self.damaged.any_refused()
+    }
+
+    /// The program read `bytes`. Where an earlier boot read them wrong and this
+    /// one did not (a wrong read of a lost copy refuses it again), the store did not refuse its copy for good: it
+    /// would not read a copy that it gave up. It ended before it acted on what
+    /// it read, and forgot that.
+    pub(crate) fn end_refusals(&mut self, bytes: &Range<u64>) {
+        let mut over = Vec::new();
+        for (sector, within) in by_sector(bytes.clone()) {
+            for wrong in self.damaged.refused_in(sector, &within) {
+                over.extend(wrong.filter(|at| !self.refused_now.overlaps(&(*at..*at + 1))));
+            }
+        }
+        for at in over {
+            self.damaged.end_refused(at);
+            self.durable_damaged.end_refused(at);
         }
     }
 
@@ -1373,6 +1443,8 @@ impl FileImage {
     pub(crate) fn end_boot(&mut self) {
         self.misread = DamageMarks::new();
         self.misread.resize(self.visible.len() as u64);
+        self.refused_now = DamageMarks::new();
+        self.refused_now.resize(self.visible.len() as u64);
         let mut ended = Vec::new();
         self.wrong_reads.retain(|at, wrong| {
             wrong.boots = wrong.boots.saturating_sub(1);
@@ -1621,7 +1693,7 @@ impl FileImage {
     }
 
     /// What the program read wrong in `bytes`, on a disk that will serve it
-    /// right again, counts as damaged until the code writes it.
+    /// right again, cost it its copy ([`refuse`](Self::refuse)).
     pub(crate) fn keep_wrong_reads(&mut self, bytes: Range<u64>) {
         let seen: Vec<u64> = self
             .wrong_reads
@@ -1630,11 +1702,7 @@ impl FileImage {
             .map(|(at, _)| *at)
             .collect();
         for at in seen {
-            self.mark_damaged_bytes(at..at + 1);
-            if self.durable_damaged.passing_in(&(at..at + 1)) {
-                let sector = at / SECTOR_SIZE as u64;
-                self.durable_damaged.mark_bytes(sector, at..at + 1);
-            }
+            self.refuse(at / SECTOR_SIZE as u64, at..at + 1);
         }
     }
 
@@ -1821,6 +1889,7 @@ impl FileImage {
         self.eio_write.resize(len);
         self.damaged.resize(self.visible.len() as u64);
         self.misread.resize(self.visible.len() as u64);
+        self.refused_now.resize(self.visible.len() as u64);
         self.allocated.resize(len);
     }
 

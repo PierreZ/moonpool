@@ -275,6 +275,8 @@ The damage is on the device, and only a write repairs it: a second fault on the 
 
 Some damage goes away. A bad cable gives wrong bytes, and after a restart the same sector reads well. `FaultContext::corrupt_reads(ip, path, bytes, boots)` makes a range read wrong until the process restarted `boots` times. Each read of a boot gives the same wrong bytes, and a write of the range ends the fault at once. Aim it at a store that repairs a record in another place, or goes on without it: when the old record reads right again, the store must not take it back in place of the newer one.
 
+A store that repairs nothing may refuse its copy for good when a record has no location left to read. The engine cannot see that, so from this read on the copy counts as lost, also when the disk serves the right bytes again. It counts again when a later boot reads the bytes right. A crash can come before the store did anything about what it read, and the store then opens the copy and goes on. So a store that gave a copy up must delete it, write it again or leave it alone: do not read a copy that you refused.
+
 The engine judges this damage too. It is not placed on a machine whose group leaves out `Damage`, or when the rule refuses it. `SimWorld::corrupt_process_file_bytes(ip, path, bytes)` is the deliberate form that skips the engine, for a scenario whose outcome is known in advance. The path-global `SimWorld` methods (`corrupt_file`, `fail_file_with_eio`, `clear_file_eio`, `corrupt_durable_out_of_band`) are the test's own act too.
 
 ## Which One to Reach For

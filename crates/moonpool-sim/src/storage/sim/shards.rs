@@ -5762,6 +5762,7 @@ mod tests {
     }
 
     /// A step of [`twins_on_a`].
+    #[derive(Clone, Copy)]
     enum Twin {
         /// The file reads wrong until the next restart.
         Wrong(&'static str),
@@ -5796,6 +5797,128 @@ mod tests {
         // The store of `t` beside it lost its copy, and refuses that one alone.
         let gone = [Rot("e/a"), Rot("e/b"), Wrong(a), Read(a), Restart, Rot(b)];
         assert_eq!(twins_on_a(&gone), [false; 6]);
+    }
+
+    /// A crash can come after a store read a record with no location left, and
+    /// before it did anything about that. A later boot that reads a location
+    /// right goes on with the copy, so the copy counts again. (`sim-shards`,
+    /// seed 12334626383384962930: a node that repairs nothing held a whole copy
+    /// to the end, and the engine counted it lost.)
+    #[test]
+    fn a_later_boot_that_reads_right_has_its_copy_again() {
+        use Twin::{Read, Restart, Rot, Wrong};
+        let (a, b) = ("d/a", "d/b");
+        let refused = [Wrong(a), Rot(b), Read(a), Read(b), Restart];
+        let then = |more: &[Twin]| {
+            let steps: Vec<Twin> = refused.iter().chain(more).copied().collect();
+            twins_on_a(&steps).split_off(refused.len() - 1)
+        };
+        assert_eq!(then(&[Read(b), Read(a)]), [true, true, false]);
+        // The rot is there at each boot, so it brings nothing back.
+        assert_eq!(then(&[Read(b), Restart, Read(b)]), [true; 4]);
+        // It reads wrong again before it reads right.
+        let again = [Wrong(a), Read(a), Restart, Read(a)];
+        assert_eq!(then(&again), [true, true, true, true, false]);
+        // Rot on the location that it read wrong is a fault of its own.
+        assert_eq!(then(&[Rot(a), Read(a), Restart, Read(a)]), [true; 5]);
+    }
+
+    /// The same after two misdirected reads, on a disk that is right.
+    #[test]
+    fn a_later_right_read_ends_what_misdirected_reads_cost() {
+        let (mut sim, book) = a_record_on_two_files(false, false);
+        for right in ["d/x", "d/y"] {
+            for path in ["d/x", "d/y"] {
+                read_on_a(&mut sim, path, 0..512, true);
+            }
+            assert!(lost_on_a(&sim, &book), "no location is left");
+            sim.simulate_exit_for_process(ip(A));
+            assert!(lost_on_a(&sim, &book), "it may have refused its copy");
+            read_on_a(&mut sim, right, 0..100, false);
+            assert!(lost_on_a(&sim, &book), "it read a part of the record");
+            read_on_a(&mut sim, right, 0..512, false);
+            assert!(!lost_on_a(&sim, &book), "it goes on with {right}");
+        }
+    }
+
+    /// The copy is lost since the last boot, and this boot finds no location
+    /// again: the store may refuse the copy now.
+    #[test]
+    fn a_copy_can_be_refused_in_a_second_boot() {
+        let (mut sim, book) = a_record_on_two_files(false, false);
+        wrong_for_a_boot(&sim, "d/x", 0..512);
+        sim.corrupt_process_file_bytes(ip(A), "d/y", 0..512)
+            .expect("rot");
+        for misdirected in [false, true] {
+            read_on_a(&mut sim, "d/x", 0..512, misdirected);
+            read_on_a(&mut sim, "d/y", 0..512, false);
+            assert!(lost_on_a(&sim, &book), "no location reads");
+            if misdirected {
+                read_on_a(&mut sim, "d/x", 0..512, false);
+                assert!(lost_on_a(&sim, &book), "a right read in the same boot");
+            }
+            sim.simulate_exit_for_process(ip(A));
+            assert!(lost_on_a(&sim, &book), "it may have refused its copy");
+        }
+        read_on_a(&mut sim, "d/x", 0..512, false);
+        assert!(!lost_on_a(&sim, &book), "it goes on with d/x");
+    }
+
+    /// A write that no sync covers, in the sectors of the record. A crash takes
+    /// it back, and changes nothing in what the store read or did.
+    #[test]
+    fn a_crash_that_undoes_a_write_beside_keeps_what_a_refusal_says() {
+        for right in [false, true] {
+            let (mut sim, book) = world();
+            declare_no_repairs(&book);
+            let write = |sim: &mut SimWorld, machine: &'static str, at: u64, sync: bool| {
+                let provider = sim.storage_provider(ip(machine));
+                owned(sim, machine, async move {
+                    provider.create_dir_all("d").await.expect("mkdir");
+                    if sync {
+                        moonpool_buggify::record!("s", 1, [("d/x", 0..100), ("d/y", 0..100)]);
+                    }
+                    for path in ["d/x", "d/y"] {
+                        let options = OpenOptions::new().read(true).write(true).create(true);
+                        let file = provider.open(path, options).await.expect("open");
+                        file.write_at(at, &vec![7; if sync { 8192 } else { 50 }])
+                            .await
+                            .expect("write");
+                        if sync {
+                            file.sync_all().await.expect("sync");
+                        }
+                    }
+                    provider.sync_dir("d").await.expect("sync dir");
+                    provider.sync_dir(".").await.expect("sync dir");
+                });
+            };
+            for machine in [A, B, C] {
+                write(&mut sim, machine, 0, true);
+            }
+            let refuse = |sim: &mut SimWorld| {
+                for path in ["d/x", "d/y"] {
+                    read_on_a(sim, path, 0..100, true);
+                }
+            };
+            if right {
+                refuse(&mut sim);
+                sim.simulate_exit_for_process(ip(A));
+                read_on_a(&mut sim, "d/x", 0..100, false);
+                read_on_a(&mut sim, "d/y", 0..100, false);
+                write(&mut sim, A, 200, false);
+            } else {
+                write(&mut sim, A, 200, false);
+                refuse(&mut sim);
+            }
+            assert_eq!(lost_on_a(&sim, &book), !right, "before the crash");
+            sim.set_storage_config(StorageConfiguration {
+                clean_crash_probability: 0.0,
+                correlated_rollback_probability: 1.0,
+                ..StorageConfiguration::fast_local()
+            });
+            sim.simulate_crash_for_process(ip(A), true);
+            assert_eq!(lost_on_a(&sim, &book), !right, "after the crash");
+        }
     }
 
     /// Reads `path` on A and does not mind an error.

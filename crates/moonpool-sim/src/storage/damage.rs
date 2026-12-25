@@ -19,6 +19,12 @@
 //! then right again. It is apart from the other marks, so another fault that
 //! marked the same byte keeps its own mark when the passing one ends.
 //!
+//! A refusal mark is for bytes that the program read wrong on a disk that
+//! serves them right later, when that read cost the copy of a store that
+//! repairs nothing: the store may have refused its copy for good. It is apart
+//! for the same reason, because it ends when a later boot reads the bytes
+//! right.
+//!
 //! A mark says that the store may act as if the bytes are wrong, not that a
 //! read shows it: a misdirected read marks bytes that are right, and a mark
 //! on a whole sector covers right bytes too. So the bytes that a fault
@@ -133,6 +139,8 @@ pub(super) struct DamageMarks {
     spans: Spans,
     /// The bytes that read wrong only for some boots.
     passing: Spans,
+    /// The bytes that the program read wrong when that cost it its copy.
+    refused: Spans,
     /// Among [`spans`](Self::spans) and [`passing`](Self::passing), the bytes
     /// that a fault flipped in place and that nothing wrote since: they are
     /// not what the store wrote.
@@ -147,6 +155,7 @@ impl DamageMarks {
             latent: BTreeSet::new(),
             spans: Spans::default(),
             passing: Spans::default(),
+            refused: Spans::default(),
             flipped: Spans::default(),
         }
     }
@@ -158,6 +167,7 @@ impl DamageMarks {
         self.latent.split_off(&len);
         self.spans.resize(len, sectors);
         self.passing.resize(len, sectors);
+        self.refused.resize(len, sectors);
         self.flipped.resize(len, sectors);
     }
 
@@ -177,7 +187,9 @@ impl DamageMarks {
 
     /// Whether `sector` has wrong bytes that are known one by one.
     pub(super) fn has_spans(&self, sector: u64) -> bool {
-        self.spans.0.contains_key(&sector) || self.passing.0.contains_key(&sector)
+        [&self.spans, &self.passing, &self.refused]
+            .iter()
+            .any(|spans| spans.0.contains_key(&sector))
     }
 
     /// The bytes of `bytes`, all inside `sector`, that are marked one by one.
@@ -189,6 +201,7 @@ impl DamageMarks {
     pub(super) fn any(&self) -> bool {
         !self.spans.0.is_empty()
             || !self.passing.0.is_empty()
+            || !self.refused.0.is_empty()
             || !self.latent.is_empty()
             || self.whole.any_in(0..self.whole.len() as u64)
     }
@@ -199,6 +212,7 @@ impl DamageMarks {
         sectors.extend(self.latent.iter().map(|at| at / SECTOR));
         sectors.extend(self.spans.0.keys());
         sectors.extend(self.passing.0.keys());
+        sectors.extend(self.refused.0.keys());
         sectors.sort_unstable();
         sectors.dedup();
         sectors
@@ -212,6 +226,7 @@ impl DamageMarks {
             .chain(self.latent.iter().map(|at| *at..at + 1))
             .chain(self.spans.0.values().flatten().cloned())
             .chain(self.passing.0.values().flatten().cloned())
+            .chain(self.refused.0.values().flatten().cloned())
             .map(|bytes| bytes.start.max(at)..bytes.end)
             .filter(|bytes| !bytes.is_empty())
             .collect()
@@ -225,7 +240,8 @@ impl DamageMarks {
                 .any_in(bytes.start / SECTOR..bytes.end.div_ceil(SECTOR))
                 || self.latent_in(bytes).next().is_some()
                 || self.spans.overlaps(bytes)
-                || self.passing.overlaps(bytes))
+                || self.passing.overlaps(bytes)
+                || self.refused.overlaps(bytes))
     }
 
     /// Whether `bytes` hold a byte that a fault flipped in place.
@@ -290,6 +306,30 @@ impl DamageMarks {
         passed
     }
 
+    /// The program read `bytes`, all inside `sector`, wrong, and that cost it
+    /// its copy.
+    pub(super) fn mark_refused(&mut self, sector: u64, bytes: Range<u64>) {
+        if !bytes.is_empty() && as_index(sector) < self.whole.len() {
+            self.refused.add(sector, bytes);
+        }
+    }
+
+    /// The bytes of `bytes`, all inside `sector`, with the mark of a refusal.
+    pub(super) fn refused_in(&self, sector: u64, bytes: &Range<u64>) -> Vec<Range<u64>> {
+        self.refused.within(sector, bytes)
+    }
+
+    /// Whether any byte has the mark of a refusal.
+    pub(super) fn any_refused(&self) -> bool {
+        !self.refused.0.is_empty()
+    }
+
+    /// A later boot read the byte at `at` right: the store did not refuse its
+    /// copy on it. A mark that another fault put on it stays.
+    pub(super) fn end_refused(&mut self, at: u64) {
+        self.refused.remove(at / SECTOR, &(at..at + 1));
+    }
+
     /// `bytes`, all inside `sector`, hold something else now: no flip of
     /// theirs is left, and their marks stay.
     pub(super) fn forget_flips(&mut self, sector: u64, bytes: &Range<u64>) {
@@ -315,6 +355,7 @@ impl DamageMarks {
         self.end_latent(sector);
         self.spans.0.remove(&sector);
         self.passing.0.remove(&sector);
+        self.refused.0.remove(&sector);
         self.flipped.0.remove(&sector);
     }
 
@@ -326,6 +367,7 @@ impl DamageMarks {
         self.end_latent(sector);
         self.spans.remove(sector, bytes);
         self.passing.remove(sector, bytes);
+        self.refused.remove(sector, bytes);
         self.flipped.remove(sector, bytes);
         marked
     }
@@ -345,6 +387,10 @@ impl DamageMarks {
             .iter()
             .flat_map(|bytes| self.passing.within(sector, bytes))
             .collect();
+        let refused: Vec<Range<u64>> = kept
+            .iter()
+            .flat_map(|bytes| self.refused.within(sector, bytes))
+            .collect();
         let latent: Vec<u64> = kept
             .iter()
             .flat_map(|bytes| self.latent_in(bytes))
@@ -354,6 +400,10 @@ impl DamageMarks {
         for bytes in kept {
             self.flipped.remove(sector, bytes);
             self.passing.remove(sector, bytes);
+            self.refused.remove(sector, bytes);
+        }
+        for bytes in refused {
+            self.refused.add(sector, bytes);
         }
         for bytes in passing {
             self.passing.add(sector, bytes);
@@ -378,6 +428,7 @@ impl DamageMarks {
         if as_index(sector) < self.whole.len() {
             self.spans.copy_sector(&from.spans, sector);
             self.passing.copy_sector(&from.passing, sector);
+            self.refused.copy_sector(&from.refused, sector);
             self.flipped.copy_sector(&from.flipped, sector);
         }
     }
@@ -389,5 +440,6 @@ impl DamageMarks {
             && (self.latent_in(&bytes_of(sector))).eq(other.latent_in(&bytes_of(sector)))
             && self.spans.0.get(&sector) == other.spans.0.get(&sector)
             && self.passing.0.get(&sector) == other.passing.0.get(&sector)
+            && self.refused.0.get(&sector) == other.refused.0.get(&sector)
     }
 }
