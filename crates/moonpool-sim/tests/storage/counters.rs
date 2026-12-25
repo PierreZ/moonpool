@@ -171,6 +171,8 @@ fn the_system_provider_reports_the_disk_counters() {
     assert_eq!(sample.process_cpu, Duration::ZERO);
     assert_eq!(sample.cores, 1);
     assert_eq!(sample.disk, Some(sim.disk_counters(owner)));
+    assert_eq!(sample.process_resident_bytes, None, "never the host's");
+    assert_eq!(sample.machine_memory, None, "never the host's");
 }
 
 #[test]

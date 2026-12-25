@@ -18,7 +18,7 @@ const worlds: Record<string, [string, string, string]> = {
   NetworkProvider: ["Network", "TCP sockets", "connections in memory, with faults"],
   RandomProvider: ["Random", "the system source", "the seed"],
   StorageProvider: ["Storage", "files", "a disk in memory, with a crash model"],
-  SystemProvider: ["System", "CPU and disk counters", "counters of the simulated machine"],
+  SystemProvider: ["System", "CPU, memory and disk counters", "counters of the simulated machine"],
 };
 // The rows come from `pub trait Providers`: a provider with no row here fails the build.
 const rows = homeFigures().providers.map((p: string) => {

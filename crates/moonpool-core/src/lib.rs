@@ -30,7 +30,7 @@
 //! | [`NetworkProvider`] | Real TCP (`TCP_NODELAY`) | Simulated TCP with faults | `bind`, `connect`, `accept` |
 //! | [`RandomProvider`] | Thread-local RNG | The run's one seeded stream | `random`, `random_range`, `random_bool` |
 //! | [`StorageProvider`] | Real filesystem, direct I/O | Simulated disk with faults | `open`, `rename`, `sync_dir`, positioned I/O |
-//! | [`SystemProvider`] | `getrusage`, `/proc` | Simulated CPU and disk counters | Cumulative CPU and disk busyness |
+//! | [`SystemProvider`] | `getrusage`, `/proc` | Simulated CPU and disk counters | Cumulative CPU and disk busyness, memory in use |
 //! | [`DatagramProvider`] (outside the bundle) | Real UDP | Simulated UDP with faults | `bind_udp`, `send_to`, `recv_from` |
 //! | [`UnixSocketProvider`] (outside the bundle) | Real Unix sockets | Simulated ones, with their files on the simulated disk | `bind_unix`, `connect_unix`, `pair_unix` |
 //! | [`Resolver`] (outside the bundle) | OS lookup | Scripted table | `host:port` to addresses |
@@ -82,7 +82,7 @@
 //!   I/O (an owned [`AlignedBuf`] is also the unit of zero-copy positioned
 //!   I/O: [`StorageFile::write_at_aligned`] and its siblings), [`BlockFile`]
 //!   for block addressing.
-//! - System: [`SystemSample`] and [`DiskCounters`], with the
+//! - System: [`SystemSample`], [`MachineMemory`] and [`DiskCounters`], with the
 //!   [`parse_proc_stat`] and [`parse_diskstats`] parsers.
 //! - Metrics: [`MetricsSource`], the registry-agnostic seam the simulation
 //!   report scrapes, and [`metrics::SeriesKey`], the series identity.
@@ -184,7 +184,8 @@ pub use system::CompioSystemProvider;
 #[cfg(feature = "tokio-providers")]
 pub use system::TokioSystemProvider;
 pub use system::{
-    DiskCounters, DiskSpace, SystemProvider, SystemSample, parse_diskstats, parse_proc_stat,
+    DiskCounters, DiskSpace, MachineMemory, SystemProvider, SystemSample, parse_diskstats,
+    parse_meminfo, parse_proc_stat, parse_statm,
 };
 #[cfg(feature = "compio-providers")]
 pub use task::{CompioJoinHandle, CompioTaskProvider};
