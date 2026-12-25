@@ -181,7 +181,8 @@ campaigns = { max-threads = 2 }
 # Model-based trace checks start TLC (a JVM, about a second) for each
 # checked trace: the two-phase commit example checks one trace per seed, the
 # Paxos walk of moonpool-walk checks a few, and a rejected trace costs a
-# second run.
+# second run. The Quint model of the same walk follows 200 seeds: about 4 s in
+# the debug profile locally.
 [[profile.default.overrides]]
-filter = 'binary(two_phase_trace) | package(moonpool-tla) | (package(moonpool-walk) & test(/^tlc_/))'
+filter = 'binary(two_phase_trace) | package(moonpool-tla) | (package(moonpool-walk) & test(/^(tlc|quint)_/))'
 slow-timeout = { period = "15s", terminate-after = 4 }

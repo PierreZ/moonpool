@@ -405,6 +405,7 @@ specification.
 | `moonpool-rpc-sim` | RPC simulation campaigns and oracles | no |
 | `moonpool-journal` | CLSTORE journal and key-value store: crash vs. corruption | yes |
 | `moonpool-walk` | Seeded random walk over sans-I/O state machines; no simulator | yes |
+| `moonpool-quint` | A Quint model that follows a test step by step in the same process | no |
 
 ## Using in production
 

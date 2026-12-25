@@ -28,3 +28,6 @@ workspace = true
 # not know a trace checker.
 [dev-dependencies]
 moonpool-tla = { path = "../moonpool-tla", version = "0.9.0" }
+# Tests only, and with no version, so the published crate does not name it: the
+# Quint model in `tests/paxos_quint` follows each step of the same walk.
+moonpool-quint = { path = "../moonpool-quint" }

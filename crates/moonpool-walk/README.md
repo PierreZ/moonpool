@@ -85,6 +85,9 @@ single-decree Paxos with a mutant that the walk catches.
   `Walk::run_each` hands each `Run` to a trace checker. `tests/paxos.rs`
   gives the events of a Paxos walk to `moonpool-tla`, and TLC checks them
   against a TLA+ spec of Paxos.
+- **A model beside the walk.** `Model::check` can compare the state with a
+  Quint model that took the same steps. `tests/paxos.rs` does this with
+  `moonpool-quint`, on every seed.
 - **Scripted schedules.** `Harness` is the same engine one step at a time: a
   schedule that a seed found becomes a named regression test, and
   `Walk::finish` ends it with the quiet tail of a walk.

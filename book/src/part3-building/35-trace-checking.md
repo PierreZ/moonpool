@@ -161,6 +161,6 @@ On a seed where nobody aborts, the first mutant ends in a state that looks fine:
 ## Cost and Limits
 
 - **One run, not the code.** An accepted trace says that this run is allowed. Coverage comes from the number and the quality of the runs, which is the simulation's job.
-- **About a second per trace.** Most of it is the start of the JVM. That is fine for tens of seeds in a test, and too slow for every seed of a long sweep: check a sample. A live check pays it once per chunk.
+- **About a second per trace.** Most of it is the start of the JVM. That is fine for tens of seeds in a test, and too slow for every seed of a long sweep: check a sample. A live check pays it once per chunk. A [Quint model beside the code](./37-quint-follower.md) judges every seed.
 - **32-bit integers.** Record large ids as strings, and map ballots or terms to small ranks if the spec compares them.
 - **A loose spec passes.** Trace checking cannot find a bug that the spec also allows. Keep TLC's own model checking for the spec.

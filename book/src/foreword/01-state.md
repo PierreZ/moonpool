@@ -21,6 +21,7 @@ The workspace holds eighteen crates. Thirteen are published to crates.io. Five a
 | `moonpool-prometheus` | `PrometheusSource`: the metrics your code already keeps, reported per node and across seeds. | Stable |
 | `moonpool-journal` | A CLSTORE journal: positions in any order, crash told apart from corruption, damage identified for repair from peers. | New. Rewritten this cycle. |
 | `moonpool-walk` | A seeded random walk over sans-I/O state machines: deliver, drop, duplicate, reorder, crash and restart with no executor, no network and no clock. Depends on `moonpool-assertions` and `moonpool-buggify` only. | New |
+| `moonpool-quint` | A Quint model that follows a test in the same process: each step of the code must be a step of the model, with the same state after it. Not published. | New |
 | `moonpool-rpc-sim` | The simulation harness, oracles and six CI campaigns for `moonpool-rpc`. Not published. | New |
 | `moonpool-sim-examples` | Runnable simulations found by `xtask`: maze, dungeon, axum (hyper is not deterministic: example only), journal, topology, metrics. Not published. | Stable |
 | `moonpool-wasm-demo` | The browser demo embedded in [Simulation in the Browser](../part4-integration/07-wasm.md). Not published. | Stable |
