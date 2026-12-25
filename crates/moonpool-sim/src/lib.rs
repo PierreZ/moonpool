@@ -340,10 +340,10 @@
 
 // Re-export core types for convenience
 pub use moonpool_core::{
-    Detach, DiskCounters, DiskSpace, NetworkProvider, OpenOptions, Providers, RandomProvider,
-    Resolver, SimulationError, SimulationResult, StorageFile, StorageProvider, SystemProvider,
-    SystemSample, TaskProvider, TcpListenerTrait, TimeError, TimeProvider, UnixListenerTrait,
-    UnixSocketProvider, check_unix_path,
+    Detach, DiskCounters, DiskSpace, MachineMemory, NetworkProvider, OpenOptions, Providers,
+    RandomProvider, Resolver, SimulationError, SimulationResult, StorageFile, StorageProvider,
+    SystemProvider, SystemSample, TaskProvider, TcpListenerTrait, TimeError, TimeProvider,
+    UnixListenerTrait, UnixSocketProvider, check_unix_path,
 };
 // Local (non-`Send`) provider traits: the sim backends implement them too, so
 // code written for a thread-per-core runtime runs under simulation.

@@ -60,7 +60,7 @@ Put a charge only on a hot path a profile shows: an encode or decode of a batch,
 
 ## Reading the Counters
 
-`SystemProvider` is the sixth provider. It reads **cumulative** CPU and disk counters the way the kernel exposes them (`getrusage`, `/proc/stat`, `/proc/diskstats`) and does no arithmetic. A caller takes two `SystemSample`s and divides the differences by the elapsed time, as FoundationDB's `getSystemStatistics` does:
+`SystemProvider` is the sixth provider. It reads **cumulative** CPU and disk counters the way the kernel exposes them (`getrusage`, `/proc/stat`, `/proc/diskstats`), with the memory in use, and does no arithmetic. A caller takes two `SystemSample`s and divides the differences by the elapsed time, as FoundationDB's `getSystemStatistics` does:
 
 ```rust
 // Inside a process: sample every 100 ms, as a load reporter would.
@@ -69,7 +69,7 @@ if let Ok(sample) = ctx.providers().system().sample("") {
 }
 ```
 
-A `SystemSample` carries `at`, `process_cpu`, `cores`, `machine_busy`, `machine_total`, `run_loop_busy`, `disk: Option<DiskCounters>` and `space: Option<DiskSpace>`. In production, `TokioSystemProvider` and `CompioSystemProvider` read the kernel. In simulation, with the model on, `process_cpu`, `machine_busy` and `run_loop_busy` are the time the core was busy up to the sample's instant, never past it, so `process_cpu ≤ at` always holds. One process per machine and one run loop per process make the three equal. With the model off they stay at zero. The disk counters are the simulated disk's own: `io_ticks` is the time with at least one operation in flight, so a stall or throttle episode makes it rise. FoundationDB turns its system monitor off in simulation. Moonpool does not, so the code that reads the counters runs under simulation too.
+A `SystemSample` carries `at`, `process_cpu`, `cores`, `machine_busy`, `machine_total`, `run_loop_busy`, `process_resident_bytes: Option<u64>`, `machine_memory: Option<MachineMemory>`, `disk: Option<DiskCounters>` and `space: Option<DiskSpace>`. The two memory fields are always `None` in simulation, which has no model of memory. In production, `TokioSystemProvider` and `CompioSystemProvider` read the kernel. In simulation, with the model on, `process_cpu`, `machine_busy` and `run_loop_busy` are the time the core was busy up to the sample's instant, never past it, so `process_cpu ≤ at` always holds. One process per machine and one run loop per process make the three equal. With the model off they stay at zero. The disk counters are the simulated disk's own: `io_ticks` is the time with at least one operation in flight, so a stall or throttle episode makes it rise. FoundationDB turns its system monitor off in simulation. Moonpool does not, so the code that reads the counters runs under simulation too.
 
 A workload checks what a process reported against the samples it was really given with `SimContext::system_samples(ip)` and `SimContext::disk_counters(ip)`.
 

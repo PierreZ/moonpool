@@ -694,6 +694,9 @@ impl SimWorld {
             machine_busy: busy,
             machine_total: at,
             run_loop_busy: Some(busy),
+            // No model of memory: the host's would differ between two runs.
+            process_resident_bytes: None,
+            machine_memory: None,
             disk: Some(inner.storage.disk_counters(ip, at)),
             space: inner.storage.disk_space(ip),
         };
