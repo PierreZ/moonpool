@@ -1748,9 +1748,7 @@ impl<P: ProviderBundle> WorkloadOrchestrator<P> {
                 // Down with no time to come back: it leaves its group's
                 // shard, and its copies of the code's shards are lost. The
                 // workload decided it, so the engine records it unjudged.
-                if let Some(book) = crate::runner::shard::ShardBook::of(env.state) {
-                    book.retired(ip);
-                }
+                sim.retired_in_shards(ip);
                 sim.reset_cpu_owner(ip);
                 sim.kill_connections_for_ip(ip, crate::network::sim::DeathNotice::Reset);
                 sim.set_slowness(ip, crate::Slowness::HEALTHY);

@@ -1,7 +1,8 @@
 //! What the engine read off each disk, kept until the disk changes.
 //!
-//! The engine reads whole disks: at each declaration, at each fault it
-//! judges, and several times a second of simulated time. Few of these reads
+//! The engine reads whole disks: at each declaration that changes a term of
+//! its shard, at each fault it judges, and several times a second of
+//! simulated time. Few of these reads
 //! find a change, so [`KeptReads`] answers a read again as long as nothing
 //! that it takes changed. A [`Versioned`] value says that it changed by its
 //! number, and [`DiskVersion`] holds the number of everything that the read

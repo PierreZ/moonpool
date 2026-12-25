@@ -305,6 +305,7 @@ impl StorageEngine {
             if unrepaired && !struck.is_empty() && !holds_records {
                 file.image.mark_misread(asked);
                 file.misread.extend(struck);
+                self.state.struck_files.insert(file_id);
                 assert_reachable!("disk fault: a misdirected read struck a file of no store");
             } else if unrepaired {
                 let records: Vec<_> = file.image.keys().overlapping(asked.clone()).collect();
