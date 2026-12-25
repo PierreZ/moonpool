@@ -346,7 +346,7 @@ impl StorageEngine {
             {
                 let gone = file.image.keys_past(0);
                 file.image.set_len(0);
-                self.state.records.retire(gone);
+                self.state.records.give_away(existing_id, gone);
             }
             if let Some(file) = self.state.files.get_mut(&existing_id) {
                 file.end_give_up_when_opened();
@@ -555,7 +555,8 @@ impl StorageEngine {
     /// the keys with it).
     fn retire_keys_of(&mut self, file_id: FileId) {
         if let Some(file) = self.state.files.get(&file_id) {
-            let keys = file.image.keys_past(0);
+            let gone = file.image.keys_past(0);
+            let keys = gone.into_iter().map(|(_, key)| key);
             self.state.records.retire(keys);
         }
     }
@@ -582,8 +583,11 @@ impl StorageEngine {
                     .flat_map(|synced| synced.files.values()),
             )
             .any(|id| *id == file_id);
-        let open = self.state.open_files().any(|id| id == file_id);
-        if !named && !open {
+        if named {
+            return;
+        }
+        self.state.records.deleted(file_id);
+        if !self.state.open_files().any(|id| id == file_id) {
             self.state.files.remove(&file_id);
             self.state.sockets.remove(&file_id);
         }
@@ -2314,7 +2318,11 @@ impl StorageEngine {
             self.state.take_back_writes(*file_id, &taken);
             if !keep_cache {
                 let kept = super::half_written::sectors_kept(&report);
-                self.state.records.kept_new(*file_id, &kept);
+                if let Some(file) = self.state.files.get(file_id) {
+                    self.state
+                        .records
+                        .kept_new((*file_id, &file.image), durable_before, &kept);
+                }
                 self.state.note_garbage(*file_id, durable_before, &report);
                 self.state.clip_units(*file_id);
             }
@@ -2329,11 +2337,7 @@ impl StorageEngine {
                 sector_events.push(event);
             }
             if let Some(keys) = keys_before {
-                kept_new.push((
-                    *file_id,
-                    keys,
-                    sectors_kept_new(&report).collect::<Vec<_>>(),
-                ));
+                kept_new.push((*file_id, keys, super::half_written::sectors_kept(&report)));
             }
             self.state.crash_reports.push(report);
         }
@@ -2741,17 +2745,6 @@ impl Default for StorageEngine {
     }
 }
 
-/// The sectors that kept their unsynced write. A clean crash keeps every
-/// one.
-fn sectors_kept_new(report: &FileCrashReport) -> impl Iterator<Item = u64> {
-    report
-        .resolutions
-        .iter()
-        .filter(|r| r.outcome == CrashOutcome::KeptNew)
-        .map(|r| r.sector)
-        .chain(report.clean_kept.iter().copied())
-}
-
 /// The read-only [`SimFaultEvent::StorageCrashSectors`] of one file's crash
 /// report, or `None` when the crash touched no sector and no length.
 fn crash_sectors_event(ip: IpAddr, report: &FileCrashReport) -> Option<SimFaultEvent> {
@@ -2778,7 +2771,7 @@ fn crash_sectors_event(ip: IpAddr, report: &FileCrashReport) -> Option<SimFaultE
         ip: ip.to_string(),
         path: report.path.clone(),
         kept_old: of(CrashOutcome::KeptOld),
-        kept_new: list(&mut sectors_kept_new(report)),
+        kept_new: list(&mut super::half_written::sectors_kept(report).into_iter()),
         clean: report.clean,
         lost: of(CrashOutcome::Lost),
         latent: of(CrashOutcome::LatentFault),

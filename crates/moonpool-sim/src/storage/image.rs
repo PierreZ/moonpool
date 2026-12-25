@@ -623,12 +623,10 @@ impl FileImage {
         }
     }
 
-    /// The keys that reads see on the bytes from `len` to the end.
-    pub(crate) fn keys_past(&self, len: u64) -> Vec<Key> {
-        self.keys
-            .overlapping(len..self.size().max(len))
-            .map(|(_, key)| key)
-            .collect()
+    /// The keys that reads see on the bytes from `len` to the end, each with
+    /// its bytes.
+    pub(crate) fn keys_past(&self, len: u64) -> Vec<(Range<u64>, Key)> {
+        self.keys.overlapping(len..self.size().max(len)).collect()
     }
 
     /// The keys of the bytes that reads see.

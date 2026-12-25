@@ -599,9 +599,7 @@ fn a_record_overtaken_on_its_padding_is_a_copy_before_the_sync() {
         put_sector(&data, 1).await;
         put_sector(&data, 0).await;
     });
-    let price = Hypothesis::damage("d/data", 0..SECTOR);
-    let view = sim.inner.read().storage.state.record_view(ip(), &price);
-    assert_eq!(view.damaged, damaged(&[("s", 0)]));
+    assert_eq!(price(&sim, "d/data", 0).damaged, damaged(&[("s", 0)]));
 }
 
 /// Record 6 took one hole of record 5, and a crash then lost the write that
@@ -642,4 +640,507 @@ fn a_crash_that_keeps_the_later_bytes_settles_them() {
     let sim = crashed(&config, job, |sim| id_at(sim, "d/hint", 0) == Some(2));
     corrupt(&sim, "d/data", 0);
     assert!(view(&sim).whole.is_empty(), "one bad location");
+}
+
+/// Two writes of the hint of record 0 are on their way for two declarations
+/// of it, and the later one lands first. The late one belongs to the last
+/// declaration too, so damage on the hint costs the record.
+#[test]
+fn a_write_that_a_later_one_passed_belongs_to_the_last_declaration() {
+    let mut sim = world(1);
+    let provider = sim.storage_provider(ip());
+    let world = sim.downgrade();
+    owned(&mut sim, async move {
+        let (hint, _data) = record_0(&provider).await;
+        let again = || {
+            moonpool_buggify::record!("s", 0, [("d/hint", 0..SECTOR), ("d/data", 0..SECTOR)]);
+        };
+        again();
+        latency(&world, 50);
+        let mut late = Box::pin(hint.write_at(0, &[7; SECTOR_BYTES]));
+        start(&mut late).await;
+        again();
+        latency(&world, 1);
+        put_sector(&hint, 0).await;
+        start(&mut late).await;
+        late.await.expect("write");
+        hint.sync_all().await.expect("sync");
+    });
+    assert_eq!(view(&sim), RecordView::default());
+    corrupt(&sim, "d/hint", 0);
+    assert_eq!(view(&sim).damaged, damaged(&[("s", 0)]));
+}
+
+/// Record 6 wrote over a half written declaration of record 5, and a crash
+/// took that back. The declaration is one that the code never finished, so
+/// the older copy of record 5 is the one that counts.
+#[test]
+fn a_crash_that_takes_the_later_bytes_back_leaves_the_older_copy() {
+    let job = |provider: crate::SimStorageProvider| async move {
+        let data = filled(&provider, "d/data", 4).await;
+        moonpool_buggify::record!("s", 5, [("d/data", 3 * SECTOR..4 * SECTOR)]);
+        put_sector(&data, 3).await;
+        moonpool_buggify::record!("s", 5, [("d/data", 0..2 * SECTOR)]);
+        put_sector(&data, 0).await;
+        data.sync_all().await.expect("sync");
+        moonpool_buggify::record!("s", 6, [("d/data", 0..2 * SECTOR)]);
+        put_other(&data, 0).await;
+        put_other(&data, 1).await;
+    };
+    let config = crate::StorageConfiguration::fast_local();
+    let sim = crashed(&config, job, |sim| {
+        // The crash tore nothing of record 6.
+        id_at(sim, "d/data", 0) == Some(5)
+            && !has_key(sim, "d/data", 1)
+            && view(sim) == RecordView::default()
+    });
+    corrupt(&sim, "d/data", 3);
+    assert_eq!(view(&sim).damaged, damaged(&[("s", 5)]));
+}
+
+/// Record 6 wrote over two sectors of record 5, and the crash kept them. The
+/// code gave that place away for good, so the older copy of record 5 is no
+/// copy.
+#[test]
+fn a_crash_that_keeps_the_later_bytes_leaves_the_place_given_away() {
+    let job = |provider: crate::SimStorageProvider| async move {
+        let data = filled(&provider, "d/data", 4).await;
+        moonpool_buggify::record!("s", 5, [("d/data", 3 * SECTOR..4 * SECTOR)]);
+        put_sector(&data, 3).await;
+        moonpool_buggify::record!("s", 5, [("d/data", 0..3 * SECTOR)]);
+        for sector in 0..3 {
+            put_sector(&data, sector).await;
+        }
+        data.sync_all().await.expect("sync");
+        moonpool_buggify::record!("s", 6, [("d/data", 0..2 * SECTOR)]);
+        put_sector(&data, 0).await;
+        put_sector(&data, 1).await;
+    };
+    let config = crate::StorageConfiguration::fast_local();
+    let sim = crashed(&config, job, |sim| id_at(sim, "d/data", 0) == Some(6));
+    corrupt(&sim, "d/data", 3);
+    assert_eq!(view(&sim), RecordView::default());
+    let inner = sim.inner.read();
+    assert!(inner.storage.state.records.overtaken.is_empty());
+}
+
+/// The same with a truncation in place of the later record: the crash brings
+/// the length back, and with it the half written declaration.
+#[test]
+fn a_crash_that_undoes_a_truncation_leaves_the_older_copy() {
+    let job = |provider: crate::SimStorageProvider| async move {
+        let hint = filled(&provider, "d/hint", 1).await;
+        let data = filled(&provider, "d/data", 1).await;
+        moonpool_buggify::record!("s", 5, [("d/hint", 0..SECTOR)]);
+        put_sector(&hint, 0).await;
+        hint.sync_all().await.expect("sync");
+        moonpool_buggify::record!("s", 5, [("d/data", 0..2 * SECTOR)]);
+        put_sector(&data, 0).await;
+        data.sync_all().await.expect("sync");
+        moonpool_buggify::record!("s", 6, [("d/data", SECTOR..2 * SECTOR)]);
+        put_sector(&data, 1).await;
+        data.set_len(0).await.expect("cut");
+    };
+    let config = crate::StorageConfiguration::fast_local();
+    let sim = crashed(&config, job, |sim| {
+        id_at(sim, "d/data", 0) == Some(5) && !has_key(sim, "d/data", 1)
+    });
+    assert_eq!(view(&sim), RecordView::default());
+    corrupt(&sim, "d/hint", 0);
+    assert_eq!(view(&sim).damaged, damaged(&[("s", 5)]));
+}
+
+/// Record 2 took the place of the hint of record 1 with no sync, and the
+/// code then deleted that file for good. No crash gives the place back, so
+/// the entry of record 1 is the only location that can be bad.
+#[test]
+fn a_file_that_is_deleted_for_good_settles_what_was_taken_in_it() {
+    let mut sim = world(1);
+    let provider = sim.storage_provider(ip());
+    owned(&mut sim, async move {
+        let hint = take_the_hint_of_record_1(&provider).await;
+        provider.delete("d/hint").await.expect("delete");
+        provider.sync_dir("d").await.expect("sync the directory");
+        drop(hint);
+    });
+    corrupt(&sim, "d/data", 0);
+    assert!(view(&sim).whole.is_empty(), "one bad location");
+    let inner = sim.inner.read();
+    assert!(inner.storage.state.records.overtaken.is_empty());
+}
+
+/// Before the sync of the directory, a crash can bring the file back with
+/// the old bytes.
+#[test]
+fn a_delete_that_a_crash_can_undo_settles_nothing() {
+    let mut sim = world(1);
+    let provider = sim.storage_provider(ip());
+    owned(&mut sim, async move {
+        let hint = take_the_hint_of_record_1(&provider).await;
+        provider.delete("d/hint").await.expect("delete");
+        drop(hint);
+    });
+    corrupt(&sim, "d/data", 0);
+    assert!(view(&sim).whole.contains("s"), "both locations are bad");
+}
+
+/// Declare record 5 on two sectors, let record 6 take the second one, and
+/// keep record 5 where it is. `sync_first` says whether the bytes of
+/// record 6 are durable when the code keeps record 5.
+async fn keep_a_record_with_taken_padding(provider: crate::SimStorageProvider, sync_first: bool) {
+    use moonpool_buggify::record::Location;
+    let data = filled(&provider, "d/data", 2).await;
+    moonpool_buggify::record!("s", 5, [("d/data", 0..2 * SECTOR)]);
+    moonpool_buggify::record!("s", 6, [("d/data", SECTOR..2 * SECTOR)]);
+    put_sector(&data, 0).await;
+    if sync_first {
+        put_sector(&data, 1).await;
+        data.sync_all().await.expect("sync");
+    } else {
+        data.sync_all().await.expect("sync");
+        put_sector(&data, 1).await;
+    }
+    moonpool_buggify::record!("s", 5, [Location::kept("d/data", 0..2 * SECTOR)]);
+}
+
+/// What the disk of `sim` costs when a hole counts as damage.
+fn view_of_holes(sim: &SimWorld) -> RecordView {
+    let holes = Hypothesis {
+        holes: crate::storage::sim::records::Holes::Damaged,
+        ..Hypothesis::default()
+    };
+    view_of(sim, &holes)
+}
+
+/// What damage on the sector `sector` of `path` would leave.
+fn price(sim: &SimWorld, path: &str, sector: u64) -> RecordView {
+    let bytes = sector * SECTOR..(sector + 1) * SECTOR;
+    view_of(sim, &Hypothesis::damage(path, bytes))
+}
+
+/// Make each write to a disk of `world` last `millis`.
+fn latency(world: &crate::WeakSimWorld, millis: u64) {
+    let mut config = crate::StorageConfiguration::fast_local();
+    let time = std::time::Duration::from_millis(millis);
+    config.write_latency = crate::LatencyDistribution::Uniform {
+        start: time,
+        end: time,
+    };
+    let mut world = world.upgrade().expect("the world runs");
+    world.set_storage_config(config);
+}
+
+/// Write other bytes than [`put_sector`] in the sector `sector` of `file`: a
+/// crash can roll back only a sector whose bytes changed.
+async fn put_other(file: &File, sector: u64) {
+    let bytes = [9; SECTOR_BYTES];
+    (file.write_at(sector * SECTOR, &bytes).await).expect("write");
+}
+
+/// The padding of a kept record that another record took is no hole, once no
+/// crash can take the other record back.
+#[test]
+fn the_padding_that_a_kept_record_gave_away_is_no_hole() {
+    for sync_first in [false, true] {
+        let mut sim = world(1);
+        let provider = sim.storage_provider(ip());
+        owned(&mut sim, async move {
+            keep_a_record_with_taken_padding(provider.clone(), sync_first).await;
+            if !sync_first {
+                let data = provider.open("d/data", OpenOptions::read_write());
+                let data = data.await.expect("open");
+                data.sync_all().await.expect("sync");
+            }
+        });
+        assert_eq!(view_of_holes(&sim), RecordView::default(), "{sync_first}");
+        corrupt(&sim, "d/data", 0);
+        assert_eq!(view(&sim).damaged, damaged(&[("s", 5)]), "{sync_first}");
+    }
+}
+
+/// A crash that takes the other record back leaves the hole.
+#[test]
+fn the_padding_that_a_crash_gives_back_is_a_hole() {
+    let job = |provider| keep_a_record_with_taken_padding(provider, false);
+    let config = crate::StorageConfiguration::fast_local();
+    let sim = crashed(&config, job, |sim| !has_key(sim, "d/data", 1));
+    assert_eq!(view_of_holes(&sim).damaged, damaged(&[("s", 5)]));
+}
+
+/// The later write of the hint landed first, and nothing of the first
+/// declaration was adopted. Its hint is gone by the code's own act, and
+/// damage on its old entry is not a second bad location.
+#[test]
+fn a_write_that_a_later_one_passed_leaves_no_bad_location() {
+    let mut sim = world(1);
+    let provider = sim.storage_provider(ip());
+    let world = sim.downgrade();
+    owned(&mut sim, async move {
+        let hint = filled(&provider, "d/hint", 1).await;
+        let data = filled(&provider, "d/data", 2).await;
+        moonpool_buggify::record!("s", 0, [("d/hint", 0..SECTOR), ("d/data", 0..SECTOR)]);
+        put_sector(&data, 0).await;
+        latency(&world, 50);
+        let mut late = Box::pin(hint.write_at(0, &[7; SECTOR_BYTES]));
+        start(&mut late).await;
+        moonpool_buggify::record!(
+            "s",
+            0,
+            [("d/hint", 0..SECTOR), ("d/data", SECTOR..2 * SECTOR)]
+        );
+        latency(&world, 1);
+        put_sector(&data, 1).await;
+        put_sector(&hint, 0).await;
+        late.await.expect("write");
+        hint.sync_all().await.expect("sync");
+        data.sync_all().await.expect("sync");
+    });
+    assert_eq!(view(&sim), RecordView::default());
+    assert_eq!(price(&sim, "d/data", 0), RecordView::default());
+    assert_eq!(price(&sim, "d/data", 1).damaged, damaged(&[("s", 0)]));
+}
+
+/// The price of a crash is what the crash leaves: it can take back the bytes
+/// that hide the older copy of record 5, and that copy is damaged.
+#[test]
+fn a_crash_that_shows_a_damaged_older_copy_has_its_price() {
+    let job = |provider: crate::SimStorageProvider| async move {
+        let data = filled(&provider, "d/data", 5).await;
+        moonpool_buggify::record!("s", 5, [("d/data", 4 * SECTOR..5 * SECTOR)]);
+        put_sector(&data, 4).await;
+        moonpool_buggify::record!("s", 5, [("d/data", 0..3 * SECTOR)]);
+        put_sector(&data, 0).await;
+        put_sector(&data, 1).await;
+        data.sync_all().await.expect("sync");
+        moonpool_buggify::record!("s", 6, [("d/data", 0..SECTOR)]);
+        put_other(&data, 0).await;
+        moonpool_buggify::record!("s", 7, [("d/data", 2 * SECTOR..3 * SECTOR)]);
+        put_sector(&data, 2).await;
+    };
+    let is_undone =
+        |sim: &SimWorld| id_at(sim, "d/data", 0) == Some(5) && !has_key(sim, "d/data", 2);
+    let crash = Hypothesis {
+        crash: true,
+        durable: true,
+        ..Hypothesis::default()
+    };
+    let undone = (0..60).any(|seed| {
+        let mut sim = world(seed);
+        sim.set_storage_config(crate::StorageConfiguration::fast_local());
+        let provider = sim.storage_provider(ip());
+        owned(&mut sim, job(provider));
+        corrupt(&sim, "d/data", 4);
+        assert_eq!(view_of(&sim, &crash).damaged, damaged(&[("s", 5)]));
+        sim.simulate_crash_for_process(ip(), true);
+        let undone = is_undone(&sim);
+        assert!(!undone || view(&sim).damaged == damaged(&[("s", 5)]));
+        undone
+    });
+    assert!(undone, "some seed has this crash");
+}
+
+/// The crash takes back the later write and the one below it, and keeps the
+/// other sector of record 5. That is a torn record, so the older copy counts.
+#[test]
+fn a_crash_that_gives_back_neither_key_leaves_the_older_copy() {
+    let job = |provider: crate::SimStorageProvider| async move {
+        let data = filled(&provider, "d/data", 4).await;
+        moonpool_buggify::record!("s", 5, [("d/data", 3 * SECTOR..4 * SECTOR)]);
+        put_sector(&data, 3).await;
+        data.sync_all().await.expect("sync");
+        moonpool_buggify::record!("s", 5, [("d/data", 0..2 * SECTOR)]);
+        put_sector(&data, 0).await;
+        put_sector(&data, 1).await;
+        moonpool_buggify::record!("s", 6, [("d/data", 0..SECTOR)]);
+        put_sector(&data, 0).await;
+    };
+    let config = crate::StorageConfiguration::fast_local();
+    let sim = crashed(&config, job, |sim| {
+        !has_key(sim, "d/data", 0) && id_at(sim, "d/data", 1) == Some(5)
+    });
+    assert_eq!(price(&sim, "d/data", 3).damaged, damaged(&[("s", 5)]));
+}
+
+/// A clean crash keeps every byte, so it settles what record 2 took.
+#[test]
+fn a_clean_crash_settles_the_later_bytes() {
+    let job = |provider: crate::SimStorageProvider| async move {
+        let _hint = take_the_hint_of_record_1(&provider).await;
+    };
+    let config = crate::StorageConfiguration::fast_local();
+    let sim = crashed(&config, job, |sim| {
+        let inner = sim.inner.read();
+        let reports = &inner.storage.state.crash_reports;
+        reports.iter().any(|report| !report.clean_kept.is_empty())
+    });
+    corrupt(&sim, "d/data", 0);
+    assert!(view(&sim).whole.is_empty(), "one bad location");
+}
+
+/// A rename over the file takes it away as a delete does.
+#[test]
+fn a_file_that_is_replaced_for_good_settles_what_was_taken_in_it() {
+    let mut sim = world(1);
+    let provider = sim.storage_provider(ip());
+    owned(&mut sim, async move {
+        let _hint = take_the_hint_of_record_1(&provider).await;
+        let _new = filled(&provider, "d/new", 1).await;
+        let renamed = provider.rename("d/new", "d/hint");
+        renamed.await.expect("rename");
+        provider.sync_dir("d").await.expect("sync the directory");
+    });
+    assert!(price(&sim, "d/data", 0).whole.is_empty());
+    let inner = sim.inner.read();
+    assert!(inner.storage.state.records.overtaken.is_empty());
+}
+
+/// Record 5 was whole, and a later batch took its padding. The code keeps
+/// record 5: it has no hole.
+#[test]
+fn the_padding_that_a_whole_record_gave_away_is_no_hole() {
+    use moonpool_buggify::record::Location;
+    for sync_first in [false, true] {
+        let mut sim = world(1);
+        let provider = sim.storage_provider(ip());
+        owned(&mut sim, async move {
+            let data = filled(&provider, "d/data", 2).await;
+            moonpool_buggify::record!("s", 5, [("d/data", 0..2 * SECTOR)]);
+            put_sector(&data, 0).await;
+            put_sector(&data, 1).await;
+            data.sync_all().await.expect("sync");
+            moonpool_buggify::record!("s", 6, [("d/data", SECTOR..2 * SECTOR)]);
+            put_other(&data, 1).await;
+            if sync_first {
+                data.sync_all().await.expect("sync");
+            }
+            moonpool_buggify::record!("s", 5, [Location::kept("d/data", 0..2 * SECTOR)]);
+            data.sync_all().await.expect("sync");
+        });
+        assert_eq!(view_of_holes(&sim), RecordView::default(), "{sync_first}");
+        let costs = price(&sim, "d/data", 0).damaged;
+        assert_eq!(costs, damaged(&[("s", 5)]), "{sync_first}");
+    }
+}
+
+/// A third record takes that padding again: it is still no hole.
+#[test]
+fn the_padding_that_two_records_took_is_no_hole() {
+    let mut sim = world(1);
+    let provider = sim.storage_provider(ip());
+    owned(&mut sim, async move {
+        keep_a_record_with_taken_padding(provider.clone(), false).await;
+        let data = provider.open("d/data", OpenOptions::read_write());
+        let data = data.await.expect("open");
+        moonpool_buggify::record!("s", 7, [("d/data", SECTOR..2 * SECTOR)]);
+        put_sector(&data, 1).await;
+        data.sync_all().await.expect("sync");
+    });
+    assert_eq!(id_at(&sim, "d/data", 1), Some(7));
+    assert_eq!(view_of_holes(&sim), RecordView::default());
+}
+
+/// A crash cut record 5, and record 6 then took the sector that never landed.
+/// The code keeps record 5 all the same: that is a hole.
+#[test]
+fn a_record_that_a_crash_cut_keeps_its_hole_under_another_record() {
+    use moonpool_buggify::record::Location;
+    let mut sim = world(1);
+    let provider = sim.storage_provider(ip());
+    owned(&mut sim, async move {
+        let data = filled(&provider, "d/data", 2).await;
+        moonpool_buggify::record!("s", 5, [("d/data", 0..2 * SECTOR)]);
+        put_sector(&data, 0).await;
+        data.sync_all().await.expect("sync");
+    });
+    sim.simulate_crash_for_process(ip(), true);
+    let provider = sim.storage_provider(ip());
+    owned(&mut sim, async move {
+        let data = provider.open("d/data", OpenOptions::read_write());
+        let data = data.await.expect("open");
+        moonpool_buggify::record!("s", 6, [("d/data", SECTOR..2 * SECTOR)]);
+        put_sector(&data, 1).await;
+        data.sync_all().await.expect("sync");
+        moonpool_buggify::record!("s", 5, [Location::kept("d/data", 0..2 * SECTOR)]);
+    });
+    assert_eq!(view_of_holes(&sim).damaged, damaged(&[("s", 5)]));
+}
+
+/// The code writes the taken padding of a kept record again: the bytes are
+/// those of the kept record, as in any hole.
+#[test]
+fn a_kept_record_takes_a_write_over_its_taken_padding() {
+    for sync_first in [true, false] {
+        let mut sim = world(1);
+        let provider = sim.storage_provider(ip());
+        owned(&mut sim, async move {
+            keep_a_record_with_taken_padding(provider.clone(), sync_first).await;
+            let data = provider.open("d/data", OpenOptions::read_write());
+            let data = data.await.expect("open");
+            put_sector(&data, 1).await;
+            data.sync_all().await.expect("sync");
+        });
+        assert_eq!(view_of_holes(&sim), RecordView::default());
+        let costs = price(&sim, "d/data", 1);
+        assert_eq!(costs.damaged, damaged(&[("s", 5)]), "{sync_first}");
+        assert!(costs.whole.is_empty(), "{sync_first}");
+    }
+}
+
+/// Record 5 is whole, record 6 took its second sector with no sync, and the
+/// code kept record 5. The crash gives the sector back, so record 5 is whole
+/// again.
+#[test]
+fn a_crash_that_gives_a_kept_record_its_padding_back_leaves_it_whole() {
+    use moonpool_buggify::record::Location;
+    let job = |provider: crate::SimStorageProvider| async move {
+        let data = filled(&provider, "d/data", 2).await;
+        moonpool_buggify::record!("s", 5, [("d/data", 0..2 * SECTOR)]);
+        put_sector(&data, 0).await;
+        put_sector(&data, 1).await;
+        data.sync_all().await.expect("sync");
+        moonpool_buggify::record!("s", 6, [("d/data", SECTOR..2 * SECTOR)]);
+        put_other(&data, 1).await;
+        moonpool_buggify::record!("s", 5, [Location::kept("d/data", 0..2 * SECTOR)]);
+    };
+    let config = crate::StorageConfiguration::fast_local();
+    // The price of that crash says so before it comes.
+    let mut sim = world(1);
+    let provider = sim.storage_provider(ip());
+    owned(&mut sim, job(provider));
+    let crash = Hypothesis {
+        crash: true,
+        durable: true,
+        ..Hypothesis::damage("d/data", 0..SECTOR)
+    };
+    let costs = view_of(&sim, &crash);
+    assert_eq!(costs.damaged, damaged(&[("s", 5)]));
+    assert!(costs.whole.is_empty(), "one record");
+
+    let sim = crashed(&config, job, |sim| id_at(sim, "d/data", 1) == Some(5));
+    assert_eq!(view_of_holes(&sim), RecordView::default());
+    let costs = price(&sim, "d/data", 0);
+    assert_eq!(costs.damaged, damaged(&[("s", 5)]));
+    assert!(costs.whole.is_empty(), "one record");
+}
+
+/// The code truncates a record in part, and the crash keeps that: the code
+/// gave the place away for good, so the older copy is no copy.
+#[test]
+fn a_crash_that_keeps_a_truncation_leaves_the_place_given_away() {
+    let job = |provider: crate::SimStorageProvider| async move {
+        let hint = filled(&provider, "d/hint", 1).await;
+        let data = filled(&provider, "d/data", 2).await;
+        moonpool_buggify::record!("s", 5, [("d/hint", 0..SECTOR)]);
+        put_sector(&hint, 0).await;
+        hint.sync_all().await.expect("sync");
+        moonpool_buggify::record!("s", 5, [("d/data", 0..2 * SECTOR)]);
+        put_sector(&data, 0).await;
+        put_sector(&data, 1).await;
+        data.sync_all().await.expect("sync");
+        data.set_len(SECTOR).await.expect("cut");
+    };
+    let config = crate::StorageConfiguration::fast_local();
+    let sim = crashed(&config, job, |sim| !has_key(sim, "d/data", 1));
+    assert_eq!(id_at(&sim, "d/data", 0), Some(5));
+    assert_eq!(price(&sim, "d/hint", 0), RecordView::default());
 }
