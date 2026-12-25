@@ -323,6 +323,7 @@ impl StorageState {
         if let Some(file) = self.files.get_mut(&file_id) {
             file.struck.extend(sectors);
             file.forget_repaired_strikes();
+            self.struck_files.insert(file_id);
         }
     }
 
@@ -332,6 +333,7 @@ impl StorageState {
         if let Some(file) = self.files.get_mut(&file_id) {
             file.wrong_for_boots.extend(sectors);
             file.forget_repaired_strikes();
+            self.struck_files.insert(file_id);
         }
     }
 
@@ -346,6 +348,17 @@ impl StorageState {
     /// sees, or the one on the disk for a file that has no other.
     fn struck_names(&self, ip: IpAddr) -> BTreeMap<FileId, &str> {
         let mut struck = BTreeMap::new();
+        // Most disks have no strike, and each write and each sync asks. The
+        // names of a machine can be many.
+        let on_disk = |file: &FileState| file.owner_ip == ip && file.has_strikes();
+        let mut files = self.struck_files.iter().filter_map(|id| self.files.get(id));
+        if !files.any(|file| on_disk(file)) {
+            if self.kept.is_checked() {
+                let missed = self.files.values().any(|file| on_disk(file));
+                assert!(!missed, "a struck file of {ip} is not in the set");
+            }
+            return struck;
+        }
         for names in [&self.path_to_file, &self.durable_paths] {
             let of_machine = names
                 .range((ip, String::new())..)
@@ -383,6 +396,9 @@ impl StorageState {
                 }
             }
         }
+        let files = &self.files;
+        self.struck_files
+            .retain(|file_id| files.get(file_id).is_some_and(|file| file.has_strikes()));
     }
 
     /// The code of `ip` renamed the file at `from` to `to`. A file with a
@@ -3404,6 +3420,130 @@ mod tests {
 
     fn names(shards: &[&str]) -> BTreeSet<String> {
         shards.iter().map(ToString::to_string).collect()
+    }
+
+    /// A `shard!` call that repeats the terms of its shard reads no disk: the
+    /// engine still sees what its last read showed. A call that changes a
+    /// term reads the disks, and so does the read before a judgement.
+    #[test]
+    fn only_a_declaration_that_changes_a_term_reads_the_disks() {
+        let calls: [(&str, bool, fn()); 8] = [
+            ("the sets again", false, || {
+                moonpool_buggify::shard!("s", members = [A, B, C]);
+            }),
+            ("the rule again", false, || {
+                moonpool_buggify::shard!("s", keep = Keep::Majority, members = [C, B, A]);
+            }),
+            ("it repairs, again", false, || {
+                moonpool_buggify::shard!("s", members = [A, B, C], repairs = true);
+            }),
+            ("gone and back", true, || {
+                moonpool_buggify::shard!("s", gone);
+                moonpool_buggify::shard!("s", keep = Keep::Majority, members = [A, B, C]);
+            }),
+            ("another rule", true, || {
+                moonpool_buggify::shard!("s", keep = Keep::AtLeast(1), members = [A, B, C]);
+            }),
+            ("another set", true, || {
+                moonpool_buggify::shard!("s", members = [A, B]);
+            }),
+            ("a move", true, || {
+                moonpool_buggify::shard!("s", members = [A, B, C], next = [A, B]);
+            }),
+            ("no repair", true, || {
+                moonpool_buggify::shard!("s", members = [A, B, C], repairs = false);
+            }),
+        ];
+        for (case, reads, call) in calls {
+            let (mut sim, book) = world();
+            sink_of(&sim, &book);
+            write_record(&mut sim, A, "d/f", None, true);
+            sim.refresh_shard_copies(None);
+            // Damage that no read showed yet.
+            let hit = (sim.inner.write().storage).corrupt_bytes(ip(A), "d/f", 0..512);
+            hit.expect("corrupt");
+            assert!(!book.knows_damaged(ip(A), "s"), "{case}: no read yet");
+            call();
+            assert_eq!(book.knows_damaged(ip(A), "s"), reads, "{case}");
+            sim.refresh_shard_copies(None);
+            assert!(book.knows_damaged(ip(A), "s"), "{case}: a read shows it");
+        }
+        moonpool_buggify::shard::clear_sink();
+    }
+
+    /// The calls of `shard!` land in `book`.
+    fn sink_of(sim: &SimWorld, book: &ShardBook) {
+        let sink = crate::runner::shard::ShardSink::new(book.clone(), sim.downgrade());
+        moonpool_buggify::shard::set_sink(Box::new(sink));
+    }
+
+    /// The code says the terms of its shard again.
+    fn restate() {
+        moonpool_buggify::shard!("s", members = [A, B, C]);
+    }
+
+    /// The workload retires a machine just after a fault that no read showed
+    /// yet. The fault took the last copy that the rule allows, so the loss of
+    /// the retired copy is the workload's, not the engine's.
+    #[test]
+    fn a_retired_machine_counts_after_the_fault_before_it() {
+        let (mut sim, book) = world();
+        sink_of(&sim, &book);
+        for at in [A, B, C] {
+            write_record(&mut sim, at, "d/f", Some(1), true);
+        }
+        sim.refresh_shard_copies(None);
+        let placed = sim.corrupt_process_file_bytes_gated(ip(A), "d/f", 0..512);
+        assert!(placed.expect("file"));
+        restate();
+        sim.retired_in_shards(ip(C));
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.tick(Duration::from_millis(1)), Vec::new());
+        assert_eq!(book.below_rule().len(), 1, "one copy is left of three");
+        moonpool_buggify::shard::clear_sink();
+    }
+
+    /// One read shows a fault on C, and a record that the code of A holds
+    /// with a part that never landed. The fault came first, whatever the
+    /// order of the machines.
+    #[test]
+    fn a_hole_of_the_code_counts_after_the_fault_before_it() {
+        let (mut sim, book) = cut_record();
+        sink_of(&sim, &book);
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.tick(Duration::from_millis(1)), Vec::new());
+        let placed = sim.corrupt_process_file_bytes_gated(ip(C), "d/data", 0..1);
+        assert!(placed.expect("file"));
+        restate();
+        say_again_on(&mut sim, A, true, None);
+        sim.refresh_shard_copies(None);
+        assert_eq!(book.tick(Duration::from_millis(2)), Vec::new());
+        assert_eq!(book.below_rule().len(), 1, "B holds the one good record");
+        moonpool_buggify::shard::clear_sink();
+    }
+
+    /// A call that repeats the terms cancels a decided wipe that the shard
+    /// cannot take any more, also for a loss that no read showed yet.
+    #[test]
+    fn the_same_terms_again_cancel_a_wipe_that_the_shard_needs() {
+        // The code of A holds a record with a part that never landed.
+        let (mut sim, book) = cut_record();
+        sink_of(&sim, &book);
+        let wipe = Fault::Wipe(ip(C));
+        sim.admit_fault(&wipe).expect("A and B stay");
+        say_again_on(&mut sim, A, true, None);
+        restate();
+        assert!(book.cancelled_wipe(ip(C)).is_some(), "a hole on A");
+
+        // The first record of the shard lands on A, so B and C hold none.
+        let (mut sim, book) = world();
+        sink_of(&sim, &book);
+        restate();
+        sim.admit_fault(&wipe).expect("A and B stay");
+        write_record(&mut sim, A, "d/f", Some(1), true);
+        restate();
+        assert!(book.cancelled_wipe(ip(C)).is_some(), "the first record");
+        moonpool_buggify::shard::clear_sink();
     }
 
     /// A crash that loses an unsynced directory costs the copy until a

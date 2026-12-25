@@ -703,6 +703,10 @@ pub(crate) struct StorageState {
     /// judged without it. The end of the boot removes the entry.
     pub(crate) draining: BTreeSet<IpAddr>,
     pub(crate) files: BTreeMap<FileId, Versioned<FileState>>,
+    /// Every file that [has strikes](FileState::has_strikes). It can also hold
+    /// a file whose strikes ended, until the next
+    /// [`settle_strikes`](Self::settle_strikes).
+    pub(super) struck_files: BTreeSet<FileId>,
     /// The files that are Unix sockets, each with the owner of its disk (see
     /// `sockets.rs`). None of them is in `files`. A file with a name never
     /// leaves the one map for the other, so the version of the names stands
@@ -828,6 +832,7 @@ impl StorageState {
             kill_decided: BTreeSet::new(),
             draining: BTreeSet::new(),
             files: BTreeMap::new(),
+            struck_files: BTreeSet::new(),
             sockets: BTreeMap::new(),
             handles: BTreeMap::new(),
             path_to_file: BTreeMap::new().into(),

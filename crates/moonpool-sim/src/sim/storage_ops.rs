@@ -357,6 +357,17 @@ impl SimWorld {
         book.crash_landed(ip);
     }
 
+    /// The machine at `ip` is retired. The copies are read off the disks
+    /// first, as for a [recorded fault](Self::record_fault). Draws no
+    /// randomness.
+    pub(crate) fn retired_in_shards(&self, ip: IpAddr) {
+        let inner = self.inner.read();
+        if let Some(book) = inner.storage.shard_book() {
+            inner.storage.refresh_shards();
+            book.retired(ip);
+        }
+    }
+
     /// Read the copies of the shards `names` (every shard for `None`) off
     /// the disks into the fault engine. Draws no randomness.
     pub(crate) fn refresh_shard_copies(&self, names: Option<&[String]>) {

@@ -467,6 +467,33 @@ impl ShardBook {
         self.add_group(group, &[ip], &config);
     }
 
+    /// Whether `declaration` repeats the terms that its shard has now: the
+    /// same sets, rule and way of repair. Code that restates its shards at
+    /// each turn makes many of these. `false` while a wipe is decided: the
+    /// call can cancel it, for a loss that no read showed yet.
+    pub(crate) fn restates(&self, declaration: &Declaration) -> bool {
+        let book = self.lock();
+        let Declaration {
+            name,
+            keep,
+            sets: Some(sets),
+            repairs,
+            ..
+        } = declaration
+        else {
+            return false;
+        };
+        let wiping = |ip| book.engine.live(ip) == Live::Wiping;
+        if book.engine.machines().any(wiping) {
+            return false;
+        }
+        let sets: Vec<BTreeSet<IpAddr>> = (sets.iter())
+            .map(|set| book.ips(set).0.into_iter().collect())
+            .collect();
+        book.engine.restates(name, *keep, &sets)
+            && repairs.is_none_or(|repairs| repairs == book.engine.repairs(name))
+    }
+
     /// Record one declaration of `declarer` at `at`.
     pub(crate) fn declare(&self, declarer: Option<IpAddr>, at: Duration, declaration: Declaration) {
         let mut book = self.lock();
@@ -765,6 +792,11 @@ impl ShardBook {
         // judged once every disk of this read told whether the shard is
         // keyed: a later disk may be the first to show it.
         let mut unkeyed: Vec<(IpAddr, String)> = Vec::new();
+        // The copies that the code itself holds with a part that never
+        // landed come last. The disks are read before each fault is judged,
+        // so a fault that this read is the first to show landed before the
+        // code said so, and took its room first.
+        let mut holed: Vec<(IpAddr, String, CopyRead)> = Vec::new();
         let judged = !book.unjudged;
         for (ip, held, mut marks) in marks {
             if judged {
@@ -778,13 +810,21 @@ impl ShardBook {
                     records: marks.records.remove(&name).unwrap_or_default(),
                     holed: marks.holed.remove(&name).unwrap_or_default(),
                 };
-                book.engine.copy_read(ip, &name, read);
-                if marks.keyed.contains(&name) {
+                let keyed = marks.keyed.contains(&name);
+                if read.holed.is_empty() {
+                    book.engine.copy_read(ip, &name, read);
+                } else {
+                    holed.push((ip, name.clone(), read));
+                }
+                if keyed {
                     book.engine.keyed(ip, &name);
                 } else {
                     unkeyed.push((ip, name));
                 }
             }
+        }
+        for (ip, name, read) in holed {
+            book.engine.copy_read(ip, &name, read);
         }
         book.engine.expect_nothing();
         for (ip, name) in unkeyed {
@@ -915,7 +955,9 @@ impl ShardBook {
 
     /// The machine at `ip` is retired: it leaves the shards its group
     /// makes (a `Static` group's shard, a `Dynamic` group's guard), so the
-    /// group shrinks, and it is down for good.
+    /// group shrinks, and it is down for good. Read the disks first
+    /// (`SimWorld::retired_in_shards`): the loss is judged against what is
+    /// left now.
     pub(crate) fn retired(&self, ip: IpAddr) {
         let mut book = self.lock();
         let book = &mut *book;
@@ -1066,9 +1108,17 @@ impl Sink for ShardSink {
             .as_ref()
             .map_or(Duration::ZERO, crate::sim::SimWorld::current_time);
         // The engine judges what the declaration changes from the disks as
-        // they are now, not as its last read left them.
-        if let Ok(world) = &world {
-            world.refresh_shard_copies(Some(std::slice::from_ref(&declaration.name)));
+        // they are now, not as its last read left them. A declaration that
+        // changes nothing needs no read: the engine reads the disks before
+        // each fault that it judges or records, and every 100 ms.
+        let read = |world: &crate::sim::SimWorld, name: &String| {
+            world.refresh_shard_copies(Some(std::slice::from_ref(name)));
+        };
+        let restates = self.book.restates(&declaration);
+        if let Ok(world) = &world
+            && !restates
+        {
+            read(world, &declaration.name);
         }
         let declarer = crate::executor::current_owner();
         tracing::debug!(
@@ -1089,8 +1139,10 @@ impl Sink for ShardSink {
         // read for the shard yet: read them now, so a copy that holds no
         // record of a keyed shard counts empty before any fault is judged
         // or lands ([`Engine::unkeyed`]).
-        if let Ok(world) = &world {
-            world.refresh_shard_copies(Some(&[name]));
+        if let Ok(world) = &world
+            && !restates
+        {
+            read(world, &name);
         }
     }
 }

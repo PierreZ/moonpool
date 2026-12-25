@@ -2139,6 +2139,15 @@ impl Engine {
         }
     }
 
+    /// Whether a declaration of the shard `name` with these terms changes
+    /// nothing: it has this rule (or gives none) and these sets already.
+    #[must_use]
+    pub fn restates(&self, name: &str, keep: Option<Keep>, sets: &[BTreeSet<IpAddr>]) -> bool {
+        self.shards.get(name).is_some_and(|shard| {
+            keep.is_none_or(|keep| keep == shard.keep) && shard.sets.as_slice() == sets
+        })
+    }
+
     /// Whether the code repairs damage in a copy of the shard `name`
     /// ([`set_repairs`](Self::set_repairs)); `true` for a shard that does
     /// not exist.
