@@ -1685,9 +1685,10 @@ impl StorageState {
     /// here, once for every fresh sector of the machine, with the crash
     /// that strikes them. A write over several fresh sectors can lose some
     /// and keep a latent fault on another: its declaration tears, so the
-    /// corrupt bytes it kept hold no key, which costs the whole copy. The
+    /// corrupt bytes it kept hold no key, which costs a store that repairs
+    /// its whole copy. The
     /// judgement reads each declaration keyed on two fresh sectors or more
-    /// as torn. The check is not counted: the crash draws the latent fault,
+    /// as torn, and as landed whole too. The check is not counted: the crash draws the latent fault,
     /// which most crashes never do.
     pub(crate) fn fresh_latent_allowed(
         &self,
@@ -1738,11 +1739,37 @@ impl StorageState {
             torn,
             ..Hypothesis::default()
         };
-        if self.fault_allowed(ip, &fault, false) && self.fault_allowed(ip, &unkeyed, false) {
+        // The crash can also keep every sector of such a write. The record
+        // then landed whole and is corrupt, and a store that repairs nothing
+        // loses its copy. The same when the crash loses a later write of that
+        // record past the durable end: the corrupt one is the copy again.
+        let mut faults = vec![fault, unkeyed];
+        for torn in [BTreeSet::new(), self.declarations_past_end(ip)] {
+            if torn != faults[0].torn {
+                let landed = Hypothesis {
+                    torn,
+                    ..faults[0].clone()
+                };
+                faults.push(landed);
+            }
+        }
+        if (faults.iter()).all(|fault| self.fault_allowed(ip, fault, false)) {
             return true;
         }
         crate::assert_reachable!("fault engine: a latent fault on a fresh write is refused");
         false
+    }
+
+    /// The declarations with bytes past the durable end of a file of `ip`: a
+    /// crash can lose them.
+    fn declarations_past_end(&self, ip: IpAddr) -> BTreeSet<u64> {
+        self.images_of(ip)
+            .flat_map(|(_, _, image)| {
+                let end = image.durable_size();
+                image.keys().overlapping(end..image.size().max(end))
+            })
+            .map(|(_, key)| split_key(key).0)
+            .collect()
     }
 
     /// The declarations keyed on a sector of `fresh` and on another sector
@@ -2383,6 +2410,69 @@ mod tests {
                 latent > 0,
                 !b_lost,
                 "b_lost {b_lost}, {zeros} zeros: the latent fault strikes only where the rule affords the copy"
+            );
+        }
+    }
+
+    /// As above, with a program that repairs nothing. Such a store reads
+    /// around corrupt bytes with no key, so a torn record costs it nothing.
+    /// But the crash can keep both sectors of the record and corrupt one:
+    /// nothing of the record reads, and A refuses its copy. With B wiped, A
+    /// has to keep it, so the latent fault is refused. The same with a later
+    /// write of the record past the synced end, which the crash can lose
+    /// (`again`).
+    #[test]
+    fn a_latent_fault_on_a_fresh_write_that_lands_whole_costs_a_copy_without_repair() {
+        for (wiped, again) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut lost = 0;
+            for seed in 0..32 {
+                let (mut sim, book) = world();
+                declare_no_repairs(&book);
+                sim.set_storage_config(StorageConfiguration {
+                    clean_crash_probability: 0.0,
+                    correlated_rollback_probability: 0.0,
+                    crash_lost_probability: 0.0,
+                    crash_latent_fault_probability: 0.5,
+                    length_survives_crash_probability: 1.0,
+                    ..StorageConfiguration::fast_local()
+                });
+                let provider = sim.storage_provider(ip(A));
+                crate::executor::Executor::new(0).block_on(sim.drive(async move {
+                    provider.create_dir_all("d").await.expect("mkdir");
+                    let file = provider
+                        .open("d/j", OpenOptions::create_write())
+                        .await
+                        .expect("open");
+                    file.write_at(0, &[0; 4096]).await.expect("zeros");
+                    file.sync_all().await.expect("sync");
+                    provider.sync_dir("d").await.expect("sync dir");
+                    moonpool_buggify::record!("s", 2, [("d/j", 0..1024)]);
+                    file.write_at(0, &[7; 1024]).await.expect("unsynced record");
+                    if again {
+                        moonpool_buggify::record!("s", 2, [("d/j", 4096..4608)]);
+                        file.write_at(4096, &[8; 512]).await.expect("again");
+                    }
+                }));
+                for machine in [A, B, C] {
+                    write_record(&mut sim, machine, "d/old", Some(1), true);
+                }
+                if wiped {
+                    assert!(sim.admit_fault(&Fault::Wipe(ip(B))).is_ok());
+                    sim.simulate_crash_for_process(ip(B), false);
+                    sim.wipe_storage_for_process(ip(B));
+                    book.crash_landed(ip(B));
+                    book.restarted(ip(B));
+                }
+                assert!(sim.admit_fault(&Fault::Reboot(ip(A))).is_ok());
+                crate::sim::rng::set_sim_seed(seed);
+                sim.simulate_crash_for_process(ip(A), true);
+                let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+                lost += usize::from(marks.damaged.contains("s"));
+            }
+            assert_eq!(
+                lost > 0,
+                !wiped,
+                "wiped {wiped}, again {again}: {lost} of 32 crashes cost A its copy"
             );
         }
     }
