@@ -5,7 +5,7 @@
 //! [`Follower`]: crate::Follower
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
@@ -213,6 +213,38 @@ impl Engine {
     /// Make the next state the state.
     pub(crate) fn commit(&mut self) {
         self.interpreter.shift();
+    }
+
+    /// Set each variable: the state of the model is `state`.
+    pub(crate) fn set(&mut self, state: &BTreeMap<String, Value>) -> Result<(), String> {
+        if !state
+            .keys()
+            .eq(self.variables.iter().collect::<BTreeSet<_>>())
+        {
+            let names = |names: Vec<&String>| {
+                let names: Vec<&str> = names.into_iter().map(String::as_str).collect();
+                names.join(", ")
+            };
+            return Err(format!(
+                "the state has the variables {}, and the model has {}",
+                names(state.keys().collect()),
+                names(self.variables.iter().collect())
+            ));
+        }
+        // A variable has a register once a definition that reads it is
+        // compiled.
+        for name in self.definitions.keys().cloned().collect::<Vec<_>>() {
+            self.compile(&name)?;
+        }
+        self.clear();
+        for (name, value) in state {
+            let register = self
+                .registers
+                .get(name)
+                .ok_or_else(|| format!("no definition of the model reads {name}"))?;
+            register.borrow_mut().value = Some(raw(value));
+        }
+        Ok(())
     }
 
     /// The value of a variable, or `None` when the model has no such

@@ -7,7 +7,9 @@ checker and a `moonpool-sim` simulation. No executor, no network, no clock.
 
 | Item | Role |
 |---|---|
-| `Model` | what a user writes: `new`, `deliver`, and optionally `actions`/`weight`/`act`, `nodes`/`is_up`/`node_weight`/`crash`/`restart`, `calm`, `check`, `converged`, `finish`, `describe`, `reachable_sites`/`sometimes_sites` |
+| `System` | what a user writes for roles of `moonpool-machine`: nodes, moves, judges, a model. It makes a `Walk`, a `Harness`, a `replay` or a `steer` of a model trace |
+| `World`, `Stage`, `Weight`, `CrashPoint`, `Happened`, `SimDisk` | one run of a `System` (it is a `Model`), what a move may do, and the facts in its log |
+| `Model` | the lower level, for a type that owns its whole world: `new`, `deliver`, and optionally `actions`/`weight`/`act`, `nodes`/`is_up`/`node_weight`/`crash`/`restart`, `calm`, `check`, `converged`, `finish`, `describe`, `reachable_sites`/`sometimes_sites` |
 | `Cx` | what a model reaches while it is called: `rng`, `send`, `record`, `crashed`, `drop_where`, `inflight`, `phase`, `phase_step`, `step`, `seed` |
 | `Walk` | the seeded schedule (chaos, quiet, settle) and the campaign: `run`, `report`, `try_run`, `run_each`, `replay`, `replay_timeline`, `check_determinism`, `finish` for the tail of a scripted `Harness`, and `explore`/`branching`/`edge_coverage` for coverage-driven exploration |
 | `Timeline`, `Branch` | a run of an exploring campaign: the root seed and the chaos steps where it drew a new seed |
@@ -18,15 +20,24 @@ checker and a `moonpool-sim` simulation. No executor, no network, no clock.
 
 ## Rules
 
-- **Dependencies: `moonpool-assertions` and `moonpool-buggify` only.** Both
-  have zero dependencies. The crate must compile on
+- **Dependencies: `moonpool-machine`, `moonpool-assertions` and
+  `moonpool-buggify` only.** The three have zero dependencies. The crate must compile on
   `wasm32-unknown-unknown`. It must never depend on `moonpool-sim`,
   `moonpool-core` or a trace checker: a checker reads `Run::events`, the
   walk does not know it. `moonpool-tla` is a dev-dependency only:
   `tests/paxos.rs` gives a walk's events to TLC (spec in `tests/paxos_tla`).
   `moonpool-quint` is a dev-dependency too, with no version: it is not on
   crates.io, and `cargo package` drops it. The Quint model in
-  `tests/paxos_quint` follows the same walk.
+  `tests/paxos_quint` follows the same walk. The library sees a model only as
+  a `Follow`.
+- **A `World` is a `Model` over the same engine** (`world.rs`). So a seed, a
+  timeline, a swarm and the determinism check need no second implementation.
+  Its moves are data (`Walk::moves`), in place of `Model::actions`.
+- **The order inside a step is persist, labels and view, observers, send.** The
+  two crash points are errors of the walk's own `Host`, so the loop under test
+  is the `Driver` of production.
+- **A refusal of the model is a panic**, except while `system.rs` searches the
+  steps of a trace (`Beside::search`).
 - **One generator for each run.** The schedule and the model draw from
   `Core::rng`. Buggify draws from its own stream (`seed ^ BUGGIFY_SALT`), so
   a new buggify site does not move the schedule of a seed. The swarm draws
@@ -57,4 +68,4 @@ checker and a `moonpool-sim` simulation. No executor, no network, no clock.
   called only in an exploring campaign: a plain campaign pays nothing.
 - `Walk` reads the environment only through `plan_from`, which the unit
   tests call with a closure. Do not call `std::env::set_var` in a test.
-- Book: `book/src/part5-building-on-top/09-walk.md`.
+- Book: `book/src/part5-building-on-top/09-walk.md` and `10-machines.md`.

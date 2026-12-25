@@ -279,6 +279,19 @@ and under the simulator in its own `#[test]`.
   (`MOONPOOL_WALK_TIMELINE=17@120:ff`).
 - `Cx::record` and `Run::events` give the trace of a run to a checker.
 
+### Roles as state machines (`moonpool-machine`)
+
+- `Machine` is a role with no I/O: `boot` from its disk, one `step` for each
+  input. A step returns writes and messages, and the messages stay private
+  until the writes are durable.
+- `Driver` is the loop that persists, then sends. Production and the walk run
+  the same one.
+- `System` of `moonpool-walk` runs a set of roles: messages in any order, a
+  disk for each node, crashes inside a step, clients, safety and liveness.
+- With `moonpool-quint`, a Quint model takes each step of the roles beside the
+  walk, a campaign must reach the hard states that the model names, and a
+  trace of the model checker runs on the code.
+
 ### Assertions and invariants (`moonpool-assertions`)
 
 - Nine Antithesis-style macros. Boolean: `assert_always!`,
@@ -404,6 +417,7 @@ specification.
 | `moonpool-rpc-derive` | `#[service]` interface generation | yes |
 | `moonpool-rpc-sim` | RPC simulation campaigns and oracles | no |
 | `moonpool-journal` | CLSTORE journal and key-value store: crash vs. corruption | yes |
+| `moonpool-machine` | The shape of a role with no I/O: writes before messages, one driver loop for production and tests; zero dependencies | yes |
 | `moonpool-walk` | Seeded random walk over sans-I/O state machines; no simulator | yes |
 | `moonpool-quint` | A Quint model that follows a test step by step in the same process | no |
 
@@ -444,6 +458,7 @@ nix develop --command cargo xtask sim run-all
   [`moonpool-sim`](https://docs.rs/moonpool-sim),
   [`moonpool-buggify`](https://docs.rs/moonpool-buggify),
   [`moonpool-assertions`](https://docs.rs/moonpool-assertions),
+  [`moonpool-machine`](https://docs.rs/moonpool-machine),
   [`moonpool-walk`](https://docs.rs/moonpool-walk).
 - [Repository](https://github.com/PierreZ/moonpool)
 

@@ -66,6 +66,8 @@ self.follower.borrow_mut().compare(&self.view())
     .unwrap_or_else(|refusal| panic!("{refusal}"));
 ```
 
+With the shape of [Write a Role as a State Machine](../part5-building-on-top/10-machines.md) you write none of these calls: `System::model` makes them.
+
 The panic becomes a failed seed, with its number, its step and the last steps before it. `crates/moonpool-walk/tests/paxos.rs` does this for real: 200 seeds, about 4 seconds in a debug build.
 
 What does the walk gain? Its own oracle says "at most one value is chosen". An acceptor that forgets its promise breaks that rule in about one seed in a hundred, and only at the end of a long chain of events. The follower is red on the first seed, at the crash that lost the promise. The invariant on the outcome waits for the damage. **The follower sees the wrong step.**

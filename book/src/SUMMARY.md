@@ -109,6 +109,7 @@
   - [Exploring a Consensus Protocol](./part5-building-on-top/07-exploring-consensus.md)
 - [A Crash-Aware Journal](./part5-building-on-top/08-journal.md)
 - [A Random Walk over Pure State Machines](./part5-building-on-top/09-walk.md)
+- [Write a Role as a State Machine](./part5-building-on-top/10-machines.md)
 
 ---
 

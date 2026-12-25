@@ -2,10 +2,12 @@
 //! model checkers write.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde_json::Value as Json;
 
 use crate::Value;
+use moonpool_machine::State;
 
 /// A trace: the states of one run of a model, in order.
 ///
@@ -66,6 +68,28 @@ impl ItfTrace {
             .map(|(index, json)| state(json).map_err(|why| format!("state {index}: {why}")))
             .collect::<Result<_, _>>()?;
         Ok(Self { states })
+    }
+
+    /// Read an ITF file.
+    ///
+    /// # Errors
+    ///
+    /// When there is no such file, or as [`parse`](Self::parse).
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Self::parse(&text).map_err(|why| format!("{}: {why}", path.display()))
+    }
+
+    /// The variables of each state, in order: what `System::replay` and
+    /// `System::steer` of `moonpool-walk` take.
+    #[must_use]
+    pub fn variables(&self) -> Vec<State> {
+        self.states
+            .iter()
+            .map(|state| state.variables.clone())
+            .collect()
     }
 }
 

@@ -18,6 +18,7 @@ description = "A Quint model follows the steps of a test in the same process, fo
 # v0.35.1; the flake has the `quint` program 0.33.1, whose output is a subset
 # of what that evaluator reads. `src/engine.rs` is the only file that names it.
 [dependencies]
+moonpool-machine = { path = "../moonpool-machine" }
 quint_evaluator = { git = "https://github.com/informalsystems/quint", rev = "c61f2fe6b42eec930d917571e38c8efed1e55250" }
 num-bigint = "0.4"
 serde_json = "1.0"

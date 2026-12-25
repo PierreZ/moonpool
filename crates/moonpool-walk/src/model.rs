@@ -379,6 +379,14 @@ pub(crate) struct Core<M: Model> {
     pub(crate) mailbox: Mailbox<M::Msg>,
     pub(crate) log: Vec<Logged<M>>,
     pub(crate) stats: Stats,
+    /// The moves of the model: [`Model::actions`], or the ones that the walk
+    /// was given.
+    pub(crate) actions: Vec<M::Action>,
+    /// A node may crash inside a step, for the walk that drives this run. A
+    /// script has no random crash.
+    pub(crate) crash_inside: bool,
+    /// The most nodes that the walk keeps down at once.
+    pub(crate) max_down: Option<usize>,
 }
 
 impl<M: Model> Core<M> {
@@ -395,6 +403,9 @@ impl<M: Model> Core<M> {
                 actions: vec![0; M::actions().len()],
                 ..Stats::default()
             },
+            actions: M::actions().to_vec(),
+            crash_inside: false,
+            max_down: None,
         }
     }
 

@@ -7,6 +7,7 @@ members = [
     "crates/moonpool-core",
     "crates/moonpool-explorer",
     "crates/moonpool-journal",
+    "crates/moonpool-machine",
     "crates/moonpool-prometheus",
     "crates/moonpool-quint",
     "crates/moonpool-rpc",
