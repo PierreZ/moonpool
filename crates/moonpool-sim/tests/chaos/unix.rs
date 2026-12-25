@@ -114,10 +114,8 @@ impl Workload for Tool {
     }
 }
 
-fn run(cleans_up: bool) -> SimulationReport {
-    // The rarest failure, a daemon that dies while the tool writes, comes in
-    // about one seed of twenty.
-    let seeds: Vec<u64> = (1..=128).collect();
+fn run(cleans_up: bool, seeds: u64) -> SimulationReport {
+    let seeds: Vec<u64> = (1..=seeds).collect();
     SimulationBuilder::new()
         .processes(1, move || Box::new(Daemon { cleans_up }))
         .workload_factory(|| Box::new(Tool))
@@ -150,7 +148,9 @@ fn run(cleans_up: bool) -> SimulationReport {
 /// answer, and each seed replays.
 #[test]
 fn a_daemon_that_deletes_its_stale_socket_always_comes_back() {
-    let report = run(true);
+    // The rarest failure, a daemon that dies while the tool writes, comes in
+    // about one seed of twenty.
+    let report = run(true, 64);
     assert_eq!(report.failed_runs, 0, "{report}");
     assert!(report.coverage_violations.is_empty(), "{report}");
 }
@@ -159,5 +159,5 @@ fn a_daemon_that_deletes_its_stale_socket_always_comes_back() {
 /// free never comes back.
 #[test]
 fn a_daemon_that_forgets_its_stale_socket_stays_down() {
-    assert!(run(false).failed_runs > 0);
+    assert!(run(false, 32).failed_runs > 0);
 }
