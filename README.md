@@ -126,7 +126,8 @@ and under the simulator in its own `#[test]`.
   (a local bundle with a local task slot). Tokio and the simulator
   implement them too, so local code runs under simulation.
 - A compio backend (features `compio-*`, off by default): io_uring storage
-  (direct I/O and atomic appends on Linux) and networking for thread-per-core
+  (direct I/O and atomic appends on Linux; a direct write runs on a thread, so
+  that a killed process keeps its locks until it ends) and networking for thread-per-core
   code, bundled by `CompioProviders`.
 - `Resolver` for `host:port` lookups, outside the bundle: `TokioResolver` or
   `CompioResolver` in production, `ScriptedResolver` in simulation.

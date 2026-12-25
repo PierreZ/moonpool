@@ -158,6 +158,12 @@ jobs:
           nix develop --command cargo clippy -p moonpool-core --features compio-providers --all-targets -- --deny warnings
           nix develop --command cargo nextest run -p moonpool-core --features compio-providers
           nix develop --command cargo test -p moonpool-core --features compio-providers --doc
+      # The kernel ends a process before its direct writes of io_uring are over.
+      # The mounts of the check need root.
+      - name: No late write of a killed process on compio
+        run: |
+          nix develop --command cargo build -p moonpool-core --features compio-providers --example direct_writer
+          sudo scripts/check-late-write.sh target/debug/examples/direct_writer
       # The Unix socket contract over compio, on the kernel.
       - name: moonpool-sim conformance on compio
         run: |

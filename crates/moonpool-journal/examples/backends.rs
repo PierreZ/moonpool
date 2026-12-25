@@ -11,7 +11,8 @@
 //! - **compio**: `CompioStorageProvider` on one compio runtime (one thread).
 //!   File I/O is submitted to `io_uring` when the kernel offers it, else
 //!   compio falls back to its polling driver; a durable write is a write
-//!   and an `fdatasync`.
+//!   and an `fdatasync`. The write of a direct file is the call of the Tokio
+//!   backend, on compio's blocking pool.
 //!
 //! Workloads:
 //!
