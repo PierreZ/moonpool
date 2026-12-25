@@ -12,9 +12,10 @@ use futures::io::{AsyncReadExt, AsyncWriteExt};
 use moonpool_core::{
     AlignedBuf, CompioNetworkProvider, CompioProviders, CompioStorageProvider,
     CompioSystemProvider, CompioTaskProvider, CompioTimeProvider, Detach, DirectIo, FileCursor,
-    LocalNetworkProvider, LocalProviders, LocalStorageFile, LocalStorageProvider,
-    LocalTaskProvider, LocalTcpListener, LocalTimeProvider, LocalUnixListener,
-    LocalUnixSocketProvider, OpenOptions, Resolver, SystemProvider, ThreadProviders, TimeError,
+    LocalDatagramProvider, LocalDatagramSocket, LocalNetworkProvider, LocalProviders,
+    LocalStorageFile, LocalStorageProvider, LocalTaskProvider, LocalTcpListener, LocalTimeProvider,
+    LocalUnixListener, LocalUnixSocketProvider, OpenOptions, Resolver, SystemProvider,
+    ThreadProviders, TimeError,
 };
 use tempfile::TempDir;
 
@@ -700,5 +701,66 @@ fn two_tasks_accept_on_one_unix_listener() {
             ended.expect("the task ends");
         }
         drop((first, second));
+    });
+}
+
+/// Two tasks receive on one UDP socket and a third one polls it. Each gets one
+/// of three datagrams, so nobody took the wake of another.
+#[test]
+fn tasks_receive_and_poll_on_one_udp_socket() {
+    run(async {
+        let (network, time) = (CompioNetworkProvider::new(), CompioTimeProvider::new());
+        let socket = Rc::new(network.bind_udp("127.0.0.1:0").await.expect("bind_udp"));
+        let addr = socket.local_addr().expect("local_addr");
+        let readers = [false, false, true].map(|polls| {
+            let socket = Rc::clone(&socket);
+            CompioTaskProvider.spawn_local_task("reader", async move {
+                let mut buf = [0; 8];
+                let received = if polls {
+                    std::future::poll_fn(|cx| socket.poll_recv_from(cx, &mut buf)).await
+                } else {
+                    socket.recv_from(&mut buf).await
+                };
+                received.expect("a datagram");
+            })
+        });
+        // All of them wait before anybody sends.
+        time.sleep(Duration::from_millis(1)).await.expect("sleep");
+        let sender = network.bind_udp("127.0.0.1:0").await.expect("bind_udp");
+        for datagram in [b"1", b"2", b"3"] {
+            sender.send_to(datagram, addr).await.expect("send_to");
+        }
+        for reader in readers {
+            let received = time.timeout(Duration::from_secs(5), reader).await;
+            let ended = received.expect("a reader was never woken");
+            ended.expect("the task ends");
+        }
+    });
+}
+
+/// A name needs a lookup, which compio runs beside its thread.
+#[test]
+fn a_udp_socket_binds_to_a_host_name() {
+    run(async {
+        let socket = CompioNetworkProvider::new().bind_udp("localhost:0").await;
+        let addr = socket.expect("bind_udp").local_addr().expect("local_addr");
+        assert!(addr.ip().is_loopback());
+    });
+}
+
+/// A socket dropped while a receive waits frees its port.
+#[test]
+fn a_udp_socket_dropped_while_it_waits_frees_its_port() {
+    run(async {
+        let (network, time) = (CompioNetworkProvider::new(), CompioTimeProvider::new());
+        let socket = network.bind_udp("127.0.0.1:0").await.expect("bind_udp");
+        let addr = socket.local_addr().expect("local_addr").to_string();
+        let mut buf = [0; 8];
+        let wait = time.timeout(Duration::from_millis(1), socket.recv_from(&mut buf));
+        assert!(wait.await.is_err(), "nobody sent anything");
+        drop(socket);
+        time.sleep(Duration::from_millis(1)).await.expect("sleep");
+        let again = network.bind_udp(&addr).await;
+        again.expect("the port is free");
     });
 }

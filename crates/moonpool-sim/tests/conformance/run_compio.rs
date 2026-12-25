@@ -1,15 +1,16 @@
-//! Compio runner: the Unix socket contract against `CompioProviders`, on Linux,
-//! as in `run_tokio.rs`.
+//! Compio runner: the datagram and Unix socket contracts against
+//! `CompioProviders`, on Linux, as in `run_tokio.rs`.
 
+use crate::contract_datagram::datagram_contract;
 use crate::contract_unix::unix_contract;
 use crate::fixtures::OsFixtures;
 use compio::{driver::DriverType, runtime::Runtime};
-use moonpool_core::CompioProviders;
+use moonpool_core::{CompioNetworkProvider, CompioProviders};
+use std::future::Future;
 
-/// On the driver that compio picks, and on the polling one, which it falls back
-/// to where the kernel refuses `io_uring`.
-#[test]
-fn compio_unix_contract() {
+/// Run a contract on the driver that compio picks, and on the polling one, which
+/// it falls back to where the kernel refuses `io_uring`.
+fn on_each_driver<F: Future<Output = ()>>(contract: impl Fn() -> F) {
     for driver in [None, Some(DriverType::Poll)] {
         let mut proactor = compio::driver::ProactorBuilder::new();
         if let Some(driver) = driver {
@@ -19,6 +20,20 @@ fn compio_unix_contract() {
             .with_proactor(proactor)
             .build()
             .expect("compio runtime");
-        runtime.block_on(unix_contract(&CompioProviders::new(), &OsFixtures::new()));
+        runtime.block_on(contract());
     }
+}
+
+#[test]
+fn compio_datagram_contract() {
+    on_each_driver(|| async {
+        datagram_contract(&CompioNetworkProvider::new(), &OsFixtures::new()).await;
+    });
+}
+
+#[test]
+fn compio_unix_contract() {
+    on_each_driver(|| async {
+        unix_contract(&CompioProviders::new(), &OsFixtures::new()).await;
+    });
 }

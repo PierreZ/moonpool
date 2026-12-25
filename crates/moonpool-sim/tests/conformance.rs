@@ -4,7 +4,7 @@
 //! a faithful drop-in for the raw `tokio::*` / `std` / `rand` calls it
 //! replaces, while `SimProviders` exercises the network, datagram and Unix
 //! socket contracts on the deterministic executor. `CompioProviders` runs the
-//! Unix socket contract, with the feature `compio-providers`.
+//! datagram and Unix socket contracts, with the feature `compio-providers`.
 //!
 //! Each contract is generic over [`moonpool_core::Providers`], or over
 //! [`moonpool_core::LocalProviders`] where compio runs it, and asserts the

@@ -1,5 +1,6 @@
 //! Datagrams: [`DatagramProvider`] and [`DatagramSocket`], with
-//! [`TokioUdpSocket`] for production.
+//! `TokioUdpSocket` for production. [`LocalDatagramProvider`] and
+//! [`LocalDatagramSocket`] are their local forms, for compio.
 //!
 //! The contract of most applications starts at a TCP byte stream, and
 //! [`NetworkProvider`](crate::NetworkProvider) serves them. For DNS, QUIC,
@@ -39,8 +40,7 @@ use std::task::{Context, Poll};
 /// takes a bundle asks for it with `where P::Network: DatagramProvider`.
 ///
 /// Production uses [`TokioNetworkProvider`](crate::TokioNetworkProvider).
-/// Simulation uses `moonpool_sim::SimNetworkProvider`. The trait has no local
-/// form yet, so the compio provider has no UDP socket.
+/// Simulation uses `moonpool_sim::SimNetworkProvider`.
 pub trait DatagramProvider: Clone + Send + Sync + 'static {
     /// The socket type for this provider.
     type UdpSocket: DatagramSocket;
@@ -136,6 +136,111 @@ pub trait DatagramSocket: Send + Sync + 'static {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<(usize, SocketAddr)>>;
+}
+
+/// The local (non-`Send`) form of [`DatagramProvider`], for thread-per-core
+/// runtimes.
+///
+/// Same methods and contracts as [`DatagramProvider`], with no `Send` or
+/// `Sync` bounds. Every [`DatagramProvider`] implements it through a blanket
+/// impl; the compio backend implements only this one.
+pub trait LocalDatagramProvider: Clone + 'static {
+    /// See [`DatagramProvider::UdpSocket`].
+    type UdpSocket: LocalDatagramSocket;
+
+    /// See [`DatagramProvider::bind_udp`].
+    fn bind_udp(&self, addr: &str) -> impl Future<Output = io::Result<Self::UdpSocket>>;
+}
+
+/// The local (non-`Send`) form of [`DatagramSocket`].
+pub trait LocalDatagramSocket: 'static {
+    /// See [`DatagramSocket::local_addr`].
+    ///
+    /// # Errors
+    ///
+    /// See [`DatagramSocket::local_addr`].
+    fn local_addr(&self) -> io::Result<SocketAddr>;
+
+    /// See [`DatagramSocket::connect`].
+    fn connect(&self, peer: SocketAddr) -> impl Future<Output = io::Result<()>>;
+
+    /// See [`DatagramSocket::send`].
+    fn send(&self, buf: &[u8]) -> impl Future<Output = io::Result<usize>>;
+
+    /// See [`DatagramSocket::send_to`].
+    fn send_to(&self, buf: &[u8], to: SocketAddr) -> impl Future<Output = io::Result<usize>>;
+
+    /// See [`DatagramSocket::recv_from`].
+    fn recv_from(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<(usize, SocketAddr)>>;
+
+    /// See [`DatagramSocket::poll_send`].
+    fn poll_send(&self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>>;
+
+    /// See [`DatagramSocket::poll_send_to`].
+    fn poll_send_to(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+        to: SocketAddr,
+    ) -> Poll<io::Result<usize>>;
+
+    /// See [`DatagramSocket::poll_recv_from`].
+    fn poll_recv_from(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<(usize, SocketAddr)>>;
+}
+
+impl<N: DatagramProvider> LocalDatagramProvider for N {
+    type UdpSocket = N::UdpSocket;
+
+    fn bind_udp(&self, addr: &str) -> impl Future<Output = io::Result<Self::UdpSocket>> {
+        DatagramProvider::bind_udp(self, addr)
+    }
+}
+
+impl<S: DatagramSocket> LocalDatagramSocket for S {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        DatagramSocket::local_addr(self)
+    }
+
+    fn connect(&self, peer: SocketAddr) -> impl Future<Output = io::Result<()>> {
+        DatagramSocket::connect(self, peer)
+    }
+
+    fn send(&self, buf: &[u8]) -> impl Future<Output = io::Result<usize>> {
+        DatagramSocket::send(self, buf)
+    }
+
+    fn send_to(&self, buf: &[u8], to: SocketAddr) -> impl Future<Output = io::Result<usize>> {
+        DatagramSocket::send_to(self, buf, to)
+    }
+
+    fn recv_from(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<(usize, SocketAddr)>> {
+        DatagramSocket::recv_from(self, buf)
+    }
+
+    fn poll_send(&self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        DatagramSocket::poll_send(self, cx, buf)
+    }
+
+    fn poll_send_to(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+        to: SocketAddr,
+    ) -> Poll<io::Result<usize>> {
+        DatagramSocket::poll_send_to(self, cx, buf, to)
+    }
+
+    fn poll_recv_from(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<io::Result<(usize, SocketAddr)>> {
+        DatagramSocket::poll_recv_from(self, cx, buf)
+    }
 }
 
 #[cfg(feature = "tokio-providers")]
@@ -261,3 +366,111 @@ impl DatagramSocket for TokioUdpSocket {
         Poll::Ready(Ok((buf.filled().len(), from)))
     }
 }
+
+#[cfg(feature = "compio-providers")]
+mod compio_backend {
+    use super::{LocalDatagramProvider, LocalDatagramSocket};
+    use crate::{CompioResolver, Resolver};
+    use compio::{driver::SharedFd, runtime::fd::PollFd};
+    use futures::lock::Mutex;
+    use std::{
+        future::{Future, poll_fn, ready},
+        io,
+        net::{SocketAddr, UdpSocket},
+        task::{Context, Poll},
+    };
+
+    /// The socket [`CompioNetworkProvider`](crate::CompioNetworkProvider)
+    /// binds: a non-blocking UDP socket that compio waits on.
+    ///
+    /// A socket dropped while a call waits closes, and frees its port, once the
+    /// runtime has taken that wait back, at its next turn.
+    #[derive(Debug)]
+    pub struct CompioUdpSocket {
+        /// Async calls that wait in one direction take turns, because a
+        /// `PollFd` wakes one task per direction.
+        receives: Mutex<()>,
+        sends: Mutex<()>,
+        calls: PollFd<UdpSocket>,
+        /// The same socket for the `poll_*` methods, so that a poll never takes
+        /// the wake of an async call.
+        polls: PollFd<UdpSocket>,
+    }
+
+    impl CompioUdpSocket {
+        fn new(socket: UdpSocket) -> io::Result<Self> {
+            socket.set_nonblocking(true)?;
+            let socket = SharedFd::new(socket);
+            Ok(Self {
+                receives: Mutex::new(()),
+                sends: Mutex::new(()),
+                calls: PollFd::from_shared_fd(socket.clone())?,
+                polls: PollFd::from_shared_fd(socket)?,
+            })
+        }
+    }
+
+    impl LocalDatagramSocket for CompioUdpSocket {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            self.calls.local_addr()
+        }
+
+        fn connect(&self, peer: SocketAddr) -> impl Future<Output = io::Result<()>> {
+            ready(self.calls.connect(peer))
+        }
+
+        async fn send(&self, buf: &[u8]) -> io::Result<usize> {
+            let _turn = self.sends.lock().await;
+            poll_fn(|cx| self.calls.poll_write_with(cx, |socket| socket.send(buf))).await
+        }
+
+        async fn send_to(&self, buf: &[u8], to: SocketAddr) -> io::Result<usize> {
+            let _turn = self.sends.lock().await;
+            let send = |socket: &UdpSocket| socket.send_to(buf, to);
+            poll_fn(|cx| self.calls.poll_write_with(cx, send)).await
+        }
+
+        async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            let _turn = self.receives.lock().await;
+            poll_fn(|cx| {
+                let receive = |socket: &UdpSocket| socket.recv_from(buf);
+                self.calls.poll_read_with(cx, receive)
+            })
+            .await
+        }
+
+        fn poll_send(&self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            self.polls.poll_write_with(cx, |socket| socket.send(buf))
+        }
+
+        fn poll_send_to(
+            &self,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+            to: SocketAddr,
+        ) -> Poll<io::Result<usize>> {
+            let send = |socket: &UdpSocket| socket.send_to(buf, to);
+            self.polls.poll_write_with(cx, send)
+        }
+
+        fn poll_recv_from(
+            &self,
+            cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<(usize, SocketAddr)>> {
+            let receive = |socket: &UdpSocket| socket.recv_from(buf);
+            self.polls.poll_read_with(cx, receive)
+        }
+    }
+
+    impl LocalDatagramProvider for crate::CompioNetworkProvider {
+        type UdpSocket = CompioUdpSocket;
+
+        async fn bind_udp(&self, addr: &str) -> io::Result<CompioUdpSocket> {
+            let addrs = CompioResolver::new().resolve(addr).await?;
+            CompioUdpSocket::new(UdpSocket::bind(addrs.as_slice())?)
+        }
+    }
+}
+#[cfg(feature = "compio-providers")]
+pub use compio_backend::CompioUdpSocket;

@@ -140,9 +140,11 @@ pub use tokio as __tokio;
 pub use block::BlockFile;
 
 // Datagram sockets, next to the TCP traits of `NetworkProvider`.
+#[cfg(feature = "compio-providers")]
+pub use datagram::CompioUdpSocket;
 #[cfg(feature = "tokio-providers")]
 pub use datagram::TokioUdpSocket;
-pub use datagram::{DatagramProvider, DatagramSocket};
+pub use datagram::{DatagramProvider, DatagramSocket, LocalDatagramProvider, LocalDatagramSocket};
 
 // Error exports
 pub use error::{SimulationError, SimulationResult};
