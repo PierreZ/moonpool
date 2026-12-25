@@ -132,12 +132,12 @@ impl ShortWrite {
 const SECTOR: u64 = crate::storage::SECTOR_SIZE as u64;
 
 /// The sectors that `bytes` touch.
-fn sectors_of(bytes: &Range<u64>) -> Range<u64> {
+pub(super) fn sectors_of(bytes: &Range<u64>) -> Range<u64> {
     bytes.start / SECTOR..bytes.end.div_ceil(SECTOR)
 }
 
 /// `bytes` in one part per sector.
-fn split_by_sector(bytes: &Range<u64>) -> impl Iterator<Item = Range<u64>> + use<> {
+pub(super) fn split_by_sector(bytes: &Range<u64>) -> impl Iterator<Item = Range<u64>> + use<> {
     let bytes = bytes.clone();
     sectors_of(&bytes)
         .map(move |sector| bytes.start.max(sector * SECTOR)..bytes.end.min((sector + 1) * SECTOR))
@@ -285,7 +285,10 @@ impl StorageState {
                 }
             }
         }
-        self.records.taken_back(file_id, sectors);
+        if let Some(file) = self.files.get(&file_id) {
+            self.records
+                .taken_back((file_id, file.image.keys()), sectors);
+        }
         self.unit_bytes_taken(file_id, sectors);
         self.settle_short_writes(file_id);
     }
@@ -355,12 +358,14 @@ pub(super) fn sectors_taken_back(report: &FileCrashReport) -> BTreeSet<u64> {
         .collect()
 }
 
-/// The sectors whose unsynced bytes the crash of `report` left on the disk.
+/// The sectors whose unsynced bytes the crash of `report` left on the disk. A
+/// clean crash leaves every one.
 pub(super) fn sectors_kept(report: &FileCrashReport) -> BTreeSet<u64> {
     report
         .resolutions
         .iter()
         .filter(|resolution| resolution.outcome == crate::storage::faults::CrashOutcome::KeptNew)
         .map(|resolution| resolution.sector)
+        .chain(report.clean_kept.iter().copied())
         .collect()
 }

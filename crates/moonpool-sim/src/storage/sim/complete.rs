@@ -702,7 +702,8 @@ impl StorageEngine {
         }
         let image = &file.image;
         let is_durable = |bytes: &Range<u64>| image.is_durable(bytes);
-        self.state.records.synced(pending.file_id, is_durable);
+        let shown = (pending.file_id, image.keys());
+        self.state.records.synced(shown, is_durable);
         self.state.settle_short_writes(pending.file_id);
         self.state.settle_strikes(owner_ip);
         let Some(file) = self.state.files.get_mut(&pending.file_id) else {
@@ -746,7 +747,7 @@ impl StorageEngine {
         };
         let gone = file.image.keys_past(new_len);
         file.image.set_len(new_len);
-        self.state.records.retire(gone);
+        self.state.records.give_away(pending.file_id, gone);
         Ok(())
     }
 
