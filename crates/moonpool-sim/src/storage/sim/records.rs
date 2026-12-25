@@ -15,12 +15,17 @@
 //! shards are damaged there, and which shards lost their whole copy. The
 //! price of a fault is the difference that the fault makes to that view.
 
+mod index;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::ops::Range;
 use std::sync::Arc;
 
 use moonpool_buggify::record::{Record, Stands};
+
+pub(crate) use index::{DiskFile, DiskIndex};
+use index::{Looked, Side, look_at_all};
 
 use super::engine::StorageEngine;
 use super::kept::Version;
@@ -114,6 +119,26 @@ impl Declaration {
     fn has_hole(&self) -> bool {
         self.locations.iter().any(|at| !at.absent.is_empty())
     }
+
+    /// The files that its locations join.
+    fn joins(&self) -> Joins<'_> {
+        let first = &self.locations[0].path;
+        let mut others = self.locations.iter().filter(|at| at.path != *first);
+        match (others.next(), others.next()) {
+            (None, _) => Joins::One(first),
+            (Some(other), None) => Joins::Two(first, &other.path),
+            (Some(_), Some(_)) => Joins::More,
+        }
+    }
+}
+
+/// The files that the locations of one declaration join: the first one, and
+/// each other one.
+enum Joins<'a> {
+    One(&'a Arc<str>),
+    Two(&'a Arc<str>, &'a Arc<str>),
+    /// More than one location stands outside the first file.
+    More,
 }
 
 impl Location {
@@ -143,6 +168,10 @@ struct Declarations {
     /// record on the disk of another: a disk then shows declarations of any
     /// owner.
     shared: Option<Version>,
+    /// The declarations that changed, in order, and how many times this list
+    /// started again: an index of a disk reads those again (`index.rs`).
+    log: Vec<u64>,
+    epoch: u64,
 }
 
 impl std::ops::Deref for Declarations {
@@ -169,6 +198,9 @@ impl Declarations {
     fn changed(&mut self, number: u64) {
         if let Some(declaration) = self.by_number.get(&number) {
             Self::touch(&mut self.versions, &mut self.shared, declaration.owner);
+            if self.log.last() != Some(&number) {
+                self.log.push(number);
+            }
         }
     }
 
@@ -184,6 +216,8 @@ impl Declarations {
 
     /// Forget every declaration but `numbers`.
     fn keep_only(&mut self, numbers: &BTreeSet<u64>) {
+        self.log.clear();
+        self.epoch += 1;
         let (versions, shared) = (&mut self.versions, &mut self.shared);
         self.by_number.retain(|number, declaration| {
             let kept = numbers.contains(number);
@@ -377,13 +411,13 @@ type Directories = BTreeMap<String, BTreeSet<Arc<str>>>;
 /// Key runs of one file: the bytes and the key they carry.
 type KeyRuns = Vec<(Range<u64>, Key)>;
 
-/// The declarations one disk shows, in the order of their numbers. A view
-/// reads every record of a disk, so they stand in one flat list.
+/// The declarations that a view looks at on one disk, in the order of their
+/// numbers. They can be all of the disk, so they stand in one flat list.
 #[derive(Debug, Default)]
 pub(crate) struct SeenDeclarations(Vec<Place>);
 
 /// What one disk shows of one location.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Place {
     /// The declaration, and the location inside it.
     number: u64,
@@ -392,6 +426,17 @@ struct Place {
     carried: u64,
     /// Whether any of them is damaged.
     damaged: bool,
+}
+
+impl Place {
+    /// Whether `hits` strike bytes that carry its key in `keys`. The key can
+    /// stand on bytes outside the location too: a record that is written
+    /// again shorter keeps its key on the old bytes.
+    fn is_hit(&self, keys: &KeyMap, hits: &Hits) -> bool {
+        let key = key_of(self.number, usize::from(self.index));
+        let mut hits = hits.0.iter();
+        hits.any(|hit| keys.touching(hit.clone()).any(|(_, by)| by == key))
+    }
 }
 
 /// What one declaration shows on one disk: its locations with a key there.
@@ -863,10 +908,11 @@ impl RecordBook {
             if (self.declarations.get(number)).is_none_or(|by| by.owner != owner) {
                 continue;
             }
-            let Some(declaration) = self.declarations.edit(*number) else {
+            let Some(declaration) = self.declarations.get(number) else {
                 continue;
             };
-            for (index, location) in declaration.locations.iter_mut().enumerate() {
+            let mut cut = Vec::new();
+            for (index, location) in declaration.locations.iter().enumerate() {
                 if *location.path != *path {
                     continue;
                 }
@@ -880,13 +926,24 @@ impl RecordBook {
                     .take_while(|(run, _)| run.start < at.end)
                     .filter(|(run, key)| *key != own && overlaps(run, bytes))
                     .map(|(run, _)| run.clone());
+                let mut unwritten = location.unwritten.clone();
                 for run in taken {
-                    location.unwritten = location
-                        .unwritten
+                    unwritten = unwritten
                         .iter()
                         .flat_map(|part| subtract(part, &run))
                         .collect();
                     touched.push(*number);
+                }
+                if unwritten != location.unwritten {
+                    cut.push((index, unwritten));
+                }
+            }
+            // Each write comes here, and most take nothing.
+            if !cut.is_empty()
+                && let Some(declaration) = self.declarations.edit(*number)
+            {
+                for (index, unwritten) in cut {
+                    declaration.locations[index].unwritten = unwritten;
                 }
             }
         }
@@ -1033,6 +1090,50 @@ impl RecordBook {
         pending
     }
 
+    /// What `bytes` with `key` show, when `damaged` says whether some of them
+    /// are damaged: nothing for a declaration that the book forgot.
+    fn place_of(&self, bytes: &Range<u64>, key: Key, damaged: bool) -> Option<Place> {
+        let (number, index) = split_key(key);
+        let location = self
+            .declarations
+            .get(&number)?
+            .locations
+            .get(usize::from(index));
+        Some(Place {
+            number,
+            index,
+            carried: location.map_or(0, |at| overlap(bytes, &at.bytes)),
+            damaged,
+        })
+    }
+
+    /// Whether declaration `number`, which a disk shows at `places`, changes
+    /// a view only through its shard, the files it joins and the older copies
+    /// it replaces: it is whole there with no damage, or gone in part by the
+    /// code's own act, and the code does not write it.
+    fn is_quiet(
+        &self,
+        number: u64,
+        declaration: &Declaration,
+        places: &[(Arc<str>, Place)],
+    ) -> bool {
+        let carried = |index: usize| -> u64 {
+            let places = places.iter().map(|(_, place)| place);
+            let here = places.filter(|place| usize::from(place.index) == index);
+            here.map(|place| place.carried).sum()
+        };
+        !declaration.abandoned
+            && !declaration.held
+            && !self.is_pending(number)
+            && !matches!(declaration.joins(), Joins::More)
+            && places.iter().all(|(_, place)| !place.damaged)
+            && declaration.locations.iter().enumerate().all(|(index, at)| {
+                at.adopted.is_empty()
+                    && at.absent.is_empty()
+                    && (at.retired || at.holds(carried(index)))
+            })
+    }
+
     /// Whether `maps` hold a declaration whole that is neither pending nor
     /// abandoned.
     pub(crate) fn any_whole<'a>(&self, maps: impl IntoIterator<Item = &'a KeyMap>) -> bool {
@@ -1145,31 +1246,37 @@ impl RecordBook {
         }
     }
 
-    /// The shards of the keys in each directory of `files`: of the keys that
+    /// The shards of the keys in each directory of the disk: of the keys that
     /// count, and of the `abandoned` ones, which count as no key (rule 6).
     /// A record with no shard keys the shards claimed in its directory.
     fn directories_of(
         &self,
-        files: &[(&str, &FileImage, KeyRuns)],
+        side: &Side,
+        looked: &Looked<'_>,
         abandoned: &BTreeSet<u64>,
         fault: &Hypothesis,
     ) -> [Directories; 2] {
         let mut dirs = [Directories::new(), Directories::new()];
-        for (path, _, runs) in files {
-            for (is_abandoned, dirs) in [false, true].into_iter().zip(&mut dirs) {
-                if is_abandoned && abandoned.is_empty() {
-                    continue;
+        for (path, shards) in side.quiet_shards(self, looked) {
+            if !shards.is_empty() {
+                let shards_there = dirs[0].entry(directory_of(path).to_string());
+                shards_there.or_default().extend(shards);
+            }
+        }
+        for (number, places) in looked {
+            let Some(declaration) = self.declarations.get(number) else {
+                continue;
+            };
+            let dirs = &mut dirs[usize::from(abandoned.contains(number))];
+            for (path, _) in places {
+                let directory = directory_of(path);
+                if !dirs.contains_key(directory) {
+                    dirs.insert(directory.to_string(), BTreeSet::new());
                 }
-                let numbers = runs.iter().map(|(_, key)| split_key(*key).0);
-                let shards = distinct_shards(
-                    numbers
-                        .filter(|number| abandoned.contains(number) == is_abandoned)
-                        .filter_map(|number| self.declarations.get(&number)),
-                );
-                if !shards.is_empty() {
-                    dirs.entry(directory_of(path).to_string())
-                        .or_default()
-                        .extend(shards);
+                if let Some(shards) = dirs.get_mut(directory)
+                    && !shards.contains(&declaration.shard)
+                {
+                    shards.insert(Arc::clone(&declaration.shard));
                 }
             }
         }
@@ -1181,13 +1288,18 @@ impl RecordBook {
         dirs
     }
 
-    /// What the disk of one machine shows: its files, by normalized path,
+    /// What the disk of one machine shows: its `files`, by normalized path,
     /// read with the damage marks and the keys that they carry, changed as
-    /// `fault` says (see [`Hypothesis`]). With it, the declarations the view
-    /// counts.
-    pub(crate) fn view<'a>(
+    /// `fault` says (see [`Hypothesis`]). With it, the declarations that the
+    /// view counts, without the quiet ones that it did not look at.
+    ///
+    /// `index` holds the records of these files. With it, a view looks one by
+    /// one only at the records that the fault can show other than quiet
+    /// ([`Side::looked`]). Without it, it looks at all of them.
+    pub(crate) fn view(
         &self,
-        files: impl IntoIterator<Item = (&'a str, &'a FileImage)>,
+        files: &[DiskFile<'_>],
+        index: Option<&DiskIndex>,
         fault: &Hypothesis,
     ) -> (RecordView, SeenDeclarations) {
         let mut view = RecordView::default();
@@ -1196,31 +1308,13 @@ impl RecordBook {
         // keys as they are now, as a sector a crash loses holds them. Under
         // a crash a declaration that is not durable is abandoned either way
         // (see `Declaration::abandoned`).
-        let files: Vec<(&str, &FileImage, KeyRuns)> = files
-            .into_iter()
-            .map(|(path, image)| {
-                let runs = fault.runs_of(path, image);
-                (path, image, runs)
-            })
-            .collect();
-        let mut places = Vec::new();
-        for (path, image, runs) in &files {
-            let hits = Hits::on(path, &fault.damage);
-            for (bytes, key) in runs {
-                let (number, index) = split_key(*key);
-                let Some(declaration) = self.declarations.get(&number) else {
-                    continue;
-                };
-                let location = declaration.locations.get(usize::from(index));
-                places.push(Place {
-                    number,
-                    index,
-                    carried: location.map_or(0, |at| overlap(bytes, &at.bytes)),
-                    damaged: image.damage_overlaps(bytes.clone()) || hits.overlaps(bytes),
-                });
-            }
-        }
-        let mut seen = SeenDeclarations::new(places);
+        let nothing = Side::default();
+        let (side, looked) = match index.map(|index| index.side(fault)) {
+            Some(side) => (side, side.looked(self, files, fault)),
+            None => (&nothing, look_at_all(self, files, fault)),
+        };
+        let places = looked.values().flatten().map(|(_, place)| *place);
+        let mut seen = SeenDeclarations::new(places.collect());
         let abandoned = self.abandoned_in(&seen, fault);
         seen.remove(&abandoned);
         // Directories with damage on bytes with no key.
@@ -1230,18 +1324,15 @@ impl RecordBook {
             damage.or_default().in_use |= !fault.given_up.contains(path);
         }
         let mut bare_files = BTreeSet::new();
-        for (path, image, runs) in &files {
+        for DiskFile { path, image, .. } in files {
             if !fault.may_hurt(path, image) {
                 continue;
             }
-            let mut kept: Vec<(Range<u64>, Key)> = runs
-                .iter()
-                .filter(|(_, key)| {
-                    let number = split_key(*key).0;
-                    self.declarations.contains_key(&number) && !abandoned.contains(&number)
-                })
-                .cloned()
-                .collect();
+            let mut kept = fault.runs_of(path, image);
+            kept.retain(|(_, key)| {
+                let number = split_key(*key).0;
+                self.declarations.contains_key(&number) && !abandoned.contains(&number)
+            });
             self.add_holes_in(path, &seen, &mut kept);
             if let Some(unreadable) = fault.bare_in(path, image, &kept) {
                 bare_files.insert(normalize_path(path));
@@ -1251,11 +1342,14 @@ impl RecordBook {
                 damage.in_use |= !fault.given_up.contains(*path);
             }
         }
-        for directory in self.damaged_pairs(&seen, &bare_files, &fault.linked) {
-            bare_damage.entry(directory).or_default().unreadable = true;
+        if !bare_files.is_empty() {
+            let pairs = side.quiet_pairs(self, &looked);
+            for directory in self.damaged_pairs(&seen, pairs, &bare_files, &fault.linked) {
+                bare_damage.entry(directory).or_default().unreadable = true;
+            }
         }
-        let [keyed_dirs, abandoned_dirs] = self.directories_of(&files, &abandoned, fault);
-        let lost_keyed = self.lost_keyed(&files, fault);
+        let [keyed_dirs, abandoned_dirs] = self.directories_of(side, &looked, &abandoned, fault);
+        let lost_keyed = self.lost_keyed(files, fault);
         let dirs = (&keyed_dirs, &abandoned_dirs);
         cost_bare(&bare_damage, dirs, &lost_keyed, fault, &mut view);
         // A file that held keys and lost its directory entry: every record
@@ -1268,7 +1362,7 @@ impl RecordBook {
         // A lost record that names no shard may be of any copy, also one
         // that the crash abandons.
         view.unowned |= fault.unsaid == Unsaid::Record
-            || files.iter().any(|(path, image, _)| {
+            || files.iter().any(|DiskFile { path, image, .. }| {
                 fault.lost.iter().any(|lost| lost == path)
                     && !fault.claimed.contains_key(directory_of(path))
                     && !fault.given_up.contains(*path)
@@ -1299,44 +1393,44 @@ impl RecordBook {
     /// old entry that is not the copy of its record any more needs its hint.
     /// The record that spans the files does not count itself: it is read
     /// from its other location.
-    fn damaged_pairs(
-        &self,
+    /// `quiet` are the pairs of files that share a record which `seen` leaves
+    /// out: it has no damage.
+    fn damaged_pairs<'a>(
+        &'a self,
         seen: &SeenDeclarations,
+        quiet: impl Iterator<Item = (&'a str, &'a str)>,
         bare: &BTreeSet<String>,
         linked: &[BTreeSet<Arc<str>>],
     ) -> BTreeSet<String> {
-        if bare.is_empty() {
-            return BTreeSet::new();
-        }
         let mut hurt = bare.clone();
         // The files that share a record, once for all the records they share.
-        // The book keeps each path once, so its address names it.
-        let mut spans: BTreeMap<(*const u8, *const u8), &Declaration> = BTreeMap::new();
+        let mut spans: BTreeSet<(&str, &str)> = quiet.collect();
         let mut wide = Vec::new();
         for (number, seen) in seen.iter() {
             let Some(declaration) = self.declarations.get(&number) else {
                 continue;
             };
-            let first = &declaration.locations[0].path;
-            let mut others = (declaration.locations.iter()).filter(|at| at.path != *first);
-            match (others.next(), others.next()) {
-                (None, _) if seen.is_damaged() && !hurt.contains(&**first) => {
-                    hurt.insert(first.to_string());
+            match declaration.joins() {
+                Joins::One(path) => {
+                    if seen.is_damaged() && !hurt.contains(&**path) {
+                        hurt.insert(path.to_string());
+                    }
                 }
-                (None, _) => {}
-                (Some(other), None) => {
-                    let names = (first.as_ptr(), other.path.as_ptr());
-                    spans.entry(names).or_insert(declaration);
+                Joins::Two(first, other) => {
+                    spans.insert((first, other));
                 }
-                (Some(_), Some(_)) => wide.push(declaration),
+                Joins::More => wide.push(declaration),
             }
         }
-        let mut together: Vec<(&str, BTreeSet<&str>)> = (spans.into_values().chain(wide))
-            .map(|declaration| {
-                let locations = declaration.locations.iter();
-                (&*declaration.store, locations.map(|at| &*at.path).collect())
-            })
-            .collect();
+        // The store of a declaration is the directory of its first file.
+        let spans = spans
+            .into_iter()
+            .map(|(first, other)| (directory_of(first), BTreeSet::from([first, other])));
+        let wide = wide.into_iter().map(|declaration| {
+            let locations = declaration.locations.iter();
+            (&*declaration.store, locations.map(|at| &*at.path).collect())
+        });
+        let mut together: Vec<(&str, BTreeSet<&str>)> = spans.chain(wide).collect();
         together.extend(linked.iter().filter_map(|files| {
             let store = directory_of(files.first()?);
             Some((store, files.iter().map(|path| &**path).collect()))
@@ -1377,7 +1471,7 @@ impl RecordBook {
     /// claimed in its directory.
     fn lost_keyed<'a>(
         &self,
-        files: &[(&'a str, &FileImage, KeyRuns)],
+        files: &[DiskFile<'a>],
         fault: &'a Hypothesis,
     ) -> BTreeMap<&'a str, BTreeSet<Arc<str>>> {
         let mut lost_keyed: BTreeMap<&str, BTreeSet<Arc<str>>> = BTreeMap::new();
@@ -1392,7 +1486,7 @@ impl RecordBook {
                 }
             }
         }
-        for (path, image, _) in files {
+        for DiskFile { path, image, .. } in files {
             if fault.lost.iter().any(|lost| lost == path) {
                 let shards: Vec<Arc<str>> = image
                     .keys()
@@ -1732,7 +1826,7 @@ impl super::state::StorageState {
         ip: IpAddr,
         fault: &Hypothesis,
     ) -> (RecordView, SeenDeclarations) {
-        self.read_files(ip, fault, |_| true)
+        self.read_files(ip, fault, None)
     }
 
     /// Whether the disk of `ip` shows damage or a loss in the store of
@@ -1741,27 +1835,46 @@ impl super::state::StorageState {
         let mut fault = self.disk_now(ip);
         fault.lost.retain(|path| directory_of(path) == directory);
         fault.unsaid = Unsaid::Nothing;
-        let (view, _) = self.read_files(ip, &fault, |path| directory_of(path) == directory);
+        let (view, _) = self.read_files(ip, &fault, Some(directory));
         view.machine || view.unowned
     }
 
-    /// [`read_records`](Self::read_records) of the files that `reads` names.
+    /// The files with a name on the disk of `ip`.
+    fn disk_files(&self, ip: IpAddr) -> impl Iterator<Item = DiskFile<'_>> {
+        self.path_to_file
+            .range((ip, String::new())..)
+            .take_while(move |((owner, _), _)| *owner == ip)
+            .filter_map(|((_, path), file_id)| {
+                self.files.get(file_id).map(|file| DiskFile {
+                    path: path.as_str(),
+                    version: file.version(),
+                    image: &file.image,
+                })
+            })
+    }
+
+    /// Give `read` the files of the disk of `ip` and the index of their
+    /// records, which follows the disk from one read to the next.
+    pub(super) fn with_index<T>(
+        &self,
+        ip: IpAddr,
+        read: impl FnOnce(&[DiskFile<'_>], &DiskIndex) -> T,
+    ) -> T {
+        let files: Vec<DiskFile<'_>> = self.disk_files(ip).collect();
+        let mut indexes = self.kept.indexes();
+        let index = indexes.entry(ip).or_default();
+        index.follow(&self.records, &files);
+        read(&files, index)
+    }
+
+    /// [`read_records`](Self::read_records), of the files in the directory
+    /// `within` when it names one.
     fn read_files(
         &self,
         ip: IpAddr,
         fault: &Hypothesis,
-        reads: impl Fn(&str) -> bool,
+        within: Option<&str>,
     ) -> (RecordView, SeenDeclarations) {
-        let files = self
-            .path_to_file
-            .range((ip, String::new())..)
-            .take_while(|((owner, _), _)| *owner == ip)
-            .filter(|((_, path), _)| reads(path))
-            .filter_map(|((_, path), file_id)| {
-                self.files
-                    .get(file_id)
-                    .map(|file| (path.as_str(), &file.image))
-            });
         let mut claimed = fault.claimed.clone();
         for (path, shard) in self.claimed_files(ip) {
             claimed
@@ -1796,10 +1909,11 @@ impl super::state::StorageState {
             && linked.is_empty()
             && given_up.is_empty()
             && left.is_empty();
-        let (mut view, seen) = if plain {
-            self.records.view(files, fault)
+        let on_disk;
+        let fault = if plain {
+            fault
         } else {
-            let fault = Hypothesis {
+            on_disk = Hypothesis {
                 claimed,
                 given_up,
                 left,
@@ -1809,7 +1923,33 @@ impl super::state::StorageState {
                 linked,
                 ..fault.clone()
             };
-            self.records.view(files, &fault)
+            &on_disk
+        };
+        // A read of every record.
+        let in_full = || {
+            let files = self.disk_files(ip);
+            let files: Vec<_> = files
+                .filter(|file| within.is_none_or(|within| directory_of(file.path) == within))
+                .collect();
+            self.records.view(&files, None, fault)
+        };
+        let (mut view, seen) = if within.is_some() {
+            in_full()
+        } else {
+            let read = self.with_index(ip, |files, index| {
+                self.records.view(files, Some(index), fault)
+            });
+            if self.kept.is_checked() {
+                let cut = |seen| self.records.crash_cuts_any(seen);
+                let (view, seen) = in_full();
+                assert_eq!(read.0, view, "the index of the disk of {ip} is old");
+                assert_eq!(
+                    cut(&read.1),
+                    cut(&seen),
+                    "the index of the disk of {ip} is old"
+                );
+            }
+            read
         };
         view.struck = self.is_struck(ip);
         (view, seen)
@@ -1971,17 +2111,23 @@ impl Hypothesis {
         !self.lost.is_empty() || !self.lost_owned.is_empty() || self.unsaid != Unsaid::Nothing
     }
 
+    /// The keys of `image` that the fault reads: those of the last sync, when
+    /// it takes the disk back to them.
+    fn keys_of<'a>(&self, image: &'a FileImage) -> &'a KeyMap {
+        if self.durable {
+            image.durable_keys()
+        } else {
+            image.keys()
+        }
+    }
+
     /// The keys on `path` (those of the last sync, when the fault takes the
     /// disk back to them) once the fault's write gave its bytes theirs, in
     /// the order of the bytes. The write's keys stand in both readings:
     /// where the damage it brings is still there after a crash, its keys
     /// are too.
     pub(super) fn runs_of(&self, path: &str, image: &FileImage) -> Vec<(Range<u64>, Key)> {
-        let held = if self.durable {
-            image.durable_keys()
-        } else {
-            image.keys()
-        };
+        let held = self.keys_of(image);
         let Some(Rekey { bytes, keys, .. }) =
             self.rekey.as_ref().filter(|rekey| rekey.path == path)
         else {
@@ -3216,6 +3362,41 @@ mod tests {
             seen.whole.contains("s"),
             "after a crash the bytes carry no key: they cost the copy"
         );
+    }
+
+    /// Record 5 on three sectors, then again on the first one alone. The old
+    /// bytes keep its key, also on the far side of a sector that lost it.
+    #[test]
+    fn a_fault_on_the_old_bytes_of_a_shorter_record_costs_the_record() {
+        let mut sim = world(11);
+        let provider = sim.storage_provider(ip());
+        owned(&mut sim, async move {
+            let file = provider
+                .open("d/data", OpenOptions::create_write())
+                .await
+                .expect("open");
+            moonpool_buggify::record!("s", 5, [("d/data", 0..3 * SECTOR)]);
+            file.write_at(0, &[1; 3 * SECTOR_BYTES])
+                .await
+                .expect("write");
+            file.write_at(SECTOR, &[2; SECTOR_BYTES])
+                .await
+                .expect("write with no record");
+            moonpool_buggify::record!("s", 5, [("d/data", 0..SECTOR)]);
+            file.write_at(0, &[3; SECTOR_BYTES])
+                .await
+                .expect("write again");
+            file.sync_all().await.expect("sync");
+        });
+        assert_eq!(view(&sim), RecordView::default());
+        let fault = Hypothesis {
+            damage: vec![("d/data".to_string(), 2 * SECTOR..3 * SECTOR)],
+            ..Hypothesis::default()
+        };
+        let price = view_of(&sim, &fault);
+        assert_eq!(price.damaged, damaged(&[("s", 5)]));
+        corrupt(&sim, "d/data", 2);
+        assert_eq!(view(&sim), price, "the fault costs what its price said");
     }
 
     /// Record 5 in two places over bytes already synced with no key,

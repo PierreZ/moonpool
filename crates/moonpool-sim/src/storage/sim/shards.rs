@@ -43,13 +43,23 @@ impl StorageState {
         if machine.is_empty() {
             return marks;
         }
-        marks.keyed = self
-            .path_to_file
-            .range((ip, String::new())..)
-            .take_while(|((owner, _), _)| *owner == ip)
-            .filter(|((_, path), _)| !self.is_given_up(ip, path))
-            .filter_map(|(_, file_id)| self.files.get(file_id))
-            .flat_map(|file| self.records.shards_keyed_in(&file.image))
+        let keyed: BTreeSet<Arc<str>> = self.with_index(ip, |files, index| {
+            let files = files.iter().map(|file| file.path);
+            files
+                .filter(|path| !self.is_given_up(ip, path))
+                .flat_map(|path| index.shards_in(&self.records, path))
+                .collect()
+        });
+        if self.kept.is_checked() {
+            let read: BTreeSet<Arc<str>> = self
+                .images_of(ip)
+                .filter(|(path, _, _)| !self.is_given_up(ip, path))
+                .flat_map(|(_, _, image)| self.records.shards_keyed_in(image))
+                .collect();
+            assert_eq!(keyed, read, "the index of the disk of {ip} is old");
+        }
+        marks.keyed = keyed
+            .into_iter()
             .chain(
                 self.claimed_files(ip)
                     .into_iter()
@@ -715,7 +725,11 @@ impl StorageState {
         if (fault.crash || fault.exit) && damaged() {
             let mut numbers = self.records.pending_of(ip);
             if fault.crash {
-                let images = || self.images_of(ip).map(|(_, _, image)| image);
+                // A file as it was at its last sync loses no key.
+                let images = || {
+                    let images = self.images_of(ip).map(|(_, _, image)| image);
+                    images.filter(|image| image.keys() != image.durable_keys())
+                };
                 numbers.extend(self.records.taken(
                     images().map(FileImage::keys),
                     images().map(FileImage::durable_keys),
