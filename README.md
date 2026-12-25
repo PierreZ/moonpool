@@ -132,8 +132,8 @@ and under the simulator in its own `#[test]`.
 - `Resolver` for `host:port` lookups, outside the bundle: `TokioResolver` or
   `CompioResolver` in production, `ScriptedResolver` in simulation.
 - `SystemProvider` reads cumulative CPU and disk counters (`getrusage`,
-  `/proc/stat`, `/proc/diskstats`). The simulator keeps deterministic disk
-  counters per process.
+  `/proc/stat`, `/proc/diskstats`) and the memory of the process and the
+  machine. The simulator keeps deterministic disk counters per process.
 - `select!`: tokio's macro in production, and a seeded branch offset in
   simulation (`moonpool_sim::select!`).
 
