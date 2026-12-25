@@ -534,6 +534,21 @@ impl<Msg: Clone + fmt::Debug + 'static, L: Default + 'static> World<Msg, L> {
         self.crash_keeping(id, keep, cx);
     }
 
+    /// Crash the node `id` now, when it is up. The first `keep` of its batches
+    /// of writes that no fsync covers reach the disk, and the others are lost.
+    /// For a script: a walk draws `keep`.
+    ///
+    /// # Panics
+    ///
+    /// When the system has no node `id`.
+    pub fn crash_losing(&mut self, id: NodeId, keep: usize, cx: &mut Cx<'_, Self>) {
+        assert!(self.nodes.contains_key(&id), "the system has no node {id}");
+        if self.is_up(&id) {
+            cx.crashed(&id);
+            self.crash_keeping(id, keep, cx);
+        }
+    }
+
     pub(crate) fn crash_keeping(&mut self, id: NodeId, keep: usize, cx: &mut Cx<'_, Self>) {
         self.with_node(id, cx, |node, around| {
             node.crash(keep, around);
