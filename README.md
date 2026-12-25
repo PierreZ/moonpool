@@ -393,7 +393,7 @@ specification.
 
 | Crate | Purpose | Published |
 |-------|---------|-----------|
-| `moonpool-tla` | Check a run's trace against a TLA+ spec with TLC, after the run or live in chunks, or write it as a Specular trace harness file; zero dependencies | yes |
+| `moonpool-tla` | Check a run's trace against a TLA+ spec with TLC, after the run or live in chunks, or write it as an NDJSON file, one line per event; zero dependencies | yes |
 | `moonpool-prometheus` | Prometheus registry in the simulation report | yes |
 | `moonpool-rpc` | Typed dynamic-endpoint RPC | yes |
 | `moonpool-rpc-derive` | `#[service]` interface generation | yes |

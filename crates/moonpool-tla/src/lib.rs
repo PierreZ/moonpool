@@ -17,11 +17,9 @@
 //! chunks while the run writes them, and stops at the first chunk that no
 //! behaviour matches.
 //!
-//! A trace also writes itself as the NDJSON file of a
-//! [Specular](https://github.com/specular-org/Specular) trace harness
-//! ([`Trace::to_specular_ndjson`], [`SpecularFormat`]), so Specular's agents
-//! can validate their models against simulation runs with no
-//! instrumentation of their own.
+//! A trace also writes itself as an NDJSON file, one JSON object per event
+//! ([`Trace::to_ndjson`], [`NdjsonFormat`]), for a tool that reads the run
+//! outside TLC.
 //!
 //! The crate has no dependency and does not need the simulator: a sans-I/O
 //! harness records events itself, and `moonpool-sim` builds a [`Trace`]
@@ -49,7 +47,7 @@
 
 mod check;
 mod live;
-mod specular;
+mod ndjson;
 mod trace;
 mod value;
 
@@ -58,6 +56,6 @@ pub use check::{
     TraceCheck, Verdict,
 };
 pub use live::{DEFAULT_BACKLOG, DEFAULT_CHUNK, Live, LiveCheck, MAX_CHUNK};
-pub use specular::SpecularFormat;
+pub use ndjson::NdjsonFormat;
 pub use trace::{EVENT_FIELD, Trace};
 pub use value::{Value, ValueError};

@@ -126,25 +126,23 @@ let verdict = live.finish()?; // indexes count from the first event of the run
 
 A state goes from one chunk to the next as TLC prints it, so every model value in a state must be a name the spec declares (a constant that the configuration binds to the model value of the same name, such as `None = None`). A model that keeps a fact forever (each sealed segment, each message ever sent) makes the hand-off grow with the run: forget a fact in the trace spec when no later step can read it.
 
-## A Trace for Specular
+## A Trace as NDJSON
 
-[Specular](https://github.com/specular-org/Specular) checks code against TLA+ with coding agents: they write the model, a trace spec and a harness that makes the code emit NDJSON traces, then validate the traces and hunt with TLC. A moonpool run already has the harness's hard part, one total order of every event and a seed that replays it, so a `Trace` writes itself in Specular's format:
+A tool outside the run (a trace spec that reads a file, a script, another model checker) often wants the events as JSON. A moonpool run already has the hard part of such a harness, one total order of every event and a seed that replays it, so a `Trace` writes itself as NDJSON, one JSON object per line:
 
 ```rust
-use moonpool_tla::{SpecularFormat, Trace, Value};
+use moonpool_tla::{NdjsonFormat, Trace, Value};
 
 let mut trace = Trace::new();
 trace.define("TraceNodes", Value::str_set(["n1", "n2"]));
 trace.event("send_prepare", [("node", Value::from("n1")), ("ballot", Value::Int(3))]);
 
-let ndjson = trace.to_specular_ndjson()?; // or SpecularFormat::new().node_field("acceptor").write(&trace)
+let ndjson = trace.to_ndjson()?; // or NdjsonFormat::new().node_field("acceptor").write(&trace)
 assert!(ndjson.starts_with("{\"tag\":\"config\""));
 # Ok::<(), moonpool_tla::ValueError>(())
 ```
 
 The first line is tagged `config` and holds the trace's definitions. Each event is one line tagged `trace`: `{"tag":"trace","ts":<position>,"event":{"name":..,"nid":..,"state":{..},"msg":{..}}}`. `nid` is the node field (`node` by default), `msg` the message field (`msg` by default), and `state` every other field. `ts` is the position of the event in the run: the simulation's order is the real order, and it replays. Values keep the bounds of a TLA+ module (32-bit integers, identifier field names). A set becomes a sorted JSON array, which TLC's `ndJsonDeserialize` reads as a sequence: the trace spec takes `ToSet` of it.
-
-Give Specular the files with `--byom` (a folder of traces and the command that makes them), and its harness phase reuses the simulation instead of instrumenting the code again.
 
 ## Controls
 

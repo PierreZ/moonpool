@@ -1,11 +1,10 @@
-//! A trace as the NDJSON file of a Specular trace harness.
+//! A trace as an NDJSON file: one JSON object per line.
 //!
-//! [Specular](https://github.com/specular-org/Specular) checks code against
-//! TLA+ with coding agents. Its trace specs read one NDJSON file per run with
-//! `ndJsonDeserialize` and keep only the lines tagged `trace`. A moonpool run
-//! already records its events in one total order, so a [`Trace`] written in
-//! this format is a ready trace harness: Specular needs no instrumentation of
-//! its own, and a seed replays the same file.
+//! A tool outside the run (a trace spec that reads the file with TLC's
+//! `ndJsonDeserialize`, a script, another model checker) reads one file per
+//! run and keeps the lines tagged `trace`. A moonpool run already records
+//! its events in one total order, so the file needs no instrumentation of
+//! the code, and a seed replays the same file.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -13,7 +12,7 @@ use std::fmt::Write as _;
 use crate::trace::{EVENT_FIELD, Trace};
 use crate::value::{Value, ValueError, check_identifier};
 
-/// Which fields of an event go to the envelope of a Specular trace line.
+/// Which fields of an event go to the envelope of an NDJSON trace line.
 ///
 /// Each event becomes one line:
 ///
@@ -32,15 +31,14 @@ use crate::value::{Value, ValueError, check_identifier};
 ///   order, and it replays with the seed.
 ///
 /// The first line is tagged `config` and holds the trace's definitions
-/// (the set of nodes, a bound), so a Specular trace spec can set its
-/// constants from it.
+/// (the set of nodes, a bound), so a reader can set its constants from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpecularFormat {
+pub struct NdjsonFormat {
     node_field: String,
     message_field: String,
 }
 
-impl Default for SpecularFormat {
+impl Default for NdjsonFormat {
     fn default() -> Self {
         Self {
             node_field: "node".to_owned(),
@@ -49,7 +47,7 @@ impl Default for SpecularFormat {
     }
 }
 
-impl SpecularFormat {
+impl NdjsonFormat {
     /// The default layout: node field `node`, message field `msg`.
     #[must_use]
     pub fn new() -> Self {
@@ -145,14 +143,13 @@ impl SpecularFormat {
 }
 
 impl Trace {
-    /// Write the trace as the NDJSON file of a Specular trace harness, with
-    /// the default [`SpecularFormat`].
+    /// Write the trace as an NDJSON file, with the default [`NdjsonFormat`].
     ///
     /// # Errors
     ///
     /// Returns the first value that cannot be written (see [`ValueError`]).
-    pub fn to_specular_ndjson(&self) -> Result<String, ValueError> {
-        SpecularFormat::default().write(self)
+    pub fn to_ndjson(&self) -> Result<String, ValueError> {
+        NdjsonFormat::default().write(self)
     }
 }
 
@@ -247,7 +244,7 @@ mod tests {
     #[test]
     fn each_event_is_one_trace_line_after_the_config_line() {
         assert_eq!(
-            run().to_specular_ndjson().expect("writable"),
+            run().to_ndjson().expect("writable"),
             "{\"tag\":\"config\",\"ts\":0,\"config\":{\"TraceNodes\":[\"n1\",\"n2\"]}}\n\
              {\"tag\":\"trace\",\"ts\":1,\"event\":{\"name\":\"send_prepare\",\"nid\":\"n1\",\
              \"state\":{\"ballot\":3},\"msg\":{\"ballot\":3,\"to\":\"n2\"}}}\n\
@@ -262,7 +259,7 @@ mod tests {
             "accept",
             [("acceptor", Value::from("a1")), ("payload", Value::Int(1))],
         );
-        let out = SpecularFormat::new()
+        let out = NdjsonFormat::new()
             .node_field("acceptor")
             .message_field("payload")
             .write(&trace)
@@ -288,7 +285,7 @@ mod tests {
                 ),
             ],
         );
-        let out = trace.to_specular_ndjson().expect("writable");
+        let out = trace.to_ndjson().expect("writable");
         assert!(
             out.contains(
                 "\"state\":{\"flag\":false,\"ids\":[1,2],\"path\":[2,1],\"text\":\"a\\\"b\\\\c d\"}"
@@ -302,14 +299,14 @@ mod tests {
         let mut trace = Trace::new();
         trace.event("big", [("n", Value::Int(i64::from(i32::MAX) + 1))]);
         assert_eq!(
-            trace.to_specular_ndjson(),
+            trace.to_ndjson(),
             Err(ValueError::IntOutOfRange(i64::from(i32::MAX) + 1))
         );
         let mut trace = Trace::new();
         trace.event("bad", [("a-b", Value::Int(1))]);
-        assert!(trace.to_specular_ndjson().is_err());
+        assert!(trace.to_ndjson().is_err());
         let mut trace = Trace::new();
         trace.define("not ok", Value::Int(1));
-        assert!(trace.to_specular_ndjson().is_err());
+        assert!(trace.to_ndjson().is_err());
     }
 }
