@@ -420,8 +420,7 @@ impl Play {
                 cx.core.rng = draws;
             }
             Self::Crash(id, keep) => {
-                cx.crashed(id);
-                world.crash_keeping(*id, *keep, cx);
+                world.crash_losing(*id, *keep, cx);
             }
             Self::Restart(id) => {
                 cx.core.note(Entry::Restart(*id));

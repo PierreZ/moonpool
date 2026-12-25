@@ -4,9 +4,11 @@
 //! The role is a log that appends first and syncs later. The bugs show that
 //! each rule of the world can turn red.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::Path;
+use std::rc::Rc;
 
 use moonpool_machine::{
     Done, Durable, Label, Machine, Modeled, Networked, NodeId, State, Step, Value, View, label,
@@ -239,6 +241,29 @@ fn red(system: System<Infallible, Answers>) -> String {
     }
 }
 
+/// Several walks share one model. Each starts it again, a bug is still red, and
+/// the test reads the model at the end.
+#[test]
+fn walks_share_one_model() {
+    let shared = Rc::new(RefCell::new(model()));
+    let followed = |system: System<Infallible, Answers>| {
+        system.model(Rc::clone(&shared), |world| {
+            label!("start", names = Value::set(world.ids::<Log<NONE>>()))
+        })
+    };
+    for _ in 0..2 {
+        let walk = followed(logs::<NONE>()).must_reach(["deep"]).walk();
+        let report = walk.seeds(20).env_prefix(None).try_run();
+        report.unwrap_or_else(|error| panic!("{error}"));
+    }
+    assert!(shared.borrow().taken().contains_key("Sync"));
+    let shared = Rc::clone(&shared);
+    let message = red(logs::<LAZY_SYNC>().model(shared, |world| {
+        label!("start", names = Value::set(world.ids::<Log<LAZY_SYNC>>()))
+    }));
+    assert!(message.contains("no step Crash("), "{message}");
+}
+
 /// "No label for a crash" is a claim, and the view after the boot judges it.
 #[test]
 fn a_crash_that_loses_memory_without_a_label_is_red() {
@@ -297,6 +322,27 @@ fn a_script_crashes_a_node_inside_a_step() {
             .filter(|fact| matches!(fact, Happened::CrashedAt(..)))
             .collect();
         assert_eq!(facts, [&Happened::CrashedAt(1, point)]);
+    }
+}
+
+/// A script says how many batches of writes a crash keeps.
+#[test]
+fn a_script_says_what_a_crash_loses() {
+    for (keep, kept) in [(0, 0), (1, 1), (2, 2)] {
+        let mut harness = script();
+        give(&mut harness, Input::Append(1));
+        give(&mut harness, Input::Append(1));
+        harness.with(|world, cx| world.crash_losing(1, keep, cx));
+        assert_eq!(entries(&harness), (None, kept));
+        // A node that is down does not crash again.
+        harness.with(|world, cx| world.crash_losing(1, 0, cx));
+        harness.restart(&1);
+        assert_eq!(entries(&harness), (Some(kept), kept));
+        let run = harness.into_run();
+        let lost: Vec<_> = run.events().cloned().collect();
+        let lost = lost.contains(&Happened::LostBatches(1, 2 - keep));
+        assert_eq!(lost, keep < 2);
+        assert_eq!(run.stats.crashes, 1);
     }
 }
 

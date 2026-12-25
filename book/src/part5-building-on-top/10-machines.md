@@ -226,7 +226,9 @@ The parts of a system:
 - **`always`** is safety, after each delivery and each step. **`eventually`** is liveness, once the faults stopped.
 - **`must_reach`** names definitions of the model. The campaign is red when no seed makes one true. A walk that never reaches the hard case proves nothing about it.
 
-`System::walk` gives a [`Walk`](./09-walk.md). So the seeds, the replay of one seed, the exploration, the swarm and the check of determinism are the ones that you know. `System::harness(seed)` gives one run to move by hand, and `World::crash_at` crashes a node at one point of its next step.
+`System::walk` gives a [`Walk`](./09-walk.md). So the seeds, the replay of one seed, the exploration, the swarm and the check of determinism are the ones that you know. `System::harness(seed)` gives one run to move by hand, and `World::crash_at` crashes a node at one point of its next step. `World::crash_losing` crashes it now, and says how many of the batches that no fsync covers reach the disk.
+
+Several walks can share one model: give each system a clone of `Rc<RefCell<Follower>>`. The file is compiled once, and the test can ask the model at the end which actions it took and which variables no view showed.
 
 ## Write a Model That Can Turn Red
 

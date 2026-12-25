@@ -1,7 +1,9 @@
 //! The link between a role and its model: [`Modeled`], and what a model
 //! answers: [`Follow`].
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use crate::{Label, Machine, Value, View, WriteOf};
 
@@ -99,4 +101,32 @@ pub trait Follow {
     ///
     /// When `state` does not have the variables of the model.
     fn restore(&mut self, state: &State) -> Result<(), String>;
+}
+
+/// One model that several walks share: each walk starts it again. The test
+/// keeps a clone, and reads the model once the walks are done.
+impl<F: Follow + ?Sized> Follow for Rc<RefCell<F>> {
+    fn start(&mut self, label: &Label) -> Result<(), String> {
+        self.borrow_mut().start(label)
+    }
+
+    fn follow(&mut self, label: &Label) -> Result<(), String> {
+        self.borrow_mut().follow(label)
+    }
+
+    fn compare(&mut self, view: &View) -> Result<(), String> {
+        self.borrow_mut().compare(view)
+    }
+
+    fn holds(&mut self, name: &str) -> Result<bool, String> {
+        self.borrow_mut().holds(name)
+    }
+
+    fn state(&self) -> State {
+        self.borrow().state()
+    }
+
+    fn restore(&mut self, state: &State) -> Result<(), String> {
+        self.borrow_mut().restore(state)
+    }
 }
