@@ -458,6 +458,8 @@ struct LedgerState {
     floor: u64,
     meta: Vec<u8>,
     pending: Option<Pending>,
+    /// The number of the last batch in the journal when `pending` started.
+    last_batch_before: u64,
     last: LastBatch,
     /// A rebuild from the ledger is under way: the disk holds part of it.
     rebuilding: bool,
@@ -537,9 +539,14 @@ impl Ledger {
             .expect("ledger lock poisoned: prior task panicked"))
     }
 
-    /// `pending` is in flight from here on.
-    pub(crate) fn start(&self, pending: Pending) {
-        self.with(|state| state.pending = Some(pending));
+    /// `pending` is in flight from here on, on top of batch `last_batch`:
+    /// the number before the commit, because a commit that fails late has
+    /// already counted its own batch.
+    pub(crate) fn start(&self, pending: Pending, last_batch: u64) {
+        self.with(|state| {
+            state.pending = Some(pending);
+            state.last_batch_before = last_batch;
+        });
     }
 
     /// The commit of `pending`, in flight since [`start`](Self::start),
@@ -1248,31 +1255,18 @@ async fn reconcile(
     // The open fenced the last batch: a strike now is not the case it aims
     // at.
     Targets::shared(ctx.state()).set(None);
-    let (acked, floor, meta, mut pending, last, allowed) = ledger.with(|state| {
+    let (acked, floor, meta, mut pending, before, last, allowed) = ledger.with(|state| {
         (
             state.acked.clone(),
             state.floor,
             state.meta.clone(),
             state.pending.clone().unwrap_or_default(),
+            state.last_batch_before,
             state.last.on(disk, &state.allowed),
             state.allowed.clone(),
         )
     });
-    let absent = pending.known_absent;
-    if absent {
-        assert_always!(
-            journal.floor() == floor && journal.meta() == meta.as_slice(),
-            "a commit that reported Durable::No is never live after a reopen",
-            { "floor" => journal.floor(), "acked" => floor }
-        );
-    }
-    // What the failed commit tried to write, kept for the check below; the
-    // other checks then treat the disk as holding no batch in flight.
-    let absent_puts = if absent {
-        std::mem::take(&mut pending).puts
-    } else {
-        Vec::new()
-    };
+    let absent_puts = check_known_absent(journal, &mut pending, (&acked, &meta, floor), before);
     check_floor_and_meta(journal, &pending, (&meta, floor));
 
     let replay = match journal.replay(..).await {
@@ -1363,6 +1357,41 @@ fn to_clear(writer: Writer, damaged: &[(u64, Id)], found: &mut BTreeMap<u64, Val
         found.retain(|p, _| *p < first);
     }
     cleared
+}
+
+/// A commit that reported `Durable::No` left nothing on the disk: the
+/// journal holds no batch after number `before`, the last one when the
+/// commit started. Empties `pending`, so the other checks treat the disk as
+/// holding no batch in flight, and returns the puts whose value the
+/// position did not hold before: no position may read as one of them.
+fn check_known_absent(
+    journal: &Store,
+    pending: &mut Pending,
+    (acked, meta, floor): (&BTreeMap<u64, Value>, &[u8], u64),
+    before: u64,
+) -> Positions {
+    if !pending.known_absent {
+        return Vec::new();
+    }
+    // A batch with puts or clears takes the next number, also a repair that
+    // writes the value its position already held. A commit of only a floor
+    // or a metainfo takes none: the two other comparisons judge it.
+    assert_always!(
+        journal.last_batch() <= before && journal.floor() == floor && journal.meta() == meta,
+        "a commit that reported Durable::No is never live after a reopen",
+        {
+            "last_batch" => journal.last_batch(),
+            "before" => before,
+            "floor" => journal.floor(),
+            "acked" => floor
+        }
+    );
+    // A repair writes the acknowledged value of a damaged entry again. That
+    // entry may read right again after a reopen, so its value proves nothing
+    // of the repair.
+    let mut puts = std::mem::take(pending).puts;
+    puts.retain(|(position, value)| acked.get(position) != Some(value));
+    puts
 }
 
 /// The floor and the metainfo are the acknowledged ones or the ones in
@@ -1459,7 +1488,7 @@ async fn repair(
             cleared: cleared.clone(),
             ..Pending::default()
         };
-        ledger.start(pending.clone());
+        ledger.start(pending.clone(), journal.last_batch());
         // A crash in the middle of the rewrite: the open after it must
         // still report the damaged entry, or return the new copy, never
         // forget the position.
@@ -1481,10 +1510,13 @@ async fn repair(
         }
         check_no_space(ctx, before, rewrite.iter().map(|(_, (_, p))| p.len()));
         // What is left to clear may still read as before.
-        ledger.start(Pending {
-            cleared: cleared.clone(),
-            ..Pending::default()
-        });
+        ledger.start(
+            Pending {
+                cleared: cleared.clone(),
+                ..Pending::default()
+            },
+            journal.last_batch(),
+        );
         make_room(ctx, journal, ledger, (writer, &cleared)).await?;
         let floor = journal.floor();
         rewrite.retain(|(p, _)| *p >= floor);
@@ -1914,7 +1946,7 @@ async fn step(
         },
     };
     let batch = pending.batch();
-    ledger.start(pending.clone());
+    ledger.start(pending.clone(), journal.last_batch());
     let active = journal.pairs().last().copied();
     // A wide batch: random faults spare the hint files it may write while
     // it commits (the active pair's, or the next one's if it rolls), so a
