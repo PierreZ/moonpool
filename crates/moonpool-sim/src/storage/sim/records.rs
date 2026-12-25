@@ -77,9 +77,10 @@ struct Location {
     bytes: Range<u64>,
     unwritten: Vec<Range<u64>>,
     /// The parts it adopted from an earlier declaration of its record
-    /// (rule 5) that no write of its owner has covered yet. They carry its
+    /// (rule 5) that no write of its owner has landed on yet. They carry its
     /// key already, and the owner's next write there keeps it: a journal
-    /// declares a hint record again and then writes it.
+    /// declares a hint record again and then writes it. A write that fails
+    /// takes nothing: the owner makes it again.
     adopted: Vec<Range<u64>>,
     /// The code took the key off some byte of it: a later write over it, a
     /// truncation, the loss of the file's name, a new declaration of the
@@ -88,22 +89,106 @@ struct Location {
     /// record there (rule 3 counts only damaged and never landed
     /// locations). A crash that takes the key back is not the code's act.
     retired: bool,
+    /// The parts that a later declaration took before a write of this one
+    /// landed there. Few locations have some, and the book keeps many.
+    overtaken: Option<Box<Overtaken>>,
     /// The code keeps what the disk holds here, and writes no more of it
     /// (`record::Location::kept`).
     kept: bool,
     /// The parts of a kept location that never landed: an earlier
     /// declaration of the record was cut there. The code says that it holds
     /// the record, so the hole counts as damage until a write fills it.
-    absent: Vec<Range<u64>>,
+    absent: Box<[Range<u64>]>,
+}
+
+/// Bytes that landed, in their order, each run with the number of the
+/// declaration that it landed for.
+type LandedRuns = Vec<(Range<u64>, u64)>;
+
+/// The parts of a location that a later declaration wrote first.
+#[derive(Debug, Clone, Default)]
+struct Overtaken {
+    /// The later bytes are in the cache of this file. A crash can still take
+    /// them back, and then the declaration is one that never finished.
+    volatile: Vec<(FileId, Range<u64>)>,
+    /// A sync made the later bytes durable: the code used the place for
+    /// another record, so it is gone by the code's own act, as one that the
+    /// code retired. The code never held the record there, so the declaration
+    /// does not stand in the way of an older copy.
+    durable: Vec<Range<u64>>,
+}
+
+impl Overtaken {
+    /// Forget `bytes`: a write of the declaration itself landed there, or a
+    /// later one took them again.
+    fn forget(&mut self, bytes: &Range<u64>) {
+        cut_from(&mut self.durable, bytes);
+        self.volatile = std::mem::take(&mut self.volatile)
+            .into_iter()
+            .flat_map(|(file, part)| subtract(&part, bytes).into_iter().map(move |p| (file, p)))
+            .collect();
+    }
+
+    /// The disk took the bytes of `file` in `sectors` back: they are not
+    /// there, so the code did not give the place away.
+    fn taken_back(&mut self, file: FileId, sectors: &BTreeSet<u64>) {
+        let mut left = Vec::new();
+        for (at, part) in self.volatile.drain(..) {
+            let mut parts = vec![part.clone()];
+            if at == file {
+                for sector in sectors.range(sectors_of(&part)) {
+                    cut_from(&mut parts, &sector_range_bytes(*sector));
+                }
+            }
+            left.extend(parts.into_iter().map(|part| (at, part)));
+        }
+        self.volatile = left;
+    }
+
+    /// A crash resolved `file`: the disk kept the later bytes in the sectors
+    /// `kept`, and in no other one.
+    fn crashed(&mut self, file: FileId, kept: &BTreeSet<u64>) {
+        for (at, part) in std::mem::take(&mut self.volatile) {
+            if at != file {
+                self.volatile.push((at, part));
+                continue;
+            }
+            for sector in kept.range(sectors_of(&part)) {
+                let bytes = sector_range_bytes(*sector);
+                (self.durable).push(part.start.max(bytes.start)..part.end.min(bytes.end));
+            }
+        }
+    }
+
+    /// The bytes of `file` that `is_durable` names are durable now.
+    fn synced(&mut self, file: FileId, is_durable: impl Fn(&Range<u64>) -> bool) {
+        let settles = |(at, part): &(FileId, Range<u64>)| *at == file && is_durable(part);
+        let settled = self.volatile.iter().filter(|part| settles(part));
+        self.durable.extend(settled.map(|(_, part)| part.clone()));
+        self.volatile.retain(|part| !settles(part));
+    }
 }
 
 impl Declaration {
+    /// Its locations in the file `path`, each with its key, when its number is
+    /// `number`.
+    fn locations_in<'a>(
+        &'a self,
+        number: u64,
+        path: &'a str,
+    ) -> impl Iterator<Item = (Key, &'a Location)> + 'a {
+        let locations = self.locations.iter().enumerate();
+        locations
+            .filter(move |(_, location)| *location.path == *path)
+            .map(move |(index, location)| (key_of(number, index), location))
+    }
+
     /// Whether a location does not hold its record, though the code did
     /// not take it away, when `carried(index)` of its bytes carry its key.
     fn tears(&self, carried: impl Fn(u16) -> u64) -> bool {
         self.locations.iter().enumerate().any(|(index, at)| {
             let index = u16::try_from(index).unwrap_or(u16::MAX);
-            !at.retired && !self.holds(at, carried(index))
+            !at.is_gone() && !self.holds(at, carried(index))
         })
     }
 
@@ -112,7 +197,12 @@ impl Declaration {
     /// (`held`) is there also when a crash takes the locations that the code
     /// writes beside it: the header of the entry still names the record.
     fn holds(&self, at: &Location, carried: u64) -> bool {
-        at.holds(carried) || (self.held && !at.kept && !at.retired)
+        at.holds(carried) || self.stands_without(at)
+    }
+
+    /// Whether the record is there also when the location `at` is not.
+    fn stands_without(&self, at: &Location) -> bool {
+        self.held && !at.kept && !at.retired
     }
 
     /// Whether a part of a kept location never landed.
@@ -142,13 +232,50 @@ enum Joins<'a> {
 }
 
 impl Location {
+    /// How many of its bytes a later declaration took for good before they
+    /// landed (see `Overtaken::durable`).
+    fn overtaken(&self) -> u64 {
+        let taken = self.overtaken.as_ref();
+        taken.map_or(0, |taken| length(&taken.durable))
+    }
+
+    /// Whether the code itself gave the place to other bytes.
+    fn is_gone(&self) -> bool {
+        self.retired || (self.overtaken() > 0 && self.overtaken() == length([&self.bytes]))
+    }
+
     /// Whether the location still holds its record when `carried` of its
     /// bytes carry its key: all of them but those that never landed
     /// (`absent`), or some of them once the code cut the rest away (a later
     /// batch over the padding, a trim).
     fn holds(&self, carried: u64) -> bool {
-        let absent: u64 = self.absent.iter().map(|part| part.end - part.start).sum();
-        carried + absent == self.bytes.end - self.bytes.start || (self.retired && carried > 0)
+        self.holds_beside(carried, |taken| taken.durable.iter().collect())
+    }
+
+    /// The same for as long as no crash comes: the later bytes in the cache
+    /// count too.
+    fn holds_until_a_crash(&self, carried: u64) -> bool {
+        self.holds_beside(carried, |taken| {
+            let volatile = taken.volatile.iter().map(|(_, part)| part);
+            taken.durable.iter().chain(volatile).collect()
+        })
+    }
+
+    /// Whether it holds its record when `parts` of what a later declaration
+    /// took count as cut away by the code.
+    fn holds_beside(&self, carried: u64, parts: impl Fn(&Overtaken) -> Vec<&Range<u64>>) -> bool {
+        let there = carried + length(&self.absent);
+        let all = length([&self.bytes]);
+        if there == all || carried == 0 || self.retired {
+            return there == all || carried > 0;
+        }
+        self.overtaken.as_ref().is_some_and(|taken| {
+            // A hole that a later declaration took counts one time.
+            let holes: u64 = (parts(taken).iter())
+                .flat_map(|part| self.absent.iter().map(|hole| overlap(part, hole)))
+                .sum();
+            there + length(parts(taken)) - holes == all
+        })
     }
 
     /// Whether the location shows a hole when `carried` of its bytes carry
@@ -249,6 +376,9 @@ pub(crate) struct RecordBook {
     /// The declarations that had a hole when they were made (see
     /// `Location::absent`).
     holed: BTreeSet<u64>,
+    /// The declarations that lost bytes to a later one before they landed,
+    /// until a sync settles it (see `Overtaken::volatile`).
+    overtaken: BTreeSet<u64>,
     /// By identifier, what each declaration of a record holds beside the
     /// record itself (`record::Stands`), as it was declared: from the first
     /// one that holds others on. Few records do, so this is not a field of
@@ -614,8 +744,9 @@ impl RecordBook {
                     unwritten,
                     adopted: Vec::new(),
                     retired: false,
+                    overtaken: None,
                     kept: location.kept,
-                    absent: Vec::new(),
+                    absent: Box::default(),
                 }
             })
             .collect();
@@ -751,17 +882,13 @@ impl RecordBook {
             .and_then(|declaration| declaration.locations.get_mut(usize::from(index)))
         {
             for run in bytes {
-                location.unwritten = location
-                    .unwritten
-                    .iter()
-                    .flat_map(|part| subtract(part, run))
-                    .collect();
+                cut_from(&mut location.unwritten, run);
                 location.adopted.push(run.clone());
             }
             if location.kept && !bytes.is_empty() {
                 // The code writes no more here. When it does all the same,
                 // the write keeps the key, as one over adopted bytes.
-                location.absent = std::mem::take(&mut location.unwritten);
+                location.absent = std::mem::take(&mut location.unwritten).into();
                 location.adopted.extend(location.absent.iter().cloned());
                 if !location.absent.is_empty() {
                     crate::assert_reachable!("fault engine: a kept record has a hole");
@@ -827,146 +954,248 @@ impl RecordBook {
     }
 
     /// The keys a write of `bytes` to `path` by a task of `owner` gives its
-    /// bytes: the pending locations of that owner on that file that it
-    /// covers. A later declaration wins over an earlier one on the same
-    /// bytes, and the earlier one is overtaken there: no later write gives
-    /// those bytes its key. The keys come back in the order of the bytes,
-    /// and do not overlap.
+    /// bytes: the locations of that owner on that file that it covers and
+    /// that wait for a write. A later declaration wins over an earlier one on
+    /// the same bytes. An earlier one may still wait for a write that failed,
+    /// beside a later one that adopted the same bytes. The keys come back in
+    /// the order of the bytes, and do not overlap. They change nothing until
+    /// the write lands ([`landed`](Self::landed)): the code makes a write
+    /// that fails again, and its bytes then take the same keys.
     pub(crate) fn keys_for_write(
-        &mut self,
+        &self,
         owner: Option<IpAddr>,
         path: &str,
         bytes: Range<u64>,
     ) -> Vec<(Range<u64>, Key)> {
-        // The parts of the bytes that each declaration claims, by its number.
-        // An earlier one may still wait for a write that failed, beside a
-        // later one that adopted the same bytes.
-        let mut claims: Vec<(Key, Range<u64>)> = Vec::new();
         let covered = |part: &Range<u64>| part.start.max(bytes.start)..part.end.min(bytes.end);
-        let declarations = &mut self.declarations;
-        self.adopting.retain(|number| {
-            if declarations.get(number).is_some_and(|by| by.owner != owner) {
-                return true;
+        // Each part of the bytes that a declaration claims, after the number
+        // that ranks the claim (`None`: below each other claim).
+        let mut claims: Vec<(Option<u64>, Key, Range<u64>)> = Vec::new();
+        for (number, declaration) in self.of_owner(&self.pending, owner) {
+            for (key, location) in declaration.locations_in(number, path) {
+                let parts = location.unwritten.iter().map(covered);
+                claims.extend(parts.map(|part| (Some(number), key, part)));
             }
-            let Some(declaration) = declarations.edit(*number) else {
-                return false;
-            };
-            let mut left = false;
-            for (index, location) in declaration.locations.iter_mut().enumerate() {
-                if *location.path == *path {
-                    let key = key_of(*number, index);
-                    claims.extend(location.adopted.iter().map(|part| (key, covered(part))));
-                    location.adopted = location
-                        .adopted
-                        .iter()
-                        .flat_map(|part| subtract(part, &bytes))
-                        .collect();
-                }
-                left |= !location.adopted.is_empty();
-            }
-            left
-        });
-        for number in &self.pending {
-            let Some(declaration) = self.declarations.get(number) else {
-                continue;
-            };
-            if declaration.owner != owner {
-                continue;
-            }
-            for (index, location) in declaration.locations.iter().enumerate() {
-                if *location.path == *path {
-                    let key = key_of(*number, index);
-                    claims.extend(location.unwritten.iter().map(|part| (key, covered(part))));
+        }
+        claims.retain(|(_, _, part)| !part.is_empty());
+        let waiting = claims.len();
+        for (number, declaration) in self.of_owner(&self.adopting, owner) {
+            for (key, location) in declaration.locations_in(number, path) {
+                for part in location.adopted.iter().map(covered) {
+                    // The code said that it writes no more of a kept
+                    // location. So a declaration of another record that
+                    // waits for these bytes is the more likely writer, and
+                    // the kept one only stands above those of its own record.
+                    let rank = if location.kept {
+                        let own = claims[..waiting].iter().filter(|(_, other, at)| {
+                            overlaps(at, &part) && self.same_record(*other, number)
+                        });
+                        own.filter_map(|(rank, ..)| *rank).max()
+                    } else {
+                        Some(number)
+                    };
+                    claims.push((rank, key, part));
                 }
             }
         }
-        claims.sort_by_key(|(key, _)| split_key(*key).0);
+        // A sort that keeps the order of equal ranks: the kept location,
+        // which comes after the declarations that wait, wins there.
+        claims.sort_by_key(|(rank, ..)| *rank);
         let mut map = KeyMap::default();
-        for (key, part) in claims.into_iter().filter(|(_, part)| !part.is_empty()) {
+        for (_, key, part) in claims.into_iter().filter(|(.., part)| !part.is_empty()) {
             map.assign(part, key);
         }
-        let keys: Vec<(Range<u64>, Key)> = map.runs().collect();
-        self.overtake(owner, path, &bytes, &keys);
-        keys
+        map.runs().collect()
     }
 
-    /// Drop from the pending locations of `owner` on `path` the parts of
-    /// `bytes` that `keys` gives to a later declaration.
-    fn overtake(
-        &mut self,
+    /// The declarations of `owner` among `numbers`.
+    fn of_owner<'a>(
+        &'a self,
+        numbers: impl IntoIterator<Item = &'a u64> + 'a,
         owner: Option<IpAddr>,
-        path: &str,
-        bytes: &Range<u64>,
-        keys: &[(Range<u64>, Key)],
-    ) {
-        let mut touched = Vec::new();
-        for number in &self.pending {
-            if (self.declarations.get(number)).is_none_or(|by| by.owner != owner) {
-                continue;
-            }
-            let Some(declaration) = self.declarations.get(number) else {
-                continue;
-            };
-            let mut cut = Vec::new();
-            for (index, location) in declaration.locations.iter().enumerate() {
-                if *location.path != *path {
-                    continue;
-                }
-                let own = key_of(*number, index);
-                // The runs are in the order of the bytes, so those that reach
-                // into the location stand together. The others take nothing.
-                let at = &location.bytes;
-                let first = keys.partition_point(|(run, _)| run.end <= at.start);
-                let taken = keys[first..]
-                    .iter()
-                    .take_while(|(run, _)| run.start < at.end)
-                    .filter(|(run, key)| *key != own && overlaps(run, bytes))
-                    .map(|(run, _)| run.clone());
-                let mut unwritten = location.unwritten.clone();
-                for run in taken {
-                    unwritten = unwritten
-                        .iter()
-                        .flat_map(|part| subtract(part, &run))
-                        .collect();
-                    touched.push(*number);
-                }
-                if unwritten != location.unwritten {
-                    cut.push((index, unwritten));
-                }
-            }
-            // Each write comes here, and most take nothing.
-            if !cut.is_empty()
-                && let Some(declaration) = self.declarations.edit(*number)
-            {
-                for (index, unwritten) in cut {
-                    declaration.locations[index].unwritten = unwritten;
+    ) -> impl Iterator<Item = (u64, &'a Declaration)> + 'a {
+        numbers.into_iter().filter_map(move |number| {
+            let declaration = self.declarations.get(number)?;
+            (declaration.owner == owner).then_some((*number, declaration))
+        })
+    }
+
+    /// The keys that the bytes of a write take when it lands: `keys`, which it
+    /// got when the program made it. The code may have declared the same
+    /// record again since then, and that declaration adopted the bytes that
+    /// the write was on its way to. They stay its bytes, and `held` names
+    /// the keys that they have there now.
+    fn keys_at_landing(&self, keys: &[(Range<u64>, Key)], held: &KeyMap) -> Vec<(Range<u64>, Key)> {
+        let mut map = KeyMap::default();
+        for (bytes, key) in keys {
+            map.assign(bytes.clone(), *key);
+            for (run, later) in held.overlapping(bytes.clone()) {
+                let (number, index) = split_key(later);
+                let adopted = (self.declarations.get(&number))
+                    .and_then(|by| by.locations.get(usize::from(index)))
+                    .map_or(&[][..], |at| &at.adopted);
+                if self.same_record(*key, number) {
+                    for part in adopted {
+                        let part = part.start.max(run.start)..part.end.min(run.end);
+                        if !part.is_empty() {
+                            map.assign(part, later);
+                        }
+                    }
                 }
             }
         }
+        map.runs().collect()
+    }
+
+    /// The write that carried `keys` to `file` landed: its locations are
+    /// written there, and a declaration with every location written is no
+    /// longer pending. The bytes are gone for the earlier declarations that
+    /// waited for them: no later write gives them their key.
+    pub(crate) fn landed(&mut self, file: FileId, keys: &[(Range<u64>, Key)]) {
+        let mut touched: Vec<u64> = Vec::new();
+        // Most writes land for one owner and one declared path.
+        let mut landed: BTreeMap<(Option<IpAddr>, Arc<str>), LandedRuns> = BTreeMap::new();
+        for (bytes, key) in keys {
+            let (number, index) = split_key(*key);
+            let Some(declaration) = self.declarations.edit(number) else {
+                continue;
+            };
+            let owner = declaration.owner;
+            if let Some(location) = declaration.locations.get_mut(usize::from(index)) {
+                // Where the code declared it: a rename can move the file while
+                // the write is on its way.
+                let place = (owner, Arc::clone(&location.path));
+                (landed.entry(place).or_default()).push((bytes.clone(), number));
+                cut_from(&mut location.unwritten, bytes);
+                cut_from(&mut location.adopted, bytes);
+                if !location.absent.is_empty() {
+                    let mut absent = std::mem::take(&mut location.absent).into_vec();
+                    cut_from(&mut absent, bytes);
+                    location.absent = absent.into();
+                }
+                if let Some(taken) = &mut location.overtaken {
+                    taken.forget(bytes);
+                }
+            }
+            touched.push(number);
+        }
+        for ((owner, path), runs) in &landed {
+            self.overtake(*owner, (file, path), runs, &mut touched);
+        }
+        let declarations = &self.declarations;
+        self.adopting.retain(|number| {
+            let adopted = |declaration: &Declaration| {
+                let mut locations = declaration.locations.iter();
+                locations.any(|location| !location.adopted.is_empty())
+            };
+            declarations.get(number).is_some_and(adopted)
+        });
         self.drop_landed(touched);
     }
 
-    /// The write that carried `keys` landed: its locations are written
-    /// there, and a declaration with every location written is no longer
-    /// pending.
-    pub(crate) fn landed(&mut self, keys: &[(Range<u64>, Key)]) {
-        for (bytes, key) in keys {
-            let (number, index) = split_key(*key);
-            let Some(location) = self
-                .declarations
-                .edit(number)
-                .and_then(|declaration| declaration.locations.get_mut(usize::from(index)))
-            else {
+    /// The bytes `runs` of `file` carry the keys of the declarations with
+    /// these numbers now, which `owner` declared for the file at `path`: take
+    /// them from the earlier declarations of `owner` that still wait for a
+    /// write there, and name those in `touched`.
+    fn overtake(
+        &mut self,
+        owner: Option<IpAddr>,
+        (file, path): (FileId, &str),
+        runs: &[(Range<u64>, u64)],
+        touched: &mut Vec<u64>,
+    ) {
+        // The runs are in the order of the bytes, so those that reach into a
+        // location stand together.
+        let taken_from = |number: u64, at: &Location| {
+            let (start, end) = (at.bytes.start, at.bytes.end);
+            let first = runs.partition_point(|(run, _)| run.end <= start);
+            let reach = runs[first..]
+                .iter()
+                .take_while(move |(run, _)| run.start < end);
+            let later = reach.filter(move |(_, winner)| number < *winner);
+            later.map(|(run, _)| run)
+        };
+        let waits = |at: &Location, run: &Range<u64>| {
+            let mut parts = at.unwritten.iter().chain(&at.adopted);
+            parts.any(|part| overlaps(part, run))
+        };
+        let losers: BTreeSet<u64> = self
+            .of_owner(self.pending.iter().chain(&self.adopting), owner)
+            .filter(|(number, by)| {
+                let mut locations = by.locations_in(*number, path);
+                locations.any(|(_, at)| taken_from(*number, at).any(|run| waits(at, run)))
+            })
+            .map(|(number, _)| number)
+            .collect();
+        for number in losers {
+            let Some(declaration) = self.declarations.edit(number) else {
                 continue;
             };
-            for parts in [&mut location.unwritten, &mut location.absent] {
-                *parts = parts
-                    .iter()
-                    .flat_map(|part| subtract(part, bytes))
+            for location in &mut declaration.locations {
+                if *location.path != *path {
+                    continue;
+                }
+                let taken: Vec<Range<u64>> = taken_from(number, location)
+                    .filter(|run| waits(location, run))
+                    .map(|run| run.start.max(location.bytes.start)..run.end.min(location.bytes.end))
                     .collect();
+                for part in taken {
+                    cut_from(&mut location.unwritten, &part);
+                    cut_from(&mut location.adopted, &part);
+                    let overtaken = location.overtaken.get_or_insert_default();
+                    overtaken.forget(&part);
+                    overtaken.volatile.push((file, part));
+                }
             }
+            self.overtaken.insert(number);
+            touched.push(number);
         }
-        self.drop_landed(keys.iter().map(|(_, key)| split_key(*key).0));
+    }
+
+    /// A sync of `file` ended, and `is_durable` says which of its bytes no
+    /// crash takes back now (see [`Overtaken`]).
+    pub(crate) fn synced(&mut self, file: FileId, is_durable: impl Fn(&Range<u64>) -> bool) {
+        self.settle_overtaken(file, |taken| taken.synced(file, &is_durable));
+    }
+
+    /// `sectors` of `file` hold their durable bytes again.
+    pub(crate) fn taken_back(&mut self, file: FileId, sectors: &BTreeSet<u64>) {
+        self.settle_overtaken(file, |taken| taken.taken_back(file, sectors));
+    }
+
+    /// A crash left the unsynced bytes of `file` in the sectors `kept` only.
+    pub(crate) fn kept_new(&mut self, file: FileId, kept: &BTreeSet<u64>) {
+        self.settle_overtaken(file, |taken| taken.crashed(file, kept));
+    }
+
+    /// Do `settle` to what later declarations took in `file` and no sync made
+    /// durable yet.
+    fn settle_overtaken(&mut self, file: FileId, settle: impl Fn(&mut Overtaken)) {
+        let declarations = &mut self.declarations;
+        let waits_for = |at: &Location, of: Option<FileId>| {
+            let taken = at.overtaken.as_ref();
+            let mut files = taken.into_iter().flat_map(|taken| &taken.volatile);
+            files.any(|(at, _)| of.is_none_or(|of| *at == of))
+        };
+        self.overtaken.retain(|number| {
+            let Some(declaration) = declarations.get(number) else {
+                return false;
+            };
+            if declaration.abandoned {
+                return false;
+            }
+            if (declaration.locations.iter()).any(|at| waits_for(at, Some(file)))
+                && let Some(declaration) = declarations.edit(*number)
+            {
+                for location in &mut declaration.locations {
+                    if let Some(taken) = &mut location.overtaken {
+                        settle(taken);
+                    }
+                }
+            }
+            (declarations.get(number))
+                .is_some_and(|by| by.locations.iter().any(|at| waits_for(at, None)))
+        });
     }
 
     /// The boot of the process at `ip` ended (a crash, a wipe, an exit at
@@ -1201,7 +1430,7 @@ impl RecordBook {
         }
         self.declarations.keep_only(&live);
         let declarations = &self.declarations;
-        for numbers in [&mut self.adopting, &mut self.holed] {
+        for numbers in [&mut self.adopting, &mut self.holed, &mut self.overtaken] {
             numbers.retain(|number| declarations.contains_key(number));
         }
         self.standing.retain(|_, copies| {
@@ -1553,14 +1782,18 @@ impl RecordBook {
                     damaged || (fault.holes == Holes::Damaged && location.shows_hole(carried));
                 hurt |= hurts;
                 spent &= hurts;
-                let landed = location.holds(carried);
-                let held = declaration.holds(location, carried);
+                let landed = if fault.crash {
+                    location.holds(carried)
+                } else {
+                    location.holds_until_a_crash(carried)
+                };
+                let held = landed || declaration.stands_without(location);
                 complete &= held;
                 removed |= location.retired && !held;
                 // Nor where it writes over adopted bytes, or beside a
                 // location that it keeps.
                 let writing = writing || !(fault.ends_boot() || location.adopted.is_empty());
-                if damaged || !(landed || location.retired || writing) {
+                if damaged || !(landed || location.is_gone() || writing) {
                     bad += 1;
                 }
             }
@@ -1663,7 +1896,8 @@ impl RecordBook {
             };
             let held = |(index, at): (usize, &Location)| {
                 let index = u16::try_from(index).unwrap_or(u16::MAX);
-                declaration.holds(at, locations.get(&index).copied().unwrap_or_default())
+                let carried = locations.get(&index).copied().unwrap_or_default();
+                at.holds_until_a_crash(carried) || declaration.stands_without(at)
             };
             let complete = declaration.locations.iter().enumerate().all(held);
             let removed = declaration
@@ -2445,6 +2679,20 @@ impl RecordView {
     }
 }
 
+impl crate::storage::sim::state::StorageState {
+    /// The keys that a write of `file_id` with `keys` gives its bytes when it
+    /// lands now ([`RecordBook::keys_at_landing`]).
+    pub(super) fn keys_at_landing(
+        &self,
+        file_id: FileId,
+        keys: &[(Range<u64>, Key)],
+    ) -> Vec<(Range<u64>, Key)> {
+        self.files.get(&file_id).map_or_else(Vec::new, |file| {
+            self.records.keys_at_landing(keys, file.image.keys())
+        })
+    }
+}
+
 impl StorageEngine {
     /// The record whose key is on the byte at `offset` of `ip`'s file at
     /// `path`, as it reads now: its shard and identifier.
@@ -2748,17 +2996,19 @@ impl StorageEngine {
         keys
     }
 
-    /// A write of `len` bytes at `offset` to `file_id` landed (or the disk
-    /// lost it): its bytes take `keys`, and no key elsewhere.
+    /// The program wrote `asked` to `file_id`, and the first `len` bytes of it
+    /// landed (or the disk lost them): they take `keys`, and no key elsewhere.
+    /// The write got the keys `issued` when the program made it.
     pub(super) fn land_keys(
         &mut self,
         file_id: FileId,
-        offset: u64,
-        len: usize,
+        (asked, len): (&Range<u64>, usize),
+        issued: &[(Range<u64>, Key)],
         keys: &[(Range<u64>, Key)],
     ) {
+        self.state.note_unfinished(file_id, asked, len);
         if let Some(file) = self.state.files.get_mut(&file_id) {
-            let bytes = offset..offset.saturating_add(len as u64);
+            let bytes = asked.start..asked.start.saturating_add(len as u64);
             let replaced: Vec<Key> = file
                 .image
                 .keys()
@@ -2769,10 +3019,12 @@ impl StorageEngine {
             file.image.rekey(bytes, keys);
             self.state.records.retire(replaced);
         }
-        if keys.is_empty() {
+        if issued.is_empty() {
             return;
         }
-        self.state.records.landed(keys);
+        // The declaration that made the write waits for it no more. One that
+        // adopted the bytes since then still has its own write to come.
+        self.state.records.landed(file_id, issued);
         if !self.state.lost_entries.is_empty()
             && let Some(file) = self.state.files.get(&file_id)
             && self
@@ -2797,6 +3049,30 @@ pub(crate) fn directory_of(path: &str) -> &str {
     path.rfind('/').map_or("", |at| &path[..at])
 }
 
+/// The sectors that `bytes` reach into.
+fn sectors_of(bytes: &Range<u64>) -> Range<u64> {
+    let size = crate::storage::SECTOR_SIZE as u64;
+    bytes.start / size..bytes.end.div_ceil(size)
+}
+
+/// The bytes of `sector`.
+fn sector_range_bytes(sector: u64) -> Range<u64> {
+    let size = crate::storage::SECTOR_SIZE as u64;
+    sector * size..(sector + 1) * size
+}
+
+/// How many bytes `parts` have together.
+fn length<'a>(parts: impl IntoIterator<Item = &'a Range<u64>>) -> u64 {
+    parts.into_iter().map(|part| part.end - part.start).sum()
+}
+
+/// Take the bytes of `cut` off each of `parts`.
+fn cut_from(parts: &mut Vec<Range<u64>>, cut: &Range<u64>) {
+    if parts.iter().any(|part| overlaps(part, cut)) {
+        *parts = parts.iter().flat_map(|part| subtract(part, cut)).collect();
+    }
+}
+
 /// `part` without the bytes of `cut`.
 pub(super) fn subtract(part: &Range<u64>, cut: &Range<u64>) -> Vec<Range<u64>> {
     let mut left = Vec::new();
@@ -2812,16 +3088,21 @@ pub(super) fn subtract(part: &Range<u64>, cut: &Range<u64>) -> Vec<Range<u64>> {
 
 #[cfg(test)]
 mod tests {
+    mod landing;
+
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
 
     use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 
-    use super::{Hypothesis, RecordView, Rekey, key_of};
+    use super::{FileId, Hypothesis, RecordView, Rekey, key_of};
     use crate::SimWorld;
 
     const SECTOR: u64 = crate::storage::SECTOR_SIZE as u64;
     const SECTOR_BYTES: usize = crate::storage::SECTOR_SIZE;
+
+    /// The file of the tests that work on a book with no disk.
+    const FILE: FileId = FileId(1);
 
     /// A world whose disk at `ip` has the directories `d` and `other`.
     fn world(seed: u64) -> SimWorld {
@@ -3084,15 +3365,40 @@ mod tests {
         };
         let empty = declare(&mut book, 1, 0..0);
         let early = declare(&mut book, 2, 0..SECTOR);
-        book.landed(&[]);
+        book.landed(FILE, &[]);
         assert_eq!(book.pending, [early], "no write waits for {empty}");
         let late = declare(&mut book, 3, 0..SECTOR);
         let other = declare(&mut book, 4, SECTOR..2 * SECTOR);
         let keys = book.keys_for_write(Some(ip()), "d/f", 0..SECTOR);
         assert_eq!(keys, [(0..SECTOR, key_of(late, 0))]);
-        assert_eq!(book.pending, [late, other], "the later one took it");
-        book.landed(&keys);
-        assert_eq!(book.pending, [other]);
+        assert_eq!(
+            book.pending,
+            [early, late, other],
+            "a write that may still fail takes nothing"
+        );
+        book.landed(FILE, &keys);
+        assert_eq!(book.pending, [other], "the later one took it");
+    }
+
+    /// A write of an earlier declaration was on its way when the code made a
+    /// later one for the same bytes: the later one still waits for its write.
+    #[test]
+    fn a_write_that_lands_late_takes_nothing_from_a_later_declaration() {
+        let mut book = super::RecordBook::default();
+        let record = |id| moonpool_buggify::record::Record {
+            shard: "s".into(),
+            id,
+            locations: vec![moonpool_buggify::record::Location::new("d/f", 0..SECTOR)],
+            stands: moonpool_buggify::record::Stands::Itself,
+            site: "test",
+        };
+        book.declare(Some(ip()), record(1));
+        let early = book.keys_for_write(Some(ip()), "d/f", 0..SECTOR);
+        let late = book.declare(Some(ip()), record(2));
+        book.landed(FILE, &early);
+        assert_eq!(book.pending, [late]);
+        let keys = book.keys_for_write(Some(ip()), "d/f", 0..SECTOR);
+        assert_eq!(keys, [(0..SECTOR, key_of(late, 0))]);
     }
 
     /// `ip` writes record `id` of shard `s` with its identity in `d/hint`
