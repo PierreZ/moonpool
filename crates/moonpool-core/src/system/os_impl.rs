@@ -1,19 +1,26 @@
-//! Production [`SystemProvider`]s: `getrusage`, `/proc/stat`, `/proc/diskstats`
-//! and `statvfs`, shared by [`TokioSystemProvider`] (which adds Tokio's
+//! Production [`SystemProvider`]s: `getrusage`, `/proc` and `statvfs`, shared by [`TokioSystemProvider`] (which adds Tokio's
 //! runtime metrics) and [`CompioSystemProvider`].
 
 use std::{io, time::Duration};
 
-use super::{DiskCounters, DiskSpace, SystemProvider, SystemSample};
+#[cfg(target_os = "linux")]
+use super::mount::disk_counters;
+use super::{DiskSpace, MachineMemory, SystemProvider, SystemSample};
 
 /// Production system provider for Tokio.
 ///
 /// - `process_cpu`: `getrusage(RUSAGE_SELF)`, user plus system (Unix).
 /// - `machine_busy` / `machine_total`: the `cpu` line of `/proc/stat` (Linux).
+/// - `process_resident_bytes`: `/proc/self/statm` (Linux).
+/// - `machine_memory`: `/proc/meminfo` (Linux).
 /// - `disk`: the `/proc/diskstats` line of the device that holds `data_dir`,
 ///   found by the major and minor numbers of its `stat()` (Linux), the
-///   method FDB uses. `None` when no line matches, which happens on
-///   btrfs, overlayfs and some container setups.
+///   method FDB uses. When no line matches, the kernel names the device of a
+///   btrfs filesystem, if it has exactly one, and the upper layer of an
+///   overlay, if this process can see it and `data_dir` is in it (a directory
+///   of a lower layer is, from its first write). A container cannot see the
+///   layers of its own root, so `disk` is `None` there: put the data on a
+///   volume.
 /// - `space`: `statvfs()` of `data_dir` (Unix): `f_blocks` and `f_bavail`
 ///   times `f_frsize`.
 /// - `run_loop_busy`: the busiest Tokio worker's busy time
@@ -138,6 +145,8 @@ fn sample(
         machine_busy,
         machine_total,
         run_loop_busy,
+        process_resident_bytes: process_resident_bytes(),
+        machine_memory: machine_memory(),
         disk: disk_counters(data_dir),
         space: disk_space(data_dir),
     })
@@ -181,18 +190,30 @@ fn machine_cpu() -> Option<(Duration, Duration)> {
 }
 
 #[cfg(target_os = "linux")]
-fn disk_counters(data_dir: &str) -> Option<DiskCounters> {
-    use std::os::unix::fs::MetadataExt as _;
-    let dev = std::fs::metadata(data_dir).ok()?.dev();
-    // glibc's gnu_dev_major / gnu_dev_minor encoding.
-    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
-    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
-    let text = std::fs::read_to_string("/proc/diskstats").ok()?;
-    super::parse_diskstats(&text, major, minor)
+fn process_resident_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/self/statm").ok()?;
+    // SAFETY: `sysconf` has no preconditions.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    super::parse_statm(&text, u64::try_from(page_size).ok()?)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn disk_counters(_data_dir: &str) -> Option<DiskCounters> {
+fn process_resident_bytes() -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn machine_memory() -> Option<MachineMemory> {
+    super::parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn machine_memory() -> Option<MachineMemory> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn disk_counters(_data_dir: &str) -> Option<super::DiskCounters> {
     None
 }
 
@@ -261,6 +282,13 @@ mod tests {
         assert!(space.free_bytes <= space.total_bytes);
         // Outside a Tokio runtime there is no run loop to read.
         assert_eq!(second.run_loop_busy, None);
+        #[cfg(target_os = "linux")]
+        {
+            let machine = second.machine_memory.expect("/proc/meminfo");
+            let resident = second.process_resident_bytes.expect("/proc/self/statm");
+            assert!(machine.available_bytes <= machine.total_bytes);
+            assert!(resident > 0 && resident < machine.total_bytes);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

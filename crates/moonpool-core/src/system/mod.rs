@@ -1,10 +1,12 @@
-//! System counters provider: CPU and disk activity of the running process.
+//! System counters provider: CPU, memory and disk activity of the running
+//! process and its machine.
 //!
 //! A [`SystemProvider`] reads **cumulative** counters, the way the kernel
 //! exposes them (`getrusage`, `/proc/stat`, `/proc/diskstats`). It does no
 //! arithmetic: a caller takes two [`SystemSample`]s and divides the
 //! differences by the elapsed time to get busyness ratios, as FDB's
-//! `getSystemStatistics` does (`flow/Platform.cpp`).
+//! `getSystemStatistics` does (`flow/Platform.cpp`). Memory and disk space are
+//! the exception: they say how much is used now.
 //!
 //! In simulation the counters are deterministic: the simulated disk counts
 //! the time it has at least one operation in flight, per process, so a disk
@@ -17,12 +19,18 @@ use std::{io, time::Duration};
 #[cfg(any(feature = "tokio-providers", feature = "compio-providers"))]
 mod os_impl;
 
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "tokio-providers", feature = "compio-providers")
+))]
+mod mount;
+
 #[cfg(feature = "compio-providers")]
 pub use os_impl::CompioSystemProvider;
 #[cfg(feature = "tokio-providers")]
 pub use os_impl::TokioSystemProvider;
 
-/// Provider of cumulative CPU and disk counters.
+/// Provider of cumulative CPU and disk counters, and of the memory in use.
 ///
 /// Every counter in a [`SystemSample`] only grows while the process lives.
 /// A counter that goes back (a process reboot, a wrapped kernel counter)
@@ -31,8 +39,8 @@ pub trait SystemProvider: Clone + Send + Sync + 'static {
     /// Read the counters now.
     ///
     /// `data_dir` selects the disk: the counters are those of the block
-    /// device that holds this directory. The simulation has one disk per
-    /// process and ignores the path.
+    /// device that takes the writes to this directory. The simulation has one
+    /// disk per process and ignores the path.
     ///
     /// # Errors
     ///
@@ -41,7 +49,7 @@ pub trait SystemProvider: Clone + Send + Sync + 'static {
     fn sample(&self, data_dir: &str) -> io::Result<SystemSample>;
 }
 
-/// One reading of the cumulative counters.
+/// One reading of the counters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemSample {
     /// Monotonic instant of the reading. Only differences have a meaning.
@@ -68,13 +76,38 @@ pub struct SystemSample {
     /// sampling thread's CPU time under compio, the process's CPU under
     /// simulation. `None` when the runtime does not expose it.
     pub run_loop_busy: Option<Duration>,
-    /// Counters of the disk that holds the data directory. `None` when the
-    /// device is not known (an overlay or btrfs mount, another OS).
+    /// Memory of this process that is in RAM (its resident set). `None` when it
+    /// is not known: off Linux, and in simulation, which has no model of
+    /// memory.
+    pub process_resident_bytes: Option<u64>,
+    /// Memory of the whole machine. `None` when it is not known, as
+    /// [`process_resident_bytes`](Self::process_resident_bytes) is. FDB reads
+    /// the same file, and also subtracts the used swap from the available
+    /// memory.
+    ///
+    /// In a container these are still the numbers of the machine, as
+    /// [`machine_busy`](Self::machine_busy) is: the memory limit of the
+    /// container can be far below them, and the kernel stops the process at
+    /// that limit.
+    pub machine_memory: Option<MachineMemory>,
+    /// Counters of the disk that takes the writes to the data directory. `None`
+    /// when no single device is known to: a filesystem on many devices, on the
+    /// network or in memory, the own overlay of a container, another OS.
     pub disk: Option<DiskCounters>,
     /// Space on the filesystem that holds the data directory. `None` when it
     /// cannot be read (another OS), or, in simulation, when the disk has no
     /// capacity limit.
     pub space: Option<DiskSpace>,
+}
+
+/// Memory of a machine, as `/proc/meminfo` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MachineMemory {
+    /// Usable RAM (`MemTotal`).
+    pub total_bytes: u64,
+    /// What programs may still take without swapping (`MemAvailable`): the
+    /// free RAM and the caches that the kernel can drop.
+    pub available_bytes: u64,
 }
 
 /// Space on the filesystem that holds a directory, as `statvfs` reports it.
@@ -154,40 +187,69 @@ pub fn parse_proc_stat(text: &str, ticks_per_second: u64) -> Option<(Duration, D
     Some((to_duration(busy), to_duration(total)))
 }
 
+/// Parse `/proc/self/statm` into the resident bytes of the process.
+///
+/// `page_size` is `sysconf(_SC_PAGESIZE)`.
+#[must_use]
+pub fn parse_statm(text: &str, page_size: u64) -> Option<u64> {
+    // size resident shared text lib data dt, in pages.
+    let pages = text.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    pages.checked_mul(page_size)
+}
+
+/// Parse `/proc/meminfo`. `None` without `MemAvailable`, which kernels before
+/// 3.14 do not report.
+#[must_use]
+pub fn parse_meminfo(text: &str) -> Option<MachineMemory> {
+    let bytes = |name: &str| {
+        let value = text.lines().find_map(|line| line.strip_prefix(name))?;
+        let kilobytes = value.trim().strip_suffix("kB")?.trim_end();
+        kilobytes.parse::<u64>().ok()?.checked_mul(1024)
+    };
+    Some(MachineMemory {
+        total_bytes: bytes("MemTotal:")?,
+        available_bytes: bytes("MemAvailable:")?,
+    })
+}
+
 /// Parse the `/proc/diskstats` line of the device `major:minor`.
 #[must_use]
 pub fn parse_diskstats(text: &str, major: u64, minor: u64) -> Option<DiskCounters> {
-    text.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let line_major = fields.next()?.parse::<u64>().ok()?;
-        let line_minor = fields.next()?.parse::<u64>().ok()?;
-        if (line_major, line_minor) != (major, minor) {
-            return None;
-        }
-        let device = fields.next()?.to_string();
-        let values = fields
-            .take(10)
-            .map(str::parse::<u64>)
-            .collect::<Result<Vec<_>, _>>()
-            .ok()?;
-        if values.len() < 10 {
-            return None;
-        }
-        // Fields 1..=10 after the name: reads, reads merged, sectors read,
-        // ms reading, writes, writes merged, sectors written, ms writing,
-        // I/Os in flight, ms with I/O in flight (io_ticks).
-        Some(DiskCounters {
-            device,
-            reads: values[0],
-            read_bytes: values[2].saturating_mul(DISKSTATS_SECTOR),
-            read_time: Duration::from_millis(values[3]),
-            writes: values[4],
-            write_bytes: values[6].saturating_mul(DISKSTATS_SECTOR),
-            write_time: Duration::from_millis(values[7]),
-            in_flight: values[8],
-            io_ticks: Duration::from_millis(values[9]),
-        })
-    })
+    (text.lines().filter_map(diskstats_line))
+        .find(|(device, _)| *device == (major, minor))
+        .map(|(_, disk)| disk)
+}
+
+/// Parse one line of `/proc/diskstats`: the major and minor numbers of the
+/// device, and its counters.
+fn diskstats_line(line: &str) -> Option<((u64, u64), DiskCounters)> {
+    let mut fields = line.split_whitespace();
+    let major = fields.next()?.parse().ok()?;
+    let minor = fields.next()?.parse().ok()?;
+    let device = fields.next()?.to_string();
+    let values = fields
+        .take(10)
+        .map(str::parse::<u64>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    if values.len() < 10 {
+        return None;
+    }
+    // Fields 1..=10 after the name: reads, reads merged, sectors read,
+    // ms reading, writes, writes merged, sectors written, ms writing,
+    // I/Os in flight, ms with I/O in flight (io_ticks).
+    let disk = DiskCounters {
+        device,
+        reads: values[0],
+        read_bytes: values[2].saturating_mul(DISKSTATS_SECTOR),
+        read_time: Duration::from_millis(values[3]),
+        writes: values[4],
+        write_bytes: values[6].saturating_mul(DISKSTATS_SECTOR),
+        write_time: Duration::from_millis(values[7]),
+        in_flight: values[8],
+        io_ticks: Duration::from_millis(values[9]),
+    };
+    Some(((major, minor), disk))
 }
 
 #[cfg(test)]
@@ -207,6 +269,37 @@ mod tests {
         assert_eq!(parse_proc_stat("cpu  a b c", 100), None);
         assert_eq!(parse_proc_stat("intr 1 2 3", 100), None);
         assert_eq!(parse_proc_stat("cpu  1 2 3 4 5", 0), None);
+    }
+
+    #[test]
+    fn statm_gives_the_resident_pages() {
+        assert_eq!(
+            parse_statm("716 408 378 5 0 127 0\n", 4096),
+            Some(1_671_168)
+        );
+        assert_eq!(parse_statm("716", 4096), None);
+        assert_eq!(parse_statm("716 x 378", 4096), None);
+        assert_eq!(parse_statm("716 408", u64::MAX), None);
+    }
+
+    #[test]
+    fn meminfo_gives_the_total_and_the_available_memory() {
+        let text = "MemTotal:       16473148 kB\nMemFree:        15922064 kB\n\
+                    MemAvailable:   16119272 kB\nBuffers:           12048 kB\n";
+        let memory = MachineMemory {
+            total_bytes: 16_473_148 * 1024,
+            available_bytes: 16_119_272 * 1024,
+        };
+        assert_eq!(parse_meminfo(text), Some(memory));
+        // A kernel before 3.14.
+        assert_eq!(
+            parse_meminfo("MemTotal: 16473148 kB\nMemFree: 1 kB\n"),
+            None
+        );
+        assert_eq!(
+            parse_meminfo("MemTotal: 1 kB\nMemAvailable: many kB\n"),
+            None
+        );
     }
 
     #[test]

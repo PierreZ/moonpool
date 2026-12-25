@@ -22,6 +22,10 @@ use crate::sim::WeakSimWorld;
 /// model off a poll costs nothing and they stay at zero. `machine_total`
 /// follows the clock of one core.
 ///
+/// The simulation has no model of memory, so `process_resident_bytes` and
+/// `machine_memory` are `None`: the numbers of the host would change from one
+/// run of a seed to the next.
+///
 /// The world remembers the last samples it handed out per process
 /// ([`SimWorld::system_samples`](crate::SimWorld::system_samples)), so a
 /// harness can check a window a process reports against the samples it was
