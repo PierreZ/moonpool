@@ -14,8 +14,8 @@ use super::kept::Versioned;
 use super::{
     DiskDegradationState, DiskEpisodeKind, FileId, HandleId, OperationId, StorageEvent,
     state::{
-        FileState, HandleState, PendingOpType, PendingStorageOp, Queued, StorageState, SyncedNames,
-        Wait, WritebackErrors,
+        FileState, HandleState, PendingOpType, PendingStorageOp, Queued, Service, StorageState,
+        SyncedNames, Wait, WritebackErrors,
     },
 };
 use crate::storage::keys::split_key;
@@ -1389,15 +1389,15 @@ impl StorageEngine {
     ///
     /// The disk serves one operation at a time: this one starts when the
     /// disk is free (and a stall has expired), occupies the disk for
-    /// `service`, and completes `base` after that. So 10,000 parallel writes
-    /// finish one after the other, and a slow disk builds a backlog, as with
-    /// the `FoundationDB` `waitUntilDiskReady`. The disk's slowness multiplies
-    /// both parts. Draws nothing.
+    /// `service` ([`Service::end`]), and completes `base` after that. So
+    /// 10,000 parallel writes finish one after the other, and a slow disk
+    /// builds a backlog, as with the `FoundationDB` `waitUntilDiskReady`.
+    /// The disk's slowness multiplies both parts. Draws nothing.
     pub(super) fn enqueue(
         &mut self,
         owner_ip: IpAddr,
         episode: Option<DiskDegradationState>,
-        service: Duration,
+        service: Service,
         base: Duration,
         now: Duration,
     ) -> Queued {
@@ -1411,7 +1411,7 @@ impl StorageEngine {
         };
         let free_at = self.state.busy_until.get(&owner_ip).copied().unwrap_or(now);
         let start = now.max(free_at).max(stall_end);
-        let done = start.saturating_add(service.saturating_mul(slow));
+        let done = service.end(start, slow);
         self.state.busy_until.insert(owner_ip, done);
         Queued {
             owner_ip,
@@ -1760,28 +1760,27 @@ impl StorageEngine {
             let queued = state.queued.get_mut(&id).expect("listed from the queue");
             let rate = queued.slow.min(to);
             let done = queued.done();
-            let (new_done, new_at) = if done <= now {
+            let new_at = if done <= now {
                 // Past its service: only its latency is left.
                 let left = rescale(queued.at.saturating_sub(now), queued.slow, rate);
-                (done, now.saturating_add(left))
+                (queued.start, queued.service) = (done, Service::default());
+                now.saturating_add(left)
             } else {
-                let new_done = if queued.start < now {
-                    now.saturating_add(rescale(done.saturating_sub(now), queued.slow, rate))
+                if queued.start < now {
+                    // At the same speed, the work it started stays as it is.
+                    if rate < queued.slow {
+                        queued.service = queued.service.rest(queued.start, now, queued.slow);
+                        queued.start = now;
+                    }
                 } else {
-                    free.max(queued.issued)
-                        .max(queued.stall_end)
-                        .saturating_add(queued.service.saturating_mul(rate))
-                };
+                    queued.start = free.max(queued.issued).max(queued.stall_end);
+                }
+                let new_done = queued.service.end(queued.start, rate);
                 in_service = true;
                 free = free.max(new_done);
-                (
-                    new_done,
-                    new_done.saturating_add(queued.base.saturating_mul(rate)),
-                )
+                new_done.saturating_add(queued.base.saturating_mul(rate))
             };
-            let new_done = new_done.min(done);
             let new_at = new_at.min(queued.at);
-            queued.start = new_done.saturating_sub(queued.service.saturating_mul(rate));
             queued.slow = rate;
             if new_at < queued.at {
                 queued.at = new_at;
@@ -2652,32 +2651,45 @@ pub(super) fn parent_directory(path: &str) -> &str {
     }
 }
 
-/// How long one operation of `bytes` bytes occupies the disk: one I/O at
-/// `iops`, plus the bytes at `bandwidth`. A throttle episode divides both.
+/// The work of one operation of `bytes` bytes: one I/O at `iops`, plus the
+/// bytes at `bandwidth`. A throttle episode divides both while it lasts.
+/// `episode` is the one the operation is issued in: a later one slows only
+/// what is issued in it.
 pub(super) fn service_time(
     config: &StorageConfiguration,
     bytes: u64,
     episode: Option<DiskDegradationState>,
-) -> Duration {
-    let (iops_divisor, bandwidth_divisor) = match episode {
-        Some(DiskDegradationState {
-            kind: DiskEpisodeKind::Throttle,
-            ..
-        }) => (
-            config.disk_throttle_iops_multiplier.max(1.0),
-            config.disk_throttle_bandwidth_multiplier.max(1.0),
-        ),
-        _ => (1.0, 1.0),
-    };
+) -> Service {
     let iops = u32::try_from(config.iops).map_or(f64::from(u32::MAX), f64::from);
     let size = u32::try_from(bytes).map_or(f64::from(u32::MAX), f64::from);
     let bandwidth = u32::try_from(config.bandwidth).map_or(f64::from(u32::MAX), f64::from);
-    saturating_duration_from_secs(iops_divisor / iops).saturating_add(
-        saturating_duration_from_secs(size * bandwidth_divisor / bandwidth),
-    )
+    let time = |iops_divisor: f64, bandwidth_divisor: f64| {
+        saturating_duration_from_secs(iops_divisor / iops).saturating_add(
+            saturating_duration_from_secs(size * bandwidth_divisor / bandwidth),
+        )
+    };
+    let healthy = time(1.0, 1.0);
+    match episode {
+        Some(DiskDegradationState {
+            kind: DiskEpisodeKind::Throttle,
+            expires_at,
+        }) => Service {
+            healthy,
+            throttled: time(
+                config.disk_throttle_iops_multiplier.max(1.0),
+                config.disk_throttle_bandwidth_multiplier.max(1.0),
+            ),
+            throttle_end: expires_at,
+        },
+        _ => Service {
+            healthy,
+            throttled: healthy,
+            throttle_end: Duration::ZERO,
+        },
+    }
 }
 
-fn saturating_duration_from_secs(seconds: f64) -> Duration {
+pub(super) fn saturating_duration_from_secs(seconds: f64) -> Duration {
     if !seconds.is_finite() || seconds >= Duration::MAX.as_secs_f64() {
         Duration::MAX
     } else {

@@ -725,7 +725,10 @@ pub struct StorageConfiguration {
     /// Per-operation probability of entering a *throttle* episode (0.0 - 1.0).
     ///
     /// During a throttle the effective IOPS/bandwidth are divided by the
-    /// configured multipliers for the duration of the episode.
+    /// configured multipliers for the duration of the episode. An operation
+    /// that the disk still serves when it ends does the rest at the
+    /// machine's own speed, so an episode costs an operation no more than
+    /// what is left of the episode when the disk starts it.
     pub disk_throttle_probability: f64,
 
     /// How long a throttle episode reduces throughput once entered.
