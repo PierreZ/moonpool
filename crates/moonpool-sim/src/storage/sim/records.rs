@@ -1736,18 +1736,25 @@ impl super::state::StorageState {
     /// store goes on with another location. An abandoned record, and one
     /// that counts for no shard, may be held.
     pub(super) fn may_hold_lost(&self, ip: IpAddr, key: Key) -> bool {
+        self.counts_for(ip, key, |shard| self.repairs_of(shard))
+    }
+
+    /// Whether the record of `key` on `ip`'s disk counts for a shard that `of`
+    /// names. An abandoned record, and one that no shard claims, may count for
+    /// any.
+    fn counts_for(&self, ip: IpAddr, key: Key, of: impl Fn(&str) -> bool) -> bool {
         let declaration = self.records.declarations.get(&split_key(key).0);
         let Some(declaration) = declaration.filter(|declaration| !declaration.abandoned) else {
             return true;
         };
         if !declaration.shard.is_empty() {
-            return self.repairs_of(&declaration.shard);
+            return of(&declaration.shard);
         }
         // The owners of a record with no shard (see `owners`).
         let mut owners = (self.claimed_files(ip).into_iter())
             .filter(|(path, _)| *directory_of(&normalize_path(path)) == *declaration.store)
             .peekable();
-        owners.peek().is_none() || owners.any(|(_, shard)| self.repairs_of(&shard))
+        owners.peek().is_none() || owners.any(|(_, shard)| of(&shard))
     }
 
     /// A wrong read of `asked`, in a file of `ip`, cost the copy of a store
@@ -1757,7 +1764,7 @@ impl super::state::StorageState {
     pub(super) fn refuse_misread(&mut self, ip: IpAddr, asked: &[(Range<u64>, Key)]) {
         let numbers: BTreeSet<u64> = asked.iter().map(|(_, key)| split_key(*key).0).collect();
         for file in self.files.values_mut() {
-            if file.owner_ip != ip || !file.image.has_misread() {
+            if file.owner_ip != ip || !(file.image.has_misread() || file.image.has_wrong_reads()) {
                 continue;
             }
             let runs = file.image.keys().runs();
@@ -1766,9 +1773,83 @@ impl super::state::StorageState {
                 .map(|(bytes, _)| bytes)
                 .collect();
             for bytes in runs {
-                file.image.keep_misread(bytes);
+                file.image.keep_misread(bytes.clone());
+                file.image.keep_wrong_reads(bytes);
             }
         }
+    }
+
+    /// The program of `ip` read `bytes` of `file_id`, and some of them count
+    /// as damaged. When a shard that repairs nothing has lost its copy, its
+    /// store refuses the copy on what it reads now, for good. Then what it read
+    /// wrong stays damaged until the code writes it, also where the disk serves
+    /// the right bytes again at a later boot ([`FileImage::corrupt_reads`]): of
+    /// a record that it reads now, or, when it reads bytes with no record, all
+    /// such bytes of the store. A store that still has its copy went on with
+    /// another location, and one that repairs damage forgets what it held lost
+    /// with its boot: their copy counts again once the bytes read right.
+    pub(super) fn note_wrong_reads(&mut self, ip: IpAddr, file_id: FileId, bytes: &Range<u64>) {
+        let Some(file) = self.files.get_mut(&file_id) else {
+            return;
+        };
+        if file.image.has_wrong_reads() {
+            file.image.saw_wrong_reads(bytes);
+        }
+        let read = file.image.keys().overlapping(bytes.clone());
+        let read: Vec<(Range<u64>, Key)> = read.collect();
+        let beside = gaps_in(&read, bytes.clone()).any(|gap| file.image.damage_overlaps(gap));
+        let wrong: Vec<FileId> = (self.files.iter())
+            .filter(|(_, file)| file.owner_ip == ip && file.image.has_wrong_reads())
+            .map(|(id, _)| *id)
+            .collect();
+        if wrong.is_empty() {
+            return;
+        }
+        let lost = self.lost_unrepaired_copies(ip);
+        if lost.is_empty() {
+            return;
+        }
+        let refused: BTreeSet<u64> = (read.into_iter())
+            .filter(|(_, key)| self.counts_for(ip, *key, |shard| lost.contains(shard)))
+            .map(|(_, key)| split_key(key).0)
+            .collect();
+        let stores = if beside {
+            self.stores_of(ip, &lost)
+        } else {
+            BTreeSet::new()
+        };
+        for id in wrong {
+            let Some(file) = self.files.get_mut(&id) else {
+                continue;
+            };
+            let runs = file.image.keys().runs();
+            let runs: Vec<(Range<u64>, Key)> = runs.collect();
+            let mut kept: Vec<Range<u64>> = (runs.iter())
+                .filter(|(_, key)| refused.contains(&split_key(*key).0))
+                .map(|(bytes, _)| bytes.clone())
+                .collect();
+            if stores.contains(directory_of(&normalize_path(&file.path))) {
+                kept.extend(gaps_in(&runs, 0..file.image.size()));
+            }
+            for bytes in kept {
+                file.image.keep_wrong_reads(bytes);
+            }
+        }
+    }
+
+    /// The directories of `ip`'s disk with a copy of one of `shards`: a claimed
+    /// file or a record of it.
+    fn stores_of(&self, ip: IpAddr, shards: &BTreeSet<String>) -> BTreeSet<String> {
+        let claimed = (self.claimed_files(ip).into_iter())
+            .filter(|(_, shard)| shards.contains(&**shard))
+            .map(|(path, _)| directory_of(&normalize_path(path)).to_string());
+        let keyed = (self.files.values())
+            .filter(|file| file.owner_ip == ip)
+            .flat_map(|file| file.image.keys().runs())
+            .filter_map(|(_, key)| self.records.declarations.get(&split_key(key).0))
+            .filter(|declaration| shards.contains(&*declaration.shard))
+            .map(|declaration| declaration.store.to_string());
+        claimed.chain(keyed).collect()
     }
 
     /// The files of `ip`'s disk that a task claimed, once for each shard it
@@ -2514,8 +2595,7 @@ impl StorageEngine {
         for file_id in left {
             if let Some(file) = self.state.files.get_mut(&file_id) {
                 file.given_up = true;
-                file.struck.clear();
-                file.misread.clear();
+                file.clear_strikes();
             }
         }
         // The same for a file whose name a crash took before, alone or with

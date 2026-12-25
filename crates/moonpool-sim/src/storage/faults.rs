@@ -38,6 +38,8 @@ pub enum StorageFaultKind {
     ReadCorruption,
     /// A write planted a latent, deterministic sector corruption.
     WriteCorruption,
+    /// A sector reads wrong for some boots, and then right again.
+    WrongRead,
     /// A read was served from the wrong offset.
     MisdirectedRead,
     /// A write landed at the wrong offset in the file.

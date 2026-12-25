@@ -118,6 +118,7 @@ pub const STORAGE_FAULTS: &[(&str, StorageFault)] = &[
     ),
     ("writeback_error", StorageFault::WritebackError),
     ("write_eio", StorageFault::WriteEio),
+    ("wrong_reads", StorageFault::WrongReads),
 ];
 
 /// The families of `names` in `table`, or the first name it does not know.

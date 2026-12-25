@@ -326,6 +326,15 @@ impl StorageState {
         }
     }
 
+    /// [`note_strike`](Self::note_strike) for a fault that lasts some boots
+    /// ([`FileState::wrong_for_boots`]).
+    pub(super) fn note_strike_for_boots(&mut self, file_id: FileId, sectors: BTreeSet<u64>) {
+        if let Some(file) = self.files.get_mut(&file_id) {
+            file.wrong_for_boots.extend(sectors);
+            file.forget_repaired_strikes();
+        }
+    }
+
     /// Whether a file of no store on `ip` is still damaged by a fault, or
     /// would be once a crash brings its name back.
     pub(super) fn is_struck(&self, ip: IpAddr) -> bool {
@@ -343,7 +352,7 @@ impl StorageState {
                 .take_while(|((owner, _), _)| *owner == ip);
             for ((_, path), file_id) in of_machine {
                 let file = self.files.get(file_id);
-                if file.is_some_and(|file| !file.struck.is_empty() || !file.misread.is_empty()) {
+                if file.is_some_and(|file| file.has_strikes()) {
                     struck.entry(*file_id).or_insert(path.as_str());
                 }
             }
@@ -368,8 +377,7 @@ impl StorageState {
         for (file_id, in_store) in in_store {
             if let Some(file) = self.files.get_mut(&file_id) {
                 if in_store {
-                    file.struck.clear();
-                    file.misread.clear();
+                    file.clear_strikes();
                 } else {
                     file.forget_repaired_strikes();
                 }
@@ -1151,6 +1159,20 @@ impl StorageState {
         let (price, _) = self.price(ip, fault);
         let (whole, _) = self.costs_on(ip, &price, &machine);
         whole.iter().any(|shard| !self.repairs_of(shard))
+    }
+
+    /// The shards of `ip` whose code repairs nothing and that have lost their
+    /// copy there now, to damage in their store: not to damage in a file of no
+    /// store, which the program reads again at its next boot.
+    pub(super) fn lost_unrepaired_copies(&self, ip: IpAddr) -> BTreeSet<String> {
+        let mut machine = self.machine_shards(ip);
+        machine.retain(|shard| !self.repairs_of(shard));
+        if machine.is_empty() {
+            return BTreeSet::new();
+        }
+        let mut view = self.record_view(ip, &self.disk_now(ip));
+        view.struck = false;
+        self.costs_on(ip, &view, &machine).0
     }
 
     /// What of `lost` (whole copies, and records) the disk of `ip` loses only
@@ -4591,12 +4613,17 @@ mod tests {
 
     /// `s` has a copy on A, B and C, and its code repairs no damage.
     fn declare_no_repairs(book: &ShardBook) {
+        declare_unrepaired(book, "s");
+    }
+
+    /// `name` has a copy on A, B and C, and its code repairs no damage.
+    fn declare_unrepaired(book: &ShardBook, name: &str) {
         book.declare(
             Some(ip(A)),
             Duration::ZERO,
             Declaration {
-                name: "s".to_string(),
-                keep: None,
+                name: name.to_string(),
+                keep: Some(Keep::Majority),
                 sets: Some(vec![replicas([A, B, C])]),
                 epoch: None,
                 site: "test",
@@ -5499,6 +5526,370 @@ mod tests {
         assert_eq!(book.lost("s"), BTreeSet::from([ip(A)]));
     }
 
+    /// How the boot of A can end.
+    const ENDS: [fn(&SimWorld); 3] = [
+        |sim| sim.simulate_exit_for_process(ip(A)),
+        |sim| sim.simulate_crash_for_process(ip(A), true),
+        |sim| sim.simulate_kill_keep_cache_for_process(ip(A)),
+    ];
+
+    /// Bytes that read wrong for two boots cost what rot costs, and nothing
+    /// once these boots are over, however they ended.
+    #[test]
+    fn wrong_reads_cost_a_copy_until_their_boots_end() {
+        for end in ENDS {
+            // A file of no store, beside a store that repairs nothing, and a
+            // record of a store that repairs damage.
+            for (path, whole) in [("e/manifest", true), ("d/f", false)] {
+                let (mut sim, book) = if whole {
+                    manifests_beside_stores()
+                } else {
+                    let (mut sim, book) = world();
+                    for machine in [A, B, C] {
+                        write_record(&mut sim, machine, path, Some(1), true);
+                    }
+                    (sim, book)
+                };
+                let wrong = |sim: &SimWorld| {
+                    sim.corrupt_process_file_reads_gated(ip(A), path, 0..8, 2)
+                        .expect("in the file")
+                };
+                let lost = |sim: &SimWorld| {
+                    sim.refresh_shard_copies(None);
+                    let damage = sim.record_damage(ip(A));
+                    let whole = book.lost("s").contains(&ip(A));
+                    (whole, !damage.damaged.is_empty())
+                };
+                assert_eq!(lost(&sim), (false, false), "{path}");
+                assert!(wrong(&sim), "the rule allows one lost copy");
+                assert_eq!(lost(&sim).0, whole, "{path}");
+                let costs = lost(&sim);
+                assert!(costs.0 || costs.1, "{path}: {costs:?}");
+                read_on_a(&mut sim, path, 0..512, false);
+                assert_eq!(lost(&sim), costs, "a read ends nothing");
+                end(&sim);
+                assert_eq!(lost(&sim), costs, "one boot is left");
+                end(&sim);
+                assert_eq!(lost(&sim), (false, false), "{path}");
+            }
+        }
+    }
+
+    /// A store that repairs nothing holds record 1 in two files of A. Whether
+    /// its copy counts lost after each step of `steps`. Another store of A, of
+    /// the shard `t`, does the same in two other files.
+    fn twins_on_a(steps: &[Twin]) -> Vec<bool> {
+        let (mut sim, book) = world();
+        declare_no_repairs(&book);
+        declare_unrepaired(&book, "t");
+        for machine in [A, B, C] {
+            let provider = sim.storage_provider(ip(machine));
+            owned(&mut sim, machine, async move {
+                provider.create_dir_all("d").await.expect("mkdir");
+                provider.create_dir_all("e").await.expect("mkdir");
+                moonpool_buggify::record!("s", 1, [("d/a", 0..512), ("d/b", 0..512)]);
+                moonpool_buggify::record!("t", 1, [("e/a", 0..512), ("e/b", 0..512)]);
+                for path in ["d/a", "d/b", "e/a", "e/b"] {
+                    let options = OpenOptions::create_write();
+                    let file = provider.open(path, options).await.expect("open");
+                    file.write_at(0, &[7; 512]).await.expect("write");
+                    file.sync_all().await.expect("sync");
+                }
+                provider.sync_dir("d").await.expect("sync dir");
+                provider.sync_dir("e").await.expect("sync dir");
+                provider.sync_dir(".").await.expect("sync dir");
+            });
+        }
+        let mut lost = Vec::new();
+        for step in steps {
+            match step {
+                Twin::Wrong(path) => {
+                    let boots = 1;
+                    let landed = sim.corrupt_process_file_reads_gated(ip(A), path, 0..512, boots);
+                    assert!(landed.expect("in the file"));
+                }
+                Twin::Rot(path) => {
+                    sim.corrupt_process_file_bytes(ip(A), path, 0..512)
+                        .expect("in the file");
+                }
+                Twin::Read(path) => read_on_a(&mut sim, path, 0..512, false),
+                Twin::Restart => sim.simulate_exit_for_process(ip(A)),
+            }
+            sim.refresh_shard_copies(None);
+            lost.push(book.lost("s").contains(&ip(A)));
+        }
+        lost
+    }
+
+    /// A step of [`twins_on_a`].
+    enum Twin {
+        /// The file reads wrong until the next restart.
+        Wrong(&'static str),
+        Rot(&'static str),
+        Read(&'static str),
+        Restart,
+    }
+
+    /// A store that repairs nothing refuses its copy for good when it reads a
+    /// record with no location left. The engine must not count that copy again
+    /// when the disk serves the bytes right at the next boot. A store that had
+    /// a location left, or that never read the bytes, still has its copy.
+    #[test]
+    fn a_copy_refused_on_wrong_reads_stays_lost() {
+        use Twin::{Read, Restart, Rot, Wrong};
+        let (a, b) = ("d/a", "d/b");
+        // Both twins read wrong, and the store saw it.
+        let seen = twins_on_a(&[Wrong(a), Wrong(b), Read(a), Read(b), Restart, Restart]);
+        assert_eq!(seen, [false, true, true, true, true, true]);
+        // It read `a` while `b` was still right, and refused when it met the rot.
+        let later = twins_on_a(&[Wrong(a), Read(a), Rot(b), Read(b), Restart]);
+        assert_eq!(later, [false, false, true, true, true]);
+        // It read nothing of it.
+        let unseen = twins_on_a(&[Wrong(a), Wrong(b), Restart]);
+        assert_eq!(unseen, [false, true, false]);
+        // It went on with `b`: `a` stands for it again when `b` rots.
+        let around = twins_on_a(&[Wrong(a), Read(a), Read(b), Restart, Rot(b)]);
+        assert_eq!(around, [false; 5]);
+        // It never looked after `b` rotted, and `a` reads right at its next boot.
+        let never = twins_on_a(&[Wrong(a), Read(a), Rot(b), Restart]);
+        assert_eq!(never, [false, false, true, false]);
+        // The store of `t` beside it lost its copy, and refuses that one alone.
+        let gone = [Rot("e/a"), Rot("e/b"), Wrong(a), Read(a), Restart, Rot(b)];
+        assert_eq!(twins_on_a(&gone), [false; 6]);
+    }
+
+    /// Reads `path` on A and does not mind an error.
+    fn fail_read_on_a(sim: &mut SimWorld, path: &'static str) {
+        sim.set_storage_config(StorageConfiguration {
+            read_eio_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        });
+        let provider = sim.storage_provider(ip(A));
+        owned(sim, A, async move {
+            let file = provider
+                .open(path, OpenOptions::read_write())
+                .await
+                .expect("open");
+            assert!(file.read_at(0, &mut [0; 512]).await.is_err(), "EIO");
+        });
+        sim.set_storage_config(StorageConfiguration::fast_local());
+    }
+
+    fn twin_stores() -> (SimWorld, ShardBook) {
+        let (mut sim, book) = world();
+        declare_no_repairs(&book);
+        for machine in [A, B, C] {
+            let provider = sim.storage_provider(ip(machine));
+            owned(&mut sim, machine, async move {
+                provider.create_dir_all("d").await.expect("mkdir");
+                moonpool_buggify::record!("s", 1, [("d/a", 0..512), ("d/b", 0..512)]);
+                for path in ["d/a", "d/b"] {
+                    let file = provider
+                        .open(path, OpenOptions::create_write())
+                        .await
+                        .expect("open");
+                    file.write_at(0, &[7; 512]).await.expect("write");
+                    file.sync_all().await.expect("sync");
+                }
+                provider.sync_dir("d").await.expect("sync dir");
+                provider.sync_dir(".").await.expect("sync dir");
+            });
+        }
+        (sim, book)
+    }
+
+    fn lost_on_a(sim: &SimWorld, book: &ShardBook) -> bool {
+        sim.refresh_shard_copies(None);
+        book.lost("s").contains(&ip(A))
+    }
+
+    fn wrong_for_a_boot(sim: &SimWorld, path: &str, bytes: Range<u64>) {
+        assert!(
+            sim.corrupt_process_file_reads_gated(ip(A), path, bytes, 1)
+                .expect("in")
+        );
+    }
+
+    fn refused_by_second(second: fn(&mut SimWorld)) {
+        let (mut sim, book) = twin_stores();
+        wrong_for_a_boot(&sim, "d/a", 0..512);
+        read_on_a(&mut sim, "d/a", 0..512, false);
+        assert!(!lost_on_a(&sim, &book));
+        second(&mut sim);
+        assert!(
+            lost_on_a(&sim, &book),
+            "it read nothing of the record: refused"
+        );
+        sim.simulate_exit_for_process(ip(A));
+        assert!(lost_on_a(&sim, &book), "refused for good");
+    }
+
+    #[test]
+    fn a_copy_refused_on_an_unreadable_twin_stays_lost() {
+        refused_by_second(|sim| fail_read_on_a(sim, "d/b"));
+    }
+
+    #[test]
+    fn a_copy_refused_on_a_misdirected_twin_stays_lost() {
+        refused_by_second(|sim| {
+            let provider = sim.storage_provider(ip(A));
+            owned(sim, A, async move {
+                let file = provider
+                    .open("d/b", OpenOptions::read_write())
+                    .await
+                    .expect("open");
+                file.write_at(512, &[1; 4096]).await.expect("write");
+                file.sync_all().await.expect("sync");
+            });
+            read_on_a(sim, "d/b", 0..512, true);
+        });
+    }
+
+    /// A write beside, not synced, in the sectors that read wrong; the store
+    /// refuses; a crash keeps the old sectors and ends the boot.
+    #[test]
+    fn a_copy_refused_beside_an_unsynced_write_stays_lost() {
+        let (mut sim, book) = world();
+        declare_no_repairs(&book);
+        for machine in [A, B, C] {
+            write_beside(&mut sim, machine, 1, (7, true));
+            write_beside(&mut sim, machine, 2, (7, true));
+        }
+        wrong_for_a_boot(&sim, "d/two", 0..200);
+        write_beside(&mut sim, A, 2, (7, false));
+        read_on_a(&mut sim, "d/two", 0..200, false);
+        assert!(lost_on_a(&sim, &book), "record 1 has no other location");
+        sim.set_storage_config(StorageConfiguration {
+            clean_crash_probability: 0.0,
+            correlated_rollback_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        });
+        crash_judged(&mut sim);
+        assert!(lost_on_a(&sim, &book), "refused for good");
+    }
+
+    /// A strike on a manifest that passes, and a crash that tears another
+    /// write in the same sector, which is free.
+    #[test]
+    fn a_strike_ends_with_its_wrong_reads() {
+        for wrong in [false, true] {
+            let (mut sim, book) = manifests_beside_stores();
+            if wrong {
+                wrong_for_a_boot(&sim, "e/manifest", 0..8);
+            }
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let file = provider
+                    .open("e/manifest", OpenOptions::read_write())
+                    .await
+                    .expect("open");
+                file.write_at(100, &[9; 50]).await.expect("write");
+            });
+            sim.set_storage_config(StorageConfiguration {
+                clean_crash_probability: 0.0,
+                correlated_rollback_probability: 1.0,
+                ..StorageConfiguration::fast_local()
+            });
+            crash_judged(&mut sim);
+            assert!(
+                !lost_on_a(&sim, &book),
+                "wrong {wrong}: a tear of an unsynced write is free"
+            );
+        }
+    }
+
+    /// The store writes a record with wrong bytes again as it was, in both
+    /// files, and a crash takes the unsynced write back in the first one.
+    #[test]
+    fn a_repair_of_wrong_reads_that_a_crash_takes_back_loses_nothing() {
+        for wrong in [false, true] {
+            let (mut sim, book) = world();
+            let write = |sim: &mut SimWorld, machine: &'static str, sync: bool| {
+                let provider = sim.storage_provider(ip(machine));
+                owned(sim, machine, async move {
+                    provider.create_dir_all("d").await.expect("mkdir");
+                    moonpool_buggify::record!("s", 1, [("d/a", 0..512), ("d/b", 0..512)]);
+                    for path in ["d/a", "d/b"] {
+                        let options = OpenOptions::new().read(true).write(true).create(true);
+                        let file = provider.open(path, options).await.expect("open");
+                        file.write_at(0, &[7; 512]).await.expect("write");
+                        if sync {
+                            file.sync_all().await.expect("sync");
+                        }
+                    }
+                    provider.sync_dir("d").await.expect("sync dir");
+                    provider.sync_dir(".").await.expect("sync dir");
+                });
+            };
+            for machine in [A, B, C] {
+                write(&mut sim, machine, true);
+            }
+            if wrong {
+                wrong_for_a_boot(&sim, "d/a", 0..512);
+            }
+            write(&mut sim, A, false);
+            sim.set_storage_config(StorageConfiguration {
+                clean_crash_probability: 0.0,
+                correlated_rollback_probability: 1.0,
+                correlated_rollback_max_run: 8,
+                ..StorageConfiguration::fast_local()
+            });
+            crash_judged(&mut sim);
+            let damage = sim.record_damage(ip(A));
+            assert!(
+                !lost_on_a(&sim, &book) && damage.damaged.is_empty(),
+                "wrong {wrong}: {damage:?}"
+            );
+            assert_eq!(sim.record_copies(ip(A)).len(), 1, "wrong {wrong}: the copy");
+        }
+    }
+
+    /// The pair rule: wrong bytes with no record in two files that share a
+    /// declaration cost the copy, because the store refuses to open.
+    #[test]
+    fn a_copy_refused_on_bytes_with_no_record_stays_lost() {
+        let (mut sim, book) = twin_stores();
+        for path in ["d/a", "d/b"] {
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let file = provider
+                    .open(path, OpenOptions::read_write())
+                    .await
+                    .expect("open");
+                file.write_at(512, &[1; 512]).await.expect("write");
+                file.sync_all().await.expect("sync");
+            });
+            wrong_for_a_boot(&sim, path, 512..1024);
+        }
+        for path in ["d/a", "d/b"] {
+            read_on_a(&mut sim, path, 0..1024, false);
+        }
+        assert!(lost_on_a(&sim, &book), "refuses to open");
+        sim.simulate_exit_for_process(ip(A));
+        assert!(lost_on_a(&sim, &book), "refused for good");
+    }
+
+    /// Aimed at three boots, where a fault of one boot is there already.
+    #[test]
+    fn the_longer_of_two_wrong_reads_holds() {
+        let (mut sim, _book) = world();
+        for machine in [A, B, C] {
+            write_record(&mut sim, machine, "d/f", Some(1), true);
+        }
+        let wrong = |boots| {
+            sim.corrupt_process_file_reads_gated(ip(A), "d/f", 0..8, boots)
+                .expect("in")
+        };
+        assert!(wrong(1));
+        if wrong(3) {
+            sim.simulate_exit_for_process(ip(A));
+            assert!(
+                !sim.record_damage(ip(A)).damaged.is_empty(),
+                "said that it landed for three boots"
+            );
+        }
+    }
+
     /// The program read other bytes than it wrote, so the read costs the copy
     /// also after the code repaired the damage that was there before it.
     #[test]
@@ -5942,7 +6333,9 @@ mod tests {
                     let marked = |(file_id, sector): &(FileId, u64)| {
                         let world = sim.inner.read();
                         let file = &world.storage.state.files[file_id];
-                        file.struck.contains(sector) || file.misread.contains(sector)
+                        file.struck.contains(sector)
+                            || file.misread.contains(sector)
+                            || file.wrong_for_boots.contains(sector)
                     };
                     assert!(
                         action == 1
@@ -6029,6 +6422,7 @@ mod tests {
             read_corruption_probability: rare(draw(2)),
             write_corruption_probability: rare(draw(2)),
             misdirect_read_probability: rare(draw(2)),
+            wrong_read_probability: rare(draw(2)),
             misdirect_write_probability: rare(draw(2)),
             phantom_write_probability: rare(draw(2)),
             writeback_error_probability: rare(draw(2)),

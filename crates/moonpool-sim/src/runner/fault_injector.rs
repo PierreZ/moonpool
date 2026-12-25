@@ -10,7 +10,7 @@
 //! |------|---------|
 //! | Partition the network | [`partition`](FaultContext::partition), [`heal_partition`](FaultContext::heal_partition), [`is_partitioned`](FaultContext::is_partitioned) |
 //! | Kill and restart processes | [`reboot`](FaultContext::reboot), [`reboot_with_delays`](FaultContext::reboot_with_delays), [`crash`](FaultContext::crash), [`crash_for`](FaultContext::crash_for), [`restart`](FaultContext::restart), [`reboot_random`](FaultContext::reboot_random), [`reboot_tagged`](FaultContext::reboot_tagged), [`reboot_machine`](FaultContext::reboot_machine), [`reboot_domain`](FaultContext::reboot_domain) |
-//! | Damage storage | [`corrupt_bytes`](FaultContext::corrupt_bytes), [`fail_file_with_eio`](FaultContext::fail_file_with_eio), [`clear_file_eio`](FaultContext::clear_file_eio), [`durable_bytes`](FaultContext::durable_bytes) |
+//! | Damage storage | [`corrupt_bytes`](FaultContext::corrupt_bytes), [`corrupt_reads`](FaultContext::corrupt_reads), [`fail_file_with_eio`](FaultContext::fail_file_with_eio), [`clear_file_eio`](FaultContext::clear_file_eio), [`durable_bytes`](FaultContext::durable_bytes) |
 //! | Slow a machine | [`set_slowness`](FaultContext::set_slowness), [`slowness`](FaultContext::slowness), [`cpu_model`](FaultContext::cpu_model) |
 //! | Find targets | [`process_ips`](FaultContext::process_ips), [`ips_in_group`](FaultContext::ips_in_group), [`machine_registry`](FaultContext::machine_registry), [`is_dead`](FaultContext::is_dead), [`dead_count`](FaultContext::dead_count) |
 //!
@@ -285,6 +285,35 @@ impl FaultContext {
         self.sim
             .corrupt_process_file_bytes_gated(ip, path, bytes)
             .map(|_| ())
+            .map_err(|error| std::io::Error::from(error).into())
+    }
+
+    /// Serve exactly `bytes` of `ip`'s file at `path` wrong until its process
+    /// restarted `boots` times, and then right again
+    /// ([`SimWorld::corrupt_process_file_reads_gated`](crate::SimWorld::corrupt_process_file_reads_gated)).
+    /// It drives a store that found a record damaged, and went on without it,
+    /// into the boot in which the old record reads well. A write of the bytes
+    /// ends it before. Judged as [`corrupt_bytes`](Self::corrupt_bytes) is.
+    /// Returns whether the fault landed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if IP parsing fails, `ip` has no file at `path`, or
+    /// `bytes` reach past its durable end.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `boots` is zero.
+    pub fn corrupt_reads(
+        &self,
+        ip: &str,
+        path: &str,
+        bytes: std::ops::Range<u64>,
+        boots: u32,
+    ) -> SimulationResult<bool> {
+        let ip = parse_ip(ip)?;
+        self.sim
+            .corrupt_process_file_reads_gated(ip, path, bytes, boots)
             .map_err(|error| std::io::Error::from(error).into())
     }
 

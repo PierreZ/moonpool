@@ -85,6 +85,7 @@ SimulationBuilder::new()
 | `DiskFailure` | `disk_failure_probability` | A missing timeout around I/O. |
 | `DroppedMutationDiscard` | `dropped_mutation_discard_probability` | Nothing by itself. It is the other half of "a dropped write still lands" (below). |
 | `WritebackError` | `writeback_error_probability`, `writeback_error_revert_probability`, `writeback_error_reporting` | Code that retries `fsync` after an error. See failed writeback below. |
+| `WrongReads` | `wrong_read_probability` | A store that finds a record damaged, goes on without it, and takes the old record back when it reads right again. The disk holds the right bytes, and each read is wrong for one to three boots, or until a write lands there. |
 
 ## Timing, Episodes and Dead Disks
 

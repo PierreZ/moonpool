@@ -115,7 +115,9 @@ impl Workload for Tool {
 }
 
 fn run(cleans_up: bool) -> SimulationReport {
-    let seeds: Vec<u64> = (1..=32).collect();
+    // The rarest failure, a daemon that dies while the tool writes, comes in
+    // about one seed of twenty.
+    let seeds: Vec<u64> = (1..=128).collect();
     SimulationBuilder::new()
         .processes(1, move || Box::new(Daemon { cleans_up }))
         .workload_factory(|| Box::new(Tool))

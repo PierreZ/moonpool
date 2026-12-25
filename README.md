@@ -178,7 +178,8 @@ and under the simulator in its own `#[test]`.
   `link_latency` sets latency by locality.
 - `Chaos::Storage`: corruption, EIO, misdirected and phantom writes, sync
   failures, short transfers, lost directory entries, crash damage,
-  degradation and disk failure. The crash model is bounded by sync barriers,
+  degradation, disk failure, and sectors that read wrong for some boots
+  and then right again. The crash model is bounded by sync barriers,
   with an oracle for lost synced writes. Each disk has a queue, a sync pays
   for the bytes it flushes, and `open`, `rename`, `delete` and `sync_dir`
   are delayed disk operations, so a crash can land between a `rename` and

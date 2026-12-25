@@ -336,6 +336,52 @@ fn storage_damage_survives_recovery_mode_while_new_faults_stop() {
     );
 }
 
+/// Bytes that read wrong for some boots: the boundary stops new ones, keeps
+/// the ones that are there, and the restarts after it still end them.
+#[test]
+fn wrong_reads_survive_recovery_mode_until_their_boots_end() {
+    let mut config = StorageConfiguration::fast_local();
+    config.wrong_read_probability = 1.0;
+    let mut sim = SimWorld::new_with_seed(20_260_902);
+    sim.set_storage_config(config);
+    let provider = sim.storage_provider(ip(1));
+    let right = vec![0xAA_u8; 2 * SECTOR_SIZE];
+    let options = || OpenOptions::new().read(true).write(true).create(true);
+    let read = |sim: &mut SimWorld, sector: usize| {
+        drive(sim, async {
+            let file = provider.open("a.bin", options()).await.expect("open");
+            let mut buf = vec![0_u8; SECTOR_SIZE];
+            file.read_at((sector * SECTOR_SIZE) as u64, &mut buf)
+                .await
+                .expect("read");
+            buf
+        })
+    };
+    drive(&mut sim, async {
+        let file = provider.open("a.bin", options()).await.expect("open");
+        file.write_at(0, &right).await.expect("write");
+        file.sync_all().await.expect("sync");
+    });
+
+    let wrong = read(&mut sim, 0);
+    assert_ne!(wrong, right[..SECTOR_SIZE], "the read found the fault");
+    sim.enter_recovery_mode();
+    assert_eq!(read(&mut sim, 0), wrong, "the boundary keeps the fault");
+    assert_eq!(
+        read(&mut sim, 1),
+        right[SECTOR_SIZE..],
+        "and starts no new one"
+    );
+    for _ in 0..3 {
+        sim.simulate_crash_for_process(ip(1), true);
+    }
+    assert_eq!(
+        read(&mut sim, 0),
+        right[..SECTOR_SIZE],
+        "three boots at most"
+    );
+}
+
 /// A failed disk has no expiry, so it is damage the boundary keeps, and the
 /// coin that failed it stops: once the process is crashed and the one-at-a-time
 /// budget is free again, no other disk fails in the quiet tail.

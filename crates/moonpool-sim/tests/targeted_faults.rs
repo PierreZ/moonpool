@@ -59,9 +59,11 @@ impl Process for Replica {
 }
 
 /// Damages `DAMAGED` of the first replica once every replica has written;
-/// with `eio`, also fails its reads of those bytes.
+/// with `eio`, also fails its reads of those bytes. With `for_a_boot`, the disk
+/// keeps the right bytes, and only the reads of this boot are wrong.
 struct Corrupter {
     eio: bool,
+    for_a_boot: bool,
 }
 
 #[async_trait]
@@ -87,7 +89,12 @@ impl FaultInjector for Corrupter {
         let bytes = ctx.durable_bytes(&ips[0], "data")?;
         assert_eq!(bytes, pattern(), "the injector reads the target's bytes");
         assert_eq!(moonpool_sim::rng_call_count(), draws, "the read drew");
-        ctx.corrupt_bytes(&ips[0], "data", DAMAGED)?;
+        if self.for_a_boot {
+            ctx.corrupt_reads(&ips[0], "data", DAMAGED, 1)?;
+            assert_eq!(ctx.durable_bytes(&ips[0], "data")?, pattern());
+        } else {
+            ctx.corrupt_bytes(&ips[0], "data", DAMAGED)?;
+        }
         if self.eio {
             ctx.fail_file_with_eio(
                 &ips[0],
@@ -145,29 +152,43 @@ impl Workload for Judge {
 
 #[test]
 fn a_fault_injector_damages_one_replica_byte_for_byte() {
-    let report = SimulationBuilder::new()
-        .processes(3, || Box::new(Replica))
-        .workload_factory(|| Box::new(Judge { exempt: false }))
-        .fault_factory(|| Box::new(Corrupter { eio: false }))
-        .chaos_duration(Duration::from_secs(5))
-        .set_iterations(3)
-        .run()
-        .expect("simulation configuration is valid");
-    assert_eq!(report.failed_runs, 0, "{report:?}");
-    assert_eq!(report.successful_runs, 3);
+    for for_a_boot in [false, true] {
+        let report = SimulationBuilder::new()
+            .processes(3, || Box::new(Replica))
+            .workload_factory(|| Box::new(Judge { exempt: false }))
+            .fault_factory(move || {
+                Box::new(Corrupter {
+                    eio: false,
+                    for_a_boot,
+                })
+            })
+            .chaos_duration(Duration::from_secs(5))
+            .set_iterations(3)
+            .run()
+            .expect("simulation configuration is valid");
+        assert_eq!(report.failed_runs, 0, "{report:?}");
+        assert_eq!(report.successful_runs, 3);
+    }
 }
 
 #[test]
 fn a_fault_injector_leaves_a_group_that_takes_no_damage_alone() {
-    let report = SimulationBuilder::new()
-        .processes(3, || Box::new(Replica))
-        .only(&[moonpool_sim::engine::Kind::Reboot])
-        .workload_factory(|| Box::new(Judge { exempt: true }))
-        .fault_factory(|| Box::new(Corrupter { eio: true }))
-        .chaos_duration(Duration::from_secs(5))
-        .set_iterations(3)
-        .run()
-        .expect("simulation configuration is valid");
-    assert_eq!(report.failed_runs, 0, "{report:?}");
-    assert_eq!(report.successful_runs, 3);
+    for for_a_boot in [false, true] {
+        let report = SimulationBuilder::new()
+            .processes(3, || Box::new(Replica))
+            .only(&[moonpool_sim::engine::Kind::Reboot])
+            .workload_factory(|| Box::new(Judge { exempt: true }))
+            .fault_factory(move || {
+                Box::new(Corrupter {
+                    eio: true,
+                    for_a_boot,
+                })
+            })
+            .chaos_duration(Duration::from_secs(5))
+            .set_iterations(3)
+            .run()
+            .expect("simulation configuration is valid");
+        assert_eq!(report.failed_runs, 0, "{report:?}");
+        assert_eq!(report.successful_runs, 3);
+    }
 }

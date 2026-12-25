@@ -704,6 +704,58 @@ impl SimWorld {
         path: &str,
         bytes: std::ops::Range<u64>,
     ) -> Result<bool, StorageError> {
+        self.damage_gated(ip, path, bytes, |storage, bytes| {
+            storage.corrupt_bytes(ip, path, bytes)
+        })
+    }
+
+    /// Serve exactly `bytes` of `ip`'s file at `path` wrong until its process
+    /// restarted `boots` times, and then right again: a bad cable, or a
+    /// controller that serves an old block. The disk keeps the right bytes, and
+    /// each read of them gives the same wrong ones meanwhile, so a second read
+    /// does not help. A write of them ends it at once, when it reaches the
+    /// disk.
+    ///
+    /// The fault engine is asked first, and prices it as rot of the same bytes
+    /// ([`corrupt_process_file_bytes_gated`](Self::corrupt_process_file_bytes_gated)).
+    /// The copy counts as damaged while the fault lasts. After it, it counts
+    /// again, unless a store that repairs nothing (`shard!(.., repairs =
+    /// false)`) lost its copy and read these bytes meanwhile: it refused them
+    /// for good.
+    /// Returns whether the fault is there now. Draws no randomness.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::NotFound`] if `ip` has no file at `path`, and
+    /// [`StorageError::OutOfRange`] if `bytes` reach past its durable end.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `boots` is zero, or if the simulation lock is poisoned by a
+    /// prior task panic.
+    #[instrument(level = "debug", skip(self))]
+    pub fn corrupt_process_file_reads_gated(
+        &self,
+        ip: IpAddr,
+        path: &str,
+        bytes: std::ops::Range<u64>,
+        boots: u32,
+    ) -> Result<bool, StorageError> {
+        assert!(boots > 0, "a fault that ends before the first boot is none");
+        self.damage_gated(ip, path, bytes, |storage, bytes| {
+            storage.corrupt_reads(ip, path, bytes, boots)
+        })
+    }
+
+    /// Place `damage` on `bytes` of `ip`'s file at `path`, unless the machine
+    /// is immune or the fault engine refuses it. Whether it landed.
+    fn damage_gated(
+        &self,
+        ip: IpAddr,
+        path: &str,
+        bytes: std::ops::Range<u64>,
+        damage: impl FnOnce(&mut StorageEngine, std::ops::Range<u64>) -> Result<(), StorageError>,
+    ) -> Result<bool, StorageError> {
         let mut inner = self.inner.write();
         if inner.storage.machine_immune(ip) {
             crate::assert_reachable!("storage immunity: scripted damage is refused");
@@ -713,7 +765,7 @@ impl SimWorld {
             crate::assert_reachable!("fault engine: scripted damage is refused");
             return Ok(false);
         }
-        inner.storage.corrupt_bytes(ip, path, bytes)?;
+        damage(&mut inner.storage, bytes)?;
         Ok(true)
     }
 
@@ -725,7 +777,8 @@ impl SimWorld {
     /// Not a storage operation: it takes no simulated time, rolls no fault
     /// coin and draws no randomness, so a fault injector can read a
     /// format's layout before aiming without perturbing the run. Unsynced
-    /// writes and latent read faults are not in it.
+    /// writes and latent read faults are not in it, and bytes that the disk
+    /// serves wrong only for some boots are in it as the disk holds them.
     ///
     /// # Errors
     ///

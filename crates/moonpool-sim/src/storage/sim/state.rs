@@ -76,6 +76,12 @@ pub(crate) struct FileState {
     /// right, or ends its boot. They are apart, so damage that costs nothing
     /// (a crash) on the same sector does not make them last.
     pub(crate) misread: BTreeSet<u64>,
+    /// The sectors that read wrong only for some boots
+    /// ([`FileImage::corrupt_reads`]), from a fault that landed while the file
+    /// was in no store. They cost what [`struck`](Self::struck) costs while a
+    /// byte there still reads wrong, and are apart for the same reason as
+    /// [`misread`](Self::misread).
+    pub(crate) wrong_for_boots: BTreeSet<u64>,
 }
 
 impl FileState {
@@ -87,6 +93,20 @@ impl FileState {
             .iter()
             .any(|sector| still_struck(image, *sector))
             || self.misread.iter().any(|sector| image.is_misread(*sector))
+            || (self.wrong_for_boots.iter()).any(|sector| image.is_wrong_for_boots(*sector))
+    }
+
+    /// Whether a fault struck the file in no store, and nothing settled it
+    /// yet.
+    pub(crate) fn has_strikes(&self) -> bool {
+        !(self.struck.is_empty() && self.misread.is_empty() && self.wrong_for_boots.is_empty())
+    }
+
+    /// No fault on the file costs the machine any more.
+    pub(crate) fn clear_strikes(&mut self) {
+        self.struck.clear();
+        self.misread.clear();
+        self.wrong_for_boots.clear();
     }
 
     /// Forget the struck sectors that the code repaired.
@@ -94,6 +114,8 @@ impl FileState {
         let image = &self.image;
         self.struck.retain(|sector| still_struck(image, *sector));
         self.misread.retain(|sector| image.is_misread(*sector));
+        self.wrong_for_boots
+            .retain(|sector| image.is_wrong_for_boots(*sector));
     }
 
     /// The program read `bytes` of the file right. What it read wrong there

@@ -15,6 +15,10 @@
 //! the mark is on that byte, and any write to the sector ends the fault with
 //! its mark. A sector can have several marks.
 //!
+//! A passing mark is for bytes that a disk serves wrong for some boots and
+//! then right again. It is apart from the other marks, so another fault that
+//! marked the same byte keeps its own mark when the passing one ends.
+//!
 //! A mark says that the store may act as if the bytes are wrong, not that a
 //! read shows it: a misdirected read marks bytes that are right, and a mark
 //! on a whole sector covers right bytes too. So the bytes that a fault
@@ -127,8 +131,11 @@ pub(super) struct DamageMarks {
     latent: BTreeSet<u64>,
     /// The bytes marked one by one.
     spans: Spans,
-    /// Among [`spans`](Self::spans), the bytes that a fault flipped in place
-    /// and that nothing wrote since: they are not what the store wrote.
+    /// The bytes that read wrong only for some boots.
+    passing: Spans,
+    /// Among [`spans`](Self::spans) and [`passing`](Self::passing), the bytes
+    /// that a fault flipped in place and that nothing wrote since: they are
+    /// not what the store wrote.
     flipped: Spans,
 }
 
@@ -139,6 +146,7 @@ impl DamageMarks {
             whole: SectorBitSet::new(0),
             latent: BTreeSet::new(),
             spans: Spans::default(),
+            passing: Spans::default(),
             flipped: Spans::default(),
         }
     }
@@ -149,6 +157,7 @@ impl DamageMarks {
         self.whole.resize(as_index(sectors));
         self.latent.split_off(&len);
         self.spans.resize(len, sectors);
+        self.passing.resize(len, sectors);
         self.flipped.resize(len, sectors);
     }
 
@@ -168,7 +177,7 @@ impl DamageMarks {
 
     /// Whether `sector` has wrong bytes that are known one by one.
     pub(super) fn has_spans(&self, sector: u64) -> bool {
-        self.spans.0.contains_key(&sector)
+        self.spans.0.contains_key(&sector) || self.passing.0.contains_key(&sector)
     }
 
     /// The bytes of `bytes`, all inside `sector`, that are marked one by one.
@@ -179,6 +188,7 @@ impl DamageMarks {
     /// Whether any sector is marked.
     pub(super) fn any(&self) -> bool {
         !self.spans.0.is_empty()
+            || !self.passing.0.is_empty()
             || !self.latent.is_empty()
             || self.whole.any_in(0..self.whole.len() as u64)
     }
@@ -188,6 +198,7 @@ impl DamageMarks {
         let mut sectors: Vec<u64> = self.whole.iter_ones().collect();
         sectors.extend(self.latent.iter().map(|at| at / SECTOR));
         sectors.extend(self.spans.0.keys());
+        sectors.extend(self.passing.0.keys());
         sectors.sort_unstable();
         sectors.dedup();
         sectors
@@ -200,6 +211,7 @@ impl DamageMarks {
             .map(|sector| sector * SECTOR..(sector + 1) * SECTOR)
             .chain(self.latent.iter().map(|at| *at..at + 1))
             .chain(self.spans.0.values().flatten().cloned())
+            .chain(self.passing.0.values().flatten().cloned())
             .map(|bytes| bytes.start.max(at)..bytes.end)
             .filter(|bytes| !bytes.is_empty())
             .collect()
@@ -212,7 +224,8 @@ impl DamageMarks {
                 .whole
                 .any_in(bytes.start / SECTOR..bytes.end.div_ceil(SECTOR))
                 || self.latent_in(bytes).next().is_some()
-                || self.spans.overlaps(bytes))
+                || self.spans.overlaps(bytes)
+                || self.passing.overlaps(bytes))
     }
 
     /// Whether `bytes` hold a byte that a fault flipped in place.
@@ -240,19 +253,48 @@ impl DamageMarks {
         self.spans.add(sector, bytes);
     }
 
-    /// Mark `bytes`, all inside `sector`, that a fault flipped in place.
+    /// Mark `bytes`, all inside `sector`, that a fault flipped in place until
+    /// a write: also those that read wrong only for some boots so far.
     pub(super) fn mark_flipped(&mut self, sector: u64, bytes: Range<u64>) {
         if bytes.is_empty() || as_index(sector) >= self.whole.len() {
             return;
         }
         self.flipped.add(sector, bytes.clone());
+        self.passing.remove(sector, &bytes);
         self.mark_bytes(sector, bytes);
+    }
+
+    /// The byte at `at` of the file reads wrong for some boots.
+    pub(super) fn mark_passing(&mut self, at: u64) {
+        let sector = at / SECTOR;
+        if as_index(sector) < self.whole.len() {
+            self.flipped.add(sector, at..at + 1);
+            self.passing.add(sector, at..at + 1);
+        }
+    }
+
+    /// Whether `bytes` hold one that reads wrong only for some boots.
+    pub(super) fn passing_in(&self, bytes: &Range<u64>) -> bool {
+        self.passing.overlaps(bytes)
+    }
+
+    /// The boots in which the byte at `at` read wrong are over. Returns
+    /// whether it still read wrong. A mark that another fault put on it stays.
+    pub(super) fn end_passing(&mut self, at: u64) -> bool {
+        let byte = at..at + 1;
+        let passed = self.passing.overlaps(&byte);
+        if passed {
+            self.passing.remove(at / SECTOR, &byte);
+            self.flipped.remove(at / SECTOR, &byte);
+        }
+        passed
     }
 
     /// `bytes`, all inside `sector`, hold something else now: no flip of
     /// theirs is left, and their marks stay.
     pub(super) fn forget_flips(&mut self, sector: u64, bytes: &Range<u64>) {
         self.flipped.remove(sector, bytes);
+        self.passing.remove(sector, bytes);
     }
 
     /// The byte at `at` of the file reads right: its latent fault ended.
@@ -272,6 +314,7 @@ impl DamageMarks {
         self.whole.clear(as_index(sector));
         self.end_latent(sector);
         self.spans.0.remove(&sector);
+        self.passing.0.remove(&sector);
         self.flipped.0.remove(&sector);
     }
 
@@ -282,6 +325,7 @@ impl DamageMarks {
         self.whole.clear(as_index(sector));
         self.end_latent(sector);
         self.spans.remove(sector, bytes);
+        self.passing.remove(sector, bytes);
         self.flipped.remove(sector, bytes);
         marked
     }
@@ -297,6 +341,10 @@ impl DamageMarks {
             .iter()
             .flat_map(|bytes| self.flipped.within(sector, bytes))
             .collect();
+        let passing: Vec<Range<u64>> = kept
+            .iter()
+            .flat_map(|bytes| self.passing.within(sector, bytes))
+            .collect();
         let latent: Vec<u64> = kept
             .iter()
             .flat_map(|bytes| self.latent_in(bytes))
@@ -305,6 +353,10 @@ impl DamageMarks {
         self.latent.extend(latent);
         for bytes in kept {
             self.flipped.remove(sector, bytes);
+            self.passing.remove(sector, bytes);
+        }
+        for bytes in passing {
+            self.passing.add(sector, bytes);
         }
         for bytes in spans {
             self.mark_bytes(sector, bytes);
@@ -325,6 +377,7 @@ impl DamageMarks {
         }
         if as_index(sector) < self.whole.len() {
             self.spans.copy_sector(&from.spans, sector);
+            self.passing.copy_sector(&from.passing, sector);
             self.flipped.copy_sector(&from.flipped, sector);
         }
     }
@@ -335,5 +388,6 @@ impl DamageMarks {
         self.whole.is_set(index) == other.whole.is_set(index)
             && (self.latent_in(&bytes_of(sector))).eq(other.latent_in(&bytes_of(sector)))
             && self.spans.0.get(&sector) == other.spans.0.get(&sector)
+            && self.passing.0.get(&sector) == other.passing.0.get(&sector)
     }
 }

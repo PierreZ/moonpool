@@ -18,7 +18,7 @@ This test is fast and complete within its world, but its world has no disk. The 
 
 ## A Program With Nothing to Suspect
 
-The second test is the campaign `sim-shards`. Six nodes hold the copies of up to three shards. Each copy is two files of sixteen records, declared with `record!`. A node reads every record on each turn and writes again what does not read. Some shards repair nothing: their nodes read a copy only when they open it, and refuse it when a record is gone, or when a sector where no record is does not read. There is no network and no storage library, so the program is small enough to be sure that it is right.
+The second test is the campaign `sim-shards`. Six nodes hold the copies of up to three shards. Each copy is two files of sixteen records, declared with `record!`. A node reads every record on each turn and writes again what does not read. Some shards repair nothing: their nodes read a copy only when they open it, and refuse it when a record is gone, or when a sector where no record is does not read. In half of the seeds such a node also goes on with one slot of a record when the other one does not read, and never writes the bad one again. That slot can read right again at a later boot, with an old version, because some damage lasts only for a few boots (`FaultContext::corrupt_reads`). The node must then take the newer slot, and the run checks that no record of a good copy goes back. There is no network and no storage library, so the program is small enough to be sure that it is right.
 
 The rest of the campaign is as bad as we can make it. The shards move, grow and shrink, and their rules change meanwhile. A move is called off while its new node still writes. Nodes crash themselves after a disk error, at once or later. Rot, crashes, wipes, torn writes, full disks and power loss run for thirty seconds, inside the rule. In some seeds they stop until every shard is whole again, and then a second window of faults starts ([Chaos in Moonpool](./07-chaos.md)). A cost that the engine forgot to end in the first window shows in the second.
 
@@ -42,8 +42,11 @@ A green campaign proves little on its own. A must-reach mark shows that a branch
 | Nothing that a process writes after its kill is decided reaches the disk ([#757](https://github.com/PierreZ/moonpool/pull/757)) | Those writes cost a copy that no fault paid for | 83 |
 | A record with no good location costs the whole copy, when the store repairs nothing | It takes one copy after the other, and thinks that all are there | 169 |
 | A store that the code gave up ends the cost of its lost names ([#856](https://github.com/PierreZ/moonpool/pull/856)) | A name that is gone for good still costs a copy | 0 |
+| A copy that a store refused stays lost when the disk serves its bytes right again ([#919](https://github.com/PierreZ/moonpool/issues/919)) | It counts on a copy that nobody holds | 0 |
 
-Read the small numbers with care. The last rule was found by this very campaign, and its fault shows in about one seed of some thousands. The unit test of that fix is what guards it, not the 100 seeds of a pull request.
+Read the small numbers with care. The rule on a store that the code gave up was found by this very campaign, and its fault shows in about one seed of some thousands. The unit test of that fix is what guards it, not the 100 seeds of a pull request. The last rule needs a store that keeps a refused copy on its disk for a while. The nodes here write a new copy at once, so a unit test guards this rule too.
+
+The other direction matters as well: does the campaign catch a wrong *store*? Let a node take the first sound slot, not the newer one, and 99 of 400 seeds are red. When the bytes never read right again, the same wrong node passes all 400.
 
 A rule that leaves every seed green when it is gone is a finding about the campaign. This table had two more zeros at first. For #757, the program never asked for a second kill in the tick of the first one, and the engine reads the disks only then. We added that act, and the count went from 0 to 83. The other zero was our own mistake: two rules cover each other for a store that repairs nothing, so taking out one of them proves nothing.
 

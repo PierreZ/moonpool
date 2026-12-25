@@ -379,6 +379,7 @@ impl StorageEngine {
                     given_up: false,
                     struck: BTreeSet::new(),
                     misread: BTreeSet::new(),
+                    wrong_for_boots: BTreeSet::new(),
                 }),
             );
             // A file is there again: the name no longer counts as lost,
@@ -820,18 +821,49 @@ impl StorageEngine {
         path: &str,
         bytes: Range<u64>,
     ) -> Result<(), StorageError> {
+        let struck = self.damage_bytes(owner, path, &bytes, FileImage::corrupt_bytes)?;
+        let file_id = self.file_id_of(owner, path)?;
+        self.state.note_strike(file_id, struck);
+        Ok(())
+    }
+
+    /// Serve `bytes` of `owner`'s file at `path` wrong until `boots` boots of
+    /// its process end ([`FileImage::corrupt_reads`]).
+    pub(crate) fn corrupt_reads(
+        &mut self,
+        owner: IpAddr,
+        path: &str,
+        bytes: Range<u64>,
+        boots: u32,
+    ) -> Result<(), StorageError> {
+        let struck = self.damage_bytes(owner, path, &bytes, |image, bytes| {
+            image.corrupt_reads(bytes, boots)
+        })?;
+        let file_id = self.file_id_of(owner, path)?;
+        self.state.note_strike_for_boots(file_id, struck);
+        Ok(())
+    }
+
+    /// Damage `bytes` of `owner`'s file at `path` with `damage`, which returns
+    /// `false` for a range past the durable end. Returns the sectors it struck
+    /// in a file of no store.
+    fn damage_bytes(
+        &mut self,
+        owner: IpAddr,
+        path: &str,
+        bytes: &Range<u64>,
+        damage: impl FnOnce(&mut FileImage, Range<u64>) -> bool,
+    ) -> Result<BTreeSet<u64>, StorageError> {
         let struck = self.state.strike(
             owner,
             path,
-            std::slice::from_ref(&bytes),
+            std::slice::from_ref(bytes),
             super::shards::Keys::Now,
         );
-        let file_id = self.file_id_of(owner, path)?;
         let file = self.file_of(owner, path)?;
         let len = file.image.durable_size();
-        if file.image.corrupt_bytes(bytes.clone()) {
-            self.state.note_strike(file_id, struck);
-            Ok(())
+        if damage(&mut file.image, bytes.clone()) {
+            Ok(struck)
         } else {
             Err(StorageError::OutOfRange {
                 path: path.to_string(),
@@ -923,7 +955,7 @@ impl StorageEngine {
         self.state
             .files
             .get(&file_id)
-            .map(|file| file.image.durable_bytes().to_vec())
+            .map(|file| file.image.held_bytes())
             .ok_or_else(|| not_found(path))
     }
 
