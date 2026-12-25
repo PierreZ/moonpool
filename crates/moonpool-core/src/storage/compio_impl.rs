@@ -3,13 +3,22 @@
 //!
 //! Every positioned transfer, sync and size query is one completion-based
 //! operation on compio's driver: `io_uring` on Linux (polling where the kernel
-//! refuses `io_uring`), IOCP on Windows. Nothing goes through a blocking
-//! thread pool except the calls compio has no operation for: listing a
-//! directory, `fallocate` ([`LocalStorageFile::allocate`]) and
-//! `posix_fadvise` ([`LocalStorageFile::drop_cache`]). Those can block for a
-//! long time, so they must not stop the runtime thread.
+//! refuses `io_uring`), IOCP on Windows. Two kinds of calls go through a
+//! blocking thread pool:
+//!
+//! - The calls compio has no operation for: listing a directory, `fallocate`
+//!   ([`LocalStorageFile::allocate`]) and `posix_fadvise`
+//!   ([`LocalStorageFile::drop_cache`]). Those can block for a long time, so
+//!   they must not stop the runtime thread.
+//! - The writes of a direct file. The kernel does not wait for a direct write
+//!   of `io_uring` when it ends a process: the process is gone, its locks are
+//!   free, and the bytes still land, under the next process. A thread inside
+//!   `pwrite` keeps the process, and so its locks, until the write ends. The
+//!   Tokio backend has the same rule, because all its writes are such calls.
+//!   `scripts/check-late-write.sh` judges it on a frozen disk.
 
 use std::io;
+use std::sync::Arc;
 
 use compio::buf::BufResult;
 use compio::io::{AsyncReadAt, AsyncWriteAt};
@@ -89,10 +98,15 @@ impl LocalStorageProvider for CompioStorageProvider {
             constraints,
             direct,
         } = opened;
+        let writer = if direct {
+            Some(Arc::new(duplicate_descriptor(&file)?))
+        } else {
+            None
+        };
         Ok(CompioStorageFile {
             file,
             constraints,
-            direct,
+            writer,
         })
     }
 
@@ -118,9 +132,7 @@ impl LocalStorageProvider for CompioStorageProvider {
 
     async fn list_dir(&self, path: &str) -> io::Result<Vec<String>> {
         let path = path.to_string();
-        compio::runtime::spawn_blocking(move || list_dir_blocking(&path))
-            .await
-            .map_err(|error| io::Error::other(format!("directory listing task failed: {error}")))?
+        blocking(move || list_dir_blocking(&path)).await
     }
 
     async fn sync_dir(&self, path: &str) -> io::Result<()> {
@@ -141,7 +153,16 @@ where
     F: FnOnce(&std::fs::File) -> io::Result<T> + Send + 'static,
 {
     let duplicate = duplicate_descriptor(file)?;
-    compio::runtime::spawn_blocking(move || work(&duplicate))
+    blocking(move || work(&duplicate)).await
+}
+
+/// Run `work` on compio's blocking pool.
+async fn blocking<T, F>(work: F) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> io::Result<T> + Send + 'static,
+{
+    compio::runtime::spawn_blocking(work)
         .await
         .map_err(|error| io::Error::other(format!("blocking file task failed: {error}")))?
 }
@@ -214,8 +235,9 @@ pub struct CompioStorageFile {
     file: compio::fs::File,
     /// What this open requires of callers (see [`IoConstraints`]).
     constraints: IoConstraints,
-    /// Whether the open got uncached I/O.
-    direct: bool,
+    /// A second descriptor for the writes, when the open got uncached I/O:
+    /// they run on a blocking thread (see the module documentation).
+    writer: Option<Arc<std::fs::File>>,
 }
 
 impl CompioStorageFile {
@@ -235,12 +257,22 @@ impl CompioStorageFile {
         Ok((result?, buf))
     }
 
-    /// The owned write: `buf` goes to the kernel and comes back.
+    /// The owned write: `buf` goes to the kernel and comes back. The write of
+    /// a direct file is a call of a blocking thread, which holds the process
+    /// until it ends.
     async fn write_owned(&self, offset: u64, buf: AlignedBuf) -> io::Result<(usize, AlignedBuf)> {
         if buf.is_empty() {
             return Ok((0, buf));
         }
         self.constraints.check(offset, buf.as_slice())?;
+        if let Some(writer) = &self.writer {
+            let writer = Arc::clone(writer);
+            return blocking(move || {
+                let written = native::write_at(&writer, offset, buf.as_slice())?;
+                Ok((written, buf))
+            })
+            .await;
+        }
         let BufResult(result, buf) = (&self.file).write_at(buf, offset).await;
         Ok((result?, buf))
     }
@@ -260,7 +292,7 @@ impl LocalStorageFile for CompioStorageFile {
     }
 
     fn is_direct_io(&self) -> bool {
-        self.direct
+        self.writer.is_some()
     }
 
     async fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
@@ -330,7 +362,7 @@ impl LocalStorageFile for CompioStorageFile {
     }
 
     async fn drop_cache(&self) -> io::Result<()> {
-        if self.direct {
+        if self.writer.is_some() {
             return Ok(());
         }
         // `POSIX_FADV_DONTNEED` over a large file can block for a long time.

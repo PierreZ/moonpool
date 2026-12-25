@@ -45,6 +45,25 @@ pub(super) trait NativeFs {
     fn truncate(file: &Self::File) -> impl Future<Output = io::Result<()>>;
 }
 
+/// One positioned write against the OS, on the thread of the caller.
+#[cfg(unix)]
+pub(super) fn write_at(file: &std::fs::File, offset: u64, buf: &[u8]) -> io::Result<usize> {
+    std::os::unix::fs::FileExt::write_at(file, buf, offset)
+}
+
+#[cfg(windows)]
+pub(super) fn write_at(file: &std::fs::File, offset: u64, buf: &[u8]) -> io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_write(file, buf, offset)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn write_at(_file: &std::fs::File, _offset: u64, _buf: &[u8]) -> io::Result<usize> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "positioned writes need an OS pwrite equivalent",
+    ))
+}
+
 /// Whether this build can ask the kernel for uncached I/O at all.
 pub(super) const DIRECT_IO_SUPPORTED: bool = cfg!(target_os = "linux");
 

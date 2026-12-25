@@ -74,6 +74,10 @@ tempfile = "3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
+[[example]]
+name = "direct_writer"
+required-features = ["compio-providers"]
+
 [lints]
 workspace = true
 

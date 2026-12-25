@@ -195,24 +195,6 @@ fn read_at_blocking(_file: &std::fs::File, _offset: u64, _buf: &mut [u8]) -> io:
     ))
 }
 
-#[cfg(unix)]
-fn write_at_blocking(file: &std::fs::File, offset: u64, buf: &[u8]) -> io::Result<usize> {
-    std::os::unix::fs::FileExt::write_at(file, buf, offset)
-}
-
-#[cfg(windows)]
-fn write_at_blocking(file: &std::fs::File, offset: u64, buf: &[u8]) -> io::Result<usize> {
-    std::os::windows::fs::FileExt::seek_write(file, buf, offset)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn write_at_blocking(_file: &std::fs::File, _offset: u64, _buf: &[u8]) -> io::Result<usize> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "positioned writes need an OS pwrite equivalent",
-    ))
-}
-
 /// One durable positioned write against the OS: the bytes it reports
 /// written are durable when it returns.
 ///
@@ -318,7 +300,7 @@ fn write_at_durable_blocking(
 /// the one blocking task. The sync covers more than the write's range, which
 /// the contract allows.
 fn write_then_sync_blocking(file: &std::fs::File, offset: u64, buf: &[u8]) -> io::Result<usize> {
-    let written = write_at_blocking(file, offset, buf)?;
+    let written = native::write_at(file, offset, buf)?;
     file.sync_data()?;
     Ok(written)
 }
@@ -391,7 +373,7 @@ impl TokioStorageFile {
         let dsync_refused = Arc::clone(&self.dsync_refused);
         run_blocking(move || {
             let written = match kind {
-                WriteKind::Visible => write_at_blocking(&file, offset, buf.as_slice())?,
+                WriteKind::Visible => native::write_at(&file, offset, buf.as_slice())?,
                 WriteKind::Durable => {
                     write_at_durable_blocking(&file, &dsync_refused, offset, buf.as_slice())?
                 }
