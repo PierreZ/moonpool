@@ -10,13 +10,15 @@ use std::{
     future::Future,
     net::IpAddr,
     pin::pin,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 
 use futures::task::noop_waker;
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
-use moonpool_sim::{LatencyDistribution, SimWorld, StorageConfiguration, storage::SimStorageFile};
+use moonpool_sim::{
+    LatencyDistribution, SimWorld, Slowness, StorageConfiguration, storage::SimStorageFile,
+};
 
 fn owner() -> IpAddr {
     "10.0.1.1".parse().expect("valid test IP")
@@ -219,4 +221,89 @@ fn a_sync_pays_for_the_bytes_it_flushes() {
         dirty >= Duration::from_millis(100),
         "a sync of 100 KB at 1 MB/s took {dirty:?}"
     );
+}
+
+/// A file on a disk where one I/O takes 100 ms, and ten times that under a
+/// throttle. The first operation starts a throttle of `throttle`.
+fn throttled_disk(throttle: Duration) -> (SimWorld, SimStorageFile) {
+    let mut sim = SimWorld::new();
+    sim.set_storage_config(namespace_disk(Duration::ZERO));
+    let file = create(&mut sim, "data");
+    sim.set_storage_config(StorageConfiguration {
+        iops: 10,
+        disk_throttle_probability: 1.0,
+        disk_throttle_duration: throttle,
+        disk_throttle_iops_multiplier: 10.0,
+        ..namespace_disk(Duration::ZERO)
+    });
+    (sim, file)
+}
+
+fn set_disk_slowness(sim: &SimWorld, disk: u32) {
+    let slowness = Slowness {
+        disk,
+        ..Slowness::default()
+    };
+    sim.set_slowness(owner(), slowness);
+}
+
+/// A throttle and a slow machine at the same time: each slows the write
+/// while it lasts, and the throttle no longer once it ended (#887).
+#[test]
+fn a_throttle_ends_for_a_write_that_the_disk_still_serves() {
+    // The throttle lasts 100 ms. In it a healthy machine does 10 ms of the
+    // work, and one that is five times slower does 2 ms.
+    for (disk, expected) in [(1, 190), (5, 590)] {
+        let (mut sim, file) = throttled_disk(Duration::from_millis(100));
+        set_disk_slowness(&sim, disk);
+        let (result, took) = timed(&mut sim, file.write_at(0, b"x"), "write");
+        result.expect("write");
+        assert_eq!(took.as_millis(), expected, "a machine {disk} times slower");
+    }
+}
+
+/// A write that waits in the queue until the throttle ended runs at normal
+/// speed.
+#[test]
+fn a_throttle_ends_for_a_write_that_waits_in_the_queue() {
+    let (mut sim, file) = throttled_disk(Duration::from_millis(100));
+    let start = sim.now();
+    let mut first = pin!(file.write_at(0, b"x"));
+    let mut second = pin!(file.write_at(1, b"y"));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(first.as_mut().poll(&mut context).is_pending());
+    assert!(second.as_mut().poll(&mut context).is_pending());
+    for (write, expected) in [(first, 190), (second, 290)] {
+        ready(sim.settle(write), "write").expect("write");
+        let took = sim.now().saturating_sub(start);
+        assert_eq!(took.as_millis(), expected);
+    }
+}
+
+/// The machine gets healthy in the middle of a throttled write, before and
+/// after the end of the throttle.
+#[test]
+fn a_faster_machine_keeps_the_throttle_until_it_ends() {
+    // Until 200 ms the machine is five times slower.
+    // A throttle of 400 ms: 4 ms of the work are done at 200 ms, 20 ms more
+    // at 400 ms, and the last 76 ms run at normal speed.
+    // A throttle of 100 ms: 2 ms at 100 ms, 20 ms more at 200 ms, 78 ms left.
+    for (throttle, expected) in [(400, 476), (100, 278)] {
+        let (mut sim, file) = throttled_disk(Duration::from_millis(throttle));
+        set_disk_slowness(&sim, 5);
+        let start = sim.now();
+        let mut write = pin!(file.write_at(0, b"x"));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(write.as_mut().poll(&mut context).is_pending());
+        let sleep = sim.sleep(Duration::from_millis(200));
+        ready(settle(&mut sim, sleep), "sleep").expect("sleep");
+        set_disk_slowness(&sim, 1);
+        ready(sim.settle(write), "write").expect("write");
+        let took = sim.now().saturating_sub(start);
+        let off = took.abs_diff(Duration::from_millis(expected));
+        assert!(
+            off < Duration::from_micros(1),
+            "{throttle} ms: off by {off:?}"
+        );
+    }
 }

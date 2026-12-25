@@ -10,6 +10,7 @@ use std::{
 use moonpool_core::{IoConstraints, OpenOptions};
 
 use super::OperationId;
+use super::engine::saturating_duration_from_secs;
 use super::kept::Versioned;
 use super::records::{directory_of, gaps_in};
 use crate::storage::{
@@ -241,10 +242,10 @@ pub(crate) struct Queued {
     pub(crate) issued: Duration,
     /// The end of the stall it waited for (`issued` when none).
     pub(crate) stall_end: Duration,
-    /// When the disk starts (or started) serving it.
+    /// When the disk starts (or started) serving `service`.
     pub(crate) start: Duration,
-    /// How long it occupies a healthy disk.
-    pub(crate) service: Duration,
+    /// The work it needs from the disk from `start` on.
+    pub(crate) service: Service,
     /// Its latency after its service on a healthy disk.
     pub(crate) base: Duration,
     /// The disk slowness it is priced at.
@@ -260,8 +261,176 @@ pub(crate) struct Queued {
 impl Queued {
     /// When the disk finishes serving it.
     pub(crate) fn done(&self) -> Duration {
-        self.start
-            .saturating_add(self.service.saturating_mul(self.slow))
+        self.service.end(self.start, self.slow)
+    }
+}
+
+/// The work of one operation, as the time it occupies its disk. A throttle
+/// episode slows only the part of it that the disk does before the episode
+/// ends.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Service {
+    /// The time on a healthy disk.
+    pub(crate) healthy: Duration,
+    /// The time on a disk throttled from start to end.
+    pub(crate) throttled: Duration,
+    /// When the episode ends. Zero when none was active.
+    pub(crate) throttle_end: Duration,
+}
+
+impl Service {
+    /// When a disk that is `slow` times slower finishes the work it starts
+    /// at `start`.
+    pub(crate) fn end(&self, start: Duration, slow: u32) -> Duration {
+        let throttled = self.time_throttled(start, slow);
+        start
+            .saturating_add(throttled)
+            .saturating_add(self.left_after(throttled, slow).saturating_mul(slow))
+    }
+
+    /// The work left at `now` of what the disk started at `start`. Rounded
+    /// down, so the rest never ends later than the whole.
+    pub(crate) fn rest(&self, start: Duration, now: Duration, slow: u32) -> Self {
+        let spent = now.saturating_sub(start);
+        if now < self.throttle_end {
+            let throttled = self.throttled.saturating_sub(per_speed(spent, slow));
+            return Self {
+                healthy: scale(self.healthy, throttled, self.throttled),
+                throttled,
+                throttle_end: self.throttle_end,
+            };
+        }
+        let throttled = self.time_throttled(start, slow);
+        let healthy = self
+            .left_after(throttled, slow)
+            .saturating_sub(per_speed(spent.saturating_sub(throttled), slow));
+        Self {
+            healthy,
+            throttled: healthy,
+            throttle_end: Duration::ZERO,
+        }
+    }
+
+    /// How long the disk works on it throttled.
+    fn time_throttled(&self, start: Duration, slow: u32) -> Duration {
+        self.throttle_end
+            .saturating_sub(start)
+            .min(self.throttled.saturating_mul(slow))
+    }
+
+    /// The healthy work left once the disk worked on it for `time`,
+    /// throttled.
+    fn left_after(&self, time: Duration, slow: u32) -> Duration {
+        let whole = self.throttled.saturating_mul(slow);
+        self.healthy
+            .saturating_sub(scale(self.healthy, time, whole))
+    }
+}
+
+/// The work that a disk `slow` times slower does in `time`, rounded up.
+fn per_speed(time: Duration, slow: u32) -> Duration {
+    let work = time / slow.max(1);
+    if work.saturating_mul(slow) < time {
+        work.saturating_add(Duration::from_nanos(1))
+    } else {
+        work
+    }
+}
+
+/// `time` times `part` over `whole`; zero when `whole` is.
+fn scale(time: Duration, part: Duration, whole: Duration) -> Duration {
+    if whole.is_zero() {
+        Duration::ZERO
+    } else if part >= whole {
+        time
+    } else {
+        saturating_duration_from_secs(time.as_secs_f64() * part.as_secs_f64() / whole.as_secs_f64())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::Service;
+
+    fn ms(count: u64) -> Duration {
+        Duration::from_millis(count)
+    }
+
+    /// 100 ms of work, ten times slower under a throttle that ends at
+    /// `throttle_end` ms.
+    fn throttled_until(throttle_end: u64) -> Service {
+        Service {
+            healthy: ms(100),
+            throttled: ms(1000),
+            throttle_end: ms(throttle_end),
+        }
+    }
+
+    #[test]
+    fn a_throttle_slows_only_the_work_done_before_it_ends() {
+        // (start, slowness, end of the throttle) and when the work is done.
+        for ((start, slow, throttle_end), done) in [
+            // No throttle, or one that ended before the work starts.
+            ((0, 1, 0), 100),
+            ((50, 7, 50), 750),
+            // The throttle outlives the work.
+            ((0, 1, 1000), 1000),
+            ((0, 3, 9000), 3000),
+            // It ends in the middle: 100 ms under it do 10 ms of the work.
+            ((0, 1, 100), 190),
+            ((20, 5, 120), 610),
+        ] {
+            let end = throttled_until(throttle_end).end(ms(start), slow);
+            assert_eq!(
+                end,
+                ms(done),
+                "start {start} slow {slow} until {throttle_end}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_rest_of_the_work_ends_when_the_whole_does() {
+        for throttle_end in [0, 100, 250, 5000] {
+            let work = throttled_until(throttle_end);
+            let end = work.end(ms(0), 7);
+            let mut now = Duration::ZERO;
+            while now < end {
+                let rest = work.rest(ms(0), now, 7);
+                let rest_end = rest.end(now, 7);
+                let off = end.saturating_sub(rest_end);
+                assert!(off < Duration::from_micros(1), "{now:?}: off by {off:?}");
+                // The parts of a throttled work are rounded to a nanosecond.
+                assert!(rest_end <= end + Duration::from_nanos(7), "{now:?}");
+                assert!(rest.end(now, 2) <= end, "faster is never later");
+                now += Duration::from_nanos(3_700_013);
+            }
+        }
+    }
+
+    /// The disk works on a throttled operation also when it takes no time
+    /// on a healthy disk.
+    #[test]
+    fn the_rest_keeps_the_throttle_of_work_that_is_free_on_a_healthy_disk() {
+        let work = Service {
+            healthy: Duration::ZERO,
+            throttled: ms(100),
+            throttle_end: ms(1000),
+        };
+        assert_eq!(work.rest(ms(0), ms(30), 1).end(ms(30), 1), ms(100));
+    }
+
+    #[test]
+    fn work_without_end_stays_without_end() {
+        let work = Service {
+            healthy: Duration::MAX,
+            throttled: Duration::MAX,
+            throttle_end: ms(5),
+        };
+        assert_eq!(work.end(ms(1), 3), Duration::MAX);
+        assert!(work.rest(ms(1), ms(9), 3).healthy > ms(1_000_000));
     }
 }
 

@@ -54,7 +54,7 @@ Enabled by `Chaos::Storage(mode)`, limited by `storage_fault_mask`. Fault coordi
 | `ShortTransfer` | A read or write transfers fewer bytes than asked. | `short_transfer_probability` | |
 | `DirEntryLoss` | A crash loses a directory entry that was not `sync_dir`'d. A rename is lost whole or kept whole. | `unsynced_dir_entry_loss_probability` | `DirEntryLost` |
 | `CrashDamage` | Unsynced sectors resolve by crash physics (below). | `crash_lost_probability`, `crash_latent_fault_probability`, `shorn_write_probability` | `FileCrashReport` |
-| `Degradation` | Disk stall (operations wait) or throttle (iops and bandwidth divided) episodes. | `disk_stall_*`, `disk_throttle_*` | |
+| `Degradation` | Disk stall (operations wait) or throttle (iops and bandwidth divided) episodes. A throttle slows the operations issued in it, and only for the work the disk does before it ends. | `disk_stall_*`, `disk_throttle_*` | |
 | `DiskFailure` | The disk fails for good. Every later operation stays pending forever. | `disk_failure_probability` | `storage_disk_failure` event |
 | `DroppedMutationDiscard` | A write, sync or `set_len` whose future was dropped is discarded instead of landing. Without it, every dropped mutation lands at its scheduled time. | `dropped_mutation_discard_probability` | |
 | `WritebackError` | After a write, the background writeback fails (fsyncgate). The dirty sectors become clean but not durable, so a retried sync succeeds and a crash can still lose them. `writeback_error_reporting` picks which handles see the error. | `writeback_error_probability`, `writeback_error_revert_probability`, `writeback_error_reporting` | `WritebackError`, `storage_write_fault` with `write_kind = "writeback"` |
