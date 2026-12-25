@@ -537,8 +537,8 @@ struct Shard {
     unborn: BTreeSet<IpAddr>,
     /// The records of each copy that are lost on their own.
     records: BTreeMap<IpAddr, Records>,
-    /// Whether the code names the shard's records with `record!`: some
-    /// disk showed a byte keyed to it.
+    /// Whether the code names the shard's records with `record!`: the
+    /// disk of a member showed a byte keyed to it.
     keyed: bool,
     /// Whether the code repairs damage in a copy of the shard while it
     /// runs ([`Engine::set_repairs`]). When it does not, any damage loses
@@ -2157,10 +2157,10 @@ impl Engine {
     }
 
     /// The disk of `ip` shows no byte keyed to a record of the shard and
-    /// no file claimed for it. Once some disk showed the shard keyed (the
-    /// code names its records), a copy holds the shard only where a record
-    /// or a claimed file of it is: this copy is empty, whatever the calls
-    /// said, and in whatever order the disks were read. A first call to a
+    /// no file claimed for it. Once the disk of some member showed the shard
+    /// keyed (the code names its records), a copy holds the shard only where
+    /// a record or a claimed file of it is: this copy is empty, whatever the
+    /// calls said, and in whatever order the disks were read. A first call to a
     /// shard counts each machine it lists whole, as no disk has shown yet
     /// that the code names its records; a machine wiped before that call
     /// holds nothing, and this read is the first to tell.
@@ -2168,8 +2168,8 @@ impl Engine {
     /// A set this takes below its rule is the code's own doing (it listed
     /// a copy that holds nothing), and a wipe the engine admitted in that
     /// set, judged while the copy counted whole, is cancelled as for a
-    /// declaration ([`declare`](Self::declare)). A shard no disk showed
-    /// keyed yet names its copies by the calls alone: nothing changes.
+    /// declaration ([`declare`](Self::declare)). A shard no disk of a member
+    /// showed keyed yet names its copies by the calls alone: nothing changes.
     /// Answers whether a whole copy turned empty.
     pub fn unkeyed(&mut self, ip: IpAddr, shard: &str) -> bool {
         let name = shard;

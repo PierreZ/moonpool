@@ -348,21 +348,14 @@ impl StorageEngine {
         let Some(data) = pending.data else {
             return Err(StorageError::InvalidOperationData { operation_id });
         };
-        let (owner_ip, path, config, file_size) = self
-            .state
-            .files
-            .get(&pending.file_id)
-            .map(|file| {
-                (
-                    file.owner_ip,
-                    file.path.clone(),
-                    self.state.config_for(file.owner_ip).clone(),
-                    file.image.size(),
-                )
-            })
-            .ok_or(StorageError::InvalidFileHandle {
+        let Some(file) = self.state.files.get(&pending.file_id) else {
+            return Err(StorageError::InvalidFileHandle {
                 handle_id: pending.handle_id,
-            })?;
+            });
+        };
+        let (owner_ip, path) = (file.owner_ip, file.path.clone());
+        let file_size = file.image.size();
+        let config = self.state.config_for(owner_ip).clone();
         let offset = pending.offset;
         // A full disk refuses growth before the disk has any other say, so a
         // disk with room draws exactly what it drew before (see
@@ -375,19 +368,17 @@ impl StorageEngine {
             actions,
         )?;
 
+        // A fault is priced with the keys that the bytes take now.
+        let keys = self.state.keys_at_landing(pending.file_id, &pending.keys);
         let landing = self.decide_write_landing(
             pending.file_id,
             (offset, data.len(), file_size),
-            &pending.keys,
+            &keys,
             &config,
         );
         let mut fault_kind = None;
-        let mut struck = self.strike_of_write(
-            (owner_ip, &path),
-            &landing,
-            (offset, data.len()),
-            &pending.keys,
-        );
+        let mut struck =
+            self.strike_of_write((owner_ip, &path), &landing, (offset, data.len()), &keys);
         match landing {
             WriteLanding::Eio { scripted } => {
                 let sectors = sector_range(offset, data.len());
@@ -415,7 +406,7 @@ impl StorageEngine {
                 self.land_write(ids, landed_at, offset, &data, pending.rest)?;
                 let corrupted = self.plant_write_corruption(
                     pending.file_id,
-                    (&path, &pending.keys),
+                    (&path, &keys),
                     (landed_at, offset),
                     data.len(),
                     &config,
@@ -440,7 +431,9 @@ impl StorageEngine {
 
         // Where the code meant the bytes to go, whatever the disk did: the
         // damage marks say when they did not get there.
-        self.land_keys(pending.file_id, offset, data.len(), &pending.keys);
+        let asked = offset..pending.asked_end;
+        let moved = (&asked, data.len());
+        self.land_keys(pending.file_id, moved, &pending.keys, &keys);
         if fault_kind.is_some() {
             self.state.note_strike(pending.file_id, struck);
         }
@@ -706,6 +699,9 @@ impl StorageEngine {
         if let Some(point) = &pending.sync_point {
             file.image.sync(point, &config, &weigh);
         }
+        let image = &file.image;
+        let is_durable = |bytes: &Range<u64>| image.is_durable(bytes);
+        self.state.records.synced(pending.file_id, is_durable);
         self.state.settle_short_writes(pending.file_id);
         self.state.settle_strikes(owner_ip);
         let Some(file) = self.state.files.get_mut(&pending.file_id) else {

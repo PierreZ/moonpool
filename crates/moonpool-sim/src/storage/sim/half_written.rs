@@ -52,6 +52,14 @@ pub(crate) struct Unfinished {
     end: u64,
 }
 
+impl Unfinished {
+    /// Whether a write of `asked` goes on with it: it starts where the disk
+    /// moved bytes, or just after, and ends at the same place.
+    fn goes_on(&self, asked: &Range<u64>) -> bool {
+        self.end == asked.end && (self.moved.start..=self.moved.end).contains(&asked.start)
+    }
+}
+
 impl ShortWrite {
     /// The bytes that make a record of `image` half written: the rest of the
     /// write, where it carries the key of a location that the write reached.
@@ -175,45 +183,47 @@ impl StorageState {
 
     /// The program writes `asked` in `file_id`, and the disk moves `len` bytes
     /// of it. Gives back the ones that an earlier short write put there, when
-    /// this write goes on with it: it starts where the disk moved bytes, or
-    /// just after, and ends at the same place. Any other write over its bytes
-    /// ends that short write.
-    pub(super) fn go_on_with(
-        &mut self,
+    /// this write goes on with it ([`Unfinished::goes_on`]).
+    pub(super) fn moved_before(
+        &self,
         file_id: FileId,
         asked: &Range<u64>,
         len: usize,
     ) -> Range<u64> {
-        let mut again = asked.start..asked.start;
         let stop = asked.start.saturating_add(len as u64);
-        let Some(file) = self.files.get(&file_id) else {
-            return again;
+        let earlier = self.files.get(&file_id).and_then(|file| {
+            let mut unfinished = file.unfinished.iter();
+            unfinished.find(|short| short.goes_on(asked))
+        });
+        asked.start..earlier.map_or(asked.start, |short| short.moved.end.min(stop))
+    }
+
+    /// The program wrote `asked` in `file_id`, and the disk moved `len` bytes
+    /// of it: the program still has to write the rest. A write that goes on
+    /// with an earlier short one takes its place, and any other write over
+    /// the bytes of that one ends it. A write that failed does neither.
+    pub(super) fn note_unfinished(&mut self, file_id: FileId, asked: &Range<u64>, len: usize) {
+        let stop = asked.start.saturating_add(len as u64);
+        let Some(file) = self.files.get_mut(&file_id) else {
+            return;
         };
         if file.unfinished.is_empty() && stop == asked.end {
-            return again;
+            return;
         }
-        let mut unfinished = file.unfinished.clone();
         let mut moved = asked.start..stop;
-        unfinished.retain(|short| {
-            if short.end == asked.end
-                && (short.moved.start..=short.moved.end).contains(&asked.start)
-            {
-                again.end = short.moved.end.min(stop);
+        file.unfinished.retain(|short| {
+            if short.goes_on(asked) {
                 moved.end = short.moved.end.max(stop);
                 return false;
             }
             short.end <= asked.start || asked.end <= short.moved.start
         });
         if stop < asked.end {
-            unfinished.push(Unfinished {
+            file.unfinished.push(Unfinished {
                 moved,
                 end: asked.end,
             });
         }
-        if let Some(file) = self.files.get_mut(&file_id) {
-            file.unfinished = unfinished;
-        }
-        again
     }
 
     /// A write of `len` bytes landed at `offset` of `file_id`, and the disk
@@ -275,6 +285,7 @@ impl StorageState {
                 }
             }
         }
+        self.records.taken_back(file_id, sectors);
         self.unit_bytes_taken(file_id, sectors);
         self.settle_short_writes(file_id);
     }
@@ -340,6 +351,16 @@ pub(super) fn sectors_taken_back(report: &FileCrashReport) -> BTreeSet<u64> {
         .resolutions
         .iter()
         .filter(|resolution| resolution.outcome != crate::storage::faults::CrashOutcome::KeptNew)
+        .map(|resolution| resolution.sector)
+        .collect()
+}
+
+/// The sectors whose unsynced bytes the crash of `report` left on the disk.
+pub(super) fn sectors_kept(report: &FileCrashReport) -> BTreeSet<u64> {
+    report
+        .resolutions
+        .iter()
+        .filter(|resolution| resolution.outcome == crate::storage::faults::CrashOutcome::KeptNew)
         .map(|resolution| resolution.sector)
         .collect()
 }
