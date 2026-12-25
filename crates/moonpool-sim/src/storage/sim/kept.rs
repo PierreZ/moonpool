@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::OperationId;
-use super::records::{Hypothesis, RecordView};
+use super::records::{DiskIndex, Hypothesis, RecordView};
 use super::state::{FileId, StorageState};
 use crate::runner::shard::CopyMarks;
 use crate::storage::RecordDamage;
@@ -218,7 +218,9 @@ pub(super) struct DiskRead {
 #[derive(Debug, Default)]
 pub(crate) struct KeptReads {
     reads: Mutex<BTreeMap<IpAddr, DiskRead>>,
-    /// How many answers were kept ones.
+    /// The index of the records of each disk (see `records/index.rs`).
+    indexes: Mutex<BTreeMap<IpAddr, DiskIndex>>,
+    /// How many answers were kept ones, or came from an index.
     answers: AtomicU64,
 }
 
@@ -227,6 +229,18 @@ impl KeptReads {
         self.reads
             .lock()
             .expect("Mutex poisoned: prior task panicked")
+    }
+
+    pub(super) fn indexes(&self) -> MutexGuard<'_, BTreeMap<IpAddr, DiskIndex>> {
+        self.indexes
+            .lock()
+            .expect("Mutex poisoned: prior task panicked")
+    }
+
+    /// Whether the answer that comes now is one to check against a new read.
+    pub(super) fn is_checked(&self) -> bool {
+        let answers = self.answers.fetch_add(1, Ordering::Relaxed);
+        cfg!(test) || answers.is_multiple_of(CHECKED)
     }
 
     /// What `field` keeps for the disk of `ip`, from `read` when the disk
@@ -245,8 +259,7 @@ impl KeptReads {
             .filter(|kept| kept.version == version)
             .and_then(|kept| field(kept).clone());
         if let Some(value) = kept {
-            let answers = self.answers.fetch_add(1, Ordering::Relaxed);
-            if cfg!(test) || answers.is_multiple_of(CHECKED) {
+            if self.is_checked() {
                 assert_eq!(*value, read(), "the kept read of the disk of {ip} is old");
             }
             return value;
