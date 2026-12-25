@@ -187,7 +187,7 @@ pub(crate) async fn make_room(
         cleared: cleared.clone(),
         ..Pending::default()
     };
-    ledger.start(raise.clone());
+    ledger.start(raise.clone(), journal.last_batch());
     let answer = journal.commit(&raise.batch()).await;
     assert_always!(
         !matches!(answer, Err(CommitError::NoSpace { .. })),
