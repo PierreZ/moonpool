@@ -19,11 +19,12 @@
 
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use compio::buf::BufResult;
 use compio::io::{AsyncReadAt, AsyncWriteAt};
 
-use super::native::{self, NativeFs, OpenedFile};
+use super::native::{self, NativeFs, OpenedFile, WriteKind};
 use super::{AlignedBuf, IoConstraints, LocalStorageFile, LocalStorageProvider, OpenOptions};
 
 /// Compio storage provider: files on the real filesystem, driven by compio.
@@ -99,7 +100,10 @@ impl LocalStorageProvider for CompioStorageProvider {
             direct,
         } = opened;
         let writer = if direct {
-            Some(Arc::new(duplicate_descriptor(&file)?))
+            Some(Arc::new(DirectWriter {
+                file: duplicate_descriptor(&file)?,
+                dsync_refused: AtomicBool::new(false),
+            }))
         } else {
             None
         };
@@ -237,7 +241,15 @@ pub struct CompioStorageFile {
     constraints: IoConstraints,
     /// A second descriptor for the writes, when the open got uncached I/O:
     /// they run on a blocking thread (see the module documentation).
-    writer: Option<Arc<std::fs::File>>,
+    writer: Option<Arc<DirectWriter>>,
+}
+
+/// What a blocking thread needs to write a direct file.
+#[derive(Debug)]
+struct DirectWriter {
+    file: std::fs::File,
+    /// See [`native::write`].
+    dsync_refused: AtomicBool,
 }
 
 impl CompioStorageFile {
@@ -260,7 +272,12 @@ impl CompioStorageFile {
     /// The owned write: `buf` goes to the kernel and comes back. The write of
     /// a direct file is a call of a blocking thread, which holds the process
     /// until it ends.
-    async fn write_owned(&self, offset: u64, buf: AlignedBuf) -> io::Result<(usize, AlignedBuf)> {
+    async fn write_owned(
+        &self,
+        offset: u64,
+        buf: AlignedBuf,
+        kind: WriteKind,
+    ) -> io::Result<(usize, AlignedBuf)> {
         if buf.is_empty() {
             return Ok((0, buf));
         }
@@ -268,13 +285,18 @@ impl CompioStorageFile {
         if let Some(writer) = &self.writer {
             let writer = Arc::clone(writer);
             return blocking(move || {
-                let written = native::write_at(&writer, offset, buf.as_slice())?;
+                let refused = &writer.dsync_refused;
+                let written = native::write(&writer.file, refused, kind, offset, buf.as_slice())?;
                 Ok((written, buf))
             })
             .await;
         }
         let BufResult(result, buf) = (&self.file).write_at(buf, offset).await;
-        Ok((result?, buf))
+        let written = result?;
+        if matches!(kind, WriteKind::Durable) {
+            self.file.sync_data().await?;
+        }
+        Ok((written, buf))
     }
 }
 
@@ -314,7 +336,7 @@ impl LocalStorageFile for CompioStorageFile {
         self.constraints.check(offset, buf)?;
         let mut bounce = self.bounce(buf.len());
         bounce.as_mut_slice().copy_from_slice(buf);
-        let (written, _) = self.write_owned(offset, bounce).await?;
+        let (written, _) = self.write_owned(offset, bounce, WriteKind::Visible).await?;
         Ok(written)
     }
 
@@ -331,7 +353,7 @@ impl LocalStorageFile for CompioStorageFile {
         offset: u64,
         buf: AlignedBuf,
     ) -> io::Result<(usize, AlignedBuf)> {
-        self.write_owned(offset, buf).await
+        self.write_owned(offset, buf, WriteKind::Visible).await
     }
 
     async fn write_at_durable_aligned(
@@ -339,9 +361,7 @@ impl LocalStorageFile for CompioStorageFile {
         offset: u64,
         buf: AlignedBuf,
     ) -> io::Result<(usize, AlignedBuf)> {
-        let (written, buf) = self.write_owned(offset, buf).await?;
-        self.file.sync_data().await?;
-        Ok((written, buf))
+        self.write_owned(offset, buf, WriteKind::Durable).await
     }
 
     async fn size(&self) -> io::Result<u64> {

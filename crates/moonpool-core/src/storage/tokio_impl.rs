@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 
 use tracing::instrument;
 
-use super::native::{self, NativeFs};
+use super::native::{self, NativeFs, WriteKind};
 use super::{AlignedBuf, IoConstraints, OpenOptions, StorageFile, StorageProvider};
 
 /// Real Tokio storage implementation.
@@ -195,116 +195,6 @@ fn read_at_blocking(_file: &std::fs::File, _offset: u64, _buf: &mut [u8]) -> io:
     ))
 }
 
-/// One durable positioned write against the OS: the bytes it reports
-/// written are durable when it returns.
-///
-/// On Linux this is `pwritev2(RWF_DSYNC)`: the write carries its own
-/// data-sync, one syscall where `pwrite` plus `fdatasync` are two, and on a
-/// direct-I/O file whose blocks are already allocated the kernel can turn it
-/// into a single FUA write instead of a write and a cache flush. Like
-/// `O_DSYNC`, it covers this write's range only. If the kernel refuses the
-/// call, the write falls back to the portable pair (see [`choose_durable`]).
-#[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
-fn write_at_durable_blocking(
-    file: &std::fs::File,
-    dsync_refused: &AtomicBool,
-    offset: u64,
-    buf: &[u8],
-) -> io::Result<usize> {
-    use std::os::fd::AsRawFd as _;
-
-    /// Set once the kernel has no `pwritev2` (`ENOSYS`): that is true of
-    /// every file, so every later call of the process goes straight to the
-    /// fallback.
-    static PWRITEV2_MISSING: AtomicBool = AtomicBool::new(false);
-
-    let position = libc::off_t::try_from(offset)
-        .map_err(|_| super::invalid_input(format!("offset {offset} overflows off_t")))?;
-    choose_durable(
-        &PWRITEV2_MISSING,
-        dsync_refused,
-        || {
-            let iov = libc::iovec {
-                iov_base: buf.as_ptr().cast_mut().cast::<libc::c_void>(),
-                iov_len: buf.len(),
-            };
-            // SAFETY: the descriptor is open for the duration of the call,
-            // `iov` describes exactly `buf`, which outlives the call, and the
-            // kernel only reads through it (a write never stores into the
-            // source buffer).
-            let written = unsafe {
-                libc::pwritev2(
-                    file.as_raw_fd(),
-                    &raw const iov,
-                    1,
-                    position,
-                    libc::RWF_DSYNC,
-                )
-            };
-            usize::try_from(written).map_err(|_| io::Error::last_os_error())
-        },
-        || write_then_sync_blocking(file, offset, buf),
-    )
-}
-
-/// Run `dsync` (one write with its own data-sync), or `fallback` (a write,
-/// then a sync) where `dsync` is known to fail.
-///
-/// - `ENOSYS`: the kernel has no `pwritev2`. This is true of every file, so
-///   it sets `process_missing`, and all later calls of the process use
-///   `fallback`.
-/// - `EOPNOTSUPP`: the filesystem of this file refuses `RWF_DSYNC`. Another
-///   filesystem can accept it, so it sets `file_refused` only, and only the
-///   later calls on this file use `fallback`.
-///
-/// Both errors write no bytes, so the fallback writes them all.
-#[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))]
-fn choose_durable(
-    process_missing: &AtomicBool,
-    file_refused: &AtomicBool,
-    dsync: impl FnOnce() -> io::Result<usize>,
-    fallback: impl FnOnce() -> io::Result<usize>,
-) -> io::Result<usize> {
-    use std::sync::atomic::Ordering;
-
-    if process_missing.load(Ordering::Relaxed) || file_refused.load(Ordering::Relaxed) {
-        return fallback();
-    }
-    match dsync() {
-        Ok(written) => Ok(written),
-        Err(error) => match error.raw_os_error() {
-            Some(libc::ENOSYS) => {
-                process_missing.store(true, Ordering::Relaxed);
-                fallback()
-            }
-            Some(libc::EOPNOTSUPP) => {
-                file_refused.store(true, Ordering::Relaxed);
-                fallback()
-            }
-            _ => Err(error),
-        },
-    }
-}
-
-#[cfg(not(all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))))]
-fn write_at_durable_blocking(
-    file: &std::fs::File,
-    _dsync_refused: &AtomicBool,
-    offset: u64,
-    buf: &[u8],
-) -> io::Result<usize> {
-    write_then_sync_blocking(file, offset, buf)
-}
-
-/// The portable durable write: a positioned write, then a data sync, both on
-/// the one blocking task. The sync covers more than the write's range, which
-/// the contract allows.
-fn write_then_sync_blocking(file: &std::fs::File, offset: u64, buf: &[u8]) -> io::Result<usize> {
-    let written = native::write_at(file, offset, buf)?;
-    file.sync_data()?;
-    Ok(written)
-}
-
 /// [`StorageFile::allocate`] on the blocking pool: `fallocate`, else grow.
 fn allocate_blocking(file: &std::fs::File, len: u64) -> io::Result<()> {
     if !native::fallocate(file, len)? && file.metadata()?.len() < len {
@@ -321,15 +211,6 @@ where
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|error| io::Error::other(format!("blocking file I/O task failed: {error}")))?
-}
-
-/// Which positioned write an owned transfer performs.
-#[derive(Debug, Clone, Copy)]
-enum WriteKind {
-    /// [`StorageFile::write_at`]: visible on return.
-    Visible,
-    /// [`StorageFile::write_at_durable`]: durable on return.
-    Durable,
 }
 
 impl TokioStorageFile {
@@ -372,12 +253,7 @@ impl TokioStorageFile {
         let file = Arc::clone(&self.file);
         let dsync_refused = Arc::clone(&self.dsync_refused);
         run_blocking(move || {
-            let written = match kind {
-                WriteKind::Visible => native::write_at(&file, offset, buf.as_slice())?,
-                WriteKind::Durable => {
-                    write_at_durable_blocking(&file, &dsync_refused, offset, buf.as_slice())?
-                }
-            };
+            let written = native::write(&file, &dsync_refused, kind, offset, buf.as_slice())?;
             Ok((written, buf))
         })
         .await
@@ -494,7 +370,7 @@ mod tests {
     use std::io;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::choose_durable;
+    use super::native::choose_durable;
 
     /// One durable write through [`choose_durable`]: `dsync` returns
     /// `dsync_result`, the fallback writes 4 bytes. Returns the result and

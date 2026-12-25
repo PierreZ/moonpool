@@ -8,9 +8,11 @@ storage backends, on a real filesystem:
   off between threads. A durable write is a single `pwritev2(RWF_DSYNC)`.
 - **compio**: `CompioStorageProvider` on one compio runtime, which is one
   thread. File operations are submitted to `io_uring`. A durable write is a
-  write followed by an `fdatasync`. The tables below are older than the rule
-  that a write to a direct file runs on a blocking thread, so that it holds a
-  killed process until it ends. The entries and the hints are buffered here.
+  write followed by an `fdatasync`. The write of a direct file is
+  the call of the Tokio backend, on a blocking thread, so that it holds a
+  killed process until it ends. The `compio direct` rows below are older than
+  that. On 2026-12-25, on another host, it gave 4 % more appends/s with one
+  writer and 20 % more with 16 (4 KiB records, two runs of 4 s).
 
 Both runs use the same journal configuration and the same payloads.
 Neither backend was tuned. Every commit is two durable writes (the entries,
@@ -130,8 +132,8 @@ These were not applied, so the tables stay untuned.
   `CompioStorageFile::write_at_durable_aligned` is a write and then an
   `fdatasync`: two ring round trips. A write with `RWF_DSYNC` in the SQE, or
   a linked write and fsync, would remove two round trips from every commit
-(one per durable write). For a buffered file only: the write
-  of a direct file must stay off the ring.
+(one per durable write). For a buffered file only: the
+  write of a direct file is one call already, and it must stay off the ring.
 - **compio on more than one core.** Run one runtime per core and pin each
   journal to one of them. This is the deployment compio is built for, and
   the concurrent workload does not use it.
