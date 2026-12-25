@@ -413,9 +413,9 @@ async fn writer(
     }
 }
 
-/// The model's side of a write of one sector: the last pending location
-/// that covers it takes it, the earlier ones are overtaken, and the
-/// sector's damage is gone.
+/// The model's side of a write of one sector: the last declaration that
+/// covers it takes it, one that waits for a write or one that adopted the
+/// sector. The earlier ones are overtaken, and the sector's damage is gone.
 fn model_write(disk: &mut Disk, decls: &[Decl], path: &'static str, sector: u64) {
     disk.damaged.remove(&(path, sector));
     let covers =
@@ -423,7 +423,7 @@ fn model_write(disk: &mut Disk, decls: &[Decl], path: &'static str, sector: u64)
     let winner = disk.pending.iter().rev().copied().find(covers);
     let adopted = disk.adopted.iter().rev().copied().find(covers);
     disk.adopted.retain(|at| !covers(at));
-    let new = winner.or(adopted);
+    let new = winner.max(adopted);
     if let Some(old) = disk.keys.get(&(path, sector)).copied()
         && Some(old) != new
     {
@@ -705,4 +705,8 @@ seeds!(
     the_price_agrees_with_the_oracle_seed_21 = 21,
     the_price_agrees_with_the_oracle_seed_22 = 22,
     the_price_agrees_with_the_oracle_seed_23 = 23,
+    // A write where the last declaration of a sector adopted it, and an
+    // earlier one still waits for a write there.
+    the_price_agrees_with_the_oracle_seed_88 = 88,
+    the_price_agrees_with_the_oracle_seed_127 = 127,
 );
