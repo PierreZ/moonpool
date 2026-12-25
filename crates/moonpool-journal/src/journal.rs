@@ -1071,6 +1071,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         recovery.corrupt = keydir.damaged();
         recovery.last_batch = last_batch;
 
+        pair::trim_sealed(&pairs, &headers).await?;
+
         let mut journal = Self {
             provider,
             dir: dir.to_string(),
@@ -2007,8 +2009,6 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     async fn cut_back(&mut self, active: u64) -> std::io::Result<()> {
         let pair = &self.pairs[&active];
         pair::trim(pair, self.data_end, self.hint_end).await?;
-        pair.data.get_ref().sync_all().await?;
-        pair.hint.get_ref().sync_all().await?;
         self.data_grown = self.data_end;
         self.hint_grown = self.hint_end;
         Ok(())

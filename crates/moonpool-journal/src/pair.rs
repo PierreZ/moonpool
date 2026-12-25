@@ -6,6 +6,7 @@
 //! on one header leaves the other. A pair is created whole before any batch
 //! goes into it: both headers durable, then the directory synced.
 
+use std::collections::BTreeMap;
 use std::io;
 
 use moonpool_core::{BlockFile, DirectIo, LocalStorageFile, LocalStorageProvider, OpenOptions};
@@ -172,10 +173,13 @@ pub(crate) async fn create<P: LocalStorageProvider>(
     })
 }
 
-/// Cut a sealed pair's files at the ends its successor's header fences
-/// them at: what lies past them (the zeros the active files were grown
-/// with, a torn batch) is never read again. Not synced: a crash may keep
-/// the old lengths, and the bytes past the fence stay unread.
+/// Cut the files of a pair at its ends (those that its successor's header
+/// fences it at, or its last batch): what lies past them (the zeros the
+/// active files were grown with, a torn batch) is never read again. The cut
+/// is durable when this returns. A crash before that may keep the old
+/// lengths, and the next open cuts the files again: else a file keeps those
+/// bytes for ever, with the space they take and any damage in them, which
+/// nothing reads or repairs.
 pub(crate) async fn trim<F: LocalStorageFile>(
     pair: &Pair<F>,
     data_end: u64,
@@ -184,7 +188,21 @@ pub(crate) async fn trim<F: LocalStorageFile>(
     for (file, end) in [(&pair.data, data_end), (&pair.hint, hint_end)] {
         if file.get_ref().size().await? > end {
             file.get_ref().set_len(end).await?;
+            file.get_ref().sync_all().await?;
         }
+    }
+    Ok(())
+}
+
+/// Cut each sealed pair of `pairs` again where the header of the next one
+/// fences it: a crash before the first cut was synced leaves it too long.
+/// `headers` are those of `pairs`, in order.
+pub(crate) async fn trim_sealed<F: LocalStorageFile>(
+    pairs: &BTreeMap<u64, Pair<F>>,
+    headers: &[FileHeader],
+) -> io::Result<()> {
+    for (sealed, next) in pairs.values().zip(headers.iter().skip(1)) {
+        trim(sealed, next.prev_data_end, next.prev_hint_end).await?;
     }
     Ok(())
 }

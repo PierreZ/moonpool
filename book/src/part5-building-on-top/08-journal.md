@@ -184,7 +184,9 @@ write syncs its own blocks alone (on a copy-on-write file system such as
 btrfs or zfs it gains nothing, and costs the zeros). The zeros past the last batch read as
 nothing at open: no hint record or entry header decodes from them. The step
 doubles from an eighth of `grow_step` up to all of it, stops at `max_file_size` (a batch that crosses it appends),
-and a roll or an open trims the zeros no batch reached. A write of more than
+and a roll or an open trims the zeros no batch reached. The cut is synced, and
+each open repeats it on a sealed pair that is still longer than its fence, so a
+crash before that sync keeps the dropped bytes only until the next open. A write of more than
 a quarter of a step appends instead, as bitcask does: zeros under it would
 cost about as much as the sync they save. Hint records never append: their
 blocks are on the disk before any entry is. On the
