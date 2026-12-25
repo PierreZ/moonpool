@@ -178,9 +178,9 @@ fn write_then_sync(file: &std::fs::File, offset: u64, buf: &[u8]) -> io::Result<
 /// Which positioned write a call performs.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum WriteKind {
-    /// [`StorageFile::write_at`]: visible on return.
+    /// [`write_at`](super::StorageFile::write_at): visible on return.
     Visible,
-    /// [`StorageFile::write_at_durable`]: durable on return.
+    /// [`write_at_durable`](super::StorageFile::write_at_durable): durable on return.
     Durable,
 }
 

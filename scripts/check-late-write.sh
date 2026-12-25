@@ -20,7 +20,7 @@ frozen=
 finish() {
   local code=$?
   trap - EXIT
-  [ -z "$frozen" ] || fsfreeze --unfreeze "$work/outer" || true
+  [ -z "$frozen" ] || fsfreeze --unfreeze "$work/outer" 2>/dev/null || true
   [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null || true
   [ -z "$pid" ] || wait "$pid" 2>/dev/null || true
   for at in "$work/outer/inner" "$work/outer"; do
@@ -62,8 +62,9 @@ for _ in $(seq 100); do
 done
 grep '^writing on IoUring' "$work/log" || fail "the writer is not on io_uring: $(cat "$work/log")"
 
-fsfreeze --freeze "$work/outer"
+# First the mark: a signal can come during the freeze.
 frozen=1
+fsfreeze --freeze "$work/outer"
 sleep 1
 kill -KILL "$pid"
 sleep 1

@@ -16,6 +16,11 @@
 //!   `pwrite` keeps the process, and so its locks, until the write ends. The
 //!   Tokio backend has the same rule, because all its writes are such calls.
 //!   `scripts/check-late-write.sh` judges it on a frozen disk.
+//!
+//! compio waits on the runtime thread for a free thread of the pool, which has
+//! 256 of them by default. So a program with more direct writes in flight than
+//! that on one runtime, on a disk that stalls, also stalls its timers and its
+//! network. It raises `ProactorBuilder::thread_pool_limit`, or writes less at once.
 
 use std::io;
 use std::sync::Arc;
@@ -298,6 +303,14 @@ impl CompioStorageFile {
         }
         Ok((written, buf))
     }
+
+    /// The borrowed write: a copy of `buf` goes to the kernel.
+    async fn write_borrowed(&self, offset: u64, buf: &[u8], kind: WriteKind) -> io::Result<usize> {
+        let mut bounce = self.bounce(buf.len());
+        bounce.as_mut_slice().copy_from_slice(buf);
+        let (written, _) = self.write_owned(offset, bounce, kind).await?;
+        Ok(written)
+    }
 }
 
 impl LocalStorageFile for CompioStorageFile {
@@ -334,10 +347,15 @@ impl LocalStorageFile for CompioStorageFile {
             return Ok(0);
         }
         self.constraints.check(offset, buf)?;
-        let mut bounce = self.bounce(buf.len());
-        bounce.as_mut_slice().copy_from_slice(buf);
-        let (written, _) = self.write_owned(offset, bounce, WriteKind::Visible).await?;
-        Ok(written)
+        self.write_borrowed(offset, buf, WriteKind::Visible).await
+    }
+
+    async fn write_at_durable(&self, offset: u64, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.constraints.check(offset, buf)?;
+        self.write_borrowed(offset, buf, WriteKind::Durable).await
     }
 
     async fn read_at_aligned(

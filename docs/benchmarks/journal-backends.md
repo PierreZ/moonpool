@@ -105,6 +105,8 @@ then the slowest run.
 
 ## What the run says
 
+This is about the run of 2026-12-11, so about the old `compio direct`.
+
 - **One writer: the two backends are within about 15%.** Direct I/O is
   faster than buffered on both, by 10 to 40%. Tokio direct has the lowest
   median (about 300 µs); compio direct has the lowest tails.
@@ -132,8 +134,8 @@ These were not applied, so the tables stay untuned.
   `CompioStorageFile::write_at_durable_aligned` is a write and then an
   `fdatasync`: two ring round trips. A write with `RWF_DSYNC` in the SQE, or
   a linked write and fsync, would remove two round trips from every commit
-(one per durable write). For a buffered file only: the
-  write of a direct file is one call already, and it must stay off the ring.
+  (one per durable write). This is for a buffered file. The durable write of a
+  direct file is already one call, and it must stay off the ring.
 - **compio on more than one core.** Run one runtime per core and pin each
   journal to one of them. This is the deployment compio is built for, and
   the concurrent workload does not use it.
