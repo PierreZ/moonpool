@@ -31,6 +31,7 @@
 //! | Crash damage | `crash_lost_probability` / `crash_latent_fault_probability` | 0% | Power loss damaging an unsynced sector |
 //! | Misdirected write | `misdirect_write_probability` | 0% | Write lands at wrong location |
 //! | Misdirected read | `misdirect_read_probability` | 0% | Read returns wrong data |
+//! | Wrong reads | `wrong_read_probability` | 0% | A sector reads wrong for one to three boots, then right again |
 //! | Phantom write | `phantom_write_probability` | 0% | Write appears to succeed but doesn't persist |
 //! | Sync failure | `sync_failure_probability` | 0% | fsync fails, the dirty pages stay dirty |
 //! | Writeback error | `writeback_error_probability` | 0% | fsyncgate: writeback fails, the pages are marked clean, a retried fsync succeeds |
@@ -152,6 +153,9 @@ pub enum StorageFault {
     /// A failed writeback that marks the dirty pages clean
     /// (`writeback_error_probability`, the fsyncgate family).
     WritebackError,
+    /// Durable bytes that read wrong for some boots, and then right again
+    /// (`wrong_read_probability`).
+    WrongReads,
 }
 
 /// Which open handles of a file see a writeback error on their next sync.
@@ -184,7 +188,7 @@ impl WritebackErrorReporting {
 
 impl StorageFault {
     /// Every storage fault family, in mask order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Corruption,
         Self::ReadEio,
         Self::Misdirect,
@@ -198,6 +202,7 @@ impl StorageFault {
         Self::DroppedMutationDiscard,
         Self::WritebackError,
         Self::WriteEio,
+        Self::WrongReads,
     ];
 
     /// The family's name in `snake_case`, as the `chaos_families` fault
@@ -218,6 +223,7 @@ impl StorageFault {
             Self::DiskFailure => "disk_failure",
             Self::DroppedMutationDiscard => "dropped_mutation_discard",
             Self::WritebackError => "writeback_error",
+            Self::WrongReads => "wrong_reads",
         }
     }
 
@@ -236,6 +242,7 @@ impl StorageFault {
             Self::DroppedMutationDiscard => 1 << 10,
             Self::WritebackError => 1 << 11,
             Self::WriteEio => 1 << 12,
+            Self::WrongReads => 1 << 13,
         }
     }
 }
@@ -269,7 +276,7 @@ impl Default for StorageFaultMask {
 }
 
 impl StorageFaultMask {
-    const ALL: u16 = (1 << 13) - 1;
+    const ALL: u16 = (1 << 14) - 1;
 
     /// Retain every selected storage fault family.
     #[must_use]
@@ -355,6 +362,10 @@ impl StorageFaultMask {
                 StorageFault::WritebackError,
                 config.writeback_error_probability > 0.0,
             ),
+            (
+                StorageFault::WrongReads,
+                config.wrong_read_probability > 0.0,
+            ),
         ];
         on.into_iter()
             .filter(|(_, on)| *on)
@@ -378,6 +389,9 @@ impl StorageFaultMask {
         if !self.contains(StorageFault::Corruption) {
             config.read_corruption_probability = 0.0;
             config.write_corruption_probability = 0.0;
+        }
+        if !self.contains(StorageFault::WrongReads) {
+            config.wrong_read_probability = 0.0;
         }
         if !self.contains(StorageFault::ReadEio) {
             config.read_eio_probability = 0.0;
@@ -606,6 +620,20 @@ pub struct StorageConfiguration {
     /// `TigerBeetle` ref: storage fault injection
     pub misdirect_read_probability: f64,
 
+    /// Probability that a read finds a sector which reads wrong for some boots,
+    /// and then right again (0.0 - 1.0): one draw per read.
+    ///
+    /// # Real-World Scenario
+    /// A bad cable, a weak head or a controller that serves an old block: the
+    /// medium holds the right bytes, but each read of them is wrong, until the
+    /// process restarts one to three times. A write of the sector ends it at
+    /// once. A read again in the same boot gives the same wrong bytes.
+    ///
+    /// It drives a store that found a record damaged and went on without it
+    /// into the boot in which the old record is readable again. The fault
+    /// engine prices it as rot for as long as it lasts.
+    pub wrong_read_probability: f64,
+
     /// Probability of write appearing to succeed but not persisting (0.0 - 1.0).
     ///
     /// # Real-World Scenario
@@ -826,6 +854,7 @@ impl Default for StorageConfiguration {
             write_corruption_probability: 0.0,
             misdirect_write_probability: 0.0,
             misdirect_read_probability: 0.0,
+            wrong_read_probability: 0.0,
             phantom_write_probability: 0.0,
             sync_failure_probability: 0.0,
             writeback_error_probability: 0.0,
@@ -955,6 +984,10 @@ impl StorageConfiguration {
                 Duration::from_micros(sim_random_range(100..500))
                     ..Duration::from_micros(sim_random_range(500..3000)),
             ),
+
+            // 0% to 0.1% per read, drawn last so every field above keeps its
+            // per-seed value.
+            wrong_read_probability: f64::from(sim_random_range(0..100)) / 100_000.0,
         }
     }
 
@@ -976,7 +1009,7 @@ impl StorageConfiguration {
     /// Disable each fault family with ~50% probability using the simulation
     /// stream (see [`swarm_for_seed`](Self::swarm_for_seed)).
     ///
-    /// Draws exactly sixteen `sim_random_bool` values, one per family, so the
+    /// Draws exactly seventeen `sim_random_bool` values, one per family, so the
     /// call sequence is fixed and reproducible per seed. Performance
     /// parameters (IOPS, bandwidth, latencies) stay as sampled — only the fault
     /// families are masked.
@@ -1030,6 +1063,9 @@ impl StorageConfiguration {
         }
         if !sim_random_bool(0.5) {
             self.writeback_error_probability = 0.0;
+        }
+        if !sim_random_bool(0.5) {
+            self.wrong_read_probability = 0.0;
         }
     }
 
@@ -1101,6 +1137,7 @@ impl StorageConfiguration {
         self.write_eio_probability = 0.0;
         self.misdirect_write_probability = 0.0;
         self.misdirect_read_probability = 0.0;
+        self.wrong_read_probability = 0.0;
         self.phantom_write_probability = 0.0;
         self.sync_failure_probability = 0.0;
         self.writeback_error_probability = 0.0;
@@ -1124,6 +1161,7 @@ impl StorageConfiguration {
         self.write_eio_probability = from.write_eio_probability;
         self.misdirect_write_probability = from.misdirect_write_probability;
         self.misdirect_read_probability = from.misdirect_read_probability;
+        self.wrong_read_probability = from.wrong_read_probability;
         self.phantom_write_probability = from.phantom_write_probability;
         self.sync_failure_probability = from.sync_failure_probability;
         self.writeback_error_probability = from.writeback_error_probability;
@@ -1159,6 +1197,7 @@ impl StorageConfiguration {
             write_corruption_probability: 0.0,
             misdirect_write_probability: 0.0,
             misdirect_read_probability: 0.0,
+            wrong_read_probability: 0.0,
             phantom_write_probability: 0.0,
             sync_failure_probability: 0.0,
             writeback_error_probability: 0.0,
@@ -1224,6 +1263,7 @@ mod swarm_tests {
             config.write_eio_probability > 0.0,
             config.dropped_mutation_discard_probability > 0.0,
             config.writeback_error_probability > 0.0,
+            config.wrong_read_probability > 0.0,
         ]
     }
 
@@ -1236,7 +1276,7 @@ mod swarm_tests {
     const REACHABILITY_SEEDS: u64 = 1 << (FAMILY_COUNT + 3);
 
     /// Number of fault families the swarm mask covers.
-    const FAMILY_COUNT: u32 = 16;
+    const FAMILY_COUNT: u32 = 17;
 
     /// Build a swarm config the way the runner does: the stream seeded per iteration.
     fn swarm_for(seed: u64) -> StorageConfiguration {
@@ -1299,6 +1339,7 @@ mod swarm_tests {
         assert_zero(config.crash_lost_probability);
         assert_zero(config.crash_latent_fault_probability);
         assert_zero(config.misdirect_read_probability);
+        assert_zero(config.wrong_read_probability);
         assert_zero(config.misdirect_write_probability);
         assert_zero(config.phantom_write_probability);
         assert_zero(config.sync_failure_probability);
@@ -1371,6 +1412,7 @@ mod swarm_tests {
         faulty.write_eio_probability = 0.5;
         faulty.misdirect_write_probability = 0.5;
         faulty.misdirect_read_probability = 0.5;
+        faulty.wrong_read_probability = 0.5;
         faulty.phantom_write_probability = 0.5;
         faulty.sync_failure_probability = 0.5;
         faulty.writeback_error_probability = 0.5;
@@ -1411,6 +1453,10 @@ mod swarm_tests {
         assert!(
             (quiet.misdirect_read_probability - 0.5).abs() < f64::EPSILON,
             "misdirect_read_probability"
+        );
+        assert!(
+            (quiet.wrong_read_probability - 0.5).abs() < f64::EPSILON,
+            "wrong_read_probability"
         );
         assert!(
             (quiet.phantom_write_probability - 0.5).abs() < f64::EPSILON,

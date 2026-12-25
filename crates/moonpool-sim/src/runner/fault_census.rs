@@ -127,6 +127,7 @@ pub fn families_of(key: &str) -> &'static [&'static str] {
         | "storage_write_fault(corruption+misdirected)" => {
             &["storage: corruption", "storage: misdirect"]
         }
+        "storage_read_fault(wrong_for_boots)" => &["storage: wrong_reads"],
         "storage_write_fault(eio)" => &["storage: write_eio"],
         "storage_write_fault(phantom)" => &["storage: phantom_write"],
         "storage_write_fault(writeback)" => &["storage: writeback_error"],
@@ -237,6 +238,7 @@ mod tests {
             "storage_read_fault(eio)",
             "storage_read_fault(corruption)",
             "storage_read_fault(misdirected)",
+            "storage_read_fault(wrong_for_boots)",
             "storage_write_fault(eio)",
             "storage_write_fault(phantom)",
             "storage_write_fault(writeback)",

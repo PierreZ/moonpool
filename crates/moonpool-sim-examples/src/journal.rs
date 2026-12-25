@@ -634,13 +634,15 @@ impl Disk {
         let all = StorageFaultMask::all().without(StorageFault::DiskFailure);
         match self {
             Self::Faulty => all,
-            // Rot, misdirected and phantom writes damage durable bytes, and
+            // Rot, misdirected and phantom writes damage durable bytes, bytes
+            // that read wrong for some boots count as damaged meanwhile, and
             // so does a read that fails with EIO: it is a latent sector
             // error, which stays until the sector is written again, and the
             // journal counts its blocks as damaged. A write that fails with
             // EIO changes no durable byte, so the honest disk keeps it.
             Self::Honest | Self::Keyed => all
                 .without(StorageFault::Corruption)
+                .without(StorageFault::WrongReads)
                 .without(StorageFault::ReadEio)
                 .without(StorageFault::Misdirect)
                 .without(StorageFault::PhantomWrite),

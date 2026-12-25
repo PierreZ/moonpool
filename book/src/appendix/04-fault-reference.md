@@ -58,6 +58,7 @@ Enabled by `Chaos::Storage(mode)`, limited by `storage_fault_mask`. Fault coordi
 | `DiskFailure` | The disk fails for good. Every later operation stays pending forever. | `disk_failure_probability` | `storage_disk_failure` event |
 | `DroppedMutationDiscard` | A write, sync or `set_len` whose future was dropped is discarded instead of landing. Without it, every dropped mutation lands at its scheduled time. | `dropped_mutation_discard_probability` | |
 | `WritebackError` | After a write, the background writeback fails (fsyncgate). The dirty sectors become clean but not durable, so a retried sync succeeds and a crash can still lose them. `writeback_error_reporting` picks which handles see the error. | `writeback_error_probability`, `writeback_error_revert_probability`, `writeback_error_reporting` | `WritebackError`, `storage_write_fault` with `write_kind = "writeback"` |
+| `WrongReads` | A read finds a sector that reads wrong for one to three boots of the process, and then right again. The bytes on the disk do not change. Each read of a boot gives the same wrong bytes. A write of the sector ends it. | `wrong_read_probability` | `WrongRead` |
 
 The barrier-violation family (`barrier_violation_probability`) is separate from the mask. When it is 0, a sector a sync reported durable that changes across a crash fails the run with `StorageFaultKind::LostSyncedWrite`. This is the **lost-synced-write oracle**. When it is above 0, the lie is permitted and recorded.
 
@@ -73,7 +74,7 @@ A crash (any `RebootKind::Crash`, `CrashAndWipe`, `crash_self`, or a disk crash 
 | `KeptNew` | The write survived. A write that put the bytes the sector already held always resolves here, with its `record!` keys. |
 | `Lost` | The sector holds the fill pattern (`garbage_fill_probability` chooses garbage over zeros). |
 | `LatentFault` | The sector reads back with one flipped bit until rewritten. The bit is at a fixed position in the sector: a read that covers it sees the same damage whatever its range, and damage to the rest of the sector does not move it. Only a write ends it: when a shrink cuts the bad byte off and a crash brings the old length back, the byte reads wrong again. |
-| `Shorn` | Part of the sector is old, part new. |
+| `Shorn` | Part of the sector is old, part new. When the cut leaves all the bytes that the write changed on one side, the sector holds one version whole, and the report says `KeptOld` or `KeptNew`. |
 
 `clean_crash_probability` makes some crashes lose nothing. `correlated_rollback_probability` and `correlated_rollback_max_run` roll back a run of adjacent sectors together. `length_survives_crash_probability` decides whether an unsynced `set_len` survives. `FileCrashReport` lists the outcome per sector (`clean_kept` lists the sectors a clean crash kept); `SimWorld::take_storage_crash_reports()` drains them.
 
@@ -88,13 +89,14 @@ A crash (any `RebootKind::Crash`, `CrashAndWipe`, `crash_self`, or a disk crash 
 | `corrupt_process_file_bytes(ip, path, bytes)` | `SimWorld` | Owner-scoped byte range corruption. |
 | `fail_process_file_with_eio(ip, path, sectors, EioTarget)`, `clear_process_file_eio` | `SimWorld` | Owner-scoped EIO. |
 | `process_file_durable_bytes(ip, path)` | `SimWorld` | The durable image of a file. |
-| `durable_bytes(ip, path)`, `corrupt_bytes(..)`, `fail_file_with_eio(..)`, `clear_file_eio(..)` | `FaultContext` | The same from a custom injector. |
+| `durable_bytes(ip, path)`, `corrupt_bytes(..)`, `corrupt_reads(..)`, `fail_file_with_eio(..)`, `clear_file_eio(..)` | `FaultContext` | The same from a custom injector. |
 | `simulate_crash_for_process(ip, close_files)` | `SimWorld` | Run crash resolution on a process's files. |
 | `wipe_storage_for_process(ip)` | `SimWorld` | Delete every file the process owns. |
 | `fail_disk_for_process(ip)` | `SimWorld` | Permanent disk failure. `is_disk_failed(ip)` queries. |
 | `set_disk_capacity(ip, Option<DiskCapacity>)`, `disk_capacity(ip)`, `disk_space(ip)` | `SimWorld`, `FaultContext` | A disk size limit: growth past it fails with `ENOSPC` (`StorageFaultKind::DiskFull`, a `storage_write_fault` with `write_kind = "full"`). Recovery mode lifts it. |
 | `set_storage_immune(ips)` | `SimWorld` | Machines no storage fault may touch. The runner installs the machines of every group whose `.only(..)` leaves out `Kind::Damage`. |
 | `corrupt_process_file_bytes_gated(ip, path, bytes)` | `SimWorld` | Owner-scoped byte range corruption, asked of the fault engine first. Returns whether the bytes changed. |
+| `corrupt_process_file_reads_gated(ip, path, bytes, boots)` | `SimWorld` | Make a durable byte range read wrong until the process restarted `boots` times, asked of the fault engine first. Returns whether the fault landed. |
 | `install_shard_book(&[IpAddr])` | `SimWorld` | A shard book and fault engine for a hand-driven world. |
 | `set_fault_focus(focus)`, `clear_fault_focus()` | `SimWorld` | Weight the random families by byte range. |
 | `take_storage_fault_records()` | `SimWorld` | Drain `StorageFaultRecord { path, kind, .. }` entries. |

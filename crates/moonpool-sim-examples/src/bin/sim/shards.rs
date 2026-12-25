@@ -19,12 +19,13 @@ use moonpool_sim::{
 use moonpool_sim_examples::shards::{CHAOS, GAP, NODES, ShardNode, ShardStrike, ShardWorkload};
 
 /// What the run must reach.
-const MUST_REACH: [&str; 21] = [
+const MUST_REACH: [&str; 23] = [
     "shards: a node found a damaged record",
     "shards: a member lost its copy and writes it again",
     "shards: a new copy is damaged before it joins",
     "shards: a node refuses a copy that it cannot repair",
     "shards: a node reads around a damaged slot",
+    "shards: a slot reads with an old version",
     "shards: a node found a damaged label",
     "shards: a node lives on after a disk error",
     "shards: a record at the limit of its rule",
@@ -41,6 +42,7 @@ const MUST_REACH: [&str; 21] = [
     "fault engine: a paid crash leaves out a shard that asks more",
     "fault engine: a guard pays for damage on its machine",
     "disk: a change after a decided kill never reaches the disk",
+    "disk: bytes that read wrong for some boots read right again",
 ];
 
 /// The simulation over `seeds` seeds.

@@ -34,6 +34,7 @@ export const NOTES = {
   DiskFailure: ["A disk that dies: no operation returns.", "A wait on I/O with no timeout. A replica that keeps a role it cannot do."],
   DroppedMutationDiscard: ["A write, a sync or a change of length that the code stopped waiting for, and that never reaches the device.", "Code that cancels an operation and then counts on it. Without this family the operation lands, which finds the opposite bug: code that takes a cancelled write as not written."],
   WritebackError: ["fsyncgate: a writeback fails, the kernel marks the pages clean and reports the error one time, and a new sync succeeds.", "A sync that is tried again after an error, with its success taken as proof that the data is durable."],
+  WrongReads: ["A sector that reads wrong for some boots, and then right again: a bad cable, a weak head.", "A store that went on without a damaged record, and takes the old one back when it reads well."],
   // RebootKind
   Graceful: ["A deploy or a planned restart.", "A shutdown path that loses the work in flight."],
   Crash: ["A power cut: the memory is gone, and the disk goes through the crash model.", "State that is only in memory. A reply that is sent before the sync."],

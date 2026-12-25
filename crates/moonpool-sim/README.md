@@ -102,7 +102,7 @@ seed, so sharp single-fault configurations happen often.
 | Surface | Faults |
 |---------|--------|
 | `Chaos::Network` | Partitions, clogs, bit flips, random closes, connect failures, clock drift, buggified delays, slow IP pairs, black holes |
-| `Chaos::Storage` | Corruption, `EIO`, misdirected and phantom writes, sync failures, short transfers, crash damage, disk stalls, disk failure |
+| `Chaos::Storage` | Corruption, `EIO`, misdirected and phantom writes, sync failures, short transfers, crash damage, disk stalls, disk failure, reads that are wrong for some boots |
 | `Chaos::Attrition` | Graceful reboots, crashes and wipes, one process or one failure domain at a time |
 | `Chaos::Outage` | A whole group loses power at once |
 | `Chaos::Cpu` | The CPU gate: each poll of a process costs time on its one core |

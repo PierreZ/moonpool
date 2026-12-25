@@ -109,8 +109,15 @@ impl StorageEngine {
         }
         if read_faulted {
             assert_reachable!("disk fault: read planted latent corruption");
-            self.record(&path, StorageFaultKind::ReadCorruption, Some(sectors));
+            self.record(
+                &path,
+                StorageFaultKind::ReadCorruption,
+                Some(sectors.clone()),
+            );
         }
+
+        let wrong_for_boots =
+            self.serve_wrong_for_boots((pending.file_id, owner_ip, &path), &config, sectors);
 
         let read_offset = self.misdirect_read(
             (pending.file_id, owner_ip, &path),
@@ -123,6 +130,13 @@ impl StorageEngine {
 
         let data = self.read_image(pending, read_offset, len)?;
 
+        if wrong_for_boots {
+            actions.fault(SimFaultEvent::StorageReadFault {
+                ip: owner_ip.to_string(),
+                file_id: pending.file_id.0,
+                read_kind: "wrong_for_boots".to_owned(),
+            });
+        }
         let read_kind = match (read_faulted, misdirected) {
             (true, true) => Some("corruption+misdirected"),
             (true, false) => Some("corruption"),
@@ -163,10 +177,18 @@ impl StorageEngine {
                 kind: error.kind(),
                 message: error.to_string(),
             })?;
+        let bytes = served..served + len as u64;
+        if served == pending.offset && file.image.damage_overlaps(bytes.clone()) {
+            let owner_ip = file.owner_ip;
+            self.state
+                .note_wrong_reads(owner_ip, pending.file_id, &bytes);
+        }
+        let Some(file) = self.state.files.get(&pending.file_id) else {
+            return Ok(data);
+        };
         // Only a file with such bytes changes: the engine reads a disk again
         // when a file of it changed.
         if served == pending.offset && file.image.has_misread() {
-            let bytes = served..served + len as u64;
             let keyed = file.image.keys().overlapping(bytes.clone());
             let held: Vec<_> = keyed
                 .filter(|(_, key)| self.state.may_hold_lost(file.owner_ip, *key))
@@ -176,6 +198,42 @@ impl StorageEngine {
             }
         }
         Ok(data)
+    }
+
+    /// Let the disk serve one of `sectors` wrong from now on, for one to three
+    /// boots, and then right again (one draw, and two more when it strikes).
+    /// Whether this read shows it. The engine judges it as rot.
+    fn serve_wrong_for_boots(
+        &mut self,
+        (file_id, owner_ip, path): (FileId, IpAddr, &str),
+        config: &StorageConfiguration,
+        sectors: Range<u64>,
+    ) -> bool {
+        if config.wrong_read_probability <= 0.0
+            || sim_random::<f64>() >= config.wrong_read_probability
+        {
+            return false;
+        }
+        let sector = sim_random_range(sectors);
+        let boots = sim_random_range(1..4);
+        let size = SECTOR_SIZE as u64;
+        let durable_end = self
+            .state
+            .files
+            .get(&file_id)
+            .map_or(0, |file| file.image.durable_size());
+        let bytes = sector * size..((sector + 1) * size).min(durable_end);
+        let served = !bytes.is_empty()
+            && self.state.weight_range(owner_ip, path, sector..sector + 1) > 0.0
+            && self.shard_damage_allowed(owner_ip, path, bytes.clone())
+            && self.corrupt_reads(owner_ip, path, bytes, boots).is_ok();
+        if served {
+            assert_reachable!("disk fault: a sector reads wrong for some boots");
+            self.record(path, StorageFaultKind::WrongRead, Some(sector..sector + 1));
+        }
+        // Under an unsynced write the read is still right: the cache serves it.
+        let cached = (self.state.files.get(&file_id)).is_some_and(|f| f.image.is_dirty(sector));
+        served && !cached
     }
 
     /// The offset a `len`-byte read at `offset` is served from: `offset`,
@@ -828,6 +886,9 @@ impl StorageEngine {
         actions: &mut StorageActions,
     ) -> StorageError {
         assert_reachable!("disk fault: read failed with EIO");
+        let size = SECTOR_SIZE as u64;
+        let bytes = sectors.start * size..sectors.end * size;
+        self.state.note_wrong_reads(owner_ip, file_id, &bytes);
         self.record(path, StorageFaultKind::EioRead, Some(sectors));
         let event = SimFaultEvent::StorageReadFault {
             ip: owner_ip.to_string(),
