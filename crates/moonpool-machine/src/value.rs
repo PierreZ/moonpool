@@ -1,10 +1,10 @@
-//! Quint values, and what a user writes to make them: [`Value`], [`Label`]
+//! The values of a model, and what a user writes to make them: [`Value`], [`Label`]
 //! and [`View`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-/// A Quint value.
+/// A value of a model. The kinds are the ones of [Quint](https://quint-lang.org).
 ///
 /// Most values come from a Rust value with [`Value::from`]: integers,
 /// booleans, strings, a `BTreeSet`, a `BTreeMap`, a `Vec` (a Quint list).
@@ -293,7 +293,7 @@ impl View {
 /// its arguments by name.
 ///
 /// ```rust
-/// use moonpool_quint::label;
+/// use moonpool_machine::label;
 ///
 /// let acceptor = "a1";
 /// let step = label!("Promise", a = acceptor, b = 3);
@@ -310,7 +310,7 @@ macro_rules! label {
 /// value that the code has.
 ///
 /// ```rust
-/// use moonpool_quint::{Value, view};
+/// use moonpool_machine::{Value, view};
 ///
 /// let me = "a1";
 /// let shown = view! {
@@ -330,7 +330,7 @@ macro_rules! view {
 /// Write a Quint record as a [`Value`].
 ///
 /// ```rust
-/// use moonpool_quint::record;
+/// use moonpool_machine::record;
 ///
 /// let vote = record! { bal: 3, value: "x" };
 /// assert_eq!(vote.to_string(), r#"{ bal: 3, value: "x" }"#);

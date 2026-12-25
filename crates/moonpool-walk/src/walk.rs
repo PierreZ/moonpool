@@ -126,6 +126,11 @@ pub struct Walk<M: Model> {
     branching: u64,
     edges: Option<fn() -> usize>,
     make: Option<Factory<M>>,
+    /// The moves in place of [`Model::actions`], with the weights in the three
+    /// phases.
+    moves: Option<Vec<(M::Action, [u32; 3])>>,
+    /// The model starts with a script that must run as it was found.
+    scripted: bool,
     model: PhantomData<fn() -> M>,
 }
 
@@ -171,6 +176,8 @@ impl<M: Model> Walk<M> {
             branching: 2,
             edges: None,
             make: None,
+            moves: None,
+            scripted: false,
             model: PhantomData,
         }
     }
@@ -282,6 +289,41 @@ impl<M: Model> Walk<M> {
     pub fn model(mut self, make: impl Fn(&mut Cx<'_, M>) -> M + 'static) -> Self {
         self.make = Some(Box::new(make));
         self
+    }
+
+    /// Take the moves of the model from here, not from [`Model::actions`]: for
+    /// a model whose moves are data. Each has its weight in the chaos, quiet
+    /// and settle phases.
+    pub(crate) fn moves(mut self, moves: Vec<(M::Action, [u32; 3])>) -> Self {
+        self.moves = Some(moves);
+        self
+    }
+
+    /// The model starts with a script: buggify is off until it ended.
+    pub(crate) fn scripted(mut self, scripted: bool) -> Self {
+        self.scripted = scripted;
+        self
+    }
+
+    /// The moves of the model.
+    fn actions(&self) -> Vec<M::Action> {
+        match &self.moves {
+            Some(moves) => moves.iter().map(|(action, _)| *action).collect(),
+            None => M::actions().to_vec(),
+        }
+    }
+
+    /// The weight of `action` in `phase`.
+    fn weight(&self, action: M::Action, phase: Phase) -> u32 {
+        let Some(moves) = &self.moves else {
+            return M::weight(action, phase);
+        };
+        let weights = moves.iter().find(|(known, _)| *known == action);
+        weights.map_or(0, |(_, [chaos, quiet, settle])| match phase {
+            Phase::Chaos => *chaos,
+            Phase::Quiet => *quiet,
+            Phase::Settle => *settle,
+        })
     }
 
     /// How many of the last entries of the log a [`SeedFailure`] keeps (40
@@ -452,7 +494,7 @@ impl<M: Model> Walk<M> {
         let installed = Installed::new(self, plan.explore > 0);
         let mut judge = Judge::new();
         let mut report = Report {
-            actions: M::actions().iter().map(|a| format!("{a:?}")).collect(),
+            actions: self.actions().iter().map(|a| format!("{a:?}")).collect(),
             ..Report::default()
         };
         if let Some(timeline) = &plan.timeline {
@@ -700,7 +742,12 @@ impl<M: Model> Walk<M> {
         timeline: &Timeline,
     ) -> Result<Run<M>, Box<SeedFailure>> {
         let seed = timeline.seed;
-        installed.start_seed(seed);
+        // A script was found with no buggify site on.
+        if self.scripted {
+            installed.silence();
+        } else {
+            installed.start_seed(seed);
+        }
         let swarm = Swarm::draw(self, seed);
         let mut scout = Scout::new(installed, self.edges, timeline);
         let mut slot: Option<Harness<M>> = None;
@@ -709,6 +756,15 @@ impl<M: Model> Walk<M> {
                 Some(make) => Harness::build(seed, self.mailbox, make),
                 None => Harness::with_mailbox(seed, self.mailbox),
             });
+            if self.scripted {
+                installed.start_seed(seed);
+            }
+            if self.moves.is_some() {
+                harness.core.actions = self.actions();
+                harness.core.stats.actions = vec![0; harness.core.actions.len()];
+            }
+            harness.core.crash_inside = swarm.crash && self.crash_weight > 0;
+            harness.core.max_down = self.max_down;
             harness.model.check();
             judge.step()?;
             self.chaos(harness, plan, &swarm, judge, &mut scout)?;
@@ -752,7 +808,7 @@ impl<M: Model> Walk<M> {
             ),
             None => failure_of::<M>(plan, timeline, 0, message, &[]),
         };
-        failure.swarm = swarm.describe::<M>();
+        failure.swarm = swarm.describe(self);
         if let Some(harness) = harness {
             // The model is in the state the panic left it in: its own
             // description may panic too.
@@ -784,9 +840,9 @@ impl<M: Model> Walk<M> {
             if faults { self.crash_weight } else { 0 },
             if faults { self.restart_weight } else { 0 },
         ];
-        weights.extend(M::actions().iter().enumerate().map(|(index, action)| {
+        weights.extend(self.actions().iter().enumerate().map(|(index, action)| {
             let off = swarm.is_some_and(|swarm| swarm.actions.get(index) == Some(&false));
-            if off { 0 } else { M::weight(*action, phase) }
+            if off { 0 } else { self.weight(*action, phase) }
         }));
         weights
     }
@@ -800,7 +856,7 @@ impl<M: Model> Walk<M> {
         judge: &mut Judge,
         scout: &mut Scout,
     ) -> Result<(), String> {
-        let actions = M::actions();
+        let actions = self.actions();
         let weights = self.weights(Phase::Chaos, Some(swarm));
         for step in 0..plan.chaos_steps {
             match harness.core.rng.weighted(&weights) {
@@ -826,7 +882,7 @@ impl<M: Model> Walk<M> {
 
     /// The quiet phase, the settle rounds and the end of one run.
     fn tail(&self, harness: &mut Harness<M>, judge: &mut Judge) -> Result<(), String> {
-        let actions = M::actions();
+        let actions = self.actions();
         harness.calm_unchecked();
         Self::close(harness, judge)?;
         let weights = self.weights(Phase::Quiet, None);
@@ -859,9 +915,9 @@ impl<M: Model> Walk<M> {
             }
             round += 1;
             harness.revive();
-            for action in actions {
-                if M::weight(*action, Phase::Settle) > 0 {
-                    harness.act_unchecked(*action);
+            for &action in &actions {
+                if self.weight(action, Phase::Settle) > 0 {
+                    harness.act_unchecked(action);
                 }
             }
             let mut delivered = 0;
@@ -1134,7 +1190,7 @@ impl Scout {
     }
 }
 
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(text) = payload.downcast_ref::<&str>() {
         (*text).to_owned()
     } else if let Some(text) = payload.downcast_ref::<String>() {
@@ -1154,7 +1210,8 @@ struct Swarm {
 
 impl Swarm {
     fn draw<M: Model>(walk: &Walk<M>, seed: u64) -> Self {
-        let count = M::actions().len();
+        let known = walk.actions();
+        let count = known.len();
         if !walk.swarm {
             return Self {
                 drop: true,
@@ -1169,10 +1226,10 @@ impl Swarm {
         let crash = rng.chance(1, 2);
         let mut actions: Vec<bool> = (0..count).map(|_| rng.chance(1, 2)).collect();
         // Keep one action that the chaos phase can draw.
-        let drawable: Vec<usize> = M::actions()
+        let drawable: Vec<usize> = known
             .iter()
             .enumerate()
-            .filter(|(_, action)| M::weight(**action, Phase::Chaos) > 0)
+            .filter(|(_, action)| walk.weight(**action, Phase::Chaos) > 0)
             .map(|(index, _)| index)
             .collect();
         if !drawable.iter().any(|index| actions[*index])
@@ -1189,7 +1246,7 @@ impl Swarm {
     }
 
     /// What is off, or nothing when everything is on.
-    fn describe<M: Model>(&self) -> String {
+    fn describe<M: Model>(&self, walk: &Walk<M>) -> String {
         let mut off = Vec::new();
         for (on, name) in [
             (self.drop, "drops"),
@@ -1200,7 +1257,7 @@ impl Swarm {
                 off.push(name.to_owned());
             }
         }
-        for (action, on) in M::actions().iter().zip(&self.actions) {
+        for (action, on) in walk.actions().iter().zip(&self.actions) {
             if !on {
                 off.push(format!("{action:?}"));
             }
@@ -1261,6 +1318,13 @@ impl Installed {
             table,
             buggify,
             hooks,
+        }
+    }
+
+    /// Turn every buggify site off, until the next [`start_seed`](Self::start_seed).
+    fn silence(&self) {
+        if self.buggify.is_some() {
+            moonpool_buggify::buggify_reset();
         }
     }
 

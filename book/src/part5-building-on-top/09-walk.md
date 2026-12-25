@@ -32,6 +32,11 @@ times, or never. A protocol core must be safe under that network.
 
 ## A Model
 
+For a set of roles with disks, start with
+[Write a Role as a State Machine](./10-machines.md): there the walk owns the
+network, the disks and the crashes. This chapter has the engine under it, and
+the lower level, where your type owns its whole world.
+
 You write one type that implements `Model`. It owns the state machines, their
 disks and the oracles. Here a sender retries until the receiver acknowledges,
 and the receiver must apply each request once.

@@ -2,7 +2,7 @@
 
 <!-- toc -->
 
-The workspace has 17 members at version 0.9.0. Application code depends on `moonpool` (the facade) or directly on the crate it needs.
+The workspace has 18 members at version 0.9.0. Application code depends on `moonpool` (the facade) or directly on the crate it needs.
 
 ## Dependency Graph
 
@@ -21,8 +21,9 @@ moonpool (facade)
       `- moonpool-rpc-derive (feature rpc-derive)
 
 moonpool-journal   -> moonpool-core, moonpool-buggify   (not in the facade)
-moonpool-walk      -> moonpool-assertions, moonpool-buggify   (not in the facade)
-moonpool-quint     -> no moonpool crate   (unpublished; tests only)
+moonpool-machine   -> no moonpool crate   (zero dependencies; not in the facade)
+moonpool-walk      -> moonpool-machine, moonpool-assertions, moonpool-buggify   (not in the facade)
+moonpool-quint     -> moonpool-machine   (unpublished; tests only)
 moonpool-rpc-sim   -> moonpool-rpc, moonpool-sim, moonpool-core (unpublished campaigns)
 moonpool-sim-examples -> moonpool-sim, moonpool-prometheus, moonpool-journal
 moonpool-wasm-demo -> moonpool-sim (no default features)
@@ -46,8 +47,9 @@ Production builds keep the simulation out: `moonpool = { default-features = fals
 | `moonpool-rpc-derive` | Proc macro behind `moonpool-rpc/derive`. | `service` attribute | none |
 | `moonpool-prometheus` | Prometheus registry adapter: one `PrometheusSource` per node, scraped into the report. | `PrometheusSource`, `SimCounter`, `SimCounterVec`, `SimGauge`, `SimGaugeVec`, `SimHistogram`, `SimHistogramVec`, `SimTimer` | none |
 | `moonpool-journal` | CLSTORE write-ahead journal over `StorageProvider`, laid out like bitcask (data and hint file pairs, a keydir). Positions in any order, a batch whole or absent, crash told apart from corruption, identified damage, two durable writes (`pwritev2(RWF_DSYNC)`) per commit, three `hint!` moments. | `Journal`, `Batch`, `JournalConfig`, `JournalId`, `Id`, `ID_SIZE`, `State`, `Recovery`, `Layout`, `Entry`, `CommitError`, `OpenError`, `ReadError`, `Durable`, `BLOCK`, `RECORD_SIZE`, `META_MAX`, `MAX_BATCH_RECORDS` | `compio-providers` (tests and an example only) |
-| `moonpool-walk` | Seeded random walk over sans-I/O state machines: no executor, no network, no clock. wasm-able. See [A Random Walk over Pure State Machines](../part5-building-on-top/09-walk.md). | `Model`, `Cx`, `Walk`, `Harness`, `Run`, `Logged`, `Entry`, `Stats`, `Phase`, `Report`, `WalkError`, `SeedFailure`, `Site`, `Rng`, `Mailbox`, re-exports of `sometimes!`, `reachable!`, `buggify!`, `buggify_with_prob!` | none |
-| `moonpool-quint` | A Quint model that follows a test step by step in the same process. Unpublished, because the evaluator of Quint is not on crates.io. Runs the program `quint` to compile the model. See [A Quint Model Beside the Code](../part3-building/37-quint-follower.md). | `Follower`, `Label`, `View`, `Place`, `Value`, `Refusal`, `LoadError`, `ItfTrace`, `ItfState`, `label!`, `view!`, `record!` | none |
+| `moonpool-machine` | The shape of a role with no I/O, for production and for tests. Pure std, zero dependencies, wasm-able. See [Write a Role as a State Machine](../part5-building-on-top/10-machines.md). | `Machine`, `Step`, `Durable`, `WriteOf`, `Driver`, `Host`, `Stopped`, `Networked`, `NodeId`, `Modeled`, `Done`, `Follow`, `State`, `Label`, `View`, `Place`, `Value`, `label!`, `view!`, `record!` | none |
+| `moonpool-walk` | Seeded random walk over sans-I/O state machines: no executor, no network, no clock. wasm-able. See [A Random Walk over Pure State Machines](../part5-building-on-top/09-walk.md). | `System`, `World`, `Stage`, `Weight`, `Nodes`, `SimDisk`, `CrashPoint`, `Happened`, `Envelope`, `Model`, `Cx`, `Walk`, `Harness`, `Run`, `Logged`, `Entry`, `Stats`, `Phase`, `Report`, `WalkError`, `SeedFailure`, `Site`, `Rng`, `Mailbox`, re-exports of `sometimes!`, `reachable!`, `buggify!`, `buggify_with_prob!` | none |
+| `moonpool-quint` | A Quint model that follows a test step by step in the same process. Unpublished, because the evaluator of Quint is not on crates.io. Runs the program `quint` to compile the model. See [A Quint Model Beside the Code](../part3-building/37-quint-follower.md). | `Follower`, `Refusal`, `LoadError`, `ItfTrace`, `ItfState`, and the labels and views of `moonpool-machine` | none |
 
 ## Binary and Harness Crates
 
@@ -66,6 +68,7 @@ The `moonpool` facade also carries the example `retrying_worker`. `moonpool-rpc`
 | You want | Depend on |
 |----------|-----------|
 | Write a service that runs in production and in simulation | `moonpool` with `default-features = false, features = ["tokio"]` in the library, `moonpool` (defaults) in dev-dependencies |
+| Write a protocol core that a walk and a model can judge | `moonpool-machine` |
 | Test a sans-I/O protocol core with no simulator | `moonpool-walk` (dev-dependency) |
 | Judge each step of a protocol core with a Quint model | `moonpool-quint` (dev-dependency, by git) |
 | Write a library with no simulation dependency, but with probes | `moonpool-core` (no default features), `moonpool-assertions`, `moonpool-buggify` |

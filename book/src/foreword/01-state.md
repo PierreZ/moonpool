@@ -6,7 +6,7 @@ Moonpool is under active development. It is used to find real bugs in distribute
 
 ## The crates
 
-The workspace holds seventeen crates. Twelve are published to crates.io. Five are tools and examples that stay in the repository. The [Crate Map](../appendix/02-crate-map.md) has the dependency graph.
+The workspace holds eighteen crates. Thirteen are published to crates.io. Five are tools and examples that stay in the repository. The [Crate Map](../appendix/02-crate-map.md) has the dependency graph.
 
 | Crate | What it is | Status |
 |---|---|---|
@@ -20,7 +20,8 @@ The workspace holds seventeen crates. Twelve are published to crates.io. Five ar
 | `moonpool-rpc-derive` | The `#[moonpool_rpc::service]` attribute. | New |
 | `moonpool-prometheus` | `PrometheusSource`: the metrics your code already keeps, reported per node and across seeds. | Stable |
 | `moonpool-journal` | A CLSTORE journal: positions in any order, crash told apart from corruption, damage identified for repair from peers. | New. Rewritten this cycle. |
-| `moonpool-walk` | A seeded random walk over sans-I/O state machines: deliver, drop, duplicate, reorder, crash and restart with no executor, no network and no clock. Depends on `moonpool-assertions` and `moonpool-buggify` only. | New |
+| `moonpool-machine` | The shape of a role with no I/O: `boot` from the disk, one `step` for each input, writes before messages, and a label and a view for a model. One driver loop for production and for the walk. No dependency. | New |
+| `moonpool-walk` | A seeded random walk over sans-I/O state machines: deliver, drop, duplicate, reorder, crash and restart with no executor, no network and no clock. `System` runs roles of `moonpool-machine` with a disk for each and crashes inside a step. | New |
 | `moonpool-quint` | A Quint model that follows a test in the same process: each step of the code must be a step of the model, with the same state after it. Not published. | New |
 | `moonpool-rpc-sim` | The simulation harness, oracles and six CI campaigns for `moonpool-rpc`. Not published. | New |
 | `moonpool-sim-examples` | Runnable simulations found by `xtask`: maze, dungeon, axum (hyper is not deterministic: example only), journal, topology, metrics. Not published. | Stable |

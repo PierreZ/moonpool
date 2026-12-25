@@ -7,6 +7,7 @@ use std::path::Path;
 use crate::compile::{LoadError, compile};
 use crate::engine::{Engine, Outcome, Raw, entry, raw, read};
 use crate::{Label, Place, Value, View};
+use moonpool_machine::{Follow, State};
 
 /// A Quint model that takes, step by step, the steps that the code took.
 ///
@@ -348,6 +349,35 @@ impl Follower {
             .filter(|name| !self.compared.contains(*name))
             .map(String::as_str)
             .collect()
+    }
+}
+
+/// What `moonpool-walk` calls.
+impl Follow for Follower {
+    fn start(&mut self, label: &Label) -> Result<(), String> {
+        Self::start(self, label).map_err(|refusal| refusal.to_string())
+    }
+
+    fn follow(&mut self, label: &Label) -> Result<(), String> {
+        Self::follow(self, label).map_err(|refusal| refusal.to_string())
+    }
+
+    fn compare(&mut self, view: &View) -> Result<(), String> {
+        Self::compare(self, view).map_err(|refusal| refusal.to_string())
+    }
+
+    fn holds(&mut self, name: &str) -> Result<bool, String> {
+        Self::holds(self, name).map_err(|refusal| refusal.to_string())
+    }
+
+    fn state(&self) -> State {
+        Self::state(self)
+    }
+
+    fn restore(&mut self, state: &State) -> Result<(), String> {
+        self.engine.set(state)?;
+        self.started = true;
+        Ok(())
     }
 }
 

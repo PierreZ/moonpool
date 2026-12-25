@@ -130,4 +130,11 @@ module Paxos {
 
   /// Reachability: a proposer took the value of a lower ballot.
   val adopted = proposals.exists(p => proposals.exists(q => p.bal > q.bal and p.value == q.value))
+  /// Reachability: two acceptors hold votes for two values, and none is chosen.
+  /// The next proposer must take the value of the higher ballot.
+  val split = chosen == Set() and acceptors.exists(a => acceptors.exists(c =>
+    vbal.get(a) > 0 and vbal.get(c) > vbal.get(a) and vval.get(a) != vval.get(c)))
+  val neverSplit = not(split)
+  /// No run reaches it: the control of the tests that must reach a state.
+  val disagreement = not(agreement)
 }

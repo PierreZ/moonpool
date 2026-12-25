@@ -56,9 +56,8 @@ mod engine;
 mod follower;
 mod itf;
 mod types;
-mod value;
 
 pub use compile::LoadError;
 pub use follower::{Follower, Refusal};
 pub use itf::{ItfState, ItfTrace};
-pub use value::{Label, Place, Value, View};
+pub use moonpool_machine::{Label, Place, Value, View, label, record, view};

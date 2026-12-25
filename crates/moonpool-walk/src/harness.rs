@@ -240,7 +240,7 @@ impl<M: Model> Harness<M> {
     }
 
     pub(crate) fn act_unchecked(&mut self, action: M::Action) {
-        if let Some(index) = M::actions().iter().position(|known| *known == action)
+        if let Some(index) = self.core.actions.iter().position(|known| *known == action)
             && let Some(count) = self.core.stats.actions.get_mut(index)
         {
             *count += 1;

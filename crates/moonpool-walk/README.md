@@ -14,11 +14,36 @@ It is the rung below a `moonpool-sim` simulation. The simulation runs the
 real I/O code against a simulated network and disk. The walk runs only the
 protocol core, and judges it faster and more harshly.
 
-The crate depends on `moonpool-assertions` and `moonpool-buggify` only, which
-have no dependencies. It compiles on `wasm32-unknown-unknown`, macOS and
+The crate depends on `moonpool-machine`, `moonpool-assertions` and
+`moonpool-buggify` only, which have no dependencies. It compiles on `wasm32-unknown-unknown`, macOS and
 Linux.
 
-## You write a model
+## You write roles
+
+With the shape of `moonpool-machine`, a role returns writes and messages, and
+the kit owns the world: the messages in flight, a disk for each node, and
+crashes at any time and inside a step.
+
+```rust
+System::<Msg, Votes>::new()
+    .machines::<Acceptor>([0, 1, 2], |me| me)
+    .machines::<Proposer>([10, 11], proposer_config)
+    .on("ask", Weight::always(8), |stage| { /* a client asks a proposer */ })
+    .always("at most one value is chosen", |world| { /* safety */ })
+    .eventually("a value is chosen", |world| { /* liveness */ })
+    .model(quint_model, |world| label!("start", names = ids))
+    .must_reach(["adopted", "split"])
+    .walk()
+    .seeds(200)
+    .run();
+```
+
+The complete example is `tests/paxos_machines`. The guide is the chapter
+[Write a Role as a State Machine](https://pierrez.github.io/moonpool/part5-building-on-top/10-machines.html).
+
+## Or you write a model
+
+A `Model` is the lower level: one type that owns its whole world.
 
 ```rust
 use moonpool_walk::{Cx, Model, Phase, Walk};

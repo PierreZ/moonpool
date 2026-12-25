@@ -1,0 +1,21 @@
+[package]
+name = "moonpool-machine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "The shape of a state machine without I/O that the moonpool framework can verify"
+documentation = "https://docs.rs/moonpool-machine"
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+
+# A production role depends on this crate, so it has no dependency, and it
+# compiles on wasm32-unknown-unknown.
+[dependencies]
+
+[lints]
+workspace = true

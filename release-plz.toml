@@ -76,8 +76,15 @@ name = "moonpool-tla"
 changelog_path = "crates/moonpool-tla/CHANGELOG.md"
 version_group = "moonpool"
 
-# Seeded random walk over sans-I/O state machines; depends only on the two
-# leaf crates above.
+# The shape of a role with no I/O (zero dependencies); moonpool-walk depends
+# on it.
+[[package]]
+name = "moonpool-machine"
+changelog_path = "crates/moonpool-machine/CHANGELOG.md"
+version_group = "moonpool"
+
+# Seeded random walk over sans-I/O state machines; depends only on leaf crates
+# above.
 [[package]]
 name = "moonpool-walk"
 changelog_path = "crates/moonpool-walk/CHANGELOG.md"
