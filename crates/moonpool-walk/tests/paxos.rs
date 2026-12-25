@@ -7,15 +7,15 @@
 //! one seed in a hundred, under a schedule with many crashes.
 //!
 //! The Quint model in `tests/paxos_quint` follows each step of the walk. It
-//! is red at the first wrong step, so it catches that mutant and twelve others,
-//! one for each rule of the model, within a few seeds.
+//! is red at the first wrong step, so it catches that mutant and twelve others
+//! within a few seeds. A script shows that each guard of the model refuses alone.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-use moonpool_quint::{Follower, Label, Value as Shown, View, label, record, view};
+use moonpool_quint::{Follower, Label, Refusal, Value as Shown, View, label, record, view};
 use moonpool_tla::{Trace, TraceCheck, Value, Verdict};
 use moonpool_walk::{Cx, DEFAULT_MAILBOX, Harness, Model, Phase, Walk, WalkError, sometimes};
 
@@ -755,7 +755,8 @@ fn followed(bug: Option<Bug>, model: &Beside) -> Walk<Paxos> {
         .model(move |_| Paxos::build(bug, Some(Rc::clone(&model))))
         .crash_weights(20, 20)
         .deliver_weights(20, 45)
-        .env_prefix(Some("PAXOS_QUINT"))
+        // A replayed seed is for the correct protocol: each bug has its own.
+        .env_prefix(bug.is_none().then_some("PAXOS_QUINT"))
 }
 
 /// Every step of every seed is a step of the model, and after it the disks,
@@ -783,8 +784,8 @@ fn quint_follows_every_seed_of_the_correct_protocol() {
     );
 }
 
-/// Each rule of the model has its control: the bug that breaks the rule
-/// turns the follower red, and the oracles of the walk have not seen it yet.
+/// Each planted bug turns the follower red, where the oracles of the walk have
+/// not seen it yet.
 #[test]
 fn quint_refuses_each_planted_bug() {
     let model = quint();
@@ -815,4 +816,78 @@ fn quint_refuses_each_planted_bug() {
         );
         assert!(first.contains(wanted), "{bug:?}: {failure}");
     }
+}
+
+/// Each guard of the model has its control: a step that this guard alone
+/// refuses. A bug of the walk cannot show that, because one bug may break two
+/// guards.
+#[test]
+fn each_guard_of_the_quint_model_refuses_alone() {
+    let model = quint();
+    let mut model = model.borrow_mut();
+    model
+        .start(&label!("start", names = Shown::set(0..3_usize)))
+        .unwrap_or_else(|refusal| panic!("{refusal}"));
+    let mut step = |label: Label, guard: Option<&str>| match (model.follow(&label), guard) {
+        (Ok(()), None) | (Err(Refusal::NoStep { .. }), Some(_)) => {}
+        (Err(refusal), None) => panic!("a step of Paxos: {refusal}"),
+        (other, Some(guard)) => panic!("{guard} refuses {label}: {other:?}"),
+    };
+    let open = |b: u64| label!("Open", b = b);
+    let promise =
+        |a: usize, b: u64, vb: u64, vv: u64| label!("Promise", a = a, b = b, vb = vb, vv = vv);
+    let propose = |b: u64, from: &[usize], v: u64| {
+        label!(
+            "Propose",
+            b = b,
+            from = Shown::set(from.iter().copied()),
+            v = v
+        )
+    };
+    let vote = |a: usize, b: u64, v: u64| label!("Vote", a = a, b = b, v = v);
+
+    step(open(0), Some("a ballot is positive"));
+    step(open(2), None);
+    step(open(2), Some("no ballot is opened twice"));
+    step(promise(0, 3, 0, 0), Some("the ballot is open"));
+    step(promise(0, 2, 0, 0), None);
+    step(
+        promise(0, 2, 0, 0),
+        Some("a promise is higher than the last"),
+    );
+    step(propose(2, &[0], 2), Some("a quorum promised"));
+    step(
+        propose(2, &[0, 1], 2),
+        Some("each one of the quorum promised"),
+    );
+    step(promise(1, 2, 0, 0), None);
+    step(propose(2, &[0, 1], 0), Some("a value is positive"));
+    step(vote(0, 2, 2), Some("the value is proposed"));
+    step(propose(2, &[0, 1], 2), None);
+    step(propose(2, &[0, 1], 2), Some("one proposal for each ballot"));
+    step(vote(0, 2, 2), None);
+    step(open(3), None);
+    step(
+        promise(0, 3, 0, 2),
+        Some("the ballot of the vote is reported"),
+    );
+    step(
+        promise(0, 3, 2, 0),
+        Some("the value of the vote is reported"),
+    );
+    step(promise(0, 3, 2, 2), None);
+    step(vote(0, 2, 2), Some("no vote below the promise"));
+    step(promise(1, 3, 0, 0), None);
+    step(promise(2, 3, 0, 0), None);
+    step(propose(3, &[0, 1], 3), Some("the value of a vote is kept"));
+    step(propose(3, &[1, 2], 3), None);
+    step(vote(1, 3, 3), None);
+    step(open(4), None);
+    step(promise(0, 4, 2, 2), None);
+    step(promise(1, 4, 3, 3), None);
+    step(
+        propose(4, &[0, 1], 2),
+        Some("the highest vote gives the value"),
+    );
+    step(propose(4, &[0, 1], 3), None);
 }

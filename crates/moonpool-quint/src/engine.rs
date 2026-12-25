@@ -22,6 +22,7 @@ use quint_evaluator::value::{Str, ValueRef};
 pub(crate) use quint_evaluator::value::Value as Raw;
 
 use crate::Value;
+use crate::types::{Compiled as Json, Type};
 
 /// A definition of the model, compiled.
 struct Compiled {
@@ -34,6 +35,8 @@ struct Compiled {
 pub(crate) struct Signature {
     pub(crate) action: bool,
     pub(crate) params: Vec<String>,
+    /// The type of each parameter.
+    pub(crate) types: Vec<Type>,
 }
 
 /// One compiled model and its state.
@@ -61,9 +64,11 @@ pub(crate) enum Outcome {
 impl Engine {
     /// Read what `quint compile --flatten false` wrote.
     pub(crate) fn load(json: &str) -> Result<Self, String> {
-        let output: QuintOutput = serde_json::from_str(json)
-            .map_err(|error| format!("this is not the output of `quint compile`: {error}"))?;
+        let unreadable = |error| format!("this is not the output of `quint compile`: {error}");
+        let output: QuintOutput = serde_json::from_str(json).map_err(unreadable)?;
         let main = output.main.clone();
+        let json = serde_json::from_str(json).map_err(unreadable)?;
+        let json = Json::new(&json, &main)?;
         let module = output
             .modules
             .into_iter()
@@ -75,15 +80,17 @@ impl Engine {
         for declaration in module.declarations {
             match declaration {
                 QuintDeclaration::QuintOpDef(def) => {
-                    let params = match &def.expr {
-                        QuintEx::QuintLambda { params, .. } => {
-                            params.iter().map(|p| p.name.to_string()).collect()
-                        }
-                        _ => Vec::new(),
+                    let (params, types) = match &def.expr {
+                        QuintEx::QuintLambda { params, .. } => (
+                            params.iter().map(|p| p.name.to_string()).collect(),
+                            json.parameters(def.id),
+                        ),
+                        _ => (Vec::new(), Vec::new()),
                     };
                     let signature = Signature {
                         action: matches!(def.qualifier, OpQualifier::Action),
                         params,
+                        types,
                     };
                     signatures.insert(def.name.to_string(), signature);
                     definitions.insert(def.name.to_string(), def);
@@ -93,9 +100,7 @@ impl Engine {
             }
         }
         if variables.is_empty() {
-            return Err(format!(
-                "the module {main} declares no variable: follow the module that declares them, not one that imports it"
-            ));
+            return Err(format!("the module {main} declares no variable"));
         }
         let storage = Rc::new(RefCell::new(Storage::default()));
         // A fixed state: a definition that draws is refused, so no verdict
@@ -156,8 +161,9 @@ impl Engine {
         };
         let drawn = self.env.rand.get_state();
         let env = &mut self.env;
-        // The evaluator panics when a value has another type than the model
-        // expects: `quint compile` checked the model, but not our arguments.
+        // `quint compile` checked the types of the model, and the follower those
+        // of our arguments. A type with parameters is not checked, and the
+        // evaluator panics on a wrong value.
         let result = catch_unwind(AssertUnwindSafe(|| {
             let value = compiled.body.execute(env)?;
             if compiled.function {

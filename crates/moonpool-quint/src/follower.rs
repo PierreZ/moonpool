@@ -32,7 +32,9 @@ use crate::{Label, Place, Value, View};
 /// # }
 /// ```
 ///
-/// A refused step leaves the model in the state before it.
+/// A refused step leaves the model in the state before it. The one exception is
+/// [`Refusal::Invariant`]: the model took that step, and it is in the state
+/// that breaks the invariant.
 pub struct Follower {
     engine: Engine,
     invariants: Vec<String>,
@@ -180,6 +182,15 @@ impl Follower {
                 params: signature.params.clone(),
             });
         }
+        for (name, expected) in signature.params.iter().zip(&signature.types) {
+            if !label.args.get(name).is_some_and(|v| expected.fits(v)) {
+                return Err(Refusal::Type {
+                    label: label.clone(),
+                    param: name.clone(),
+                    expected: expected.to_string(),
+                });
+            }
+        }
         Ok(signature
             .params
             .iter()
@@ -326,6 +337,9 @@ impl Follower {
 
     /// The variables that no view showed, over every start. The follower is
     /// blind to a fault in one of them until a later step depends on it.
+    ///
+    /// A view of one entry (`prom["a1"]`) counts for the whole variable: show
+    /// the entries of every node.
     #[must_use]
     pub fn never_compared(&self) -> Vec<&str> {
         self.engine
@@ -379,6 +393,15 @@ pub enum Refusal {
         label: Label,
         /// The parameters of the action.
         params: Vec<String>,
+    },
+    /// An argument has another type than the parameter.
+    Type {
+        /// The label.
+        label: Label,
+        /// The parameter.
+        param: String,
+        /// Its type in the model.
+        expected: String,
     },
     /// The model chose at random (`nondet`, `any`), so its answer is one of
     /// several. An action that the follower takes gets each choice as a
@@ -441,6 +464,11 @@ impl fmt::Display for Refusal {
                 label.action,
                 params.join(", ")
             ),
+            Self::Type {
+                label,
+                param,
+                expected,
+            } => write!(f, "{label}: the model has {param}: {expected}"),
             Self::Choice { what } => write!(
                 f,
                 "{what} makes a choice (`nondet` or `any`) in the model: make the choice a parameter"

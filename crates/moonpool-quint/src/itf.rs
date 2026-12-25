@@ -18,6 +18,9 @@ pub struct ItfTrace {
 }
 
 /// One state of a trace.
+///
+/// ITF writes a variant as a record with the fields `tag` and `value`, so a
+/// record of the model with these two fields reads as a [`Value::Variant`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItfState {
     /// The variables of the model.

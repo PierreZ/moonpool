@@ -44,7 +44,7 @@ Three things can go wrong, and each one is a finding:
 | `prom[1]` is 0 in the code and 7 in the model | The step was allowed, but the code did something else with its state. |
 | the step breaks `safe` in the model | The model itself is wrong: its guards allow a bad state. |
 
-The other refusals are mistakes of the test: an action that does not exist, an argument with a wrong name, a random choice inside the action. They fail too. No refusal is a skip.
+The other refusals are mistakes of the test: an action that does not exist, an argument with a wrong name or a wrong type, a random choice inside the action. They fail too. No refusal is a skip.
 
 ## Beside a Walk
 
@@ -74,8 +74,9 @@ What does the walk gain? Its own oracle says "at most one value is chosen". An a
 
 - **Each choice is a parameter.** An action with a `nondet` or an `any` has many possible next states, and the follower would pick one at random. It refuses such an action. Put the choices in `step`, which only the simulator and the model checkers of Quint use.
 - **The topology is a parameter too.** Write an action `start(names)`, so that each seed has its own set of nodes. A `const` with an instance is not supported.
-- **One file, no import.** The follower reads the main module only.
+- **One module, no import.** The follower reads the variables of the main module only, so it refuses to load a model with an `import` or an instance.
 - **Every action gives a value to every variable.** The follower refuses a step that forgets one.
+- **One action is one step.** `then`, `reps`, `expect` and `fail` are for the `run` tests of Quint. An action that uses one does not load, because the states between its steps would have no judge.
 - **Messages stay in a set forever.** A lost, late or repeated message then needs no step in the model.
 - **A crash is a step when it loses something.** In this model a promise is on the disk before anybody sees it, so a crash changes nothing and has no action. When your protocol has memory that a crash loses, give it an action.
 
@@ -87,9 +88,9 @@ The same file works with the tools of Quint. `quint run Paxos.qnt --invariant sa
 
 An accepted run proves little if the follower cannot refuse. There are three blind spots, and a tool for each one:
 
-- **A variable that no view shows.** `never_compared()` lists them. In the Paxos test, `promises` is such a variable. It is judged later, by the guard of `Propose` that reads it.
+- **A variable that no view shows.** `never_compared()` lists them. A view of one entry counts for the whole variable, so show the entries of every node. In the Paxos test, `promises` is such a variable. It is judged later, by the guard of `Propose` that reads it.
 - **An action that no seed takes.** `taken()` counts each action. Use `holds("adopted")` with a `val` of the model to ask if a seed reached the state that you care about.
-- **A rule that the model does not state.** Plant bugs. The Paxos test has thirteen, one for each rule that can break, and each one must turn the follower red. Then turn the question around: remove one guard of the model, and see which bug passes. A guard that no bug needs has no control.
+- **A rule that the model does not state.** Plant bugs. The Paxos test has thirteen, and each one must turn the follower red. Then turn the question around: remove one guard of the model, and see if a test turns red. A planted bug often breaks two guards at once, so it does not show that each one works. The same file has a short script for that, with one wrong step for each guard.
 
 The follower judges **safety**. It says nothing about a system that stops: keep the convergence check of the walk or of the simulation for that.
 

@@ -25,7 +25,9 @@
 //!   `action Promise(a: str, b: int): bool = all { .. }`. The model has no
 //!   random choice then, and one step costs about as much as the action. An
 //!   action with a `nondet` or an `any` is refused.
-//! - An action gives a value to every variable.
+//! - An action gives a value to every variable, and it is one step: `then`,
+//!   `reps`, `expect` and `fail` are for the `run` tests of Quint.
+//! - The model is one module with no `import` and no instance.
 //! - A step that the model allows and the code did not take is no fault. A
 //!   step of the code that the model does not have is either a bug of the
 //!   code or a missing action of the model. Fix one of them: there is no
@@ -53,6 +55,7 @@ mod compile;
 mod engine;
 mod follower;
 mod itf;
+mod types;
 mod value;
 
 pub use compile::LoadError;

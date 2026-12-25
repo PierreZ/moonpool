@@ -119,6 +119,8 @@ fn a_step_that_breaks_an_invariant_is_refused() {
         matches!(&refusal, Refusal::Invariant { name, .. } if name == "bounded"),
         "{refusal}"
     );
+    // The model took the step: its state shows what is broken.
+    assert_eq!(model.get("total"), Ok(Value::Int(11)));
 }
 
 #[test]
@@ -133,8 +135,9 @@ fn a_label_that_does_not_fit_the_model_is_refused() {
         "a `val` is no step"
     );
     // A name that the model does not know, and an argument of another type.
+    // A negated guard and an assignment would both accept the second one.
     assert!(text(label!("Add", name = "z", n = 1)).contains("cannot evaluate"));
-    assert!(text(label!("Add", name = "a", n = "1")).contains("another type"));
+    assert!(text(label!("Add", name = "a", n = "1")).contains("the model has n: int"));
     // The model is still sound after each of them.
     model
         .follow(&label!("Add", name = "a", n = 1))
@@ -179,14 +182,29 @@ fn a_file_that_is_no_model_does_not_load() {
         Ok(_) => panic!("it loads"),
         Err(error) => error,
     };
-    assert!(matches!(
-        error(Follower::load(model("Missing.qnt"))),
-        LoadError::Refused(_)
-    ));
+    let refused = |file: &str| match error(Follower::load(model(file))) {
+        LoadError::Refused(why) => why,
+        other => panic!("quint refuses it: {other}"),
+    };
+    assert!(refused("Missing.qnt").contains("Missing.qnt"));
+    let why = refused("Wrong.qnt");
+    assert!(
+        why.contains("Wrong.qnt:4: ") && why.contains("unify"),
+        "{why}"
+    );
     assert!(matches!(
         error(Follower::from_compiled("{}")),
         LoadError::Model(_)
     ));
+    // Two shapes that the follower would judge only in part.
+    for (file, why) in [
+        ("Imports.qnt", "the module Imports has an import"),
+        ("Sequence.qnt", "the action Twice uses `then`"),
+    ] {
+        let error = error(Follower::load(model(file)));
+        assert!(matches!(error, LoadError::Model(_)), "{error}");
+        assert!(error.to_string().contains(why), "{error}");
+    }
     let unknown = Follower::load(model("Counter.qnt")).and_then(|model| model.invariant("bonded"));
     assert!(error(unknown).to_string().contains("no invariant bonded"));
 }
