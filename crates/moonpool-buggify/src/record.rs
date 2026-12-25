@@ -71,10 +71,11 @@
 //! ([`claim`], [`claim_family`]), on that machine.
 //!
 //! The writes that follow the declaration land its locations, in one write
-//! or in several. A newer declaration of the same bytes overtakes an older
-//! one that no write landed there yet. A declaration can also name a
-//! location that the code keeps and does not write again
-//! ([`Location::kept`]): a hole there is damage. Like
+//! or in several. A write that fails changes nothing, and the code can make
+//! it again with no new declaration. A write that lands gives its bytes to
+//! the newest declaration of them, and overtakes an older one that no write
+//! landed there yet. A declaration can also name a location that the code
+//! keeps and does not write again ([`Location::kept`]): a hole there is damage. Like
 //! [`shard!`](crate::shard!), a declaration is **inert** outside a
 //! simulation: no sink is installed, the arguments are not evaluated, and
 //! nothing is recorded.
@@ -114,7 +115,9 @@ impl Location {
     /// waits for no write: a crash before the writes of the other locations
     /// does not abandon it. Bytes there that never landed are a hole: the
     /// record is damaged, by an act of the code, until the code writes it
-    /// again. When nothing of the record landed there, this is a location as
+    /// again. When a declaration of another record still waits for a write of
+    /// these bytes, a write that lands here is the one of that record. When
+    /// nothing of the record landed there, this is a location as
     /// [`new`](Self::new) makes it.
     pub fn kept(path: impl AsRef<Path>, bytes: Range<u64>) -> Self {
         Self {

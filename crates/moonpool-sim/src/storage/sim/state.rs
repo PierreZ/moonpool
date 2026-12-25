@@ -477,6 +477,9 @@ pub(crate) struct PendingStorageOp {
     /// For a short write: the bytes the disk does not move, where they are
     /// not on the disk already (see `half_written.rs`).
     pub(crate) rest: Vec<std::ops::Range<u64>>,
+    /// For a write: where the program wanted it to end. A short one ends
+    /// before.
+    pub(crate) asked_end: u64,
     /// For a sync: what it covers, taken when it was issued.
     pub(crate) sync_point: Option<crate::storage::image::SyncPoint>,
 }

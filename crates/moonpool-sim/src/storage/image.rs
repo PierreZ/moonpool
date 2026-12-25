@@ -1699,6 +1699,14 @@ impl FileImage {
         self.dirty.iter_ones().collect()
     }
 
+    /// Whether no crash takes back what a read of `bytes` shows now. Past the
+    /// end of a file, a crash can undo a truncation that no sync made durable.
+    pub(crate) fn is_durable(&self, bytes: &Range<u64>) -> bool {
+        let sector = SECTOR_SIZE as u64;
+        let dirty = (self.dirty).any_in(bytes.start / sector..bytes.end.div_ceil(sector));
+        !dirty && (bytes.end <= self.size() || self.durable_size() <= self.size())
+    }
+
     /// The sectors a failed writeback stranded
     /// ([`fail_writeback`](Self::fail_writeback)): their new bytes live
     /// only in the cache, and a [`drop_cache`](Self::drop_cache) or a crash

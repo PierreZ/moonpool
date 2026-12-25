@@ -3,8 +3,8 @@
 //! A small world: three machines, two shards (one with two stores on each
 //! machine), three identifiers. A random
 //! program declares records with `record!` and writes them (sometimes only
-//! some locations land; some records hold others too), rewrites sectors with no key, and damages sectors
-//! out of band. After each step, every candidate fault (one damaged sector,
+//! some locations land, and some writes fail; some records hold others too),
+//! rewrites sectors with no key, and damages sectors out of band. After each step, every candidate fault (one damaged sector,
 //! or one file taken away) on every machine is judged twice: by the
 //! simulator ([`StorageState::fault_allowed`]) and by a plain model of the
 //! five rules of `record!` that shares no code with it, one key and one
@@ -26,6 +26,7 @@ use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 
 use super::records::Hypothesis;
 use crate::SimWorld;
+use crate::storage::EioTarget;
 
 const SECTOR: u64 = crate::storage::SECTOR_SIZE as u64;
 const SECTORS: u64 = 6;
@@ -94,8 +95,12 @@ struct Disk {
     /// it, or a new declaration of the same record that adopted it.
     retired: BTreeSet<(usize, usize)>,
     /// `(declaration, location)` that adopted its sector and keeps its key
-    /// at the machine's next write there.
+    /// at the machine's next write that lands there.
     adopted: Vec<(usize, usize)>,
+    /// `(declaration, location)` whose bytes a later declaration took before
+    /// they landed: the code never writes them, and does not hold the record
+    /// there. It never held it either, so an older copy still counts.
+    overtaken: BTreeSet<(usize, usize)>,
 }
 
 /// What a disk shows, in the model's words.
@@ -103,6 +108,9 @@ struct Disk {
 struct View {
     machine: bool,
     whole: BTreeSet<&'static str>,
+    /// Among `whole`, the shards with two bad locations of one declaration:
+    /// the code has nothing to rebuild such a copy from.
+    ruined: BTreeSet<&'static str>,
     /// The shards some disk showed a key of, with no key on this one: the
     /// copy holds nothing of the shard.
     empty: BTreeSet<&'static str>,
@@ -110,6 +118,11 @@ struct View {
 }
 
 impl View {
+    /// Whether the copy can come back from what the disk holds.
+    fn heals(&self, shard: &str) -> bool {
+        !self.empty.contains(shard) && !self.ruined.contains(shard)
+    }
+
     fn lost(&self, shard: &str, id: Option<u64>) -> bool {
         self.machine
             || self.whole.contains(shard)
@@ -207,12 +220,16 @@ fn view(
             .zip(&carried)
             .enumerate()
             .filter(|(index, ((path, sector), carried))| {
-                damaged(path, *sector)
-                    || !(**carried || writing || disk.retired.contains(&(number, *index)))
+                // Damage counts where the record has its key. A location that
+                // did not land is bad on its own.
+                let at = (number, *index);
+                let gone = disk.retired.contains(&at) || disk.overtaken.contains(&at);
+                (**carried && damaged(path, *sector)) || !(**carried || writing || gone)
             })
             .count();
         if bad >= 2 {
             out.whole.insert(decl.shard);
+            out.ruined.insert(decl.shard);
         }
         let complete = carried.iter().all(|c| *c);
         let removed = carried
@@ -296,15 +313,15 @@ fn oracle_allows(
     }
     // More damage on a machine whose copy is damaged whole costs that copy
     // nothing new, but the copy must still heal: the other copies that can
-    // heal (not empty) keep the rule.
+    // heal (not empty, not ruined) keep the rule.
     for (shard, members, keep) in shards() {
         let damaged_whole = now[m].machine || now[m].whole.contains(shard);
-        if !members.contains(&m) || !damaged_whole || now[m].empty.contains(shard) {
+        if !members.contains(&m) || !damaged_whole || !now[m].heals(shard) {
             continue;
         }
         let healers = members
             .iter()
-            .filter(|member| **member != m && !now[**member].empty.contains(shard))
+            .filter(|member| **member != m && now[**member].heals(shard))
             .count();
         if healers < keep.needs(members.len()) {
             return false;
@@ -360,11 +377,11 @@ fn world(seed: u64) -> SimWorld {
 type Declared = Option<(&'static str, u64, Vec<(&'static str, Range<u64>)>, Stands)>;
 
 /// On machine `m`, in a task the machine owns: declare `record` (if any),
-/// then write each of `writes` (a path and a sector) with its own write,
-/// and sync: the out-of-band damage strikes the durable bytes.
-fn write(sim: &mut SimWorld, m: usize, record: Declared, writes: Vec<(&'static str, u64)>) {
+/// then make each of `writes` with its own write, and sync: the out-of-band
+/// damage strikes the durable bytes.
+fn write(sim: &mut SimWorld, m: usize, record: Declared, writes: Vec<Write>) {
     let provider = sim.storage_provider(ip(m));
-    let mut pending = Some(writer(provider, record, writes));
+    let mut pending = Some(writer(sim.downgrade(), ip(m), provider, record, writes));
     let mut task = None;
     let mut polls = 0_u32;
     crate::executor::Executor::new(0)
@@ -389,31 +406,56 @@ fn write(sim: &mut SimWorld, m: usize, record: Declared, writes: Vec<(&'static s
         .expect("the writer ends");
 }
 
+/// A write of one sector of a file: whether the disk takes it, or answers
+/// with an I/O error.
+#[derive(Debug, Clone, Copy)]
+struct Write {
+    path: &'static str,
+    sector: u64,
+    lands: bool,
+}
+
 async fn writer(
+    world: crate::sim::WeakSimWorld,
+    machine: IpAddr,
     provider: crate::SimStorageProvider,
     record: Declared,
-    writes: Vec<(&'static str, u64)>,
+    writes: Vec<Write>,
 ) {
+    let world = || world.upgrade().expect("the world runs");
+    if let Some((shard, id, locations, stands)) = record {
+        moonpool_buggify::record!(shard, id, locations, stands = stands);
+    }
+    for Write {
+        path,
+        sector,
+        lands,
+    } in writes
     {
-        {
-            if let Some((shard, id, locations, stands)) = record {
-                moonpool_buggify::record!(shard, id, locations, stands = stands);
-            }
-            for (path, sector) in writes {
-                let file = provider
-                    .open(path, OpenOptions::read_write())
-                    .await
-                    .expect("open");
-                file.write_at(sector * SECTOR, &[7; crate::storage::SECTOR_SIZE])
-                    .await
-                    .expect("write");
-                file.sync_all().await.expect("sync");
-            }
+        let file = provider
+            .open(path, OpenOptions::read_write())
+            .await
+            .expect("open");
+        if !lands {
+            world()
+                .fail_process_file_with_eio(machine, path, sector..sector + 1, EioTarget::Write)
+                .expect("the file is there");
         }
+        let done = file
+            .write_at(sector * SECTOR, &[7; crate::storage::SECTOR_SIZE])
+            .await;
+        assert_eq!(done.is_ok(), lands, "{path} sector {sector}");
+        if !lands {
+            world()
+                .clear_process_file_eio(machine, path, EioTarget::Write)
+                .expect("the file is there");
+        }
+        file.sync_all().await.expect("sync");
     }
 }
 
-/// The model's side of a write of one sector: the last declaration that
+/// The model's side of a write of one sector that lands (one that fails
+/// changes nothing): the last declaration that
 /// covers it takes it, one that waits for a write or one that adopted the
 /// sector. The earlier ones are overtaken, and the sector's damage is gone.
 fn model_write(disk: &mut Disk, decls: &[Decl], path: &'static str, sector: u64) {
@@ -434,6 +476,8 @@ fn model_write(disk: &mut Disk, decls: &[Decl], path: &'static str, sector: u64)
             disk.keys.insert((path, sector), at);
             // The winner lands; an earlier declaration of the same sector is
             // overtaken, and no later write lands it.
+            let covering = disk.pending.iter().copied().filter(covers);
+            disk.overtaken.extend(covering.filter(|other| *other != at));
             disk.pending.retain(|at| !covers(at));
         }
         None => {
@@ -557,18 +601,36 @@ fn step(sim: &mut SimWorld, rng: &mut Rng, decls: &mut Vec<Decl>, disks: &mut [D
             model_adopt(&mut disks[m], decls, number);
             // Sometimes a location never lands: the declaration stays
             // pending, and a later write of the machine that covers it
-            // lands it.
-            let landed: Vec<(&'static str, u64)> =
-                locations.into_iter().filter(|_| rng.chance(85)).collect();
-            for (path, sector) in &landed {
-                model_write(&mut disks[m], decls, path, *sector);
+            // lands it. Sometimes a write fails, and the code may make it
+            // again.
+            let mut writes = Vec::new();
+            for (path, sector) in locations {
+                let write = |lands| Write {
+                    path,
+                    sector,
+                    lands,
+                };
+                if rng.chance(15) {
+                    writes.push(write(false));
+                }
+                if rng.chance(85) {
+                    writes.push(write(true));
+                }
             }
-            write(sim, m, Some((shard, id, declared, stands)), landed);
+            for done in writes.iter().filter(|write| write.lands) {
+                model_write(&mut disks[m], decls, done.path, done.sector);
+            }
+            write(sim, m, Some((shard, id, declared, stands)), writes);
         }
         6 | 7 => {
             let path = FILES[usize::try_from(rng.below(4)).expect("small")];
             let sector = rng.below(SECTORS);
-            write(sim, m, None, vec![(path, sector)]);
+            let lands = Write {
+                path,
+                sector,
+                lands: true,
+            };
+            write(sim, m, None, vec![lands]);
             model_write(&mut disks[m], decls, path, sector);
         }
         _ => {
@@ -608,13 +670,16 @@ fn run(seed: u64) {
     let mut decls = Vec::new();
     let mut disks = vec![Disk::default(); MACHINES];
     let mut refused = 0;
-    // The shards some disk showed a key of: from then on a copy with no key
-    // holds nothing.
+    // The shards that the disk of a member showed a key of: from then on a
+    // copy with no key holds nothing.
     let mut keyed: BTreeSet<&'static str> = BTreeSet::new();
     for at in 0..STEPS {
         step(&mut sim, &mut rng, &mut decls, &mut disks);
-        for disk in &disks {
-            keyed.extend(disk.keys.values().map(|(n, _)| decls[*n].shard));
+        for (shard, members, _) in shards() {
+            let mut keys = members.iter().flat_map(|m| disks[*m].keys.values());
+            if keys.any(|(number, _)| decls[*number].shard == shard) {
+                keyed.insert(shard);
+            }
         }
         for m in 0..MACHINES {
             let candidates = FILES
@@ -709,4 +774,11 @@ seeds!(
     // earlier one still waits for a write there.
     the_price_agrees_with_the_oracle_seed_88 = 88,
     the_price_agrees_with_the_oracle_seed_127 = 127,
+    // The seeds that showed the mistakes of this model: a ruined copy that
+    // heals, a key on a machine outside the shard, and damage on a place that
+    // the record does not hold.
+    the_price_agrees_with_the_oracle_seed_30 = 30,
+    the_price_agrees_with_the_oracle_seed_93 = 93,
+    the_price_agrees_with_the_oracle_seed_110 = 110,
+    the_price_agrees_with_the_oracle_seed_361 = 361,
 );

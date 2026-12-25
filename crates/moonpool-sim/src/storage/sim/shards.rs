@@ -8866,6 +8866,57 @@ mod tests {
         );
     }
 
+    /// A declares record 1 again while a write of its hint is on its way.
+    /// The bytes stay those of the last declaration when the write lands, so
+    /// a disk that loses the write costs record 1. B lost it before.
+    #[test]
+    fn a_lost_write_is_priced_with_the_keys_that_its_bytes_take_when_it_lands() {
+        let (mut sim, _book) = world();
+        for machine in [B, C] {
+            write_record(&mut sim, machine, "d/hint", Some(1), true);
+        }
+        let honest = StorageConfiguration::fast_local();
+        sim.set_storage_config(honest.clone());
+        let provider = sim.storage_provider(ip(A));
+        let world = sim.downgrade();
+        owned(&mut sim, A, async move {
+            provider.create_dir_all("d").await.expect("mkdir");
+            let hint = provider.open("d/hint", OpenOptions::create_write());
+            let hint = hint.await.expect("open");
+            let data = provider.open("d/data", OpenOptions::create_write());
+            let data = data.await.expect("open");
+            let declare =
+                || moonpool_buggify::record!("s", 1, [("d/hint", 0..512), ("d/data", 0..512)]);
+            declare();
+            for file in [&hint, &data] {
+                file.write_at(0, &[7; 512]).await.expect("write");
+                file.sync_all().await.expect("sync");
+            }
+            provider.sync_dir("d").await.expect("sync dir");
+            let mut world = world.upgrade().expect("the world runs");
+            world.refresh_shard_copies(None);
+            let first = world.corrupt_process_file_bytes_gated(ip(B), "d/hint", 0..512);
+            assert!(first.expect("the hint of B"), "one copy of three");
+            declare();
+            let mut late = Box::pin(hint.write_at(0, &[8; 512]));
+            std::future::poll_fn(|context| {
+                assert!(late.as_mut().poll(context).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            declare();
+            world.set_storage_config(StorageConfiguration {
+                phantom_write_probability: 1.0,
+                ..honest
+            });
+            late.await.expect("write");
+            hint.sync_all().await.expect("sync");
+        });
+        let held = sim.process_file_durable_bytes(ip(A), "d/hint");
+        let held = held.expect("the hint of A");
+        assert!(held == [8; 512], "a second lost copy of three");
+    }
+
     /// A machine a declaration named holds no guard: a record of a shard
     /// that left the machine costs nothing there.
     #[test]

@@ -1169,6 +1169,7 @@ impl StorageEngine {
             wait: Wait::Awaited,
             keys: Vec::new(),
             rest: Vec::new(),
+            asked_end: offset,
             sync_point: None,
         };
         if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
@@ -1222,7 +1223,7 @@ impl StorageEngine {
             }
         }
         let len = data.len();
-        let again = self.state.go_on_with(file_id, &asked, len);
+        let again = self.state.moved_before(file_id, &asked, len);
         let keys = self.write_keys(file_id, (offset, len), again);
         let pending = PendingStorageOp {
             handle_id,
@@ -1236,6 +1237,7 @@ impl StorageEngine {
             wait: Wait::Awaited,
             keys,
             rest,
+            asked_end: asked.end,
             sync_point: None,
         };
         if parks {
@@ -1288,6 +1290,7 @@ impl StorageEngine {
             wait: Wait::Awaited,
             keys: Vec::new(),
             rest: Vec::new(),
+            asked_end: offset,
             sync_point: point,
         };
         if let Some(actions) = self.roll_disk_failure(owner_ip, immune) {
@@ -1383,6 +1386,7 @@ impl StorageEngine {
             wait: Wait::Awaited,
             keys: Vec::new(),
             rest: Vec::new(),
+            asked_end: offset,
             sync_point: None,
         };
         if self.parks_mutation(owner_ip) {
@@ -2309,6 +2313,8 @@ impl StorageEngine {
             };
             self.state.take_back_writes(*file_id, &taken);
             if !keep_cache {
+                let kept = super::half_written::sectors_kept(&report);
+                self.state.records.kept_new(*file_id, &kept);
                 self.state.note_garbage(*file_id, durable_before, &report);
                 self.state.clip_units(*file_id);
             }
