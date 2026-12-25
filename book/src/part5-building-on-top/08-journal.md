@@ -522,7 +522,12 @@ of a position that was written again later, once its hint is damaged too.
 Beside a last batch that a crash tore, damage with no key in the hint file
 costs the store too, until the header of the next pair is durable: the empty
 hint blocks of that batch, once damaged, look like the hints of an
-acknowledged one, and the open refuses with a double fault. A journal that
+acknowledged one, and the open refuses with a double fault. An open that
+keeps such a batch, because one fault alone looks like an acknowledged batch,
+declares its damaged entries again before it writes that header: from then on
+every open keeps them, and a read of one reports it. The copy counts as lost
+until the position is written again, or is cleared and a merge deletes the
+file pair. A journal that
 names its shard declares no header, so there the simulator does not see
 this. Outside a simulation nothing is
 declared and the arguments are never built.

@@ -1378,7 +1378,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// Declare the live records of `writes`, all the writes of the batch
     /// whose hint region starts at `hint_off` in pair `file`'s hint file,
     /// as it is written again: those of `rewritten` (see
-    /// [`records::declare_rewrite`]).
+    /// [`records::declare_rewrite`]). A journal that names no shard but claims
+    /// copies declares only entries, so it declares the damaged ones again and
+    /// no other: a rewrite of hints does not change the rest.
     fn declare_rewrite(
         &self,
         file: u64,
@@ -1386,11 +1388,11 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         hint_off: u64,
         rewritten: &Rewritten,
     ) {
-        if let Some(shard) = &self.config.shard
-            && moonpool_buggify::record::is_active()
-        {
-            let hint = format!("{}/{}", self.dir, hint_name(file));
-            let data = format!("{}/{}", self.dir, data_name(file));
+        if !self.declares_units() {
+            return;
+        }
+        let (data, hint) = self.paths(file);
+        if let Some(shard) = &self.config.shard {
             let count = u16::try_from(writes.len()).expect("bounded by MAX_BATCH_RECORDS");
             let slots_end = hint_off + slot_blocks(count) * BLOCK_U64;
             let end = slots_end + key_area_len(writes.iter().map(|w| &w.ident));
@@ -1406,6 +1408,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             records::declare_rewrite::<K>(shard, (&hint, &data), writes, (slots_end, end), |w| {
                 touches(w) && self.is_live(file, w)
             });
+        } else if matches!(rewritten, Rewritten::DamagedEntries) {
+            let damaged = |w: &Resolved| w.damaged && self.is_live(file, w);
+            records::declare_entries(&data, &records::puts_of::<K>(writes, damaged), true);
         }
     }
 
@@ -2087,7 +2092,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             })
             .collect();
         let Some(shard) = &self.config.shard else {
-            records::declare_entries(&data, &puts);
+            records::declare_entries(&data, &puts, false);
             return;
         };
         let is_put = |at: &Located| at.ident.kind == Kind::Put;
