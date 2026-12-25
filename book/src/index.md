@@ -82,6 +82,8 @@ This page is a map of the book. Each entry links to one chapter and says what it
 - [Numeric Assertions](./part3-building/15-numeric-assertions.md): the two numeric macros and watermarks.
 - [Compound Assertions](./part3-building/16-compound-assertions.md): `assert_sometimes_all!` and `assert_sometimes_each!`.
 - [Events and Invariants](./part3-building/17-events-and-invariants.md): plain `tracing` events, the `Invariant` trait, the fault timeline.
+- [Checking Runs Against a TLA+ Spec](./part3-building/35-trace-checking.md): a run as a trace, TLC as the judge, a long run checked live.
+- [A Quint Model Beside the Code](./part3-building/37-quint-follower.md): the model takes each step of the code in the same process, on every seed.
 - [Application Metrics](./part3-building/25-metrics.md): per-node Prometheus metrics in the report.
 - [Designing Workloads That Find Bugs](./part3-building/19-designing-workloads.md): operation alphabets, swarm, invariant patterns.
 - [Debugging a Failing Seed](./part3-building/20-debugging.md): the workflow.

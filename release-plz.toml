@@ -98,6 +98,14 @@ name = "moonpool"
 changelog_path = "crates/moonpool/CHANGELOG.md"
 version_group = "moonpool"
 
+# Not published: the evaluator of Quint is a git dependency, which crates.io
+# refuses. moonpool-walk has it as a dev-dependency with no version, so its
+# published manifest does not name it.
+[[package]]
+name = "moonpool-quint"
+release = false
+publish = false
+
 [[package]]
 name = "moonpool-sim-examples"
 release = false

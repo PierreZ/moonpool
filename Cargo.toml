@@ -8,6 +8,7 @@ members = [
     "crates/moonpool-explorer",
     "crates/moonpool-journal",
     "crates/moonpool-prometheus",
+    "crates/moonpool-quint",
     "crates/moonpool-rpc",
     "crates/moonpool-rpc-derive",
     "crates/moonpool-rpc-sim",
@@ -42,3 +43,10 @@ async_fn_in_trait = "allow"
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 disallowed_types = "deny"
+
+# The Quint evaluator takes each step of a walk beside the code: without
+# optimization it costs more than the walk itself.
+[profile.dev.package.quint_evaluator]
+opt-level = 3
+[profile.dev.package.imbl]
+opt-level = 3

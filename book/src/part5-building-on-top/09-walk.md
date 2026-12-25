@@ -415,7 +415,7 @@ them, and `Walk::run_each` hands every finished run to a closure:
 use moonpool_tla::{Trace, TraceCheck, Value, Verdict};
 
 let spec = TraceCheck::new("tests/paxos_tla", "PaxosTrace");
-Walk::<Paxos<false>>::new().seeds(3).run_each(|run| {
+Walk::<Paxos>::new().seeds(3).run_each(|run| {
     let mut trace = Trace::new();
     for step in run.events() {
         match *step {
@@ -449,7 +449,9 @@ thing:
   rejection gives the event and the state of the spec before it.
 
 TLC costs about a second for each trace, so check a few seeds with TLC and
-all of them with the oracles. `Run::log` also holds the
+all of them with the oracles. A Quint model can judge every step of every
+seed in the same process, and `tests/paxos.rs` does that too: see
+[A Quint Model Beside the Code](../part3-building/37-quint-follower.md). `Run::log` also holds the
 steps of the walk itself (deliver, drop, duplicate, crash, restart), for a
 spec that models the faults.
 

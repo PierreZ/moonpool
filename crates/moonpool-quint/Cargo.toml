@@ -1,0 +1,26 @@
+[package]
+name = "moonpool-quint"
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "A Quint model follows the steps of a test in the same process, for the moonpool framework"
+
+# `quint_evaluator` is not on crates.io, and crates.io refuses a crate with a
+# git dependency: this crate is not published until the evaluator is. It is a
+# dev-dependency of the code under test, never a part of a production build.
+#
+# The evaluator reads what `quint compile` writes. The commit is the release
+# v0.35.1; the flake has the `quint` program 0.33.1, whose output is a subset
+# of what that evaluator reads. `src/engine.rs` is the only file that names it.
+[dependencies]
+quint_evaluator = { git = "https://github.com/informalsystems/quint", rev = "c61f2fe6b42eec930d917571e38c8efed1e55250" }
+num-bigint = "0.4"
+serde_json = "1.0"
+
+[lints]
+workspace = true
