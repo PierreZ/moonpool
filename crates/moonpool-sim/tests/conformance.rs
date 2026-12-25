@@ -2,9 +2,9 @@
 //!
 //! Proves that provider bundles meet the same contracts. `TokioProviders` is
 //! a faithful drop-in for the raw `tokio::*` / `std` / `rand` calls it
-//! replaces, while `SimProviders` exercises the network and Unix socket
-//! contracts on the deterministic executor. `CompioProviders` runs the Unix
-//! socket contract, with the feature `compio-providers`.
+//! replaces, while `SimProviders` exercises the network, datagram and Unix
+//! socket contracts on the deterministic executor. `CompioProviders` runs the
+//! Unix socket contract, with the feature `compio-providers`.
 //!
 //! Each contract is generic over [`moonpool_core::Providers`], or over
 //! [`moonpool_core::LocalProviders`] where compio runs it, and asserts the
@@ -17,6 +17,8 @@ mod fixtures;
 #[cfg(feature = "tokio-providers")]
 #[path = "conformance/contract_bundle.rs"]
 mod contract_bundle;
+#[path = "conformance/contract_datagram.rs"]
+mod contract_datagram;
 #[path = "conformance/contract_network.rs"]
 mod contract_network;
 #[cfg(feature = "tokio-providers")]

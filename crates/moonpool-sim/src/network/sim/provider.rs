@@ -1,4 +1,5 @@
 use super::stream::{SimTcpListener, SimTcpStream};
+use super::udp::SimUdpSocket;
 use super::unix_socket::{SimUnixListener, SimUnixStream};
 use crate::WeakSimWorld;
 use crate::buggify;
@@ -6,10 +7,10 @@ use crate::network::{
     ConnectFailureMode, LatencyDistribution, NetworkConfiguration, sample_latency,
 };
 use crate::sim::rng::sim_random;
-use crate::{NetworkProvider, SimWorld, UnixSocketProvider, check_unix_path};
+use crate::{DatagramProvider, NetworkProvider, SimWorld, UnixSocketProvider, check_unix_path};
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tracing::instrument;
@@ -293,7 +294,7 @@ impl NetworkProvider for SimNetworkProvider {
         // Create a connection pair for bidirectional communication, using this
         // process's real IP as the client's local address (port is irrelevant,
         // only the IP is parsed out) so per-pair chaos can key off it.
-        let client_addr = std::net::SocketAddr::new(self.local_ip, 0).to_string();
+        let client_addr = SocketAddr::new(self.local_ip, 0).to_string();
         let (client_id, server_id) = sim.create_connection_pair(&client_addr, addr);
         let mut pending_pair = PendingConnectionPair::new(self.sim.clone(), client_id);
 
@@ -322,6 +323,28 @@ impl NetworkProvider for SimNetworkProvider {
 
         let stream = SimTcpStream::new(self.sim.clone(), client_id);
         Ok(stream)
+    }
+}
+
+impl DatagramProvider for SimNetworkProvider {
+    type UdpSocket = SimUdpSocket;
+
+    /// Bind a UDP socket on the IP of this process, or on the unspecified
+    /// address. Unlike a listener, which can have a logical name, a socket
+    /// needs an IP: each datagram carries the address it came from.
+    #[instrument(skip(self))]
+    async fn bind_udp(&self, addr: &str) -> io::Result<Self::UdpSocket> {
+        let addr: SocketAddr = addr.parse().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cannot bind {addr}: it is not an IP address with a port"),
+            )
+        })?;
+        let id = self
+            .wait_latency(|config| &config.bind_latency)
+            .await?
+            .bind_udp(addr, self.local_ip)?;
+        Ok(SimUdpSocket::new(self.sim.clone(), id))
     }
 }
 

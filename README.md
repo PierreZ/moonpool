@@ -174,8 +174,9 @@ and under the simulator in its own `#[test]`.
 - `enable_chaos` takes `Chaos` surfaces, each sampled per seed by
   `ChaosMode::Random` or `ChaosMode::Swarm`.
 - `Chaos::Network`: latency, clogs, partitions, black holes, bit flips,
-  random closes, connect failures, clock drift and per-pair latency.
-  `link_latency` sets latency by locality.
+  random closes, connect failures, clock drift, per-pair latency, and
+  datagrams that are lost, doubled or out of order. `link_latency` sets
+  latency by locality.
 - `Chaos::Storage`: corruption, EIO, misdirected and phantom writes, sync
   failures, short transfers, lost directory entries, crash damage,
   degradation, disk failure, and sectors that read wrong for some boots
@@ -306,6 +307,10 @@ and under the simulator in its own `#[test]`.
 ### Networking and RPC
 
 - Raw TCP over `NetworkProvider`: test your own protocol byte for byte.
+- UDP sockets over `DatagramProvider`, for a program whose contract starts at
+  a datagram (DNS, QUIC, a UDP proxy). The simulator loses datagrams on the
+  link, in a partition and in a full receive queue, and delivers some twice
+  or out of order.
 - Unix sockets over `UnixSocketProvider`, for a program that takes its orders
   on its own host. The file of a socket is on the simulated disk and outlives
   its process, so a server that forgets to delete it stays down there too.

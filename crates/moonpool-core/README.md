@@ -19,6 +19,7 @@ and no `Sim*` variants of shipped types. This is FoundationDB's rule.
 | `RandomProvider` | Thread-local RNG | The run's one seeded stream | `random`, `random_range`, `random_bool` |
 | `StorageProvider` | Real filesystem, direct I/O | Simulated disk with faults | `open`, `rename`, `sync_dir`, positioned I/O |
 | `SystemProvider` | `getrusage`, `/proc` | Simulated CPU and disk counters | Cumulative CPU and disk busyness |
+| `DatagramProvider` (outside the bundle) | Real UDP | Simulated UDP with faults | `bind_udp`, `send_to`, `recv_from` |
 | `UnixSocketProvider` (outside the bundle) | Real Unix sockets | Simulated ones, with their files on the simulated disk | `bind_unix`, `connect_unix`, `pair_unix` |
 | `Resolver` (outside the bundle) | OS lookup | Scripted table | `host:port` to addresses |
 

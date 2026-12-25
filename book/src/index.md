@@ -49,7 +49,7 @@ This page is a map of the book. Each entry links to one chapter and says what it
 - [The Provider Pattern](./part2-foundations/04-provider-pattern.md): the `Providers` bundle; `TokioProviders` and `SimProviders`.
 - [Quick Start: Swapping Implementations](./part2-foundations/05-providers-quickstart.md): one generic function, run on Tokio and in the simulator; the forbidden calls.
 - [Deep Dive: Why Providers Exist](./part2-foundations/06-providers-deepdive.md): why not mocks, "never more permissive", static dispatch.
-- [The Six Providers](./part2-foundations/07-provider-traits.md): Time, Task, Network, Random, Storage and System, plus `UnixSocketProvider`, `Resolver` and `select!`.
+- [The Six Providers](./part2-foundations/07-provider-traits.md): Time, Task, Network, Random, Storage and System, plus `DatagramProvider`, `UnixSocketProvider`, `Resolver` and `select!`.
 - [Same Code in Production and Simulation](./part2-foundations/12-same-code.md): no Sim* wrappers; `hint!`, `buggify!` and `cpu_charge` are no-ops in production; lean release builds.
 - [System Under Test vs Test Driver](./part2-foundations/08-process-workload.md): why `Process` and `Workload` are two traits.
 - [Process: Your Server](./part2-foundations/09-process.md): the factory, reboots, the context, `crash_self`.
@@ -70,7 +70,7 @@ This page is a map of the book. Each entry links to one chapter and says what it
 - [Swarm Testing: Masks and Budgets](./part3-building/28-swarm-testing.md): fault masks, budgets, `swarm_operations`, one workload with many behaviours.
 - [Attrition: Process Reboots](./part3-building/09-attrition.md): reboot kinds, swarm regimes, what the fault engine refuses, failure domains.
 - [Correlated Outages and Self-Crashes](./part3-building/30-outages.md): `Chaos::Outage`, what the fault engine judges, `SimContext::crash_self`.
-- [Network Faults](./part3-building/10-network-faults.md): the nine families, partitions, black holes, network masks.
+- [Network Faults](./part3-building/10-network-faults.md): the fault families, partitions, black holes, datagrams, network masks.
 - [Storage Faults](./part3-building/11-storage-faults.md): storage layering, the barrier-bounded crash model, the lost-synced-write oracle.
 - [Shards and the Fault Engine](./part3-building/33-aimed-faults.md): one rule for every reboot, wipe and storage fault; `GroupFaults`, `.only`, `shard!` and `Keep`; fault focus, targeted injection.
 - [Testing the Fault Engine](./part3-building/36-testing-the-engine.md): the order test, the `sim-shards` campaign, and how each is proved to turn red.
@@ -102,7 +102,7 @@ This page is a map of the book. Each entry links to one chapter and says what it
 
 ## Part V: Raw Network Simulation
 
-- [Simulating the Network](./part4-networking/01-simulating-network.md): TCP, not packets; who owns what.
+- [Simulating the Network](./part4-networking/01-simulating-network.md): TCP connections and UDP datagrams, not packets; who owns what.
 - [Typed RPC with moonpool-rpc](./part4-networking/02-rpc.md): driver, endpoints, delivery modes, reply streams, failure monitor.
 - [What moonpool-rpc Promises](./part4-networking/03-rpc-guarantees.md): the promises and the seven campaigns that check them.
 - [Admission, Security and Derive](./part4-networking/04-rpc-operations.md): admission queues, buggify points, security, TLS, the derive macro.

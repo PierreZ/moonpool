@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
     task::Waker,
     time::Duration,
 };
@@ -123,7 +124,7 @@ impl NetworkSimulation {
             self.put_rst_in_flight(dead, now, actions);
         }
         match payload {
-            InFlightPayload::Data(data) => {
+            InFlightPayload::Data(mut data) => {
                 let receiver_reading = receiver
                     .and_then(|id| self.state.connections.get(&id))
                     .is_some_and(|connection| {
@@ -136,10 +137,16 @@ impl NetworkSimulation {
                     self.release_window(sender, data.len(), wakes);
                     return;
                 };
-                let delivered = self.maybe_corrupt_data(receiver, &data, now, actions);
-                self.show_taps(sender, receiver, &delivered);
+                if let Some(flip_count) = self.maybe_flip_bits(&mut data, now) {
+                    crate::assert_reachable!("network: bits flip in a delivered chunk");
+                    actions.record(SimFaultEvent::BitFlip {
+                        connection_id: receiver.0,
+                        flip_count,
+                    });
+                }
+                self.show_taps(sender, receiver, &data);
                 if let Some(connection) = self.state.connections.get_mut(&receiver) {
-                    connection.receive_buffer.extend(delivered);
+                    connection.receive_buffer.extend(data);
                 }
                 wakes.push(self.waiters.reads.take(&receiver));
             }
@@ -308,46 +315,34 @@ impl NetworkSimulation {
         (1 + random_value.leading_zeros()).clamp(min_bits, max_bits)
     }
 
-    fn maybe_corrupt_data(
-        &mut self,
-        id: ConnectionId,
-        data: &[u8],
-        now: Duration,
-        actions: &mut NetworkActions,
-    ) -> Vec<u8> {
-        if data.is_empty() {
-            return Vec::new();
-        }
+    /// Roll the bit-flip coin for `data`, about to land, and corrupt it on a
+    /// hit. Returns how many bits flipped.
+    pub(super) fn maybe_flip_bits(&mut self, data: &mut [u8], now: Duration) -> Option<usize> {
         let chaos = &self.state.config.chaos;
-        if now.saturating_sub(self.last_bit_flip_time) < chaos.bit_flip_cooldown
+        if data.is_empty()
+            || now.saturating_sub(self.last_bit_flip_time) < chaos.bit_flip_cooldown
             || !crate::buggify_with_prob!(chaos.bit_flip_probability)
         {
-            return data.to_vec();
+            return None;
         }
         let count = Self::calculate_flip_bit_count(
             sim_random::<u32>(),
             chaos.bit_flip_min_bits,
             chaos.bit_flip_max_bits,
         );
-        let mut result = data.to_vec();
         let mut positions = BTreeSet::new();
         for _ in 0..count {
             let raw_byte = sim_random::<u64>();
             let raw_bit = sim_random::<u64>();
-            let len = u64::try_from(result.len()).expect("buffer length fits in u64");
+            let len = u64::try_from(data.len()).expect("buffer length fits in u64");
             let byte = usize::try_from(raw_byte % len).expect("index is bounded by buffer length");
             let bit = usize::try_from(raw_bit % 8).expect("bit index is below eight");
             if positions.insert((byte, bit)) {
-                result[byte] ^= 1 << bit;
+                data[byte] ^= 1 << bit;
             }
         }
-        crate::assert_reachable!("network: bits flip in a delivered chunk");
         self.last_bit_flip_time = now;
-        actions.record(SimFaultEvent::BitFlip {
-            connection_id: id.0,
-            flip_count: positions.len(),
-        });
-        result
+        Some(positions.len())
     }
 
     pub(super) fn handle_process_send_buffer(
@@ -499,21 +494,35 @@ impl NetworkSimulation {
     }
 
     /// The time one segment that `id` sends now takes to its peer, whatever
-    /// the segment is: a chunk of data, a FIN or an RST. One draw of the
-    /// write latency, plus the fixed latency of the link, times the gray
-    /// failure of the slower end.
+    /// the segment is: a chunk of data, a FIN or an RST.
     fn sample_link_delay(&self, id: ConnectionId) -> Duration {
-        let base = crate::network::sample_latency(&self.state.config.write_latency);
-        let (extra, slowness) = self.link_quality(id);
-        base.saturating_add(extra).saturating_mul(slowness)
+        self.sample_segment_delay(self.link_quality(id))
     }
 
-    /// The link from `id` to its peer: the fixed latency of the pair, and
-    /// the factor by which the slower of its two ends slows every segment.
+    /// The time one segment takes on a link of this quality. One draw of the
+    /// write latency, plus the fixed latency of the link, times the gray
+    /// failure of the slower end.
+    pub(super) fn sample_segment_delay(&self, (extra, slowness): (Duration, u32)) -> Duration {
+        crate::network::sample_latency(&self.state.config.write_latency)
+            .saturating_add(extra)
+            .saturating_mul(slowness)
+    }
+
+    /// The link from `id` to its peer.
     pub(super) fn link_quality(&self, id: ConnectionId) -> (Duration, u32) {
         let (local, remote) = self
             .connection(id)
             .map_or((None, None), |c| (c.local_ip, c.remote_ip));
+        self.link_quality_between(local, remote)
+    }
+
+    /// The link from `local` to `remote`: the fixed latency of the pair, and
+    /// the factor by which the slower of its two ends slows every segment.
+    pub(super) fn link_quality_between(
+        &self,
+        local: Option<IpAddr>,
+        remote: Option<IpAddr>,
+    ) -> (Duration, u32) {
         let extra = local
             .zip(remote)
             .and_then(|pair| self.state.pair_latencies.get(&pair).copied())

@@ -15,6 +15,8 @@ mod woken_drive;
 
 #[path = "network/backlog.rs"]
 mod backlog;
+#[path = "network/datagram.rs"]
+mod datagram;
 #[path = "network/endpoints.rs"]
 mod endpoints;
 #[path = "network/failure_model.rs"]

@@ -1,4 +1,4 @@
-//! Connection faults: partitions, random closes and black holes.
+//! Link and connection faults: partitions, clogs, random closes and black holes.
 
 use std::{collections::BTreeSet, net::IpAddr, time::Duration};
 
@@ -26,7 +26,7 @@ fn draw_fault_direction() -> (bool, bool) {
 /// Keep the later of the deadline in `slot` and `deadline`. Returns whether
 /// `deadline` is the one in force, so its clear event must be scheduled; a
 /// slot that already holds a later deadline keeps it and its own event.
-fn keep_later_deadline(slot: &mut Duration, deadline: Duration) -> bool {
+pub(super) fn keep_later_deadline(slot: &mut Duration, deadline: Duration) -> bool {
     if *slot > deadline {
         return false;
     }
@@ -90,6 +90,7 @@ impl NetworkSimulation {
             .values()
             .filter(|connection| !connection.flags.is_closed())
             .filter_map(|connection| connection.local_ip)
+            .chain(self.datagrams.hosts())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
@@ -167,10 +168,10 @@ impl NetworkSimulation {
     ///
     /// `clog_rate` is clogs per simulated second for the whole network, not a
     /// per-write coin, so traffic volume does not raise it. Each clog holds
-    /// every open connection of the chosen IP for one `clog_duration` draw:
-    /// its sends, its receives, or both (FDB `ClogDefault`), but not a
-    /// connection of the IP to itself, which FDB does not clog either
-    /// (`SimClogging::getRecvDelay`). Clogs only
+    /// every open connection and every UDP socket of the chosen IP for one
+    /// `clog_duration` draw: its sends, its receives, or both (FDB
+    /// `ClogDefault`), but not the traffic of the IP to itself, which FDB does
+    /// not clog either (`SimClogging::getRecvDelay`). Clogs only
     /// delay; nothing is dropped. Clogs may overlap, as in FDB; an
     /// overlapping clog keeps the later deadline.
     pub(super) fn randomly_trigger_clogs(&mut self, now: Duration) -> NetworkActions {
@@ -187,6 +188,7 @@ impl NetworkSimulation {
                 !connection.flags.is_closed() && connection.local_ip != connection.remote_ip
             })
             .filter_map(|connection| connection.local_ip)
+            .chain(self.datagrams.hosts())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
@@ -217,6 +219,7 @@ impl NetworkSimulation {
                 actions.extend(self.clog_read_until(id, deadline));
             }
         }
+        actions.extend(self.clog_datagrams_until(ip, (clog_send, clog_recv), deadline));
         let direction = match (clog_send, clog_recv) {
             (true, true) => "both",
             (true, false) => "send",

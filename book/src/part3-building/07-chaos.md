@@ -24,7 +24,7 @@ The **code** side is the shipped program. `buggify!` makes a rare-but-legal deci
 
 | Variant | What it does | Chapter |
 |---------|--------------|---------|
-| `Chaos::Network(mode)` | Clogs, partitions, bit flips, random closes, connect failures, clock drift, buggified delays, slow pairs, black holes, at the TCP connection level. | [Network Faults](10-network-faults.md) |
+| `Chaos::Network(mode)` | Clogs, partitions, bit flips, random closes, connect failures, clock drift, buggified delays, slow pairs, black holes, at the TCP connection level. Datagrams that are lost, doubled or out of order, on UDP sockets. | [Network Faults](10-network-faults.md) |
 | `Chaos::Storage(mode)` | Corruption, EIO, misdirected and phantom writes, sync failures, short transfers, lost directory entries, crash damage, stalls and throttles, disk failure. | [Storage Faults](11-storage-faults.md), [Shards and the Fault Engine](33-aimed-faults.md) |
 | `Chaos::Attrition { config, mode }` | Reboots processes one at a time (or one failure domain at a time). The fault engine judges each reboot against the shards each group protects. One injector per entry. | [Attrition](09-attrition.md) |
 | `Chaos::Outage { config, mode }` | A correlated outage: every process of the named groups loses power in the same tick, and each comes back on its own delay. At most once per run. | [Correlated Outages](30-outages.md) |

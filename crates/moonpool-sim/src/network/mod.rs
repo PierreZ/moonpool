@@ -1,11 +1,16 @@
-//! Network simulation: TCP-like streams over logical time, and their faults,
-//! and the Unix sockets of a host.
+//! Network simulation: TCP-like streams and UDP datagrams over logical time,
+//! their faults, and the Unix sockets of a host.
 //!
 //! Code reaches the network through [`NetworkProvider`](crate::NetworkProvider).
 //! In simulation the provider is a [`SimNetworkProvider`]: `bind`, `connect`
 //! and `accept` complete after a simulated latency, and stream bytes travel
 //! through the network engine in chunks, with a bounded send window per
 //! direction and a bounded accept backlog per listener.
+//!
+//! The same provider implements [`DatagramProvider`](crate::DatagramProvider)
+//! for code whose contract starts at a UDP datagram. Datagrams use the same
+//! links. Nothing repairs a loss for them, and the receive queue of a socket is
+//! bounded.
 //!
 //! The same provider implements [`UnixSocketProvider`](crate::UnixSocketProvider)
 //! for programs of one host. No link is between them, so no fault family strikes
@@ -31,6 +36,12 @@
 //! | [`BuggifiedDelay`](NetworkFault::BuggifiedDelay) | Timers fire late |
 //! | [`PairLatency`](NetworkFault::PairLatency) | One IP pair stays slow for the whole run |
 //! | [`BlackHole`](NetworkFault::BlackHole) | Sends on a connection vanish silently and forever |
+//! | [`DatagramLoss`](NetworkFault::DatagramLoss) | A UDP datagram never arrives |
+//! | [`DatagramDuplication`](NetworkFault::DatagramDuplication) | A UDP datagram arrives twice |
+//! | [`DatagramReordering`](NetworkFault::DatagramReordering) | A UDP datagram arrives after later ones |
+//!
+//! A partition loses the datagrams that cross it, where it holds the bytes of
+//! a stream. A clog holds both, and bits flip in both.
 //!
 //! Partial reads and writes are TCP behavior, not a fault family: buggify
 //! drives them, and the mask leaves them alone.
@@ -51,7 +62,7 @@ pub mod sim;
 
 // Re-export configuration
 pub use config::{
-    ChaosConfiguration, ConnectFailureMode, LatencyDistribution, LinkLatencyConfig,
+    ChaosConfiguration, ConnectFailureMode, DatagramChaos, LatencyDistribution, LinkLatencyConfig,
     NetworkConfiguration, NetworkFault, NetworkFaultMask, PartitionStrategy, sample_duration,
     sample_latency,
 };

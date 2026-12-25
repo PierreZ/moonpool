@@ -98,6 +98,9 @@ pub const NETWORK_FAULTS: &[(&str, NetworkFault)] = &[
     ("buggified_delay", NetworkFault::BuggifiedDelay),
     ("pair_latency", NetworkFault::PairLatency),
     ("black_hole", NetworkFault::BlackHole),
+    ("datagram_loss", NetworkFault::DatagramLoss),
+    ("datagram_duplication", NetworkFault::DatagramDuplication),
+    ("datagram_reordering", NetworkFault::DatagramReordering),
 ];
 
 /// The storage fault families a config can name, and their mask bits.

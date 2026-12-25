@@ -61,7 +61,7 @@ validation and protocol negotiation are not exercised. moonpool-rpc has a
 carries no TLS.
 
 **Real TCP congestion.** moonpool-sim models connection-level faults and
-end-to-end [flow control](../part3-building/10-network-faults.md#flow-control),
+end-to-end [flow control](../part3-building/10-network-faults.md#deployment-shape),
 a fixed byte window per direction that a slow reader fills. It does not model
 congestion algorithms, window autotuning or retransmission timers. A bug that
 only appears under a kernel's congestion behavior is not found. A bug that

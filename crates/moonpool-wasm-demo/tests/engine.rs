@@ -144,6 +144,7 @@ fn the_fault_tables_name_every_family_of_the_simulator() {
 
 #[test]
 fn a_swarm_seed_names_its_families_and_keeps_them_out_of_the_events() {
+    use moonpool_wasm_demo::engine::{NETWORK_FAULTS, STORAGE_FAULTS};
     let config = RunConfig {
         seed: 3,
         swarm: true,
@@ -156,7 +157,10 @@ fn a_swarm_seed_names_its_families_and_keeps_them_out_of_the_events() {
     };
     let swarm = run(&config).expect("valid config");
     let families = swarm.families.expect("a run with chaos names its families");
-    assert!(families.network.len() < 9 || families.storage.len() < 12);
+    assert!(
+        families.network.len() < NETWORK_FAULTS.len()
+            || families.storage.len() < STORAGE_FAULTS.len()
+    );
     assert!(
         swarm.faults.iter().all(|f| f.kind != "chaos_families"),
         "the families are not a fault of the run"

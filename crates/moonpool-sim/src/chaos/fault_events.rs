@@ -182,6 +182,38 @@ pub enum SimFaultEvent {
         /// Number of bits flipped.
         flip_count: usize,
     },
+    /// A UDP datagram was lost by chaos.
+    DatagramLost {
+        /// The address it left from.
+        from: String,
+        /// The address it was for.
+        to: String,
+    },
+    /// The network carried a datagram twice: it arrives, and a second copy of
+    /// it arrives later.
+    DatagramDuplicated {
+        /// The address it left from.
+        from: String,
+        /// The address it was for.
+        to: String,
+    },
+    /// The network let a datagram fall behind: it arrives late, and those sent
+    /// after it do not wait for it.
+    DatagramReordered {
+        /// The address it left from.
+        from: String,
+        /// The address it was for.
+        to: String,
+    },
+    /// Bit flip corruption injected in a UDP datagram.
+    DatagramCorrupted {
+        /// The address it left from.
+        from: String,
+        /// The address it was for.
+        to: String,
+        /// Number of bits flipped.
+        flip_count: usize,
+    },
 
     // -- Storage --
     /// Read fault injected (sector marked as faulted).
@@ -260,7 +292,8 @@ pub enum SimFaultEvent {
     /// run with network or storage chaos. Read-only: it reports the seed's
     /// sampled profile (after `ChaosMode::Swarm` and the caller's masks) and
     /// draws nothing. Each list is family names, comma separated, in mask
-    /// order (`NetworkFault::name`, `StorageFault::name`).
+    /// order (`NetworkFault::name`, `StorageFault::name`). The families that
+    /// strike datagrams only come in a second record, with the first datagram.
     ChaosFamilies {
         /// The network fault families that can fire in this run.
         network: String,
@@ -373,6 +406,10 @@ impl SimFaultEvent {
             Self::RandomClose { .. } => "random_close",
             Self::BlackHole { .. } => "black_hole",
             Self::BitFlip { .. } => "bit_flip",
+            Self::DatagramLost { .. } => "datagram_lost",
+            Self::DatagramDuplicated { .. } => "datagram_duplicated",
+            Self::DatagramReordered { .. } => "datagram_reordered",
+            Self::DatagramCorrupted { .. } => "datagram_corrupted",
             Self::StorageReadFault { .. } => "storage_read_fault",
             Self::StorageWriteFault { .. } => "storage_write_fault",
             Self::StorageSyncFault { .. } => "storage_sync_fault",

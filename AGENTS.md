@@ -159,5 +159,6 @@ the code does not show:
   `changing-the-world` skill gives the reading order and maps our types to its
   files. A change that leaves the world's behaviour alone (docs, a report, a lint)
   does not need this pass.
-- moonpool simulates connections (TCP), not packets.
+- moonpool simulates what an application sees at its socket, TCP connections
+  and UDP datagrams, not packets.
 - `REVIEW.md` is what a reviewer checks.

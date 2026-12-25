@@ -8,9 +8,9 @@
 //! reset, never a clean EOF. A listener bound by a name is served by the
 //! machine that bound it, so faults on that machine reach its connections.
 
-use crate::backlog::counting_waker;
 use crate::poll_io::{poll_read_once, poll_write_once};
 use crate::sync_drive::drive;
+use crate::wakes::counting_waker;
 use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use moonpool_sim::{
     DeathNotice, LatencyDistribution, NetworkConfiguration, NetworkProvider, SimWorld,
@@ -21,10 +21,6 @@ use std::{
     io,
     net::IpAddr,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -172,21 +168,17 @@ fn a_random_close_wakes_a_clogged_reader_and_writer() {
     sim.clog_write(client.connection_id());
     sim.clog_read(server.connection_id());
 
-    let (writer, reader) = (Arc::default(), Arc::default());
-    let waits = Pin::new(&mut client).poll_write(
-        &mut Context::from_waker(&counting_waker(&writer)),
-        b"parked",
-    );
+    let (writer, writer_waker) = counting_waker();
+    let (reader, reader_waker) = counting_waker();
+    let waits =
+        Pin::new(&mut client).poll_write(&mut Context::from_waker(&writer_waker), b"parked");
     assert!(waits.is_pending());
-    let waits = Pin::new(&mut server).poll_read(
-        &mut Context::from_waker(&counting_waker(&reader)),
-        &mut [0_u8; 1],
-    );
+    let waits =
+        Pin::new(&mut server).poll_read(&mut Context::from_waker(&reader_waker), &mut [0_u8; 1]);
     assert!(waits.is_pending());
 
     sim.close_connection_asymmetric(client.connection_id(), true, true);
-    let woken = |count: &AtomicUsize| count.load(Ordering::SeqCst);
-    assert_eq!((woken(&writer), woken(&reader)), (1, 1));
+    assert_eq!((writer.get(), reader.get()), (1, 1));
     assert!(matches!(
         poll_write_once(&mut client, b"late"),
         Poll::Ready(Err(_))
