@@ -34,6 +34,9 @@ use crate::network::NetworkConfiguration;
 
 use super::{ConnectionId, ListenerId};
 
+/// Where the ephemeral ports start: the IANA dynamic range.
+pub(super) const FIRST_EPHEMERAL_PORT: u16 = 49_152;
+
 /// A temporary connection clog.
 #[derive(Debug)]
 pub(crate) struct ClogState {
@@ -455,7 +458,7 @@ impl NetworkState {
         Self {
             next_connection_id: 0,
             next_listener_id: 0,
-            next_ephemeral_port: 49_152,
+            next_ephemeral_port: FIRST_EPHEMERAL_PORT,
             config,
             connections: BTreeMap::new(),
             bound: BTreeMap::new(),

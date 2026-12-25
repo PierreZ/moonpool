@@ -60,7 +60,6 @@ pub(crate) fn failed_seed_report(
 ) -> FailedSeedReport {
     let events = timeline.snapshot(SIM_FAULT_EVENT_NAME);
     let mut regimes = Vec::new();
-    let mut families = Vec::new();
     let fault_counts = census.counts.clone();
     let mut struck: Vec<&TraceEvent> = Vec::new();
     for event in &events {
@@ -70,21 +69,20 @@ pub(crate) fn failed_seed_report(
                     regimes.extend(list.split(',').map(str::to_owned));
                 }
             }
-            Some("chaos_families") => {
-                for side in ["network", "storage"] {
-                    if let Some(list) = event.str(side)
-                        && !list.is_empty()
-                    {
-                        let names: Vec<&str> = list.split(',').collect();
-                        families.push(format!("{side}: {}", names.join(", ")));
-                    }
-                }
-            }
             Some(_) if is_repair(event) || census_key(event).is_some() => struck.push(event),
             _ => {}
         }
     }
-    regimes.extend(families);
+    for side in ["network: ", "storage: "] {
+        let names: Vec<&str> = census
+            .families_on
+            .iter()
+            .filter_map(|family| family.strip_prefix(side))
+            .collect();
+        if !names.is_empty() {
+            regimes.push(format!("{side}{}", names.join(", ")));
+        }
+    }
     let first_violation =
         first_violation.map(|(message, time_ms)| FirstViolation { message, time_ms });
     let until = first_violation

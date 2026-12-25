@@ -21,10 +21,11 @@ use crate::{
 
 use super::{
     ConnectionId, ListenerId, NetworkEvent,
+    datagram::DatagramNetwork,
     event::NetworkOperationId,
     state::{
-        BoundListener, CloseReason, ConnectionFlags, ConnectionState, DeathNotice, NetworkState,
-        SendChunk, SendWindow,
+        BoundListener, CloseReason, ConnectionFlags, ConnectionState, DeathNotice,
+        FIRST_EPHEMERAL_PORT, NetworkState, SendChunk, SendWindow,
     },
     unix::UnixNetwork,
 };
@@ -119,6 +120,8 @@ pub(crate) struct NetworkSimulation {
     operation_waiters: WakerRegistry<NetworkOperationId>,
     /// Shown every delivery of stream bytes.
     pub(super) taps: TapSlot,
+    /// The UDP sockets, and the datagrams between them.
+    pub(super) datagrams: DatagramNetwork,
     /// The Unix sockets, and the bytes between them.
     pub(super) unix: UnixNetwork,
 }
@@ -150,6 +153,10 @@ fn validate_config(config: &NetworkConfiguration) {
         "tcp_send_window_bytes must be positive: a zero window parks every write"
     );
     assert!(
+        config.udp_receive_buffer_bytes > 0,
+        "udp_receive_buffer_bytes must be positive"
+    );
+    assert!(
         config.chaos.partial_write_max_bytes > 0,
         "partial_write_max_bytes must be positive: a partial write sends at least one byte"
     );
@@ -157,6 +164,21 @@ fn validate_config(config: &NetworkConfiguration) {
         config.chaos.bit_flip_min_bits <= config.chaos.bit_flip_max_bits,
         "bit_flip_min_bits must not exceed bit_flip_max_bits"
     );
+}
+
+/// Scan the IANA dynamic-port range once, starting at the deterministic
+/// `cursor`, for a port that `is_free`.
+pub(super) fn allocate_ephemeral_port(
+    cursor: &mut u16,
+    is_free: impl Fn(u16) -> bool,
+) -> Option<u16> {
+    (FIRST_EPHEMERAL_PORT..=u16::MAX)
+        .map(|_| {
+            let port = *cursor;
+            *cursor = port.checked_add(1).unwrap_or(FIRST_EPHEMERAL_PORT);
+            port
+        })
+        .find(|port| is_free(*port))
 }
 
 impl NetworkSimulation {
@@ -178,6 +200,7 @@ impl NetworkSimulation {
             accept_reservations: BTreeMap::new(),
             accept_ready_at: BTreeMap::new(),
             operation_waiters: WakerRegistry::default(),
+            datagrams: DatagramNetwork::default(),
             unix: UnixNetwork::default(),
         }
     }
@@ -248,20 +271,15 @@ impl NetworkSimulation {
         Ok((id, resolved))
     }
 
-    /// Scan the IANA dynamic-port range once, starting at the deterministic
-    /// cursor. A live explicit bind in that range also occupies its port.
+    /// A live explicit bind in the ephemeral range also occupies its port.
     fn allocate_ephemeral_addr(&mut self, socket: SocketAddr) -> Result<String, io::ErrorKind> {
-        const START: u16 = 49_152;
-        const COUNT: usize = u16::MAX as usize - START as usize + 1;
-        for _ in 0..COUNT {
-            let port = self.state.next_ephemeral_port;
-            self.state.next_ephemeral_port = if port == u16::MAX { START } else { port + 1 };
-            let candidate = SocketAddr::new(socket.ip(), port).to_string();
-            if !self.state.bound.contains_key(&candidate) {
-                return Ok(candidate);
-            }
-        }
-        Err(io::ErrorKind::AddrNotAvailable)
+        let bound = &self.state.bound;
+        let address = |port| SocketAddr::new(socket.ip(), port).to_string();
+        allocate_ephemeral_port(&mut self.state.next_ephemeral_port, |port| {
+            !bound.contains_key(&address(port))
+        })
+        .map(address)
+        .ok_or(io::ErrorKind::AddrNotAvailable)
     }
 
     /// Release the address `id` holds, if it still holds it (a later bind may
@@ -1070,6 +1088,15 @@ impl NetworkSimulation {
                 self.handle_process_send_buffer(connection_id, now, &mut actions, &mut wakes);
                 wakes.append(self.reap_if_finished(connection_id));
             }
+            NetworkEvent::DatagramArrival { datagram_id } => {
+                self.handle_datagram_arrival(datagram_id, now, &mut actions, &mut wakes);
+            }
+            NetworkEvent::DatagramClogClear {
+                ip,
+                expected_deadline,
+            } => {
+                self.handle_datagram_clog_clear(ip, expected_deadline, now, &mut wakes);
+            }
             NetworkEvent::UnixConnection { socket } => {
                 self.handle_unix_connection(socket, &mut wakes);
             }
@@ -1117,6 +1144,7 @@ impl NetworkSimulation {
         for connection in connections {
             wakes.append(self.close_aborted(connection));
         }
+        wakes.append(self.close_all_udp());
         wakes.append(self.close_all_unix());
         wakes.extend(self.waiters.reads.drain().map(|(_, waker)| waker));
         for waiters in [
@@ -1274,14 +1302,16 @@ impl NetworkSimulation {
     }
 
     pub(crate) fn connection_base_latency(&mut self, id: ConnectionId) -> Duration {
-        let range = self.state.config.chaos.max_pair_latency.clone();
-        let link = self.state.config.link_latency.clone();
-        let Some((local, remote)) = self
-            .connection(id)
+        self.connection(id)
             .and_then(|c| Some((c.local_ip?, c.remote_ip?)))
-        else {
-            return Duration::ZERO;
-        };
+            .map_or(Duration::ZERO, |(local, remote)| {
+                self.pair_base_latency(local, remote)
+            })
+    }
+
+    /// The fixed extra latency of the link from `local` to `remote`, sampled
+    /// at first contact.
+    pub(super) fn pair_base_latency(&mut self, local: IpAddr, remote: IpAddr) -> Duration {
         // A pair samples its fixed extra latency once and keeps it for the rest
         // of the run. Checking the cache *before* the configuration means
         // recovery mode (which zeroes `max_pair_latency`) stops new pairs from
@@ -1289,6 +1319,8 @@ impl NetworkSimulation {
         if let Some(latency) = self.pair_latency(local, remote) {
             return latency;
         }
+        let range = self.state.config.chaos.max_pair_latency.clone();
+        let link = self.state.config.link_latency.clone();
         if range.end.is_zero() && link.is_none() {
             return Duration::ZERO;
         }

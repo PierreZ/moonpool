@@ -29,7 +29,8 @@ There is no tokio runtime inside a simulation. Everything runs on the [determini
 
 | Forbidden | Use instead |
 |-----------|-------------|
-| `tokio::net::{TcpStream, TcpListener, UdpSocket}` | `network.connect(addr)`, `network.bind(addr)` |
+| `tokio::net::{TcpStream, TcpListener}` | `network.connect(addr)`, `network.bind(addr)` |
+| `tokio::net::UdpSocket` | `network.bind_udp(addr)` (`DatagramProvider`) |
 | `tokio::net::{UnixStream, UnixListener}` | `network.connect_unix(path)`, `network.bind_unix(path)`, `network.pair_unix()` (`UnixSocketProvider`) |
 | `std::net::*`, `std::os::unix::net::*` for live I/O | `NetworkProvider`, `UnixSocketProvider` |
 | `tokio::net::lookup_host`, `ToSocketAddrs` | a `Resolver`: `TokioResolver` in production, `moonpool_sim::ScriptedResolver` in simulation |

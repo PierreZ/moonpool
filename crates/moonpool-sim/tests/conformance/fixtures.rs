@@ -25,6 +25,10 @@ pub(crate) trait Fixtures {
     /// Returns `None` for runtimes that don't reject unknown targets (so the
     /// contract skips that assertion there).
     fn unbound_addr(&self) -> Option<String>;
+
+    /// Whether a send to an address that no datagram can reach is refused. The
+    /// kernel of macOS checks neither the port nor the IP version.
+    fn refuses_impossible_destinations(&self) -> bool;
 }
 
 /// Fixtures for the runtimes on the real system, Tokio and compio: loopback sockets + a temp directory.
@@ -65,6 +69,10 @@ impl Fixtures for OsFixtures {
         // Port 1 on loopback is privileged and unbound: connect is refused fast.
         Some("127.0.0.1:1".to_string())
     }
+
+    fn refuses_impossible_destinations(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
 }
 
 /// Fixtures for the deterministic simulator: a process-local logical address.
@@ -91,5 +99,9 @@ impl Fixtures for SimFixtures {
 
     fn unbound_addr(&self) -> Option<String> {
         Some("10.0.1.1:1".to_string())
+    }
+
+    fn refuses_impossible_destinations(&self) -> bool {
+        true
     }
 }

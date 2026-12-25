@@ -51,6 +51,7 @@ These direct calls break determinism. Never use them in code that will run under
 | `tokio::select!` | `moonpool::select!` (seeded branch offset) |
 | `tokio::net::TcpStream::connect()` | `providers.network().connect()` |
 | `tokio::net::TcpListener::bind()` | `providers.network().bind()` |
+| `tokio::net::UdpSocket::bind()` | `providers.network().bind_udp()` |
 | `tokio::net::UnixStream::connect()` | `providers.network().connect_unix()` |
 | `tokio::net::UnixListener::bind()` | `providers.network().bind_unix()` |
 | `tokio::net::lookup_host()` | a `Resolver` |

@@ -197,7 +197,7 @@
 //!
 //! | Surface | What it does |
 //! |---------|--------------|
-//! | [`Chaos::Network`] | Partitions, clogs, bit flips, random closes, connect failures, clock drift, black holes ([`NetworkConfiguration`], [`ChaosConfiguration`]) |
+//! | [`Chaos::Network`] | Partitions, clogs, bit flips, random closes, connect failures, clock drift, black holes, datagrams lost, doubled or out of order ([`NetworkConfiguration`], [`ChaosConfiguration`]) |
 //! | [`Chaos::Storage`] | Corruption, `EIO`, misdirected and phantom writes, sync failures, crash damage to unsynced sectors, disk stalls, disk failure ([`StorageConfiguration`]) |
 //! | [`Chaos::Attrition`] | Kills, wipes and restarts processes; the fault engine admits each one ([`Attrition`], [`AttritionScope`]) |
 //! | [`Chaos::Outage`] | A correlated power loss of whole process groups ([`Outage`]) |
@@ -277,8 +277,8 @@
 //! - [`network`]: [`SimNetworkProvider`], TCP-like streams with latency,
 //!   send windows ([`tcp_send_window_bytes`](SimulationBuilder::tcp_send_window_bytes)),
 //!   listener backlogs and distance-based latency
-//!   ([`link_latency`](SimulationBuilder::link_latency)), and Unix sockets
-//!   ([`UnixSocketProvider`]).
+//!   ([`link_latency`](SimulationBuilder::link_latency)), UDP sockets
+//!   ([`DatagramProvider`]) and Unix sockets ([`UnixSocketProvider`]).
 //! - [`storage`]: [`SimStorageProvider`] over one file image per file
 //!   ([`FileImage`]), with a barrier-bounded crash model: at a crash, each
 //!   sector written since the last sync resolves on its own to old, new, lost
@@ -340,10 +340,11 @@
 
 // Re-export core types for convenience
 pub use moonpool_core::{
-    Detach, DiskCounters, DiskSpace, MachineMemory, NetworkProvider, OpenOptions, Providers,
-    RandomProvider, Resolver, SimulationError, SimulationResult, StorageFile, StorageProvider,
-    SystemProvider, SystemSample, TaskProvider, TcpListenerTrait, TimeError, TimeProvider,
-    UnixListenerTrait, UnixSocketProvider, check_unix_path,
+    DatagramProvider, DatagramSocket, Detach, DiskCounters, DiskSpace, MachineMemory,
+    NetworkProvider, OpenOptions, Providers, RandomProvider, Resolver, SimulationError,
+    SimulationResult, StorageFile, StorageProvider, SystemProvider, SystemSample, TaskProvider,
+    TcpListenerTrait, TimeError, TimeProvider, UnixListenerTrait, UnixSocketProvider,
+    check_unix_path,
 };
 // Local (non-`Send`) provider traits: the sim backends implement them too, so
 // code written for a thread-per-core runtime runs under simulation.
@@ -455,9 +456,9 @@ pub use observability::{
 
 // Network exports
 pub use network::{
-    ChaosConfiguration, ConnectFailureMode, DeathNotice, DeliveredBytes, LatencyDistribution,
-    LinkLatencyConfig, NetworkConfiguration, NetworkFault, NetworkFaultMask, NetworkTap,
-    PartitionStrategy, SimNetworkProvider, sample_duration, sample_latency,
+    ChaosConfiguration, ConnectFailureMode, DatagramChaos, DeathNotice, DeliveredBytes,
+    LatencyDistribution, LinkLatencyConfig, NetworkConfiguration, NetworkFault, NetworkFaultMask,
+    NetworkTap, PartitionStrategy, SimNetworkProvider, sample_duration, sample_latency,
 };
 
 // Storage exports

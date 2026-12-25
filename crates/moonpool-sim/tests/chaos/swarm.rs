@@ -14,7 +14,10 @@
 //! so it exercises the swarm-configured network provider without that coupling.
 
 use async_trait::async_trait;
-use moonpool_sim::{Chaos, ChaosMode, NetworkProvider, SimContext, SimulationBuilder, Workload};
+use moonpool_sim::{
+    Chaos, ChaosMode, DatagramProvider, DatagramSocket, NetworkProvider, SimContext,
+    SimulationBuilder, Workload,
+};
 
 /// Minimal workload: touches the swarm-configured network provider via `bind`
 /// and fires a coverage gate. Always completes, regardless of fault subset.
@@ -139,6 +142,7 @@ fn each_swarm_seed_records_its_families_once() {
         for name in net.split(',').filter(|n| !n.is_empty()) {
             assert!(network.contains(&name), "{name} is a network family");
             assert_ne!(name, "bit_flip", "the mask removed bit_flip");
+            assert!(!name.contains("datagram"), "no datagram was sent");
         }
         for name in sto.split(',').filter(|n| !n.is_empty()) {
             assert!(storage.contains(&name), "{name} is a storage family");
@@ -148,6 +152,75 @@ fn each_swarm_seed_records_its_families_once() {
         seen.iter().any(|s| s != &seen[0]),
         "the seeds draw different subsets"
     );
+}
+
+/// Sends one datagram to a port of its own host that nobody holds.
+struct OneDatagram;
+
+#[async_trait]
+impl Workload for OneDatagram {
+    fn name(&self) -> &'static str {
+        "client"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> moonpool_sim::SimulationResult<()> {
+        let socket = ctx.network().bind_udp("0.0.0.0:0").await?;
+        let nobody = std::net::SocketAddr::from(([0, 0, 0, 0], 9));
+        socket.send_to(b"hello", nobody).await?;
+        Ok(())
+    }
+}
+
+/// The families that strike datagrams only come in a record of their own, with
+/// the first datagram: a program that sends none has no use for them, and
+/// `each_swarm_seed_records_its_families_once` shows that its report does not
+/// name them.
+#[test]
+fn the_datagram_families_come_with_the_first_datagram() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let report = SimulationBuilder::new()
+        .enable_chaos([Chaos::Network(ChaosMode::Swarm)])
+        .set_iterations(20)
+        .set_debug_seeds((1..=20).collect())
+        .workload(OneDatagram)
+        .invariant(Families {
+            cursor: std::cell::Cell::new(0),
+            seen: seen.clone(),
+        })
+        .run()
+        .expect("simulation configuration is valid");
+    assert_eq!(report.failed_runs, 0);
+    let seen = seen.lock().expect("families lock");
+    let (datagrams, others): (Vec<_>, Vec<_>) = seen
+        .iter()
+        .map(|(network, _)| network.as_str())
+        .partition(|network| network.contains("datagram"));
+    assert_eq!(others.len(), 20, "one record per seed");
+    let names: Vec<&str> = datagrams
+        .iter()
+        .flat_map(|names| names.split(','))
+        .collect();
+    let mut on = 0;
+    for family in [
+        "datagram_loss",
+        "datagram_duplication",
+        "datagram_reordering",
+    ] {
+        let seeds = names.iter().filter(|name| **name == family).count();
+        assert!(
+            (1..20).contains(&seeds),
+            "the swarm leaves {family} off on some seeds: {seeds}"
+        );
+        assert_eq!(
+            report
+                .families_never_struck
+                .get(&format!("network: {family}")),
+            Some(&(seeds as u64)),
+            "a datagram that stays on its host meets no fault"
+        );
+        on += seeds;
+    }
+    assert_eq!(on, names.len(), "nothing else is in that record: {names:?}");
 }
 
 /// A run without network or storage chaos records no `chaos_families` event.

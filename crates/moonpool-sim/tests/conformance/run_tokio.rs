@@ -3,6 +3,7 @@
 //! network contracts against the simulation.
 
 use crate::contract_bundle::bundle_contract;
+use crate::contract_datagram::datagram_contract;
 use crate::contract_network::network_contract;
 use crate::contract_random::random_contract;
 use crate::contract_storage::storage_contract;
@@ -11,7 +12,7 @@ use crate::contract_time::time_contract;
 #[cfg(target_os = "linux")]
 use crate::contract_unix::unix_contract;
 use crate::fixtures::OsFixtures;
-use moonpool_core::TokioProviders;
+use moonpool_core::{TokioNetworkProvider, TokioProviders};
 
 /// Build a current-thread runtime with IO and time enabled (the production shape).
 fn rt() -> tokio::runtime::Runtime {
@@ -49,6 +50,14 @@ fn tokio_network_contract() {
 #[test]
 fn tokio_unix_contract() {
     rt().block_on(unix_contract(&TokioProviders::new(), &OsFixtures::new()));
+}
+
+#[test]
+fn tokio_datagram_contract() {
+    rt().block_on(datagram_contract(
+        &TokioNetworkProvider::new(),
+        &OsFixtures::new(),
+    ));
 }
 
 #[test]

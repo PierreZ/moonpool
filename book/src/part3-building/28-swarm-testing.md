@@ -16,7 +16,7 @@ The fix is counterintuitive. For each run, turn **off** a random subset of featu
 
 | Surface | What `Swarm` draws per seed |
 |---------|-----------------------------|
-| `Chaos::Network(Swarm)` | One coin each for clog, partition, bit flip, random close, connect failure, clock drift, buggified delay, pair latency and black hole. |
+| `Chaos::Network(Swarm)` | One coin each for clog, partition, bit flip, random close, connect failure, clock drift, buggified delay, pair latency, black hole and datagram loss. |
 | `Chaos::Storage(Swarm)` | One coin each for read and write corruption, crash damage, misdirected reads and writes, phantom writes, sync failure, disk stall, disk throttle, disk failure, short transfer, directory-entry loss, read EIO and write EIO. |
 | `Chaos::Attrition { mode: Swarm, .. }` | Seven draws: every weight to 0 on half the seeds (the never-reboot regime), one mask per reboot kind, a recovery-delay range scaled to 50% to 200% of the configured one, with `.cluster()` a failure scope among the populated ones, and an interval between rounds scaled to 25% to 200%. All three kinds masked off never reboots either. |
 | `Chaos::Outage { mode: Swarm, .. }` | Two draws: no outage on half the seeds, and no straggler on half the rest. |
@@ -72,7 +72,7 @@ SimulationBuilder::new()
     .tune_storage_chaos(|storage| storage.shorn_write_probability = 0.05)
 ```
 
-The `NetworkFault` families are `Clog`, `Partition`, `BitFlip`, `RandomClose`, `ConnectFailure`, `ClockDrift`, `BuggifiedDelay`, `PairLatency` and `BlackHole`. The `StorageFault` families are `Corruption`, `ReadEio`, `WriteEio`, `Misdirect`, `PhantomWrite`, `SyncFailure`, `ShortTransfer`, `DirEntryLoss`, `CrashDamage`, `Degradation`, `DiskFailure`, `DroppedMutationDiscard` and `WritebackError`. Partial reads and writes are TCP behaviour driven by buggify, not a family, so no mask touches them.
+The `NetworkFault` families are `Clog`, `Partition`, `BitFlip`, `RandomClose`, `ConnectFailure`, `ClockDrift`, `BuggifiedDelay`, `PairLatency`, `BlackHole`, `DatagramLoss`, `DatagramDuplication` and `DatagramReordering`. The `StorageFault` families are `Corruption`, `ReadEio`, `WriteEio`, `Misdirect`, `PhantomWrite`, `SyncFailure`, `ShortTransfer`, `DirEntryLoss`, `CrashDamage`, `Degradation`, `DiskFailure`, `DroppedMutationDiscard` and `WritebackError`. Partial reads and writes are TCP behaviour driven by buggify, not a family, so no mask touches them.
 
 `NetworkFault::ALL` and `StorageFault::ALL` list the families, and `name()` gives each one in `snake_case` (`bit_flip`, `sync_failure`). `NetworkFaultMask::of(&chaos)` and `StorageFaultMask::of(&config)` go the other way: the families a sampled profile has on. `names()` writes a mask as a comma-separated list.
 
@@ -88,6 +88,8 @@ for e in q.since(SIM_FAULT_EVENT_NAME, &self.cursor) {
     }
 }
 ```
+
+The families that strike datagrams only come in a second `chaos_families` event, when the first datagram leaves. A program that sends none never meets them, so its report does not list them among the families that never struck.
 
 ## Budgets
 

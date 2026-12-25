@@ -2,6 +2,7 @@
 //! connects resume in poll order and belong to one listener generation.
 
 use crate::sync_drive::drive;
+use crate::wakes::counting_waker;
 use futures::task::noop_waker;
 use moonpool_sim::{
     LatencyDistribution, NetworkConfiguration, NetworkProvider, SimWorld, SimulationBuilder,
@@ -13,11 +14,7 @@ use std::{
     net::IpAddr,
     pin::Pin,
     pin::pin,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    task::{Context, Poll, Wake, Waker},
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 
@@ -37,19 +34,6 @@ fn world(capacity: usize) -> SimWorld {
 fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
     let waker = noop_waker();
     future.as_mut().poll(&mut Context::from_waker(&waker))
-}
-
-struct WakeCount(Arc<AtomicUsize>);
-
-impl Wake for WakeCount {
-    fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-/// A waker that counts how often it is woken.
-pub(crate) fn counting_waker(count: &Arc<AtomicUsize>) -> Waker {
-    Waker::from(Arc::new(WakeCount(Arc::clone(count))))
 }
 
 fn poll_with<F: Future>(mut future: Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
@@ -229,34 +213,23 @@ fn growing_capacity_wakes_multiple_parked_connects_after_queue_and_reservation_f
         "two queued plus one reserved fill all slots"
     );
 
-    let fourth_wakes = Arc::new(AtomicUsize::new(0));
-    let fifth_wakes = Arc::new(AtomicUsize::new(0));
-    assert!(poll_with(fourth.as_mut(), &counting_waker(&fourth_wakes)).is_pending());
-    assert!(poll_with(fifth.as_mut(), &counting_waker(&fifth_wakes)).is_pending());
+    let (fourth_count, fourth_waker) = counting_waker();
+    let (fifth_count, fifth_waker) = counting_waker();
+    assert!(poll_with(fourth.as_mut(), &fourth_waker).is_pending());
+    assert!(poll_with(fifth.as_mut(), &fifth_waker).is_pending());
     let mut expanded = sim.with_network_config(Clone::clone);
     expanded.accept_backlog_capacity = 5;
     sim.set_network_config(expanded);
-    assert_eq!(
-        fourth_wakes.load(Ordering::SeqCst),
-        1,
-        "oldest waiter wakes first"
-    );
-    assert_eq!(
-        fifth_wakes.load(Ordering::SeqCst),
-        0,
-        "newer waiter still waits"
-    );
+    assert_eq!(fourth_count.get(), 1, "oldest waiter wakes first");
+    assert_eq!(fifth_count.get(), 0, "newer waiter still waits");
     assert!(
-        poll_with(fifth.as_mut(), &counting_waker(&fifth_wakes)).is_pending(),
+        poll_with(fifth.as_mut(), &fifth_waker).is_pending(),
         "newer waiter cannot overtake"
     );
     let Poll::Ready(Ok(fourth)) = poll_once(fourth.as_mut()) else {
         panic!("capacity growth must publish oldest connect");
     };
-    assert!(
-        fifth_wakes.load(Ordering::SeqCst) > 0,
-        "first publication wakes next"
-    );
+    assert!(fifth_count.get() > 0, "first publication wakes next");
     let Poll::Ready(Ok(fifth)) = poll_once(fifth.as_mut()) else {
         panic!("capacity growth must publish next connect");
     };
@@ -354,16 +327,13 @@ fn aborting_parked_unpublished_pair_fails_connect_instead_of_publishing_it() {
     let first = drive(&mut sim, client.connect(SERVER)).expect("fill backlog");
     let mut parked = Box::pin(client.connect(SERVER));
     assert!(sim.settle(parked.as_mut()).is_pending());
-    let wake_count = Arc::new(AtomicUsize::new(0));
-    assert!(poll_with(parked.as_mut(), &counting_waker(&wake_count)).is_pending());
+    let (wake_count, waker) = counting_waker();
+    assert!(poll_with(parked.as_mut(), &waker).is_pending());
 
     // Killing only the client leaves the server listener live. It aborts
     // both the queued endpoint and the unpublished pair held by connect.
     sim.kill_connections_for_ip(ip("10.0.1.1"), moonpool_sim::DeathNotice::Reset);
-    assert!(
-        wake_count.load(Ordering::SeqCst) > 0,
-        "aborted connect must wake"
-    );
+    assert!(wake_count.get() > 0, "aborted connect must wake");
     assert!(matches!(
         poll_once(parked.as_mut()),
         Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionAborted
@@ -468,22 +438,14 @@ fn reserved_accept_reset_wakes_its_latest_waker() {
     let listener = drive(&mut sim, server.bind(SERVER)).expect("bind");
     let first = drive(&mut sim, client.connect(SERVER)).expect("fill backlog");
     let mut accepting = pin!(listener.accept());
-    let old_count = Arc::new(AtomicUsize::new(0));
-    let new_count = Arc::new(AtomicUsize::new(0));
-    assert!(poll_with(accepting.as_mut(), &counting_waker(&old_count)).is_pending());
-    assert!(poll_with(accepting.as_mut(), &counting_waker(&new_count)).is_pending());
+    let (old_count, old_waker) = counting_waker();
+    let (new_count, new_waker) = counting_waker();
+    assert!(poll_with(accepting.as_mut(), &old_waker).is_pending());
+    assert!(poll_with(accepting.as_mut(), &new_waker).is_pending());
 
     sim.close_connection_abort(first.connection_id());
-    assert_eq!(
-        old_count.load(Ordering::SeqCst),
-        0,
-        "old task must not be woken"
-    );
-    assert_eq!(
-        new_count.load(Ordering::SeqCst),
-        1,
-        "latest task sees reset promptly"
-    );
+    assert_eq!(old_count.get(), 0, "old task must not be woken");
+    assert_eq!(new_count.get(), 1, "latest task sees reset promptly");
     assert!(matches!(
         poll_once(accepting.as_mut()),
         Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionAborted
