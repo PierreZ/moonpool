@@ -121,8 +121,8 @@ and under the simulator in its own `#[test]`.
   in your own providers.
 - Local (non-`Send`) forms of the traits for thread-per-core runtimes:
   `LocalStorageProvider`, `LocalNetworkProvider`,
-  `LocalUnixSocketProvider`, `LocalTimeProvider`,
-  `LocalTaskProvider`, the `LocalProviders` bundle, and `ThreadProviders`
+  `LocalDatagramProvider`, `LocalUnixSocketProvider`,
+  `LocalTimeProvider`, `LocalTaskProvider`, the `LocalProviders` bundle, and `ThreadProviders`
   (a local bundle with a local task slot). Tokio and the simulator
   implement them too, so local code runs under simulation.
 - A compio backend (features `compio-*`, off by default): io_uring storage

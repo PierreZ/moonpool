@@ -7,7 +7,7 @@
 
 use crate::fixtures::Fixtures;
 use futures::future::{join, join3};
-use moonpool_core::{DatagramProvider, DatagramSocket};
+use moonpool_core::{LocalDatagramProvider, LocalDatagramSocket};
 use std::{
     future::poll_fn,
     io::{self, ErrorKind},
@@ -20,7 +20,7 @@ use std::{
 #[derive(Clone)]
 struct ThroughPolls<T>(T);
 
-impl<N: DatagramProvider> DatagramProvider for ThroughPolls<N> {
+impl<N: LocalDatagramProvider> LocalDatagramProvider for ThroughPolls<N> {
     type UdpSocket = ThroughPolls<N::UdpSocket>;
 
     async fn bind_udp(&self, addr: &str) -> io::Result<Self::UdpSocket> {
@@ -28,7 +28,7 @@ impl<N: DatagramProvider> DatagramProvider for ThroughPolls<N> {
     }
 }
 
-impl<S: DatagramSocket> DatagramSocket for ThroughPolls<S> {
+impl<S: LocalDatagramSocket> LocalDatagramSocket for ThroughPolls<S> {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.0.local_addr()
     }
@@ -71,9 +71,12 @@ impl<S: DatagramSocket> DatagramSocket for ThroughPolls<S> {
     }
 }
 
-/// Assert everything the documentation of [`DatagramSocket`] says, on the
+/// Assert everything the documentation of `DatagramSocket` says, on the
 /// loopback of one host.
-pub(crate) async fn datagram_contract<N: DatagramProvider, F: Fixtures>(net: &N, fixtures: &F) {
+pub(crate) async fn datagram_contract<N: LocalDatagramProvider, F: Fixtures>(
+    net: &N,
+    fixtures: &F,
+) {
     let polls = ThroughPolls(net.clone());
     ports_are_exclusive(net, fixtures).await;
     datagrams_keep_their_bounds(net, fixtures).await;
@@ -87,7 +90,7 @@ pub(crate) async fn datagram_contract<N: DatagramProvider, F: Fixtures>(net: &N,
     calls_wait_side_by_side(net, fixtures).await;
 }
 
-async fn bind<N: DatagramProvider, F: Fixtures>(
+async fn bind<N: LocalDatagramProvider, F: Fixtures>(
     net: &N,
     fixtures: &F,
 ) -> (N::UdpSocket, SocketAddr) {
@@ -97,12 +100,15 @@ async fn bind<N: DatagramProvider, F: Fixtures>(
 }
 
 /// An address that nobody holds.
-async fn unused_addr<N: DatagramProvider, F: Fixtures>(net: &N, fixtures: &F) -> SocketAddr {
+async fn unused_addr<N: LocalDatagramProvider, F: Fixtures>(net: &N, fixtures: &F) -> SocketAddr {
     bind(net, fixtures).await.1
 }
 
 /// Receive one datagram in a buffer of `room` bytes.
-async fn receive<S: DatagramSocket>(socket: &S, room: usize) -> io::Result<(Vec<u8>, SocketAddr)> {
+async fn receive<S: LocalDatagramSocket>(
+    socket: &S,
+    room: usize,
+) -> io::Result<(Vec<u8>, SocketAddr)> {
     let mut buf = vec![0; room];
     let (len, from) = socket.recv_from(&mut buf).await?;
     buf.truncate(len);
@@ -113,7 +119,7 @@ fn kind<T>(result: io::Result<T>) -> Option<ErrorKind> {
     result.err().map(|error| error.kind())
 }
 
-async fn ports_are_exclusive<N: DatagramProvider, F: Fixtures>(net: &N, fixtures: &F) {
+async fn ports_are_exclusive<N: LocalDatagramProvider, F: Fixtures>(net: &N, fixtures: &F) {
     let (first, addr) = bind(net, fixtures).await;
     let (_second, other) = bind(net, fixtures).await;
     assert_ne!(addr.port(), 0, "port zero takes a real port");
@@ -132,7 +138,7 @@ async fn ports_are_exclusive<N: DatagramProvider, F: Fixtures>(net: &N, fixtures
     assert_eq!(kind(foreign), Some(ErrorKind::AddrNotAvailable));
 }
 
-async fn datagrams_keep_their_bounds<N: DatagramProvider, F: Fixtures>(net: &N, fixtures: &F) {
+async fn datagrams_keep_their_bounds<N: LocalDatagramProvider, F: Fixtures>(net: &N, fixtures: &F) {
     let (sender, from) = bind(net, fixtures).await;
     let (receiver, to) = bind(net, fixtures).await;
     for datagram in [b"first".as_slice(), b"", b"a longer one", b"last"] {
@@ -156,7 +162,7 @@ async fn datagrams_keep_their_bounds<N: DatagramProvider, F: Fixtures>(net: &N, 
     assert_eq!(own, (b"me".to_vec(), from));
 }
 
-async fn a_connected_socket_hears_its_peer_only<N: DatagramProvider, F: Fixtures>(
+async fn a_connected_socket_hears_its_peer_only<N: LocalDatagramProvider, F: Fixtures>(
     net: &N,
     fixtures: &F,
 ) {
@@ -198,7 +204,7 @@ async fn a_connected_socket_hears_its_peer_only<N: DatagramProvider, F: Fixtures
     assert_eq!(heard, (b"question".to_vec(), addr));
 }
 
-async fn a_refusal_is_reported_once<N: DatagramProvider, F: Fixtures>(net: &N, fixtures: &F) {
+async fn a_refusal_is_reported_once<N: LocalDatagramProvider, F: Fixtures>(net: &N, fixtures: &F) {
     // A socket that is not connected never learns it.
     let (unconnected, addr) = bind(net, fixtures).await;
     let nobody = unused_addr(net, fixtures).await;
@@ -223,7 +229,7 @@ async fn a_refusal_is_reported_once<N: DatagramProvider, F: Fixtures>(net: &N, f
     assert_eq!(heard, (b"found".to_vec(), addr));
 }
 
-async fn impossible_sends_fail<N: DatagramProvider, F: Fixtures>(net: &N, fixtures: &F) {
+async fn impossible_sends_fail<N: LocalDatagramProvider, F: Fixtures>(net: &N, fixtures: &F) {
     let (socket, addr) = bind(net, fixtures).await;
     let no_peer = socket.send(b"nobody").await;
     no_peer.expect_err("the socket is not connected");
@@ -245,7 +251,7 @@ async fn impossible_sends_fail<N: DatagramProvider, F: Fixtures>(net: &N, fixtur
 
 /// Several calls can wait on one socket, and a call that is dropped takes no
 /// datagram with it. The polls promise neither: they have one waker.
-async fn calls_wait_side_by_side<N: DatagramProvider, F: Fixtures>(net: &N, fixtures: &F) {
+async fn calls_wait_side_by_side<N: LocalDatagramProvider, F: Fixtures>(net: &N, fixtures: &F) {
     let (sender, _) = bind(net, fixtures).await;
     let (receiver, to) = bind(net, fixtures).await;
     {

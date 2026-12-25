@@ -109,9 +109,9 @@ A datagram arrives whole or not at all. It can arrive twice, or after one that w
 - The receive queue is **bounded**. A datagram that finds it full is lost, and nobody is told.
 - A connected socket hears its peer only. When nobody is bound to the address of the peer, the next call fails **once** with `ConnectionRefused` and does nothing else: a send that reports the refusal did not send. The socket stays usable. A socket that is not connected never learns of a refusal.
 
-Every method takes `&self`, so tasks can share one socket. Async calls wait side by side. The `poll_*` methods keep only the last waker of each direction, as Tokio's do. The trait has no multicast, no broadcast and no socket options. It has no local form yet, so the compio provider has no UDP socket.
+Every method takes `&self`, so tasks can share one socket. Async calls wait side by side. The `poll_*` methods keep only the last waker of each direction, as Tokio's do. The trait has no multicast, no broadcast and no socket options.
 
-**Production**: `TokioNetworkProvider` binds a `tokio::net::UdpSocket`. Its `poll_recv_from` also wakes its task for a refusal. Tokio's own wakes it for a datagram only.
+**Production**: `TokioNetworkProvider` binds a `tokio::net::UdpSocket`. Its `poll_recv_from` also wakes its task for a refusal. Tokio's own wakes it for a datagram only. `CompioNetworkProvider` binds a UDP socket too, through [`LocalDatagramProvider`](#local-providers).
 
 **Simulation**: a process has one address, and its sockets bind that address or the unspecified one. `bind_udp` takes the latency of a `bind`. Datagrams cross the links that streams cross, but nobody repairs a loss for them, drops a second copy or puts them back in order. The receive queue holds 212,992 bytes, the default of Linux. `SimulationBuilder::udp_receive_buffer_bytes` sets it per run. [Network Faults](../part3-building/10-network-faults.md#datagrams) tells what happens to a datagram on its way.
 
@@ -269,6 +269,7 @@ A thread-per-core runtime (compio, monoio) pins every task, file and socket to o
 |-------------|--------------|--------------|
 | `LocalStorageProvider`, `LocalStorageFile` | `StorageProvider`, `StorageFile` | yes |
 | `LocalNetworkProvider`, `LocalTcpListener` | `NetworkProvider`, `TcpListenerTrait` | yes |
+| `LocalDatagramProvider`, `LocalDatagramSocket` | `DatagramProvider`, `DatagramSocket` | yes |
 | `LocalUnixSocketProvider`, `LocalUnixListener` | `UnixSocketProvider`, `UnixListenerTrait` | yes |
 | `LocalTimeProvider` | `TimeProvider` | yes (`timeout` takes a `!Send` future) |
 | `LocalTaskProvider` (`spawn_local_task`) | `TaskProvider` | no |
@@ -294,7 +295,7 @@ Every `Send` backend implements the local traits through the blanket impls, so t
 |------|-------|
 | `CompioTaskProvider` | `compio::runtime::spawn`; the handle detaches on drop, as Tokio's does |
 | `CompioTimeProvider` | compio's timer; `timer()` equals `now()`; a ready future wins over a ready timeout |
-| `CompioNetworkProvider` | compio TCP behind compio's `AsyncStream` adapter (`futures::io`), `TCP_NODELAY` set; a dropped `accept` loses no connection. Unix sockets are non-blocking ones, without the adapter, so that a write learns at once that the peer closed |
+| `CompioNetworkProvider` | compio TCP behind compio's `AsyncStream` adapter (`futures::io`), `TCP_NODELAY` set; a dropped `accept` loses no connection. UDP and Unix sockets are non-blocking ones that compio waits on. They need no adapter: the `poll_*` methods of a UDP socket work, and a write to a Unix socket learns at once that the peer closed |
 | `CompioStorageProvider` | each positioned transfer, sync and size query is one driver operation, except the writes of a direct file, which are calls of a blocking thread (see below); the `*_aligned` forms hand the caller's `AlignedBuf` to the kernel |
 | `CompioSystemProvider` | the Tokio provider's OS counters; `run_loop_busy` is the CPU time of the calling thread (sample from the runtime's thread) |
 | `CompioProviders` | a `LocalProviders` and `ThreadProviders` bundle (random: the thread-local RNG) |
