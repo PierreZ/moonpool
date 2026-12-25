@@ -381,6 +381,40 @@ fn files_grow_ahead_in_steps_and_their_zeros_read_as_nothing() {
     });
 }
 
+/// The bytes past the end of a sealed pair (grown zeros, a torn batch) go
+/// for good: no crash after the open brings them back, and an open cuts them
+/// again when a crash came between the header of the new pair and the cut.
+#[test]
+fn a_sealed_pair_is_cut_for_good() {
+    runtime().block_on(async {
+        for seed in 0..16 {
+            let mut sim = sim(seed);
+            drop(five(&mut sim).await);
+            let grown = pair_sizes(&mut sim, 1).await;
+            drop(reopen(&mut sim).await.expect("the open seals pair 1"));
+            let cut = pair_sizes(&mut sim, 1).await;
+            assert!(cut.0 < grown.0, "{cut:?} of {grown:?}");
+            sim.simulate_crash_for_process(ip(), true);
+            assert_eq!(pair_sizes(&mut sim, 1).await, cut, "seed {seed}: crash");
+            for (ext, end) in [("data", cut.0), ("hint", cut.1)] {
+                zero(&mut sim, format!("{DIR}/{:020}.{ext}", 1), end, 4096).await;
+            }
+            assert_ne!(pair_sizes(&mut sim, 1).await, cut);
+            drop(reopen(&mut sim).await.expect("the open cuts pair 1 again"));
+            sim.simulate_crash_for_process(ip(), true);
+            assert_eq!(pair_sizes(&mut sim, 1).await, cut, "seed {seed}: again");
+            let (mut journal, recovery) = reopen(&mut sim).await.expect("reopen");
+            assert!(!recovery.torn && recovery.corrupt.is_empty());
+            assert_eq!(recovery.last_batch, 5);
+            for position in 1..=5 {
+                let (back, bytes) = read(&mut sim, journal, position).await;
+                journal = back;
+                bytes.expect("every record is there");
+            }
+        }
+    });
+}
+
 #[test]
 fn the_floor_and_tombstones_free_the_oldest_pairs_without_resurrection() {
     runtime().block_on(async {
@@ -865,6 +899,73 @@ fn what_an_open_reports_after_a_cut_batch_costs_a_claimed_copy() {
         claims: vec![SHARD.to_string()],
         ..JournalConfig::small()
     });
+}
+
+/// A crash tears a batch that writes a position again beside a larger one,
+/// and a second crash cuts the open that drops it. The version before is the
+/// live copy: damage to it costs the simulator that copy. The entry of the
+/// dropped batch, whole on the disk, must not stand in its place. (#912)
+#[test]
+fn a_dropped_batch_never_hides_the_live_copy_from_the_simulator() {
+    let config = JournalConfig {
+        claims: vec![SHARD.to_string()],
+        ..JournalConfig::small()
+    };
+    let mut met = 0;
+    for seed in 0..160u64 {
+        let mut sim = sim(seed);
+        let shards = sim.install_shard_book(&[ip()]);
+        moonpool_buggify::shard!(
+            SHARD,
+            keep = moonpool_buggify::shard::Keep::AtLeast(0),
+            members = [ip()],
+            repairs = false
+        );
+        let provider = sim.storage_provider(ip());
+        let created = config.clone();
+        let journal = run_as_process(&mut sim, u64::MAX, async move {
+            let mut journal = Journal::<_>::create(provider, DIR, JOURNAL, created, b"born")
+                .await
+                .expect("create");
+            let mut batch = Batch::new();
+            batch.put(1, stamp(1, 1), id(1, 1), payload(1, 1, 100));
+            journal.commit(batch).await.expect("commit");
+            journal
+        })
+        .expect("no step runs out");
+        // The write of the entries is under way.
+        run_as_process(&mut sim, 3, async move {
+            let mut journal = journal;
+            let mut batch = Batch::new();
+            batch.put(1, stamp(1, 2), id(1, 2), payload(1, 2, 100));
+            batch.put(2, stamp(2, 1), id(2, 1), payload(2, 1, 20_000));
+            let _ = journal.commit(batch).await;
+        });
+        sim.simulate_crash_for_process(ip(), true);
+        open_as_process(&mut sim, config.clone(), seed % 40);
+        sim.simulate_crash_for_process(ip(), true);
+        let Some(Ok((journal, recovery))) = open_as_process(&mut sim, config.clone(), u64::MAX)
+        else {
+            continue;
+        };
+        let positions: Vec<_> = journal.positions().map(|(p, _)| p).collect();
+        if positions != [1] || !recovery.corrupt.is_empty() {
+            // The batch landed whole, or reads as an acknowledged one.
+            continue;
+        }
+        let entry = journal.layout(1).expect("live").entry;
+        let last = entry.bytes.end - 1..entry.bytes.end;
+        sim.corrupt_process_file_bytes(ip(), &entry.path, last)
+            .expect("damage the live copy");
+        assert_eq!(
+            shards.lost(SHARD),
+            BTreeSet::from([ip()]),
+            "seed {seed}: the live copy is damaged"
+        );
+        met += 1;
+        moonpool_buggify::shard::clear_sink();
+    }
+    assert!(met > 0, "no open ever dropped the batch");
 }
 
 #[test]
