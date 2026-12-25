@@ -197,6 +197,11 @@ impl StorageEngine {
                 file.end_misread(&bytes, &held);
             }
         }
+        let refusals = (self.state.files.get(&pending.file_id))
+            .is_some_and(|file| served == pending.offset && file.image.has_refusals());
+        if refusals && let Some(file) = self.state.files.get_mut(&pending.file_id) {
+            file.image.end_refusals(&bytes);
+        }
         Ok(data)
     }
 
@@ -257,7 +262,7 @@ impl StorageEngine {
     /// a right read ends the mark too. When the read cost such a store its
     /// whole copy, the marks on all the locations of the record that it read
     /// wrong outlive the boot: they stand for the refusal, not for what the
-    /// program remembers.
+    /// program remembers. They end when a later boot reads the bytes right.
     /// Bytes of a file of no store (the manifest of a machine) strike the
     /// machine ([`FileState::misread`](super::state::FileState::misread)) only
     /// until the program reads them right or its boot ends: a program that
@@ -309,25 +314,22 @@ impl StorageEngine {
                 assert_reachable!("disk fault: a misdirected read struck a file of no store");
             } else if unrepaired {
                 let records: Vec<_> = file.image.keys().overlapping(asked.clone()).collect();
-                file.image.mark_damaged_bytes(asked);
+                file.image.mark_refused(asked);
                 self.state.note_strike(file_id, struck);
                 self.state.refuse_misread(owner_ip, &records);
                 assert_reachable!(
                     "disk fault: a misdirected read cost a copy that repairs nothing"
                 );
             } else {
-                let records: Vec<Range<u64>> = file
-                    .image
-                    .keys()
-                    .overlapping(asked.clone())
-                    .map(|(bytes, _)| bytes.start.max(asked.start)..bytes.end.min(asked.end))
-                    .collect();
+                let records: Vec<_> = file.image.keys().overlapping(asked.clone()).collect();
                 if !records.is_empty() {
                     assert_reachable!("disk fault: a misdirected read left its records damaged");
                 }
-                for bytes in records {
-                    file.image.mark_misread(bytes);
+                for (bytes, _) in &records {
+                    let read = bytes.start.max(asked.start)..bytes.end.min(asked.end);
+                    file.image.mark_misread(read);
                 }
+                self.state.refuse_again(owner_ip, records);
             }
         }
         self.record(

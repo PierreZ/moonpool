@@ -2238,11 +2238,25 @@ impl super::state::StorageState {
         }
     }
 
+    /// The program of `ip` read the records `asked` from the wrong place. Where
+    /// they are of a copy that is lost already, of a store that repairs
+    /// nothing, the store may refuse that copy in this boot too.
+    pub(super) fn refuse_again(&mut self, ip: IpAddr, mut asked: Vec<(Range<u64>, Key)>) {
+        let lost = self.lost_unrepaired_copies(ip);
+        asked.retain(|(_, key)| {
+            !lost.is_empty() && self.counts_for(ip, *key, |shard| lost.contains(shard))
+        });
+        if !asked.is_empty() {
+            self.refuse_misread(ip, &asked);
+        }
+    }
+
     /// The program of `ip` read `bytes` of `file_id`, and some of them count
     /// as damaged. When a shard that repairs nothing has lost its copy, its
-    /// store refuses the copy on what it reads now, for good. Then what it read
-    /// wrong stays damaged until the code writes it, also where the disk serves
-    /// the right bytes again at a later boot ([`FileImage::corrupt_reads`]): of
+    /// store may refuse the copy on what it reads now, for good. Then what it
+    /// read wrong stays damaged until the code writes it, or until a later boot
+    /// reads it right ([`FileImage::end_refusals`]), also where the disk serves
+    /// the right bytes again ([`FileImage::corrupt_reads`]): of
     /// a record that it reads now, or, when it reads bytes with no record, all
     /// such bytes of the store. A store that still has its copy went on with
     /// another location, and one that repairs damage forgets what it held lost
