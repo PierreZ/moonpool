@@ -42,7 +42,9 @@
 //! file's two copies (`meta::declare`) and the two copies of a file pair's
 //! header (`pair::declare_header`). A store that repairs nothing reads
 //! around damage with no key, so only such a record tells the simulator
-//! that damage on both copies loses the store.
+//! that damage on both copies loses the store. The open that seals a batch
+//! with a damaged entry declares that entry again, as kept, before the fence,
+//! like the journal of a named shard: no later open drops it.
 //!
 //! Both kinds of journal say each batch, tombstones included, as one unit
 //! of writes in the two files (`moonpool_buggify::record::unit`): an open
@@ -70,14 +72,14 @@ use crate::recover::Resolved;
 /// each of them. Only the entry: the open rebuilds a damaged hint record
 /// from its entry, so damage there alone leaves the put readable, as it
 /// leaves bytes that hold no record. A damaged entry does not read.
-pub(crate) fn declare_entries(data: &str, puts: &[Put]) {
+/// `kept` says that the entries stay as they are, and are not written next.
+pub(crate) fn declare_entries(data: &str, puts: &[Put], kept: bool) {
     for put in puts {
-        moonpool_buggify::record!(
-            "",
-            put.id,
-            [(data, put.entry.clone())],
-            stands = put.stands.clone()
-        );
+        let entry = Location {
+            kept,
+            ..Location::new(data, put.entry.clone())
+        };
+        moonpool_buggify::record!("", put.id, [entry], stands = put.stands.clone());
     }
 }
 
@@ -160,6 +162,23 @@ pub(crate) fn declare_puts(
     }
 }
 
+/// The puts among `writes` that `chosen` picks, as they lie on the disk.
+pub(crate) fn puts_of<K: Key>(writes: &[Resolved], chosen: impl Fn(&Resolved) -> bool) -> Vec<Put> {
+    writes
+        .iter()
+        .filter(|write| write.ident.kind == Kind::Put && chosen(write))
+        .filter_map(|write| {
+            Some(Put {
+                id: K::from_bytes(&write.key)?.record_id(),
+                stands: Stands::AsBefore,
+                hint_at: write.hint_at,
+                key_area: write.key_area(),
+                entry: write.offset..write.offset + write.ident.footprint(),
+            })
+        })
+        .collect()
+}
+
 /// Declare the records of `writes`, all the writes of one batch, whose
 /// hint region (hint blocks ending at `slots_end`, key area ending at
 /// `end`) is written again in `path`, while the entries stay in `data`.
@@ -182,19 +201,7 @@ pub(crate) fn declare_rewrite<K: Key>(
         return;
     }
     let chosen = |write: &Resolved| write.ident.kind == Kind::Put && declared(write);
-    let puts: Vec<Put> = writes
-        .iter()
-        .filter(|write| chosen(write))
-        .filter_map(|write| {
-            Some(Put {
-                id: K::from_bytes(&write.key)?.record_id(),
-                stands: Stands::AsBefore,
-                hint_at: write.hint_at,
-                key_area: write.key_area(),
-                entry: write.offset..write.offset + write.ident.footprint(),
-            })
-        })
-        .collect();
+    let puts = puts_of::<K>(writes, chosen);
     // The last write and the last long key own their paddings only when
     // they are among the puts declared.
     let last = writes.last().is_some_and(chosen);

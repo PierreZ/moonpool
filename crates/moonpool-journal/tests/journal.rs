@@ -779,8 +779,12 @@ fn run_as_process<T: Send + 'static>(
 }
 
 /// Open the journal as its process does, for `steps` steps at most.
-fn open_as_process(sim: &mut SimWorld, steps: u64) -> Option<Result<(J, Recovery), OpenError>> {
-    let open = Journal::<_>::open(sim.storage_provider(ip()), DIR, JOURNAL, config());
+fn open_as_process(
+    sim: &mut SimWorld,
+    config: JournalConfig,
+    steps: u64,
+) -> Option<Result<(J, Recovery), OpenError>> {
+    let open = Journal::<_>::open(sim.storage_provider(ip()), DIR, JOURNAL, config);
     let opened = run_as_process(sim, steps, open)?;
     Some(opened.map(|found| found.expect("a journal is there")))
 }
@@ -789,14 +793,14 @@ fn open_as_process(sim: &mut SimWorld, steps: u64) -> Option<Result<(J, Recovery
 /// then damages the zeros where the hint would go. The journal takes the
 /// batch for an acknowledged one: it holds the record, damaged. The simulator
 /// must say the same, also when a crash cuts that open. (#842)
-#[test]
-fn what_an_open_reports_after_a_cut_batch_is_damaged_for_the_simulator() {
+fn what_an_open_reports_after_a_cut_batch(config: &JournalConfig) {
     let mut reported = [0; 2];
     for seed in 0..360u64 {
         let mut sim = sim(seed);
         let provider = sim.storage_provider(ip());
+        let created = config.clone();
         let (journal, hints) = run_as_process(&mut sim, u64::MAX, async move {
-            let mut journal = Journal::<_>::create(provider, DIR, JOURNAL, config(), b"born")
+            let mut journal = Journal::<_>::create(provider, DIR, JOURNAL, created, b"born")
                 .await
                 .expect("create");
             let mut batch = Batch::new();
@@ -825,10 +829,11 @@ fn what_an_open_reports_after_a_cut_batch_is_damaged_for_the_simulator() {
         }
         let cut_open = seed % 4 != 0;
         if cut_open {
-            open_as_process(&mut sim, 1 + seed / 4 % 32);
+            open_as_process(&mut sim, config.clone(), 1 + seed / 4 % 32);
             sim.simulate_crash_for_process(ip(), true);
         }
-        let Some(Ok((_journal, recovery))) = open_as_process(&mut sim, u64::MAX) else {
+        let Some(Ok((_journal, recovery))) = open_as_process(&mut sim, config.clone(), u64::MAX)
+        else {
             continue;
         };
         let damage = sim.record_damage(ip());
@@ -844,6 +849,22 @@ fn what_an_open_reports_after_a_cut_batch_is_damaged_for_the_simulator() {
         reported.iter().all(|count| *count > 0),
         "some kind of open never met the case: {reported:?}"
     );
+}
+
+#[test]
+fn what_an_open_reports_after_a_cut_batch_is_damaged_for_the_simulator() {
+    what_an_open_reports_after_a_cut_batch(&config());
+}
+
+/// The same for a journal that names no shard and claims a copy of one. The
+/// simulator forgot the damaged entry once the open had written the hints
+/// back. (#910)
+#[test]
+fn what_an_open_reports_after_a_cut_batch_costs_a_claimed_copy() {
+    what_an_open_reports_after_a_cut_batch(&JournalConfig {
+        claims: vec![SHARD.to_string()],
+        ..JournalConfig::small()
+    });
 }
 
 #[test]
