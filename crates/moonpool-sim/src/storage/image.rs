@@ -1954,12 +1954,17 @@ impl FileImage {
         } else {
             (&self.visible, &self.damaged)
         };
+        let mut wrong = (self.wrong_reads)
+            .range(bytes.start as u64..bytes.end as u64)
+            .map(|(at, _)| *at)
+            .filter(|at| marks.passing_in(&(*at..*at + 1)))
+            .peekable();
+        if wrong.peek().is_none() {
+            return crc32c::crc32c(&image[bytes]);
+        }
         let mut held = image[bytes.clone()].to_vec();
-        for (byte, at) in held.iter_mut().zip(bytes) {
-            let at = at as u64;
-            if marks.passing_in(&(at..at + 1)) {
-                *byte ^= flip_mask(at);
-            }
+        for at in wrong {
+            held[as_index(at) - bytes.start] ^= flip_mask(at);
         }
         crc32c::crc32c(&held)
     }
@@ -1975,6 +1980,9 @@ impl FileImage {
                 byte
             }
         };
+        if self.wrong_reads.is_empty() {
+            return (self.committed[at], self.visible[at]);
+        }
         (
             held(self.committed[at], &self.durable_damaged),
             held(self.visible[at], &self.damaged),
@@ -2257,8 +2265,7 @@ impl FileImage {
     /// than two shared bytes it is [`CrashOutcome::KeptOld`]. When the cut
     /// leaves all the bytes that the write changed on one side, the sector
     /// holds the old or the new version whole: damage that a write repaired is
-    /// back, or gone, and no other byte is damaged.
-    /// A write that changed no
+    /// back, or gone, and no other byte is damaged. A write that changed no
     /// byte has no such side, and stays a tear that damages nothing.
     fn apply_outcome(&mut self, sector: u64, outcome: CrashOutcome, cut: ShornCut) -> CrashOutcome {
         let index = as_index(sector);

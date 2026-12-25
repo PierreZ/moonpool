@@ -1795,9 +1795,6 @@ impl super::state::StorageState {
         if file.image.has_wrong_reads() {
             file.image.saw_wrong_reads(bytes);
         }
-        let read = file.image.keys().overlapping(bytes.clone());
-        let read: Vec<(Range<u64>, Key)> = read.collect();
-        let beside = gaps_in(&read, bytes.clone()).any(|gap| file.image.damage_overlaps(gap));
         let wrong: Vec<FileId> = (self.files.iter())
             .filter(|(_, file)| file.owner_ip == ip && file.image.has_wrong_reads())
             .map(|(id, _)| *id)
@@ -1806,9 +1803,11 @@ impl super::state::StorageState {
             return;
         }
         let lost = self.lost_unrepaired_copies(ip);
-        if lost.is_empty() {
+        let Some(file) = self.files.get(&file_id).filter(|_| !lost.is_empty()) else {
             return;
-        }
+        };
+        let read: Vec<(Range<u64>, Key)> = file.image.keys().overlapping(bytes.clone()).collect();
+        let beside = gaps_in(&read, bytes.clone()).any(|gap| file.image.damage_overlaps(gap));
         let refused: BTreeSet<u64> = (read.into_iter())
             .filter(|(_, key)| self.counts_for(ip, *key, |shard| lost.contains(shard)))
             .map(|(_, key)| split_key(key).0)
