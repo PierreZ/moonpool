@@ -280,11 +280,9 @@ async fn salvage<F: LocalStorageFile>(
     (lost, end): (Place, Place),
     tag: u32,
 ) -> std::io::Result<Vec<Named>> {
-    let between = |ident: &Ident, offset: u64| {
+    let between = |ident: &Ident| {
         let at = (ident.batch, ident.index);
-        (lost.batch, lost.index) < at
-            && at < (end.batch, end.index)
-            && (lost.offset + 1..end.offset).contains(&offset)
+        (lost.batch, lost.index) < at && at < (end.batch, end.index)
     };
     let mut writes = BTreeMap::new();
     let mut seen = BTreeMap::new();
@@ -294,7 +292,7 @@ async fn salvage<F: LocalStorageFile>(
             let Slot::Valid(hint) = slot_in(windows, at) else {
                 continue;
             };
-            if !between(&hint.ident, hint.offset) || writes.contains_key(&hint.offset) {
+            if !between(&hint.ident) || writes.contains_key(&hint.offset) {
                 continue;
             }
             seen.insert((hint.ident.batch, hint.ident.index), hint.ident.count);
@@ -314,12 +312,12 @@ async fn salvage<F: LocalStorageFile>(
             break;
         }
         for (offset, header) in headers(files, lost.offset + ENTRY_ALIGN..end.offset, tag).await? {
-            if !between(&header.ident, offset) || writes.contains_key(&offset) {
+            if !between(&header.ident) || writes.contains_key(&offset) {
                 continue;
             }
             let entry = read_entry(files.data, files.data_len, offset, tag).await?;
             if let EntryRead::Intact(header, key) | EntryRead::HeaderOnly(header, key) = entry
-                && between(&header.ident, offset)
+                && between(&header.ident)
             {
                 seen.insert((header.ident.batch, header.ident.index), header.ident.count);
                 let want = Want {
