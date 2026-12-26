@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-26
+
+### 🚀 Features
+
+- **moonpool-core**: UDP sockets on compio ([#927](https://github.com/PierreZ/moonpool/pull/927))
+- **moonpool-core**: Memory, and the disk behind btrfs and overlayfs ([#924](https://github.com/PierreZ/moonpool/pull/924))
+- **moonpool-sim**: Datagrams that arrive twice or out of order
+- **moonpool-core,moonpool-sim**: UDP sockets next to NetworkProvider
+- **moonpool-core**: Unix sockets on compio ([#898](https://github.com/PierreZ/moonpool/pull/898))
+- **moonpool-core,moonpool-sim**: Unix sockets next to `NetworkProvider` ([#884](https://github.com/PierreZ/moonpool/pull/884))
+- **moonpool-sim**: Wall-clock skew and steps under Chaos::Clocks ([#721](https://github.com/PierreZ/moonpool/pull/721))
+
+### 🐛 Bug Fixes
+
+- **moonpool-core**: A direct write on compio keeps its process until it ends ([#922](https://github.com/PierreZ/moonpool/pull/922))
+- **moonpool-core**: A block transfer goes on after two short ones ([#874](https://github.com/PierreZ/moonpool/pull/874))
+- **moonpool-explorer,moonpool-sim**: Small faults of the explorer, the assertions and the docs ([#832](https://github.com/PierreZ/moonpool/pull/832))
+- **moonpool-sim**: Eight small faults of the simulator ([#824](https://github.com/PierreZ/moonpool/pull/824))
+- **moonpool-core**: The compio provider drops no connection and no ready result ([#819](https://github.com/PierreZ/moonpool/pull/819))
+
+### 🚜 Refactor
+
+- Delete the published layout ([#637](https://github.com/PierreZ/moonpool/pull/637)) ([#646](https://github.com/PierreZ/moonpool/pull/646))
+
+### 📦 Other
+
+- Merge main into claude/udp-sockets-land
+- Merge #883: UDP sockets next to `NetworkProvider`
+- Declare the minimum Rust version, 1.98 ([#794](https://github.com/PierreZ/moonpool/pull/794))
+
+
 ## [0.9.0] - 2026-12-08
 
 ### 🚀 Features
