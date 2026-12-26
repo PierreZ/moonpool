@@ -59,9 +59,9 @@ use crate::batch::{Batch, Write};
 use crate::format::{BLOCK_U64, FileHeader, Id, Kind, MAX_BATCH_RECORDS, MAX_OFFSET, RECORD_U64};
 use crate::io::{blocks_held, is_full};
 use crate::key::Key;
-use crate::recover::{Files, Place, Resolved};
+use crate::recover::{Files, Place};
 use crate::runs::{RUN_BYTES, Run, Want, plan, read_run};
-use crate::stretch::{Expanded, Piece, expand};
+use crate::stretch::{Expanded, Named, Piece, expand};
 use crate::{CommitError, Durable};
 use moonpool_core::LocalStorageProvider;
 
@@ -472,14 +472,13 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
 
     /// The key of `write` and the keydir's record of it, if the keydir still
     /// points at this very write in pair `number`: it is live.
-    fn live_at(&self, number: u64, write: &Resolved) -> Option<(K, Located)> {
-        if write.ident.kind != Kind::Put {
+    fn live_at(&self, number: u64, write: &Named) -> Option<(K, Located)> {
+        if write.want.ident.kind != Kind::Put {
             return None;
         }
         let key = K::from_bytes(&write.key)?;
         let located = *self.keydir.slots.get(&key)?;
-        let same = located.file == number
-            && (located.hint_at, located.want()) == (write.hint_at, write.want());
+        let same = located.file == number && located.want() == write.want;
         same.then_some((key, located))
     }
 
@@ -578,7 +577,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             count: None,
             hint_at: next.prev_hint_end,
             offset: next.prev_data_end,
-            key_at: None,
+            key_at: 0,
         }
     }
 

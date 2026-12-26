@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::IpAddr;
+use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::task::Poll;
 
@@ -2997,6 +2998,10 @@ async fn one_by_one(sim: &mut SimWorld, batches: u64) -> J {
         journal = put(sim, journal, &[(position, 1, 100)]).await;
     }
     drop(journal);
+    reopen_in_one_stretch(sim).await
+}
+
+async fn reopen_in_one_stretch(sim: &mut SimWorld) -> J {
     let config = JournalConfig {
         stretch: 1 << 20,
         ..config()
@@ -3057,17 +3062,142 @@ fn a_merge_does_not_follow_a_hint_block_written_in_the_wrong_place() {
             let journal = put(&mut sim, journal, &[(4, 2, 100), (5, 2, 100)]).await;
             flip(&mut sim, hint, hint_at).await;
             flip(&mut sim, entry, entry_at).await;
-            run(&mut sim, move |provider| async move {
-                let file = provider.open(&to.path, OpenOptions::read_write()).await?;
-                let mut block = vec![0; 4096];
-                file.read_at(from.bytes.start, &mut block).await?;
-                file.write_at(to.bytes.start, &block).await?;
-                file.sync_all().await
-            })
-            .await
-            .expect("copy a block");
+            let places = (from.bytes.start, to.bytes.start);
+            copy_bytes(&mut sim, &to.path, places, 4096).await;
             merge_keeps_all(&mut sim, journal, 14, &[4, 5]).await;
         }
+    });
+}
+
+/// Copy `len` bytes of the file at `path` from one offset to another, as a
+/// misdirected write does.
+async fn copy_bytes(sim: &mut SimWorld, path: &str, (from, to): (u64, u64), len: usize) {
+    let path = path.to_string();
+    run(sim, move |provider| async move {
+        let file = provider.open(&path, OpenOptions::read_write()).await?;
+        let mut bytes = vec![0; len];
+        file.read_at(from, &mut bytes).await?;
+        file.write_at(to, &bytes).await?;
+        file.sync_all().await
+    })
+    .await
+    .expect("copy bytes");
+}
+
+/// Damage the hint record of the write that is at `at`, its entry header, or
+/// both.
+async fn damage(sim: &mut SimWorld, at: &Layout, (hint, entry): (bool, bool)) {
+    if hint {
+        flip(sim, at.record.path.clone(), at.record.bytes.start + 30).await;
+    }
+    if entry {
+        flip(sim, at.entry.path.clone(), at.entry.bytes.start + 30).await;
+    }
+}
+
+/// The data block of a later batch lies over a dead write, after one that
+/// lost both copies. The merge still finds the live writes between them.
+#[test]
+fn a_merge_does_not_follow_an_entry_written_in_the_wrong_place() {
+    runtime().block_on(async {
+        let mut sim = sim(953);
+        let mut journal = one_by_one(&mut sim, 14).await;
+        let two = layout(&mut sim, &mut journal, 2).await;
+        let three = layout(&mut sim, &mut journal, 3).await;
+        let nine = layout(&mut sim, &mut journal, 9).await;
+        let journal = put(&mut sim, journal, &[(2, 2, 100), (3, 2, 100)]).await;
+        damage(&mut sim, &two, (true, true)).await;
+        damage(&mut sim, &three, (true, false)).await;
+        let places = (nine.entry.bytes.start, three.entry.bytes.start);
+        copy_bytes(&mut sim, &nine.entry.path, places, 4096).await;
+        merge_keeps_all(&mut sim, journal, 14, &[2, 3]).await;
+    });
+}
+
+/// A dead write of a large batch lost its entry, and the hint block of the
+/// next batch lies over its hint block.
+#[test]
+fn a_merge_keeps_a_batch_whose_hint_block_lies_over_the_one_before() {
+    runtime().block_on(async {
+        for dead in [33, 36, 40] {
+            let mut sim = sim(960 + dead);
+            let mut journal = create(&mut sim).await;
+            let batch = |range: RangeInclusive<u64>| range.map(|at| (at, 1, 100)).collect();
+            let batches: [Vec<_>; 2] = [batch(1..=40), batch(41..=60)];
+            for puts in batches {
+                journal = put(&mut sim, journal, &puts).await;
+            }
+            drop(journal);
+            let mut journal = reopen_in_one_stretch(&mut sim).await;
+            let lost = layout(&mut sim, &mut journal, dead).await;
+            // The whole second hint block of the first batch is dead.
+            let again: Vec<_> = (33..=40).map(|at| (at, 2, 100)).collect();
+            let from = layout(&mut sim, &mut journal, 41).await.record;
+            let over = layout(&mut sim, &mut journal, 33).await.record;
+            journal = put(&mut sim, journal, &again).await;
+            damage(&mut sim, &lost, (false, true)).await;
+            let places = (from.bytes.start, over.bytes.start);
+            copy_bytes(&mut sim, &from.path, places, 4096).await;
+            let again: Vec<u64> = (33..=40).collect();
+            merge_keeps_all(&mut sim, journal, 60, &again).await;
+        }
+    });
+}
+
+/// Copies of later entries lie in the payload of a dead write that lost both
+/// copies.
+#[test]
+fn a_merge_passes_entries_copied_into_a_lost_one() {
+    runtime().block_on(async {
+        let mut sim = sim(954);
+        let mut journal = create(&mut sim).await;
+        journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+        journal = put(&mut sim, journal, &[(2, 1, 14 << 10)]).await;
+        journal = put(&mut sim, journal, &[(3, 1, 100)]).await;
+        for first in [4, 44, 84] {
+            let puts: Vec<_> = (first..first + 40).map(|at| (at, 1, 100)).collect();
+            journal = put(&mut sim, journal, &puts).await;
+        }
+        drop(journal);
+        let mut journal = reopen_in_one_stretch(&mut sim).await;
+        let lost = layout(&mut sim, &mut journal, 2).await;
+        let from = layout(&mut sim, &mut journal, 84).await.entry;
+        let journal = put(&mut sim, journal, &[(2, 2, 100)]).await;
+        let places = (from.bytes.start, lost.entry.bytes.start + 4096);
+        copy_bytes(&mut sim, &from.path, places, 8192).await;
+        damage(&mut sim, &lost, (true, true)).await;
+        merge_keeps_all(&mut sim, journal, 123, &[2]).await;
+    });
+}
+
+/// The search for entry headers reads again too: one read that gives wrong
+/// bytes does not make a live write look lost.
+#[test]
+fn a_wrong_read_after_a_lost_write_is_read_again() {
+    runtime().block_on(async {
+        let mut refused = 0;
+        for seed in 0..100 {
+            let mut sim = sim(seed);
+            let mut journal = one_by_one(&mut sim, 3).await;
+            let two = layout(&mut sim, &mut journal, 2).await;
+            let three = layout(&mut sim, &mut journal, 3).await;
+            let mut journal = put(&mut sim, journal, &[(2, 2, 100)]).await;
+            damage(&mut sim, &two, (true, true)).await;
+            damage(&mut sim, &three, (true, false)).await;
+            let mut disk = StorageConfiguration::fast_local();
+            disk.misdirect_read_probability = 0.1;
+            sim.set_storage_config(disk);
+            let merge = run(
+                &mut sim,
+                move |_| async move { journal.merge(1 << 20).await },
+            );
+            match merge.await {
+                Ok(_) => {}
+                Err(CommitError::DoubleFault { .. }) => refused += 1,
+                Err(error) => panic!("seed {seed}: {error}"),
+            }
+        }
+        assert!(refused <= 5, "{refused} of 100");
     });
 }
 

@@ -858,6 +858,20 @@ impl SimWorld {
         self.inner.read().storage.record_damage(ip)
     }
 
+    /// Whether a read of `bytes` of `ip`'s file at `path` surely shows
+    /// damage: a sector does not read, or a fault flipped one of the bytes
+    /// and nothing wrote it since. `false` when there is no such file. For a
+    /// test that knows which bytes of a record its program needs. Takes no
+    /// simulated time and draws no randomness.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the simulation lock is poisoned by a prior task panic.
+    #[must_use]
+    pub fn reads_wrong(&self, ip: IpAddr, path: &str, bytes: &std::ops::Range<u64>) -> bool {
+        self.inner.read().storage.reads_wrong(ip, path, bytes)
+    }
+
     /// [`fail_file_with_eio`](Self::fail_file_with_eio) on `ip`'s file at
     /// `path` alone.
     ///

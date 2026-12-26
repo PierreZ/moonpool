@@ -108,7 +108,7 @@
 //! so it survives the reboots that the node's memory does not.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -153,6 +153,9 @@ const WINDOW: u64 = 96;
 /// hint records in more than one block: a [`JournalStrike`] can rot its
 /// first block and leave records that still witness it.
 const RECORDS_PER_BLOCK: usize = BLOCK / RECORD_SIZE;
+
+/// The bytes of an entry's header, at its start.
+const ENTRY_HEADER: u64 = 72;
 
 /// The path of pair `number`'s hint file, as `moonpool-journal` names it.
 fn hint_path(number: u64) -> String {
@@ -438,8 +441,8 @@ struct LedgerState {
     allowed: Allowed,
     /// The write that the next strike on the running store may damage.
     noted: Option<Noted>,
-    /// The data file with a dead write whose two copies a strike damaged.
-    lost_dead: Option<String>,
+    /// The entry of a dead write whose two copies a strike damaged.
+    lost_dead: Option<Region>,
 }
 
 impl LedgerState {
@@ -658,16 +661,24 @@ impl Disk {
         }
     }
 
-    /// Whether a merge may refuse the live write at `position`: the disk
-    /// shows both copies of that very record bad now.
-    fn may_lose(self, ctx: &SimContext, position: u64) -> bool {
-        let record = Keys::shared(ctx).record_id(position);
+    /// Whether a merge may refuse the live write at `position`, whose
+    /// payload has `len` bytes: both copies of its identity are damaged now.
+    /// One is its hint record, and its key in the key area when it has one
+    /// there. The other is the header and the key of its entry.
+    async fn may_lose(self, ctx: &SimContext, journal: &mut Store, write: (u64, u64)) -> bool {
+        let (position, len) = write;
+        let bad = |path: &str, bytes: Range<u64>| {
+            let wrong = ctx.storage().reads_wrong(path, &bytes);
+            wrong.unwrap_or(false)
+        };
         match self {
             Self::Faulty => true,
             Self::Honest => false,
-            Self::Keyed => shown(ctx).is_some_and(|damage| {
-                let mut lost = damage.lost.iter();
-                lost.any(|(shard, id)| shard == SHARD && *id == record)
+            Self::Keyed => layout_of(journal, position).await.is_some_and(|at| {
+                let entry = at.entry.bytes;
+                let hint = bad(&at.record.path, at.record.bytes)
+                    || at.key.is_some_and(|key| bad(&key.path, key.bytes));
+                hint && bad(&at.entry.path, entry.start..entry.end - len)
             }),
         }
     }
@@ -1614,7 +1625,13 @@ async fn strike_running(
         (&noted.at.record, which != 1),
         (&noted.at.entry, which != 0),
     ] {
-        let at = ctx.random().random_range(region.bytes.clone());
+        // Two faults hit what names the write: its hint record, and the
+        // header of its entry. One fault hits any byte.
+        let mut bytes = region.bytes.clone();
+        if which > 1 {
+            bytes.end = bytes.end.min(bytes.start + ENTRY_HEADER);
+        }
+        let at = ctx.random().random_range(bytes);
         // A pair that a merge deleted has no file any more, and the engine
         // may refuse the damage.
         if struck {
@@ -1636,7 +1653,7 @@ async fn strike_running(
         (_, true) => assert_reachable!("both copies of a live write rotted while the store ran"),
         (_, false) => {
             assert_reachable!("both copies of a dead write rotted while the store ran");
-            ledger.with(|state| state.lost_dead = Some(noted.at.entry.path));
+            ledger.with(|state| state.lost_dead = Some(noted.at.entry));
         }
     }
     Ok(())
@@ -1747,7 +1764,10 @@ async fn merge(
     let before = journal.pairs();
     let size = Before::a_commit(ctx);
     let lost_dead = ledger.with(|state| state.lost_dead.clone());
-    let lost_dead = lost_dead.filter(|path| holds_file(&before, path));
+    let lost_dead = match lost_dead {
+        Some(dead) if live_after(journal, &dead).await => Some(dead.path),
+        _ => None,
+    };
     let merge = match journal.merge(budget).await {
         Ok(merge) => {
             if budget == u64::MAX && merge.damaged.is_empty() {
@@ -1782,8 +1802,10 @@ async fn merge(
         Err(CommitError::DoubleFault { key: position }) => {
             // The merge finds every live write that the journal counts, or
             // names the one whose two copies are gone.
+            let held = ledger.with(|state| state.acked.get(&position).map(|(_, p)| p.len()));
+            let len = u64_of(held.unwrap_or(0));
             assert_always!(
-                disk.may_lose(ctx, position),
+                disk.may_lose(ctx, journal, (position, len)).await,
                 "a merge refuses only a live write whose two copies are damaged (on an honest disk, never)",
                 { "position" => position }
             );
@@ -1795,7 +1817,9 @@ async fn merge(
     if merge.copied > 0 {
         assert_reachable!("a merge copied live entries forward");
     }
-    if lost_dead.is_some_and(|path| !holds_file(&journal.pairs(), &path)) {
+    if merge.damaged.is_empty()
+        && lost_dead.is_some_and(|path| !holds_file(&journal.pairs(), &path))
+    {
         assert_reachable!("a merge passed a dead write whose two copies are damaged");
     }
     if merge.pairs_removed > 0 {
@@ -1853,6 +1877,20 @@ async fn merge_while_due(
         { "enough" => enough, "budget" => budget, "pairs" => format!("{:?}", journal.pairs()), "sizes" => format!("{:?}", journal.sizes()) }
     );
     Ok(Some(Vec::new()))
+}
+
+/// Whether a live write lies after `entry` in its data file, so a merge goes
+/// past `entry` before it deletes the file.
+async fn live_after(journal: &mut Store, entry: &Region) -> bool {
+    for (position, _) in journal.positions() {
+        let at = layout_of(journal, position).await;
+        if at.is_some_and(|at| {
+            at.entry.path == entry.path && at.entry.bytes.start > entry.bytes.start
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the data file at `path` is one of `pairs`.

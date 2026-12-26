@@ -359,18 +359,19 @@ the pair (the keydir counts them per pair) reads no further.
 
 A write whose hint record is damaged comes from its entry, as at an open. The
 merge reads the hint records and the long keys again first, because bytes can
-read wrong once and then right. A write whose hint record and entry are both
-damaged stops nothing when no key points at it: the merge goes on from the
-next hint record, or the next entry header, that fits between the writes
-around it. When that write lost its hint record too and lies in another batch,
-its entry says which batch, not where the hint record is. The merge then knows
-the place only when each batch up to the next known one has one hint block;
-else it goes on from the next stretch, whose start it holds in memory, and a
-live write that it did not meet is lost for it. When a key does, the pair ends with fewer
-keys met than the keydir counts, and the merge answers
-`CommitError::DoubleFault` with that key: the next open would refuse too. A
-live entry that is known damaged is reported by every call, until the caller
-writes it again or clears it.
+read wrong once and then right. When the hint record and the entry of a write
+are both damaged, nothing says how long the write was, so nothing says where
+the next ones are. The merge then takes the rest of the stretch in another
+way. A valid hint record says where its entry is, and that is true also when a
+disk wrote the record to a wrong place. Where the records leave a hole, the
+merge searches the data file for entry headers. So it finds each write that
+still has one copy.
+
+A write that lost both copies stops nothing when no key points at it. When a
+key does, the merge has met fewer keys of the pair than the keydir counts, and
+it answers `CommitError::DoubleFault` with that key: the next open would refuse
+too. A live entry that is known damaged is reported by every call, until the
+caller writes it again or clears it.
 
 The copies of one call lie in key order in their batch, so keys that came out
 of order are in order after a merge. The largest copy goes first: the last one

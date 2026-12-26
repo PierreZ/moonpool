@@ -292,7 +292,7 @@ impl Hints {
     }
 
     /// The offset in the hint file past the last slot held.
-    fn end(&self) -> u64 {
+    pub(crate) fn end(&self) -> u64 {
         self.base + u64_of(self.bytes.len())
     }
 
@@ -508,44 +508,31 @@ pub(crate) struct Place {
     pub count: Option<u16>,
     pub hint_at: u64,
     pub offset: u64,
-    /// `None`: not known, because a write before this one in its batch is
-    /// lost and may have had a long key. The first write of a batch says it
-    /// with the size of the batch.
-    pub key_at: Option<u64>,
+    /// Where the next long key of the batch is, from this write on. Nothing
+    /// for the first write of a batch: the size of the batch says it
+    /// ([`area_at`](Self::area_at)).
+    pub key_at: u64,
 }
 
 impl Place {
-    /// Where the hint records of the batch start.
-    pub(crate) fn batch_start(&self) -> u64 {
-        self.hint_at - u64::from(self.index) * RECORD_U64
-    }
-
-    /// [`batch_start`](Self::batch_start), when it is on a block, as that of
-    /// each batch.
-    pub(crate) fn checked_start(&self) -> Option<u64> {
-        self.hint_at
-            .checked_sub(u64::from(self.index) * RECORD_U64)
-            .filter(|start| start.is_multiple_of(BLOCK_U64))
-    }
-
     /// Where the hint blocks of the batch of `count` writes end, and its key
     /// area starts.
     pub(crate) fn slots_end(&self, count: u16) -> u64 {
-        self.batch_start() + slot_blocks(count) * BLOCK_U64
+        self.hint_at - u64::from(self.index) * RECORD_U64 + slot_blocks(count) * BLOCK_U64
     }
 
     /// Where the next long key of the batch of `count` writes is, from this
     /// write on.
-    pub(crate) fn area_at(&self, count: u16) -> Option<u64> {
+    pub(crate) fn area_at(&self, count: u16) -> u64 {
         if self.index == 0 {
-            return Some(self.slots_end(count));
+            return self.slots_end(count);
         }
         self.key_at
     }
 
     /// Where the key of the write `ident` here is, when it is a long one.
     fn long_at(&self, ident: &Ident) -> Option<u64> {
-        self.area_at(ident.count).filter(|_| ident.long_key())
+        ident.long_key().then(|| self.area_at(ident.count))
     }
 }
 
@@ -678,7 +665,7 @@ pub(crate) async fn resolve<F: LocalStorageFile>(
             count: Some(count),
             hint_at: hint_off + u64::from(index) * RECORD_U64,
             offset: out.offset,
-            key_at: Some(key_at),
+            key_at,
         };
         let entry = first_entry.take();
         let Some(Found { write, header }) = resolve_slot(

@@ -70,8 +70,6 @@ struct Found<'a> {
     damaged: bool,
     /// Each of its locations is damaged.
     spent: bool,
-    /// Two of its locations are bad.
-    lost: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -522,9 +520,6 @@ pub(crate) type RecordId = (Arc<str>, u64);
 pub(crate) struct RecordView {
     /// The records whose copy on this machine is damaged.
     pub(crate) damaged: BTreeSet<RecordId>,
-    /// Among [`damaged`](Self::damaged), the records whose copy has two bad
-    /// locations.
-    pub(crate) lost: BTreeSet<RecordId>,
     /// The records that a damaged one holds too (`record::Stands`): this
     /// machine has no copy of them either.
     pub(crate) spans: BTreeSet<(Arc<str>, Span)>,
@@ -2095,7 +2090,6 @@ impl RecordBook {
                     declaration,
                     damaged,
                     spent,
-                    lost: bad >= 2,
                 });
             }
         }
@@ -2120,7 +2114,6 @@ impl RecordBook {
                 declaration,
                 damaged,
                 spent,
-                lost,
             } = copy;
             if !damaged {
                 continue;
@@ -2134,9 +2127,6 @@ impl RecordBook {
                 if let Some(ids) = self.stands_of(id, number) {
                     let span = Span::new(id, ids);
                     view.spans.insert((Arc::clone(&owner), span));
-                }
-                if lost {
-                    view.lost.insert((Arc::clone(&owner), id));
                 }
                 view.damaged.insert((owner, id));
             }
@@ -2203,15 +2193,12 @@ impl RecordView {
     /// [`reads_wrong`](crate::storage::RecordDamage::reads_wrong), which
     /// needs the bytes.
     pub(crate) fn report(&self) -> crate::storage::RecordDamage {
-        let named = |records: &BTreeSet<RecordId>| {
-            records
+        crate::storage::RecordDamage {
+            damaged: self
+                .damaged
                 .iter()
                 .map(|(shard, id)| (shard.to_string(), *id))
-                .collect()
-        };
-        crate::storage::RecordDamage {
-            damaged: named(&self.damaged),
-            lost: named(&self.lost),
+                .collect(),
             reads_wrong: BTreeMap::new(),
             whole: self.whole.iter().map(ToString::to_string).collect(),
             ruined: self.ruined.iter().map(ToString::to_string).collect(),
@@ -2963,7 +2950,6 @@ impl RecordView {
     /// either view.
     pub(crate) fn join(mut self, other: &Self) -> Self {
         self.damaged.extend(other.damaged.iter().cloned());
-        self.lost.extend(other.lost.iter().cloned());
         self.spans.extend(other.spans.iter().cloned());
         self.whole.extend(other.whole.iter().cloned());
         self.ruined.extend(other.ruined.iter().cloned());
@@ -3013,10 +2999,8 @@ impl RecordView {
             .difference(&base.unreadable)
             .cloned()
             .collect();
-        let lost = self.lost.difference(&base.lost).cloned().collect();
         Self {
             damaged,
-            lost,
             spans,
             whole,
             ruined,
@@ -3108,7 +3092,7 @@ impl StorageEngine {
 
     /// Whether a read of `bytes` of `ip`'s file at `path` surely shows
     /// damage.
-    fn reads_wrong(&self, ip: IpAddr, path: &str, bytes: &Range<u64>) -> bool {
+    pub(crate) fn reads_wrong(&self, ip: IpAddr, path: &str, bytes: &Range<u64>) -> bool {
         self.file_id_of(ip, path)
             .ok()
             .and_then(|file_id| self.state.files.get(&file_id))

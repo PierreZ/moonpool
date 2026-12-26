@@ -53,12 +53,6 @@ pub struct RecordDamage {
     /// or a file that held their keys and lost its directory entry. The
     /// fault engine counts such a copy as one that cannot heal.
     pub ruined: BTreeSet<String>,
-    /// Among [`damaged`](Self::damaged), the records whose copy has two bad
-    /// locations: a program that keeps each record twice has neither. Such a
-    /// record costs the whole copy too, but only when the program still
-    /// wants it: a store that passes a record it no longer needs is judged
-    /// against this.
-    pub lost: BTreeSet<(String, u64)>,
     /// Damage on bytes with no key in a directory with no key at all: it
     /// costs every shard on the machine.
     pub machine: bool,

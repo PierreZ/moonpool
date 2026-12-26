@@ -743,3 +743,51 @@ fn a_merge_of_random_stretches_loses_nothing_to_one_fault_per_write() {
         }
     });
 }
+
+/// A dead write lost both copies, and a live one after it one copy: its hint
+/// record, its key in the key area, or its entry. The merge finds it, in the
+/// batch of the lost write and in the next ones.
+#[test]
+fn a_merge_finds_long_keys_after_a_lost_write() {
+    runtime().block_on(async {
+        for len in [8, 200] {
+            for (seed, damaged) in [(1, "record"), (2, "key"), (3, "entry")] {
+                let mut sim = sim(seed);
+                let mut config = config();
+                config.stretch = 1 << 20;
+                drop(create(&mut sim).await);
+                let mut journal = open_with(&mut sim, config.clone()).await;
+                let keys: Vec<Vec<u8>> = (0..9).map(|tag| key(tag, len)).collect();
+                for batch in keys.chunks(3) {
+                    journal = put(&mut sim, journal, batch, 1).await;
+                }
+                drop(journal);
+                let mut journal = open_with(&mut sim, config).await;
+                let lost = layout(&mut sim, &mut journal, keys[0].clone()).await;
+                let mut spots = vec![lost.record, lost.entry];
+                for live in [1, 2, 4, 6] {
+                    let at = layout(&mut sim, &mut journal, keys[live].clone()).await;
+                    spots.push(match damaged {
+                        "record" => at.record,
+                        "key" => at.key.unwrap_or(at.record),
+                        _ => at.entry,
+                    });
+                }
+                journal = put(&mut sim, journal, &keys[..1], 2).await;
+                for region in spots {
+                    flip(&mut sim, region.path, region.bytes.start + 30).await;
+                }
+                let merge = run(
+                    &mut sim,
+                    move |_| async move { journal.merge(1 << 20).await },
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{len} {damaged}: {error}"));
+                let found: Vec<Vec<u8>> = merge.damaged.into_iter().map(|(key, _)| key).collect();
+                let wanted = if damaged == "entry" { 4 } else { 0 };
+                assert_eq!(found.len(), wanted, "{len} {damaged}");
+                assert_eq!(merge.copied, 8 - u32::try_from(wanted).expect("small"));
+            }
+        }
+    });
+}
