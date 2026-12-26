@@ -2080,3 +2080,478 @@ fn a_crash_that_gives_a_kept_record_its_bytes_back_ends_the_hole() {
         }
     }
 }
+
+/// How the disk makes durable, with no sync that ends after it, that record 2
+/// took the place of the hint of record 1.
+#[derive(Debug, Clone, Copy)]
+enum TakenBy {
+    /// The disk lost the write.
+    LostWrite,
+    /// The writeback failed, and the disk held the same bytes already.
+    SameBytes,
+    /// The writeback failed past the durable end. A sync then grew the file on
+    /// the disk with zeros, as the write, and the code dropped the cache.
+    DroppedCache,
+    /// A truncation that a sync covers, and the file grew before its end.
+    Cut,
+}
+
+/// Write record 1 in `d/hint` and `d/data`, and take the place of its hint in
+/// the way of `by`.
+async fn take_the_durable_hint(
+    provider: crate::SimStorageProvider,
+    world: crate::WeakSimWorld,
+    by: TakenBy,
+) {
+    let hint = if let TakenBy::DroppedCache = by {
+        let hint = provider.open("d/hint", OpenOptions::create_write());
+        let hint = hint.await.expect("open");
+        provider.sync_dir("d").await.expect("sync the directory");
+        hint
+    } else {
+        filled(&provider, "d/hint", 1).await
+    };
+    let data = filled(&provider, "d/data", 1).await;
+    moonpool_buggify::record!("s", 1, [("d/hint", 0..SECTOR), ("d/data", 0..SECTOR)]);
+    put_sector(&data, 0).await;
+    put_sector(&hint, 0).await;
+    data.sync_all().await.expect("sync");
+    if !matches!(by, TakenBy::DroppedCache) {
+        hint.sync_all().await.expect("sync");
+    }
+    let set = |change: &dyn Fn(&mut crate::StorageConfiguration)| {
+        let mut config = crate::StorageConfiguration::fast_local();
+        change(&mut config);
+        let mut world = world.upgrade().expect("the world runs");
+        world.set_storage_config(config);
+    };
+    if let TakenBy::Cut = by {
+        hint.set_len(0).await.expect("cut");
+        sync_lasts(&world, 50);
+        let mut sync = Box::pin(hint.sync_all());
+        std::future::poll_fn(|context| {
+            assert!(sync.as_mut().poll(context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        hint.set_len(SECTOR).await.expect("grow");
+        sync.await.expect("sync");
+        return;
+    }
+    moonpool_buggify::record!("s", 2, [("d/hint", 0..SECTOR)]);
+    match by {
+        TakenBy::LostWrite => set(&|config| config.phantom_write_probability = 1.0),
+        TakenBy::SameBytes => set(&|config| {
+            config.writeback_error_probability = 1.0;
+            config.writeback_error_revert_probability = 1.0;
+        }),
+        _ => set(&|config| config.writeback_error_probability = 1.0),
+    }
+    if let TakenBy::DroppedCache = by {
+        (hint.write_at(0, &[0; SECTOR_BYTES]).await).expect("write");
+    } else {
+        put_sector(&hint, 0).await;
+    }
+    set(&|_| {});
+    if let TakenBy::DroppedCache = by {
+        hint.sync_all().await.expect_err("the writeback failed");
+        hint.drop_cache().await.expect("drop the cache");
+    }
+}
+
+/// No crash gives the place of the hint back, so the code gave it away for
+/// good: damage on the entry of record 1 is the only bad location.
+#[test]
+fn a_place_that_no_crash_gives_back_is_given_away_for_good() {
+    for by in [
+        TakenBy::LostWrite,
+        TakenBy::SameBytes,
+        TakenBy::DroppedCache,
+        TakenBy::Cut,
+    ] {
+        for seed in 0..12 {
+            let mut sim = world(seed);
+            sim.set_storage_config(crate::StorageConfiguration {
+                garbage_fill_probability: 0.0,
+                ..crate::StorageConfiguration::fast_local()
+            });
+            let provider = sim.storage_provider(ip());
+            let weak = sim.downgrade();
+            owned(&mut sim, take_the_durable_hint(provider, weak, by));
+            assert_ne!(id_at(&sim, "d/hint", 0), Some(1), "{by:?}");
+            let before = price(&sim, "d/data", 0);
+            sim.simulate_crash_for_process(ip(), true);
+            assert_ne!(id_at(&sim, "d/hint", 0), Some(1), "{by:?}");
+            corrupt(&sim, "d/data", 0);
+            let after = view(&sim);
+            assert!(after.whole.is_empty(), "{by:?}, seed {seed}: {after:?}");
+            assert!(before.whole.is_empty(), "{by:?}, seed {seed}: {before:?}");
+        }
+    }
+}
+
+/// A crash landed the hint of record 2 with a latent fault: the place holds
+/// record 2, damaged, and nothing of record 1.
+#[test]
+fn a_latent_fault_of_a_crash_leaves_the_place_given_away() {
+    let job = |provider: crate::SimStorageProvider| async move {
+        let hint = filled(&provider, "d/hint", 1).await;
+        let data = filled(&provider, "d/data", 1).await;
+        moonpool_buggify::record!("s", 1, [("d/hint", 0..SECTOR), ("d/data", 0..SECTOR)]);
+        put_sector(&data, 0).await;
+        put_sector(&hint, 0).await;
+        data.sync_all().await.expect("sync");
+        hint.sync_all().await.expect("sync");
+        moonpool_buggify::record!("s", 2, [("d/hint", 0..SECTOR)]);
+        put_other(&hint, 0).await;
+    };
+    let config = crate::StorageConfiguration {
+        crash_latent_fault_probability: 1.0,
+        ..tearing()
+    };
+    let sim = crashed(&config, job, |sim| {
+        view(sim).damaged == damaged(&[("s", 2)]) && id_at(sim, "d/hint", 0) == Some(2)
+    });
+    corrupt(&sim, "d/data", 0);
+    assert!(view(&sim).whole.is_empty(), "{:?}", view(&sim));
+}
+
+/// Record 1 has a durable entry and a hint that no sync made durable, past the
+/// durable end of its file, and record 2 took the place of that hint. A crash
+/// that tears the hint there leaves neither record, whatever the tear is: the
+/// location of record 1 did not go by the act of the code, as when the crash
+/// loses the sector.
+#[test]
+fn a_latent_fault_past_the_durable_end_gives_nothing_away() {
+    let job = |provider: crate::SimStorageProvider| async move {
+        let hint = provider.open("d/hint", OpenOptions::create_write());
+        let hint = hint.await.expect("open");
+        provider.sync_dir("d").await.expect("sync the directory");
+        let data = filled(&provider, "d/data", 1).await;
+        moonpool_buggify::record!("s", 1, [("d/hint", 0..SECTOR), ("d/data", 0..SECTOR)]);
+        put_sector(&data, 0).await;
+        put_sector(&hint, 0).await;
+        data.sync_all().await.expect("sync");
+        moonpool_buggify::record!("s", 2, [("d/hint", 0..SECTOR)]);
+        put_other(&hint, 0).await;
+    };
+    let [lost, latent] = [(1.0, 0.0), (0.0, 1.0)].map(|(lost, latent)| {
+        let config = crate::StorageConfiguration {
+            crash_lost_probability: lost,
+            crash_latent_fault_probability: latent,
+            length_survives_crash_probability: 1.0,
+            ..tearing()
+        };
+        let outcome = if lost > 0.0 {
+            crate::CrashOutcome::Lost
+        } else {
+            crate::CrashOutcome::LatentFault
+        };
+        let sim = crashed(&config, job, |sim| {
+            let reports = &sim.inner.read().storage.state.crash_reports;
+            let of_hint = reports.iter().find(|report| report.path == "d/hint");
+            of_hint.is_some_and(|report| report.resolutions.iter().any(|at| at.outcome == outcome))
+        });
+        assert_eq!(id_at(&sim, "d/hint", 0), None, "no key of a torn tail");
+        price(&sim, "d/data", 0)
+    });
+    assert_eq!(lost, latent);
+}
+
+/// The writeback of record 2 over the hint of record 1 failed past the durable
+/// end: the sector is stranded, not reverted. Once the code writes record 2
+/// again and syncs it, the place of record 1 is given away for good.
+#[test]
+fn a_stranded_sector_does_not_take_the_new_bytes_back() {
+    let mut sim = world(11);
+    let provider = sim.storage_provider(ip());
+    let weak = sim.downgrade();
+    owned(&mut sim, async move {
+        let hint = provider.open("d/hint", OpenOptions::create_write());
+        let hint = hint.await.expect("open");
+        provider.sync_dir("d").await.expect("sync the directory");
+        let data = filled(&provider, "d/data", 1).await;
+        moonpool_buggify::record!("s", 1, [("d/hint", 0..SECTOR), ("d/data", 0..SECTOR)]);
+        put_sector(&data, 0).await;
+        put_sector(&hint, 0).await;
+        data.sync_all().await.expect("sync");
+        moonpool_buggify::record!("s", 2, [("d/hint", 0..SECTOR)]);
+        let set = |probability| {
+            let mut config = crate::StorageConfiguration::fast_local();
+            config.writeback_error_probability = probability;
+            config.writeback_error_revert_probability = probability;
+            let mut world = weak.upgrade().expect("the world runs");
+            world.set_storage_config(config);
+        };
+        set(1.0);
+        put_other(&hint, 0).await;
+        set(0.0);
+        hint.sync_all().await.expect_err("the writeback failed");
+        moonpool_buggify::record!("s", 2, [("d/hint", 0..SECTOR)]);
+        put_other(&hint, 0).await;
+        hint.sync_all().await.expect("sync");
+    });
+    assert_eq!(id_at(&sim, "d/hint", 0), Some(2));
+    let after = price(&sim, "d/data", 0);
+    assert!(after.whole.is_empty(), "{after:?}");
+}
+
+/// A sync made the bytes of record 2 durable over the hint of record 1, with a
+/// truncation, and the file grew inside that sector before the sync ended: the
+/// sector stays dirty for the zeros only.
+#[test]
+fn a_cut_and_a_growth_inside_a_sector_leave_the_place_given_away() {
+    for seed in 0..12 {
+        let mut sim = world(seed);
+        let provider = sim.storage_provider(ip());
+        let weak = sim.downgrade();
+        owned(&mut sim, async move {
+            let hint = provider.open("d/hint", OpenOptions::create_write());
+            let hint = hint.await.expect("open");
+            let data = filled(&provider, "d/data", 1).await;
+            moonpool_buggify::record!("s", 1, [("d/hint", 0..SECTOR), ("d/data", 0..SECTOR)]);
+            put_sector(&data, 0).await;
+            put_sector(&hint, 0).await;
+            data.sync_all().await.expect("sync");
+            hint.sync_all().await.expect("sync");
+            moonpool_buggify::record!("s", 2, [("d/hint", 0..100)]);
+            hint.write_at(0, &[9; 100]).await.expect("write");
+            hint.set_len(100).await.expect("cut");
+            sync_lasts(&weak, 50);
+            let mut sync = Box::pin(hint.sync_all());
+            std::future::poll_fn(|context| {
+                assert!(sync.as_mut().poll(context).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            hint.set_len(SECTOR).await.expect("grow");
+            sync.await.expect("sync");
+        });
+        sim.simulate_crash_for_process(ip(), true);
+        assert_eq!(
+            id_at(&sim, "d/hint", 0),
+            Some(2),
+            "the sync made it durable"
+        );
+        let after = price(&sim, "d/data", 0);
+        assert!(after.whole.is_empty(), "seed {seed}: {after:?}");
+    }
+}
+
+/// Each dirty sector stands in one list of the crash event, also one that the
+/// crash landed with a latent fault.
+#[test]
+fn a_latent_sector_has_one_fate_in_the_crash_event() {
+    let mut sim = world(11);
+    let provider = sim.storage_provider(ip());
+    owned(&mut sim, async move {
+        let data = filled(&provider, "d/data", 1).await;
+        moonpool_buggify::record!("s", 1, [("d/data", 0..SECTOR)]);
+        put_sector(&data, 0).await;
+    });
+    sim.set_storage_config(crate::StorageConfiguration {
+        crash_latent_fault_probability: 1.0,
+        correlated_rollback_probability: 0.0,
+        ..tearing()
+    });
+    sim.simulate_crash_for_process(ip(), true);
+    let fates = sim.take_faults().into_iter().find_map(|fault| {
+        if let crate::SimFaultEvent::StorageCrashSectors {
+            kept_new, latent, ..
+        } = fault.event
+        {
+            Some((kept_new, latent))
+        } else {
+            None
+        }
+    });
+    assert_eq!(fates, Some((String::new(), "0".to_string())));
+}
+
+/// What the book says of the hint of record 1, and what the disk shows.
+struct HintState {
+    /// The code gave it away for good.
+    retired: bool,
+    /// All of its bytes carry its key.
+    whole: bool,
+}
+
+fn state_of_the_hint(sim: &SimWorld, number: u64) -> HintState {
+    let inner = sim.inner.read();
+    let state = &inner.storage.state;
+    let at = &state.records.declarations[&number].locations[0];
+    let id = state.path_to_file[&(ip(), "d/hint".to_string())];
+    let image = &state.files[&id].image;
+    let keys = image.keys().overlapping(at.bytes.clone());
+    let own = keys.filter(|(_, key)| *key == key_of(number, 0));
+    let carried: u64 = own.map(|(run, _)| run.end - run.start).sum();
+    let whole = carried == at.bytes.end - at.bytes.start;
+    HintState {
+        retired: at.retired,
+        whole,
+    }
+}
+
+/// A disk with the fault number `fault`, whose syncs last `millis`.
+fn drawn_faults(fault: u64, millis: u64) -> crate::StorageConfiguration {
+    let time = std::time::Duration::from_millis(millis);
+    let mut config = tearing();
+    config.sync_latency = crate::LatencyDistribution::Uniform {
+        start: time,
+        end: time,
+    };
+    match fault {
+        0 => config.phantom_write_probability = 1.0,
+        1 => config.misdirect_write_probability = 1.0,
+        2 => config.writeback_error_probability = 1.0,
+        3 => {
+            config.writeback_error_probability = 1.0;
+            config.writeback_error_revert_probability = 1.0;
+        }
+        4 => config.barrier_violation_probability = 1.0,
+        _ => {}
+    }
+    config
+}
+
+/// Draw some writes, truncations, growths, syncs and faults over the hint of
+/// record 1, then a crash that keeps or loses writes whole. Gives back what the
+/// hint is before the crash and after it. `end` picks the crash.
+fn draw_a_life(seed: u64, end: u64) -> (HintState, HintState, Vec<String>) {
+    const ALL: u64 = 2 * SECTOR;
+    let mut sim = world(seed);
+    let provider = sim.storage_provider(ip());
+    let weak = sim.downgrade();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let said = Arc::clone(&log);
+    owned(&mut sim, async move {
+        let hint = Arc::new(filled(&provider, "d/hint", 3).await);
+        let data = filled(&provider, "d/data", 1).await;
+        moonpool_buggify::record!("s", 1, [("d/hint", 0..ALL), ("d/data", 0..SECTOR)]);
+        put_sector(&data, 0).await;
+        put_sector(&hint, 0).await;
+        put_sector(&hint, 1).await;
+        data.sync_all().await.expect("sync");
+        hint.sync_all().await.expect("sync");
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut draw = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) % below
+        };
+        let mut syncs = Vec::new();
+        for step in 0..=draw(5) {
+            let (millis, fault) = (draw(2) * 50, draw(8));
+            weak.upgrade()
+                .expect("the world runs")
+                .set_storage_config(drawn_faults(fault, millis));
+            let places = [
+                0,
+                100,
+                256,
+                SECTOR,
+                SECTOR + 100,
+                ALL,
+                ALL + 100,
+                3 * SECTOR,
+            ];
+            let at = places[usize::try_from(draw(8)).expect("small")];
+            let op = draw(8);
+            said.lock()
+                .expect("log")
+                .push(format!("op {op} at {at} fault {fault}"));
+            match op {
+                0..=2 => {
+                    let len = [100, SECTOR, 2 * SECTOR][usize::try_from(draw(3)).expect("small")];
+                    if draw(2) == 0 {
+                        moonpool_buggify::record!("s", 10 + step, [("d/hint", at..at + len)]);
+                    }
+                    let byte = if draw(3) == 0 { 7 } else { 9 };
+                    let bytes = vec![byte; usize::try_from(len).expect("small")];
+                    let _ = hint.write_at(at, &bytes).await;
+                }
+                3 | 4 => hint.set_len(at).await.expect("set_len"),
+                5 => {
+                    let _ = hint.sync_all().await;
+                }
+                6 => {
+                    let file = Arc::clone(&hint);
+                    let mut sync = Box::pin(async move { file.sync_all().await });
+                    std::future::poll_fn(|context| {
+                        let _ = sync.as_mut().poll(context);
+                        std::task::Poll::Ready(())
+                    })
+                    .await;
+                    syncs.push(sync);
+                }
+                _ => hint.drop_cache().await.expect("drop the cache"),
+            }
+        }
+        std::mem::forget(syncs);
+    });
+    let number = {
+        let records = &sim.inner.read().storage.state.records;
+        let mut all = records.declarations.iter();
+        let first = all.find(|(_, by)| by.id == 1);
+        *first.expect("record 1").0
+    };
+    let before = state_of_the_hint(&sim, number);
+    sim.set_storage_config(tearing());
+    for _ in 0..end {
+        let _: f64 = crate::sim_random();
+    }
+    sim.simulate_crash_for_process(ip(), true);
+    let after = state_of_the_hint(&sim, number);
+    let log = log.lock().expect("log").clone();
+    (before, after, log)
+}
+
+/// What the book calls given away for good before a crash never comes back
+/// whole with one.
+#[test]
+fn no_crash_brings_back_what_is_given_away_for_good() {
+    let mut retired = 0;
+    for seed in 0..500 {
+        for end in 0..4 {
+            let (before, after, log) = draw_a_life(seed, end);
+            retired += u32::from(before.retired);
+            assert!(
+                !(before.retired && after.whole),
+                "seed {seed}, {end}: {log:?}"
+            );
+        }
+    }
+    assert!(retired > 100, "{retired}");
+}
+
+/// The code cut the hint of record 1 inside its first sector, and the file grew
+/// into its second one. A crash keeps the shorter length and no zeros: the
+/// bytes past the new end are cut off for good.
+#[test]
+fn a_crash_that_keeps_a_cut_inside_a_sector_gives_the_place_away() {
+    let job = |provider: crate::SimStorageProvider| async move {
+        let hint = filled(&provider, "d/hint", 2).await;
+        let data = filled(&provider, "d/data", 1).await;
+        moonpool_buggify::record!("s", 1, [("d/hint", 0..2 * SECTOR), ("d/data", 0..SECTOR)]);
+        put_sector(&data, 0).await;
+        put_sector(&hint, 0).await;
+        put_sector(&hint, 1).await;
+        data.sync_all().await.expect("sync");
+        hint.sync_all().await.expect("sync");
+        hint.set_len(100).await.expect("cut");
+        hint.set_len(SECTOR + 100).await.expect("grow");
+    };
+    let config = crate::StorageConfiguration {
+        length_survives_crash_probability: 1.0,
+        ..tearing()
+    };
+    let sim = crashed(&config, job, |sim| {
+        let reports = &sim.inner.read().storage.state.crash_reports;
+        let of_hint = reports.iter().find(|report| report.path == "d/hint");
+        let old = |at: &crate::SectorResolution| at.outcome == crate::CrashOutcome::KeptOld;
+        of_hint.is_some_and(|report| report.resolutions.iter().all(old))
+    });
+    let after = price(&sim, "d/data", 0);
+    assert!(after.whole.is_empty(), "{after:?}");
+}

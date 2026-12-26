@@ -294,6 +294,11 @@ pub fn claim_family(prefix: &str, path: impl AsRef<Path>) {
 /// part counts as torn while some of its bytes never landed, also bytes that
 /// the code never reads (a padding).
 ///
+/// Sync a part before you write another one, when bytes of the unit are there
+/// already: a repair of a torn part, or a write over a durable one. The
+/// simulator does not price a crash that strikes both parts then, and the copy
+/// can be lost with no fault that pays for it.
+///
 /// Inert outside a simulation, where the locations are not evaluated.
 pub fn unit<L: Into<Location>, const N: usize>(locations: impl FnOnce() -> [L; N]) {
     SINK.with(|slot| {

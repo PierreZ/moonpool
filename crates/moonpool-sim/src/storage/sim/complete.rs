@@ -436,7 +436,13 @@ impl StorageEngine {
         // damage marks say when they did not get there.
         let asked = offset..pending.asked_end;
         let moved = (&asked, data.len());
+        self.state.settle_durable_cut(pending.file_id);
         self.land_keys(pending.file_id, moved, &pending.keys, &keys);
+        if self.is_partly_durable(pending.file_id, offset, data.len()) {
+            // The disk lost the write or put it elsewhere, and no crash takes
+            // the keys that it brought.
+            self.state.settle_given_away(pending.file_id);
+        }
         if fault_kind.is_some() {
             self.state.note_strike(pending.file_id, struck);
         }
@@ -449,6 +455,13 @@ impl StorageEngine {
             });
         }
         Ok(StorageCompletion::Write { len: data.len() })
+    }
+
+    /// Whether some sector of the `len` bytes at `offset` holds no unsynced
+    /// write.
+    fn is_partly_durable(&self, file_id: FileId, offset: u64, len: usize) -> bool {
+        let image = self.state.files.get(&file_id).map(|file| &file.image);
+        image.is_some_and(|image| sector_range(offset, len).any(|sector| !image.is_dirty(sector)))
     }
 
     /// What a fault on a write of `len` bytes at `offset` can strike: the
@@ -702,10 +715,7 @@ impl StorageEngine {
         if let Some(point) = &pending.sync_point {
             file.image.sync(point, &config, &weigh);
         }
-        let image = &file.image;
-        let is_durable = |bytes: &Range<u64>| image.is_durable(bytes);
-        let shown = (pending.file_id, image.keys());
-        self.state.records.synced(shown, is_durable);
+        self.state.settle_given_away(pending.file_id);
         self.state.settle_short_writes(pending.file_id);
         self.state.settle_strikes(owner_ip);
         let Some(file) = self.state.files.get_mut(&pending.file_id) else {
@@ -753,6 +763,7 @@ impl StorageEngine {
         }
         file.image.set_len(new_len);
         self.state.records.give_away(pending.file_id, gone);
+        self.state.settle_durable_cut(pending.file_id);
         Ok(())
     }
 
@@ -783,6 +794,7 @@ impl StorageEngine {
         if let Some(file) = self.state.files.get_mut(&file_id) {
             file.image.allocate(len);
         }
+        self.state.settle_durable_cut(file_id);
         Ok(())
     }
 
@@ -1071,32 +1083,20 @@ impl StorageEngine {
         };
         let sectors = file.image.fail_writeback(revert, &weigh);
         if revert {
-            // The bytes are gone from the cache: the disk shows the copy
-            // damaged until the store writes them again. A sector that is
-            // still dirty was not reverted: it holds the new bytes, stranded,
-            // and counts as lost for as long as it is (`disk_now`). A mark
-            // would outlive a crash that keeps these bytes, and no store
-            // writes again what it reads right.
-            for sector in &sectors {
-                if whole.contains(sector) && !file.image.is_dirty(*sector) {
-                    file.image.mark_damaged(*sector..*sector + 1);
-                }
-            }
-            // A write beside the bytes that the cache dropped ends the mark of
-            // the sector and does not bring them back. One that lost nothing
-            // has no such bytes.
-            for (sector, bytes) in rolled_back {
-                if !file.image.is_dirty(sector) {
-                    for bytes in bytes {
-                        file.image.mark_damaged_bytes(bytes);
-                    }
-                }
-            }
+            mark_reverted(&mut file.image, &sectors, &whole, rolled_back);
         }
         file.writeback.count += 1;
         if revert {
-            let taken = sectors.iter().copied().collect();
-            self.state.take_back_writes(file_id, &taken);
+            // A stranded sector still holds the new bytes.
+            let taken = self.state.files.get(&file_id).map(|file| {
+                let reverted = sectors.iter().filter(|at| !file.image.is_dirty(**at));
+                reverted.copied().collect()
+            });
+            (self.state).take_back_writes(file_id, &taken.unwrap_or_default());
+        }
+        // A write of the bytes that the device held is durable.
+        self.state.settle_given_away(file_id);
+        if revert {
             // The file can be in no store without the keys it lost.
             struck.extend(self.state.struck_by(owner_ip, path, &ranges, Keys::Now));
         }
@@ -1196,4 +1196,35 @@ fn planted_sector(sectors: &Range<u64>, fraction: f64) -> u64 {
 /// A fault on one sector costs that sector.
 fn one(sector: u64) -> Range<u64> {
     sector..sector + 1
+}
+
+/// A failed writeback took `sectors` back, those in `whole` with all that they
+/// held, the other ones with the bytes `rolled_back`: mark what is gone.
+fn mark_reverted(
+    image: &mut crate::storage::image::FileImage,
+    sectors: &[u64],
+    whole: &BTreeSet<u64>,
+    rolled_back: Vec<(u64, Vec<Range<u64>>)>,
+) {
+    // The bytes are gone from the cache: the disk shows the copy
+    // damaged until the store writes them again. A sector that is
+    // still dirty was not reverted: it holds the new bytes, stranded,
+    // and counts as lost for as long as it is (`disk_now`). A mark
+    // would outlive a crash that keeps these bytes, and no store
+    // writes again what it reads right.
+    for sector in sectors {
+        if whole.contains(sector) && !image.is_dirty(*sector) {
+            image.mark_damaged(*sector..*sector + 1);
+        }
+    }
+    // A write beside the bytes that the cache dropped ends the mark of
+    // the sector and does not bring them back. One that lost nothing
+    // has no such bytes.
+    for (sector, bytes) in rolled_back {
+        if !image.is_dirty(sector) {
+            for bytes in bytes {
+                image.mark_damaged_bytes(bytes);
+            }
+        }
+    }
 }
