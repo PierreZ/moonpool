@@ -628,6 +628,9 @@ impl Process for HelixNode {
                             );
                             drop(journal);
                             journal = rebuild(ctx, &cluster).await?;
+                            assert_reachable!(
+                                "helix: a running node lost a record and rebuilt its copy"
+                            );
                         }
                         Err(ended @ Ended::Io) => return Err(ended),
                     }
