@@ -70,7 +70,9 @@ pub mod workload;
 // Re-export main types at module level
 pub use app_metrics::{INSTANCE_LABEL, MetricsHandle};
 pub use builder::{Chaos, ChaosMode, WorkloadCount};
-pub use builder::{DEFAULT_MAX_SPAWNS, IterationControl, SimulationBuilder};
+pub use builder::{
+    DEFAULT_BUGGIFY_ACTIVATION, DEFAULT_MAX_SPAWNS, IterationControl, SimulationBuilder,
+};
 pub use context::{ProviderBundle, ProviderEnv, ProviderFactory, SelfCrash, SimContext};
 pub use deployment::Deployment;
 pub use fault_census::FaultTally;

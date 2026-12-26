@@ -54,7 +54,7 @@ Each family is one `NetworkFault` variant, one bit of the swarm mask, and a few 
 
 Bit flips are off in the default profile, because TCP delivers what was written: only a protocol that checksums its frames can tell a flip from data. FoundationDB flips bits only where `FlowTransport` verifies a packet checksum. If your protocol has no checksum (HTTP/2, gRPC), mask the family out.
 
-Two shapes are always on and are not families: **short writes** and **short reads**. A write delivers a random prefix of up to `partial_write_max_bytes` (1000), and a read returns a random prefix of what is buffered, up to `partial_read_max_bytes`, always at least one byte, because a zero-byte read means EOF. Code that calls `read` once and expects a whole message breaks here first.
+Two shapes need no chaos surface and are not families. They are [buggify](./08-buggify.md) sites, each active on half the seeds: **short writes** and **short reads**. A write delivers a random prefix of up to `partial_write_max_bytes` (1000), and a read returns a random prefix of what is buffered, up to `partial_read_max_bytes`, always at least one byte, because a zero-byte read means EOF. Code that calls `read` once and expects a whole message breaks here first.
 
 A fault coin is only rolled when an operation can make progress. A re-poll of a read with no data, or a write under backpressure, returns `Pending` and draws nothing, so runtime-specific spurious polls do not shift the seed.
 

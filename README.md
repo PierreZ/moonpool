@@ -252,7 +252,8 @@ and under the simulator in its own `#[test]`.
   memory for one run. Inert outside a simulation.
 - `buggify!`, `buggify_with_prob!`, `buggify_fault_with_prob!`,
   `buggify_pick!` and `buggify_range!`: two-phase activation, once per run
-  and then per call. `buggify_knob!` (in `moonpool-sim`) for tunables.
+  and then per call (`SimulationBuilder::buggify_activation(0.0)` for a run
+  that a person watches). `buggify_knob!` (in `moonpool-sim`) for tunables.
 - `buggify_named!` with `set_activation` for per-seed scenarios. A `hint!`
   is keyed by its label too, so `set_activation` forces it for a seed.
 - `cpu_charge` reports CPU work to the CPU model, inert elsewhere.

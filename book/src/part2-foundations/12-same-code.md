@@ -44,7 +44,7 @@ All of this costs nothing outside a simulation. moonpool-buggify is a pure-std c
 - `cpu_charge` does one thread-local read and returns
 - `is_simulated()` returns `false`, so code can tilt a rate or a check in simulation without changing an outcome a caller can observe
 
-A simulation turns the crate on for one run: moonpool-sim installs its seeded draw with `set_random_source`, calls `buggify_init(0.5)` so each site is active with 50% probability, installs its hint and CPU sinks, and resets everything when the run ends. The same thread-local state serves `moonpool_sim::buggify!` and `moonpool_buggify::buggify!`, so a library and the harness that tests it share one set of activation decisions.
+A simulation turns the crate on for one run: moonpool-sim installs its seeded draw with `set_random_source`, calls `buggify_init` so each site is active with 50% probability (`SimulationBuilder::buggify_activation`), installs its hint and CPU sinks, and resets everything when the run ends. The same thread-local state serves `moonpool_sim::buggify!` and `moonpool_buggify::buggify!`, so a library and the harness that tests it share one set of activation decisions.
 
 ## Keeping Sim Out of the Release Binary
 

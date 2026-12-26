@@ -18,7 +18,7 @@ per-iteration lifecycle is where determinism is won or lost.
    the seed, `reset_sim_rng` + `set_sim_config_seed(seed)` (a stream derived
    from the seed, for the configuration draws of step 2), `install_select_offset`
    (route `select!` branch offsets through the stream), `reset_always_violations`,
-   `buggify_init(0.5)`.
+   `buggify_init(self.buggify_activation)`.
 2. Draw the per-seed shape **in registration order**: each process group's
    count, localities and tags (`resolve_process_config`; group *g* lands on
    `10.0.{g+1}.{1..=N}`, workloads on `10.0.0.x`), the chaos surfaces'

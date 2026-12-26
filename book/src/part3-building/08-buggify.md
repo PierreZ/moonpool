@@ -16,7 +16,7 @@ A naive design fires every point on every call. That is chaos, but not useful ch
 
 Moonpool uses FoundationDB's two-phase model:
 
-**Phase 1: Activation.** The first time a run reaches a buggify location, the location is **activated** or **deactivated** by one draw. The decision holds for the whole run. A deactivated location never fires, however often it is reached. The runner activates each location with a fixed probability of 50% (`buggify_init(0.5)`).
+**Phase 1: Activation.** The first time a run reaches a buggify location, the location is **activated** or **deactivated** by one draw. The decision holds for the whole run. A deactivated location never fires, however often it is reached. The runner activates each location with a probability of 50%.
 
 **Phase 2: Firing.** Each time an active location is reached, it fires with a per-site probability. `buggify!` fires at 25%. `buggify_with_prob!` takes its own rate.
 
@@ -35,7 +35,9 @@ if buggify_with_prob!(0.5) {
 }
 ```
 
-Neither rate is a builder setting. The two phases mean each seed tests a **different combination** of active points. Seed 42 activates a request timeout and deactivates a storage error. Seed 43 does the reverse. Run enough seeds and you cover the combinations.
+The firing rates are not a builder setting. The two phases mean each seed tests a **different combination** of active points. Seed 42 activates a request timeout and deactivates a storage error. Seed 43 does the reverse. Run enough seeds and you cover the combinations.
+
+The activation chance is a builder setting: `SimulationBuilder::buggify_activation(chance)`, 0.5 by default. It also holds for the simulator's own sites: short reads and writes, connect failures and the knobs of `Chaos::BuggifyKnobs`. Leave it alone in a campaign. Its use is a run that a person watches, such as a `live()` run behind a web page: with `buggify_activation(0.0)` no site fires by itself, from the first step on. Without `enable_chaos`, such a run then draws no fault at all, and a [custom injector](31-custom-faults.md) that follows the visitor's clicks makes the only ones. `set_activation` still turns a named site on.
 
 ## Four Injection Patterns
 
