@@ -415,8 +415,8 @@ fn extents_answer_as_an_exact_index_4() {
 }
 
 /// Five keys in one closed stretch, and the third one lost both copies. More
-/// stretches come after it.
-async fn one_lost() -> (SimWorld, J) {
+/// stretches come after it. Also where its hint record is.
+async fn one_lost() -> (SimWorld, J, Region) {
     let mut sim = world(7);
     let config = JournalConfig {
         stretch: 1,
@@ -437,14 +437,14 @@ async fn one_lost() -> (SimWorld, J) {
     .expect("create");
     let at = sim.drive(journal.layout(3)).await;
     let at = at.expect("layout").expect("live");
-    flip(&mut sim, at.record.path, at.record.bytes.start + 20).await;
+    flip(&mut sim, at.record.path.clone(), at.record.bytes.start + 20).await;
     flip(&mut sim, at.entry.path, at.entry.bytes.start + 20).await;
     // The layout made the journal keep that stretch: reads of others let it go.
     for key in 100..107 {
         sim.drive(journal.read(key)).await.expect("whole");
     }
     sim.drive(journal.read(11)).await.expect("whole");
-    (sim, journal)
+    (sim, journal, at.record)
 }
 
 fn put(keys: &[u64]) -> Batch {
@@ -460,7 +460,7 @@ fn put(keys: &[u64]) -> Batch {
 #[test]
 fn a_lost_key_is_a_double_fault_for_all_that_need_it() {
     runtime().block_on(async {
-        let (mut sim, mut journal) = one_lost().await;
+        let (mut sim, mut journal, _) = one_lost().await;
         // Memory still says that it is there, and a read finds out.
         assert_eq!(journal.state(3), State::Live);
         let answer = sim.drive(journal.read(3)).await;
@@ -519,11 +519,31 @@ fn a_lost_key_is_a_double_fault_for_all_that_need_it() {
     });
 }
 
+/// A disk that reads wrong and then right again: a double fault is what the
+/// last read saw, and not a mark that stays.
+#[test]
+fn a_double_fault_ends_when_a_copy_reads_right_again() {
+    runtime().block_on(async {
+        let (mut sim, mut journal, record) = one_lost().await;
+        let answer = sim.drive(journal.read(3)).await;
+        assert!(
+            matches!(answer, Err(ReadError::DoubleFault { key: 3 })),
+            "{answer:?}"
+        );
+        flip(&mut sim, record.path, record.bytes.start + 20).await;
+        let answer = sim.drive(journal.read(3)).await;
+        assert!(
+            matches!(answer, Err(ReadError::Damaged { key: 3, .. })),
+            "{answer:?}"
+        );
+    });
+}
+
 /// A floor over the whole extent with the lost key reads nothing and passes.
 #[test]
 fn a_floor_takes_a_lost_key_away() {
     runtime().block_on(async {
-        let (mut sim, mut journal) = one_lost().await;
+        let (mut sim, mut journal, _) = one_lost().await;
         let mut batch = Batch::new();
         batch.truncate_prefix(3);
         let refused = sim.drive(journal.commit(batch)).await;
