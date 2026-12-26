@@ -217,11 +217,12 @@ closed and opened again.
 |---|---|---|---|---|---|---|
 | 10000 | 2.7 MiB | 2 | 7 | 774.0 | 1.4 MiB | 6 |
 | 100000 | 26.0 MiB | 2 | 77 | 775.9 | 12.3 MiB | 6 |
-| 1000000 | 259.5 MiB | 4 | 679 | 679.5 | 122.2 MiB | 12 |
+| 1000000 | 259.5 MiB | 4 | 679 | 679.5 | 122.2 MiB | 124 |
 
 The open syncs each file and drops its cached pages first, so it reads the
 device, not the page cache. Then it reads every hint record (128 bytes per
-key: 122 MiB at a million keys, in one read per hint file) and every entry
+key: 122 MiB at a million keys), 1 MiB at a time (`JournalConfig::hint_window`)
+in each pair but the last, whose hint file it reads whole, and every entry
 of the last batch, in runs: one read for the whole last batch when it is
 1 MiB or less. The runs above end on partial batches (784, 672 and 576
 records of 128 bytes each with their headers: 98, 84 and 72 KiB). Before
@@ -240,6 +241,22 @@ the journal held: the keydir and the table of pairs.
 | 10000 | 2.1 MiB | 225.1 |
 | 100000 | 21.5 MiB | 225.0 |
 | 1000000 | 214.5 MiB | 225.0 |
+
+The open itself holds more for a moment: the hint window, and for the last
+pair its whole hint file. The peak of live heap bytes during the open, minus
+the bytes before it, measured on one machine on the same day, with each hint
+file read whole and then in windows:
+
+| keys | hint files read whole | in windows of 1 MiB |
+|---|---|---|
+| 10000 | 4.0 MiB | 3.8 MiB |
+| 100000 | 38.3 MiB | 34.7 MiB |
+| 1000000 | 338.9 MiB | 223.3 MiB |
+
+The first two journals hold one pair with records, which is the last one, so
+the open reads it whole. At a million keys the open holds 9 MiB beside the
+keydir, not 124 MiB. Two runs of each took 588 and 519 ms before, 559 and
+514 ms after.
 
 The keydir is a `BTreeMap<K, Located>`. A `Located` holds the pair number,
 the whole identity of the write (kind, index and count in its batch, length,

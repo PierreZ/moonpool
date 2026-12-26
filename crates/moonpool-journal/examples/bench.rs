@@ -113,6 +113,7 @@ impl Args {
                 self.max_file_kib.saturating_mul(1024)
             },
             merge_from: JournalConfig::default().merge_from,
+            hint_window: JournalConfig::default().hint_window,
             direct_io: match self.direct_io {
                 Direct::Disabled => DirectIo::Disabled,
                 Direct::Optional => DirectIo::Optional,

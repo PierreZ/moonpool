@@ -62,6 +62,14 @@ const MIB: u64 = 1024 * 1024;
 struct CountingAlloc;
 
 static LIVE_HEAP: AtomicUsize = AtomicUsize::new(0);
+/// The most live heap bytes since [`reset_peak`].
+static PEAK_HEAP: AtomicUsize = AtomicUsize::new(0);
+
+/// Count `bytes` more live heap bytes.
+fn grown(bytes: usize) {
+    let live = LIVE_HEAP.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    PEAK_HEAP.fetch_max(live, Ordering::Relaxed);
+}
 
 // SAFETY: every call forwards to `System` with the same layout and pointer;
 // the counter is only a side effect.
@@ -70,7 +78,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         // SAFETY: the caller's contract for `alloc` is passed on unchanged.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
-            LIVE_HEAP.fetch_add(layout.size(), Ordering::Relaxed);
+            grown(layout.size());
         }
         ptr
     }
@@ -86,7 +94,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         let new = unsafe { System.realloc(ptr, layout, new_size) };
         if !new.is_null() {
             LIVE_HEAP.fetch_sub(layout.size(), Ordering::Relaxed);
-            LIVE_HEAP.fetch_add(new_size, Ordering::Relaxed);
+            grown(new_size);
         }
         new
     }
@@ -97,6 +105,15 @@ static ALLOC: CountingAlloc = CountingAlloc;
 
 fn live_heap() -> u64 {
     u64::try_from(LIVE_HEAP.load(Ordering::Relaxed)).unwrap_or(u64::MAX)
+}
+
+/// Forget the peak before now.
+fn reset_peak() {
+    PEAK_HEAP.store(LIVE_HEAP.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+fn peak_heap() -> u64 {
+    u64::try_from(PEAK_HEAP.load(Ordering::Relaxed)).unwrap_or(u64::MAX)
 }
 
 // ---------------------------------------------------------------------------
@@ -727,13 +744,14 @@ async fn opens(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> {
     writeln!(
         memory,
         "Live heap bytes of the process after the open, minus before it, with \
-         the journal held: the keydir and the pair table.\n"
+         the journal held: the keydir and the pair table. The peak is the most \
+         that the open held at once.\n"
     )?;
     writeln!(
         memory,
-        "| keys | heap held by the open journal | bytes per key |"
+        "| keys | heap held by the open journal | bytes per key | peak during the open |"
     )?;
-    writeln!(memory, "|---|---|---|")?;
+    writeln!(memory, "|---|---|---|---|")?;
     let payload = vec![0x3C_u8; RECORD];
     for &keys in &plan.open_keys {
         let (mut journal, dir, id) = bench.create("open", JournalConfig::default()).await?;
@@ -748,6 +766,7 @@ async fn opens(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> {
         let disk = dir_bytes(Path::new(&dir))?;
 
         let heap_before = live_heap();
+        reset_peak();
         let before = bench.counter.get();
         let started = Instant::now();
         let (journal, _recovery) =
@@ -757,6 +776,7 @@ async fn opens(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> {
         let elapsed = started.elapsed();
         let counts = bench.counter.get().since(before);
         let held = live_heap().saturating_sub(heap_before);
+        let peak = peak_heap().saturating_sub(heap_before);
         if journal.positions().count() as u64 != keys {
             return Err("the open lost keys".into());
         }
@@ -773,9 +793,10 @@ async fn opens(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> {
         )?;
         writeln!(
             memory,
-            "| {keys} | {} | {} |",
+            "| {keys} | {} | {} | {} |",
             mebibytes(held),
-            ratio(held, keys)
+            ratio(held, keys),
+            mebibytes(peak)
         )?;
         drop(journal);
     }

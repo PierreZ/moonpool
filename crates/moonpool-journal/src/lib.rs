@@ -238,7 +238,9 @@
 //! write its pages back (fsyncgate) leaves them marked clean in the page
 //! cache, where a restart without a power loss would otherwise read them as
 //! written. Then it reads the hint files, pair by pair, and rebuilds the
-//! keydir. A file that a crash left ending inside a block (an unsynced
+//! keydir: a window at a time ([`JournalConfig::hint_window`]) where the
+//! next pair's header says what the pair holds, and the last pair's whole,
+//! to see what follows a damaged batch. A file that a crash left ending inside a block (an unsynced
 //! growth the file system kept up to a sector) is read to its end, then as
 //! zeros: the records before that end were written. It reads an entry only where its hint is damaged, and every entry
 //! of the last pair's last batch (a batch an earlier open already fenced was

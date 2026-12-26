@@ -412,6 +412,69 @@ fn files_grow_ahead_in_steps_and_their_zeros_read_as_nothing() {
     });
 }
 
+/// The hint file of a sealed pair is read a window at a time. Whatever the
+/// window, an open finds the same: batches that end in the middle of one, a
+/// batch larger than one, and a damaged record at its far end.
+#[test]
+fn an_open_finds_the_same_with_any_hint_window() {
+    runtime().block_on(async {
+        let mut sim = sim(4);
+        let mut journal = create(&mut sim).await;
+        let mut next = 1;
+        for size in [1_u64, 40, 3, 200, 64, 33, 1, 100] {
+            let puts: Vec<_> = (next..next + size).map(|at| (at, 1, 50)).collect();
+            journal = put(&mut sim, journal, &puts).await;
+            next += size;
+        }
+        // Record 190 of the batch of 200, in its sixth hint block.
+        let damaged = 1 + 40 + 3 + 190;
+        let ((hint, at), _) = spots(&mut sim, &mut journal, damaged).await;
+        drop(journal);
+        // This open seals the pair.
+        drop(reopen(&mut sim).await.expect("reopen"));
+        flip(&mut sim, hint, at).await;
+        for hint_window in [4096, 8192, 1 << 20] {
+            let config = JournalConfig {
+                hint_window,
+                ..config()
+            };
+            let (mut journal, recovery) = run(&mut sim, move |provider| async move {
+                Journal::<_>::open(provider, DIR, JOURNAL, config).await
+            })
+            .await
+            .expect("open")
+            .expect("a journal is there");
+            assert_eq!(recovery.rebuilt, 1, "{hint_window}: {recovery:?}");
+            assert!(recovery.corrupt.is_empty() && !recovery.torn);
+            assert_eq!(recovery.last_batch, 8);
+            assert!(
+                journal.positions().map(|(at, _)| at).eq(1..next),
+                "{hint_window}"
+            );
+            for position in 1..next {
+                journal = assert_written(&mut sim, journal, position, 1).await;
+            }
+        }
+        // No window, or a part of a block, is refused.
+        for hint_window in [0, 4096 + 512] {
+            let bad = JournalConfig {
+                hint_window,
+                ..config()
+            };
+            let refused = run(&mut sim, move |provider| async move {
+                Journal::<_>::open(provider, DIR, JOURNAL, bad)
+                    .await
+                    .map(|_| ())
+            })
+            .await;
+            assert!(
+                matches!(refused, Err(OpenError::InvalidConfig(_))),
+                "{hint_window}: {refused:?}"
+            );
+        }
+    });
+}
+
 /// The bytes past the end of a sealed pair (grown zeros, a torn batch) go
 /// for good: no crash after the open brings them back, and an open cuts them
 /// again when a crash came between the header of the new pair and the cut.
