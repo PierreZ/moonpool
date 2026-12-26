@@ -173,6 +173,15 @@ pub(crate) fn config() -> JournalConfig {
     }
 }
 
+/// [`config`] with a stretch drawn for one opening: a few writes, or half of
+/// a pair. The disk does not depend on it.
+fn config_now(ctx: &SimContext) -> JournalConfig {
+    JournalConfig {
+        stretch: [1, 4 << 10, 32 << 10][ctx.random().random_range(0..3)],
+        ..config()
+    }
+}
+
 /// A value at a position.
 pub(crate) type Value = (Id, Vec<u8>);
 
@@ -860,14 +869,14 @@ pub(crate) async fn open(ctx: &SimContext, disk: Disk) -> Opened {
     {
         assert_reachable!("an open found less room than a new pair needs");
     }
-    let opened = match Store::open(provider.clone(), (DIR, ID, config()), keys).await {
+    let opened = match Store::open(provider.clone(), (DIR, ID, config_now(ctx)), keys).await {
         Ok(Some(found)) => Ok(found),
         Err(OpenError::Io(error)) if error.kind() == std::io::ErrorKind::StorageFull => {
             // The reserve is there for this, on every disk.
             assert_always!(false, "a journal opens on a full disk");
             Err(OpenError::Io(error))
         }
-        Ok(None) => Store::create(provider.clone(), (DIR, ID, config()), keys, b"")
+        Ok(None) => Store::create(provider.clone(), (DIR, ID, config_now(ctx)), keys, b"")
             .await
             .map(|journal| (journal, Recovery::default())),
         Err(error) => Err(error),
@@ -1114,9 +1123,14 @@ pub(crate) async fn rebuild_from(
     moonpool_journal::destroy(&provider, DIR)
         .await
         .map_err(io)?;
-    let mut journal = Store::create(provider, (DIR, ID, config()), Keys::shared(ctx), meta)
-        .await
-        .map_err(Ended::Open)?;
+    let mut journal = Store::create(
+        provider,
+        (DIR, ID, config_now(ctx)),
+        Keys::shared(ctx),
+        meta,
+    )
+    .await
+    .map_err(Ended::Open)?;
     for (position, (id, payload)) in acked {
         let mut batch = Ops::new();
         batch.put(*position, *id, payload.clone());

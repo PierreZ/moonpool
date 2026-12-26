@@ -2989,14 +2989,25 @@ fn a_merge_refuses_two_faults_on_a_live_entry_and_passes_them_on_a_dead_one() {
     });
 }
 
-/// A journal of `batches` writes alone in their batch, reopened.
+/// A journal of `batches` writes alone in their batch, reopened with all of
+/// them in one stretch.
 async fn one_by_one(sim: &mut SimWorld, batches: u64) -> J {
     let mut journal = create(sim).await;
     for position in 1..=batches {
         journal = put(sim, journal, &[(position, 1, 100)]).await;
     }
     drop(journal);
-    reopen(sim).await.expect("reopen").0
+    let config = JournalConfig {
+        stretch: 1 << 20,
+        ..config()
+    };
+    run(sim, move |provider| async move {
+        Journal::open(provider, DIR, JOURNAL, config).await
+    })
+    .await
+    .expect("open")
+    .expect("a journal is there")
+    .0
 }
 
 /// Merge the pairs of [`one_by_one`], where only the positions of `again`

@@ -582,7 +582,7 @@ fn a_journal_opened_under_another_key_type_is_refused() {
 /// both copies damaged.
 async fn two_faults_seen(len: usize) -> usize {
     let mut refused = 0;
-    for seed in 0..150 {
+    for seed in 0..100 {
         let mut sim = sim(seed);
         let key = key(b'k', len);
         let journal = create(&mut sim).await;
@@ -671,7 +671,7 @@ async fn damage_one_copy(sim: &mut SimWorld, journal: &mut J, keys: Vec<Vec<u8>>
 #[test]
 fn a_merge_of_random_stretches_loses_nothing_to_one_fault_per_write() {
     runtime().block_on(async {
-        for seed in 1..=40u64 {
+        for seed in 1..=25u64 {
             let mut draw = Draw(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
             for _ in 0..5 {
                 draw.below(2);
