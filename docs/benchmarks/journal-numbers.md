@@ -38,8 +38,8 @@ section compares each number with what `basho/bitcask` does at `d84c8d9`.
 - **A merge call costs what it passes, not the keydir.** With a budget of
   64 KiB (512 small entries), one call takes about 1.4 to 1.5 ms at 100,000
   and at 1,000,000 keys, where it took 6.0 and 28.6 ms when each call
-  walked the whole keydir. It walks the oldest pair's hint records from a
-  cursor kept between calls.
+  walked the whole keydir. It goes through the oldest pair, stretch by
+  stretch, from a cursor kept between calls.
 - **An open costs about 0.7 µs per key at 1 million keys** (679 ms; 318 ms
   in format 7). It reads every 128-byte hint record (twice the 64 bytes of
   format 7, for the stamp and an inline key of up to 56 bytes) and every
@@ -185,7 +185,7 @@ read 15.5 MiB, in 1,298 calls instead of 3,174, and 89 ms instead of 140.
 The merge finds the live entries by walking each input pair's hint records,
 so it now also reads the hint files: about 2 MiB more in all, and about 190
 more read calls (the first hint read of a pair is one block, and each next
-one twice as large, up to 1 MiB). The bytes and calls above are this run's;
+one twice as large, up to 1 MiB; it is now one stretch, or more). The bytes and calls above are this run's;
 the times are within the noise of this disk (the same run on the code
 before the cursor: 103, 117 and 197 ms).
 

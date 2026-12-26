@@ -296,7 +296,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
 
     /// The last batch of pair `number`: where the next pair's header fences
     /// it, or the journal's last batch for the active pair.
-    fn pair_last_batch(&self, number: u64) -> u64 {
+    pub(super) fn pair_last_batch(&self, number: u64) -> u64 {
         self.pairs
             .range(number + 1..)
             .next()

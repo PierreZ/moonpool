@@ -36,7 +36,7 @@ const RUN_GAP: u64 = BLOCK_U64;
 
 /// An entry the caller expects at `offset`, with the identity and header
 /// CRC it must hold.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Want {
     pub offset: u64,
     pub ident: Ident,

@@ -277,19 +277,15 @@ fn merge_and_scrub_keep_long_keys_and_their_stamps() {
         }
         let pairs = journal.pairs().len();
         assert!(pairs > 2, "{pairs} pairs");
-        let (journal, walks) = run(&mut sim, move |_| async move {
-            let mut walks = 0;
+        let journal = run(&mut sim, move |_| async move {
             loop {
                 let merge = journal_merge(&mut journal).await;
-                walks += merge.keydir_walks;
                 if merge.done {
-                    return (journal, walks);
+                    return journal;
                 }
             }
         })
         .await;
-        // Long keys are found by the keydir walk, which is no damage.
-        assert_eq!(walks, 0);
         let journal = check(&mut sim, journal, &keys, 40).await;
         let journal = run(&mut sim, move |_| async move {
             let mut journal = journal;
@@ -324,7 +320,7 @@ async fn hints_read_by_a_merge(len: usize) -> u64 {
     // The open starts a new pair: the one with the keys is an input now.
     let (mut journal, _) = reopen(&mut sim).await.expect("open");
     let old = journal.pairs()[0];
-    let (mut hints, mut calls, mut walks) = (0, 0, 0);
+    let (mut hints, mut calls) = (0, 0);
     while journal.pairs()[0] == old {
         let (back, merge) = run(&mut sim, move |_| async move {
             let merge = journal.merge(8 << 10).await.expect("merge");
@@ -334,7 +330,6 @@ async fn hints_read_by_a_merge(len: usize) -> u64 {
         journal = back;
         assert_eq!(merge.damaged, Vec::new());
         hints += merge.hints_read;
-        walks += merge.keydir_walks;
         calls += 1;
         assert!(calls < 1_000, "the merge never ends");
         if calls == 2 {
@@ -345,7 +340,6 @@ async fn hints_read_by_a_merge(len: usize) -> u64 {
         }
     }
     assert!(calls > 10, "{calls} calls show no cursor");
-    assert_eq!(walks, 0, "no hint is damaged");
     assert_eq!(journal.keys().count(), 999);
     let journal = check(&mut sim, journal, &[name(700)], 2).await;
     let others: Vec<Vec<u8>> = keys
@@ -356,8 +350,8 @@ async fn hints_read_by_a_merge(len: usize) -> u64 {
     hints
 }
 
-/// The hint walk passes the keys it cannot name, and the walk that finds
-/// them happens once: long keys cost about the hint reads of short ones.
+/// A merge finds a long key in its key area as it goes through the pair: long
+/// keys cost about the hint reads of short ones.
 #[test]
 fn a_merge_of_long_keys_reads_the_hint_file_once() {
     runtime().block_on(async {

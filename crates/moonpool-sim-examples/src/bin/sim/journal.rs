@@ -139,9 +139,10 @@ const FULL_DISK_MUST_REACH: [&str; 4] = [
 ];
 
 /// What the keyed run must reach: each kind of key strike, an open that
-/// kept the copy past a lost record, and each rewrite of hint records that
-/// declares them (the open's and the scrub's).
-const KEYED_MUST_REACH: [&str; 7] = [
+/// kept the copy past a lost record, each rewrite of hint records that
+/// declares them (the open's and the scrub's), and damage on both copies of
+/// a write that no open meets first.
+const KEYED_MUST_REACH: [&str; 10] = [
     "a key strike rotted a long key in its key area",
     "a key strike rotted one location of a record",
     "an open on the keyed disk kept the copy past a lost record",
@@ -149,6 +150,9 @@ const KEYED_MUST_REACH: [&str; 7] = [
     "a key strike rotted a byte of a file",
     "recovery wrote back the hints of the last batch",
     "a scrub rewrote a hint record from its entry",
+    "both copies of a live write rotted while the store ran",
+    "both copies of a dead write rotted while the store ran",
+    "a merge refused a live write whose two copies are damaged",
 ];
 
 /// What every run must reach on the seeds that draw byte keys

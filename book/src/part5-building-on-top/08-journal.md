@@ -348,22 +348,27 @@ if journal.needs_merge() {
 }
 ```
 
-A call finds the live entries by walking the oldest pair's hint file with a
-cursor that survives between calls, and by asking the keydir of each hint
-record whether its position still points at that very record. So a call
-costs the records it passes, not the size of the keydir, and a call that
-has met every live position of the pair (the keydir counts them per pair)
-reads no further. A damaged hint record, or a hint block the medium fails
-to read, can hide a live entry that the open rebuilt from its data file:
-when a walk reaches the end of the hint file without meeting every live
-key, the merge walks the keydir for that pair instead
-(`Merge::keydir_walks`). A hint record whose key is in the key area does
-not say its key without one more read, so the walk passes it and the same
-keydir walk finds it; that walk is not counted, since no damage hid
-anything. The cursor keeps the keys that the keydir walk found, so both walks
-happen once per pair, however many calls the copies take. A damaged live entry that the cursor passes is
-carried with the cursor and reported again by every call, until the caller
+The journal cuts the log of each pair in **stretches** of about 32 KiB of
+entries (`JournalConfig::stretch`, 4 KiB in `small()`), as Redpanda cuts a
+segment, and keeps in memory where each one starts. A call goes through the
+oldest pair stretch by stretch: it reads the hint records of a stretch back,
+and asks the keydir of each write whether its key still points at that very
+write. A cursor survives between calls. So a call costs the stretches it
+passes, not the size of the keydir, and a call that has met every live key of
+the pair (the keydir counts them per pair) reads no further.
+
+A write whose hint record is damaged comes from its entry, as at an open. The
+merge reads the hint records again first, because bytes can read wrong once
+and then right. A write whose hint record and entry are both damaged stops
+nothing when no key points at it. When a key does, the pair ends with fewer
+keys met than the keydir counts, and the merge answers
+`CommitError::DoubleFault` with that key: the next open would refuse too. A
+live entry that is known damaged is reported by every call, until the caller
 writes it again or clears it.
+
+The copies of one call lie in key order in their batch, so keys that came out
+of order are in order after a merge. The largest copy goes first: the last one
+owns the padding of the batch.
 
 A copy keeps the payload CRC of its original entry. The merge checks the
 entry when it reads it; the commit computes the CRC of the bytes it is
@@ -384,9 +389,9 @@ Where it follows bitcask (`bitcask:merge/3`, `merge_files/1`,
 
 | bitcask | here |
 |---|---|
-| folds each input data file in chunks, dead entries too, and copies an entry the keydir still points at (`out_of_date/8`: same file, same offset) | walks the input pair's hint records from a cursor kept between calls and copies an entry the keydir still points at (same pair, same hint record); reads only what it copies, in runs |
+| folds each input data file in chunks, dead entries too, and copies an entry the keydir still points at (`out_of_date/8`: same file, same offset) | reads the input pair's hint records back, stretch by stretch, from a cursor kept between calls and copies an entry the keydir still points at (same pair, same hint record); reads only what it copies, in runs |
 | one merge folds each input file whole | a call stops at its budget and the next one goes on from the cursor; it stops reading hints once it met every live position of the pair |
-| a file whose fold fails is skipped and stays | a walk that misses a live position falls back to the keydir for that pair |
+| a file whose fold fails is skipped and stays | a write comes from its entry when its hint record is damaged; a merge refuses when a live write lost both |
 | writes into separate merge files beside the writer | one owner: the copies are a batch in the active pair, whole or absent |
 | a copy keeps the entry's timestamp | a copy keeps the caller's stamp |
 | `prefix` or `full` merge drops tombstones; `partial` forwards them | always the oldest pairs: tombstones are dropped |
@@ -709,7 +714,10 @@ has the honest disk's families, and its strikes (`KeyStrike`) aim by the
 records the journal declared, never by its format: they ask the simulator
 for the copy of each record on the disk (`record_copies`), then rot one
 byte of one location of a record, one byte of each of two locations, or
-one byte anywhere in a file that holds records, and crash the node. Before
+one byte anywhere in a file that holds records, and crash the node. Now and then
+the node also rots one or both copies of a write while the journal runs, a
+live one or a dead one, so that a merge or a scrub meets the damage before an
+open does: a merge may refuse only a live write that lost both. Before
 each open the node asks the simulator what the disk shows, counted in
 records (`record_damage`). When no whole copy is lost, the open must not
 refuse, and the journal may report damage only on the positions whose

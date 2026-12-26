@@ -249,6 +249,29 @@ impl Hints {
         key_area_len(&idents)
     }
 
+    /// Take each record that is valid in `again`, a second read of the same
+    /// bytes, and not here.
+    pub(crate) fn mend(&mut self, again: &Self) {
+        assert_eq!(self.base, again.base, "a second read of the same bytes");
+        for at in (self.base..self.end().min(again.end())).step_by(RECORD_SIZE) {
+            let valid = |hints: &Self| matches!(hints.slot(at), Slot::Valid(_));
+            if !valid(self) && valid(again) {
+                let range = usize_of(at - self.base)..usize_of(at + RECORD_U64 - self.base);
+                self.bytes[range.clone()].copy_from_slice(&again.bytes[range]);
+                self.unreadable = std::mem::take(&mut self.unreadable)
+                    .into_iter()
+                    .flat_map(|bad| {
+                        [
+                            bad.start..bad.end.min(at),
+                            bad.start.max(at + RECORD_U64)..bad.end,
+                        ]
+                    })
+                    .filter(|bad| !bad.is_empty())
+                    .collect();
+            }
+        }
+    }
+
     /// Mark `ranges` (offsets in `bytes`) as bytes the medium failed to
     /// read: their slots are [`Slot::Unreadable`], never "never written".
     pub(crate) fn with_unreadable(mut self, ranges: &[std::ops::Range<usize>]) -> Self {
@@ -493,6 +516,139 @@ async fn key_from_area<F: LocalStorageFile>(
     Ok((crc(&key) == key_crc).then_some(key))
 }
 
+/// Where one write of a batch is: its hint record, and where its entry and
+/// its long key would start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub batch: u64,
+    pub index: u16,
+    /// The size of the batch, when it is known.
+    pub count: Option<u16>,
+    pub hint_at: u64,
+    pub offset: u64,
+    /// `None`: not known, because a write before this one in its batch is
+    /// lost and may have had a long key. The first write of a batch says it
+    /// with the size of the batch.
+    pub key_at: Option<u64>,
+}
+
+impl Place {
+    /// Where the hint blocks of the batch of `count` writes end, and its key
+    /// area starts.
+    pub(crate) fn slots_end(&self, count: u16) -> u64 {
+        self.hint_at - u64::from(self.index) * RECORD_U64 + slot_blocks(count) * BLOCK_U64
+    }
+
+    /// Where the next long key of the batch of `count` writes is, from this
+    /// write on.
+    pub(crate) fn area_at(&self, count: u16) -> Option<u64> {
+        if self.index == 0 {
+            return Some(self.slots_end(count));
+        }
+        self.key_at
+    }
+
+    /// Where the key of the write `ident` here is, when it is a long one.
+    fn long_at(&self, ident: &Ident) -> Option<u64> {
+        self.area_at(ident.count).filter(|_| ident.long_key())
+    }
+}
+
+/// A slot that its hint record or its entry names.
+pub(crate) struct Found {
+    pub write: Resolved,
+    /// The header of the entry, when the hint record did not serve.
+    pub header: Option<EntryHeader>,
+}
+
+/// The write at `place` from its hint record, or from its entry where the
+/// record is damaged (`entry`, or read here). `None` when its identity
+/// survived nowhere.
+pub(crate) async fn resolve_slot<F: LocalStorageFile>(
+    files: Files<'_, F>,
+    hints: &Hints,
+    place: Place,
+    entry: Option<EntryRead>,
+    tag: u32,
+) -> std::io::Result<Option<Found>> {
+    let Place {
+        batch,
+        index,
+        count,
+        hint_at: at,
+        offset,
+        ..
+    } = place;
+    let hint = hint_at(hints.slot(at), batch, index, count, Some(offset));
+    if let Some(hint) = hint {
+        let long_at = place.long_at(&hint.ident);
+        let key = match (hint.inline_key(), long_at) {
+            (Some(key), _) => Some(key.to_vec()),
+            (None, Some(start)) => {
+                let range = start..start + u64::from(hint.ident.key_len);
+                key_from_area(files.hint, hints, range, hint.ident.key_crc).await?
+            }
+            (None, None) => None,
+        };
+        if let Some(key) = key {
+            return Ok(Some(Found {
+                write: Resolved {
+                    ident: hint.ident,
+                    key,
+                    offset,
+                    entry_crc: hint.entry_crc,
+                    hint_at: at,
+                    key_at: long_at,
+                    damaged: false,
+                    key_rebuilt: false,
+                },
+                header: None,
+            }));
+        }
+    }
+    let entry = match entry {
+        Some(entry) => entry,
+        None => read_entry(files.data, files.data_len, offset, tag).await?,
+    };
+    let (header, key, damaged) = match entry {
+        EntryRead::Intact(header, key) => (header, key, false),
+        EntryRead::HeaderOnly(header, key) => (header, key, true),
+        EntryRead::Damaged => return Ok(None),
+    };
+    if !is_slot(&header, batch, index, count.unwrap_or(header.ident.count))
+        || hint.is_some_and(|hint| hint.entry_crc != header.crc)
+    {
+        return Ok(None);
+    }
+    let long_at = place.long_at(&header.ident);
+    // With the hint record damaged, the key area copy of a long key is
+    // checked too, so a scrub rewrites both.
+    let area_bad = match long_at {
+        Some(start) if hint.is_none() => {
+            let range = start..start + u64::from(header.ident.key_len);
+            key_from_area(files.hint, hints, range, header.ident.key_crc)
+                .await?
+                .is_none()
+        }
+        _ => false,
+    };
+    Ok(Some(Found {
+        write: Resolved {
+            ident: header.ident,
+            key,
+            offset,
+            entry_crc: header.crc,
+            hint_at: at,
+            key_at: long_at,
+            damaged,
+            // A valid record whose key area copy failed keeps its record:
+            // only the key area is rebuilt.
+            key_rebuilt: hint.is_some() || area_bad,
+        },
+        header: Some(header),
+    }))
+}
+
 /// Resolve each slot of a batch of `count` from its hint record, or from its
 /// entry where the record is damaged; stop at the first slot whose identity
 /// survived nowhere.
@@ -513,81 +669,31 @@ pub(crate) async fn resolve<F: LocalStorageFile>(
     // Where the next long key sits in the batch's key area.
     let mut key_at = hint_off + slot_blocks(count) * BLOCK_U64;
     for index in 0..count {
-        let at = hint_off + u64::from(index) * RECORD_U64;
-        let offset = out.offset;
-        let hint = hint_at(hints.slot(at), batch, index, Some(count), Some(offset));
-        if let Some(hint) = hint {
-            let long_at = hint.ident.long_key().then_some(key_at);
-            let key = match (hint.inline_key(), long_at) {
-                (Some(key), _) => Some(key.to_vec()),
-                (None, Some(start)) => {
-                    let range = start..start + u64::from(hint.ident.key_len);
-                    key_from_area(files.hint, hints, range, hint.ident.key_crc).await?
-                }
-                (None, None) => None,
-            };
-            if let Some(key) = key {
-                key_at += u64::from(hint.ident.key_len) * u64::from(long_at.is_some());
-                out.writes.push(Resolved {
-                    ident: hint.ident,
-                    key,
-                    offset,
-                    entry_crc: hint.entry_crc,
-                    hint_at: at,
-                    key_at: long_at,
-                    damaged: false,
-                    key_rebuilt: false,
-                });
-                out.offset += hint.ident.footprint();
-                continue;
-            }
-        }
-        let entry = match first_entry.take() {
-            Some(entry) if index == 0 => entry,
-            _ => read_entry(files.data, files.data_len, offset, context.tag).await?,
+        let place = Place {
+            batch,
+            index,
+            count: Some(count),
+            hint_at: hint_off + u64::from(index) * RECORD_U64,
+            offset: out.offset,
+            key_at: Some(key_at),
         };
-        match entry {
-            EntryRead::Intact(header, ref key) | EntryRead::HeaderOnly(header, ref key)
-                if is_slot(&header, batch, index, count)
-                    && hint.is_none_or(|hint| hint.entry_crc == header.crc) =>
-            {
-                check_stamp(&header, context)?;
-                let damaged = matches!(entry, EntryRead::HeaderOnly(..));
-                let key = key.clone();
-                let long_at = header.ident.long_key().then_some(key_at);
-                // With the hint record damaged, the key area copy of a long
-                // key is checked too, so a scrub rewrites both.
-                let area_bad = match long_at {
-                    Some(start) if hint.is_none() => {
-                        let range = start..start + u64::from(header.ident.key_len);
-                        key_from_area(files.hint, hints, range, header.ident.key_crc)
-                            .await?
-                            .is_none()
-                    }
-                    _ => false,
-                };
-                key_at += u64::from(header.ident.key_len) * u64::from(long_at.is_some());
-                out.header_only |= damaged;
-                // A valid record whose key area copy failed keeps its
-                // record: only the key area is rebuilt.
-                out.rebuilt += 1;
-                out.writes.push(Resolved {
-                    ident: header.ident,
-                    key,
-                    offset,
-                    entry_crc: header.crc,
-                    hint_at: at,
-                    key_at: long_at,
-                    damaged,
-                    key_rebuilt: hint.is_some() || area_bad,
-                });
-                out.offset += header.ident.footprint();
-            }
-            _ => {
-                out.both_damaged = Some(index);
-                break;
-            }
+        let entry = first_entry.take();
+        let Some(Found { write, header }) =
+            resolve_slot(files, hints, place, entry, context.tag).await?
+        else {
+            out.both_damaged = Some(index);
+            break;
+        };
+        if let Some(header) = header {
+            check_stamp(&header, context)?;
+            out.header_only |= write.damaged;
+            out.rebuilt += 1;
         }
+        if write.key_at.is_some() {
+            key_at += u64::from(write.ident.key_len);
+        }
+        out.offset += write.ident.footprint();
+        out.writes.push(write);
     }
     Ok(out)
 }

@@ -138,8 +138,10 @@
 //! - **Merge.** [`Journal::merge`] copies the live entries of the oldest
 //!   pairs into the active pair, as one batch, then deletes each pair that
 //!   holds nothing live, once the metainfo that lets it go is durable:
-//!   bitcask's merge. Each call goes on from a cursor in the oldest pair's
-//!   hint file, so it costs the records it passes, not the keydir.
+//!   bitcask's merge. Each call goes on from a cursor in the oldest pair, so
+//!   it costs the stretches it passes, not the keydir. A stretch is about
+//!   [`JournalConfig::stretch`] bytes of entries whose hint records are read
+//!   together. The copies of a call lie in key order.
 //!   [`Journal::needs_merge`] says when it is worth its writes, and the
 //!   active pair is then closed first when at least half of the bytes are in
 //!   it. A
@@ -295,7 +297,7 @@
 //! | `fold_keys` falls back to the data file | the same, per hint record |
 //! | CRC errors skipped (up to 20) | never skipped: a damaged entry is reported or refuses the open |
 //! | tombstone dropped once no older file is left | a pair is deleted only after every older one |
-//! | `merge/3`: fold the input files, copy what the keydir points at | [`Journal::merge`]: walk the oldest pair's hint records from a cursor kept between calls, copy what the keydir points at into the active pair as one batch; walk the keydir for a pair whose hints hide a live entry, or hold long keys |
+//! | `merge/3`: fold the input files, copy what the keydir points at | [`Journal::merge`]: read the oldest pair's hint records back from a cursor kept between calls, copy what the keydir points at into the active pair as one batch; refuse when both copies of a live entry are damaged |
 //! | a merge copy keeps the timestamp | the copy keeps the caller's stamp |
 //! | merge files written beside the writer | one owner: the copies are a batch, whole or absent |
 //! | `prefix` merge drops tombstones | always the oldest pairs: tombstones are dropped |
@@ -333,6 +335,7 @@ mod records;
 mod recover;
 mod reserve;
 mod runs;
+mod stretch;
 
 pub use batch::Batch;
 pub use error::{CommitError, Durable, OpenError, ReadError};

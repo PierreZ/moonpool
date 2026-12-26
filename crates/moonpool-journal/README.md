@@ -58,7 +58,7 @@ kv.commit(batch).await?;
 | `Key` | The sealed trait of the two key types: bytes on disk, compared as bytes |
 | `Journal::peek_meta` | Read a closed journal's metainfo without recovery, repair or sync (`u64` keys). Only an open makes the value safe to act on |
 | `Batch` | What one commit makes durable, whole or not at all: `put`, `clear`, `truncate_prefix`, `set_meta` |
-| `JournalConfig` | The size at which a data file rolls (`max_file_size`, bitcask's knob); the step by which the active files grow ahead with zeros (`grow_step`); the bytes of a hint file that an open reads at once (`hint_window`); the longest key (`max_key_len`); direct I/O; the shard the journal is one copy of (`shard`): each put is then declared to the simulator with `record!`, its key's record id the identifier (the position, or a 64-bit hash of a byte key), so damage costs one key, not the whole copy, and a snapshot put with `Batch::put_for` costs each key that it replaced |
+| `JournalConfig` | The size at which a data file rolls (`max_file_size`, bitcask's knob); the step by which the active files grow ahead with zeros (`grow_step`); the bytes of a hint file that an open reads at once (`hint_window`); the bytes of entries in one stretch (`stretch`); the longest key (`max_key_len`); direct I/O; the shard the journal is one copy of (`shard`): each put is then declared to the simulator with `record!`, its key's record id the identifier (the position, or a 64-bit hash of a byte key), so damage costs one key, not the whole copy, and a snapshot put with `Batch::put_for` costs each key that it replaced |
 | `Id` / `JournalId` | The caller's 24-byte identity per entry; the journal's own identity |
 | `State` / `Entry` / `Recovery` | What a key holds, known without a read (`Empty`, `Live`, or `Corrupt` with the identity and the stamp that survived); an entry read back (key, stamp, id, payload); what opening found and repaired |
 | `Journal::damaged` | The keys whose entry is known damaged, with their identity, without a walk of all keys |
@@ -109,8 +109,9 @@ kv.commit(batch).await?;
 - **Merge.** `merge(budget)` copies the live entries of the oldest pairs
   into the active pair, as one batch, then deletes each pair that holds
   nothing live, once the metainfo that lets it go is durable (bitcask's
-  merge). Each call goes on from a cursor in the oldest pair's hint file,
-  so it costs the records it passes, not the size of the keydir. Loop
+  merge). Each call goes on from a cursor in the oldest pair, so it costs
+  the stretches it passes, not the size of the keydir. The copies of a call
+  lie in key order. Loop
   until the pairs that were old at the start are gone, not until only one
   pair is left. A damaged
   entry is reported and keeps its pair. `needs_merge()` says when a merge
