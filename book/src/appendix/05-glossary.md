@@ -10,7 +10,7 @@ Terms are listed alphabetically. Cross-references are in **bold**. Type and macr
 
 **Attrition** -- The built-in reboot regime (`Attrition`, `Chaos::Attrition`). Picks a live victim by **scope**, chooses graceful, crash or crash-and-wipe reboots by weight, and asks the **fault engine** before each one. Also the regime that decides the kind of a **hint** reboot.
 
-**Buggify** -- FoundationDB's `BUGGIFY` model in `moonpool-buggify`. A site is active on half the seeds (`buggify_init(0.5)`); an active `buggify!()` fires 25% of the time. `buggify_named!` adds a label that `set_activation` controls. Decisions are seeded, so they replay.
+**Buggify** -- FoundationDB's `BUGGIFY` model in `moonpool-buggify`. A site is active on half the seeds (`SimulationBuilder::buggify_activation`); an active `buggify!()` fires 25% of the time. `buggify_named!` adds a label that `set_activation` controls. Decisions are seeded, so they replay.
 
 **Buggify knob** -- `buggify_knob!(default, lo..hi)` in `moonpool-sim`: a configuration value that takes a random value in range on some seeds. `Chaos::BuggifyKnobs` applies the same idea to the network and storage profiles.
 

@@ -212,8 +212,8 @@ fn a_live_run_dropped_during_chaos_leaves_no_state_behind() {
     assert!(!moonpool_buggify::is_simulated(), "buggify is off again");
 }
 
-/// Reaches buggify sites of each kind at a fixed pace, and notes each one
-/// that fires.
+/// Reaches buggify sites at a fixed pace and notes each one that fires, then
+/// a hint, which reboots it when it fires.
 struct Fragile(Seen);
 
 #[async_trait]
@@ -240,6 +240,7 @@ impl Process for Fragile {
                     push(&self.0, ctx.time().now(), format!("fired {site}"));
                 }
             }
+            moonpool_sim::hint!("live round done", 1.0).await;
             if ctx.time().sleep(Duration::from_millis(20)).await.is_err() {
                 break;
             }
@@ -271,7 +272,8 @@ impl FaultInjector for Visitor {
 }
 
 /// Runs a live simulation for two simulated seconds with a visitor who
-/// crashes the first process after one. Returns the sites that fired, with
+/// crashes the first process after one. Its attrition regime never reboots
+/// by itself in that time: it is there for the hint. Returns the sites that fired, with
 /// their time, and the starts of the first process.
 fn watched(activation: Option<f64>) -> (Vec<(u64, String)>, usize) {
     let seen: Seen = Arc::default();
@@ -285,6 +287,18 @@ fn watched(activation: Option<f64>) -> (Vec<(u64, String)>, usize) {
             commands,
         })
         .fault_factory(move || Box::new(Visitor(visitor.clone())))
+        .enable_chaos([moonpool_sim::Chaos::Attrition {
+            config: moonpool_sim::Attrition {
+                prob_graceful: 0.0,
+                prob_crash: 1.0,
+                prob_wipe: 0.0,
+                recovery_delay_ms: Some(50..100),
+                grace_period_ms: None,
+                interval_ms: Some(1_000_000..1_000_001),
+                scope: moonpool_sim::AttritionScope::PerProcess,
+            },
+            mode: moonpool_sim::ChaosMode::Random,
+        }])
         .chaos_duration(Duration::from_secs(3_600))
         .set_iterations(1)
         .set_debug_seeds(vec![42]);
@@ -345,8 +359,10 @@ fn a_watched_run_draws_no_fault_by_itself() {
         "no other site fires, from the first step on: {fired:?}"
     );
 
-    // Each site can fire: the same run with every site active.
-    let (fired, _) = watched(Some(1.0));
+    // Each site can fire: the same run with every site active. The knob is
+    // left out: it draws once for the whole run, at 25%.
+    let (fired, boots) = watched(Some(1.0));
+    assert!(boots > 2, "the hint reboots the process: {boots} boots");
     for site in ["plain", "rate", "fault", "named", "forced"] {
         let what = format!("fired {site}");
         assert!(fired.iter().any(|(_, seen)| *seen == what), "{site}");
@@ -372,6 +388,13 @@ fn an_activation_that_is_no_chance_is_refused() {
                 Err(SimulationError::InvalidConfiguration(why)) if why.contains("buggify_activation")
             ),
             "{chance}: {result:?}"
+        );
+        let live = builder(&Arc::default(), &Arc::default())
+            .buggify_activation(chance)
+            .live();
+        assert!(
+            matches!(live, Err(SimulationError::InvalidConfiguration(_))),
+            "{chance}: {live:?}"
         );
     }
 }

@@ -1522,9 +1522,11 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// Set the chance that a buggify site is active in a seed, from 0.0 to
     /// 1.0. The default is [`DEFAULT_BUGGIFY_ACTIVATION`].
     ///
-    /// A site is a `buggify!`, a `buggify_knob!` or a `hint!` of the code
-    /// under test. It decides once per seed if it is active, and an active
-    /// site then fires at its own rate.
+    /// A site is a `buggify!`, a `buggify_knob!` or a `hint!`, of the code
+    /// under test or of the simulator itself: the short reads and writes of
+    /// the network, a connect that fails, and each knob of
+    /// [`Chaos::BuggifyKnobs`]. It decides once per seed if it is active, and
+    /// an active site then fires at its own rate.
     ///
     /// `0.0` is for a run that a person watches, such as a
     /// [`live`](Self::live) run on a web page: no site fires by itself, from
@@ -1541,7 +1543,8 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// value gives another run of the same seed.
     ///
     /// A value out of range, or not a number, makes [`run`](Self::run)
-    /// return [`SimulationError::InvalidConfiguration`].
+    /// and [`live`](Self::live) return
+    /// [`SimulationError::InvalidConfiguration`].
     #[must_use]
     pub fn buggify_activation(mut self, chance: f64) -> Self {
         self.buggify_activation = chance;

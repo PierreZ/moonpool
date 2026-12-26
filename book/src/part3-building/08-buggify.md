@@ -37,7 +37,7 @@ if buggify_with_prob!(0.5) {
 
 The firing rates are not a builder setting. The two phases mean each seed tests a **different combination** of active points. Seed 42 activates a request timeout and deactivates a storage error. Seed 43 does the reverse. Run enough seeds and you cover the combinations.
 
-The activation coin is one: `SimulationBuilder::buggify_activation(chance)`, 0.5 by default. Leave it alone in a campaign. Its use is a run that a person watches, such as a `live()` run behind a web page: with `buggify_activation(0.0)` no site fires by itself, from the first step on. Without `enable_chaos`, such a run then draws no fault at all, and a [custom injector](31-custom-faults.md) that follows the visitor's clicks makes the only ones. `set_activation` still turns a named site on.
+The activation chance is a builder setting: `SimulationBuilder::buggify_activation(chance)`, 0.5 by default. It also holds for the simulator's own sites: short reads and writes, connect failures and the knobs of `Chaos::BuggifyKnobs`. Leave it alone in a campaign. Its use is a run that a person watches, such as a `live()` run behind a web page: with `buggify_activation(0.0)` no site fires by itself, from the first step on. Without `enable_chaos`, such a run then draws no fault at all, and a [custom injector](31-custom-faults.md) that follows the visitor's clicks makes the only ones. `set_activation` still turns a named site on.
 
 ## Four Injection Patterns
 
