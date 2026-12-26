@@ -89,6 +89,9 @@ pub mod image;
 /// The keys on the bytes of a file: which declared record each byte holds.
 pub(crate) mod keys;
 
+/// The bytes of one image of a file, in pages that two images can share.
+mod pages;
+
 #[cfg(test)]
 mod keys_model_tests;
 

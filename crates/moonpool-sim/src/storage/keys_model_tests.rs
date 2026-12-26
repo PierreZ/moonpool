@@ -279,9 +279,15 @@ fn run(seed: u64) {
             let point = syncs.remove(at);
             image.sync(&point, &StorageConfiguration::fast_local(), &every_sector);
         }
-        model.check(image.visible_bytes(), image.keys(), &image, "visible", step);
         model.check(
-            image.durable_bytes(),
+            &image.visible_bytes(),
+            image.keys(),
+            &image,
+            "visible",
+            step,
+        );
+        model.check(
+            &image.durable_bytes(),
             image.durable_keys(),
             &image,
             "durable",
