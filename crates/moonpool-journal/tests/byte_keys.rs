@@ -633,6 +633,87 @@ async fn open_with(sim: &mut SimWorld, config: JournalConfig) -> J {
 /// Two dead writes lost a copy of their key and their entry, and both keys lie
 /// in a later batch again. The merge does not take that copy for the one of
 /// the first batch, so it still knows where the live key after them is.
+/// A clear holds two keys, so a lost one can take the room of two longest
+/// keys before the next key.
+#[test]
+fn a_merge_finds_a_long_key_after_a_lost_clear_with_long_bounds() {
+    runtime().block_on(async {
+        for (start, end) in [(57, 57), (MAX_KEY, 1), (MAX_KEY, 100), (MAX_KEY, MAX_KEY)] {
+            let mut sim = sim(1);
+            let mut config = config();
+            config.stretch = 1 << 20;
+            drop(create(&mut sim).await);
+            let mut journal = open_with(&mut sim, config.clone()).await;
+            let mut batch = Batch::new();
+            batch.clear(vec![1; start]..=vec![2; end], 1);
+            let live = key(3, 200);
+            batch.put(live.clone(), 1, id(&live, 1), vec![7; 40]);
+            journal = commit(&mut sim, journal, batch).await.expect("commit");
+            drop(journal);
+            let mut journal = open_with(&mut sim, config).await;
+            let at = layout(&mut sim, &mut journal, live.clone()).await;
+            let clear = (72 + start + end).next_multiple_of(8) as u64;
+            flip(&mut sim, at.record.path, at.record.bytes.start - 100).await;
+            flip(
+                &mut sim,
+                at.entry.path.clone(),
+                at.entry.bytes.start - clear + 30,
+            )
+            .await;
+            flip(&mut sim, at.entry.path, at.entry.bytes.start + 30).await;
+            let merge = run(
+                &mut sim,
+                move |_| async move { journal.merge(1 << 20).await },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{start} {end}: {error}"));
+            let found: Vec<Vec<u8>> = merge.damaged.into_iter().map(|(key, _)| key).collect();
+            assert_eq!(found, [live], "{start} {end}");
+        }
+    });
+}
+
+/// The bytes before a live key can have the CRC of that key.
+#[test]
+fn a_merge_tells_two_keys_with_one_crc_apart() {
+    runtime().block_on(async {
+        for entry_lost in [false, true] {
+            let mut sim = sim(1);
+            let mut config = config();
+            config.stretch = 1 << 20;
+            drop(create(&mut sim).await);
+            let mut journal = open_with(&mut sim, config.clone()).await;
+            let live = key(3, 200);
+            // A multiple of the polynomial of CRC32C changes no CRC.
+            let mut dead = live.clone();
+            let multiple = 1 | 0x82F6_3B78_u64 << 1;
+            for (byte, change) in dead.iter_mut().zip(multiple.to_le_bytes()) {
+                *byte ^= change;
+            }
+            assert_eq!(crc32c::crc32c(&live), crc32c::crc32c(&dead));
+            journal = put(&mut sim, journal, &[dead.clone(), live.clone()], 1).await;
+            drop(journal);
+            let mut journal = open_with(&mut sim, config).await;
+            let lost = layout(&mut sim, &mut journal, dead.clone()).await;
+            let at = layout(&mut sim, &mut journal, live.clone()).await;
+            assert!(lost.entry.bytes.start < at.entry.bytes.start);
+            journal = put(&mut sim, journal, &[dead], 2).await;
+            let mut spots = vec![lost.record, lost.entry];
+            spots.extend(entry_lost.then_some(at.entry));
+            for region in spots {
+                flip(&mut sim, region.path, region.bytes.start + 30).await;
+            }
+            let merge = run(
+                &mut sim,
+                move |_| async move { journal.merge(1 << 20).await },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{entry_lost}: {error}"));
+            assert_eq!(merge.damaged.len(), usize::from(entry_lost));
+        }
+    });
+}
+
 #[test]
 fn a_merge_does_not_look_for_a_key_in_a_later_batch() {
     runtime().block_on(async {

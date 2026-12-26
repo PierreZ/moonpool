@@ -12,7 +12,7 @@
 //! Redpanda keeps one entry for each 32 KiB of a segment in the same way
 //! (`storage/segment_index`), and scans the segment from there.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Range, RangeInclusive};
 
 use moonpool_core::LocalStorageFile;
@@ -156,7 +156,7 @@ impl Piece {
 
 /// A write that the files of a pair name: what its entry is, where, and its
 /// key.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct Named {
     pub want: Want,
     pub key: Vec<u8>,
@@ -271,9 +271,9 @@ fn after(place: &Place, ident: &Ident) -> Place {
 /// What a valid record says of its write is true wherever the record lies: a
 /// batch number names one batch, and the record holds the offset of the
 /// entry. So the records are taken one by one, and no place follows from
-/// another. Where they leave a hole, the data file is searched for entry
-/// headers. A header does not say its own offset, so one that was written to
-/// a wrong place is given under that place.
+/// another. The data file is searched for entry headers too. A header does not
+/// say its own offset, so one that was written to a wrong place is given under
+/// that place.
 async fn salvage<F: LocalStorageFile>(
     files: Files<'_, F>,
     reads: &[Vec<Hints>],
@@ -288,7 +288,7 @@ async fn salvage<F: LocalStorageFile>(
     // over another one does not hide what the record of that one says.
     let mut writes = BTreeMap::new();
     let mut idents = BTreeMap::new();
-    let mut long = Vec::new();
+    let mut long = BTreeMap::new();
     for at in (lost.hint_at + RECORD_U64..end.hint_at).step_by(usize_of(RECORD_U64)) {
         for windows in reads {
             let Slot::Valid(hint) = slot_in(windows, at) else {
@@ -301,51 +301,45 @@ async fn salvage<F: LocalStorageFile>(
             if let Some(key) = hint.inline_key() {
                 writes.insert((hint.offset, hint.entry_crc), named(&hint, key.to_vec()));
             } else {
-                long.push((hint, at));
+                long.insert((at, hint.offset, hint.entry_crc), hint);
             }
         }
     }
-    if !whole(&idents, &lost, &end) {
-        // One read can come back wrong, and a hole can be a write that is
-        // gone, so the search never knows that it is done: it always runs
-        // twice.
-        for _ in 0..2 {
-            let range = lost.offset + ENTRY_ALIGN..end.offset;
-            for (offset, header) in headers(files, range, tag).await? {
-                if !between(&header.ident) || writes.contains_key(&(offset, header.crc)) {
-                    continue;
-                }
-                if let Some(key) = entry_key(files, (offset, header.crc), tag).await? {
-                    idents.insert((header.ident.batch, header.ident.index), header.ident);
-                    let want = Want {
-                        offset,
-                        ident: header.ident,
-                        entry_crc: header.crc,
-                    };
-                    writes.insert((offset, header.crc), Named { want, key });
-                }
+    // One read can come back wrong, and a hole can be a write that is gone, so
+    // the search never knows that it is done: it always runs twice.
+    for _ in 0..2 {
+        let range = lost.offset + ENTRY_ALIGN..end.offset;
+        for (offset, header) in headers(files, range, tag).await? {
+            if !between(&header.ident) || writes.contains_key(&(offset, header.crc)) {
+                continue;
+            }
+            if let EntryRead::Intact(header, key) | EntryRead::HeaderOnly(header, key) =
+                read_entry(files.data, files.data_len, offset, tag).await?
+            {
+                idents.insert((header.ident.batch, header.ident.index), header.ident);
+                let want = Want {
+                    offset,
+                    ident: header.ident,
+                    entry_crc: header.crc,
+                };
+                writes.insert((offset, header.crc), Named { want, key });
             }
         }
     }
-    long.retain(|(hint, _)| !writes.contains_key(&(hint.offset, hint.entry_crc)));
-    let mut wanted = Vec::new();
-    for (hint, at) in long {
-        if let Some(places) = key_places(&idents, (&lost, &end), (&hint, at)) {
-            wanted.push((hint, places));
-        } else if let Some(key) = entry_key(files, (hint.offset, hint.entry_crc), tag).await? {
-            writes.insert((hint.offset, hint.entry_crc), named(&hint, key));
-        }
-    }
-    for (hint, key) in find_keys(reads, wanted) {
-        let key = match key {
-            Some(key) => Some(key),
-            None => entry_key(files, (hint.offset, hint.entry_crc), tag).await?,
-        };
-        if let Some(key) = key {
-            writes.insert((hint.offset, hint.entry_crc), named(&hint, key));
-        }
-    }
-    Ok(writes.into_values().collect())
+    long.retain(|(_, offset, crc), _| !writes.contains_key(&(*offset, *crc)));
+    let wanted = long.into_iter().filter_map(|((at, ..), hint)| {
+        let places = key_places(&idents, (&lost, &end), (&hint, at))?;
+        Some((hint, places))
+    });
+    let found = find_keys(reads, &wanted.collect::<Vec<_>>());
+    let mut writes: Vec<Named> = writes.into_values().chain(found).collect();
+    // A hint record can lie in two places, and name its write twice.
+    writes.sort_by(|a, b| {
+        let of = |write: &Named| (write.want.offset, write.want.entry_crc);
+        (of(a), &a.key).cmp(&(of(b), &b.key))
+    });
+    writes.dedup();
+    Ok(writes)
 }
 
 /// The write that `hint` names, under `key`.
@@ -358,26 +352,11 @@ fn named(hint: &Hint, key: Vec<u8>) -> Named {
     Named { want, key }
 }
 
-/// The key in the entry at `offset`, when that entry has an intact header
-/// with this CRC.
-async fn entry_key<F: LocalStorageFile>(
-    files: Files<'_, F>,
-    (offset, header_crc): (u64, u32),
-    tag: u32,
-) -> std::io::Result<Option<Vec<u8>>> {
-    let entry = read_entry(files.data, files.data_len, offset, tag).await?;
-    Ok(match entry {
-        EntryRead::Intact(header, key) | EntryRead::HeaderOnly(header, key) => {
-            (header.crc == header_crc).then_some(key)
-        }
-        EntryRead::Damaged => None,
-    })
-}
-
 /// Where the long key of the write that `hint` names can start in the key
 /// area of its batch; `hint` is the record at `at`. The keys lie in the order
 /// of the writes, so one place, but for the writes before it that nothing
-/// names (they are not in `idents`): each may have had a long key. All lie
+/// names (they are not in `idents`): each may have had a long key, and a clear
+/// has two, one after the other. All lie
 /// before `end`. `None` when no batch can have its record there: it lies in a
 /// wrong place.
 fn key_places(
@@ -404,7 +383,7 @@ fn key_places(
         .sum();
     let unknown = u64::from(index - from) - u64_of(before().count());
     let first = area + known;
-    let widest = first + unknown * u64_of(MAX_KEY);
+    let widest = first + unknown * 2 * u64_of(MAX_KEY);
     let stop = if batch == end.batch {
         end.key_at
     } else {
@@ -413,21 +392,19 @@ fn key_places(
     Some(first..=widest.min(stop.saturating_sub(u64::from(hint.ident.key_len))))
 }
 
-/// The key of each of `wanted`: the first bytes that match its CRC among the
-/// places where it can start.
+/// The writes of `wanted` under each key that matches their CRC at a place
+/// where the key can start. Other bytes can have the same CRC, so one write
+/// can come under several keys: the caller knows the key of the one it wants.
 ///
 /// The keys of one length are looked for together, so many lost writes cost
 /// one pass over the key area for each length, not one for each key.
-fn find_keys(
-    reads: &[Vec<Hints>],
-    wanted: Vec<(Hint, RangeInclusive<u64>)>,
-) -> Vec<(Hint, Option<Vec<u8>>)> {
+fn find_keys(reads: &[Vec<Hints>], wanted: &[(Hint, RangeInclusive<u64>)]) -> Vec<Named> {
     let mut by_len: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
     for (index, (hint, _)) in wanted.iter().enumerate() {
         by_len.entry(hint.ident.key_len).or_default().push(index);
     }
     let low = |sum: u32| usize::from(sum.to_le_bytes()[0]);
-    let mut keys = vec![None; wanted.len()];
+    let mut keys = vec![BTreeSet::new(); wanted.len()];
     for (len, indexes) in by_len {
         let len = u64::from(len);
         let places = indexes.iter().map(|index| &wanted[*index].1);
@@ -451,15 +428,16 @@ fn find_keys(
                 let at = first + u64_of(at);
                 for index in &by_low[low(sum)] {
                     let (hint, places) = &wanted[*index];
-                    if keys[*index].is_none() && hint.ident.key_crc == sum && places.contains(&at) {
-                        keys[*index] = window.bytes_at(at..at + len).map(<[u8]>::to_vec);
+                    if hint.ident.key_crc == sum && places.contains(&at) {
+                        keys[*index].extend(window.bytes_at(at..at + len));
                     }
                 }
             }
         }
     }
-    let hints = wanted.into_iter().map(|(hint, _)| hint);
-    hints.zip(keys).collect()
+    let each = wanted.iter().zip(keys);
+    each.flat_map(|((hint, _), keys)| keys.into_iter().map(|key| named(hint, key.to_vec())))
+        .collect()
 }
 
 /// The CRC of each `len` bytes in a row of some bytes, and where they start,
@@ -532,30 +510,6 @@ fn byte_sums(after: usize) -> [u32; 256] {
         }
     }
     sums
-}
-
-/// Whether `seen` (writes by batch and index) holds every write after `lost` and before `end`.
-fn whole(seen: &BTreeMap<(u64, u16), Ident>, lost: &Place, end: &Place) -> bool {
-    let next = |(batch, index): (u64, u16), count: u16| {
-        if index + 1 < count {
-            (batch, index + 1)
-        } else {
-            (batch + 1, 0)
-        }
-    };
-    let mut in_batch = seen.range((lost.batch, 0)..(lost.batch + 1, 0));
-    let count = lost.count.or(in_batch.next().map(|(_, ident)| ident.count));
-    let Some(count) = count else {
-        return false;
-    };
-    let mut wanted = next((lost.batch, lost.index), count);
-    for (at, ident) in seen {
-        if *at != wanted {
-            return false;
-        }
-        wanted = next(wanted, ident.count);
-    }
-    wanted == (end.batch, end.index)
 }
 
 /// The valid entry headers in `range` of the data file, with their offsets.

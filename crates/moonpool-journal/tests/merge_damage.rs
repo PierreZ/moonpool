@@ -9,10 +9,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::ops::RangeInclusive;
 
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_journal::{
-    Batch, CommitError, ID_SIZE, Id, Journal, JournalConfig, JournalId, Layout, Region,
+    Batch, CommitError, ID_SIZE, INLINE_KEY, Id, Journal, JournalConfig, JournalId, Layout,
+    MAX_KEY, Region,
 };
 use moonpool_sim::{SimStorageProvider, SimWorld, StorageConfiguration};
 
@@ -21,6 +23,8 @@ const JOURNAL: JournalId = JournalId(0x000B_77E5);
 const BLOCK: usize = 4096;
 /// The bytes of an entry's header.
 const ENTRY_HEADER: u64 = 72;
+/// The bytes of a hint record.
+const RECORD: u64 = 128;
 /// The keys of a journal, by their first byte.
 const KEYS: u64 = 150;
 
@@ -140,6 +144,44 @@ fn payload(key: &Key, version: u64, len: usize) -> Vec<u8> {
     payload
 }
 
+/// A clear of `key` and of no other key of a journal, with bounds up to the
+/// longest: a clear holds both, so it takes the most room of all writes.
+fn clear_range(key: &Key, draw: &mut Draw) -> RangeInclusive<Key> {
+    let (mut start, mut end) = (key.clone(), key.clone());
+    let longest = draw.of(&[0, 100, MAX_KEY]);
+    if longest > 0 && key[0] > 0 {
+        start = vec![255; 1 + draw.index(longest)];
+        start[0] = key[0] - 1;
+    }
+    end.resize(key.len().max(longest), 255);
+    start..=end
+}
+
+/// Where a write with `key_len` bytes of keys and no payload is, just before
+/// the one at `next` in the same batch, with no long key of another write
+/// between.
+fn layout_before(next: &Layout, key_len: usize) -> Layout {
+    let before = |region: &Region, len: u64| Region {
+        path: region.path.clone(),
+        bytes: region.bytes.start - len..region.bytes.start,
+    };
+    let len = key_len as u64;
+    let footprint = (ENTRY_HEADER + len).next_multiple_of(8);
+    let mut entry = before(&next.entry, footprint);
+    entry.bytes.end = entry.bytes.start + ENTRY_HEADER + len;
+    Layout {
+        id: next.id,
+        record: before(&next.record, RECORD),
+        // With no long key in `next`, the test does not know where it is.
+        key: next
+            .key
+            .as_ref()
+            .filter(|_| key_len > INLINE_KEY)
+            .map(|key| before(key, len)),
+        entry,
+    }
+}
+
 /// A journal, every write of it that a file still holds, and what is live.
 struct Case {
     journal: J,
@@ -176,14 +218,17 @@ async fn build(sim: &mut SimWorld, draw: &mut Draw) -> Case {
     let mut floor = Vec::new();
     for version in 1..=3 + draw.below(10) {
         let mut batch = Batch::new();
+        let mut bounds = None;
         if draw.one_in(4) {
-            let gone = pool[draw.index(pool.len())].clone();
-            if gone >= floor {
-                batch.clear(gone.clone()..=gone.clone(), version);
-                live.remove(&gone);
+            let range = clear_range(&pool[draw.index(pool.len())], draw);
+            if *range.start() >= floor {
+                batch.clear(range.clone(), version);
+                live.retain(|key, _| !range.contains(key));
+                bounds = Some([range.start().as_slice(), range.end()].concat());
             }
         }
         if draw.one_in(12) {
+            bounds = None;
             floor = vec![20];
             batch.truncate_prefix(floor.clone());
             live.retain(|key, _| *key >= floor);
@@ -209,6 +254,17 @@ async fn build(sim: &mut SimWorld, draw: &mut Draw) -> Case {
         .expect("commit");
         for (key, bytes) in puts {
             let at = layout(sim, &mut journal, &key).await;
+            if let Some(bounds) = bounds.take() {
+                let clear = layout_before(&at, bounds.len());
+                let data = file_bytes(sim, &clear.entry.path).await;
+                let from = usize_of(clear.entry.bytes.start + ENTRY_HEADER);
+                assert_eq!(
+                    data[from..from + bounds.len()],
+                    bounds,
+                    "the clear is there"
+                );
+                writes.push((bounds, clear));
+            }
             writes.push((key.clone(), at));
             live.insert(key, bytes);
         }
@@ -438,7 +494,7 @@ async fn one_case(seed: u64, met: &mut Met) {
     }
 }
 
-/// Every fourth seed from `first` on.
+/// Every eighth seed from `first` on.
 fn cases(first: u64) {
     let seeds = std::env::var("MERGE_DAMAGE_SEEDS").map_or(96, |seeds| {
         seeds.parse().expect("MERGE_DAMAGE_SEEDS is a number")
@@ -447,7 +503,7 @@ fn cases(first: u64) {
         .build()
         .expect("runtime");
     let mut met = Met::default();
-    for seed in (first..=seeds).step_by(4) {
+    for seed in (first..=seeds).step_by(8) {
         runtime.block_on(one_case(seed, &mut met));
     }
     assert!(
@@ -476,4 +532,24 @@ fn a_merge_refuses_only_live_writes_that_lost_both_copies_3() {
 #[test]
 fn a_merge_refuses_only_live_writes_that_lost_both_copies_4() {
     cases(4);
+}
+
+#[test]
+fn a_merge_refuses_only_live_writes_that_lost_both_copies_5() {
+    cases(5);
+}
+
+#[test]
+fn a_merge_refuses_only_live_writes_that_lost_both_copies_6() {
+    cases(6);
+}
+
+#[test]
+fn a_merge_refuses_only_live_writes_that_lost_both_copies_7() {
+    cases(7);
+}
+
+#[test]
+fn a_merge_refuses_only_live_writes_that_lost_both_copies_8() {
+    cases(8);
 }

@@ -396,7 +396,7 @@ Where it follows bitcask (`bitcask:merge/3`, `merge_files/1`,
 
 | bitcask | here |
 |---|---|
-| folds each input data file in chunks, dead entries too, and copies an entry the keydir still points at (`out_of_date/8`: same file, same offset) | reads the input pair's hint records back, stretch by stretch, from a cursor kept between calls and copies an entry the keydir still points at (same pair, same hint record); reads only what it copies, in runs |
+| folds each input data file in chunks, dead entries too, and copies an entry the keydir still points at (`out_of_date/8`: same file, same offset) | reads the input pair's hint records back, stretch by stretch, from a cursor kept between calls and copies an entry the keydir still points at (same pair, same offset, same identity and header CRC); reads only what it copies, in runs |
 | one merge folds each input file whole | a call stops at its budget and the next one goes on from the cursor; it stops reading hints once it met every live position of the pair |
 | a file whose fold fails is skipped and stays | a write comes from its entry when its hint record is damaged; a merge refuses when a live write lost both |
 | writes into separate merge files beside the writer | one owner: the copies are a batch in the active pair, whole or absent |
