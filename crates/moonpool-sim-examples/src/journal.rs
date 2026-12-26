@@ -2129,6 +2129,12 @@ async fn check_live(
             }),
         }
     }
+    let known = journal.damaged();
+    assert_always!(
+        damaged.iter().all(|found| known.contains(found)),
+        "a journal remembers the damage that a read reports",
+        { "found" => damaged.len(), "known" => known.len() }
+    );
     Ok(damaged)
 }
 
