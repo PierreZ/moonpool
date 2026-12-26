@@ -12,7 +12,7 @@
 //! the bytes it cuts, and a crash keeps the keys of the bytes that the disk
 //! keeps.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 /// The key of one location of one declared record, as the simulator
@@ -40,9 +40,100 @@ pub(crate) struct KeyMap {
     /// The start of each run, to its end and its key. No run is empty, and
     /// no two runs share a byte.
     runs: BTreeMap<u64, (u64, Key)>,
+    /// The locations that the code says it keeps here though no byte carries
+    /// their key: a crash left nothing of them. They can lie past the end of
+    /// the file, and no crash ends them.
+    holes: Vec<(Range<u64>, Key)>,
 }
 
 impl KeyMap {
+    /// The code keeps the location `key` at `bytes`, and none of them carries
+    /// the key.
+    pub(crate) fn add_hole(&mut self, bytes: Range<u64>, key: Key) {
+        self.holes.push((bytes, key));
+        self.sort_holes();
+    }
+
+    /// Two maps with the same holes are equal.
+    fn sort_holes(&mut self) {
+        (self.holes).sort_unstable_by_key(|(bytes, key)| (bytes.start, bytes.end, *key));
+    }
+
+    /// The whole locations that the code keeps and that are not here (see
+    /// `holes`), while some byte there has no key.
+    pub(crate) fn open_holes(&self) -> impl Iterator<Item = (Range<u64>, Key)> + '_ {
+        let mut holes = self.holes.iter();
+        std::iter::from_fn(move || holes.find(|hole| self.is_open(hole)).cloned())
+    }
+
+    fn is_open(&self, (bytes, key): &(Range<u64>, Key)) -> bool {
+        self.has_gap(bytes.clone()) && !self.has_own(bytes, *key)
+    }
+
+    fn has_own(&self, bytes: &Range<u64>, key: Key) -> bool {
+        self.overlapping(bytes.clone()).any(|(_, by)| by == key)
+    }
+
+    /// The open holes that touch `bytes`.
+    pub(crate) fn open_holes_on(
+        &self,
+        bytes: &Range<u64>,
+    ) -> impl Iterator<Item = (Range<u64>, Key)> + '_ {
+        let bytes = bytes.clone();
+        (self.holes.iter())
+            .filter(move |(hole, _)| hole.start < bytes.end && bytes.start < hole.end)
+            .filter(|hole| self.is_open(hole))
+            .cloned()
+    }
+
+    /// The code wrote `bytes` for no record: they are no part of a hole any
+    /// more. Take out the holes with nothing left.
+    pub(crate) fn overwrite_holes(&mut self, bytes: &Range<u64>) -> Vec<(Range<u64>, Key)> {
+        let touches = |hole: &Range<u64>| hole.start < bytes.end && bytes.start < hole.end;
+        if !self.holes.iter().any(|(hole, _)| touches(hole)) {
+            return Vec::new();
+        }
+        let mut written = Vec::new();
+        for (hole, key) in std::mem::take(&mut self.holes) {
+            let before = hole.start..hole.end.min(bytes.start);
+            let after = hole.start.max(bytes.end)..hole.end;
+            if touches(&hole) {
+                written.push((hole, key));
+            }
+            let left = [before, after].into_iter().filter(|part| !part.is_empty());
+            self.holes.extend(left.map(|part| (part, key)));
+        }
+        self.sort_holes();
+        written.retain(|(_, key)| !self.holes.iter().any(|(_, left)| left == key));
+        written
+    }
+
+    /// Forget the holes `keys`.
+    pub(crate) fn forget_holes(&mut self, keys: &[Key]) {
+        self.holes.retain(|(_, key)| !keys.contains(key));
+    }
+
+    /// Forget the holes that a write filled, and take out those that other
+    /// records cover.
+    pub(crate) fn take_covered_holes(&mut self) -> Vec<(Range<u64>, Key)> {
+        let (open, closed) = std::mem::take(&mut self.holes)
+            .into_iter()
+            .partition(|hole| self.is_open(hole));
+        self.holes = open;
+        let closed: Vec<(Range<u64>, Key)> = closed;
+        let is_covered = |(bytes, key): &(Range<u64>, Key)| !self.has_own(bytes, *key);
+        closed.into_iter().filter(is_covered).collect()
+    }
+
+    /// Take out the holes at or past `len`.
+    pub(crate) fn take_holes_past(&mut self, len: u64) -> Vec<(Range<u64>, Key)> {
+        let (past, left) = std::mem::take(&mut self.holes)
+            .into_iter()
+            .partition(|(bytes, _)| bytes.start >= len);
+        self.holes = left;
+        past
+    }
+
     /// Remove every key from the bytes of `range`, and split the runs that
     /// cross its edges.
     pub(crate) fn clear(&mut self, range: Range<u64>) {
@@ -77,12 +168,32 @@ impl KeyMap {
         self.put(range, key);
     }
 
-    /// Give the bytes of `range` the keys that `other` has there.
+    /// Give the bytes of `range` the keys that `other` has there, and the
+    /// holes.
     pub(crate) fn copy_from(&mut self, other: &Self, range: Range<u64>) {
+        if !(self.holes.is_empty() && other.holes.is_empty()) {
+            // Every part of a hole follows the part in the range.
+            let there: BTreeSet<Key> = (self.holes.iter().chain(&other.holes))
+                .filter(|(hole, _)| hole.start < range.end && range.start < hole.end)
+                .map(|(_, key)| *key)
+                .collect();
+            self.take_holes_of(other, |(_, key)| there.contains(key));
+        }
         self.clear(range.clone());
         for (bytes, key) in other.overlapping(range) {
             self.put(bytes, key);
         }
+    }
+
+    /// Take the holes at or past `len` from `other`.
+    pub(crate) fn copy_holes_past(&mut self, other: &Self, len: u64) {
+        self.take_holes_of(other, |(hole, _)| hole.start >= len);
+    }
+
+    fn take_holes_of(&mut self, other: &Self, is_one: impl Fn(&(Range<u64>, Key)) -> bool) {
+        self.holes.retain(|hole| !is_one(hole));
+        (self.holes).extend(other.holes.iter().filter(|hole| is_one(hole)).cloned());
+        self.sort_holes();
     }
 
     /// Insert a run on bytes that carry no key, joined to a neighbour that
@@ -129,17 +240,25 @@ impl KeyMap {
         })
     }
 
-    /// Whether some byte of `range` has no key.
-    #[cfg(test)]
-    pub(crate) fn has_gap(&self, range: Range<u64>) -> bool {
+    /// The parts of `range` with no key.
+    pub(crate) fn gaps(&self, range: Range<u64>) -> Vec<Range<u64>> {
+        let mut gaps = Vec::new();
         let mut at = range.start;
         for (bytes, _) in self.overlapping(range.clone()) {
             if bytes.start > at {
-                return true;
+                gaps.push(at..bytes.start);
             }
             at = bytes.end;
         }
-        at < range.end
+        if at < range.end {
+            gaps.push(at..range.end);
+        }
+        gaps
+    }
+
+    /// Whether some byte of `range` has no key.
+    pub(crate) fn has_gap(&self, range: Range<u64>) -> bool {
+        !self.gaps(range).is_empty()
     }
 
     /// The key of the byte at `offset`, if it has one.

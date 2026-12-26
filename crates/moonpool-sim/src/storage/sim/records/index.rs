@@ -87,7 +87,8 @@ fn places_of(book: &RecordBook, image: &FileImage, map: &KeyMap) -> Vec<Place> {
     let places = map.runs().filter_map(|(bytes, key)| {
         book.place_of(&bytes, key, image.damage_overlaps(bytes.clone()))
     });
-    SeenDeclarations::new(places.collect()).0
+    let holes = map.open_holes().map(|(_, key)| Place::of_hole(key));
+    SeenDeclarations::new(places.chain(holes).collect()).0
 }
 
 /// Count one more under `name`, or one less. A count of zero goes.
@@ -235,6 +236,7 @@ impl Side {
                 let mut changed: BTreeSet<u64> = held
                     .touching(rekey.bytes.clone())
                     .chain(rekey.keys.iter().cloned())
+                    .chain(held.open_holes())
                     .map(|(_, key)| split_key(key).0)
                     .collect();
                 changed.retain(|number| book.declarations.contains_key(number));
@@ -247,6 +249,11 @@ impl Side {
                             book.place_of(&bytes, key, damaged)
                                 .map(|place| (file.path, place)),
                         );
+                    }
+                }
+                for (_, key) in fault.holes_of(file.path, file.image) {
+                    if let Some(places) = places.get_mut(&split_key(key).0) {
+                        places.push((file.path, Place::of_hole(key)));
                     }
                 }
                 numbers.extend(changed);
@@ -377,6 +384,11 @@ pub(super) fn look_at_all<'a>(
                 let places = looked.entry(place.number).or_default();
                 places.push((file.path, place));
             }
+        }
+        for (_, key) in fault.holes_of(file.path, file.image) {
+            let place = Place::of_hole(key);
+            let places = looked.entry(place.number).or_default();
+            places.push((file.path, place));
         }
     }
     looked
