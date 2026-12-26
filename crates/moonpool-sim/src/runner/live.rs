@@ -16,6 +16,7 @@
 //! A live simulation has no exploration, no determinism canary and no
 //! report: it is for watching a system, not for hunting bugs.
 
+use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -49,6 +50,10 @@ pub enum LiveStatus {
 /// installed (buggify, the hint and shard sinks, the CPU model, the
 /// determinism canary, the `select!` offset, the assertion region) is
 /// removed, so a later run or plain code on the thread starts clean.
+///
+/// That state belongs to the thread, so a thread holds one live simulation:
+/// [`SimulationBuilder::live`] and [`SimulationBuilder::run`] refuse to start
+/// beside it. Drop it first.
 pub struct LiveSimulation {
     // Drop order matters: the run first, then its executor, then the
     // observability layer and the thread-local overrides.
@@ -66,8 +71,25 @@ struct LiveGuards {
     _obs: crate::observability::InstallGuard,
 }
 
+thread_local! {
+    /// Whether this thread holds a [`LiveSimulation`].
+    static HELD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Refuse a run beside a live simulation of this thread: the two would share
+/// the random stream and buggify, and neither would be the run of its seed.
+pub(crate) fn check_no_live_run() -> Result<(), SimulationError> {
+    if HELD.get() {
+        return Err(SimulationError::InvalidState(
+            "this thread holds a live simulation: drop it before another run".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Drop for LiveGuards {
     fn drop(&mut self) {
+        HELD.set(false);
         crate::sim::uninstall_select_offset();
         crate::chaos::exploration_glue::cleanup_assertion_region();
         // Buggify off, and the hint and shard sinks gone: the hint sink
@@ -96,8 +118,10 @@ impl SimulationBuilder {
     ///
     /// The builder's own checks ([`SimulationBuilder::run`]'s), and a
     /// builder with no workload or with exploration: a live run is one
-    /// seed, watched.
+    /// seed, watched. [`SimulationError::InvalidState`] while this thread
+    /// holds another live simulation.
     pub fn live(mut self) -> Result<LiveSimulation, SimulationError> {
+        check_no_live_run()?;
         self.validate_rerun_lifecycle()?;
         self.validate_workloads()?;
         self.validate_fault_injectors()?;
@@ -112,6 +136,7 @@ impl SimulationBuilder {
             .with_capture(self.timeline == super::builder::TimelineCapture::On);
         let (obs, obs_guard) = layer.install();
         let guards = LiveGuards { _obs: obs_guard };
+        HELD.set(true);
         for invariant in self.invariants.drain(..) {
             obs.register(invariant);
         }

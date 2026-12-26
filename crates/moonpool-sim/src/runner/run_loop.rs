@@ -1367,7 +1367,8 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// [`Self::check_determinism`] is combined with an instance workload (its
     /// state cannot be reconstructed for each rerun), or when fault injectors
     /// ([`Self::fault_factory`], [`Chaos::Attrition`](super::config::Chaos::Attrition)) are registered without
-    /// [`Self::chaos_duration`].
+    /// [`Self::chaos_duration`]. [`SimulationError::InvalidState`] while this
+    /// thread holds a [`LiveSimulation`](super::live::LiveSimulation).
     ///
     /// # Panics
     ///
@@ -1375,6 +1376,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// panics when a process group draws more than 255 processes, the most its
     /// `10.0.{group}.x` range can address.
     pub fn run(self) -> Result<SimulationReport, SimulationError> {
+        super::live::check_no_live_run()?;
         self.run_campaign(1, None)
     }
 
@@ -1387,6 +1389,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         jobs: usize,
         build: &(dyn Fn() -> Self + Sync),
     ) -> Result<SimulationReport, SimulationError> {
+        super::live::check_no_live_run()?;
         self.run_campaign(jobs, Some(build))
     }
 
