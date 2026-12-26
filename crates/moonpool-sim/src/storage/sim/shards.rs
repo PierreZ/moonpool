@@ -5733,10 +5733,9 @@ mod tests {
 
     /// A crash after a random program over a few names, on a machine that may
     /// lose no copy, takes no copy: each loss has a price.
-    #[test]
-    fn a_crash_of_random_names_takes_no_copy_that_the_rule_needs() {
+    fn a_crash_of_random_names_takes_no_copy(seeds: Range<u64>) {
         let paths = ["a/x", "a/z", "m/x", "m/z", "n/x", "n/z"];
-        for seed in 0..200 {
+        for seed in seeds {
             let (mut sim, book) = two_stores(seed % 2 == 0);
             crate::sim::rng::set_sim_seed(seed);
             let draw = |below: usize| crate::sim::rng::sim_random_range(0..below);
@@ -5796,6 +5795,21 @@ mod tests {
                 "seed {seed}: {unpaid:?} after {program:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_crash_of_random_names_takes_no_copy_that_the_rule_needs_seeds_0_to_66() {
+        a_crash_of_random_names_takes_no_copy(0..67);
+    }
+
+    #[test]
+    fn a_crash_of_random_names_takes_no_copy_that_the_rule_needs_seeds_67_to_133() {
+        a_crash_of_random_names_takes_no_copy(67..134);
+    }
+
+    #[test]
+    fn a_crash_of_random_names_takes_no_copy_that_the_rule_needs_seeds_134_to_199() {
+        a_crash_of_random_names_takes_no_copy(134..200);
     }
 
     /// A store that the code gave up costs nothing when a crash takes its whole
@@ -8605,14 +8619,9 @@ mod tests {
     /// so. A journal refuses to open with damage in the one file and torn
     /// bytes of the batch in the other: `DoubleFault`. With a part that is
     /// whole or absent it reads on. (Issues #797 and #814.)
-    #[test]
-    fn a_torn_batch_with_no_record_has_a_price() {
+    fn a_torn_batch_has_a_price(grown: bool, garbage: f64) {
         let mut seen = BTreeSet::new();
-        for (stop, grown, garbage) in STOPS
-            .into_iter()
-            .flat_map(|stop| [(stop, true), (stop, false)])
-            .flat_map(|(stop, grown)| [(stop, grown, 0.0), (stop, grown, 1.0)])
-        {
+        for stop in STOPS {
             for seed in 0..24 {
                 let config = StorageConfiguration {
                     clean_crash_probability: 0.0,
@@ -8640,6 +8649,26 @@ mod tests {
         }
         let all = [[false, false], [true, false], [false, true]];
         assert_eq!(seen, BTreeSet::from(all), "one part after the other");
+    }
+
+    #[test]
+    fn a_torn_batch_with_no_record_has_a_price() {
+        a_torn_batch_has_a_price(false, 0.0);
+    }
+
+    #[test]
+    fn a_torn_batch_with_no_record_has_a_price_where_a_crash_leaves_garbage() {
+        a_torn_batch_has_a_price(false, 1.0);
+    }
+
+    #[test]
+    fn a_torn_batch_with_no_record_has_a_price_in_a_file_that_grew() {
+        a_torn_batch_has_a_price(true, 0.0);
+    }
+
+    #[test]
+    fn a_torn_batch_with_no_record_has_a_price_in_a_file_that_grew_with_garbage() {
+        a_torn_batch_has_a_price(true, 1.0);
     }
 
     /// The price of a torn batch ends once the header of a new pair is
