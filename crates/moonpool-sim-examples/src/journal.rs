@@ -27,6 +27,14 @@
 //! - the replay returns `ReadError::Damaged` with that position and that id;
 //! - the open refuses with an evidence variant of `OpenError`.
 //!
+//! A running journal may refuse too: strikes also damage both copies of a
+//! write while the journal runs, before a read and before a commit. A read, a
+//! commit or a merge then answers `DoubleFault` with a key. The judge accepts
+//! it only when that key is live and the disk may have lost its hint record
+//! and its entry; a commit that answers it must have changed nothing. The
+//! node then rebuilds the journal from the ledger, as a replica does from its
+//! peers.
+//!
 //! The journal must never return other bytes, an older id as the current
 //! one, or nothing. For a write that was not acknowledged, absent, old and
 //! new are all correct; a mixed payload is not, and neither is part of a

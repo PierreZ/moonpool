@@ -58,7 +58,7 @@ kv.commit(batch).await?;
 | `Key` | The sealed trait of the two key types: bytes on disk, compared as bytes |
 | `Journal::peek_meta` | Read a closed journal's metainfo without recovery, repair or sync (`u64` keys). Only an open makes the value safe to act on |
 | `Batch` | What one commit makes durable, whole or not at all: `put`, `clear`, `truncate_prefix`, `set_meta` |
-| `JournalConfig` | The size at which a data file rolls (`max_file_size`, bitcask's knob); the step by which the active files grow ahead with zeros (`grow_step`); the bytes of a hint file that an open reads at once (`hint_window`); the bytes of entries in one stretch (`stretch`); the longest key (`max_key_len`); direct I/O; the shard the journal is one copy of (`shard`): each put is then declared to the simulator with `record!`, its key's record id the identifier (the position, or a 64-bit hash of a byte key), so damage costs one key, not the whole copy, and a snapshot put with `Batch::put_for` costs each key that it replaced |
+| `JournalConfig` | The size at which a data file rolls (`max_file_size`, bitcask's knob); the step by which the active files grow ahead with zeros (`grow_step`); the bytes of a hint file that an open reads at once (`hint_window`); the bytes of entries in one stretch (`stretch`); one place in memory for each key (`exact_index`, off); the longest key (`max_key_len`); direct I/O; the shard the journal is one copy of (`shard`): each put is then declared to the simulator with `record!`, its key's record id the identifier (the position, or a 64-bit hash of a byte key), so damage costs one key, not the whole copy, and a snapshot put with `Batch::put_for` costs each key that it replaced |
 | `Id` / `JournalId` | The caller's 24-byte identity per entry; the journal's own identity |
 | `State` / `Entry` / `Recovery` | What a key holds, known without a read (`Empty`, `Live`, or `Corrupt` with the identity and the stamp that survived); an entry read back (key, stamp, id, payload); what opening found and repaired |
 | `Journal::damaged` | The keys whose entry is known damaged, with their identity, without a walk of all keys |
@@ -69,9 +69,16 @@ kv.commit(batch).await?;
 
 - **Keys in any order.** An entry is a key, a stamp and an opaque `Id`,
   written in any order, with gaps and overwrites. Entries are appended in
-  arrival order, and the keydir in memory maps each key to its latest
-  entry, as in bitcask. Keys compare as their bytes on disk; a `u64` key is
+  arrival order, and the keydir in memory leads each key to its latest
+  entry. Keys compare as their bytes on disk; a `u64` key is
   8 bytes big-endian, so byte order is numeric order.
+- **Memory by runs of keys, not by key.** The entries of the last stretch
+  (`JournalConfig::stretch` bytes) have one place each in memory. When a
+  stretch closes, each run of live keys that follow one another becomes one
+  extent. Positions written in order take one extent for a whole stretch;
+  keys in no order take one each. A read of an old key reads the hint
+  records of its stretch, then the entry; the last few stretches read stay
+  in memory. `exact_index` keeps one place for each key instead.
 - **A stamp on every write.** `put` and `clear` take a `u64` stamp, the
   caller's (a time, a logical clock, a versionstamp), as bitcask keeps a
   timestamp. Reads and damage reports return it; a merge keeps it.
@@ -90,7 +97,9 @@ kv.commit(batch).await?;
   the batch, a damaged hint that was written, a later batch, the next pair's
   header, the metainfo's high-water mark) refuse the open (`DoubleFault`) instead of dropping an
   acknowledged entry. An entry stamped later than the metainfo proves that
-  the metainfo lost an update (`MetaUpdateLost`).
+  the metainfo lost an update (`MetaUpdateLost`). A running journal that
+  needs such an entry answers `DoubleFault` too, from a read, a commit or a
+  merge, and names the key.
 - **An open reads what the device holds.** A commit can fail because the
   kernel could not write its pages back (fsyncgate); the kernel then marks
   those pages clean. So an open syncs each file, then drops its cached
