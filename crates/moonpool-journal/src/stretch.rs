@@ -13,16 +13,15 @@
 //! (`storage/segment_index`), and scans the segment from there.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::{Range, RangeInclusive};
+use std::ops::Range;
 
 use moonpool_core::LocalStorageFile;
 
 use crate::format::{
     BLOCK_U64, ENTRY_HEADER_U64, EntryHeader, Hint, Ident, RECORD_U64, RECORDS_PER_BLOCK, Slot,
-    align_up, crc, slot_blocks, u64_of, usize_of,
+    align_up, crc, u64_of, usize_of,
 };
 use crate::io::read_bytes;
-use crate::key::MAX_KEY;
 use crate::recover::{EntryRead, Files, Found, Hints, Place, read_entry, resolve_slot, slot_in};
 use crate::runs::{RUN_BYTES, Want};
 
@@ -156,7 +155,7 @@ impl Piece {
 
 /// A write that the files of a pair name: what its entry is, where, and its
 /// key.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub(crate) struct Named {
     pub want: Want,
     pub key: Vec<u8>,
@@ -287,7 +286,6 @@ async fn salvage<F: LocalStorageFile>(
     // By offset, and by the CRC of the entry header: an entry that was written
     // over another one does not hide what the record of that one says.
     let mut writes = BTreeMap::new();
-    let mut idents = BTreeMap::new();
     let mut long = BTreeMap::new();
     for at in (lost.hint_at + RECORD_U64..end.hint_at).step_by(usize_of(RECORD_U64)) {
         for windows in reads {
@@ -297,11 +295,10 @@ async fn salvage<F: LocalStorageFile>(
             if !between(&hint.ident) {
                 continue;
             }
-            idents.insert((hint.ident.batch, hint.ident.index), hint.ident);
             if let Some(key) = hint.inline_key() {
                 writes.insert((hint.offset, hint.entry_crc), named(&hint, key.to_vec()));
             } else {
-                long.insert((at, hint.offset, hint.entry_crc), hint);
+                long.insert((hint.offset, hint.entry_crc), hint);
             }
         }
     }
@@ -316,7 +313,6 @@ async fn salvage<F: LocalStorageFile>(
             if let EntryRead::Intact(header, key) | EntryRead::HeaderOnly(header, key) =
                 read_entry(files.data, files.data_len, offset, tag).await?
             {
-                idents.insert((header.ident.batch, header.ident.index), header.ident);
                 let want = Want {
                     offset,
                     ident: header.ident,
@@ -326,19 +322,10 @@ async fn salvage<F: LocalStorageFile>(
             }
         }
     }
-    long.retain(|(_, offset, crc), _| !writes.contains_key(&(*offset, *crc)));
-    let wanted = long.into_iter().filter_map(|((at, ..), hint)| {
-        let places = key_places(&idents, (&lost, &end), (&hint, at))?;
-        Some((hint, places))
-    });
-    let found = find_keys(reads, &wanted.collect::<Vec<_>>());
+    long.retain(|at, _| !writes.contains_key(at));
+    let found = find_keys(reads, &long.into_values().collect::<Vec<_>>());
     let mut writes: Vec<Named> = writes.into_values().chain(found).collect();
-    // A hint record can lie in two places, and name its write twice.
-    writes.sort_by(|a, b| {
-        let of = |write: &Named| (write.want.offset, write.want.entry_crc);
-        (of(a), &a.key).cmp(&(of(b), &b.key))
-    });
-    writes.dedup();
+    writes.sort_by_key(|write| write.want.offset);
     Ok(writes)
 }
 
@@ -352,91 +339,44 @@ fn named(hint: &Hint, key: Vec<u8>) -> Named {
     Named { want, key }
 }
 
-/// Where the long key of the write that `hint` names can start in the key
-/// area of its batch; `hint` is the record at `at`. The keys lie in the order
-/// of the writes, so one place, but for the writes before it that nothing
-/// names (they are not in `idents`): each may have had a long key, and a clear
-/// has two, one after the other. All lie
-/// before `end`. `None` when no batch can have its record there: it lies in a
-/// wrong place.
-fn key_places(
-    idents: &BTreeMap<(u64, u16), Ident>,
-    (lost, end): (&Place, &Place),
-    (hint, at): (&Hint, u64),
-) -> Option<RangeInclusive<u64>> {
-    let Ident {
-        batch,
-        index,
-        count,
-        ..
-    } = hint.ident;
-    let (from, area) = if batch == lost.batch {
-        (lost.index, lost.area_at(count))
-    } else {
-        let start = at.checked_sub(u64::from(index) * RECORD_U64)?;
-        (0, start + slot_blocks(count) * BLOCK_U64)
-    };
-    let before = || idents.range((batch, from)..(batch, index));
-    let known: u64 = before()
-        .filter(|(_, ident)| ident.long_key())
-        .map(|(_, ident)| u64::from(ident.key_len))
-        .sum();
-    let unknown = u64::from(index - from) - u64_of(before().count());
-    let first = area + known;
-    let widest = first + unknown * 2 * u64_of(MAX_KEY);
-    let stop = if batch == end.batch {
-        end.key_at
-    } else {
-        end.hint_at - u64::from(end.index) * RECORD_U64
-    };
-    Some(first..=widest.min(stop.saturating_sub(u64::from(hint.ident.key_len))))
-}
-
-/// The writes of `wanted` under each key that matches their CRC at a place
-/// where the key can start. Other bytes can have the same CRC, so one write
-/// can come under several keys: the caller knows the key of the one it wants.
+/// The writes that `long` names, under each key in the bytes read that has
+/// their CRC. Where a key lies does not follow from the record alone, and other
+/// bytes can have the same CRC, so one write can come under several keys: the
+/// caller knows the key of the one it wants.
 ///
-/// The keys of one length are looked for together, so many lost writes cost
-/// one pass over the key area for each length, not one for each key.
-fn find_keys(reads: &[Vec<Hints>], wanted: &[(Hint, RangeInclusive<u64>)]) -> Vec<Named> {
+/// The keys of one length are looked for together, so many writes cost one
+/// pass over the bytes for each length, not one for each key.
+fn find_keys(reads: &[Vec<Hints>], long: &[Hint]) -> Vec<Named> {
     let mut by_len: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
-    for (index, (hint, _)) in wanted.iter().enumerate() {
+    for (index, hint) in long.iter().enumerate() {
         by_len.entry(hint.ident.key_len).or_default().push(index);
     }
     let low = |sum: u32| usize::from(sum.to_le_bytes()[0]);
-    let mut keys = vec![BTreeSet::new(); wanted.len()];
+    let mut keys = vec![BTreeSet::new(); long.len()];
     for (len, indexes) in by_len {
         let len = u64::from(len);
-        let places = indexes.iter().map(|index| &wanted[*index].1);
-        let first = places.clone().map(|places| *places.start()).min();
-        let last = places.map(|places| *places.end()).max();
-        let (Some(first), Some(last)) = (first, last) else {
-            continue;
-        };
         // By the low byte of their CRC, so a place meets few of them.
         let mut by_low = vec![Vec::new(); 256];
         for index in indexes {
-            by_low[low(wanted[index].0.ident.key_crc)].push(index);
+            by_low[low(long[index].ident.key_crc)].push(index);
         }
         for window in reads.iter().flatten() {
-            let first = first.max(window.start());
-            let last = last.min(window.end().saturating_sub(len));
-            if first > last {
+            let (start, end) = (window.start(), window.end());
+            if end - start < len {
                 continue;
             }
-            for (at, sum) in Crcs::new(window.span(first..last + len), usize_of(len)) {
-                let at = first + u64_of(at);
+            for (at, sum) in Crcs::new(window.span(start..end), usize_of(len)) {
+                let at = start + u64_of(at);
                 for index in &by_low[low(sum)] {
-                    let (hint, places) = &wanted[*index];
-                    if hint.ident.key_crc == sum && places.contains(&at) {
+                    if long[*index].ident.key_crc == sum {
                         keys[*index].extend(window.bytes_at(at..at + len));
                     }
                 }
             }
         }
     }
-    let each = wanted.iter().zip(keys);
-    each.flat_map(|((hint, _), keys)| keys.into_iter().map(|key| named(hint, key.to_vec())))
+    let each = long.iter().zip(keys);
+    each.flat_map(|(hint, keys)| keys.into_iter().map(|key| named(hint, key.to_vec())))
         .collect()
 }
 
