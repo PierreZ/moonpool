@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-26
+
+### 🚀 Features
+
+- **moonpool-rpc**: Limit the bytes of the replies a server queues ([#790](https://github.com/PierreZ/moonpool/pull/790))
+- **moonpool-rpc**: Send_datagram, a one-way send the simulation repeats and reorders ([#720](https://github.com/PierreZ/moonpool/pull/720))
+- **moonpool-sim**: Wall-clock skew and steps under Chaos::Clocks ([#721](https://github.com/PierreZ/moonpool/pull/721))
+
+### 🐛 Bug Fixes
+
+- **moonpool-sim,moonpool-buggify,moonpool-journal**: Garbage where a file grew has a price ([#865](https://github.com/PierreZ/moonpool/pull/865))
+- **moonpool-rpc**: Eight small faults of the runtime ([#820](https://github.com/PierreZ/moonpool/pull/820))
+- **moonpool-rpc**: A wait on a peer's failure keeps its session open ([#791](https://github.com/PierreZ/moonpool/pull/791))
+- **moonpool-rpc**: A close that crosses a frame is no failure ([#758](https://github.com/PierreZ/moonpool/pull/758))
+- A corrupt frame length ends an RPC session, and a journal created on a full disk opens ([#755](https://github.com/PierreZ/moonpool/pull/755))
+- **moonpool-sim**: A close, a reset and a connect take the latency of the link ([#749](https://github.com/PierreZ/moonpool/pull/749))
+- **moonpool-rpc**: A large frame on a slow link keeps its session ([#730](https://github.com/PierreZ/moonpool/pull/730))
+
+### 🚜 Refactor
+
+- **moonpool-rpc**: Drop send_datagram, a one-way send stays FoundationDB's ([#724](https://github.com/PierreZ/moonpool/pull/724))
+
+### 📦 Other
+
+- Declare the minimum Rust version, 1.98 ([#794](https://github.com/PierreZ/moonpool/pull/794))
+
+
 ## [0.9.0] - 2026-12-08
 
 ### 🚀 Features
