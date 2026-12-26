@@ -115,6 +115,7 @@ impl Args {
             merge_from: JournalConfig::default().merge_from,
             hint_window: JournalConfig::default().hint_window,
             stretch: JournalConfig::default().stretch,
+            exact_index: false,
             direct_io: match self.direct_io {
                 Direct::Disabled => DirectIo::Disabled,
                 Direct::Optional => DirectIo::Optional,

@@ -6,17 +6,19 @@
 //! is sorted by key.
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::num::NonZeroU64;
 use std::ops::{Bound, Range, RangeBounds};
 
 use moonpool_buggify::record::Location;
 use moonpool_core::{AlignedBuf, BlockFile, DirectIo, LocalStorageFile, LocalStorageProvider};
 
-use crate::batch::{Batch, Write, holds_nothing};
+use crate::batch::{Batch, Write};
+use crate::extents::StretchId;
 use crate::format::{
-    BLOCK, BLOCK_U64, ByteRange, ENTRY_HEADER, ENTRY_HEADER_U64, EntryHeader, FileHeader, Hint, Id,
-    Ident, Kind, MAX_BATCH_RECORDS, MAX_OFFSET, META_MAX, Meta, RECORD_SIZE, RECORD_U64, align_up,
-    crc, encode_range, entry_footprint, journal_tag, key_area_len, slot_blocks, u64_of, usize_of,
+    BLOCK, BLOCK_U64, ENTRY_HEADER, ENTRY_HEADER_U64, EntryHeader, FileHeader, Hint, Id, Ident,
+    Kind, MAX_BATCH_RECORDS, MAX_OFFSET, META_MAX, Meta, RECORD_SIZE, RECORD_U64, align_up, crc,
+    encode_range, entry_footprint, journal_tag, key_area_len, slot_blocks, u64_of, usize_of,
 };
 use crate::io::{
     block_buf, blocks_held, is_full, read_decoded, read_from_device, write_blocks_durable,
@@ -32,7 +34,11 @@ use crate::reserve;
 use crate::runs::{Want, plan, read_run};
 use crate::stretch::Stretches;
 use crate::{CommitError, Durable, OpenError, ReadError};
+use keydir::{Entries, Keydir, Located, joined};
+use lookup::Cuts;
 
+mod keydir;
+mod lookup;
 mod merge;
 mod scrub;
 
@@ -96,6 +102,13 @@ pub struct JournalConfig {
     /// stretch ends at the first batch or hint block after this many bytes.
     /// Default: 32 KiB, what Redpanda puts under one entry of its index.
     pub stretch: u64,
+    /// Keep the place of each live entry in memory: about 225 bytes for each
+    /// key, and no read of an old entry reads its hint record first. Without
+    /// it (the default), a journal of positions keeps one place for each run
+    /// of positions that follow each other in one [`stretch`](Self::stretch).
+    /// Every answer of the journal is the same with both. A journal of byte
+    /// keys always keeps each place: its keys do not follow each other.
+    pub exact_index: bool,
     /// The shard the journal is one copy of, as the program names it with
     /// `moonpool_buggify::shard!`: each put is then declared as a record of
     /// that shard, its key's [`Key::record_id`] the record's identifier
@@ -169,6 +182,7 @@ impl Default for JournalConfig {
             grow_step: 256 << 10,
             hint_window: 1 << 20,
             stretch: 32 << 10,
+            exact_index: false,
             shard: None,
             claims: Vec::new(),
             families: Vec::new(),
@@ -386,191 +400,10 @@ pub struct Region {
     pub bytes: Range<u64>,
 }
 
-/// Where one write lives. Its key is the keydir's: not kept twice.
-#[derive(Clone, Copy, Debug)]
-struct Located {
-    file: u64,
-    ident: Ident,
-    offset: u64,
-    entry_crc: u32,
-    hint_at: u64,
-    /// Where its key is in the key area, for a long key.
-    key_at: Option<u64>,
-    damaged: bool,
-}
-
-impl Located {
-    /// Whether this is where `write`, read from pair `file`, lives.
-    fn holds(&self, file: u64, write: &Resolved) -> bool {
-        self.file == file && self.hint_at == write.hint_at && self.offset == write.offset
-    }
-
-    /// The bytes that belong to this write alone: its entry, its hint
-    /// record, and its key when that one is in the key area. The padding of
-    /// its batch is not in it.
-    fn bytes(&self) -> u64 {
-        let key = self.key_at.map_or(0, |_| u64::from(self.ident.key_len));
-        self.ident.footprint() + RECORD_U64 + key
-    }
-
-    /// The entry this write expects in its data file.
-    fn want(&self) -> Want {
-        Want {
-            offset: self.offset,
-            ident: self.ident,
-            entry_crc: self.entry_crc,
-        }
-    }
-}
-
-impl From<(u64, &Resolved)> for Located {
-    fn from((file, write): (u64, &Resolved)) -> Self {
-        Self {
-            file,
-            ident: write.ident,
-            offset: write.offset,
-            entry_crc: write.entry_crc,
-            hint_at: write.hint_at,
-            key_at: write.key_at,
-            damaged: write.damaged,
-        }
-    }
-}
-
 /// The bytes of the batches in a pair whose files end at these offsets: all
 /// but the header block of each file.
 fn batch_bytes(data_end: u64, hint_end: u64) -> u64 {
     (data_end + hint_end).saturating_sub(2 * BLOCK_U64)
-}
-
-/// The keys of a tombstone's bounds, in the key type.
-type KeyRange<K> = (Bound<K>, Bound<K>);
-
-/// The bounds `range` holds as keys, if the key type reads both.
-fn decode_range<K: Key>(range: ByteRange<'_>) -> Option<KeyRange<K>> {
-    let decode = |bound: Bound<&[u8]>| match bound {
-        Bound::Included(bytes) => K::from_bytes(bytes).map(Bound::Included),
-        Bound::Excluded(bytes) => K::from_bytes(bytes).map(Bound::Excluded),
-        Bound::Unbounded => Some(Bound::Unbounded),
-    };
-    Some((decode(range.0)?, decode(range.1)?))
-}
-
-/// The keydir: what each key holds, how many keys point into each pair, and
-/// the bytes of all live writes. Bitcask's in-memory hash map (`bitcask_nifs` keydir), sorted.
-struct Keydir<K> {
-    slots: BTreeMap<K, Located>,
-    refs: BTreeMap<u64, usize>,
-    /// The keys of `slots` whose entry is known damaged.
-    damaged: BTreeSet<K>,
-    /// The sum of [`Located::bytes`] over `slots`.
-    live_bytes: u64,
-}
-
-impl<K> Default for Keydir<K> {
-    fn default() -> Self {
-        Self {
-            slots: BTreeMap::new(),
-            refs: BTreeMap::new(),
-            damaged: BTreeSet::new(),
-            live_bytes: 0,
-        }
-    }
-}
-
-impl<K: Key> Keydir<K> {
-    /// The keys whose entry is known damaged.
-    fn damaged(&self) -> Vec<(K, Id)> {
-        self.damaged
-            .iter()
-            .map(|key| (key.clone(), self.slots[key].ident.id))
-            .collect()
-    }
-
-    /// Mark the entry under `key` damaged, when the keydir still points at
-    /// the one at `offset` in pair `file`: its bytes were found damaged.
-    /// `None` when the keydir points elsewhere, else whether the damage is
-    /// new.
-    fn mark_damaged(&mut self, key: &K, file: u64, offset: u64) -> Option<bool> {
-        let slot = self.slots.get_mut(key)?;
-        if slot.file != file || slot.offset != offset {
-            return None;
-        }
-        slot.damaged = true;
-        Some(self.damaged.insert(key.clone()))
-    }
-
-    fn insert(&mut self, key: K, at: Located) {
-        *self.refs.entry(at.file).or_default() += 1;
-        self.live_bytes += at.bytes();
-        if at.damaged {
-            self.damaged.insert(key.clone());
-        } else {
-            self.damaged.remove(&key);
-        }
-        if let Some(old) = self.slots.insert(key, at) {
-            self.release(&old);
-        }
-    }
-
-    /// Count `old`, which no key points at any more, as dead.
-    fn release(&mut self, old: &Located) {
-        self.live_bytes -= old.bytes();
-        if let Some(count) = self.refs.get_mut(&old.file) {
-            *count -= 1;
-            if *count == 0 {
-                self.refs.remove(&old.file);
-            }
-        }
-    }
-
-    fn remove_range(&mut self, range: (Bound<&K>, Bound<&K>)) {
-        if holds_nothing(&range) {
-            return;
-        }
-        let gone: Vec<K> = self
-            .slots
-            .range(range)
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in gone {
-            self.damaged.remove(&key);
-            if let Some(old) = self.slots.remove(&key) {
-                self.release(&old);
-            }
-        }
-    }
-
-    /// Drop every key below `floor`.
-    fn remove_below(&mut self, floor: &K) {
-        self.remove_range((Bound::Unbounded, Bound::Excluded(floor)));
-    }
-
-    /// Apply one write of the log whose key bytes are `key`. A put below
-    /// `floor` holds nothing any more.
-    ///
-    /// # Errors
-    /// [`OpenError::WrongKeyType`] when the key type has no value for the
-    /// bytes.
-    fn apply(&mut self, at: Located, key: &[u8], floor: &K) -> Result<(), OpenError> {
-        let wrong = || OpenError::WrongKeyType {
-            batch: at.ident.batch,
-            len: key.len(),
-        };
-        match at.ident.kind {
-            Kind::Put => {
-                let key = K::from_bytes(key).ok_or_else(wrong)?;
-                if key >= *floor {
-                    self.insert(key, at);
-                }
-            }
-            Kind::Clear => {
-                let (start, end) = decode_range::<K>(at.ident.range(key)).ok_or_else(wrong)?;
-                self.remove_range((start.as_ref(), end.as_ref()));
-            }
-        }
-        Ok(())
-    }
 }
 
 /// A CLSTORE journal over any [`LocalStorageProvider`]: see the crate docs.
@@ -604,6 +437,9 @@ pub struct Journal<P: LocalStorageProvider, K: Key = u64> {
     header_owed: bool,
     last_batch: u64,
     keydir: Keydir<K>,
+    /// The closed stretches read last, the newest first: see
+    /// [`lookup`].
+    expanded: VecDeque<(StretchId, Entries<K>)>,
     /// A commit failed, or was dropped while it wrote: memory may not match
     /// the disk.
     poisoned: bool,
@@ -630,7 +466,7 @@ impl<P: LocalStorageProvider, K: Key> std::fmt::Debug for Journal<P, K> {
             .field("pairs", &self.pairs.keys().collect::<Vec<_>>())
             .field("last_batch", &self.last_batch)
             .field("floor", &self.floor)
-            .field("keys", &self.keydir.slots.len())
+            .field("keys", &self.keydir.len())
             .field("poisoned", &self.poisoned)
             .finish_non_exhaustive()
     }
@@ -645,8 +481,9 @@ async fn scan_pairs<F: LocalStorageFile, K: Key>(
     (floor, config): (&K, &JournalConfig),
     context: &Context,
     recovery: &mut Recovery<K>,
-) -> Result<(Keydir<K>, Option<(u64, FileScan)>), OpenError> {
-    let mut keydir = Keydir::default();
+) -> Result<(Scanned<K>, Option<(u64, FileScan)>), OpenError> {
+    let mut keydir = Keydir::new(config.exact_index);
+    let mut guessed = BTreeSet::new();
     let mut last = None;
     for (at, (number, pair)) in pairs.iter_mut().enumerate() {
         let fence = headers.get(at + 1).map(|next| Fence {
@@ -661,20 +498,34 @@ async fn scan_pairs<F: LocalStorageFile, K: Key>(
             config.hint_window,
             context,
             |writes| {
-                let places = writes.iter().map(|w| (w.ident, w.hint_at, w.offset));
-                pair.stretches.note(places, config.stretch);
-                writes.iter().try_for_each(|write| {
-                    keydir.apply(Located::from((*number, write)), &write.key, floor)
-                })
+                let ranges = writes
+                    .iter()
+                    .filter_map(|write| keydir.range_of(&write.ident, &write.key));
+                let ranges = joined(ranges.collect());
+                // The bytes of what stays of a cut extent are not known here.
+                guessed.extend(keydir.cover(&ranges, |_| None));
+                for write in writes {
+                    let place = (write.hint_at, write.offset);
+                    let stretch = pair.stretches.note(&write.ident, place, config.stretch);
+                    let at = Located::from((*number, write));
+                    keydir.apply((at, (*number, stretch)), &write.key, floor)?;
+                }
+                keydir.close((*number, pair.stretches.len().saturating_sub(1)));
+                Ok(())
             },
         )
         .await?;
+        keydir.close((*number + 1, 0));
         recovery.rebuilt += found.rebuilt;
         recovery.torn |= found.torn;
         last = Some((*number, found));
     }
-    Ok((keydir, last))
+    Ok(((keydir, guessed), last))
 }
+
+/// The keydir that a scan built, and the stretches of its extents whose bytes
+/// are a guess.
+type Scanned<K> = (Keydir<K>, BTreeSet<StretchId>);
 
 /// Hint blocks to write back: the pair, and per batch the offset in its
 /// hint file, the bytes and the writes they name.
@@ -974,6 +825,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             prev_data_end: 0,
             prev_hint_end: 0,
         };
+        let keydir = Keydir::new(config.exact_index);
         let mut journal = Self {
             tag: journal_tag(id),
             provider,
@@ -990,7 +842,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             hint_grown: BLOCK_U64,
             header_owed: false,
             last_batch: 0,
-            keydir: Keydir::default(),
+            keydir,
+            expanded: VecDeque::new(),
             poisoned: false,
             reserved: true,
             scrub_at: None,
@@ -1098,7 +951,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             high_water: meta.high_water,
             seq_stamp: meta.seq_stamp(),
         };
-        let (keydir, last) = scan_pairs(
+        let ((keydir, guessed), last) = scan_pairs(
             &mut pairs,
             &headers,
             (&floor, &config),
@@ -1150,6 +1003,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             header_owed: false,
             last_batch,
             keydir,
+            expanded: VecDeque::new(),
             poisoned: false,
             reserved: false,
             scrub_at: None,
@@ -1160,6 +1014,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         let tail = (unused, rewrite, &fence_header);
         journal.start_active_pair(tail, &mut recovery).await?;
         journal.claim_copy();
+        journal.weigh(&guessed).await?;
         Ok(Some((journal, recovery)))
     }
 
@@ -1441,18 +1296,12 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// What `key` holds, without reading it.
     #[must_use]
     pub fn state(&self, key: impl Borrow<K>) -> State {
-        self.keydir
-            .slots
-            .get(key.borrow())
-            .map_or(State::Empty, state_of)
+        self.keydir.state(key.borrow())
     }
 
     /// Every key that holds something, in order.
     pub fn keys(&self) -> impl Iterator<Item = (K, State)> + '_ {
-        self.keydir
-            .slots
-            .iter()
-            .map(|(key, at)| (key.clone(), state_of(at)))
+        self.keydir.states()
     }
 
     /// The keys whose entry is known damaged, in order, with the identity
@@ -1507,12 +1356,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// Whether `write`, read from pair `file`, is the copy of its key the
     /// journal reads.
     fn is_live(&self, file: u64, write: &Resolved) -> bool {
-        K::from_bytes(&write.key).is_some_and(|key| {
-            self.keydir
-                .slots
-                .get(&key)
-                .is_some_and(|at| at.holds(file, write))
-        })
+        self.keydir
+            .is_live(self.stretch_of(file, &write.ident), write)
     }
 
     /// Where `key`'s hint record and entry live: for diagnostics, and
@@ -1520,22 +1365,24 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     ///
     /// # Errors
     /// As for [`read`](Self::read), but the entry itself is not checked: the
-    /// layout of a damaged entry is where the damage is.
-    #[expect(
-        clippy::unused_async,
-        clippy::unused_async_trait_impl,
-        reason = "the memory of the journal holds each place today; #954 moves the old ones to the disk"
-    )]
+    /// layout of a damaged entry is where the damage is. An
+    /// [`InvalidData`](std::io::ErrorKind::InvalidData) error when the hint
+    /// record of the entry is damaged, and where it lies does not follow from
+    /// what the hint file still says.
     pub async fn layout(&mut self, key: impl Borrow<K>) -> Result<Option<Layout>, ReadError<K>> {
-        let Some(at) = self.keydir.slots.get(key.borrow()) else {
+        let Some(at) = self.locate(key.borrow()).await? else {
             return Ok(None);
         };
+        let hint_at = at.hint_at.ok_or_else(|| {
+            let lost = "a write before it lost its hint record and its entry";
+            std::io::Error::new(std::io::ErrorKind::InvalidData, lost)
+        })?;
         let hint = format!("{}/{}", self.dir, hint_name(at.file));
         Ok(Some(Layout {
             id: at.ident.id,
             record: Region {
                 path: hint.clone(),
-                bytes: at.hint_at..at.hint_at + RECORD_U64,
+                bytes: hint_at.get()..hint_at.get() + RECORD_U64,
             },
             key: at.key_at.map(|key_at| Region {
                 path: hint,
@@ -1564,26 +1411,22 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// # Errors
     /// [`ReadError::Empty`] when nothing is live there;
     /// [`ReadError::Damaged`] when the bytes are damaged (a medium error
-    /// counts); [`ReadError::Io`] when the provider fails otherwise.
+    /// counts); [`ReadError::DoubleFault`] when the hint record is damaged
+    /// too; [`ReadError::Io`] when the provider fails otherwise.
     pub async fn read(&mut self, key: impl Borrow<K>) -> Answer<K> {
         let key = key.borrow();
         let empty = || ReadError::Empty { key: key.clone() };
-        let at = *self.keydir.slots.get(key).ok_or_else(empty)?;
-        let damaged = || ReadError::Damaged {
-            key: key.clone(),
-            id: at.ident.id,
-            stamp: at.ident.stamp,
-        };
+        let at = self.locate(key).await?.ok_or_else(empty)?;
         if at.damaged {
-            return Err(damaged());
+            return Err(at.damage(key.clone()));
         }
         let pair = self.pairs.get(&at.file).ok_or_else(empty)?;
         let want = at.want();
         // The keydir names only entries that the file holds.
         let run = read_run(&pair.data, u64::MAX, &[want], self.tag).await?;
         let Some(entry) = run.checked(&want, self.tag) else {
-            self.keydir.mark_damaged(key, at.file, at.offset);
-            return Err(damaged());
+            self.note_damaged(key, &at).await?;
+            return Err(at.damage(key.clone()));
         };
         Ok(Entry {
             key: key.clone(),
@@ -1616,66 +1459,44 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         range: impl RangeBounds<K>,
         limit: u64,
     ) -> Result<Replay<K>, std::io::Error> {
-        let bounds = (range.start_bound(), range.end_bound());
-        let mut located: Vec<(&K, Located)> = Vec::new();
-        let mut next = None;
-        let mut bytes = 0_u64;
-        if !holds_nothing(&bounds) {
-            for (key, at) in self.keydir.slots.range(bounds) {
-                bytes = bytes.saturating_add(at.ident.footprint());
-                if bytes > limit && !located.is_empty() {
-                    next = Some(key.clone());
-                    break;
-                }
-                located.push((key, *at));
-            }
-        }
+        let (located, next) = self.locate_until(&range, limit).await?;
         // A key whose pair is gone reads as empty, as for `read`.
-        let mut answers: Vec<Answer<K>> = located
-            .iter()
-            .map(|(key, _)| {
-                Err(ReadError::Empty {
-                    key: (*key).clone(),
-                })
-            })
-            .collect();
+        let mut answers: Vec<Answer<K>> = Vec::with_capacity(located.len());
         // The live entries of each pair, as indexes into `located`.
-        let mut by_pair: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        let mut by_pair: BTreeMap<u64, Vec<(usize, Located)>> = BTreeMap::new();
         for (index, (key, at)) in located.iter().enumerate() {
-            if at.damaged {
-                answers[index] = Err(ReadError::Damaged {
-                    key: (*key).clone(),
-                    id: at.ident.id,
-                    stamp: at.ident.stamp,
-                });
-            } else if self.pairs.contains_key(&at.file) {
-                by_pair.entry(at.file).or_default().push(index);
-            }
+            let key = key.clone();
+            answers.push(Err(match at {
+                None => ReadError::DoubleFault { key },
+                Some(at) if at.damaged => at.damage(key),
+                Some(at) => {
+                    if self.pairs.contains_key(&at.file) {
+                        by_pair.entry(at.file).or_default().push((index, *at));
+                    }
+                    ReadError::Empty { key }
+                }
+            }));
         }
         let mut found_damaged = Vec::new();
-        for (number, mut indexes) in by_pair {
+        for (number, mut live) in by_pair {
             let data = &self.pairs[&number].data;
-            indexes.sort_unstable_by_key(|index| located[*index].1.offset);
-            let wants: Vec<Want> = indexes.iter().map(|i| located[*i].1.want()).collect();
+            live.sort_unstable_by_key(|(_, at)| at.offset);
+            let wants: Vec<Want> = live.iter().map(|(_, at)| at.want()).collect();
             let data_len = blocks_held(data).await? * BLOCK_U64;
             for run_range in plan(&wants) {
                 let run = read_run(data, data_len, &wants[run_range.clone()], self.tag).await?;
-                for (index, want) in indexes[run_range.clone()].iter().zip(&wants[run_range]) {
-                    let (key, at) = &located[*index];
+                for ((index, at), want) in live[run_range.clone()].iter().zip(&wants[run_range]) {
+                    let key = located[*index].0.clone();
                     answers[*index] = if let Some(entry) = run.checked(want, self.tag) {
                         Ok(Entry {
-                            key: (*key).clone(),
+                            key,
                             id: at.ident.id,
                             stamp: at.ident.stamp,
                             payload: entry.payload.to_vec(),
                         })
                     } else {
-                        found_damaged.push(((*key).clone(), *at));
-                        Err(ReadError::Damaged {
-                            key: (*key).clone(),
-                            id: at.ident.id,
-                            stamp: at.ident.stamp,
-                        })
+                        found_damaged.push((key.clone(), *at));
+                        Err(at.damage(key))
                     };
                 }
             }
@@ -1683,10 +1504,10 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         let entries = located
             .into_iter()
             .zip(answers)
-            .map(|((key, _), answer)| (key.clone(), answer))
+            .map(|((key, _), answer)| (key, answer))
             .collect();
         for (key, at) in found_damaged {
-            self.keydir.mark_damaged(&key, at.file, at.offset);
+            self.note_damaged(&key, &at).await?;
         }
         Ok(Replay { entries, next })
     }
@@ -1759,7 +1580,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         if entry_bytes > MAX_OFFSET / 2 {
             return Err(CommitError::BatchTooLarge);
         }
-        self.commit_unchecked(batch, floor, entry_bytes, false)
+        self.commit_unchecked(batch, (floor, entry_bytes, false))
             .await
     }
 
@@ -1770,16 +1591,15 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     async fn commit_unchecked(
         &mut self,
         batch: Batch<K>,
-        floor: K,
-        entry_bytes: u64,
-        release: bool,
+        (floor, entry_bytes, release): (K, u64, bool),
     ) -> Result<(), CommitError<K>> {
+        let cuts = self.cuts(&batch, &floor).await?;
         // Poisoned from the first await until memory follows the disk: a
         // commit dropped in the middle leaves it poisoned.
         self.poisoned = true;
         let mut issued = false;
         let result = self
-            .commit_inner(batch, (floor, entry_bytes, release), &mut issued)
+            .commit_inner((batch, &cuts), (floor, entry_bytes, release), &mut issued)
             .await;
         match result {
             Ok(()) => {
@@ -1815,7 +1635,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
 
     async fn commit_inner(
         &mut self,
-        batch: Batch<K>,
+        (batch, cuts): (Batch<K>, &Cuts<K>),
         (floor, entry_bytes, release): (K, u64, bool),
         issued: &mut bool,
     ) -> std::io::Result<()> {
@@ -1825,7 +1645,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             {
                 self.roll().await?;
             }
-            self.write_batch(&batch.writes, issued).await?;
+            self.write_batch(&batch.writes, cuts, issued).await?;
         }
         let releases = release && self.first_live_pair() > self.first_pair();
         if raises_floor || batch.meta.is_some() || releases {
@@ -1834,7 +1654,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 // one.
                 moonpool_buggify::hint!("journal: batch durable, metainfo stale", HINT_PROB).await;
             }
-            self.keydir.remove_below(&floor);
+            self.keydir.remove_below(&floor, cuts.sizes());
             let first_file = self.first_live_pair();
             let next = Meta {
                 seq: self.meta.seq + 1,
@@ -1850,6 +1670,10 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             self.floor = floor;
             self.delete_below(first_file).await?;
         }
+        // Only now: the batch and the floor cut no extent that they made.
+        let active = self.active_pair();
+        let open = self.pairs[&active].stretches.len().saturating_sub(1);
+        self.keydir.close((active, open));
         Ok(())
     }
 
@@ -1877,7 +1701,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// still needs.
     #[must_use]
     pub fn live_bytes(&self) -> u64 {
-        self.keydir.live_bytes
+        self.keydir.live_bytes()
     }
 
     /// Whether a [`merge`](Self::merge) is worth its writes, bitcask's
@@ -1961,10 +1785,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     fn first_live_pair(&self) -> u64 {
         let active = *self.pairs.keys().next_back().expect("an active pair");
         self.keydir
-            .refs
-            .keys()
-            .next()
-            .map_or(active, |oldest| (*oldest).min(active))
+            .oldest_pair()
+            .map_or(active, |oldest| oldest.min(active))
     }
 
     /// Delete every pair below `first`: the durable metainfo says they hold
@@ -1974,6 +1796,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         for number in &dead {
             self.pairs.remove(number);
         }
+        self.expanded.retain(|((pair, _), _)| *pair >= first);
         delete_pairs(&self.provider, &self.dir, &dead).await
     }
 
@@ -2006,7 +1829,12 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// `issued` is set once a byte may be on the disk. When the disk is full
     /// in the middle of the batch, what was written of it is cut off again,
     /// and `issued` is false.
-    async fn write_batch(&mut self, writes: &[Write<K>], issued: &mut bool) -> std::io::Result<()> {
+    async fn write_batch(
+        &mut self,
+        writes: &[Write<K>],
+        cuts: &Cuts<K>,
+        issued: &mut bool,
+    ) -> std::io::Result<()> {
         let number = self.last_batch + 1;
         let count = u16::try_from(writes.len()).expect("bounded by MAX_BATCH_RECORDS");
         let seq_stamp = self.meta.seq_stamp();
@@ -2050,7 +1878,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 ident: *ident,
                 offset: *offset,
                 entry_crc: *entry_crc,
-                hint_at: self.hint_end + u64_of(index) * RECORD_U64,
+                hint_at: NonZeroU64::new(self.hint_end + u64_of(index) * RECORD_U64),
                 key_at: long_at,
                 damaged: false,
             });
@@ -2073,15 +1901,19 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             }
             return Err(error);
         }
+        let first_hint = self.hint_end;
         self.data_end = data_end;
         self.hint_end = hint_end;
         self.last_batch = number;
-        let places = located.iter().map(|at| (at.ident, at.hint_at, at.offset));
+        self.keydir.cover(&cuts.ranges, cuts.sizes());
         let pair = self.pairs.get_mut(&active).expect("the active pair");
-        pair.stretches.note(places, self.config.stretch);
+        let mut hint_at = first_hint;
         for (at, key) in located.into_iter().zip(&keys) {
+            let place = (hint_at, at.offset);
+            let stretch = pair.stretches.note(&at.ident, place, self.config.stretch);
+            hint_at += RECORD_U64;
             self.keydir
-                .apply(at, key, &self.floor)
+                .apply((at, (active, stretch)), key, &self.floor)
                 .map_err(|_| std::io::Error::other("the journal wrote a key it cannot read"))?;
         }
         Ok(())
@@ -2195,7 +2027,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 Write::Put { key, stands, .. } => Some(records::Put {
                     id: key.record_id(),
                     stands: stands.clone(),
-                    hint_at: at.hint_at,
+                    hint_at: at.hint_at.expect("a batch knows its places").get(),
                     key_area: at
                         .key_at
                         .map(|start| start..start + u64::from(at.ident.key_len)),
@@ -2396,17 +2228,6 @@ fn write_footprint<K: Key>(write: &Write<K>) -> u64 {
             };
             entry_footprint(len(start).saturating_add(len(end)), 0)
         }
-    }
-}
-
-fn state_of(at: &Located) -> State {
-    if at.damaged {
-        State::Corrupt {
-            id: at.ident.id,
-            stamp: at.ident.stamp,
-        }
-    } else {
-        State::Live
     }
 }
 

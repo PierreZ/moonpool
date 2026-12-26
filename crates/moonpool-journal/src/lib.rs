@@ -81,10 +81,19 @@
 //!   floor, in any order, with gaps and overwrites. A lagging replica fills
 //!   old positions while new ones arrive. Entries are appended in arrival
 //!   order, so the writes stay sequential, and the **keydir** in memory
-//!   maps each key to its latest entry. Keys compare as their bytes on
+//!   leads each key to its latest entry. Keys compare as their bytes on
 //!   disk, as in bitcask: a `u64` is its 8 bytes big-endian, so byte order
 //!   is numeric order, and a journal of positions pays nothing in memory
 //!   for keys it does not use ([`Key`]).
+//! - **Memory by runs of keys, not by key.** The entries of the active
+//!   pair's last stretch (about [`JournalConfig::stretch`] bytes) have one
+//!   place each in memory. When a stretch closes, its live entries become
+//!   **extents**: one for each run of keys that follow one another, with the
+//!   count and the bytes of the run. Positions written in order take one
+//!   extent for a whole stretch; keys in no order take one each. A read of
+//!   an old key first reads the stretch's hint records, then the entry; the
+//!   last few stretches read stay in memory. [`JournalConfig::exact_index`]
+//!   keeps one place for each key instead.
 //! - **A stamp on every write.** [`Batch::put`] and [`Batch::clear`] take a
 //!   `u64` stamp, which [`Entry`], [`State::Corrupt`] and
 //!   [`ReadError::Damaged`] return. A merge keeps it; a damaged entry still reports it.
@@ -286,7 +295,7 @@
 //! | bitcask (`basho/bitcask`, Erlang) | here |
 //! |---|---|
 //! | `N.bitcask.data`, `N.bitcask.hint` | `N.data`, `N.hint`: same split, one record per entry in each |
-//! | keydir | the keydir, a `BTreeMap` from key to its entry |
+//! | keydir: one entry in memory for each key | the keydir: one place for each key of the last stretch, one extent for each run of older keys |
 //! | keys are bytes, compared as bytes | the same; a `u64` key is 8 bytes big-endian, kept as a `u64` in memory |
 //! | a 32-bit timestamp in each entry and hint, set by bitcask | a `u64` stamp in each entry and hint, set by the caller: a time, a logical clock, a versionstamp |
 //! | the key in the hint record, any length | keys up to 56 bytes in the hint record, longer ones in the batch's key area; every key also in its entry |
@@ -319,12 +328,17 @@
 //! - `tests/journal.rs`: one test per row of the recovery table, aimed with
 //!   [`Journal::layout`], merge and scrub tests, plus crash loops under two
 //!   fault models that also merge and scrub.
+//! - `tests/index.rs`: the same random work on a journal with extents and on
+//!   one with [`JournalConfig::exact_index`]: every answer is equal.
+//! - `tests/merge_damage.rs`: random damage in random journals, judged
+//!   against what the disk still holds.
 //! - `moonpool-sim-examples/src/journal.rs`: the journal in a full
 //!   simulation, crashed over and over, with a hash chain that a lost,
 //!   repeated or reordered entry breaks.
 
 mod batch;
 mod error;
+mod extents;
 mod format;
 mod io;
 mod journal;

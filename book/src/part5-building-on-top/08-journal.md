@@ -91,7 +91,8 @@ it is **whole or absent**.
 ## Layout: Bitcask's Files
 
 Bitcask writes each value once, to the end of a data file, and keeps in
-memory a **keydir** from each key to where its latest value lives. Next to
+memory a **keydir** from each key to where its latest value lives. (The
+journal keeps less than one entry per key: see the end of this section.) Next to
 each data file, a hint file holds one small record per value, so a restart
 rebuilds the keydir without reading the values. The journal takes that shape
 and makes the hint record CLSTORE's persist record:
@@ -127,6 +128,24 @@ files end. A sealed pair therefore ends where the next header says, and a
 pair missing from the middle is found. Every batch starts on a fresh 4 KiB
 block in both files, so a commit never writes a sector that holds
 acknowledged data. Every CRC is seeded with the journal's id.
+
+The keydir of bitcask grows with each key. This one grows with each **run**
+of keys. The data file is cut in **stretches** of about
+`JournalConfig::stretch` bytes. The entries of the last stretch have one
+place each in memory. When it closes, each run of live keys that follow one
+another becomes one **extent**: the first key, the stretch, the count and
+the bytes. A log written in order takes one extent for a stretch, whatever
+the number of entries in it. A read of an old position finds its extent,
+reads the hint records of the stretch, takes the place of the entry from
+them, and reads the entry; the last few stretches read stay in memory. An
+overwrite or a `clear` cuts an extent, so a commit may read hint records
+too, always before it writes. `JournalConfig::exact_index` keeps one place
+for each key, for a store that wants no such read.
+
+The hint record on disk is then the only copy of an old entry's identity
+beside the entry. A running journal that finds both damaged answers
+`DoubleFault` with the key, from a read or a commit, as an open does: it
+never says that the key is empty.
 
 One failed checksum is not a verdict yet. A device can serve one read wrong
 (from another place, or damaged on the way) while the disk is whole, so a
