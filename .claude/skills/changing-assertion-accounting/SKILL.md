@@ -20,7 +20,7 @@ you would treat a change to a serialized struct.
 | contracts | `chaos::validate_assertion_contracts() -> (always_violations, coverage_violations)`, `has_always_violations`, `reset_always_violations`, `reset_assertion_results` | a seed fails on `Err` or an always violation; coverage violations fail the campaign; slot overflow is counted (`dropped_assertion_allocations`) **and** reported as an always violation |
 | report | `runner/report.rs` (`assertion_violations`, `coverage_violations`, `assertion_results`, `assertion_details`, `bucket_summaries`, `saturation`), printed by `runner/display.rs` | |
 | exploration glue | `chaos/exploration_glue.rs` | the discovery hook the explorer installs: first success of a sometimes, a new bucket, a frontier or watermark improvement forks |
-| buggify | `crates/moonpool-buggify/src/lib.rs` (`buggify!`, `buggify_with_prob!`, the two-phase state, inert without a source), `crates/moonpool-sim/src/chaos/buggify.rs` (`buggify_init(0.5)` per iteration, `buggify_reset`, `buggify_knob!`) | activation 0.5 per location per run, firing 0.25 or the caller's rate |
+| buggify | `crates/moonpool-buggify/src/lib.rs` (`buggify!`, `buggify_with_prob!`, the two-phase state, inert without a source), `crates/moonpool-sim/src/chaos/buggify.rs` (`buggify_init` per iteration, `buggify_reset`, `buggify_knob!`) | activation 0.5 per location per run (`SimulationBuilder::buggify_activation`), firing 0.25 or the caller's rate |
 
 ## Rules
 

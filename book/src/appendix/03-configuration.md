@@ -27,6 +27,7 @@ Every value on this page is read from the current source. The code wins when the
 | `faults(GroupFaults)` | `Random` | Who gives the last group's rule: `Random`, `Static(Keep)` or `Dynamic` (the code, with `shard!`). Panics with no group before it. |
 | `only(&[Kind])` | every kind | The fault kinds (`Reboot`, `Stop`, `Wipe`, `Damage`) the fault engine may use on the last group. Without `Damage`, no storage fault of any family. Panics with no group before it. |
 | `swarm_operations()` | off | Draw a per-seed subset of each workload's operation alphabet. |
+| `buggify_activation(f64)` | `DEFAULT_BUGGIFY_ACTIVATION` (0.5) | The chance that a buggify site (`buggify!`, `buggify_knob!`, `hint!`) is active in a seed. `0.0`: no site fires by itself, for a run that a person watches. |
 | `link_latency(LinkLatencyConfig)` | none | Locality-aware link latency. |
 | `tcp_send_window_bytes(usize)` | 64 KiB | Byte window per stream direction. |
 | `accept_backlog_capacity(usize)` | 128 | Unaccepted connections per listener, TCP or Unix. Must be above 0. |
@@ -307,7 +308,7 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 
 | Item | Value |
 |------|-------|
-| `buggify_init(activation_prob)` | The runner calls `buggify_init(0.5)` per run: each site is active on half the seeds. |
+| `buggify_init(activation_prob)` | The runner calls it per run with `SimulationBuilder::buggify_activation`, 0.5 by default: each site is active on half the seeds. |
 | `buggify!()` | Fires with probability 0.25 at an active site. |
 | `buggify_with_prob!(p)` | Fires with probability `p` at an active site. |
 | `buggify_fault_with_prob!(p)` | Same, but silent in recovery mode. |

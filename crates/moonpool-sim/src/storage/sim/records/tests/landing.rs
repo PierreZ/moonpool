@@ -2009,3 +2009,37 @@ fn a_fault_on_a_write_beside_a_hole_sees_the_hole() {
         assert_eq!(view_of(&sim, &fault).damaged, expected, "{bytes:?}");
     }
 }
+
+/// The code writes other bytes over one location of a durable record, with no
+/// sync, and its boot ends with the page cache on the disk. The other bytes are
+/// durable from then on: a later crash takes nothing back, so it does not tear
+/// the record, and damage in the other location costs no more than before.
+#[test]
+fn what_a_kill_leaves_on_the_disk_is_given_away_for_good() {
+    for kills in [false, true] {
+        let mut sim = world(11);
+        let provider = sim.storage_provider(ip());
+        owned(&mut sim, async move {
+            let data = filled(&provider, "d/data", 2).await;
+            let hint = filled(&provider, "d/hint", 2).await;
+            let places = [("d/data", 0..SECTOR), ("d/hint", 0..SECTOR)];
+            moonpool_buggify::record!("s", 5, places);
+            for file in [&data, &hint] {
+                put_sector(file, 0).await;
+                file.sync_all().await.expect("sync");
+            }
+            put_other(&hint, 0).await;
+            if !kills {
+                hint.sync_all().await.expect("sync");
+            }
+        });
+        corrupt(&sim, "d/data", 0);
+        if kills {
+            sim.simulate_kill_keep_cache_for_process(ip());
+        }
+        let before = view_of_holes(&sim);
+        assert!(before.whole.is_empty(), "{kills}: {before:?}");
+        sim.simulate_crash_for_process(ip(), true);
+        assert_eq!(view_of_holes(&sim), before, "{kills}");
+    }
+}

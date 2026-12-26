@@ -1,14 +1,15 @@
 //! `SimulationBuilder::live`: a live run advanced in steps is the same run as
 //! `SimulationBuilder::run`, and a workload can take commands its caller
-//! pushes between two steps.
+//! pushes between two steps. `SimulationBuilder::buggify_activation` keeps
+//! such a run free of any fault that its caller did not ask for.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use moonpool_sim::{
-    LiveStatus, Process, RandomProvider, SimContext, SimulationBuilder, SimulationResult,
-    TimeProvider, Workload,
+    FaultContext, FaultInjector, LiveStatus, Process, RandomProvider, SimContext,
+    SimulationBuilder, SimulationError, SimulationReport, SimulationResult, TimeProvider, Workload,
 };
 
 /// What the run saw, shared with the factories.
@@ -209,4 +210,191 @@ fn a_live_run_dropped_during_chaos_leaves_no_state_behind() {
     );
     assert_eq!(clock.now(), Duration::ZERO, "the world is gone");
     assert!(!moonpool_buggify::is_simulated(), "buggify is off again");
+}
+
+/// Reaches buggify sites at a fixed pace and notes each one that fires, then
+/// a hint, which reboots it when it fires.
+struct Fragile(Seen);
+
+#[async_trait]
+impl Process for Fragile {
+    fn name(&self) -> &'static str {
+        "fragile"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        let ip = ctx.my_ip().to_string();
+        push(&self.0, ctx.time().now(), format!("start {ip}"));
+        if moonpool_sim::buggify_knob!(7_u64, 100..200) != 7 {
+            push(&self.0, ctx.time().now(), "fired knob".to_string());
+        }
+        while !ctx.shutdown().is_cancelled() {
+            for (site, fired) in [
+                ("plain", moonpool_sim::buggify!()),
+                ("rate", moonpool_sim::buggify_with_prob!(1.0)),
+                ("fault", moonpool_sim::buggify_fault_with_prob!(1.0)),
+                ("named", moonpool_sim::buggify_named!("live named", 1.0)),
+                ("forced", moonpool_sim::buggify_named!("live forced", 1.0)),
+            ] {
+                if fired {
+                    push(&self.0, ctx.time().now(), format!("fired {site}"));
+                }
+            }
+            moonpool_sim::hint!("live round done", 1.0).await;
+            if ctx.time().sleep(Duration::from_millis(20)).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Crashes a process when its caller asks, and does nothing else.
+struct Visitor(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl FaultInjector for Visitor {
+    fn name(&self) -> &'static str {
+        "visitor"
+    }
+
+    async fn inject(&mut self, ctx: &FaultContext) -> SimulationResult<()> {
+        while !ctx.chaos_shutdown().is_cancelled() {
+            let asked =
+                std::mem::take(&mut *self.0.lock().expect("Mutex poisoned: prior task panicked"));
+            for ip in asked {
+                ctx.crash_for(&ip, Duration::from_millis(100))?;
+            }
+            ctx.sleep(Duration::from_millis(10)).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Runs a live simulation for two simulated seconds with a visitor who
+/// crashes the first process after one. Its attrition regime never reboots
+/// by itself in that time: it is there for the hint. Returns the sites that fired, with
+/// their time, and the starts of the first process.
+fn watched(activation: Option<f64>) -> (Vec<(u64, String)>, usize) {
+    let seen: Seen = Arc::default();
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let clicks = Arc::new(Mutex::new(Vec::new()));
+    let (sites, visitor) = (seen.clone(), clicks.clone());
+    let mut builder = SimulationBuilder::new()
+        .processes(2, move || Box::new(Fragile(sites.clone())))
+        .workload(Operator {
+            seen: seen.clone(),
+            commands,
+        })
+        .fault_factory(move || Box::new(Visitor(visitor.clone())))
+        .enable_chaos([moonpool_sim::Chaos::Attrition {
+            config: moonpool_sim::Attrition {
+                prob_graceful: 0.0,
+                prob_crash: 1.0,
+                prob_wipe: 0.0,
+                recovery_delay_ms: Some(50..100),
+                grace_period_ms: None,
+                interval_ms: Some(1_000_000..1_000_001),
+                scope: moonpool_sim::AttritionScope::PerProcess,
+            },
+            mode: moonpool_sim::ChaosMode::Random,
+        }])
+        .chaos_duration(Duration::from_secs(3_600))
+        .set_iterations(1)
+        .set_debug_seeds(vec![42]);
+    if let Some(chance) = activation {
+        builder = builder.buggify_activation(chance);
+    }
+    let mut sim = builder.live().expect("a live run");
+    let clock = sim.clock();
+    assert!(matches!(
+        sim.advance(&mut || clock.now() >= Duration::from_millis(500)),
+        LiveStatus::Running
+    ));
+    assert!(
+        moonpool_buggify::is_simulated(),
+        "the code sees a simulation"
+    );
+    moonpool_sim::set_activation("live forced", true);
+    assert!(matches!(
+        sim.advance(&mut || clock.now() >= Duration::from_secs(1)),
+        LiveStatus::Running
+    ));
+    let first = seen
+        .lock()
+        .expect("seen")
+        .iter()
+        .find_map(|(_, what)| what.strip_prefix("start ").map(str::to_string))
+        .expect("a process started");
+    clicks.lock().expect("clicks").push(first.clone());
+    assert!(matches!(
+        sim.advance(&mut || clock.now() >= Duration::from_secs(2)),
+        LiveStatus::Running
+    ));
+    let seen = seen.lock().expect("seen").clone();
+    let starts = format!("start {first}");
+    let boots = seen.iter().filter(|(_, what)| *what == starts).count();
+    let fired = seen
+        .into_iter()
+        .filter(|(_, what)| what.starts_with("fired "))
+        .collect();
+    (fired, boots)
+}
+
+#[test]
+fn a_watched_run_draws_no_fault_by_itself() {
+    let (fired, boots) = watched(Some(0.0));
+    assert_eq!(
+        boots, 2,
+        "the visitor's crash lands, and the process returns"
+    );
+    assert!(
+        fired.iter().any(|(_, what)| what == "fired forced"),
+        "a site that the caller turns on fires"
+    );
+    assert!(
+        fired
+            .iter()
+            .all(|(ms, what)| what == "fired forced" && *ms >= 500),
+        "no other site fires, from the first step on: {fired:?}"
+    );
+
+    // Each site can fire: the same run with every site active. The knob is
+    // left out: it draws once for the whole run, at 25%.
+    let (fired, boots) = watched(Some(1.0));
+    assert!(boots > 2, "the hint reboots the process: {boots} boots");
+    for site in ["plain", "rate", "fault", "named", "forced"] {
+        let what = format!("fired {site}");
+        assert!(fired.iter().any(|(_, seen)| *seen == what), "{site}");
+    }
+}
+
+#[test]
+fn the_default_activation_is_a_half() {
+    assert_eq!(watched(None), watched(Some(0.5)));
+    assert_ne!(watched(None), watched(Some(0.0)));
+}
+
+#[test]
+fn an_activation_that_is_no_chance_is_refused() {
+    for chance in [-0.1, 1.1, f64::NAN] {
+        let result: Result<SimulationReport, SimulationError> =
+            builder(&Arc::default(), &Arc::default())
+                .buggify_activation(chance)
+                .run();
+        assert!(
+            matches!(
+                &result,
+                Err(SimulationError::InvalidConfiguration(why)) if why.contains("buggify_activation")
+            ),
+            "{chance}: {result:?}"
+        );
+        let live = builder(&Arc::default(), &Arc::default())
+            .buggify_activation(chance)
+            .live();
+        assert!(
+            matches!(live, Err(SimulationError::InvalidConfiguration(_))),
+            "{chance}: {live:?}"
+        );
+    }
 }

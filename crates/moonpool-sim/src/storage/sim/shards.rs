@@ -5733,10 +5733,9 @@ mod tests {
 
     /// A crash after a random program over a few names, on a machine that may
     /// lose no copy, takes no copy: each loss has a price.
-    #[test]
-    fn a_crash_of_random_names_takes_no_copy_that_the_rule_needs() {
+    fn a_crash_of_random_names_takes_no_copy(seeds: Range<u64>) {
         let paths = ["a/x", "a/z", "m/x", "m/z", "n/x", "n/z"];
-        for seed in 0..200 {
+        for seed in seeds {
             let (mut sim, book) = two_stores(seed % 2 == 0);
             crate::sim::rng::set_sim_seed(seed);
             let draw = |below: usize| crate::sim::rng::sim_random_range(0..below);
@@ -5796,6 +5795,21 @@ mod tests {
                 "seed {seed}: {unpaid:?} after {program:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_crash_of_random_names_takes_no_copy_that_the_rule_needs_seeds_0_to_66() {
+        a_crash_of_random_names_takes_no_copy(0..67);
+    }
+
+    #[test]
+    fn a_crash_of_random_names_takes_no_copy_that_the_rule_needs_seeds_67_to_133() {
+        a_crash_of_random_names_takes_no_copy(67..134);
+    }
+
+    #[test]
+    fn a_crash_of_random_names_takes_no_copy_that_the_rule_needs_seeds_134_to_199() {
+        a_crash_of_random_names_takes_no_copy(134..200);
     }
 
     /// A store that the code gave up costs nothing when a crash takes its whole
@@ -8603,14 +8617,9 @@ mod tests {
     /// so. A journal refuses to open with damage in the one file and torn
     /// bytes of the batch in the other: `DoubleFault`. With a part that is
     /// whole or absent it reads on. (Issues #797 and #814.)
-    #[test]
-    fn a_torn_batch_with_no_record_has_a_price() {
+    fn a_torn_batch_has_a_price(grown: bool, garbage: f64) {
         let mut seen = BTreeSet::new();
-        for (stop, grown, garbage) in STOPS
-            .into_iter()
-            .flat_map(|stop| [(stop, true), (stop, false)])
-            .flat_map(|(stop, grown)| [(stop, grown, 0.0), (stop, grown, 1.0)])
-        {
+        for stop in STOPS {
             for seed in 0..24 {
                 let config = StorageConfiguration {
                     clean_crash_probability: 0.0,
@@ -8638,6 +8647,26 @@ mod tests {
         }
         let all = [[false, false], [true, false], [false, true]];
         assert_eq!(seen, BTreeSet::from(all), "one part after the other");
+    }
+
+    #[test]
+    fn a_torn_batch_with_no_record_has_a_price() {
+        a_torn_batch_has_a_price(false, 0.0);
+    }
+
+    #[test]
+    fn a_torn_batch_with_no_record_has_a_price_where_a_crash_leaves_garbage() {
+        a_torn_batch_has_a_price(false, 1.0);
+    }
+
+    #[test]
+    fn a_torn_batch_with_no_record_has_a_price_in_a_file_that_grew() {
+        a_torn_batch_has_a_price(true, 0.0);
+    }
+
+    #[test]
+    fn a_torn_batch_with_no_record_has_a_price_in_a_file_that_grew_with_garbage() {
+        a_torn_batch_has_a_price(true, 1.0);
     }
 
     /// The price of a torn batch ends once the header of a new pair is
@@ -9306,6 +9335,91 @@ mod tests {
             || moonpool_buggify::record::unit(|| [("d/data", 4096..4608), ("d/hint", 4096..4608)]);
         owned(&mut sim, A, async move { next() });
         assert_eq!(units(&sim), 2, "other bytes");
+    }
+
+    /// A boot leaves the entries of a batch in a file that ends inside their
+    /// padding. The next boot reads them whole, says so, and writes the hints
+    /// again. A crash that tears these hints tears no entry: the file is as
+    /// short as it was when the code read it, and wrong bytes in the hints
+    /// cost nothing.
+    #[test]
+    fn entries_kept_in_a_short_file_stay_whole_after_a_crash() {
+        use moonpool_buggify::record::{Location, unit};
+        let mut torn = 0;
+        for seed in 0..24 {
+            let mut sim = pairs_at_the_edge();
+            crate::sim::rng::set_sim_seed(seed);
+            batch(&mut sim, Stop::EntriesDurable, false);
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let data = provider.open("d/data", options).await.expect("open");
+                data.set_len(1536).await.expect("cut the padding");
+                data.sync_all().await.expect("sync");
+                let options = OpenOptions::read_write();
+                let hint = provider.open("d/hint", options).await.expect("open");
+                hint.write_at(512, &[6; 1024]).await.expect("wrong hints");
+                hint.sync_all().await.expect("sync");
+            });
+            assert_eq!(exposed(&sim, NOW), HINTS, "nobody read the entries");
+            let config = StorageConfiguration {
+                clean_crash_probability: 0.0,
+                correlated_rollback_probability: 0.0,
+                crash_lost_probability: 0.5,
+                length_survives_crash_probability: 1.0,
+                ..StorageConfiguration::fast_local()
+            };
+            sim.set_process_storage_config(ip(A), config);
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let hint = provider.open("d/hint", options).await.expect("open");
+                unit(|| {
+                    let [(data, entries), (hint, hints)] = BATCH;
+                    [Location::kept(data, entries), Location::new(hint, hints)]
+                });
+                hint.write_at(512, &[7; 1024]).await.expect("hints");
+                std::mem::forget(hint);
+            });
+            assert_eq!(exposed(&sim, NOW), [], "seed {seed}: the code read them");
+            assert_eq!(exposed(&sim, CRASH), ENTRIES, "seed {seed}: torn hints");
+            sim.refresh_shard_copies(None);
+            assert!(sim.admit_fault(&Fault::Reboot(ip(A))).is_ok(), "no copy");
+            sim.simulate_crash_for_process(ip(A), true);
+            let left = exposed(&sim, NOW);
+            assert!(left.is_empty() || left == ENTRIES, "seed {seed}: {left:?}");
+            torn += left.len();
+            let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+            assert!(marks.damaged.is_empty(), "seed {seed}: the store opens");
+        }
+        assert!(torn > 0, "no crash tore the hints");
+    }
+
+    /// The code cuts the entries of a batch in the middle, with no sync, and
+    /// a kill leaves the cache on the disk. The cut is durable then, as after
+    /// a sync: the entries are torn.
+    #[test]
+    fn a_kill_that_keeps_a_cut_tears_the_batch() {
+        for kills in [false, true] {
+            let mut sim = pairs_at_the_edge();
+            batch(&mut sim, Stop::Hints, false);
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let data = provider.open("d/data", options).await.expect("open");
+                data.set_len(1536).await.expect("cut");
+                if !kills {
+                    data.sync_all().await.expect("sync");
+                }
+                std::mem::forget(data);
+            });
+            if kills {
+                sim.simulate_kill_keep_cache_for_process(ip(A));
+            } else {
+                sim.simulate_exit_for_process(ip(A));
+            }
+            assert_eq!(exposed(&sim, NOW), HINTS, "{kills}");
+        }
     }
 
     /// Why the code writes no more of a batch that it wrote in part.

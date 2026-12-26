@@ -48,7 +48,9 @@
 //! Each site decides in two phases:
 //!
 //! 1. **Activation**, once per site per seed: the site is active with
-//!    probability 50% (the runner calls [`buggify_init`]`(0.5)`).
+//!    probability 50%, unless
+//!    [`buggify_activation`](crate::SimulationBuilder::buggify_activation)
+//!    says otherwise.
 //! 2. **Firing**, on each call: an active site fires at its rate, 25% for
 //!    [`buggify!`](crate::buggify), the argument for
 //!    [`buggify_with_prob!`](crate::buggify_with_prob).

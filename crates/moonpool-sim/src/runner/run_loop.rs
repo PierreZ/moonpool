@@ -890,14 +890,27 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         fault_injectors
     }
 
+    /// Refuse a [`Self::buggify_activation`] that is no probability.
+    fn validate_buggify_activation(&self) -> Result<(), SimulationError> {
+        if (0.0..=1.0).contains(&self.buggify_activation) {
+            return Ok(());
+        }
+        Err(SimulationError::InvalidConfiguration(format!(
+            "SimulationBuilder::buggify_activation takes a chance from 0.0 to 1.0, not {}",
+            self.buggify_activation
+        )))
+    }
+
     /// Refuse fault injectors that could never run: injectors (custom
     /// factories, attrition regimes and outages) only run inside the chaos
     /// window, so without [`Self::chaos_duration`] they would be dropped
     /// unrun while the campaign reports success. Also refuse an outage that
     /// names no registered group or carries a malformed range, and an
     /// attrition regime that can never reboot a process
-    /// ([`Self::attrition_invalid`]).
+    /// ([`Self::attrition_invalid`]), and what
+    /// [`Self::validate_buggify_activation`] refuses.
     pub(super) fn validate_fault_injectors(&self) -> Result<(), SimulationError> {
+        self.validate_buggify_activation()?;
         // A group spawned mid-run counts once it is declared.
         let registered: Vec<&str> = self
             .process_entries
@@ -1176,7 +1189,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     }
 
     /// Reset per-iteration state: capture buffers, RNG, buggify, and chaos.
-    fn reset_per_iteration_state(seed: u64, obs_handle: &SimulationLayerHandle) {
+    fn reset_per_iteration_state(&self, seed: u64, obs_handle: &SimulationLayerHandle) {
         obs_handle.reset_for_seed();
         crate::sim::reset_sim_rng();
         // The configuration draws (process counts, network and storage
@@ -1187,8 +1200,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         // stream for this iteration.
         crate::sim::install_select_offset();
         crate::chaos::reset_always_violations();
-        // Use moderate probabilities: 50% activation rate, 25% firing rate.
-        crate::chaos::buggify_init(0.5);
+        crate::chaos::buggify_init(self.buggify_activation);
     }
 
     /// Resolve the process groups into one `ProcessConfig` for the current
@@ -1670,7 +1682,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         // The replay's assertion evaluations accumulate beside the root run's:
         // the first run's counts are part of the report and must survive.
         crate::chaos::assertions::skip_next_assertion_reset();
-        Self::reset_per_iteration_state(seed, obs_handle);
+        self.reset_per_iteration_state(seed, obs_handle);
         self.stage_replay_recipe();
         let (outcome, _start) =
             self.run_orchestrator_for_iteration(state, obs_handle, seed, iteration_count);
@@ -1734,7 +1746,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         };
         explorer.observe_root_run(root_failed);
         explorer.explore(|job| {
-            Self::reset_per_iteration_state(seed, obs_handle);
+            self.reset_per_iteration_state(seed, obs_handle);
             // Keep the shared assertion region intact across exploration runs:
             // the discovery latches ARE the cumulative novelty. Without this,
             // SimWorld::create would zero the region and every run would
@@ -1801,7 +1813,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         if self.check_determinism {
             crate::sim::begin_determinism_record();
         }
-        Self::reset_per_iteration_state(seed, obs_handle);
+        self.reset_per_iteration_state(seed, obs_handle);
 
         self.stage_replay_recipe();
     }

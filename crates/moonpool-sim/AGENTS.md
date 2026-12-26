@@ -42,7 +42,7 @@ and `SimContext`.
 - `runner/` — `SimulationBuilder`, `Process`/`Workload`/`FaultInjector`,
   topology and groups, attrition, iteration control, the report.
 - `chaos/` — assertion macros (accounting in `moonpool-assertions`), the
-  buggify wiring (`buggify_init(0.5)` per run; the macros themselves are in
+  buggify wiring (`buggify_init` per run; the macros themselves are in
   `moonpool-buggify`, `buggify_knob!` stays here), `StateHandle`.
 - `observability/` — the tracing layer that captures INFO+ constant-message
   events inside process/workload spans into the timeline, `TraceQuery`,
