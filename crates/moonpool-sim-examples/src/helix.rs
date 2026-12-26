@@ -36,8 +36,8 @@
 //!   position damaged again at its next read or open. So a count of two is
 //!   two damaged copies at once. It shares no code with the fault engine.
 //! - **A lost copy costs no record.** When a node loses its whole copy (a
-//!   wipe, an open that refuses, a record that lost both its copies), the
-//!   disks of the two others hold every record.
+//!   wipe, an open that refuses, a record that lost both its copies), its
+//!   disk shows that loss, and the disks of the two others hold every record.
 //! - **Nothing is forgotten.** What a commit acknowledged, or a read
 //!   returned, is read again or reported damaged on that node.
 //! - **It heals.** After the faults stop, every node reads every position
@@ -318,13 +318,47 @@ fn declare(provider: &SimStorageProvider, cluster: &Cluster, me: &str, whole: bo
     shard!(SHARD, keep = Keep::Majority, members = members);
 }
 
+/// The records of the shard that `disk` holds.
+fn records_on(disk: &SimStorageProvider) -> BTreeSet<u64> {
+    disk.record_copies()
+        .expect("a node reads its own disk's records")
+        .into_iter()
+        .filter(|copy| copy.shard == SHARD)
+        .map(|copy| copy.id)
+        .collect()
+}
+
+/// An open gives the copy up. A node that acknowledged records may do so only
+/// when its disk shows the copy lost.
+fn gives_up(cluster: &Cluster, me: &str, lost: bool) {
+    let held = cluster.with(|state| state.read.contains_key(me));
+    assert_always!(
+        lost || !held,
+        "helix: an open gives up only a copy that the disk shows lost",
+        { "node" => me }
+    );
+}
+
+/// A running journal says that `position` lost both copies of its identity.
+/// The key of a position is 8 bytes.
+fn judge_lost(ctx: &SimContext, position: u64) {
+    assert_always!(
+        identity_lost(ctx, (SHARD, position), 8),
+        "helix: a running journal loses the identity of a record only when both copies are damaged",
+        { "position" => position }
+    );
+}
+
 /// This node lost its whole copy: the disk of each other node still holds
 /// every record.
 fn others_hold_all(ctx: &SimContext, cluster: &Cluster) {
     let me = ctx.my_ip().to_string();
-    let damage = |disk: &SimStorageProvider| {
-        disk.record_damage()
-            .map_or_else(|_| Lost::default(), |damage| Lost::of(&damage))
+    let holds_all = |disk: &SimStorageProvider| {
+        let whole = disk
+            .record_damage()
+            .is_ok_and(|damage| Lost::of(&damage).is_empty());
+        // A disk that a wipe emptied shows no damage, and no record.
+        whole && records_on(disk) == (0..POSITIONS).collect()
     };
     let others: Vec<(String, SimStorageProvider)> = cluster.with(|state| {
         let members = state.whole.iter().filter(|node| **node != me);
@@ -333,7 +367,7 @@ fn others_hold_all(ctx: &SimContext, cluster: &Cluster) {
             .collect()
     });
     assert_always!(
-        others.len() == 2 && others.iter().all(|(_, disk)| damage(disk).is_empty()),
+        others.len() == 2 && others.iter().all(|(_, disk)| holds_all(disk)),
         "helix: when a node loses its copy, the two others hold every record",
         { "others" => format!("{:?}", others.iter().map(|(node, _)| node).collect::<Vec<_>>()) }
     );
@@ -367,10 +401,14 @@ async fn open(ctx: &SimContext, cluster: &Cluster) -> Result<Journal<SimStorageP
         }
         Ok(None) => {
             // No journal: the first boot, or a wipe took the copy.
+            gives_up(cluster, &me, records_on(&provider).is_empty());
             rebuild(ctx, cluster).await
         }
         Err(OpenError::Io(error)) => Err(error.into()),
         Err(error) if error.is_evidence() => {
+            let damage = provider.record_damage();
+            let lost = damage.is_ok_and(|damage| damage.costs_copy_of(SHARD));
+            gives_up(cluster, &me, lost);
             assert_reachable!("helix: a node refused its copy and rebuilt it");
             rebuild(ctx, cluster).await
         }
@@ -432,18 +470,17 @@ async fn rebuild(
     Ok(journal)
 }
 
-/// One turn: read every position, then put again what is damaged,
-/// missing or behind the truth.
-async fn turn(
+/// Read every position and judge what the journal answers. Gives the version
+/// of each one that reads whole, and the damaged ones.
+async fn look(
     ctx: &SimContext,
     journal: &mut Journal<SimStorageProvider>,
     cluster: &Cluster,
-) -> Result<(), Ended> {
+) -> Result<(BTreeMap<u64, u64>, BTreeSet<u64>), Ended> {
     let me = ctx.my_ip().to_string();
-    let (truth, settled) = cluster.with(|state| (state.truth.clone(), state.settled));
     let replay = journal.replay(.., u64::MAX).await?.entries;
     let mut held: BTreeMap<u64, u64> = BTreeMap::new();
-    let (mut damaged, mut lost) = (Vec::new(), None);
+    let (mut damaged, mut lost) = (BTreeMap::new(), BTreeSet::new());
     let mut unread = BTreeSet::new();
     for (position, read) in replay {
         match read {
@@ -457,31 +494,49 @@ async fn turn(
                 );
                 held.insert(position, version);
             }
-            Err(ReadError::Damaged { .. }) => damaged.push(position),
+            Err(ReadError::Damaged { id, .. }) => {
+                let version = u64::from_le_bytes(id[8..16].try_into().expect("8 bytes"));
+                damaged.insert(position, version);
+            }
             Err(ReadError::Io { .. }) => {
                 unread.insert(position);
             }
             Err(ReadError::Empty { .. }) => {}
             Err(ReadError::DoubleFault { key }) => {
-                lost.get_or_insert(key);
+                judge_lost(ctx, key);
+                lost.insert(key);
             }
         }
-    }
-    if let Some(position) = lost {
-        return Err(Ended::Lost(position));
     }
     // What a commit acknowledged, or a read returned, is there: whole or
     // reported damaged, never gone and never older.
     let known = cluster.with(|state| state.read.get(&me).cloned().unwrap_or_default());
     for (position, version) in known {
+        let shown = held.get(&position).or_else(|| damaged.get(&position));
         assert_always!(
-            held.get(&position).is_some_and(|held| *held >= version)
-                || damaged.contains(&position)
+            shown.is_some_and(|shown| *shown >= version)
+                || lost.contains(&position)
                 || unread.contains(&position),
             "helix: an acknowledged version is read or reported damaged, never forgotten",
-            { "position" => position, "acknowledged" => version, "read" => format!("{:?}", held.get(&position)) }
+            { "position" => position, "acknowledged" => version, "read" => format!("{shown:?}") }
         );
     }
+    if let Some(position) = lost.first() {
+        return Err(Ended::Lost(*position));
+    }
+    Ok((held, damaged.into_keys().collect()))
+}
+
+/// One turn: read every position, then put again what is damaged,
+/// missing or behind the truth.
+async fn turn(
+    ctx: &SimContext,
+    journal: &mut Journal<SimStorageProvider>,
+    cluster: &Cluster,
+) -> Result<(), Ended> {
+    let me = ctx.my_ip().to_string();
+    let (truth, settled) = cluster.with(|state| (state.truth.clone(), state.settled));
+    let (held, damaged) = look(ctx, journal, cluster).await?;
     if !damaged.is_empty() {
         assert_reachable!("helix: a node found a damaged position");
     }
@@ -565,15 +620,7 @@ impl Process for HelixNode {
                     match turn(ctx, &mut journal, &cluster).await {
                         Ok(()) => {}
                         Err(Ended::Lost(position)) => {
-                            // The key of a position is 8 bytes.
-                            assert_always!(
-                                identity_lost(ctx, (SHARD, position), 8),
-                                "helix: a running journal loses the identity of a record only when both copies are damaged",
-                                { "position" => position }
-                            );
-                            assert_reachable!(
-                                "helix: a running node lost a record and rebuilt its copy"
-                            );
+                            judge_lost(ctx, position);
                             let damage = ctx.storage().record_damage();
                             assert_always!(
                                 damage.is_ok_and(|damage| damage.costs_copy_of(SHARD)),
