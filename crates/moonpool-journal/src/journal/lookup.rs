@@ -1,0 +1,299 @@
+//! Where a key lies: from memory, or from the hint file.
+//!
+//! The keydir names the stretch of a key in an extent, and no more. The
+//! journal then [expands](crate::stretch::expand) that stretch. It keeps the
+//! last few, because the next key asked for is mostly in the same one.
+
+use std::collections::BTreeSet;
+use std::ops::{Bound, RangeBounds, RangeInclusive};
+
+use moonpool_core::LocalStorageProvider;
+
+use super::Journal;
+use super::keydir::{Entries, Located, Sizes, Spot, entries_of, joined, key_of};
+use crate::batch::{Batch, Write, holds_nothing};
+use crate::extents::{Extents, StretchId};
+use crate::format::{BLOCK_U64, Ident};
+use crate::io::blocks_held;
+use crate::key::Key;
+use crate::recover::{Files, Place};
+use crate::stretch::{Expanded, Piece, expand};
+use crate::{CommitError, Durable, OpenError, ReadError};
+
+/// How many expanded stretches the journal keeps. With stretches of 32 KiB
+/// and small entries, one takes some tens of KiB.
+const KEPT: usize = 8;
+
+/// What a batch takes out of the extents, read before the batch is written.
+pub(super) struct Cuts<K> {
+    /// What its writes take, without its floor.
+    pub ranges: Vec<RangeInclusive<K>>,
+    /// The bytes of each key in an extent that the batch or its floor cuts.
+    /// A key whose hint record and entry are both lost has none.
+    sizes: Sizes<K>,
+}
+
+impl<K: Key> Cuts<K> {
+    pub(super) fn sizes(&self) -> impl Fn(&K) -> Option<u64> {
+        |key| self.sizes.get(key).copied()
+    }
+}
+
+/// Some keys, with the place of each: `None` for one that lost its hint record
+/// and its entry.
+type Places<K> = Vec<(K, Option<Located>)>;
+
+impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
+    /// The stretch of the write `ident` of pair `file`.
+    pub(super) fn stretch_of(&self, file: u64, ident: &Ident) -> StretchId {
+        let pair = self.pairs.get(&file);
+        (file, pair.map_or(0, |pair| pair.stretches.of(ident)))
+    }
+
+    /// Where the write after the last one of pair `number` would be: the next
+    /// pair's header fences it, and the next batch goes there in the active
+    /// one.
+    pub(super) fn end_of(&self, number: u64) -> Place {
+        let next = self.pairs.range(number + 1..).next();
+        let (last_batch, hint_at, offset) = next.map_or(
+            (self.last_batch, self.hint_end, self.data_end),
+            |(_, next)| {
+                let header = &next.header;
+                debug_assert_eq!(header.prev, number, "pairs chain one to the next");
+                (
+                    header.prev_last_batch,
+                    header.prev_hint_end,
+                    header.prev_data_end,
+                )
+            },
+        );
+        Place {
+            batch: last_batch + 1,
+            index: 0,
+            count: None,
+            hint_at,
+            offset,
+            key_at: 0,
+        }
+    }
+
+    /// The writes of `piece` of pair `number`, whose data file holds `data_len`
+    /// bytes.
+    pub(super) async fn expand_piece(
+        &self,
+        number: u64,
+        piece: &Piece,
+        data_len: u64,
+    ) -> std::io::Result<Expanded> {
+        let pair = &self.pairs[&number];
+        let files = Files {
+            data: &pair.data,
+            data_len,
+            hint: &pair.hint,
+        };
+        expand(files, piece, self.tag).await
+    }
+
+    /// Keep the entries of `stretch`, and let the oldest ones go.
+    pub(super) fn keep(&mut self, stretch: StretchId, entries: Entries<K>) {
+        self.expanded.retain(|(known, _)| *known != stretch);
+        self.expanded.truncate(KEPT - 1);
+        self.expanded.push_front((stretch, entries));
+    }
+
+    /// Read the entries of the closed stretch `stretch` and
+    /// [keep](Self::keep) them.
+    async fn read_stretch(&mut self, stretch: StretchId) -> std::io::Result<&Entries<K>> {
+        let (number, at) = stretch;
+        let pair = &self.pairs[&number];
+        let piece = pair.stretches.piece(at, 1, self.end_of(number));
+        let piece = piece.expect("the keydir names stretches that are there");
+        let data_len = blocks_held(&pair.data).await? * BLOCK_U64;
+        let Expanded { writes, .. } = self.expand_piece(number, &piece, data_len).await?;
+        let puts = writes.iter();
+        let entries = entries_of(
+            number,
+            puts.filter_map(|named| Some((key_of(named)?, named))),
+        );
+        self.keep(stretch, entries);
+        Ok(&self.expanded[0].1)
+    }
+
+    /// The entries of the closed stretch `stretch`, with one for each of
+    /// `wanted` that did not lose both its hint record and its entry.
+    async fn entries(
+        &mut self,
+        stretch: StretchId,
+        wanted: impl Iterator<Item = K>,
+    ) -> std::io::Result<&Entries<K>> {
+        let known = self
+            .expanded
+            .iter()
+            .position(|(known, _)| *known == stretch);
+        if let Some(at) = known {
+            let kept = self.expanded.remove(at).expect("found just now");
+            self.expanded.push_front(kept);
+            let mut wanted = wanted;
+            // A key that was not there before gets one more try: bytes can
+            // read wrong once and then right.
+            if wanted.all(|key| self.expanded[0].1.contains_key(&key)) {
+                return Ok(&self.expanded[0].1);
+            }
+        }
+        self.read_stretch(stretch).await
+    }
+
+    /// Where the entry under `key` lies: `None` when nothing is live there.
+    ///
+    /// # Errors
+    /// [`ReadError::DoubleFault`] when its hint record and its entry are both
+    /// lost; [`ReadError::Io`] when the provider fails.
+    pub(super) async fn locate(&mut self, key: &K) -> Result<Option<Located>, ReadError<K>> {
+        let Some(spot) = self.keydir.spot(key) else {
+            return Ok(None);
+        };
+        let at = self.locate_spot(key, spot).await?;
+        let lost = || ReadError::DoubleFault { key: key.clone() };
+        at.ok_or_else(lost).map(Some)
+    }
+
+    /// Where the entry under `key` lies, that the keydir found at `spot`:
+    /// `None` when its hint record and its entry are both lost.
+    async fn locate_spot(&mut self, key: &K, spot: Spot) -> std::io::Result<Option<Located>> {
+        match spot {
+            Spot::Exact(at) => Ok(Some(at)),
+            Spot::In(stretch) => {
+                let entries = self.entries(stretch, std::iter::once(key.clone())).await?;
+                Ok(entries.get(key).copied())
+            }
+        }
+    }
+
+    /// The live keys of `range`, in order, until their entries take `limit`
+    /// bytes, but at least the first one: where each lies, and the first key
+    /// left out. A lost entry takes no bytes.
+    pub(super) async fn locate_until(
+        &mut self,
+        range: &impl RangeBounds<K>,
+        limit: u64,
+    ) -> std::io::Result<(Places<K>, Option<K>)> {
+        let mut located = Vec::new();
+        if holds_nothing(&(range.start_bound(), range.end_bound())) {
+            return Ok((located, None));
+        }
+        let mut from = range.start_bound().cloned();
+        let end = range.end_bound().cloned();
+        let mut bytes = 0_u64;
+        while let Some((key, spot)) = self.keydir.next_from(from.as_ref())
+            && (Bound::Unbounded, end.as_ref()).contains(&key)
+        {
+            let at = self.locate_spot(&key, spot).await?;
+            bytes = bytes.saturating_add(at.map_or(0, |at| at.ident.footprint()));
+            if bytes > limit && !located.is_empty() {
+                return Ok((located, Some(key)));
+            }
+            from = Bound::Excluded(key.clone());
+            located.push((key, at));
+        }
+        Ok((located, None))
+    }
+
+    /// The bytes of each key in an extent that `ranges` cut, and the keys
+    /// there that lost their hint record and their entry.
+    async fn sizes(&mut self, ranges: &[RangeInclusive<K>]) -> std::io::Result<(Sizes<K>, Vec<K>)> {
+        let (mut sizes, mut lost) = (Sizes::new(), Vec::new());
+        for (first, extent) in self.keydir.cut_by(ranges) {
+            let keys = || Extents::keys_of(&first, &extent);
+            let entries = self.entries(extent.stretch, keys()).await?;
+            for key in keys() {
+                match entries.get(&key) {
+                    Some(at) => drop(sizes.insert(key, at.bytes())),
+                    None => lost.push(key),
+                }
+            }
+        }
+        Ok((sizes, lost))
+    }
+
+    /// What `batch` and `floor` take out of the extents. This is the one part
+    /// of a commit that reads, and it comes before every write: an error here
+    /// leaves the journal as it was.
+    ///
+    /// # Errors
+    /// [`CommitError::DoubleFault`] for a lost key that stays live beside one
+    /// that the batch takes: a lost key that the batch writes again or clears
+    /// is healed by it.
+    pub(super) async fn cuts(
+        &mut self,
+        batch: &Batch<K>,
+        floor: &K,
+    ) -> Result<Cuts<K>, CommitError<K>> {
+        if !self.keydir.is_sparse() {
+            return Ok(Cuts {
+                ranges: Vec::new(),
+                sizes: Sizes::new(),
+            });
+        }
+        let taken = batch.writes.iter().filter_map(|write| match write {
+            Write::Put { key, .. } => Some(key.clone()..=key.clone()),
+            Write::Clear { start, end, .. } => self.keydir.span((start.as_ref(), end.as_ref())),
+        });
+        let ranges = joined(taken.collect());
+        let mut all = ranges.clone();
+        all.extend(self.keydir.span((Bound::Unbounded, Bound::Excluded(floor))));
+        let all = joined(all);
+        let (sizes, lost) = self.sizes(&all).await.map_err(|error| CommitError::Io {
+            error,
+            durable: Durable::No,
+        })?;
+        let stays = |key: &K| !all.iter().any(|range| range.contains(key));
+        match lost.into_iter().find(stays) {
+            Some(key) => Err(CommitError::DoubleFault { key }),
+            None => Ok(Cuts { ranges, sizes }),
+        }
+    }
+
+    /// Mark the entry under `key`, found at `at`, as damaged. `None` when the
+    /// keydir points at another write, else whether the damage is new.
+    pub(super) async fn note_damaged(
+        &mut self,
+        key: &K,
+        at: &Located,
+    ) -> std::io::Result<Option<bool>> {
+        let stretch = self.stretch_of(at.file, &at.ident);
+        // A lost key beside it makes the bytes of the two parts a guess. Their
+        // sum stays right, and a commit that needs them says what is lost.
+        let (mut sizes, _) = self.sizes(&[key.clone()..=key.clone()]).await?;
+        sizes.insert(key.clone(), at.bytes());
+        let size_of = |key: &K| sizes.get(key).copied();
+        Ok(self.keydir.mark_damaged(key, (at, stretch), size_of))
+    }
+
+    /// Give each extent of `stretches` its bytes: the scan of an open cut them
+    /// and knew only the sum.
+    ///
+    /// # Errors
+    /// [`OpenError::DoubleFault`] when an entry that the scan just read is
+    /// lost: it names the first write of its stretch.
+    pub(super) async fn weigh(&mut self, stretches: &BTreeSet<StretchId>) -> Result<(), OpenError> {
+        for (first, extent) in self.keydir.extents_of(stretches) {
+            let keys = || Extents::keys_of(&first, &extent);
+            let entries = self.entries(extent.stretch, keys()).await?;
+            let mut bytes = 0;
+            for key in keys() {
+                let Some(at) = entries.get(&key) else {
+                    let start = self.pairs[&extent.stretch.0]
+                        .stretches
+                        .start(extent.stretch.1);
+                    return Err(OpenError::DoubleFault {
+                        batch: start.batch,
+                        index: start.index,
+                    });
+                };
+                bytes += at.bytes();
+            }
+            self.keydir.set_bytes(&first, bytes);
+        }
+        Ok(())
+    }
+}

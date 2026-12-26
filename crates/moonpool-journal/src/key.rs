@@ -56,6 +56,17 @@ pub trait Key: sealed::Sealed + Clone + Ord + Debug + Send + Sync + 'static {
     /// [`after`](Self::after). `None` when it comes before `first`.
     fn since(&self, first: &Self) -> Option<u64>;
 
+    /// The key just before this one, when [`after`](Self::after) has one that
+    /// leads here.
+    fn before(&self) -> Option<Self>;
+
+    /// Whether the keys of this type follow each other, so that a run of
+    /// them needs no list.
+    #[must_use]
+    fn follows() -> bool {
+        Self::min_key().after(1).is_some()
+    }
+
     /// The key's bytes on disk.
     fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.byte_len());
@@ -92,6 +103,10 @@ impl Key for u64 {
     fn since(&self, first: &Self) -> Option<u64> {
         self.checked_sub(*first)
     }
+
+    fn before(&self) -> Option<Self> {
+        self.checked_sub(1)
+    }
 }
 
 impl Key for Vec<u8> {
@@ -123,6 +138,10 @@ impl Key for Vec<u8> {
     }
 
     fn since(&self, _: &Self) -> Option<u64> {
+        None
+    }
+
+    fn before(&self) -> Option<Self> {
         None
     }
 }

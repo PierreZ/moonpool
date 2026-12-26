@@ -23,10 +23,11 @@ use moonpool_core::{BlockFile, LocalStorageFile, LocalStorageProvider};
 
 use std::collections::BTreeSet;
 
+use super::keydir::Located;
 use super::{Journal, Rewritten};
 use crate::format::{
-    BLOCK, BLOCK_U64, FileHeader, Id, Kind, Meta, RECORDS_PER_BLOCK, align_up, key_area_len,
-    slot_blocks, usize_of,
+    BLOCK, BLOCK_U64, FileHeader, Id, Meta, RECORDS_PER_BLOCK, align_up, key_area_len, slot_blocks,
+    usize_of,
 };
 use crate::io::{
     block_buf, blocks_held, is_full, read_bytes, read_decoded, read_from_device,
@@ -381,7 +382,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         .await?;
         self.check_data_padding(number, (&writes, &entries), out);
 
-        self.mark_corrupt(number, &writes, &entries.intact, out);
+        self.mark_corrupt(number, &writes, &entries.intact, out)
+            .await?;
         Ok(Cursor {
             pair: number,
             batch: batch + 1,
@@ -444,33 +446,28 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// Mark each damaged entry the keydir still points at, in pair
     /// `number`: it is live, so it is corrupt. A damaged entry it does not
     /// point at is stale: the pair waits for a merge.
-    fn mark_corrupt(
+    async fn mark_corrupt(
         &mut self,
         number: u64,
         writes: &[Resolved],
         entry_intact: &[bool],
         out: &mut Scrub<K>,
-    ) {
+    ) -> std::io::Result<()> {
         for (write, intact) in writes.iter().zip(entry_intact) {
             if *intact {
                 continue;
             }
-            let live = (write.ident.kind == Kind::Put)
-                .then(|| K::from_bytes(&write.key))
-                .flatten()
-                .and_then(|key| {
-                    let new = self.keydir.mark_damaged(&key, number, write.offset)?;
-                    Some((key, new))
-                });
-            match live {
-                Some((key, new)) => {
-                    if new {
-                        out.damaged.push((key, write.ident.id));
-                    }
-                }
-                None => self.note_stale(number, out),
+            let key = K::from_bytes(&write.key).filter(|_| self.is_live(number, write));
+            let Some(key) = key else {
+                self.note_stale(number, out);
+                continue;
+            };
+            let at = Located::from((number, write));
+            if self.note_damaged(&key, &at).await? == Some(true) {
+                out.damaged.push((key, write.ident.id));
             }
         }
+        Ok(())
     }
 
     /// Rewrite each block of a batch's hint region (`region` bytes from

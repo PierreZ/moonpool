@@ -34,39 +34,51 @@ const ENTRY_ALIGN: u64 = 8;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Stretches {
     starts: Vec<Place>,
+    /// Where the next long key of the last batch goes.
+    key_at: u64,
 }
 
 impl Stretches {
-    /// Note the next batch of the pair, `writes` in order: what each is, and
-    /// where its hint record and its entry are. A new stretch starts at a
-    /// hint block once the last one holds `size` bytes of the data file.
-    pub(crate) fn note(&mut self, writes: impl Iterator<Item = (Ident, u64, u64)>, size: u64) {
-        let mut key_at = 0;
-        for (ident, hint_at, offset) in writes {
-            let mut place = Place {
-                batch: ident.batch,
-                index: ident.index,
-                count: Some(ident.count),
-                hint_at,
-                offset,
-                key_at,
-            };
-            if ident.index == 0 {
-                key_at = place.slots_end(ident.count);
-            }
-            place.key_at = key_at;
-            let starts = u64::from(ident.index).is_multiple_of(RECORDS_PER_BLOCK)
-                && self
-                    .starts
-                    .last()
-                    .is_none_or(|last| offset - last.offset >= size);
-            if starts {
-                self.starts.push(place);
-            }
-            if ident.long_key() {
-                key_at += u64::from(ident.key_len);
-            }
+    /// Note the next write of the pair: what it is, and where its hint record
+    /// and its entry are. A new stretch starts at a hint block once the last
+    /// one holds `size` bytes of the data file. Returns the number of the
+    /// stretch that holds the write.
+    pub(crate) fn note(
+        &mut self,
+        ident: &Ident,
+        (hint_at, offset): (u64, u64),
+        size: u64,
+    ) -> usize {
+        let mut place = Place {
+            batch: ident.batch,
+            index: ident.index,
+            count: Some(ident.count),
+            hint_at,
+            offset,
+            key_at: self.key_at,
+        };
+        if ident.index == 0 {
+            place.key_at = place.slots_end(ident.count);
         }
+        self.key_at = place.key_at;
+        if ident.long_key() {
+            self.key_at += u64::from(ident.key_len);
+        }
+        let full = |last: &Place| offset - last.offset >= size;
+        if u64::from(ident.index).is_multiple_of(RECORDS_PER_BLOCK)
+            && self.starts.last().is_none_or(full)
+        {
+            self.starts.push(place);
+        }
+        self.starts.len() - 1
+    }
+
+    /// The number of the stretch that holds the write `ident`.
+    pub(crate) fn of(&self, ident: &Ident) -> usize {
+        let at = (ident.batch, ident.index);
+        self.starts
+            .partition_point(|start| (start.batch, start.index) <= at)
+            .saturating_sub(1)
     }
 
     /// The number of the stretch that holds the hint record at `hint_at`,
@@ -75,6 +87,16 @@ impl Stretches {
         self.starts
             .partition_point(|start| start.hint_at <= hint_at)
             .saturating_sub(1)
+    }
+
+    /// Where stretch number `at` starts.
+    pub(crate) fn start(&self, at: usize) -> Place {
+        self.starts[at]
+    }
+
+    /// How many stretches there are.
+    pub(crate) fn len(&self) -> usize {
+        self.starts.len()
     }
 
     /// Whole stretches from number `from` on: at least one, and as many as
@@ -159,6 +181,11 @@ fn hint_ranges(stretches: impl IntoIterator<Item = (Place, Place)>) -> Vec<Range
 #[derive(Debug)]
 pub(crate) struct Named {
     pub want: Want,
+    /// Where its hint record is, when that follows from what was read: not
+    /// for a write after a lost one that only its entry names.
+    pub hint_at: Option<u64>,
+    /// Whether its entry was read, and all of it is intact.
+    pub whole: bool,
     pub key: Vec<u8>,
 }
 
@@ -205,6 +232,8 @@ pub(crate) async fn expand<F: LocalStorageFile>(
                 place = after(&place, &write.ident);
                 out.writes.push(Named {
                     want: write.want(),
+                    hint_at: Some(write.hint_at),
+                    whole: false,
                     key: write.key,
                 });
             } else if reads.len() == 1 {
@@ -297,9 +326,12 @@ async fn salvage<F: LocalStorageFile>(
                 continue;
             }
             if let Some(key) = hint.inline_key() {
-                writes.insert((hint.offset, hint.entry_crc), named(&hint, key.to_vec()));
+                writes.insert(
+                    (hint.offset, hint.entry_crc),
+                    named((&hint, at), key.to_vec()),
+                );
             } else {
-                long.insert((hint.offset, hint.entry_crc), hint);
+                long.insert((hint.offset, hint.entry_crc), (hint, at));
             }
         }
     }
@@ -311,15 +343,23 @@ async fn salvage<F: LocalStorageFile>(
             if !between(&header.ident) || writes.contains_key(&(offset, header.crc)) {
                 continue;
             }
-            if let EntryRead::Intact(header, key) | EntryRead::HeaderOnly(header, key) =
-                read_entry(files.data, files.data_len, offset, tag).await?
-            {
+            let read = read_entry(files.data, files.data_len, offset, tag).await?;
+            let whole = matches!(read, EntryRead::Intact(..));
+            if let EntryRead::Intact(header, key) | EntryRead::HeaderOnly(header, key) = read {
                 let want = Want {
                     offset,
                     ident: header.ident,
                     entry_crc: header.crc,
                 };
-                writes.insert((offset, header.crc), Named { want, key });
+                writes.insert(
+                    (offset, header.crc),
+                    Named {
+                        want,
+                        hint_at: None,
+                        whole,
+                        key,
+                    },
+                );
             }
         }
     }
@@ -334,14 +374,22 @@ async fn salvage<F: LocalStorageFile>(
     Ok(writes)
 }
 
-/// The write that `hint` names, under `key`.
-fn named(hint: &Hint, key: Vec<u8>) -> Named {
+/// The write that `hint` names, under `key`; the record is at `at`. A record in
+/// another place of its block than its index says is in a wrong place.
+fn named((hint, at): (&Hint, u64), key: Vec<u8>) -> Named {
+    let index = u64::from(hint.ident.index);
+    let in_place = (at / RECORD_U64) % RECORDS_PER_BLOCK == index % RECORDS_PER_BLOCK;
     let want = Want {
         offset: hint.offset,
         ident: hint.ident,
         entry_crc: hint.entry_crc,
     };
-    Named { want, key }
+    Named {
+        want,
+        hint_at: in_place.then_some(at),
+        whole: false,
+        key,
+    }
 }
 
 /// The writes that `long` names, under each key in `ranges` of the bytes read
@@ -351,9 +399,9 @@ fn named(hint: &Hint, key: Vec<u8>) -> Named {
 ///
 /// The keys of one length are looked for together, so many writes cost one
 /// pass over the bytes for each length, not one for each key.
-fn find_keys(reads: &[Vec<Hints>], ranges: &[Range<u64>], long: &[Hint]) -> Vec<Named> {
+fn find_keys(reads: &[Vec<Hints>], ranges: &[Range<u64>], long: &[(Hint, u64)]) -> Vec<Named> {
     let mut by_len: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
-    for (index, hint) in long.iter().enumerate() {
+    for (index, (hint, _)) in long.iter().enumerate() {
         by_len.entry(hint.ident.key_len).or_default().push(index);
     }
     let low = |sum: u32| usize::from(sum.to_le_bytes()[0]);
@@ -363,7 +411,7 @@ fn find_keys(reads: &[Vec<Hints>], ranges: &[Range<u64>], long: &[Hint]) -> Vec<
         // By the low byte of their CRC, so a place meets few of them.
         let mut by_low = vec![Vec::new(); 256];
         for index in indexes {
-            by_low[low(long[index].ident.key_crc)].push(index);
+            by_low[low(long[index].0.ident.key_crc)].push(index);
         }
         let windows = reads.iter().flatten();
         let parts = windows.flat_map(|window| ranges.iter().map(move |range| (window, range)));
@@ -376,7 +424,7 @@ fn find_keys(reads: &[Vec<Hints>], ranges: &[Range<u64>], long: &[Hint]) -> Vec<
             for (at, sum) in Crcs::new(window.span(start..end), usize_of(len)) {
                 let at = start + u64_of(at);
                 for index in &by_low[low(sum)] {
-                    if long[*index].ident.key_crc == sum {
+                    if long[*index].0.ident.key_crc == sum {
                         keys[*index].extend(window.bytes_at(at..at + len));
                     }
                 }
@@ -384,7 +432,7 @@ fn find_keys(reads: &[Vec<Hints>], ranges: &[Range<u64>], long: &[Hint]) -> Vec<
         }
     }
     let each = long.iter().zip(keys);
-    each.flat_map(|(hint, keys)| keys.into_iter().map(|key| named(hint, key.to_vec())))
+    each.flat_map(|((hint, at), keys)| keys.into_iter().map(|key| named((hint, *at), key.to_vec())))
         .collect()
 }
 
