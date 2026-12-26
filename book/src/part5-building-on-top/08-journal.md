@@ -363,9 +363,9 @@ read wrong once and then right. When the hint record and the entry of a write
 are both damaged, nothing says how long the write was, so nothing says where
 the next ones are. The merge then takes the rest of the stretch in another
 way. A valid hint record says where its entry is, and that is true also when a
-disk wrote the record to a wrong place. Where the records leave a hole, the
-merge searches the data file for entry headers. So it finds each write that
-still has one copy.
+disk wrote the record to a wrong place. The merge also searches the data file
+for entry headers, and the key areas for the long keys that the records name by
+their checksum. So it finds each write that still has one copy.
 
 A write that lost both copies stops nothing when no key points at it. When a
 key does, the merge has met fewer keys of the pair than the keydir counts, and

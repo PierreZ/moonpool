@@ -110,47 +110,48 @@ impl Piece {
         let ends = self.starts.iter().skip(1).chain([&self.end]);
         self.starts.iter().copied().zip(ends.copied())
     }
+}
 
-    /// The bytes of the hint file that name the writes: their hint records
-    /// and their long keys. The key area of a batch comes after all its
-    /// records, so a stretch that starts or ends inside a batch has its keys
-    /// in another place.
-    fn hint_ranges(&self) -> Vec<Range<u64>> {
-        let mut ranges: Vec<Range<u64>> = Vec::new();
-        let mut add = |range: Range<u64>| {
-            if range.is_empty() {
-                return;
-            }
-            match ranges.iter_mut().find(|last| last.end == range.start) {
-                Some(last) => last.end = range.end,
-                None => ranges.push(range),
-            }
+/// The bytes of the hint file that name the writes of `stretches` (each from
+/// its start to its end): their hint records
+/// and their long keys. The key area of a batch comes after all its
+/// records, so a stretch that starts or ends inside a batch has its keys
+/// in another place.
+fn hint_ranges(stretches: impl IntoIterator<Item = (Place, Place)>) -> Vec<Range<u64>> {
+    let mut ranges: Vec<Range<u64>> = Vec::new();
+    let mut add = |range: Range<u64>| {
+        if range.is_empty() {
+            return;
+        }
+        match ranges.iter_mut().find(|last| last.end == range.start) {
+            Some(last) => last.end = range.end,
+            None => ranges.push(range),
+        }
+    };
+    for (start, end) in stretches {
+        let inside = |place: Place| {
+            let count = place.count.filter(|_| place.index > 0);
+            count.map(|count| (place.slots_end(count), place.key_at))
         };
-        for (start, end) in self.stretches() {
-            let inside = |place: Place| {
-                let count = place.count.filter(|_| place.index > 0);
-                count.map(|count| (place.slots_end(count), place.key_at))
-            };
-            match (inside(start), inside(end)) {
-                (_, Some((slots_end, end_key))) if start.batch == end.batch => {
+        match (inside(start), inside(end)) {
+            (_, Some((slots_end, end_key))) if start.batch == end.batch => {
+                add(start.hint_at..end.hint_at);
+                add(inside(start).map_or(slots_end, |(_, key_at)| key_at)..end_key);
+            }
+            (from, to) => {
+                if let Some((slots_end, key_at)) = from {
+                    add(start.hint_at..slots_end);
+                    add(key_at..end.hint_at);
+                } else {
                     add(start.hint_at..end.hint_at);
-                    add(inside(start).map_or(slots_end, |(_, key_at)| key_at)..end_key);
                 }
-                (from, to) => {
-                    if let Some((slots_end, key_at)) = from {
-                        add(start.hint_at..slots_end);
-                        add(key_at..end.hint_at);
-                    } else {
-                        add(start.hint_at..end.hint_at);
-                    }
-                    if let Some((slots_end, end_key)) = to {
-                        add(slots_end..end_key);
-                    }
+                if let Some((slots_end, end_key)) = to {
+                    add(slots_end..end_key);
                 }
             }
         }
-        ranges
     }
+    ranges
 }
 
 /// A write that the files of a pair name: what its entry is, where, and its
@@ -183,7 +184,7 @@ pub(crate) async fn expand<F: LocalStorageFile>(
     piece: &Piece,
     tag: u32,
 ) -> std::io::Result<Expanded> {
-    let ranges = piece.hint_ranges();
+    let ranges = hint_ranges(piece.stretches());
     let bytes: u64 = ranges.iter().map(|range| range.end - range.start).sum();
     let mut reads = vec![read_windows(files, &ranges, tag).await?];
     let mut out = Expanded {
@@ -323,7 +324,11 @@ async fn salvage<F: LocalStorageFile>(
         }
     }
     long.retain(|at, _| !writes.contains_key(at));
-    let found = find_keys(reads, &long.into_values().collect::<Vec<_>>());
+    let found = find_keys(
+        reads,
+        &hint_ranges([(lost, end)]),
+        &long.into_values().collect::<Vec<_>>(),
+    );
     let mut writes: Vec<Named> = writes.into_values().chain(found).collect();
     writes.sort_by_key(|write| write.want.offset);
     Ok(writes)
@@ -339,14 +344,14 @@ fn named(hint: &Hint, key: Vec<u8>) -> Named {
     Named { want, key }
 }
 
-/// The writes that `long` names, under each key in the bytes read that has
-/// their CRC. Where a key lies does not follow from the record alone, and other
+/// The writes that `long` names, under each key in `ranges` of the bytes read
+/// that has their CRC. Where a key lies does not follow from the record alone, and other
 /// bytes can have the same CRC, so one write can come under several keys: the
 /// caller knows the key of the one it wants.
 ///
 /// The keys of one length are looked for together, so many writes cost one
 /// pass over the bytes for each length, not one for each key.
-fn find_keys(reads: &[Vec<Hints>], long: &[Hint]) -> Vec<Named> {
+fn find_keys(reads: &[Vec<Hints>], ranges: &[Range<u64>], long: &[Hint]) -> Vec<Named> {
     let mut by_len: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
     for (index, hint) in long.iter().enumerate() {
         by_len.entry(hint.ident.key_len).or_default().push(index);
@@ -360,9 +365,12 @@ fn find_keys(reads: &[Vec<Hints>], long: &[Hint]) -> Vec<Named> {
         for index in indexes {
             by_low[low(long[index].ident.key_crc)].push(index);
         }
-        for window in reads.iter().flatten() {
-            let (start, end) = (window.start(), window.end());
-            if end - start < len {
+        let windows = reads.iter().flatten();
+        let parts = windows.flat_map(|window| ranges.iter().map(move |range| (window, range)));
+        for (window, range) in parts {
+            let start = range.start.max(window.start());
+            let end = range.end.min(window.end());
+            if end.saturating_sub(start) < len {
                 continue;
             }
             for (at, sum) in Crcs::new(window.span(start..end), usize_of(len)) {

@@ -391,6 +391,13 @@ fn judge(
     (lost, damaged)
 }
 
+/// Whether a file holds `wanted` anywhere: a merge can know a lost write by a
+/// copy of its hint record in a wrong place, or by its key in another write.
+fn held(files: &Files, wanted: &[u8]) -> bool {
+    let holds = |bytes: &Vec<u8>| bytes.windows(wanted.len()).any(|part| part == wanted);
+    files.values().any(holds)
+}
+
 /// How many live writes the merges refused and reported.
 #[derive(Default)]
 struct Met {
@@ -444,6 +451,7 @@ async fn one_case(seed: u64, met: &mut Met) {
         })
         .await;
         journal = back;
+        let refused = merge.is_err();
         let again = match merge {
             Ok(merge) => {
                 done = merge.done;
@@ -461,7 +469,13 @@ async fn one_case(seed: u64, met: &mut Met) {
         };
         for key in again {
             assert!(damaged.remove(&key), "seed {seed}: {key:?} is whole");
-            lost.remove(&key);
+            if lost.remove(&key) && !refused {
+                let record = &live_at[&key].record;
+                let bytes = usize_of(record.bytes.start)..usize_of(record.bytes.end);
+                let known = held(&now, &files[&record.path][bytes])
+                    && (key.len() <= INLINE_KEY || held(&now, &key));
+                assert!(known, "seed {seed}: {key:?} is reported, not refused");
+            }
             met.reported += 1;
             version += 1;
             let bytes = payload(&key, version, 3);

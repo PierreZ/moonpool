@@ -19,7 +19,10 @@
 //! hint record and entry are both damaged stops nothing when no key points
 //! at it. When a pair ends and a live key was not met, both copies of what
 //! that key was are gone, and the merge answers
-//! [`CommitError::DoubleFault`], as the next open would. A live entry that
+//! [`CommitError::DoubleFault`], as the next open would. The key of a live
+//! write can also lie in the key area for another write of it. When the merge
+//! finds that one after a lost write, it knows all but the payload, and reports
+//! the entry as damaged ([`Merge::damaged`]). A live entry that
 //! is known damaged ([`Journal::damaged`]) needs no hint record: the keydir
 //! knows what it was, and each call reports it until the caller writes it
 //! again or clears it. Bitcask's fold skips a file whose fold fails

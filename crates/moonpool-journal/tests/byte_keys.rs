@@ -630,9 +630,6 @@ async fn open_with(sim: &mut SimWorld, config: JournalConfig) -> J {
     .0
 }
 
-/// Two dead writes lost a copy of their key and their entry, and both keys lie
-/// in a later batch again. The merge does not take that copy for the one of
-/// the first batch, so it still knows where the live key after them is.
 /// A clear holds two keys, so a lost one can take the room of two longest
 /// keys before the next key.
 #[test]
@@ -714,8 +711,11 @@ fn a_merge_tells_two_keys_with_one_crc_apart() {
     });
 }
 
+/// Two dead writes lost a copy of their key and their entry, and both keys lie
+/// in a later batch again. That copy does not change what the merge knows of
+/// the live key after them.
 #[test]
-fn a_merge_does_not_look_for_a_key_in_a_later_batch() {
+fn a_merge_finds_a_live_key_when_a_later_batch_repeats_the_lost_ones() {
     runtime().block_on(async {
         let mut sim = sim(7);
         let mut config = config();
