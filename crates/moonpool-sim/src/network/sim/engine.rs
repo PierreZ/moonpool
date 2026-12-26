@@ -34,6 +34,8 @@ use super::{
 pub(super) struct NetworkWaiters {
     accepts: BTreeMap<String, BTreeMap<AcceptWaiterId, Waker>>,
     connects: BTreeMap<String, BTreeMap<ConnectWaiterId, ConnectWaiter>>,
+    /// The connects whose handshake a partition holds.
+    cut_connects: BTreeMap<ConnectWaiterId, (ConnectionId, Waker)>,
     pub(super) reads: WakerRegistry<ConnectionId>,
     pub(super) write_clogs: WakerRegistry<ConnectionId>,
     pub(super) read_clogs: WakerRegistry<ConnectionId>,
@@ -57,6 +59,8 @@ struct ConnectWaiter {
 pub(crate) enum PendingPublish {
     Published,
     Full,
+    /// A partition cuts one direction of the link: the handshake waits.
+    Cut,
     Unbound,
     Aborted,
 }
@@ -124,6 +128,8 @@ pub(crate) struct NetworkSimulation {
     pub(super) datagrams: DatagramNetwork,
     /// The Unix sockets, and the bytes between them.
     pub(super) unix: UnixNetwork,
+    /// The world is over: no partition holds a connect any more.
+    is_shut_down: bool,
 }
 
 /// Holds the installed [`NetworkTap`](crate::network::NetworkTap)s in a
@@ -202,6 +208,7 @@ impl NetworkSimulation {
             operation_waiters: WakerRegistry::default(),
             datagrams: DatagramNetwork::default(),
             unix: UnixNetwork::default(),
+            is_shut_down: false,
         }
     }
 
@@ -585,15 +592,14 @@ impl NetworkSimulation {
                 server_conn,
             ),
         );
-        self.state.connections.insert(
-            server_conn,
-            connection(
-                server_endpoint,
-                client_endpoint,
-                ephemeral_peer_addr,
-                client_conn,
-            ),
+        let mut server = connection(
+            server_endpoint,
+            client_endpoint,
+            ephemeral_peer_addr,
+            client_conn,
         );
+        server.flags.set_in_handshake(true);
+        self.state.connections.insert(server_conn, server);
         (client_conn, server_conn)
     }
 
@@ -694,6 +700,16 @@ impl NetworkSimulation {
         now: Duration,
     ) -> (PendingPublish, WakeBatch) {
         let mut wakes = WakeBatch::default();
+        // Nothing crosses a cut link: no answer of the listener either.
+        if self.is_handshake_cut(connection_id, now) {
+            if self.remove_connect_waiter(addr, id) {
+                self.wake_first_connect_if_room(addr, &mut wakes);
+            }
+            let held = (connection_id, context_waker);
+            self.waiters.cut_connects.insert(id, held);
+            return (PendingPublish::Cut, wakes);
+        }
+        self.waiters.cut_connects.remove(&id);
         if self.failed_connects.remove(&id) {
             return (PendingPublish::Unbound, wakes);
         }
@@ -743,6 +759,27 @@ impl NetworkSimulation {
         (PendingPublish::Full, wakes)
     }
 
+    /// Whether a partition cuts the link of a connect in one direction: its SYN
+    /// or the answer to it does not arrive.
+    fn is_handshake_cut(&self, id: ConnectionId, now: Duration) -> bool {
+        if self.is_shut_down {
+            return false;
+        }
+        let ends = self
+            .connection(id)
+            .and_then(|end| end.local_ip.zip(end.remote_ip));
+        ends.is_some_and(|(here, there)| {
+            self.state.is_partitioned(here, there, now)
+                || self.state.is_partitioned(there, here, now)
+        })
+    }
+
+    /// Whether a healed partition held a connect that can go on.
+    pub(super) fn has_released_connect(&self, now: Duration) -> bool {
+        let mut held = self.waiters.cut_connects.values();
+        held.any(|(id, _)| !self.is_handshake_cut(*id, now))
+    }
+
     fn remove_connect_waiter(&mut self, addr: &str, id: ConnectWaiterId) -> bool {
         let removed = self
             .waiters
@@ -763,6 +800,7 @@ impl NetworkSimulation {
 
     pub(crate) fn cancel_connect_waiter(&mut self, addr: &str, id: ConnectWaiterId) -> WakeBatch {
         self.failed_connects.remove(&id);
+        self.waiters.cut_connects.remove(&id);
         let removed = self.remove_connect_waiter(addr, id);
         let mut wakes = WakeBatch::default();
         if removed {
@@ -892,6 +930,9 @@ impl NetworkSimulation {
         connection_id: ConnectionId,
         now: Duration,
     ) -> WakeBatch {
+        if let Some(server) = self.state.connections.get_mut(&connection_id) {
+            server.flags.set_in_handshake(false);
+        }
         let delay = crate::network::sample_latency(&self.state.config.accept_latency);
         self.accept_ready_at
             .insert(connection_id, now.saturating_add(delay));
@@ -1080,6 +1121,17 @@ impl NetworkSimulation {
                 });
                 self.resume_after_heal(now, &mut actions);
             }
+            NetworkEvent::ConnectsReleased => {
+                let held = std::mem::take(&mut self.waiters.cut_connects);
+                for (id, (connection_id, waker)) in held {
+                    if self.is_handshake_cut(connection_id, now) {
+                        let held = (connection_id, waker);
+                        self.waiters.cut_connects.insert(id, held);
+                    } else {
+                        wakes.push(Some(waker));
+                    }
+                }
+            }
             NetworkEvent::Delivery { connection_id, seq } => {
                 self.handle_delivery(connection_id, seq, now, &mut actions, &mut wakes);
                 wakes.append(self.reap_if_finished(connection_id));
@@ -1117,6 +1169,9 @@ impl NetworkSimulation {
 
     pub(crate) fn shutdown_waiters(&mut self) -> WakeBatch {
         let mut wakes = WakeBatch::default();
+        self.is_shut_down = true;
+        let cut = std::mem::take(&mut self.waiters.cut_connects);
+        wakes.extend(cut.into_values().map(|(_, waker)| waker));
         for waiters in std::mem::take(&mut self.waiters.accepts).into_values() {
             for (id, waker) in waiters {
                 self.failed_accepts
@@ -1561,7 +1616,9 @@ impl NetworkSimulation {
     ///
     /// A connection whose server endpoint no application accepted yet is
     /// reset at once on both sides, as before: it lives only in a listener
-    /// backlog, and a backlog must never hold a dead endpoint.
+    /// backlog, and a backlog must never hold a dead endpoint. A connect that
+    /// did not reach the listener of a dead server is not touched: the server
+    /// has no socket for it.
     pub(crate) fn kill_endpoints_for_ip(
         &mut self,
         ip: IpAddr,
@@ -1577,6 +1634,11 @@ impl NetworkSimulation {
             .filter_map(|(id, c)| (c.local_ip == Some(ip)).then_some(*id))
             .collect::<Vec<_>>();
         for id in owned {
+            // The host has no socket for a connect that did not arrive. At its
+            // arrival, whoever listens there then answers it.
+            if self.is_in_handshake(id) {
+                continue;
+            }
             if self.is_unaccepted(id)
                 || self.paired(id).is_some_and(|peer| self.is_unaccepted(peer))
             {
@@ -1660,23 +1722,25 @@ impl NetworkSimulation {
         (actions, wakes)
     }
 
-    /// Whether `id` still waits in a listener backlog, an accept
-    /// reservation or a parked connect: no application holds it yet.
+    /// Whether `id` is the server end of a connect that no listener has yet.
+    fn is_in_handshake(&self, id: ConnectionId) -> bool {
+        self.connection(id)
+            .is_some_and(|end| end.flags.in_handshake())
+    }
+
+    /// Whether `id` still waits in a handshake, a listener backlog or an accept
+    /// reservation: no application holds it yet.
     fn is_unaccepted(&self, id: ConnectionId) -> bool {
-        self.state
-            .pending_connections
-            .values()
-            .any(|queue| queue.contains(&id))
+        self.is_in_handshake(id)
+            || self
+                .state
+                .pending_connections
+                .values()
+                .any(|queue| queue.contains(&id))
             || self
                 .accept_reservations
                 .values()
                 .any(|reservation| reservation.connection_id == id)
-            || self
-                .waiters
-                .connects
-                .values()
-                .flat_map(|waiters| waiters.values())
-                .any(|waiter| waiter.connection_id == id)
     }
 
     /// A reset destroys unaccepted endpoints as well as their stream buffers.

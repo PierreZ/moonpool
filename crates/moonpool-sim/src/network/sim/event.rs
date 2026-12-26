@@ -52,6 +52,8 @@ pub enum NetworkEvent {
         /// Deadline of the receive partition that created this event.
         expected_deadline: Duration,
     },
+    /// A partition healed: the connects that it held go on.
+    ConnectsReleased,
     /// An in-flight item (data chunk or FIN) reached its delivery time.
     ///
     /// The item itself lives in the sender's in-flight queue, so a fault

@@ -1,3 +1,4 @@
+use super::delay::NetworkDelay;
 use super::stream::{SimTcpListener, SimTcpStream};
 use super::udp::SimUdpSocket;
 use super::unix_socket::{SimUnixListener, SimUnixStream};
@@ -13,6 +14,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tracing::instrument;
 
 use super::{ConnectWaiterId, ConnectionId, PendingPublish};
@@ -26,11 +28,18 @@ const CONNECT_HANG_SHARE: f64 = 0.1;
 /// How long a hung connect waits before it fails with `TimedOut`: Linux
 /// retries an unanswered SYN with `tcp_syn_retries = 6` and gives up with
 /// `ETIMEDOUT` after about 127 seconds.
-const SYN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(127);
+const SYN_TIMEOUT: Duration = Duration::from_secs(127);
 
 /// Share of the refused connects that fail with `HostUnreachable` (an ICMP
 /// host unreachable) instead of `ConnectionRefused` (an RST).
 const HOST_UNREACHABLE_SHARE: f64 = 0.2;
+
+fn syn_timed_out() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "connection timed out: no answer to the SYN",
+    )
+}
 
 struct PendingConnectionPair {
     sim: WeakSimWorld,
@@ -62,28 +71,55 @@ impl Drop for PendingConnectionPair {
     }
 }
 
-/// Cancellation-safe wait for a live listener's bounded accept backlog.
+/// Cancellation-safe wait for the answer to a SYN: no partition cuts the link,
+/// and the bounded accept backlog of a live listener has room.
 struct PendingConnect {
     sim: WeakSimWorld,
     addr: String,
     server: ConnectionId,
     waiter_id: ConnectWaiterId,
+    /// When the connect started.
+    started: Duration,
+    /// The end of the SYN retries, while a partition holds the handshake.
+    timeout: Option<NetworkDelay>,
 }
 
 impl Future for PendingConnect {
     type Output = io::Result<()>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let sim = self
             .sim
             .upgrade()
             .map_err(|_| io::Error::other("simulation shutdown"))?;
-        match sim.poll_store_pending_connection(
+        let status = sim.poll_store_pending_connection(
             &self.addr,
             self.server,
             self.waiter_id,
             cx.waker().clone(),
-        ) {
+        );
+        if status != PendingPublish::Cut {
+            self.timeout = None;
+        }
+        match status {
+            PendingPublish::Cut => {
+                crate::assert_reachable!("network: a partition holds a connect");
+                let timeout = if let Some(timeout) = self.timeout.take() {
+                    timeout
+                } else {
+                    let waited = sim.current_time().saturating_sub(self.started);
+                    sim.network_delay(SYN_TIMEOUT.saturating_sub(waited))
+                        .map_err(io::Error::other)?
+                };
+                match Pin::new(self.timeout.insert(timeout)).poll(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Err(error)) => Poll::Ready(Err(io::Error::other(error))),
+                    Poll::Ready(Ok(())) => {
+                        crate::assert_reachable!("network: a partition outlasts a connect");
+                        Poll::Ready(Err(syn_timed_out()))
+                    }
+                }
+            }
             PendingPublish::Published => Poll::Ready(Ok(())),
             PendingPublish::Full => Poll::Pending,
             PendingPublish::Unbound => Poll::Ready(Err(io::Error::new(
@@ -204,12 +240,16 @@ impl NetworkProvider for SimNetworkProvider {
     ///   `connect_failure_probability` (`ConnectionRefused`, or
     ///   `HostUnreachable` for a share of them); a share of the rest hangs
     ///   until the SYN timeout (127 s) and fails with `TimedOut`
+    ///
+    /// While a partition cuts the link in one direction, no handshake ends: the
+    /// connect waits for the heal, and fails with `TimedOut` at the SYN timeout.
     #[instrument(skip(self))]
     async fn connect(&self, addr: &str) -> io::Result<Self::TcpStream> {
         let sim = self
             .sim
             .upgrade()
             .map_err(|_| io::Error::other("simulation shutdown"))?;
+        let started = sim.current_time();
 
         // Check connect failure mode (FDB SIM_CONNECT_ERROR_MODE pattern)
         // FDB ref: sim2.actor.cpp:1243-1250
@@ -279,10 +319,7 @@ impl NetworkProvider for SimNetworkProvider {
                         if let Ok(sleep) = self.sim.sleep(SYN_TIMEOUT) {
                             let _ = sleep.await;
                         }
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "connection timed out: no answer to the SYN",
-                        ));
+                        return Err(syn_timed_out());
                     }
                 }
             }
@@ -317,6 +354,8 @@ impl NetworkProvider for SimNetworkProvider {
             addr: addr.to_string(),
             server: server_id,
             waiter_id,
+            started,
+            timeout: None,
         }
         .await?;
         pending_pair.disarm();
