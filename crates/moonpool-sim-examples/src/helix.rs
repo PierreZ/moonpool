@@ -44,7 +44,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use moonpool_journal::{
-    Batch, ID_SIZE, Id, Journal, JournalConfig, JournalId, OpenError, ReadError,
+    Batch, CommitError, ID_SIZE, Id, Journal, JournalConfig, JournalId, OpenError, ReadError,
 };
 use moonpool_sim::shard::Keep;
 use moonpool_sim::{
@@ -53,6 +53,7 @@ use moonpool_sim::{
     assert_sometimes, shard,
 };
 
+use crate::journal::{identity_lost, newest_copies};
 use crate::support::unless_shutdown;
 
 /// The shard the nodes hold.
@@ -257,6 +258,9 @@ impl Drop for Forget {
 enum Ended {
     /// An I/O error: open the journal again.
     Io,
+    /// The journal answered `DoubleFault` for this position: the copy is lost,
+    /// as after an open that refuses.
+    Lost(u64),
 }
 
 impl From<std::io::Error> for Ended {
@@ -271,9 +275,12 @@ impl From<OpenError> for Ended {
     }
 }
 
-impl From<moonpool_journal::CommitError> for Ended {
-    fn from(_: moonpool_journal::CommitError) -> Self {
-        Self::Io
+impl From<CommitError> for Ended {
+    fn from(error: CommitError) -> Self {
+        match error {
+            CommitError::DoubleFault { key } => Self::Lost(key),
+            _ => Self::Io,
+        }
     }
 }
 
@@ -388,7 +395,7 @@ async fn turn(
     let truth = cluster.with(|state| state.truth.clone());
     let replay = journal.replay(.., u64::MAX).await?.entries;
     let mut held: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut damaged = Vec::new();
+    let (mut damaged, mut lost) = (Vec::new(), None);
     for (position, read) in replay {
         match read {
             Ok(entry) => {
@@ -403,12 +410,13 @@ async fn turn(
             }
             Err(ReadError::Damaged { .. }) => damaged.push(position),
             Err(ReadError::Io { .. } | ReadError::Empty { .. }) => {}
-            Err(error @ ReadError::DoubleFault { .. }) => {
-                assert_always!(false, "helix: a read knows the identity of what it lost", {
-                    "position" => position, "error" => error
-                });
+            Err(ReadError::DoubleFault { key }) => {
+                lost.get_or_insert(key);
             }
         }
+    }
+    if let Some(position) = lost {
+        return Err(Ended::Lost(position));
     }
     if !damaged.is_empty() {
         assert_reachable!("helix: a node found a damaged position");
@@ -486,7 +494,24 @@ impl Process for HelixNode {
             let life = async {
                 let mut journal = open(ctx, &cluster).await?;
                 loop {
-                    turn(ctx, &mut journal, &cluster).await?;
+                    newest_copies(ctx, SHARD);
+                    match turn(ctx, &mut journal, &cluster).await {
+                        Ok(()) => {}
+                        Err(Ended::Lost(position)) => {
+                            // The key of a position is 8 bytes.
+                            assert_always!(
+                                identity_lost(ctx, (SHARD, position), 8),
+                                "helix: a running journal loses the identity of a record only when both copies are damaged",
+                                { "position" => position }
+                            );
+                            assert_reachable!(
+                                "helix: a running node lost a record and rebuilt its copy"
+                            );
+                            drop(journal);
+                            journal = rebuild(ctx, &cluster, true).await?;
+                        }
+                        Err(ended @ Ended::Io) => return Err(ended),
+                    }
                     let pause = Duration::from_millis(ctx.random().random_range(20..120));
                     let _ = ctx.time().sleep(pause).await;
                 }
@@ -495,7 +520,7 @@ impl Process for HelixNode {
             match ended {
                 None => return Ok(()),
                 // An I/O error poisons the journal: open it again.
-                Some(Err(Ended::Io) | Ok(())) => {
+                Some(Err(Ended::Io | Ended::Lost(_)) | Ok(())) => {
                     let _ = ctx.time().sleep(Duration::from_millis(10)).await;
                 }
             }

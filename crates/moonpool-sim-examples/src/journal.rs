@@ -127,9 +127,10 @@ use moonpool_journal::{
 };
 use moonpool_journal::{Layout, Merge, ReadError, Region, Scrub, ScrubError, State};
 use moonpool_sim::{
-    FaultContext, FaultFocus, FaultInjector, Process, RandomProvider, RebootKind, RecordCopy,
-    RecordDamage, SimContext, SimulationResult, StorageFault, StorageFaultMask, StorageProvider,
-    TimeProvider, Workload, assert_always, assert_reachable, assert_sometimes, assert_unreachable,
+    FaultContext, FaultFocus, FaultInjector, OpenOptions, Process, RandomProvider, RebootKind,
+    RecordCopy, RecordDamage, SimContext, SimulationResult, StorageFault, StorageFaultMask,
+    StorageFile, StorageProvider, TimeProvider, Workload, assert_always, assert_reachable,
+    assert_sometimes, assert_unreachable,
 };
 
 use crate::journal_edges::Edges;
@@ -374,31 +375,59 @@ impl Put {
 /// The record copies of the journal's shard on this process's disk, by
 /// position.
 fn copies(ctx: &SimContext) -> BTreeMap<u64, RecordCopy> {
+    copies_of(ctx, SHARD)
+}
+
+/// The record copies of `shard` on this process's disk, by record.
+fn copies_of(ctx: &SimContext, shard: &str) -> BTreeMap<u64, RecordCopy> {
     ctx.storage()
         .record_copies()
         .unwrap_or_default()
         .into_iter()
-        .filter(|copy| copy.shard == SHARD)
+        .filter(|copy| copy.shard == shard)
         .map(|copy| (copy.id, copy))
         .collect()
 }
 
-/// The [`StateHandle`](moonpool_sim::StateHandle) key of the newest copies.
-const NEWEST: &str = "journal_newest_copies";
-
-/// The newest copy of each record that the journal declared, as far as this
-/// function saw it. A copy that faults ruined leaves [`copies`], or an older
-/// one takes its place there, but the journal still means the newest one.
-fn newest_copies(ctx: &SimContext) -> BTreeMap<u64, RecordCopy> {
-    let mut newest: BTreeMap<u64, RecordCopy> = ctx.state().get(NEWEST).unwrap_or_default();
-    for (record, copy) in copies(ctx) {
+/// The newest copy of each record of `shard` that a journal of this process
+/// declared, as far as this function saw it: call it after each write. A copy
+/// that faults ruined leaves [`copies_of`], or an older one takes its place
+/// there, but the journal still means the newest one.
+pub(crate) fn newest_copies(ctx: &SimContext, shard: &str) -> BTreeMap<u64, RecordCopy> {
+    let known = format!("newest_copies/{}/{shard}", ctx.my_ip());
+    let mut newest: BTreeMap<u64, RecordCopy> = ctx.state().get(&known).unwrap_or_default();
+    for (record, copy) in copies_of(ctx, shard) {
         let known = newest.entry(record).or_insert_with(|| copy.clone());
         if copy.declaration > known.declaration {
             *known = copy;
         }
     }
-    ctx.state().publish(NEWEST, newest.clone());
+    ctx.state().publish(&known, newest.clone());
     newest
+}
+
+/// Whether both copies of the identity of a live write are damaged now, so
+/// that a running journal may answer `DoubleFault` for its key of `key_len`
+/// bytes. One is its hint record, and its key in the key area when it has one
+/// there. The other is the header and the key of its entry. Where they are
+/// comes from what the journal declared when it wrote them.
+pub(crate) fn identity_lost(
+    ctx: &SimContext,
+    (shard, record): (&str, u64),
+    key_len: usize,
+) -> bool {
+    let bad = |path: &str, bytes: Range<u64>| {
+        let wrong = ctx.storage().reads_wrong(path, &bytes);
+        wrong.unwrap_or(false)
+    };
+    let newest = newest_copies(ctx, shard);
+    let places = newest.get(&record).map(|copy| copy.locations.as_slice());
+    places
+        .and_then(<[_]>::split_last)
+        .is_some_and(|((entry, at), hint)| {
+            let identity = at.start..at.start + ENTRY_HEADER + u64_of(key_len);
+            hint.iter().any(|(path, at)| bad(path, at.clone())) && bad(entry, identity)
+        })
 }
 
 /// The [`StateHandle`](moonpool_sim::StateHandle) key of the strike's target.
@@ -685,27 +714,14 @@ impl Disk {
     }
 
     /// Whether a running journal may refuse the live write at `position`,
-    /// whose key has `key_len` bytes: both copies of its identity are damaged
-    /// now. One is its hint record, and its key in the key area when it has
-    /// one there. The other is the header and the key of its entry. Where they
-    /// are comes from what the journal declared when it wrote them.
+    /// whose key has `key_len` bytes ([`identity_lost`]).
     fn may_lose(self, ctx: &SimContext, position: u64, key_len: usize) -> bool {
-        let bad = |path: &str, bytes: Range<u64>| {
-            let wrong = ctx.storage().reads_wrong(path, &bytes);
-            wrong.unwrap_or(false)
-        };
         match self {
             Self::Faulty => true,
             Self::Honest => false,
             Self::Keyed => {
                 let record = Keys::shared(ctx).record_id(position);
-                newest_copies(ctx)
-                    .get(&record)
-                    .and_then(|copy| copy.locations.split_last())
-                    .is_some_and(|((entry, at), hint)| {
-                        let identity = at.start..at.start + ENTRY_HEADER + u64_of(key_len);
-                        hint.iter().any(|(path, at)| bad(path, at.clone())) && bad(entry, identity)
-                    })
+                identity_lost(ctx, (SHARD, record), key_len)
             }
         }
     }
@@ -1178,6 +1194,19 @@ async fn check_files(ctx: &SimContext, journal: &Store) -> Result<(), Ended> {
     Ok(())
 }
 
+/// Each file of the journal and its size: `None` when an I/O error of the
+/// disk hides one.
+async fn file_sizes(ctx: &SimContext) -> Option<Vec<(String, u64)>> {
+    let mut sizes = Vec::new();
+    for name in ctx.storage().list_dir(DIR).await.ok()? {
+        let path = format!("{DIR}/{name}");
+        let file = ctx.storage().open(&path, OpenOptions::read_only()).await;
+        sizes.push((name, file.ok()?.size().await.ok()?));
+    }
+    sizes.sort_unstable();
+    Some(sizes)
+}
+
 /// Commit until an error ends it; now and then merge or scrub instead.
 async fn run(
     ctx: &SimContext,
@@ -1189,7 +1218,7 @@ async fn run(
         return ended;
     }
     loop {
-        newest_copies(ctx);
+        newest_copies(ctx, SHARD);
         let call = Edges::shared(ctx);
         let done = if ctx.random().random_range(0..6) == 0 {
             maintain(ctx, &mut journal, ledger, (disk, writer)).await
@@ -1748,7 +1777,7 @@ async fn strike_running(
     let Some(noted) = noted.filter(|_| ctx.random().random_bool(0.3)) else {
         return Ok(());
     };
-    newest_copies(ctx);
+    newest_copies(ctx, SHARD);
     // Not from a layout: the journal would remember where the write is, and
     // not look at what the strike did.
     let record = Keys::shared(ctx).record_id(noted.position);
@@ -2381,6 +2410,11 @@ async fn step(
         let _ = ctx.storage().focus_faults(focus);
     }
     let before = Before::a_commit(ctx);
+    // Only this disk loses a record while the store runs and is judged by it.
+    let files = match disk {
+        Disk::Keyed => file_sizes(ctx).await,
+        Disk::Faulty | Disk::Honest => None,
+    };
     match commit_or_lose_power(ctx, journal, &batch).await {
         Ok(()) => {}
         Err(error @ CommitError::DoubleFault { key: lost }) => {
@@ -2393,6 +2427,13 @@ async fn step(
                 { "position" => lost }
             );
             assert_reachable!("a commit refused a live write beside its own that is lost");
+            if let (Some(before), Some(after)) = (files, file_sizes(ctx).await) {
+                assert_always!(
+                    before == after,
+                    "a commit that names a lost write leaves each file as it was",
+                    { "before" => format!("{before:?}"), "after" => format!("{after:?}") }
+                );
+            }
             let _ = ctx.storage().clear_fault_focus();
             return ledger.finish(pending, Err(error));
         }

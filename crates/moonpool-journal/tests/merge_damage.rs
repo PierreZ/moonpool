@@ -449,6 +449,19 @@ fn held_apart(files: &Files, wanted: &[u8], from: usize) -> bool {
     })
 }
 
+/// Whether a wrong place still holds a copy of the hint record of the write
+/// `key` at `at`, or of the header and key of its entry.
+fn known_elsewhere(before: &Files, now: &Files, at: &Layout, key: &[u8]) -> bool {
+    let part = |region: &Region, len: u64| {
+        let from = usize_of(region.bytes.start);
+        let bytes = &before[&region.path][from..from + usize_of(len)];
+        held_apart(now, bytes, from)
+    };
+    let hint = part(&at.record, at.record.bytes.end - at.record.bytes.start)
+        && (key.len() <= INLINE_KEY || held(now, key));
+    hint || part(&at.entry, ENTRY_HEADER + key.len() as u64)
+}
+
 async fn read<K: Tagged>(sim: &mut SimWorld, mut journal: J<K>, key: K) -> (J<K>, Answer<K>) {
     run(sim, move |_| async move {
         let answer = journal.read(&key).await;
@@ -642,8 +655,8 @@ async fn one_case<K: Tagged>(seed: u64, met: &mut Met) {
         return;
     }
     if !draw.one_in(4) {
-        // The layouts above made the journal keep the last stretches. A new
-        // one knows none, so it reads what the damage left.
+        // The layouts made the journal keep the last stretches. A new one
+        // knows none, so it reads what the damage left.
         drop(case.journal);
         case.journal = open(&mut sim, &case.config).await;
     }
@@ -712,16 +725,7 @@ async fn one_case<K: Tagged>(seed: u64, met: &mut Met) {
             }
             assert!(dead.damaged.contains(&key), "seed {seed}: {key:?} is whole");
             if dead.lost.contains(&key) && !refused && !dead.told.contains(&key) {
-                // A copy of its hint record or of its header and key, in a
-                // wrong place.
-                let Layout { record, entry, .. } = &live_at[&key];
-                let part = |region: &Region, len: u64| {
-                    let from = usize_of(region.bytes.start);
-                    held_apart(&now, &files[&region.path][from..from + usize_of(len)], from)
-                };
-                let hint = part(record, record.bytes.end - record.bytes.start)
-                    && (key.byte_len() <= INLINE_KEY || held(&now, &key.to_bytes()));
-                let known = hint || part(entry, ENTRY_HEADER + key.byte_len() as u64);
+                let known = known_elsewhere(&files, &now, &live_at[&key], &key.to_bytes());
                 assert!(known, "seed {seed}: {key:?} is reported, not refused");
             }
             version += 1;
