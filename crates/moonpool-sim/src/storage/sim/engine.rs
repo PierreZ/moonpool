@@ -2140,6 +2140,7 @@ impl StorageEngine {
         }
         let dropped = dropped.sectors.into_iter().collect();
         self.state.take_back_writes(file_id, &dropped);
+        self.state.settle_given_away(file_id);
         self.state.note_taken_from(owner_ip, file_id, &before);
         Ok(())
     }
@@ -2309,12 +2310,18 @@ impl StorageEngine {
                     fresh.get(file_id).unwrap_or(&none),
                 )
             };
-            if !keep_cache {
-                self.state.mark_torn_copies(ip, *file_id, &report);
-            }
             let taken = if keep_cache {
                 BTreeSet::new()
             } else {
+                self.state.mark_torn_copies(ip, *file_id, &report);
+                if let Some(file) = self.state.files.get(file_id) {
+                    // Before the disk takes the old bytes back: a length that
+                    // the crash kept can end in one of those sectors.
+                    let kept = super::half_written::sectors_kept(&report);
+                    self.state
+                        .records
+                        .kept_new((*file_id, &file.image), durable_before, &kept);
+                }
                 super::half_written::sectors_taken_back(&report)
             };
             self.state.take_back_writes(*file_id, &taken);
@@ -2375,8 +2382,8 @@ impl StorageEngine {
     }
 
     /// The crash of `report` resolved the file `file_id`, which had
-    /// `durable_before` durable bytes: settle what the code gave away in it,
-    /// and what the units of writes have there.
+    /// `durable_before` durable bytes: settle what the cache that a kill kept
+    /// made durable, or note the garbage, and clip the units of writes there.
     fn settle_crashed_file(
         &mut self,
         file_id: FileId,
@@ -2384,23 +2391,11 @@ impl StorageEngine {
         keep_cache: bool,
         report: &FileCrashReport,
     ) {
-        if let Some(file) = self.state.files.get(&file_id) {
-            let image = &file.image;
-            if keep_cache {
-                // The cache is on the disk now, as after a sync, but for what
-                // a failed writeback stranded.
-                let is_durable = |bytes: &Range<u64>| image.is_durable(bytes);
-                self.state
-                    .records
-                    .synced((file_id, image.keys()), is_durable);
-            } else {
-                let kept = super::half_written::sectors_kept(report);
-                self.state
-                    .records
-                    .kept_new((file_id, image), durable_before, &kept);
-            }
-        }
-        if !keep_cache {
+        if keep_cache {
+            // The cache is on the disk now, as after a sync, but for what a
+            // failed writeback stranded.
+            self.state.settle_given_away(file_id);
+        } else {
             self.state.note_garbage(file_id, durable_before, report);
         }
         self.state.clip_units(file_id);
@@ -2796,7 +2791,11 @@ fn crash_sectors_event(ip: IpAddr, report: &FileCrashReport) -> Option<SimFaultE
         ip: ip.to_string(),
         path: report.path.clone(),
         kept_old: of(CrashOutcome::KeptOld),
-        kept_new: list(&mut super::half_written::sectors_kept(report).into_iter()),
+        kept_new: if report.clean {
+            list(&mut report.clean_kept.iter().copied())
+        } else {
+            of(CrashOutcome::KeptNew)
+        },
         clean: report.clean,
         lost: of(CrashOutcome::Lost),
         latent: of(CrashOutcome::LatentFault),

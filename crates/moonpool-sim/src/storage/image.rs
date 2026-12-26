@@ -374,6 +374,9 @@ pub struct FileImage {
     /// durable image takes that shrink first, so the bytes that it cut off
     /// can never pass for the ones of the growth.
     cut: Option<usize>,
+    /// Where the durable image took that shrink, until
+    /// [`take_durable_cut`](Self::take_durable_cut) asks.
+    durable_cut: Option<u64>,
 }
 
 /// A record in a sector that a crash tore before any of it was durable: the
@@ -461,6 +464,7 @@ impl FileImage {
             durable_keys: KeyMap::default(),
             torn_writes: BTreeMap::new(),
             cut: None,
+            durable_cut: None,
         };
         image.resize_visible(size, true);
         // The initial image *is* the durable one.
@@ -771,6 +775,12 @@ impl FileImage {
         if new_len < old_len {
             self.narrow_tail_stamp(new_len);
         }
+    }
+
+    /// The length of a truncation that became durable when the file grew
+    /// again: no crash brings back what it cut off. Answers one time.
+    pub(crate) fn take_durable_cut(&mut self) -> Option<u64> {
+        self.durable_cut.take()
     }
 
     /// What a sync issued now makes durable: the sectors it flushes and the
@@ -1958,6 +1968,7 @@ impl FileImage {
             && cut < self.committed.len()
         {
             self.resize_durable(cut);
+            self.durable_cut = Some(cut as u64);
         }
         if fill {
             fill_extension(&mut self.visible, old_len, self.fill);

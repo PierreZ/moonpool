@@ -317,6 +317,30 @@ impl StorageState {
         }
     }
 
+    /// What the code gave away in `file_id` and no crash can bring back now is
+    /// given away for good. Call it after
+    /// [`take_back_writes`](Self::take_back_writes): the sectors that the disk
+    /// took back are durable too.
+    pub(super) fn settle_given_away(&mut self, file_id: FileId) {
+        if let Some(file) = self.files.get(&file_id) {
+            let image = &file.image;
+            let is_durable = |bytes: &Range<u64>| image.is_durable(bytes);
+            self.records.synced((file_id, image.keys()), is_durable);
+        }
+    }
+
+    /// `file_id` grew. When a truncation became durable with that, what it cut
+    /// off is given away for good. Call it before the bytes of the growth take
+    /// their keys: a crash can take those back.
+    pub(super) fn settle_durable_cut(&mut self, file_id: FileId) {
+        if let Some(file) = self.files.get_mut(&file_id)
+            && let Some(cut) = file.image.take_durable_cut()
+        {
+            let is_cut = |bytes: &Range<u64>| bytes.start >= cut;
+            self.records.synced((file_id, file.image.keys()), is_cut);
+        }
+    }
+
     /// Some sectors of `file_id` are durable now: forget each short write
     /// whose rest is durable, and the garbage that a durable write covers.
     pub(super) fn settle_short_writes(&mut self, file_id: FileId) {
@@ -353,9 +377,17 @@ pub(super) fn sectors_taken_back(report: &FileCrashReport) -> BTreeSet<u64> {
     report
         .resolutions
         .iter()
-        .filter(|resolution| resolution.outcome != crate::storage::faults::CrashOutcome::KeptNew)
+        .filter(|resolution| !holds_its_write(resolution))
         .map(|resolution| resolution.sector)
         .collect()
+}
+
+/// Whether the crash landed the unsynced write of the sector with its keys. A
+/// latent fault there damages it; past the durable end it leaves a torn write
+/// with no key.
+fn holds_its_write(resolution: &crate::storage::faults::SectorResolution) -> bool {
+    use crate::storage::faults::CrashOutcome::{KeptNew, LatentFault};
+    resolution.outcome == KeptNew || (resolution.outcome == LatentFault && resolution.held)
 }
 
 /// The sectors whose unsynced bytes the crash of `report` left on the disk. A
@@ -364,7 +396,7 @@ pub(super) fn sectors_kept(report: &FileCrashReport) -> BTreeSet<u64> {
     report
         .resolutions
         .iter()
-        .filter(|resolution| resolution.outcome == crate::storage::faults::CrashOutcome::KeptNew)
+        .filter(|resolution| holds_its_write(resolution))
         .map(|resolution| resolution.sector)
         .chain(report.clean_kept.iter().copied())
         .collect()
