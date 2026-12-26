@@ -18,7 +18,7 @@ use crate::{
 use super::engine::{NetworkActions, NetworkSimulation};
 use super::{
     ConnectionId, NetworkEvent,
-    state::{ClogState, InFlight, InFlightPayload, SendChunk},
+    state::{ClogState, CloseReason, InFlight, InFlightPayload, SendChunk},
 };
 
 impl NetworkSimulation {
@@ -124,14 +124,33 @@ impl NetworkSimulation {
             self.put_rst_in_flight(dead, now, actions);
         }
         match payload {
+            InFlightPayload::Data(_) if receiver.is_some() && !receiver_open => {
+                // Nobody will ever read these bytes, so the kernel of a
+                // closed socket answers them with an RST and drops the
+                // socket: what it still had queued is gone. The bytes are
+                // not acknowledged, so their window credit stays taken and
+                // a writer parked on the window wakes to the reset. An
+                // endpoint that is reset already has sent its one RST. A
+                // black hole swallows this one with the FIN before it.
+                if let Some(closed) = receiver
+                    && self.close_reason(closed) == CloseReason::Graceful
+                {
+                    crate::assert_reachable!("network: data reaches a closed socket, RST");
+                    self.close_endpoint_locally(closed, wakes);
+                    if !self
+                        .connection(closed)
+                        .is_some_and(|c| c.flags.send_black_holed())
+                    {
+                        self.put_rst_in_flight(closed, now, actions);
+                    }
+                }
+            }
             InFlightPayload::Data(mut data) => {
                 let receiver_reading = receiver
                     .and_then(|id| self.state.connections.get(&id))
-                    .is_some_and(|connection| {
-                        !connection.flags.is_closed() && !connection.flags.recv_closed()
-                    });
+                    .is_some_and(|connection| !connection.flags.recv_closed());
                 let Some(receiver) = receiver.filter(|_| receiver_reading) else {
-                    // A closed or receive-shut peer discards what arrives and
+                    // A receive-shut peer discards what arrives and
                     // acknowledges it, so the writer is not left waiting on
                     // credits nobody will ever read back.
                     self.release_window(sender, data.len(), wakes);
@@ -161,7 +180,12 @@ impl NetworkSimulation {
             InFlightPayload::Rst => {
                 if let Some(receiver) = receiver.filter(|_| receiver_open) {
                     crate::assert_reachable!("network: an RST lands on its peer");
-                    wakes.append(self.reset_endpoint(receiver));
+                    if self.remote_fin_received(receiver) {
+                        crate::assert_reachable!("network: an RST lands behind a FIN");
+                        self.shut_send_after_fin(receiver, wakes);
+                    } else {
+                        wakes.append(self.reset_endpoint(receiver));
+                    }
                 }
             }
         }
@@ -546,13 +570,17 @@ impl NetworkSimulation {
         self.put_last_in_flight(id, InFlightPayload::Fin, now, actions);
     }
 
-    /// Put `id`'s RST on the wire, behind every item in flight.
+    /// Put `id`'s RST on the wire, behind every item in flight. An endpoint
+    /// that its peer reset already is silent.
     pub(super) fn put_rst_in_flight(
         &mut self,
         id: ConnectionId,
         now: Duration,
         actions: &mut NetworkActions,
     ) {
+        if self.connection(id).is_some_and(|c| c.flags.peer_reset()) {
+            return;
+        }
         self.put_last_in_flight(id, InFlightPayload::Rst, now, actions);
     }
 

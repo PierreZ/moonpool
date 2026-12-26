@@ -434,10 +434,12 @@ impl SimWorld {
         self.inner.read().network.close_reason(id)
     }
 
-    /// Gracefully closes a connection.
+    /// Closes a connection as its application does: a FIN behind the queued
+    /// bytes, or an RST when received bytes are still unread. From then on
+    /// the closed side answers data that reaches it with an RST.
     #[instrument(level = "debug", skip(self))]
     pub fn close_connection(&self, id: ConnectionId) {
-        self.network_transition_waking(|inner, now| inner.network.close_graceful(id, now));
+        self.network_transition_waking(|inner, now| inner.network.close(id, now));
     }
 
     /// The application dropped its stream on `id`; the pair leaves the

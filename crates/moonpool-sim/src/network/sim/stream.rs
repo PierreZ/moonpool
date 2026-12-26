@@ -158,24 +158,20 @@ impl SimTcpStream {
         &self,
         sim: &crate::sim::SimWorld,
     ) -> Option<Poll<Result<usize, io::Error>>> {
-        // Check if send side is closed (asymmetric closure)
+        // A reset also shuts the send side, so it is asked first: a kernel
+        // reports the reset, not the shutdown. (A reset behind the peer's FIN
+        // shuts the send side alone, and reads as `BrokenPipe` below.)
+        if sim.close_reason(self.connection_id) == CloseReason::Aborted {
+            return Some(Poll::Ready(Err(connection_aborted_error())));
+        }
+
+        // The application shut the send side or closed the connection, or a
+        // cut took the send side.
         if sim.is_send_closed(self.connection_id) {
             return Some(Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "Connection send side closed",
             ))));
-        }
-
-        // Check if connection is closed.
-        if sim.is_connection_closed(self.connection_id) {
-            // Check how the connection was closed
-            return Some(match sim.close_reason(self.connection_id) {
-                CloseReason::Aborted => Poll::Ready(Err(connection_aborted_error())),
-                _ => Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "Connection was closed (FIN)",
-                ))),
-            });
         }
 
         None
@@ -210,13 +206,7 @@ impl Drop for SimTcpStream {
                 "SimTcpStream dropping, closing connection {}",
                 self.connection_id.0
             );
-            // A socket closed with unread received bytes sends RST because
-            // those acknowledged bytes were lost to the application.
-            if sim.has_readable_data(self.connection_id) {
-                sim.close_connection_abort(self.connection_id);
-            } else {
-                sim.close_connection(self.connection_id);
-            }
+            sim.close_connection(self.connection_id);
             sim.release_connection(self.connection_id);
         }
     }
