@@ -6286,10 +6286,8 @@ mod tests {
         let state = &world.storage.state;
         let file_id = state.path_to_file[&(ip(A), "e/manifest".to_string())];
         let image = &state.files[&file_id].image;
-        let kept = image
-            .visible_bytes()
-            .chunks(512)
-            .filter(|sector| *sector == [9; 512]);
+        let bytes = image.visible_bytes();
+        let kept = bytes.chunks(512).filter(|sector| *sector == [9; 512]);
         assert!(kept.count() > 0, "the crash kept a part of the append");
         assert!(!image.has_damage(), "and it reads right");
         drop(world);

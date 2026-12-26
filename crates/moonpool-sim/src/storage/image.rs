@@ -9,10 +9,14 @@
 //! A file keeps a `committed` image (the bytes as of the last successful sync)
 //! and a `visible` image (what reads observe). A write mutates the visible
 //! image and marks its sectors *dirty*; a sync copies the sectors that were
-//! dirty when it was issued (`SyncPoint`) into the committed image. On a crash every dirty sector resolves **independently**
-//! to one of [`CrashOutcome`]'s shapes, which is exactly the freedom a real
-//! disk reserves: writes between two syncs may land in any order, torn at
-//! sector granularity, and each sector may be old, new, lost, or damaged.
+//! dirty when it was issued (`SyncPoint`) into the committed image. On a crash
+//! every dirty sector resolves **independently** to one of
+//! [`CrashOutcome`]'s shapes, which is exactly the freedom a real disk
+//! reserves: writes between two syncs may land in any order, torn at sector
+//! granularity, and each sector may be old, new, lost, or damaged.
+//!
+//! The two images share the pages that they hold the same (`pages`), so a
+//! file at rest is in memory one time.
 //!
 //! ## Failed writeback (fsyncgate)
 //!
@@ -65,6 +69,7 @@ use super::{
     StorageConfiguration,
     faults::{CrashOutcome, EioTarget, FileCrashReport, SECTOR_SIZE, SectorResolution, weighted},
     keys::{Key, KeyMap, split_key},
+    pages::Pages,
 };
 use crate::assert_reachable;
 use crate::sim::rng::{sim_random, sim_random_bool, sim_random_range};
@@ -297,9 +302,9 @@ impl FillPattern {
 #[derive(Debug)]
 pub struct FileImage {
     /// Durable bytes as of the last successful sync.
-    committed: Vec<u8>,
+    committed: Pages,
     /// Bytes reads observe: committed plus everything written since.
-    visible: Vec<u8>,
+    visible: Pages,
     /// Sectors modified since the last successful sync.
     dirty: SectorBitSet,
     /// Sectors a sync lied about: reported durable, left volatile.
@@ -432,8 +437,8 @@ impl FileImage {
             seed,
         };
         let mut image = Self {
-            committed: Vec::new(),
-            visible: Vec::new(),
+            committed: Pages::default(),
+            visible: Pages::default(),
             dirty: SectorBitSet::new(0),
             lied: SectorBitSet::new(0),
             stranded: SectorBitSet::new(0),
@@ -460,6 +465,7 @@ impl FileImage {
         image.resize_visible(size, true);
         // The initial image *is* the durable one.
         image.resize_durable(image.visible.len());
+        image.committed = image.visible.clone();
         image.allocate(size);
         image.dirty.clear_all();
         image
@@ -477,11 +483,11 @@ impl FileImage {
         self.committed.len() as u64
     }
 
-    /// The durable image: the bytes as of the last successful sync, with no
-    /// latent fault applied.
+    /// A copy of the durable image: the bytes as of the last successful sync,
+    /// with no latent fault applied.
     #[must_use]
-    pub fn durable_bytes(&self) -> &[u8] {
-        &self.committed
+    pub fn durable_bytes(&self) -> Vec<u8> {
+        self.committed.to_vec()
     }
 
     /// Number of sectors the visible image spans.
@@ -561,7 +567,7 @@ impl FileImage {
             ));
         }
         let start = as_index(offset);
-        buf.copy_from_slice(&self.visible[start..start + buf.len()]);
+        self.visible.read(start, buf);
 
         // The read shows a flip only when it covers that byte.
         for (at, bit) in self.faults.within(start..start + buf.len()) {
@@ -585,7 +591,7 @@ impl FileImage {
             self.resize_visible(end, false);
         }
         let start = as_index(offset);
-        self.visible[start..start + data.len()].copy_from_slice(data);
+        self.visible.write(start, data);
         for sector in super::faults::sector_range(offset, data.len()) {
             self.allocated.set(as_index(sector));
         }
@@ -732,10 +738,10 @@ impl FileImage {
         &self.durable_keys
     }
 
-    /// The visible bytes, with no read fault applied.
+    /// A copy of the visible bytes, with no read fault applied.
     #[cfg(test)]
-    pub(crate) fn visible_bytes(&self) -> &[u8] {
-        &self.visible
+    pub(crate) fn visible_bytes(&self) -> Vec<u8> {
+        self.visible.to_vec()
     }
 
     /// Whether `sector` carries a damage mark, visible or durable.
@@ -866,7 +872,7 @@ impl FileImage {
     /// the fill pattern until a flush covers them.
     fn resize_durable(&mut self, len: usize) {
         let old_len = self.committed.len();
-        self.committed.resize(len, 0);
+        self.committed.resize(len);
         if len < old_len {
             self.durable_keys.take_holes_past(len as u64);
         }
@@ -906,7 +912,7 @@ impl FileImage {
             self.lied.set(index);
             lied.push(sector);
         } else {
-            self.committed[range.clone()].copy_from_slice(&self.visible[range.clone()]);
+            self.committed.take(&self.visible, range.clone());
             self.commit_keys(sector);
             self.heal_immune(sector, weight);
             self.commit_marks(sector, &range);
@@ -953,8 +959,7 @@ impl FileImage {
             let whole = !shared.is_empty() && shared == self.visible_bounds(sector);
             let revert = revert && !self.must_heal(sector, weight);
             if revert && whole && !self.lied.is_set(index) {
-                let bytes = self.committed[shared.clone()].to_vec();
-                self.visible[shared].copy_from_slice(&bytes);
+                self.visible.take(&self.committed, shared);
                 self.revert_keys(sector);
                 // The sector reads its durable bytes again, so it takes
                 // their marks back: a rot the dropped write had healed, or
@@ -1061,14 +1066,9 @@ impl FileImage {
             let shared = self.shared_bounds(sector);
             let visible = self.visible_bounds(sector);
             let fill = self.fill.sector(sector);
-            let base = visible.start;
-            for at in visible {
-                self.visible[at] = if shared.contains(&at) {
-                    self.committed[at]
-                } else {
-                    fill[at - base]
-                };
-            }
+            self.visible.take(&self.committed, shared.clone());
+            let past = visible.start + shared.len()..visible.end;
+            self.visible[past].copy_from_slice(&fill[shared.len()..visible.len()]);
             self.revert_keys(sector);
             self.stranded.clear(as_index(sector));
             // The sector reads its durable bytes again, so it takes their
@@ -1267,8 +1267,7 @@ impl FileImage {
         }
 
         // Converge: the surviving durable image is what the reboot sees.
-        self.visible.clear();
-        self.visible.extend_from_slice(&self.committed);
+        self.visible = self.committed.clone();
         self.keys.clone_from(&self.durable_keys);
         self.resize_bitsets();
         for sector in self.durable_allocated.iter_ones() {
@@ -1488,13 +1487,13 @@ impl FileImage {
     fn is_on_disk(&self, at: u64) -> bool {
         let byte = at..at + 1;
         let index = as_index(at);
-        let held = |bytes: &[u8], marks: &DamageMarks| {
+        let held = |bytes: &Pages, marks: &DamageMarks| {
             let flip = if marks.passing_in(&byte) {
                 flip_mask(at)
             } else {
                 0
             };
-            bytes.get(index).map(|held| held ^ flip)
+            bytes.get(index..index + 1).map(|held| held[0] ^ flip)
         };
         let key = |keys: &KeyMap| keys.overlapping(byte.clone()).next().map(|(_, key)| key);
         held(&self.visible, &self.damaged) == held(&self.committed, &self.durable_damaged)
@@ -1821,7 +1820,7 @@ impl FileImage {
     /// What the disk holds: the [`durable_bytes`](Self::durable_bytes), with
     /// those that it serves wrong only for some boots as they are.
     pub(crate) fn held_bytes(&self) -> Vec<u8> {
-        let mut bytes = self.committed.clone();
+        let mut bytes = self.committed.to_vec();
         for offset in self.wrong_reads.keys() {
             if self.durable_damaged.passing_in(&(*offset..offset + 1)) {
                 bytes[as_index(*offset)] ^= flip_mask(*offset);
@@ -1949,7 +1948,7 @@ impl FileImage {
     fn resize_visible(&mut self, new_len: u64, fill: bool) {
         let old_len = self.visible.len();
         let new_len = as_index(new_len);
-        self.visible.resize(new_len, 0);
+        self.visible.resize(new_len);
         self.keys.truncate(new_len as u64);
         self.resize_bitsets();
         if new_len <= old_len {
@@ -2276,10 +2275,7 @@ impl FileImage {
     /// Commit one dirty sector honestly: the visible bytes become durable.
     fn commit_sector(&mut self, sector: u64) {
         let range = self.shared_bounds(sector);
-        if !range.is_empty() {
-            let bytes = self.visible[range.clone()].to_vec();
-            self.committed[range.clone()].copy_from_slice(&bytes);
-        }
+        self.committed.take(&self.visible, range.clone());
         self.commit_keys(sector);
         let index = as_index(sector);
         self.commit_marks(sector, &range);
@@ -2352,7 +2348,7 @@ impl FileImage {
         let is_wrong = |at: &usize| {
             unreadable
                 || wrong.contains(&(bytes.start + *at as u64))
-                || self.visible.get(start + at) != held.get(*at)
+                || self.visible.get(start + at..start + at + 1) != held.get(*at..at + 1)
                 || (self.faults.within(start + at..start + at + 1))
                     .next()
                     .is_some()
@@ -2577,8 +2573,7 @@ impl FileImage {
                         return self.apply_outcome(sector, CrashOutcome::KeptOld, cut);
                     }
                 }
-                let bytes = self.visible[kept.clone()].to_vec();
-                self.committed[kept.clone()].copy_from_slice(&bytes);
+                self.committed.take(&self.visible, kept.clone());
                 self.commit_keys(sector);
                 self.commit_marks(sector, &kept);
                 if let Some((first, last)) = torn {
@@ -2672,7 +2667,11 @@ pub(super) fn as_index(value: u64) -> usize {
 /// Fill the bytes an image just gained with the file's fill pattern, so a
 /// never-written region reads the same whether it is reached through the
 /// visible image or through the durable one.
-fn fill_extension(image: &mut [u8], old_len: usize, fill: FillPattern) {
+fn fill_extension(image: &mut Pages, old_len: usize, fill: FillPattern) {
+    if !fill.garbage {
+        // The bytes gained are zeros already.
+        return;
+    }
     let new_len = image.len();
     for sector in (old_len / SECTOR_SIZE)..new_len.div_ceil(SECTOR_SIZE) {
         let start = (sector * SECTOR_SIZE).max(old_len);
@@ -4050,7 +4049,7 @@ mod tests {
                 &image.durable_faults,
             ),
         ] {
-            for (at, byte) in bytes.iter().enumerate() {
+            for (at, byte) in bytes.to_vec().into_iter().enumerate() {
                 let here = at as u64..at as u64 + 1;
                 let odd = byte % 2 == 1;
                 let latent = faults.0.contains_key(&at) && !torn.contains(&at);
@@ -4327,7 +4326,7 @@ mod tests {
         let mut rolled_back = 0;
         for (seed, shorn) in (0..64).map(|seed| (seed, [0.0, 1.0][as_index(seed % 2)])) {
             let mut image = synced_sector();
-            let right = image.visible_bytes().to_vec();
+            let right = image.visible_bytes();
             assert!(image.corrupt_reads(100..101, 1));
             image.write(0, &right);
             seeded(seed);
@@ -4351,7 +4350,7 @@ mod tests {
         let mut outcomes = BTreeSet::new();
         for seed in 0..64 {
             let mut image = synced_sector();
-            let right = image.visible_bytes().to_vec();
+            let right = image.visible_bytes();
             assert!(image.corrupt_bytes(100..101));
             image.write(0, &right);
             seeded(seed);
@@ -4701,7 +4700,7 @@ mod tests {
                     }
                     _ => {}
                 }
-                seen.push(image.visible_bytes().to_vec());
+                seen.push(image.visible_bytes());
 
                 let durable = image.durable_bytes();
                 let lengths = seen[length_floor..].iter().map(Vec::len);

@@ -109,7 +109,7 @@ A sync is the only barrier a file has. Everything written since the last one is 
 
 A sync covers what completed **before you called it**, and nothing more. A write, a growth or a rename that completes while the sync still runs stays unsynced, and the next crash can lose it. So a group commit that appends to the log during an `fsync` must not acknowledge the late entries with it. `sync_dir` follows the same rule for names. Two late changes can become durable all the same, as on a real disk: bytes written into a sector that the sync already had to flush, and a truncation.
 
-Every simulated file keeps two images: the **durable** bytes as of the last successful sync, and the **visible** bytes reads observe. A write dirties sectors (512 bytes, `SECTOR_SIZE`) in the visible image. A sync commits the ones that were dirty when it was issued. On a crash each dirty sector resolves **independently**:
+Every simulated file keeps two images: the **durable** bytes as of the last successful sync, and the **visible** bytes reads observe. A write dirties sectors (512 bytes, `SECTOR_SIZE`) in the visible image. A sync commits the ones that were dirty when it was issued. The two images share the memory of each 4 KiB page that holds the same bytes, so a synced file costs little more than its size. On a crash each dirty sector resolves **independently**:
 
 | `CrashOutcome` | The sector afterwards |
 |----------------|-----------------------|

@@ -1,4 +1,10 @@
-//! What `record!` costs in memory: the keys on the bytes (a visible and a
+//! What a simulated disk costs in memory.
+//!
+//! A synced file is there one time, although the disk keeps a visible and a
+//! durable image of it, and a quiet live run, such as one behind a web page,
+//! does not grow with its age.
+//!
+//! What `record!` costs: the keys on the bytes (a visible and a
 //! durable copy) and the declarations the record book keeps.
 //!
 //! One store writes and syncs many records of 4 KiB, each declared with
@@ -10,8 +16,14 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
-use moonpool_sim::{SimWorld, StorageConfiguration};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use moonpool_core::{OpenOptions, StorageFile, StorageProvider, TimeProvider};
+use moonpool_sim::{
+    LiveStatus, Process, SimContext, SimWorld, SimulationBuilder, SimulationError,
+    SimulationResult, StorageConfiguration, Workload,
+};
 
 /// The live heap of the binary, in bytes.
 static LIVE: AtomicIsize = AtomicIsize::new(0);
@@ -40,6 +52,9 @@ fn size(layout: Layout) -> isize {
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
+
+/// One test at a time counts the heap.
+static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const RECORDS: u64 = 2000;
 const RECORD: u64 = 4096;
@@ -78,7 +93,21 @@ fn held(declare: bool) -> isize {
 }
 
 #[test]
+fn a_synced_file_is_in_memory_one_time() {
+    let _one = ONE.lock().expect("no other test failed");
+    let held = held(false);
+    let written = isize::try_from(RECORDS * RECORD).expect("small");
+    eprintln!("a file of {written} bytes costs {held} bytes");
+    // Two images that share no page cost twice the file.
+    assert!(
+        held * 100 < written * 125,
+        "a synced file of {written} bytes costs {held} bytes"
+    );
+}
+
+#[test]
 fn a_record_costs_a_small_share_of_its_bytes() {
+    let _one = ONE.lock().expect("no other test failed");
     let plain = held(false);
     let declared = held(true);
     let per_record = (declared - plain) / isize::try_from(RECORDS).expect("small");
@@ -94,4 +123,92 @@ fn a_record_costs_a_small_share_of_its_bytes() {
         per_record < 600,
         "record! costs {per_record} bytes for each record of 4 KiB"
     );
+}
+
+/// The bytes of the file that a [`Ring`] writes over and over.
+const RING: u64 = 1 << 20;
+
+/// Fills a file, then writes one block of it and syncs, five times a second.
+struct Ring;
+
+#[async_trait]
+impl Process for Ring {
+    fn name(&self) -> &'static str {
+        "ring"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        let io = |error: std::io::Error| SimulationError::InvalidState(error.to_string());
+        let file = ctx
+            .storage()
+            .open("ring", OpenOptions::create_write())
+            .await
+            .map_err(io)?;
+        file.write_at(0, &vec![1; usize::try_from(RING).expect("small")])
+            .await
+            .map_err(io)?;
+        file.sync_all().await.map_err(io)?;
+        let mut round = 0_u64;
+        while !ctx.shutdown().is_cancelled() {
+            // A block that lies over two pages, with other bytes each time.
+            let at = (round * 4096 + 2048) % (RING - 4096);
+            let byte = u8::try_from(round % 251).expect("under 251");
+            file.write_at(at, &[byte; 4096]).await.map_err(io)?;
+            file.sync_all().await.map_err(io)?;
+            round += 1;
+            if ctx.time().sleep(Duration::from_millis(200)).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Waits until the run is dropped.
+struct Watch;
+
+#[async_trait]
+impl Workload for Watch {
+    fn name(&self) -> &'static str {
+        "watch"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        ctx.shutdown().cancelled().await;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_quiet_live_run_does_not_grow() {
+    const NODES: u64 = 3;
+    let _one = ONE.lock().expect("no other test failed");
+    let mut sim = SimulationBuilder::new()
+        .processes(3, || Box::new(Ring))
+        .workload(Watch)
+        .capture_timeline(false)
+        .set_iterations(1)
+        .set_debug_seeds(vec![42])
+        .live()
+        .expect("a live run");
+    // The tables of the assertions are there from now on: they are on the heap
+    // when the explorer is not built in, and they are no part of a disk.
+    let before = LIVE.load(Ordering::Relaxed);
+    let clock = sim.clock();
+    let disks = isize::try_from(NODES * RING).expect("small");
+    let mut held = Vec::new();
+    // Ten minutes: each node goes over its file about twelve times.
+    for minute in (2..=10).step_by(2) {
+        let until = Duration::from_secs(minute * 60);
+        let status = sim.advance(&mut || clock.now() >= until);
+        assert!(matches!(status, LiveStatus::Running), "{status:?}");
+        held.push(LIVE.load(Ordering::Relaxed) - before);
+    }
+    eprintln!("disks of {disks} bytes cost {held:?} bytes, every two minutes");
+    for held in held {
+        assert!(
+            held * 100 < disks * 125,
+            "disks of {disks} bytes cost {held} bytes"
+        );
+    }
 }
