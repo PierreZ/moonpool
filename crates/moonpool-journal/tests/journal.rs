@@ -3095,6 +3095,26 @@ async fn damage(sim: &mut SimWorld, at: &Layout, (hint, entry): (bool, bool)) {
     }
 }
 
+/// The hole after a lost write is at the end of the pair, where no later
+/// record shows it.
+#[test]
+fn a_merge_finds_the_last_entry_after_a_lost_one() {
+    runtime().block_on(async {
+        let mut sim = sim(955);
+        let mut journal = create(&mut sim).await;
+        let batch: Vec<_> = (1..=3).map(|at| (at, 1, 100)).collect();
+        journal = put(&mut sim, journal, &batch).await;
+        drop(journal);
+        let mut journal = reopen_in_one_stretch(&mut sim).await;
+        let first = layout(&mut sim, &mut journal, 1).await;
+        let last = layout(&mut sim, &mut journal, 3).await;
+        let journal = put(&mut sim, journal, &[(1, 2, 100)]).await;
+        damage(&mut sim, &first, (true, true)).await;
+        damage(&mut sim, &last, (true, false)).await;
+        merge_keeps_all(&mut sim, journal, 3, &[1]).await;
+    });
+}
+
 /// The data block of a later batch lies over a dead write, after one that
 /// lost both copies. The merge still finds the live writes between them.
 #[test]
