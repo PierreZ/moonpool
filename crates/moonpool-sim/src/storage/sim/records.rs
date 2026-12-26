@@ -384,15 +384,18 @@ impl Location {
         // The last sync can show the key in a hole that another record made.
         let there = carried + length(&self.absent);
         let all = length([&self.bytes]);
-        if there >= all || carried == 0 || self.is_retired(reading) {
-            return there >= all || carried > 0;
+        if carried == 0 {
+            return all == 0;
+        }
+        if there >= all || self.is_retired(reading) {
+            return true;
         }
         self.overtaken.as_ref().is_some_and(|taken| {
             // A hole that a later declaration took counts one time.
             let holes: u64 = (parts(taken).iter())
                 .flat_map(|part| self.absent.iter().map(|hole| overlap(part, hole)))
                 .sum();
-            there + length(parts(taken)) - holes == all
+            there + length(parts(taken)) - holes >= all
         })
     }
 
@@ -677,6 +680,18 @@ struct Place {
 }
 
 impl Place {
+    /// What the disk shows of a location that the code keeps and of which it
+    /// has no byte: one byte says that the hole is there.
+    fn of_hole(key: Key) -> Self {
+        let (number, index) = split_key(key);
+        Self {
+            number,
+            index,
+            carried: 1,
+            damaged: false,
+        }
+    }
+
     /// Whether `hits` strike bytes that carry its key in `keys`. The key can
     /// stand on bytes outside the location too: a record that is written
     /// again shorter keeps its key on the old bytes.
@@ -1047,7 +1062,9 @@ impl RecordBook {
     /// The location `key` adopted `bytes`, which an earlier declaration of
     /// its record held: they are landed for it. `others` are the parts of the
     /// location that another record has now, for good or until a crash.
-    fn adopted(&mut self, key: Key, bytes: &[Range<u64>], others: &OfOthers) {
+    /// `is_gone` says that the code keeps the location and that the disk has
+    /// nothing of it: all of it is a hole.
+    fn adopted(&mut self, key: Key, (bytes, is_gone): (&[Range<u64>], bool), others: &OfOthers) {
         let number = split_key(key).0;
         let mut has_hole = false;
         let mut has_padding = false;
@@ -1056,7 +1073,7 @@ impl RecordBook {
                 cut_from(&mut location.unwritten, run);
                 location.adopted.push(run.clone());
             }
-            if location.kept && !bytes.is_empty() {
+            if location.kept && (is_gone || !bytes.is_empty()) {
                 // The code writes no more here. When it does all the same,
                 // the write keeps the key, as one over adopted bytes.
                 let mut absent = std::mem::take(&mut location.unwritten);
@@ -1083,7 +1100,7 @@ impl RecordBook {
         if has_padding {
             self.overtaken.insert(number);
         }
-        if !bytes.is_empty() {
+        if is_gone || !bytes.is_empty() {
             self.adopting.insert(number);
         }
         if let Some(declaration) = self.declarations.edit(number)
@@ -1618,6 +1635,11 @@ impl RecordBook {
                     .map_or(0, |at| overlap(&bytes, &at.bytes));
                 *carried.entry(number).or_default().entry(index).or_default() += inside;
             }
+            for (_, key) in map.open_holes() {
+                let hole = Place::of_hole(key);
+                let locations = carried.entry(hole.number).or_default();
+                *locations.entry(hole.index).or_default() += hole.carried;
+            }
         }
         carried
     }
@@ -1638,13 +1660,15 @@ impl RecordBook {
     }
 
     /// Forget every declaration that is not pending and has no key on any
-    /// of `images`.
+    /// of `images`, nor lost one there to a torn write.
     pub(crate) fn sweep<'a>(&mut self, images: impl IntoIterator<Item = &'a FileImage>) {
         let mut live: BTreeSet<u64> = self.pending.iter().copied().collect();
         for image in images {
             for map in [image.keys(), image.durable_keys()] {
-                live.extend(map.runs().map(|(_, key)| split_key(key).0));
+                let keys = map.runs().chain(map.open_holes());
+                live.extend(keys.map(|(_, key)| split_key(key).0));
             }
+            live.extend(image.torn_keys().map(|key| split_key(key).0));
         }
         self.declarations.keep_only(&live);
         let declarations = &self.declarations;
@@ -2101,18 +2125,7 @@ impl RecordBook {
         &self,
         images: impl IntoIterator<Item = &'a FileImage>,
     ) -> Vec<crate::storage::RecordCopy> {
-        let mut carried: BTreeMap<u64, BTreeMap<u16, u64>> = BTreeMap::new();
-        for image in images {
-            for (bytes, key) in image.keys().runs() {
-                let (number, index) = split_key(key);
-                let inside = self
-                    .declarations
-                    .get(&number)
-                    .and_then(|declaration| declaration.locations.get(usize::from(index)))
-                    .map_or(0, |at| overlap(&bytes, &at.bytes));
-                *carried.entry(number).or_default().entry(index).or_default() += inside;
-            }
-        }
+        let carried = self.carried(images.into_iter().map(FileImage::keys));
         let mut last: BTreeMap<(&str, &str, u64), (u64, &Declaration, bool)> = BTreeMap::new();
         for (number, locations) in &carried {
             let Some(declaration) = self
@@ -2708,6 +2721,22 @@ impl Hypothesis {
         runs
     }
 
+    /// The whole locations that the code keeps in the file at `path` though
+    /// the disk has nothing of them, once the fault's write landed.
+    fn holes_of(&self, path: &str, image: &FileImage) -> Vec<(Range<u64>, Key)> {
+        let held = self.keys_of(image);
+        let rekey = self.rekey.as_ref().filter(|rekey| rekey.path == path);
+        let Some(Rekey { bytes, keys, .. }) = rekey else {
+            return held.open_holes().collect();
+        };
+        let mut held = held.clone();
+        held.clear(bytes.clone());
+        for (run, key) in keys {
+            held.assign(run.clone(), *key);
+        }
+        held.open_holes().collect()
+    }
+
     /// Whether some byte of `path` may be damaged, on the disk or by this
     /// fault. When not, [`Self::bare_in`] finds nothing there.
     fn may_hurt(&self, path: &str, image: &FileImage) -> bool {
@@ -3159,10 +3188,13 @@ impl StorageEngine {
     /// it, takes the new key, now and at the last sync, and counts as
     /// landed. The code says again what those bytes hold: it rewrites
     /// part of a record (a hint block) and keeps the rest where it is.
+    /// Where the code keeps a location and the disk shows nothing of the
+    /// record, all of it is a hole ([`FileImage::add_hole`]).
     /// Answers the last declaration whose bytes, as the disk shows them now,
     /// it adopted at a location that the code keeps.
     fn adopt(&mut self, ip: IpAddr, number: u64) -> Option<u64> {
         let mut last = None;
+        let (mut named, mut any_gone) = (None, false);
         for (index, (path, bytes, key)) in (self.state.records.locations_of(number))
             .into_iter()
             .enumerate()
@@ -3175,12 +3207,21 @@ impl StorageEngine {
             else {
                 continue;
             };
-            let Some(file) = self.state.files.get(&file_id) else {
+            let Some(file) = self.state.files.get_mut(&file_id) else {
                 continue;
             };
             let records = &self.state.records;
             let kept = (records.declarations.get(&number))
                 .is_some_and(|declaration| declaration.locations[index].kept);
+            if kept {
+                // The code found the record there by reading it, also where a
+                // crash tore the sector beside it.
+                for (part, old) in file.image.intact_torn_keys(&bytes) {
+                    if records.same_record(old, number) {
+                        file.image.key_again(part, old);
+                    }
+                }
+            }
             // Landed are the bytes the disk shows now; a key left only in
             // the durable map (bytes overwritten since the last sync) moves
             // too, but those bytes do not hold the record.
@@ -3193,16 +3234,33 @@ impl StorageEngine {
                 for (run, old) in map.touching(bytes.clone()) {
                     if records.same_record(old, number) {
                         if visible {
+                            let old = Some(split_key(old).0);
+                            named = named.max(old);
                             if kept {
-                                last = last.max(Some(split_key(old).0));
+                                last = last.max(old);
                             }
                             taken.push(run);
                         }
                         old_keys.push(old);
                     }
                 }
+                for (_, old) in map.open_holes_on(&bytes) {
+                    if records.same_record(old, number) {
+                        if kept {
+                            last = last.max(Some(split_key(old).0));
+                        }
+                        old_keys.push(old);
+                    }
+                }
             }
-            if old_keys.is_empty() {
+            let is_gone = kept && taken.is_empty() && !bytes.is_empty();
+            if is_gone {
+                let torn = file.image.torn_keys_on(&bytes);
+                let torn = torn.filter(|old| records.same_record(*old, number));
+                named = named.max(torn.map(|old| split_key(old).0).max());
+            }
+            any_gone |= is_gone;
+            if old_keys.is_empty() && !kept {
                 continue;
             }
             let others = if kept {
@@ -3212,6 +3270,9 @@ impl StorageEngine {
             };
             if let Some(file) = self.state.files.get_mut(&file_id) {
                 file.image.adopt(&old_keys, key);
+                if is_gone {
+                    file.image.add_hole(&bytes, key);
+                }
             }
             self.state.records.retire(old_keys);
             let landed: Vec<Range<u64>> = taken
@@ -3219,9 +3280,11 @@ impl StorageEngine {
                 .map(|run| run.start.max(bytes.start)..run.end.min(bytes.end))
                 .filter(|run| !run.is_empty())
                 .collect();
-            self.state.records.adopted(key, &landed, &others);
+            self.state.records.adopted(key, (&landed, is_gone), &others);
         }
-        last
+        // A copy with nothing left of its entry is known by its hint, or by
+        // what the crash tore.
+        last.or(named.filter(|_| any_gone))
     }
 
     /// The keys that a write of `len` bytes at `offset` to `file_id`, made
@@ -3266,13 +3329,23 @@ impl StorageEngine {
         self.state.note_unfinished(file_id, asked, len);
         if let Some(file) = self.state.files.get_mut(&file_id) {
             let bytes = asked.start..asked.start.saturating_add(len as u64);
-            let replaced: Vec<(Range<u64>, Key)> = file
+            let mut replaced: Vec<(Range<u64>, Key)> = file
                 .image
                 .keys()
                 .overlapping(bytes.clone())
                 .filter(|(_, key)| !keys.iter().any(|(_, new)| new == key))
                 .collect();
+            let mut for_no_record: Vec<Range<u64>> = std::iter::once(bytes.clone()).collect();
+            for (run, _) in keys {
+                cut_from(&mut for_no_record, run);
+            }
+            // Before the keys: those of a write that the disk lost are
+            // durable at once, with the holes.
+            for part in &for_no_record {
+                replaced.extend(file.image.overwrite_holes(part));
+            }
             file.image.rekey(bytes, keys);
+            replaced.extend(file.image.take_covered_holes());
             self.state.records.give_away(file_id, replaced);
         }
         if issued.is_empty() {

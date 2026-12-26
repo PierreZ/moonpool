@@ -110,15 +110,20 @@ impl Location {
     /// other locations. A journal says it of an entry when it writes only
     /// the hint of that entry again.
     ///
-    /// When an earlier declaration of the record landed bytes there, the
-    /// code holds the record from this declaration on, and the simulator
+    /// The code holds the record from this declaration on, and the simulator
     /// waits for no write: a crash before the writes of the other locations
     /// does not abandon it. Bytes there that never landed are a hole: the
     /// record is damaged, by an act of the code, until the code writes it
     /// again. When a declaration of another record still waits for a write of
     /// these bytes, a write that lands here is the one of that record. When
-    /// nothing of the record landed there, this is a location as
-    /// [`new`](Self::new) makes it.
+    /// nothing of the record is left there (a crash lost its only sector, and
+    /// a journal still knows it from its hint), all of it is a hole, except
+    /// the bytes of other records. What a crash tore, but the file still
+    /// holds as the code wrote it, is no hole.
+    ///
+    /// Keep only what an earlier `record!` of the same record named: the
+    /// simulator knows no other bytes, and counts them as a hole. A file that
+    /// is not there holds no location, and its lost name has its own price.
     pub fn kept(path: impl AsRef<Path>, bytes: Range<u64>) -> Self {
         Self {
             kept: true,

@@ -747,7 +747,10 @@ impl StorageEngine {
                 handle_id: pending.handle_id,
             });
         };
-        let gone = file.image.keys_past(new_len);
+        let mut gone = file.image.keys_past(new_len);
+        if new_len < file.image.size() {
+            gone.extend(file.image.take_holes_past(new_len));
+        }
         file.image.set_len(new_len);
         self.state.records.give_away(pending.file_id, gone);
         Ok(())

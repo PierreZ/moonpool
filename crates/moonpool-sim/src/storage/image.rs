@@ -362,11 +362,27 @@ pub struct FileImage {
     keys: KeyMap,
     /// The keys of the durable bytes: what a crash brings back.
     durable_keys: KeyMap,
+    /// The keys that the last torn write of each sector lost.
+    torn_writes: BTreeMap<u64, Vec<TornWrite>>,
     /// The length of the last whole-file sync issued while the file was
     /// shorter than its durable bytes. When the file grows again, the
     /// durable image takes that shrink first, so the bytes that it cut off
     /// can never pass for the ones of the growth.
     cut: Option<usize>,
+}
+
+/// A record in a sector that a crash tore before any of it was durable: the
+/// crash took its key, and some of its bytes can still read as written.
+#[derive(Debug, Clone)]
+struct TornWrite {
+    /// The bytes of the record, all in one sector.
+    bytes: Range<u64>,
+    key: Key,
+    /// What the cache held there before the crash.
+    held: Vec<u8>,
+    /// From the first to the last byte that a fault had made wrong already: a
+    /// write that never reached the disk left the old bytes there.
+    wrong: Range<u64>,
 }
 
 /// One byte that the disk serves wrong for some boots.
@@ -438,6 +454,7 @@ impl FileImage {
             durable_allocated: SectorBitSet::new(0),
             keys: KeyMap::default(),
             durable_keys: KeyMap::default(),
+            torn_writes: BTreeMap::new(),
             cut: None,
         };
         image.resize_visible(size, true);
@@ -625,7 +642,78 @@ impl FileImage {
             for run in runs {
                 map.assign(run, new);
             }
+            map.forget_holes(old);
         }
+    }
+
+    /// The keys that a crash took off `bytes` with a torn write, each with the
+    /// parts of the write that still read as they were written and that have
+    /// no other key since.
+    pub(crate) fn intact_torn_keys(&self, bytes: &Range<u64>) -> Vec<(Range<u64>, Key)> {
+        let mut intact = Vec::new();
+        for write in self.torn_writes_on(bytes) {
+            for part in self.intact_ends(write) {
+                let part = part.start.max(bytes.start)..part.end.min(bytes.end);
+                let mut held = KeyMap::default();
+                for map in [&self.keys, &self.durable_keys] {
+                    for (run, key) in map.overlapping(part.clone()) {
+                        held.assign(run, key);
+                    }
+                }
+                let free = held.gaps(part);
+                intact.extend(free.into_iter().map(|part| (part, write.key)));
+            }
+        }
+        intact
+    }
+
+    /// The keys that a crash took off `bytes` with a torn write.
+    pub(crate) fn torn_keys_on(&self, bytes: &Range<u64>) -> impl Iterator<Item = Key> {
+        self.torn_writes_on(bytes).map(|write| write.key)
+    }
+
+    fn torn_writes_on(&self, bytes: &Range<u64>) -> impl Iterator<Item = &TornWrite> {
+        let on =
+            |write: &&TornWrite| write.bytes.start < bytes.end && bytes.start < write.bytes.end;
+        let sectors = bytes.start / SECTOR_SIZE as u64..bytes.end.div_ceil(SECTOR_SIZE as u64);
+        (self.torn_writes.range(sectors))
+            .flat_map(|(_, writes)| writes)
+            .filter(on)
+    }
+
+    /// The keys that the torn writes of this file lost.
+    pub(crate) fn torn_keys(&self) -> impl Iterator<Item = Key> + '_ {
+        (self.torn_writes.values().flatten()).map(|write| write.key)
+    }
+
+    /// Give `key` to `bytes`, for reads and in the durable image.
+    pub(crate) fn key_again(&mut self, bytes: Range<u64>, key: Key) {
+        self.keys.assign(bytes.clone(), key);
+        self.durable_keys.assign(bytes, key);
+    }
+
+    /// The code keeps the location `key` at `bytes`, and a crash left nothing
+    /// of it.
+    pub(crate) fn add_hole(&mut self, bytes: &Range<u64>, key: Key) {
+        self.keys.add_hole(bytes.clone(), key);
+        self.durable_keys.add_hole(bytes.clone(), key);
+    }
+
+    /// A write landed: the holes that it covered last with other records are
+    /// no longer kept.
+    pub(crate) fn take_covered_holes(&mut self) -> Vec<(Range<u64>, Key)> {
+        self.keys.take_covered_holes()
+    }
+
+    /// The code wrote `bytes` for no record (see
+    /// [`KeyMap::overwrite_holes`]).
+    pub(crate) fn overwrite_holes(&mut self, bytes: &Range<u64>) -> Vec<(Range<u64>, Key)> {
+        self.keys.overwrite_holes(bytes)
+    }
+
+    /// The code cut the file to `len` bytes: it keeps nothing past them.
+    pub(crate) fn take_holes_past(&mut self, len: u64) -> Vec<(Range<u64>, Key)> {
+        self.keys.take_holes_past(len)
     }
 
     /// The keys that reads see on the bytes from `len` to the end, each with
@@ -754,6 +842,12 @@ impl FileImage {
         if durable_len != self.committed.len() {
             self.resize_durable(durable_len);
         }
+        if point.whole_file && size >= point.len {
+            // No sector holds a hole past the end that reads see, so the sync
+            // of the length makes it durable that the code cut one off. A
+            // sector before that end carries its holes when it is flushed.
+            self.durable_keys.copy_holes_past(&self.keys, size as u64);
+        }
         if self
             .flushable_sectors()
             .iter()
@@ -773,6 +867,9 @@ impl FileImage {
     fn resize_durable(&mut self, len: usize) {
         let old_len = self.committed.len();
         self.committed.resize(len, 0);
+        if len < old_len {
+            self.durable_keys.take_holes_past(len as u64);
+        }
         fill_extension(&mut self.committed, old_len, self.fill);
         self.durable_keys.truncate(len as u64);
         self.durable_damaged.resize(len as u64);
@@ -1122,6 +1219,7 @@ impl FileImage {
                 } else {
                     outcome
                 };
+                let written = (!durable).then(|| self.written_in(sector));
                 let outcome = self.apply_outcome(sector, outcome, cut);
                 let rolled_back = if outcome == CrashOutcome::KeptOld {
                     self.take_back(sector, durable, weight, &mut report)
@@ -1139,6 +1237,7 @@ impl FileImage {
                     self.damaged.clear(sector);
                     self.durable_damaged.clear(sector);
                     self.durable_keys.clear(start..start + SECTOR_SIZE as u64);
+                    self.note_torn(sector, written.unwrap_or_default());
                 } else {
                     // A growth that survived put the fill pattern past the
                     // durable end: those bytes had no old value.
@@ -1990,6 +2089,7 @@ impl FileImage {
                 // comes back at a sector boundary between the two lengths.
                 assert_reachable!("disk crash: an unsynced growth survived in part");
                 self.resize_durable(partial);
+                self.note_torn_past(partial);
                 self.visible.truncate(partial);
                 self.keys.truncate(partial as u64);
                 self.resize_bitsets();
@@ -1997,6 +2097,7 @@ impl FileImage {
             } else {
                 assert_reachable!("disk crash: an unsynced length change reverted");
                 let durable = self.committed.len();
+                self.note_torn_past(durable);
                 self.visible.truncate(durable);
                 self.keys.truncate(durable as u64);
                 self.resize_bitsets();
@@ -2194,6 +2295,75 @@ impl FileImage {
         if !durable.is_empty() {
             self.durable_keys.copy_from(&self.keys, durable);
         }
+    }
+
+    /// A crash cuts the file to `len` bytes: it takes what reads saw past them.
+    fn note_torn_past(&mut self, len: usize) {
+        for sector in
+            super::faults::sector_range(len as u64, self.visible.len().saturating_sub(len))
+        {
+            self.note_torn(sector, self.written_in(sector));
+        }
+    }
+
+    /// A crash tore `sector`, which held `writes`.
+    fn note_torn(&mut self, sector: u64, writes: Vec<TornWrite>) {
+        if writes.is_empty() {
+            self.torn_writes.remove(&sector);
+        } else {
+            self.torn_writes.insert(sector, writes);
+        }
+    }
+
+    /// The records that reads see in `sector`, each with what its bytes hold.
+    fn written_in(&self, sector: u64) -> Vec<TornWrite> {
+        let range = clamp_sector(sector, self.visible.len());
+        let bytes = range.start as u64..range.end as u64;
+        (self.keys.overlapping(bytes.clone()))
+            .map(|(run, key)| {
+                let bytes = run.start.max(bytes.start)..run.end.min(bytes.end);
+                let held = self.visible[as_index(bytes.start)..as_index(bytes.end)].to_vec();
+                let is_wrong = |at: &u64| self.damaged.overlaps(&(*at..at + 1));
+                let wrong = if self.damaged.overlaps(&bytes) {
+                    let first = bytes.clone().find(is_wrong).unwrap_or(bytes.end);
+                    let last = bytes.clone().rfind(is_wrong).map_or(first, |at| at + 1);
+                    first..last
+                } else {
+                    bytes.end..bytes.end
+                };
+                TornWrite {
+                    bytes,
+                    key,
+                    held,
+                    wrong,
+                }
+            })
+            .collect()
+    }
+
+    /// The parts of the torn `write` before the first and after the last byte
+    /// that a read does not give as the write held it.
+    fn intact_ends(&self, write: &TornWrite) -> [Range<u64>; 2] {
+        let TornWrite {
+            bytes, held, wrong, ..
+        } = write;
+        let start = as_index(bytes.start);
+        let unreadable = (self.unreadable).is_set(as_index(bytes.start / SECTOR_SIZE as u64));
+        let is_wrong = |at: &usize| {
+            unreadable
+                || wrong.contains(&(bytes.start + *at as u64))
+                || self.visible.get(start + at) != held.get(*at)
+                || (self.faults.within(start + at..start + at + 1))
+                    .next()
+                    .is_some()
+        };
+        let all = 0..held.len();
+        let first = all.clone().find(is_wrong).unwrap_or(all.end) as u64;
+        let last = all.clone().rfind(is_wrong).map_or(all.end, |at| at + 1) as u64;
+        [
+            bytes.start..bytes.start + first,
+            bytes.start + last..bytes.end,
+        ]
     }
 
     /// The sector's visible bytes are its durable ones again: so are their

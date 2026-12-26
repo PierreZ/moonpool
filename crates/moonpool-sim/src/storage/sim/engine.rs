@@ -18,7 +18,7 @@ use super::{
         SyncedNames, Wait, WritebackErrors,
     },
 };
-use crate::storage::keys::split_key;
+use crate::storage::keys::{Key, split_key};
 use crate::{
     assert_reachable,
     chaos::fault_events::SimFaultEvent,
@@ -344,7 +344,8 @@ impl StorageEngine {
             if options.is_truncate()
                 && let Some(file) = self.state.files.get_mut(&existing_id)
             {
-                let gone = file.image.keys_past(0);
+                let mut gone = file.image.keys_past(0);
+                gone.extend(file.image.take_holes_past(0));
                 file.image.set_len(0);
                 self.state.records.give_away(existing_id, gone);
             }
@@ -555,8 +556,9 @@ impl StorageEngine {
     /// the keys with it).
     fn retire_keys_of(&mut self, file_id: FileId) {
         if let Some(file) = self.state.files.get(&file_id) {
-            let gone = file.image.keys_past(0);
-            let keys = gone.into_iter().map(|(_, key)| key);
+            let gone = file.image.keys_past(0).into_iter();
+            let gone = gone.chain(file.image.keys().open_holes());
+            let keys: Vec<Key> = gone.map(|(_, key)| key).collect();
             self.state.records.retire(keys);
         }
     }
