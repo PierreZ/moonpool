@@ -183,7 +183,6 @@ impl Workload for Watch {
 fn a_quiet_live_run_does_not_grow() {
     const NODES: u64 = 3;
     let _one = ONE.lock().expect("no other test failed");
-    let before = LIVE.load(Ordering::Relaxed);
     let mut sim = SimulationBuilder::new()
         .processes(3, || Box::new(Ring))
         .workload(Watch)
@@ -192,6 +191,9 @@ fn a_quiet_live_run_does_not_grow() {
         .set_debug_seeds(vec![42])
         .live()
         .expect("a live run");
+    // The tables of the assertions are there from now on: they are on the heap
+    // when the explorer is not built in, and they are no part of a disk.
+    let before = LIVE.load(Ordering::Relaxed);
     let clock = sim.clock();
     let disks = isize::try_from(NODES * RING).expect("small");
     let mut held = Vec::new();
