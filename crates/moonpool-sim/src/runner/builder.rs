@@ -1208,6 +1208,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// | Configuration | Who gives the rule | What the engine does |
     /// |---|---|---|
     /// | `Random` (the default) | Nobody: the group holds nothing to protect. | Any fault, at any time. |
+    /// | `Unprotected` | Nobody, whatever the code declares. | Any fault, at any time. |
     /// | `Static(rule)` | The harness, once: the rule counts over the machines of the group. | Faults up to the rule, from time zero. |
     /// | `Dynamic` | The code, with [`shard!`](moonpool_buggify::shard!), at each change. | Faults up to the rules declared now. Before the first declaration that names a machine of the group, the group loses no data. A machine that no declaration names is a spare and takes any fault. |
     ///

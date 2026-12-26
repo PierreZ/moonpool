@@ -36,11 +36,14 @@ SimulationBuilder::new()
 
 | `GroupFaults` | Who gives the rule | What the engine does |
 |---|---|---|
-| `Random` (default) | Nobody. The group holds nothing to protect. | Any fault, at any time. |
+| `Random` (default) | Nobody. The group holds nothing to protect. | Any fault, at any time. When the code declares a shard there after all, the engine keeps its rule from that call on. |
+| `Unprotected` | Nobody, whatever the code declares. | Any fault, at any time. |
 | `Static(keep)` | The harness, once. The group is one shard, named `group <name>`, whose members are the machines of the group. | Faults up to `keep`, from time zero. |
 | `Dynamic` | The code, with `shard!`, at each change. | Faults up to the rules declared now. |
 
 Each machine of a `Dynamic` group is held with `Keep::All` until a declaration names that machine: the code may hold data there that it has not declared yet, so no wipe, hold-down or failed disk lands there, while reboots still do. This holds also for a machine the group spawns later, unless a declaration named it before it booted. A machine that a declaration named and that a later call leaves out of every shard is a spare and takes any fault.
+
+`Unprotected` is for a harness that must be able to lose every machine, such as a demo where a person stops them one after the other. The engine records a shard that the code declares only on machines of such groups, so `Shards` shows it, but does not judge it: no fault waits for it, the checks of the engine leave it out, and `slack` and `lost` know nothing of it. One member in another group is enough for the engine to judge the whole shard. Do not use it in a campaign of a system that must keep its data: the engine then takes the last copy.
 
 A machine's copy of a shard is its whole disk. This is true for a shard the code declares, for a `Static` group's shard, and for the hold of a `Dynamic` group on the machines no declaration named yet. The copy is damaged while any file on the disk holds a damaged sector, a crash lost a directory entry, or the disk failed. It is dirty while any file holds a write or a directory entry that is not synced. So a storage fault anywhere on that disk is a damage of the copy, and the engine judges it.
 

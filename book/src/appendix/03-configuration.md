@@ -24,7 +24,7 @@ Every value on this page is read from the current source. The code wins when the
 | `network_fault_mask(NetworkFaultMask)` | `all()` | Remove network fault families after the per-seed draw. |
 | `storage_fault_mask(StorageFaultMask)` | `all()` | Remove storage fault families after the per-seed draw. |
 | `tune_network_chaos(\|chaos\| ..)`, `tune_storage_chaos(\|storage\| ..)` | none | Edit each sampled profile of an enabled surface, after the buggify knobs and before the masks, in call order. A tune must not draw randomness. |
-| `faults(GroupFaults)` | `Random` | Who gives the last group's rule: `Random`, `Static(Keep)` or `Dynamic` (the code, with `shard!`). Panics with no group before it. |
+| `faults(GroupFaults)` | `Random` | Who gives the last group's rule: `Random`, `Unprotected`, `Static(Keep)` or `Dynamic` (the code, with `shard!`). Panics with no group before it. |
 | `only(&[Kind])` | every kind | The fault kinds (`Reboot`, `Stop`, `Wipe`, `Damage`) the fault engine may use on the last group. Without `Damage`, no storage fault of any family. Panics with no group before it. |
 | `swarm_operations()` | off | Draw a per-seed subset of each workload's operation alphabet. |
 | `buggify_activation(f64)` | `DEFAULT_BUGGIFY_ACTIVATION` (0.5) | The chance that a buggify site (`buggify!`, `buggify_knob!`, `hint!`) is active in a seed. `0.0`: no site fires by itself, for a run that a person watches. |
@@ -277,7 +277,7 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 
 | Item | API |
 |------|-----|
-| `GroupFaults` | `Random` (default), `Static(Keep)` (one shard named `group <name>` over the group's machines), `Dynamic` (the code declares with `shard!`; each machine held with `Keep::All` until a declaration names it). |
+| `GroupFaults` | `Random` (default), `Unprotected` (the engine does not judge the shards that the code declares there), `Static(Keep)` (one shard named `group <name>` over the group's machines), `Dynamic` (the code declares with `shard!`; each machine held with `Keep::All` until a declaration names it). |
 | `Kind` | `moonpool_sim::engine::Kind::{Reboot, Stop, Wipe, Damage}`, for `.only(..)`. |
 | `Keep` | `moonpool_sim::Keep`: `Majority` (`n / 2 + 1`), `AllBut(k)` (`n - k`), `All` (`n`), `AtLeast(k)` (capped at `n`). |
 | `shard!` | `shard!(name, keep = k, members = a)`, `shard!(name, members = a, next = b)`, `shard!(name, sets = [a, b, c])`, `shard!(name, gone)`; `repairs = false` and `epoch = e` come last. The last call wins, unless its epoch is below the highest the shard saw. `members` and `next`: iterators of `&str`, `String`, `IpAddr` or `SocketAddr`. |

@@ -50,9 +50,15 @@ pub const SHARD_BOOK_KEY: &str = "moonpool:shard-book";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GroupFaults {
     /// Nobody: the group holds nothing to protect, and takes any fault at
-    /// any time.
+    /// any time. The engine still keeps the rule of a shard that the code
+    /// declares there, but it holds no machine before that call.
     #[default]
     Random,
+    /// Nobody, whatever the code declares: any fault at any time. A shard that
+    /// the code declares only on machines of such groups is recorded, and the
+    /// engine does not judge it. It is for a harness that must be able to lose
+    /// every machine, such as a demo where a person stops them.
+    Unprotected,
     /// The harness, once: the group is one shard whose members are the
     /// machines of the group, with this rule, from time zero.
     Static(Keep),
@@ -274,6 +280,8 @@ struct Book {
     /// The machines a declaration named: they hold no guard, also when
     /// their group spawns them after the call.
     named: BTreeSet<IpAddr>,
+    /// The machines of the `Unprotected` groups.
+    unprotected: BTreeSet<IpAddr>,
     /// The shards a group makes (a `Static` group's shard, a `Dynamic`
     /// group's guard): a retired machine leaves them.
     group_shards: BTreeSet<String>,
@@ -307,6 +315,31 @@ impl Book {
         let names = self.names.as_ref()?;
         let (host, _) = moonpool_core::split_host_port(replica.address()).ok()?;
         names.addresses(host).and_then(|ips| ips.first().copied())
+    }
+
+    /// Whether nobody protects a shard on the machines `named`: the group of
+    /// each one is [`GroupFaults::Unprotected`]. One machine of another group is
+    /// enough for the engine to judge the shard.
+    fn is_unprotected(&self, named: &BTreeSet<IpAddr>) -> bool {
+        !named.is_empty() && named.is_subset(&self.unprotected)
+    }
+
+    /// Gives the engine the `sets` of the shard `name` to judge, on the
+    /// machines `named`, or takes the shard out of it when nobody protects
+    /// them. `false` for a shard with no rule.
+    fn give_to_engine(
+        &mut self,
+        name: &str,
+        keep: Option<Keep>,
+        named: &BTreeSet<IpAddr>,
+        sets: Vec<BTreeSet<IpAddr>>,
+    ) -> bool {
+        if keep.is_some() && self.is_unprotected(named) {
+            self.engine.gone(name);
+            crate::assert_reachable!("shard: the shard of an unprotected group is not judged");
+            return true;
+        }
+        self.engine.declare_sets(name, keep, sets).is_ok()
     }
 
     /// Lift the guard of each machine in `named` ([`GroupFaults::Dynamic`]).
@@ -399,6 +432,7 @@ impl ShardBook {
         }
         match config.faults {
             GroupFaults::Random => {}
+            GroupFaults::Unprotected => book.unprotected.extend(ips),
             GroupFaults::Static(keep) => {
                 let name = static_name(group);
                 if let Some(shard) = book.shards.get_mut(&name) {
@@ -490,6 +524,10 @@ impl ShardBook {
         let sets: Vec<BTreeSet<IpAddr>> = (sets.iter())
             .map(|set| book.ips(set).0.into_iter().collect())
             .collect();
+        // Nothing of a shard that nobody protects is ever judged.
+        if book.is_unprotected(&sets.iter().flatten().copied().collect()) {
+            return true;
+        }
         book.engine.restates(name, *keep, &sets)
             && repairs.is_none_or(|repairs| repairs == book.engine.repairs(name))
     }
@@ -571,7 +609,10 @@ impl ShardBook {
         // declared. The guard lifts once the shard's own call is accepted.
         let named: BTreeSet<IpAddr> = set_ips.iter().flatten().copied().collect();
         let was_moving = book.shards.get(&name).is_some_and(ShardState::is_moving);
-        if book.engine.declare_sets(&name, keep, set_ips).is_err() {
+        // The engine may not know the rule: it does not judge a shard while
+        // nobody protects its machines.
+        let keep = keep.or_else(|| book.shards.get(&name).map(|shard| shard.keep));
+        if !book.give_to_engine(&name, keep, &named, set_ips) {
             book.counts.no_rule += 1;
             tracing::error!(shard = %name, site, "shard declared with no rule: its first declaration must give `keep`");
             crate::assert_always!(
@@ -591,9 +632,7 @@ impl ShardBook {
         if let Some(repairs) = repairs {
             book.engine.set_repairs(&name, repairs);
         }
-        let keep = keep
-            .or_else(|| book.shards.get(&name).map(|shard| shard.keep))
-            .expect("the engine accepted the declaration, so the shard has a rule");
+        let keep = keep.expect("the declaration was accepted, so the shard has a rule");
         let moving = sets.len() > 1;
         if moving && !was_moving {
             book.counts.moves_started += 1;
@@ -1041,7 +1080,8 @@ impl Shards {
 
     /// The copies the shard `name` can still lose now: over its sets, the
     /// least count of clean copies above what its rule needs. `None` for a
-    /// shard that is not declared.
+    /// shard that is not declared, or only on machines of
+    /// [`GroupFaults::Unprotected`] groups.
     ///
     /// The copies are read off the disks first, so damage and repairs since
     /// the engine last judged a fault count.
@@ -1053,7 +1093,8 @@ impl Shards {
 
     /// The machines of the shard `name`, in any of its sets, whose copy is
     /// lost now: down for good, wiped and not refilled, or damaged. Empty
-    /// for a shard that is not declared. Like [`slack`](Self::slack), it
+    /// for a shard that is not declared, or only on machines of
+    /// [`GroupFaults::Unprotected`] groups. Like [`slack`](Self::slack), it
     /// reads the copies off the disks first. A workload uses it to give the
     /// code only what the code can heal from, such as a replica to add that
     /// holds no damage it cannot know of.
@@ -1593,6 +1634,48 @@ mod tests {
         for last in 1..=3 {
             assert!(book.admit(&Fault::Wipe(ip(last))).is_ok());
         }
+    }
+
+    #[test]
+    fn a_shard_of_an_unprotected_group_is_recorded_and_not_judged() {
+        let book = book(3, GroupFaults::Unprotected);
+        let shards = Shards::new(book.clone());
+        let declare = |members: &[u8], next: Option<&[u8]>, keep: Option<Keep>| {
+            book.declare(None, Duration::ZERO, declaration("s", keep, members, next));
+        };
+        declare(&[1, 2], None, Some(Keep::All));
+        declare(&[1, 2], Some(&[2, 3]), None);
+        assert_eq!(shards.counts().moves_started, 1);
+        assert_eq!(
+            shards.slack("s"),
+            None,
+            "the engine does not know the shard"
+        );
+        for last in 1..=3 {
+            assert!(book.admit(&Fault::Stop(ip(last))).is_ok());
+        }
+        assert_eq!(shards.counts().refused_total(), 0);
+        assert_eq!(book.tick(Duration::from_secs(1)), []);
+    }
+
+    #[test]
+    fn one_machine_that_is_protected_protects_its_whole_shard() {
+        let book = book(2, GroupFaults::Unprotected);
+        let dynamic = GroupConfig {
+            faults: GroupFaults::Dynamic,
+            only: None,
+        };
+        book.add_group("others", &[ip(3)], &dynamic);
+        let declare = |members: &[u8], keep: Option<Keep>| {
+            book.declare(None, Duration::ZERO, declaration("s", keep, members, None));
+        };
+        declare(&[1, 2], Some(Keep::All));
+        assert!(book.judge(&Fault::Wipe(ip(1))).is_ok());
+        // The rule of the first call holds from now on.
+        declare(&[1, 3], None);
+        assert!(book.judge(&Fault::Wipe(ip(1))).is_err());
+        declare(&[1, 2], None);
+        assert!(book.judge(&Fault::Wipe(ip(1))).is_ok());
     }
 
     #[test]
