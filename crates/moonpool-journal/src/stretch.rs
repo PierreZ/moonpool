@@ -215,7 +215,7 @@ pub(crate) async fn expand<F: LocalStorageFile>(
     let ranges = hint_ranges(piece.stretches());
     let bytes: u64 = ranges.iter().map(|range| range.end - range.start).sum();
     let mut first = read_bytes_of(files, &ranges).await?;
-    wrong_once(&mut first);
+    let injected = wrong_once(&mut first);
     let mut reads = vec![windows_of(first, tag)];
     let mut out = Expanded {
         writes: Vec::new(),
@@ -233,7 +233,9 @@ pub(crate) async fn expand<F: LocalStorageFile>(
             }
             if let Some(Found { write, header }) = found {
                 if header.is_some() {
-                    reachable!("journal: an expand rebuilt a hint record from its entry");
+                    if !injected {
+                        reachable!("journal: an expand rebuilt a hint record from its entry");
+                    }
                 } else if reads.len() == 2
                     && !matches!(slot_in(&reads[0], write.hint_at), Slot::Valid(_))
                 {
@@ -290,10 +292,11 @@ fn windows_of(read: Vec<HintBytes>, tag: u32) -> Vec<Hints> {
 /// In a simulation, now and then: one block of the first read comes back
 /// wrong or not at all, as from a bus that fails once. The disk is right, and
 /// so is the second read, so no answer of the journal may change.
-fn wrong_once(read: &mut [HintBytes]) {
+/// Whether it did.
+fn wrong_once(read: &mut [HintBytes]) -> bool {
     let blocks: usize = read.iter().map(|(_, bytes, _)| bytes.len() / BLOCK).sum();
     let Some(at) = moonpool_buggify::buggify_pick!(0.05, blocks * 2) else {
-        return;
+        return false;
     };
     let (mut block, fails) = (at / 2, at % 2 == 0);
     for (_, bytes, unreadable) in read {
@@ -306,10 +309,11 @@ fn wrong_once(read: &mut [HintBytes]) {
             } else {
                 bytes[range].iter_mut().for_each(|byte| *byte ^= 0x5A);
             }
-            return;
+            return true;
         }
         block -= held;
     }
+    false
 }
 
 /// The place after `place`, which holds the write `ident`: in the same

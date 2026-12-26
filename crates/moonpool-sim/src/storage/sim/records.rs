@@ -264,6 +264,13 @@ impl Declaration {
         self.held && !at.kept && !at.is_retired(reading)
     }
 
+    /// Whether every byte of it landed one time, or it held its record from the
+    /// start. When the code cuts away one that it never finished, it deletes no
+    /// record: an older copy stays the copy.
+    fn was_whole(&self) -> bool {
+        self.held || self.locations.iter().all(|at| at.unwritten.is_empty())
+    }
+
     /// Whether a part of a kept location never landed.
     fn has_hole(&self) -> bool {
         self.locations.iter().any(|at| !at.absent.is_empty())
@@ -2077,6 +2084,7 @@ impl RecordBook {
                 view.whole.extend(lost.iter().cloned());
                 view.ruined.extend(lost);
             }
+            removed &= declaration.was_whole();
             if complete || removed || (writing && hurt) {
                 // A declaration the code took away stands in the way of
                 // the earlier ones: the code no longer holds the record
@@ -2158,11 +2166,9 @@ impl RecordBook {
                     || declaration.stands_without(at, Reading::Now)
             };
             let complete = declaration.locations.iter().enumerate().all(held);
-            let removed = declaration
-                .locations
-                .iter()
-                .enumerate()
-                .any(|(index, at)| at.is_retired(Reading::Now) && !held((index, at)));
+            let mut locations = declaration.locations.iter().enumerate();
+            let removed = declaration.was_whole()
+                && locations.any(|(index, at)| at.is_retired(Reading::Now) && !held((index, at)));
             if complete || removed {
                 // In the order of the numbers: a later one replaces it.
                 last.insert(
@@ -3913,6 +3919,44 @@ mod tests {
             view(&sim).whole.is_empty(),
             "the data has not landed yet: no second bad location"
         );
+    }
+
+    /// A commit that a full disk cut short, and that the code cut away: the
+    /// old copy never stopped to be the copy, so damage there costs the record.
+    #[test]
+    fn a_declaration_that_never_landed_whole_and_is_cut_away_deletes_no_record() {
+        let mut sim = world(3);
+        put(&mut sim, &[0]);
+        let provider = sim.storage_provider(ip());
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let hint = provider.open("d/hint", OpenOptions::read_write());
+            let hint = hint.await.expect("open");
+            let data = provider.open("d/data", OpenOptions::read_write());
+            let data = data.await.expect("open");
+            moonpool_buggify::record!(
+                "s",
+                0,
+                [
+                    ("d/hint", 4 * SECTOR..5 * SECTOR),
+                    ("d/hint", 5 * SECTOR..6 * SECTOR),
+                    ("d/data", 4 * SECTOR..5 * SECTOR)
+                ]
+            );
+            let write = data.write_at(4 * SECTOR, &[4; SECTOR_BYTES]);
+            write.await.expect("write");
+            data.sync_all().await.expect("sync");
+            // The second location in the hint file never lands. The code cuts
+            // that file, and leaves the data for later.
+            let write = hint.write_at(4 * SECTOR, &[3; SECTOR_BYTES]);
+            write.await.expect("write");
+            hint.set_len(4 * SECTOR).await.expect("cut");
+            hint.sync_all().await.expect("sync");
+        }));
+        let copies = sim.record_copies(ip());
+        assert_eq!(copies.len(), 1, "the old copy: {copies:?}");
+        assert_eq!(copies[0].locations[0].1, 0..SECTOR);
+        corrupt(&sim, "d/data", 0);
+        assert_eq!(view(&sim).damaged, damaged(&[("s", 0)]));
     }
 
     /// Run `job` to its end as a task that the machine owns, stepping the

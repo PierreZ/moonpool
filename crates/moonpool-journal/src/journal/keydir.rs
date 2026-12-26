@@ -476,6 +476,12 @@ impl<K: Key> Keydir<K> {
         found
     }
 
+    /// Whether `key` is an extent of its own.
+    pub(super) fn is_alone(&self, key: &K) -> bool {
+        let extent = self.extents.holding(key);
+        extent.is_some_and(|(_, extent)| extent.count == 1)
+    }
+
     /// Take the keys of `ranges` out of the extents. `size_of` gives the
     /// bytes of each key of an extent that they [cut](Self::cut_by). A
     /// stretch with a part whose bytes it does not all give is
@@ -487,9 +493,6 @@ impl<K: Key> Keydir<K> {
     ) {
         for range in ranges {
             for taken in self.extents.remove(range, &size_of) {
-                if taken.count == 1 && taken.after == 0 && taken.guessed.is_empty() {
-                    reachable!("journal: a batch took a key that is an extent alone");
-                }
                 let keys = usize::try_from(taken.count).expect("keys that memory counts");
                 self.live_bytes += taken.after;
                 self.release(taken.stretch.0, (keys, taken.before));

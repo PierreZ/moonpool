@@ -142,7 +142,7 @@ const FULL_DISK_MUST_REACH: [&str; 4] = [
 /// kept the copy past a lost record, each rewrite of hint records that
 /// declares them (the open's and the scrub's), and damage on both copies of
 /// a write that no open meets first.
-const KEYED_MUST_REACH: [&str; 14] = [
+const KEYED_MUST_REACH: [&str; 15] = [
     "a key strike rotted a long key in its key area",
     "a key strike rotted one location of a record",
     "an open on the keyed disk kept the copy past a lost record",
@@ -157,6 +157,7 @@ const KEYED_MUST_REACH: [&str; 14] = [
     "a replay named a live write whose two copies are damaged",
     "a commit refused a live write beside its own that is lost",
     "journal: an expand read a hint record wrong once, then right",
+    "journal: an expand rebuilt a hint record from its entry",
 ];
 
 /// What the runs of a random writer must reach: each way to cut a run of
@@ -170,15 +171,14 @@ const RUNS_MUST_REACH: [&str; 4] = [
 
 /// What the index must meet in the runs of a random writer
 /// (`moonpool_assertions::reachable!` in the journal).
-const INDEX_MUST_REACH: [&str; 8] = [
-    "journal: a batch took a key that is an extent alone",
+const INDEX_MUST_REACH: [&str; 7] = [
+    "journal: a put of a key that is an extent alone",
     "journal: a floor took one extent of a stretch and left another",
     "journal: a merge stopped in the middle of a stretch",
     "journal: a stretch holds a put, a clear and a put of one key",
     "journal: a stretch holds two puts of one key",
     "journal: a stretch that memory keeps answered again",
     "journal: an expand met a read error in a hint file",
-    "journal: an expand rebuilt a hint record from its entry",
 ];
 
 /// What every run must reach on the seeds that draw byte keys

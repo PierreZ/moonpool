@@ -1563,13 +1563,18 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             if longest > self.config.max_key_len {
                 return Err(CommitError::KeyTooLarge { len: longest });
             }
-            if let Write::Put { key, .. } = write
-                && *key < floor
-            {
-                return Err(CommitError::BelowFloor {
-                    key: key.clone(),
-                    floor,
-                });
+            if let Write::Put { key, .. } = write {
+                if *key < floor {
+                    return Err(CommitError::BelowFloor {
+                        key: key.clone(),
+                        floor,
+                    });
+                }
+                if self.keydir.is_alone(key) {
+                    moonpool_assertions::reachable!(
+                        "journal: a put of a key that is an extent alone"
+                    );
+                }
             }
         }
         if batch.writes.len() > MAX_BATCH_RECORDS {

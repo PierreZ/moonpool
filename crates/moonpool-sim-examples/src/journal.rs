@@ -2698,13 +2698,27 @@ impl FaultInjector for KeyStrike {
             if held.is_empty() {
                 continue;
             }
-            let copy = &held[ctx.random().random_range(0..held.len())];
+            // Few records have a long byte key, so some strikes look for one.
+            let long: Vec<&RecordCopy> = held
+                .iter()
+                .filter(|copy| copy.locations.len() == 3)
+                .collect();
+            let aimed = !long.is_empty() && ctx.random().random_bool(0.3);
+            let copy = if aimed {
+                long[ctx.random().random_range(0..long.len())]
+            } else {
+                &held[ctx.random().random_range(0..held.len())]
+            };
             let pick = |(path, bytes): &(String, std::ops::Range<u64>)| {
                 (path.clone(), ctx.random().random_range(bytes.clone()))
             };
             let draw = ctx.random().random_range(0..10);
             let spots: Vec<(String, u64)> = if draw < 6 {
-                let at = ctx.random().random_range(0..copy.locations.len());
+                let at = if aimed {
+                    1
+                } else {
+                    ctx.random().random_range(0..copy.locations.len())
+                };
                 if copy.locations.len() == 3 && at == 1 {
                     // A long byte key: its copy in the batch's key area.
                     assert_reachable!("a key strike rotted a long key in its key area");
