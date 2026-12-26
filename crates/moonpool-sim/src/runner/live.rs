@@ -53,7 +53,8 @@ pub enum LiveStatus {
 ///
 /// That state belongs to the thread, so a thread holds one live simulation:
 /// [`SimulationBuilder::live`] and [`SimulationBuilder::run`] refuse to start
-/// beside it. Drop it first.
+/// beside it. Drop it first. On wasm32 a panic drops nothing, so after a
+/// panic in [`LiveSimulation::advance`] the page loads the module again.
 pub struct LiveSimulation {
     // Drop order matters: the run first, then its executor, then the
     // observability layer and the thread-local overrides.
