@@ -352,7 +352,11 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 .await
             {
                 Ok(()) => {}
-                Err(error @ (CommitError::CopyChanged { .. } | CommitError::NoSpace { .. })) => {
+                Err(
+                    error @ (CommitError::CopyChanged { .. }
+                    | CommitError::NoSpace { .. }
+                    | CommitError::DoubleFault { .. }),
+                ) => {
                     // Nothing of the batch was written: the next call
                     // starts where this one did.
                     self.merge_at = started_at;
@@ -597,9 +601,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         read_run(&self.pairs[&number].data, len, wants, self.tag).await
     }
 
-    /// A read of the merge input failed before anything was written: the
-    /// journal is poisoned, as for a failed commit.
-    fn read_failed(&mut self, error: std::io::Error) -> CommitError<K> {
+    /// A read of a merge or of a commit failed before anything was written:
+    /// the journal is poisoned, as for a failed write.
+    pub(super) fn read_failed(&mut self, error: std::io::Error) -> CommitError<K> {
         self.poisoned = true;
         CommitError::Io {
             error,

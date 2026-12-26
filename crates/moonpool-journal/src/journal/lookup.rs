@@ -18,7 +18,7 @@ use crate::io::blocks_held;
 use crate::key::Key;
 use crate::recover::{Files, Place};
 use crate::stretch::{Expanded, Piece, expand};
-use crate::{CommitError, Durable, OpenError, ReadError};
+use crate::{CommitError, OpenError, ReadError};
 
 /// How many expanded stretches the journal keeps. With stretches of 32 KiB
 /// and small entries, one takes some tens of KiB.
@@ -216,8 +216,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     }
 
     /// What `batch` and `floor` take out of the extents. This is the one part
-    /// of a commit that reads, and it comes before every write: an error here
-    /// leaves the journal as it was.
+    /// of a commit that reads, and it comes before every write: a lost key
+    /// leaves the journal as it was. A failed read poisons it, as every failure
+    /// of the storage in a commit does.
     ///
     /// # Errors
     /// [`CommitError::DoubleFault`] for a lost key that stays live beside one
@@ -242,10 +243,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         let mut all = ranges.clone();
         all.extend(self.keydir.span((Bound::Unbounded, Bound::Excluded(floor))));
         let all = joined(all);
-        let (sizes, lost) = self.sizes(&all).await.map_err(|error| CommitError::Io {
-            error,
-            durable: Durable::No,
-        })?;
+        let sizes = self.sizes(&all).await;
+        let (sizes, lost) = sizes.map_err(|error| self.read_failed(error))?;
         let stays = |key: &K| !all.iter().any(|range| range.contains(key));
         match lost.into_iter().find(stays) {
             Some(key) => Err(CommitError::DoubleFault { key }),

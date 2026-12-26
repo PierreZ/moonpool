@@ -13,8 +13,8 @@ use std::ops::RangeInclusive;
 
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_journal::{
-    Batch, CommitError, ID_SIZE, INLINE_KEY, Id, Journal, JournalConfig, JournalId, Layout,
-    MAX_KEY, Region,
+    Answer, Batch, CommitError, ID_SIZE, INLINE_KEY, Id, Journal, JournalConfig, JournalId, Key,
+    Layout, MAX_KEY, ReadError, Region,
 };
 use moonpool_sim::{SimStorageProvider, SimWorld, StorageConfiguration};
 
@@ -28,21 +28,23 @@ const RECORD: u64 = 128;
 /// The keys of a journal, by their first byte.
 const KEYS: u64 = 150;
 
-type J = Journal<SimStorageProvider, Vec<u8>>;
-type Key = Vec<u8>;
+type J<K> = Journal<SimStorageProvider, K>;
 /// The bytes of each file, by path.
 type Files = BTreeMap<String, Vec<u8>>;
+/// The bytes of the key of a write, or of its bounds, and where it is.
+type Written = (Vec<u8>, Layout);
 
 /// A small random generator, for the shape of a case.
 struct Draw(u64);
 
 impl Draw {
+    /// The end of `splitmix64`: seeds that follow each other give cases that
+    /// have nothing in common.
     fn new(seed: u64) -> Self {
-        let mut draw = Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        for _ in 0..5 {
-            draw.below(2);
-        }
-        draw
+        let mut mixed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        Self((mixed ^ (mixed >> 31)) | 1)
     }
 
     fn below(&mut self, limit: u64) -> u64 {
@@ -79,7 +81,7 @@ where
     sim.drive(f(provider)).await
 }
 
-async fn open(sim: &mut SimWorld, config: &JournalConfig) -> J {
+async fn open<K: Tagged>(sim: &mut SimWorld, config: &JournalConfig) -> J<K> {
     let config = config.clone();
     run(sim, move |provider| async move {
         Journal::open(provider, DIR, JOURNAL, config).await
@@ -90,7 +92,7 @@ async fn open(sim: &mut SimWorld, config: &JournalConfig) -> J {
     .0
 }
 
-async fn layout(sim: &mut SimWorld, journal: &mut J, key: &Key) -> Layout {
+async fn layout<K: Tagged>(sim: &mut SimWorld, journal: &mut J<K>, key: &K) -> Layout {
     let at = sim.drive(journal.layout(key)).await;
     at.expect("layout").expect("the key is live")
 }
@@ -124,37 +126,70 @@ async fn set_file(sim: &mut SimWorld, path: &str, bytes: Vec<u8>) {
     .expect("write a file");
 }
 
-fn key(tag: u64, len: usize) -> Key {
-    let mut key: Key = (0..=250).cycle().take(len).collect();
-    key[0] = u8::try_from(tag).expect("small");
-    key
+/// The two types of keys, by a number below 256: byte keys keep their places in
+/// memory, and positions are in extents.
+trait Tagged: Key {
+    /// The key of `tag`, of `len` bytes if this type has a choice.
+    fn of(tag: u64, len: usize) -> Self;
+
+    fn tag(&self) -> u64;
+
+    /// A clear of this key and of no other key of a journal, with the bytes of
+    /// its bounds.
+    fn clear_range(&self, draw: &mut Draw) -> RangeInclusive<Self>;
 }
 
-fn id(key: &Key, version: u64) -> Id {
+impl Tagged for Vec<u8> {
+    fn of(tag: u64, len: usize) -> Self {
+        let mut key: Self = (0..=250).cycle().take(len).collect();
+        key[0] = u8::try_from(tag).expect("small");
+        key
+    }
+
+    fn tag(&self) -> u64 {
+        u64::from(self[0])
+    }
+
+    /// The bounds go up to the longest: a clear holds both, so it takes the
+    /// most room of all writes.
+    fn clear_range(&self, draw: &mut Draw) -> RangeInclusive<Self> {
+        let (mut start, mut end) = (self.clone(), self.clone());
+        let longest = draw.of(&[0, 100, MAX_KEY]);
+        if longest > 0 && self[0] > 0 {
+            start = vec![255; 1 + draw.index(longest)];
+            start[0] = self[0] - 1;
+        }
+        end.resize(self.len().max(longest), 255);
+        start..=end
+    }
+}
+
+impl Tagged for u64 {
+    fn of(tag: u64, _: usize) -> Self {
+        tag
+    }
+
+    fn tag(&self) -> u64 {
+        *self
+    }
+
+    fn clear_range(&self, _: &mut Draw) -> RangeInclusive<Self> {
+        *self..=*self
+    }
+}
+
+fn id<K: Tagged>(key: &K, version: u64) -> Id {
     let mut id = [0; ID_SIZE];
-    id[0] = key[0];
+    id[0] = key.tag().to_le_bytes()[0];
     id[8..16].copy_from_slice(&version.to_le_bytes());
     id
 }
 
-fn payload(key: &Key, version: u64, len: usize) -> Vec<u8> {
-    let mut payload = vec![key[0]];
+fn payload<K: Tagged>(key: &K, version: u64, len: usize) -> Vec<u8> {
+    let mut payload = vec![key.tag().to_le_bytes()[0]];
     payload.extend_from_slice(&version.to_le_bytes());
     payload.resize(payload.len() + len, 7);
     payload
-}
-
-/// A clear of `key` and of no other key of a journal, with bounds up to the
-/// longest: a clear holds both, so it takes the most room of all writes.
-fn clear_range(key: &Key, draw: &mut Draw) -> RangeInclusive<Key> {
-    let (mut start, mut end) = (key.clone(), key.clone());
-    let longest = draw.of(&[0, 100, MAX_KEY]);
-    if longest > 0 && key[0] > 0 {
-        start = vec![255; 1 + draw.index(longest)];
-        start[0] = key[0] - 1;
-    }
-    end.resize(key.len().max(longest), 255);
-    start..=end
 }
 
 /// Where a write with `key_len` bytes of keys and no payload is, just before
@@ -183,16 +218,16 @@ fn layout_before(next: &Layout, key_len: usize) -> Layout {
 }
 
 /// A journal, every write of it that a file still holds, and what is live.
-struct Case {
-    journal: J,
+struct Case<K: Tagged> {
+    journal: J<K>,
     config: JournalConfig,
-    live: BTreeMap<Key, Vec<u8>>,
-    writes: Vec<(Key, Layout)>,
+    live: BTreeMap<K, Vec<u8>>,
+    writes: Vec<Written>,
 }
 
 /// Batches of one write or many, keys inside the hint record or in the key
 /// area, clears and a floor, and an open at the end or none.
-async fn build(sim: &mut SimWorld, draw: &mut Draw) -> Case {
+async fn build<K: Tagged>(sim: &mut SimWorld, draw: &mut Draw) -> Case<K> {
     let config = JournalConfig {
         shard: Some("journal".to_string()),
         stretch: draw.of(&[1, 4 << 10, 10_000, 32 << 10, 1 << 20]),
@@ -212,32 +247,33 @@ async fn build(sim: &mut SimWorld, draw: &mut Draw) -> Case {
         &[60, 60, 1000],
     ]);
     let counts: &[u64] = draw.of(&[&[1, 1, 2, 5][..], &[1, 3, 31, 32, 33, 64, 97, 140]]);
-    let pool: Vec<Key> = (0..KEYS).map(|tag| key(tag, draw.of(lens))).collect();
+    let pool: Vec<K> = (0..KEYS).map(|tag| K::of(tag, draw.of(lens))).collect();
     let mut live = BTreeMap::new();
     let mut writes = Vec::new();
-    let mut floor = Vec::new();
+    let mut floor = K::min_key();
     for version in 1..=3 + draw.below(10) {
         let mut batch = Batch::new();
         let mut bounds = None;
         if draw.one_in(4) {
-            let range = clear_range(&pool[draw.index(pool.len())], draw);
+            let range = pool[draw.index(pool.len())].clear_range(draw);
             if *range.start() >= floor {
                 batch.clear(range.clone(), version);
                 live.retain(|key, _| !range.contains(key));
-                bounds = Some([range.start().as_slice(), range.end()].concat());
+                bounds = Some([range.start().to_bytes(), range.end().to_bytes()].concat());
             }
         }
         if draw.one_in(12) {
             bounds = None;
-            floor = vec![20];
+            floor = K::of(20, 1);
             batch.truncate_prefix(floor.clone());
             live.retain(|key, _| *key >= floor);
         }
         let (count, first) = (draw.of(counts), draw.below(KEYS));
         let most = draw.of(&[0, 10, 10, 300, 5000]);
+        let step = draw.of(&[1, 7]);
         let mut puts = Vec::new();
         for at in 0..count {
-            let key = &pool[usize_of((first + at * 7) % KEYS)];
+            let key = &pool[usize_of((first + at * step) % KEYS)];
             if *key >= floor {
                 let bytes = payload(key, version, draw.index(most + 1));
                 batch.put(key.clone(), version, id(key, version), bytes.clone());
@@ -265,7 +301,7 @@ async fn build(sim: &mut SimWorld, draw: &mut Draw) -> Case {
                 );
                 writes.push((bounds, clear));
             }
-            writes.push((key.clone(), at));
+            writes.push((key.to_bytes(), at));
             live.insert(key, bytes);
         }
     }
@@ -291,10 +327,14 @@ async fn build(sim: &mut SimWorld, draw: &mut Draw) -> Case {
 /// Copy blocks of `files` to wrong places and flip bits of the parts of some
 /// writes. With `spare`, a block does not land on a live write, so the live
 /// writes lose less.
-fn damage(files: &Files, case: &Case, live_at: &BTreeMap<Key, Layout>, draw: &mut Draw) -> Files {
+fn damage(
+    files: &Files,
+    (writes, live_at): (&[Written], &BTreeMap<Vec<u8>, Layout>),
+    spare: bool,
+    draw: &mut Draw,
+) -> Files {
     let mut now = files.clone();
-    let spare = !draw.one_in(4);
-    let is_live = |(key, at): &&(Key, Layout)| live_at.get(key) == Some(at);
+    let is_live = |(key, at): &&Written| live_at.get(key) == Some(at);
     for _ in 0..draw.of(&[0, 0, 1, 2, 4]) {
         let (path, before) = files.iter().nth(draw.index(files.len())).expect("a file");
         let blocks = before.len() / BLOCK;
@@ -310,7 +350,7 @@ fn damage(files: &Files, case: &Case, live_at: &BTreeMap<Key, Layout>, draw: &mu
                     && region.bytes.start < over.end
                     && over.start < region.bytes.end
             };
-            let hits_live = case.writes.iter().filter(is_live).any(|(_, at)| {
+            let hits_live = writes.iter().filter(is_live).any(|(_, at)| {
                 hits(&at.record) || hits(&at.entry) || at.key.as_ref().is_some_and(hits)
             });
             if from.max(to) + BLOCK <= before.len() && !(spare && hits_live) {
@@ -319,12 +359,12 @@ fn damage(files: &Files, case: &Case, live_at: &BTreeMap<Key, Layout>, draw: &mu
             }
         }
     }
-    let odds = draw.of(&[3, 10, 40]);
+    let odds = draw.of(&[2, 3, 10, 40]);
     let mut flip = |region: &Region, into: u64| {
         let bytes = now.get_mut(&region.path).expect("the file");
         bytes[usize_of(region.bytes.start + into)] ^= 0x10;
     };
-    for write in &case.writes {
+    for write in writes {
         if !draw.one_in(odds) {
             continue;
         }
@@ -342,6 +382,7 @@ fn damage(files: &Files, case: &Case, live_at: &BTreeMap<Key, Layout>, draw: &mu
                 &[0, 1],
                 &[3],
                 &[4],
+                &[0, 2],
                 &[0, 2],
             ])
         } else {
@@ -366,11 +407,11 @@ fn damage(files: &Files, case: &Case, live_at: &BTreeMap<Key, Layout>, draw: &mu
 }
 
 /// The live keys that lost both copies, and those whose entry is damaged.
-fn judge(
+fn judge<K: Tagged>(
     before: &Files,
     now: &Files,
-    live_at: &BTreeMap<Key, Layout>,
-) -> (BTreeSet<Key>, BTreeSet<Key>) {
+    live_at: &BTreeMap<K, Layout>,
+) -> (BTreeSet<K>, BTreeSet<K>) {
     let same = |region: &Region, len: Option<u64>| {
         let end = len.map_or(region.bytes.end, |len| region.bytes.start + len);
         let bytes = usize_of(region.bytes.start)..usize_of(end);
@@ -380,7 +421,7 @@ fn judge(
     for (key, at) in live_at {
         let area = at.key.as_ref().is_none_or(|area| same(area, None));
         let hint = area && same(&at.record, None);
-        let entry = same(&at.entry, Some(ENTRY_HEADER + key.len() as u64));
+        let entry = same(&at.entry, Some(ENTRY_HEADER + key.byte_len() as u64));
         if !hint && !entry {
             lost.insert(key.clone());
         }
@@ -398,21 +439,135 @@ fn held(files: &Files, wanted: &[u8]) -> bool {
     files.values().any(holds)
 }
 
+async fn read<K: Tagged>(sim: &mut SimWorld, mut journal: J<K>, key: K) -> (J<K>, Answer<K>) {
+    run(sim, move |_| async move {
+        let answer = journal.read(&key).await;
+        (journal, answer)
+    })
+    .await
+}
+
 /// How many live writes the merges refused and reported.
 #[derive(Default)]
 struct Met {
     refused: u32,
     reported: u32,
+    /// Reads that found both copies gone.
+    unread: u32,
 }
 
-async fn one_case(seed: u64, met: &mut Met) {
-    let mut draw = Draw::new(seed);
-    let mut sim = SimWorld::new_with_seed(seed);
-    sim.set_storage_config(StorageConfiguration::fast_local());
-    let mut case = build(&mut sim, &mut draw).await;
+/// The live keys that no write healed yet.
+struct Dead<K> {
+    seed: u64,
+    /// Those that lost both copies.
+    lost: BTreeSet<K>,
+    /// Those whose entry is damaged.
+    damaged: BTreeSet<K>,
+    /// Those that lost their entry, and a whole copy of it lies in a wrong
+    /// place: the journal can answer with that one.
+    stray: BTreeSet<K>,
+    /// Those that a read or a commit named: the journal can know them as
+    /// damaged since, and a commit can have healed them.
+    told: BTreeSet<K>,
+}
+
+impl<K: Tagged> Dead<K> {
+    fn new(
+        seed: u64,
+        (lost, damaged): (BTreeSet<K>, BTreeSet<K>),
+        (before, now): (&Files, &Files),
+        live_at: &BTreeMap<K, Layout>,
+    ) -> Self {
+        let stray = damaged.iter().filter(|key| {
+            let entry = &live_at[*key].entry;
+            let bytes = usize_of(entry.bytes.start)..usize_of(entry.bytes.end);
+            held(now, &before[&entry.path][bytes])
+        });
+        let stray = stray.cloned().collect();
+        Self {
+            seed,
+            lost,
+            damaged,
+            stray,
+            told: BTreeSet::new(),
+        }
+    }
+
+    /// A read of `key`, whose live entry holds `bytes`, gave `answer`.
+    fn judge_read(&mut self, key: &K, answer: Answer<K>, bytes: &[u8], met: &mut Met) {
+        let seed = self.seed;
+        match answer {
+            Ok(entry) => {
+                let whole = !self.damaged.contains(key) || self.stray.contains(key);
+                assert!(whole, "seed {seed}: {key:?} is damaged");
+                assert_eq!(entry.payload, bytes, "seed {seed}");
+            }
+            Err(ReadError::Damaged { id, .. }) => {
+                assert!(self.damaged.contains(key), "seed {seed}: {key:?} is whole");
+                assert_eq!(id[8..16], bytes[1..9], "seed {seed}: the id of {key:?}");
+                self.told.insert(key.clone());
+            }
+            Err(ReadError::DoubleFault { .. }) => {
+                assert!(self.lost.contains(key), "seed {seed}: {key:?} has a copy");
+                met.unread += 1;
+            }
+            Err(error) => panic!("seed {seed}: {error}"),
+        }
+    }
+}
+
+/// Write `key` again. The commit can meet a lost key beside it: one batch then
+/// writes both, because neither can go alone.
+async fn write_again<K: Tagged>(
+    sim: &mut SimWorld,
+    mut journal: J<K>,
+    key: K,
+    (version, live, dead): (u64, &mut BTreeMap<K, Vec<u8>>, &mut Dead<K>),
+    met: &mut Met,
+) -> J<K> {
+    let seed = dead.seed;
+    let mut keys = vec![key];
+    loop {
+        let mut batch = Batch::new();
+        for key in &keys {
+            batch.put(
+                key.clone(),
+                version,
+                id(key, version),
+                payload(key, version, 3),
+            );
+        }
+        let (back, committed) = run(sim, move |_| async move {
+            let committed = journal.commit(batch).await;
+            (journal, committed)
+        })
+        .await;
+        journal = back;
+        match committed {
+            Ok(()) => break,
+            Err(CommitError::DoubleFault { key }) => {
+                assert!(dead.lost.contains(&key), "seed {seed}: {key:?} has a copy");
+                assert!(!keys.contains(&key), "seed {seed}: {key:?} is in the batch");
+                dead.told.insert(key.clone());
+                keys.push(key);
+            }
+            Err(error) => panic!("seed {seed}: {error}"),
+        }
+    }
+    for key in keys {
+        dead.lost.remove(&key);
+        met.reported += u32::from(dead.damaged.remove(&key));
+        live.insert(key.clone(), payload(&key, version, 3));
+    }
+    journal
+}
+
+/// Where the live writes of `case` in its closed pairs are, and the bytes of
+/// these pairs.
+async fn whole<K: Tagged>(sim: &mut SimWorld, case: &mut Case<K>) -> (BTreeMap<K, Layout>, Files) {
     let mut live_at = BTreeMap::new();
     for key in case.live.keys() {
-        let at = layout(&mut sim, &mut case.journal, key).await;
+        let at = layout(sim, &mut case.journal, key).await;
         if case.writes.iter().any(|(_, write)| *write == at) {
             live_at.insert(key.clone(), at);
         }
@@ -421,18 +576,62 @@ async fn one_case(seed: u64, met: &mut Met) {
     for (_, at) in &case.writes {
         for path in [&at.record.path, &at.entry.path] {
             if !files.contains_key(path) {
-                files.insert(path.clone(), file_bytes(&mut sim, path).await);
+                files.insert(path.clone(), file_bytes(sim, path).await);
             }
         }
     }
+    (live_at, files)
+}
+
+/// Read some keys of the damaged journal, and write some again.
+async fn probe<K: Tagged>(
+    (sim, draw): (&mut SimWorld, &mut Draw),
+    mut journal: J<K>,
+    (version, live, dead): (&mut u64, &mut BTreeMap<K, Vec<u8>>, &mut Dead<K>),
+    met: &mut Met,
+) -> J<K> {
+    // A read of a byte key tells the journal of the damage, and a merge then
+    // reports what it would refuse.
+    if K::follows() || draw.one_in(3) {
+        let wanted = |key: &&K| dead.damaged.contains(*key) || draw.one_in(4);
+        let wanted: Vec<K> = live.keys().filter(wanted).cloned().collect();
+        for key in wanted {
+            let (back, answer) = read(sim, journal, key.clone()).await;
+            journal = back;
+            dead.judge_read(&key, answer, &live[&key], met);
+        }
+    }
+    if K::follows() || draw.one_in(2) {
+        for _ in 0..draw.below(8).min(live.len() as u64) {
+            let any = live.keys().nth(draw.index(live.len()));
+            // Beside a lost key, if there is one: an extent can hold both.
+            let lost = dead.lost.iter().nth(draw.index(dead.lost.len().max(1)));
+            let beside = lost.and_then(|lost| live.range(..lost).next_back());
+            let key = beside.map(|(key, _)| key).or(any).expect("a key").clone();
+            *version += 1;
+            journal = write_again(sim, journal, key, (*version, live, dead), met).await;
+        }
+    }
+    journal
+}
+
+async fn one_case<K: Tagged>(seed: u64, met: &mut Met) {
+    let mut draw = Draw::new(seed);
+    let mut sim = SimWorld::new_with_seed(seed);
+    sim.set_storage_config(StorageConfiguration::fast_local());
+    let mut case = build::<K>(&mut sim, &mut draw).await;
+    let (live_at, files) = whole(&mut sim, &mut case).await;
     if files.is_empty() {
         return;
     }
-    let now = damage(&files, &case, &live_at, &mut draw);
+    let live_bytes = live_at.iter().map(|(key, at)| (key.to_bytes(), at.clone()));
+    let spare = !draw.one_in(if K::follows() { 2 } else { 4 });
+    let targets = (case.writes.as_slice(), &live_bytes.collect());
+    let now = damage(&files, targets, spare, &mut draw);
     for (path, bytes) in &now {
         set_file(&mut sim, path, bytes.clone()).await;
     }
-    let (mut lost, mut damaged) = judge(&files, &now, &live_at);
+    let (lost, damaged) = judge(&files, &now, &live_at);
 
     let Case {
         mut journal,
@@ -440,8 +639,17 @@ async fn one_case(seed: u64, met: &mut Met) {
         mut live,
         ..
     } = case;
-    // Each write that a merge refuses or reports is written again, once.
+    let mut dead = Dead::new(seed, (lost, damaged), (&files, &now), &live_at);
+    // The first write again of a version is 1001.
     let mut version = 1000;
+    journal = probe(
+        (&mut sim, &mut draw),
+        journal,
+        (&mut version, &mut live, &mut dead),
+        met,
+    )
+    .await;
+    // Each write that a merge refuses or reports is written again, once.
     let mut done = false;
     for _ in 0..600 {
         let budget = draw.of(&[0, 3000, 100_000, 1 << 20]);
@@ -459,7 +667,7 @@ async fn one_case(seed: u64, met: &mut Met) {
             }
             Err(CommitError::DoubleFault { key }) => {
                 assert!(
-                    lost.contains(&key),
+                    dead.lost.contains(&key),
                     "seed {seed}: refused {key:?}, which has a copy"
                 );
                 met.refused += 1;
@@ -468,49 +676,46 @@ async fn one_case(seed: u64, met: &mut Met) {
             Err(error) => panic!("seed {seed}: {error}"),
         };
         for key in again {
-            assert!(damaged.remove(&key), "seed {seed}: {key:?} is whole");
-            if lost.remove(&key) && !refused {
+            if dead.told.contains(&key) && !dead.damaged.contains(&key) {
+                // Written again beside another one.
+                continue;
+            }
+            assert!(dead.damaged.contains(&key), "seed {seed}: {key:?} is whole");
+            if dead.lost.contains(&key) && !refused && !dead.told.contains(&key) {
                 let record = &live_at[&key].record;
                 let bytes = usize_of(record.bytes.start)..usize_of(record.bytes.end);
                 let known = held(&now, &files[&record.path][bytes])
-                    && (key.len() <= INLINE_KEY || held(&now, &key));
+                    && (key.byte_len() <= INLINE_KEY || held(&now, &key.to_bytes()));
                 assert!(known, "seed {seed}: {key:?} is reported, not refused");
             }
-            met.reported += 1;
             version += 1;
-            let bytes = payload(&key, version, 3);
-            let mut batch = Batch::new();
-            batch.put(key.clone(), version, id(&key, version), bytes.clone());
-            journal = run(&mut sim, move |_| async move {
-                journal.commit(batch).await.map(|()| journal)
-            })
-            .await
-            .expect("commit");
-            live.insert(key, bytes);
+            journal =
+                write_again(&mut sim, journal, key, (version, &mut live, &mut dead), met).await;
         }
         if done {
             break;
         }
     }
     assert!(done, "seed {seed}: the merges never end");
-    assert!(lost.is_empty(), "seed {seed}: not refused: {lost:?}");
+    dead.lost.retain(|key| !dead.stray.contains(key));
+    assert!(
+        dead.lost.is_empty(),
+        "seed {seed}: not refused: {:?}",
+        dead.lost
+    );
     drop(journal);
-    let mut journal = open(&mut sim, &config).await;
+    let mut journal = open::<K>(&mut sim, &config).await;
     assert!(journal.keys().map(|(key, _)| key).eq(live.keys().cloned()));
     for (key, bytes) in live {
-        let (back, entry) = run(&mut sim, move |_| async move {
-            let entry = journal.read(&key).await;
-            (journal, entry)
-        })
-        .await;
+        let (back, entry) = read(&mut sim, journal, key).await;
         journal = back;
         assert_eq!(entry.expect("whole").payload, bytes, "seed {seed}");
     }
 }
 
 /// Every eighth seed from `first` on.
-fn cases(first: u64) {
-    let seeds = std::env::var("MERGE_DAMAGE_SEEDS").map_or(96, |seeds| {
+fn cases<K: Tagged>(first: u64, seeds: u64) -> Met {
+    let seeds = std::env::var("MERGE_DAMAGE_SEEDS").map_or(seeds, |seeds| {
         seeds.parse().expect("MERGE_DAMAGE_SEEDS is a number")
     });
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -518,7 +723,7 @@ fn cases(first: u64) {
         .expect("runtime");
     let mut met = Met::default();
     for seed in (first..=seeds).step_by(8) {
-        runtime.block_on(one_case(seed, &mut met));
+        runtime.block_on(one_case::<K>(seed, &mut met));
     }
     assert!(
         met.refused > 0 && met.reported > met.refused,
@@ -526,44 +731,91 @@ fn cases(first: u64) {
         met.refused,
         met.reported
     );
+    met
 }
 
 #[test]
 fn a_merge_refuses_only_live_writes_that_lost_both_copies_1() {
-    cases(1);
+    cases::<Vec<u8>>(1, 96);
 }
 
 #[test]
 fn a_merge_refuses_only_live_writes_that_lost_both_copies_2() {
-    cases(2);
+    cases::<Vec<u8>>(2, 96);
 }
 
 #[test]
 fn a_merge_refuses_only_live_writes_that_lost_both_copies_3() {
-    cases(3);
+    cases::<Vec<u8>>(3, 96);
 }
 
 #[test]
 fn a_merge_refuses_only_live_writes_that_lost_both_copies_4() {
-    cases(4);
+    cases::<Vec<u8>>(4, 96);
 }
 
 #[test]
 fn a_merge_refuses_only_live_writes_that_lost_both_copies_5() {
-    cases(5);
+    cases::<Vec<u8>>(5, 96);
 }
 
 #[test]
 fn a_merge_refuses_only_live_writes_that_lost_both_copies_6() {
-    cases(6);
+    cases::<Vec<u8>>(6, 96);
 }
 
 #[test]
 fn a_merge_refuses_only_live_writes_that_lost_both_copies_7() {
-    cases(7);
+    cases::<Vec<u8>>(7, 96);
 }
 
 #[test]
 fn a_merge_refuses_only_live_writes_that_lost_both_copies_8() {
-    cases(8);
+    cases::<Vec<u8>>(8, 96);
+}
+
+/// Positions, whose places are in extents.
+fn positions(first: u64) {
+    let met = cases::<u64>(first, 256);
+    assert!(met.unread > 0, "no read met a lost write");
+}
+
+#[test]
+fn a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_1() {
+    positions(1);
+}
+
+#[test]
+fn a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_2() {
+    positions(2);
+}
+
+#[test]
+fn a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_3() {
+    positions(3);
+}
+
+#[test]
+fn a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_4() {
+    positions(4);
+}
+
+#[test]
+fn a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_5() {
+    positions(5);
+}
+
+#[test]
+fn a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_6() {
+    positions(6);
+}
+
+#[test]
+fn a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_7() {
+    positions(7);
+}
+
+#[test]
+fn a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_8() {
+    positions(8);
 }
