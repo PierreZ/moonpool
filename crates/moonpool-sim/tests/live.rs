@@ -398,3 +398,23 @@ fn an_activation_that_is_no_chance_is_refused() {
         );
     }
 }
+
+/// The random stream and buggify belong to the thread, so two live runs of one
+/// thread would share them, and the drop of one would change the other.
+#[test]
+fn a_thread_holds_one_live_run() {
+    let new = || builder(&Arc::default(), &Arc::default());
+    let refused = |error: &SimulationError| matches!(error, SimulationError::InvalidState(why) if why.contains("drop it"));
+    let held = new().live().expect("a live run");
+    assert!(new().live().is_err_and(|error| refused(&error)));
+    assert!(new().run().is_err_and(|error| refused(&error)));
+    let elsewhere = std::thread::spawn(|| {
+        let live = builder(&Arc::default(), &Arc::default()).live();
+        live.is_ok()
+    });
+    assert!(elsewhere.join().expect("the other thread"));
+    drop(held);
+    // A builder that is refused holds nothing.
+    assert!(new().set_iterations(0).live().is_err());
+    drop(new().live().expect("the thread is free again"));
+}
