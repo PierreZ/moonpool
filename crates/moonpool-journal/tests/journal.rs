@@ -2989,6 +2989,77 @@ fn a_merge_refuses_two_faults_on_a_live_entry_and_passes_them_on_a_dead_one() {
     });
 }
 
+/// A journal of `batches` writes alone in their batch, reopened.
+async fn one_by_one(sim: &mut SimWorld, batches: u64) -> J {
+    let mut journal = create(sim).await;
+    for position in 1..=batches {
+        journal = put(sim, journal, &[(position, 1, 100)]).await;
+    }
+    drop(journal);
+    reopen(sim).await.expect("reopen").0
+}
+
+/// Merge the pairs of [`one_by_one`], where only the positions of `again`
+/// were written again: every key reads its last value.
+async fn merge_keeps_all(sim: &mut SimWorld, journal: J, batches: u64, again: &[u64]) {
+    let (mut journal, step) = merge(sim, journal, 1 << 20).await;
+    assert_eq!(u64::from(step.copied), batches - again.len() as u64);
+    for position in 1..=batches {
+        let version = if again.contains(&position) { 2 } else { 1 };
+        journal = assert_written(sim, journal, position, version).await;
+    }
+}
+
+/// A dead write lost both copies, and the live one after it its hint record.
+/// The merge still finds the live one, from its entry.
+#[test]
+fn a_merge_finds_a_live_entry_after_a_dead_one_that_lost_both_copies() {
+    runtime().block_on(async {
+        for dead in 1..=9 {
+            let mut sim = sim(900 + dead);
+            let mut journal = one_by_one(&mut sim, 10).await;
+            let ((hint, hint_at), _) = spots(&mut sim, &mut journal, dead).await;
+            let (entry, entry_at) = header_spot(&mut sim, &mut journal, dead).await;
+            let ((next, next_at), _) = spots(&mut sim, &mut journal, dead + 1).await;
+            let journal = put(&mut sim, journal, &[(dead, 2, 100)]).await;
+            flip(&mut sim, hint, hint_at).await;
+            flip(&mut sim, entry, entry_at).await;
+            flip(&mut sim, next, next_at).await;
+            merge_keeps_all(&mut sim, journal, 10, &[dead]).await;
+        }
+    });
+}
+
+/// After a dead write that lost both copies comes a hint block that belongs to
+/// a later batch: a valid record in the wrong place. The merge does not follow
+/// it over the live writes between them.
+#[test]
+fn a_merge_does_not_follow_a_hint_block_written_in_the_wrong_place() {
+    runtime().block_on(async {
+        for (seed, over) in [(951, 4), (952, 5)] {
+            let mut sim = sim(seed);
+            let mut journal = one_by_one(&mut sim, 14).await;
+            let ((hint, hint_at), _) = spots(&mut sim, &mut journal, 4).await;
+            let (entry, entry_at) = header_spot(&mut sim, &mut journal, 4).await;
+            let to = layout(&mut sim, &mut journal, over).await.record;
+            let from = layout(&mut sim, &mut journal, 9).await.record;
+            let journal = put(&mut sim, journal, &[(4, 2, 100), (5, 2, 100)]).await;
+            flip(&mut sim, hint, hint_at).await;
+            flip(&mut sim, entry, entry_at).await;
+            run(&mut sim, move |provider| async move {
+                let file = provider.open(&to.path, OpenOptions::read_write()).await?;
+                let mut block = vec![0; 4096];
+                file.read_at(from.bytes.start, &mut block).await?;
+                file.write_at(to.bytes.start, &block).await?;
+                file.sync_all().await
+            })
+            .await
+            .expect("copy a block");
+            merge_keeps_all(&mut sim, journal, 14, &[4, 5]).await;
+        }
+    });
+}
+
 /// Keys written out of order lie in key order after a merge, but the largest
 /// entry, which goes first.
 #[test]

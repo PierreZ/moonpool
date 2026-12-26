@@ -4545,6 +4545,41 @@ mod tests {
             .expect("the job ends");
     }
 
+    /// A record is lost when its last copy has two bad locations. Two bad
+    /// locations of an earlier copy still cost the whole copy of the shard:
+    /// only the program knows that it no longer reads them.
+    #[test]
+    fn a_record_written_again_is_not_lost_with_its_earlier_copy() {
+        let mut sim = SimWorld::new();
+        let provider = sim.storage_provider(ip(A));
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            provider.create_dir_all("d").await.expect("mkdir");
+            for (hint, data) in [("d/1.hint", "d/1.data"), ("d/2.hint", "d/2.data")] {
+                moonpool_buggify::record!("s", 1, [(hint, 0..512), (data, 0..512)]);
+                for path in [hint, data] {
+                    let file = provider
+                        .open(path, OpenOptions::create_write())
+                        .await
+                        .expect("open");
+                    file.write_at(0, &[7; 512]).await.expect("write");
+                    file.sync_all().await.expect("sync");
+                }
+            }
+            provider.sync_dir("d").await.expect("sync dir");
+        }));
+        let damage_both = |pair: u8| {
+            for end in ["hint", "data"] {
+                sim.corrupt_process_file_bytes(ip(A), &format!("d/{pair}.{end}"), 0..512)
+                    .expect("corrupt");
+            }
+            sim.record_damage(ip(A))
+        };
+        let damage = damage_both(1);
+        assert!(damage.costs_copy_of("s") && damage.lost.is_empty());
+        let damage = damage_both(2);
+        assert_eq!(damage.lost, BTreeSet::from([("s".to_string(), 1)]));
+    }
+
     /// A copy whose record has two bad locations (a journal's hint record
     /// and its entry) has nothing to rebuild that record from: the code
     /// may refuse the copy for good, so it does not count as one that can
@@ -4593,8 +4628,10 @@ mod tests {
             .expect("corrupt");
         let damage = sim.record_damage(ip(A));
         assert!(damage.costs_copy_of("s") && damage.ruined.contains("s"));
+        assert_eq!(damage.lost, BTreeSet::from([("s".to_string(), 1)]));
         let damage = sim.record_damage(ip(B));
         assert!(damage.costs_copy_of("s") && !damage.ruined.contains("s"));
+        assert!(damage.lost.is_empty(), "no record of B has two bad places");
         // More rot on B's header piles on a lost copy, but would leave B
         // nothing to heal from: judged on the copies that can heal, read
         // off every disk, A's too.

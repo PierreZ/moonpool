@@ -429,6 +429,8 @@ struct LedgerState {
     allowed: Allowed,
     /// The write that the next strike on the running store may damage.
     noted: Option<Noted>,
+    /// The data file with a dead write whose two copies a strike damaged.
+    lost_dead: Option<String>,
 }
 
 impl LedgerState {
@@ -627,8 +629,8 @@ impl Disk {
         }
     }
 
-    /// Whether an open may refuse on evidence, or a scrub find a double
-    /// fault: the damage costs the whole copy.
+    /// Whether an open may refuse on evidence: the damage costs the whole
+    /// copy.
     fn may_refuse(self, allowed: &Allowed) -> bool {
         match self {
             Self::Faulty => true,
@@ -637,24 +639,44 @@ impl Disk {
         }
     }
 
-    /// Whether a merge may refuse because both copies of the live write at
-    /// `position` are damaged: the disk damaged that very record.
-    fn may_lose(self, allowed: &Allowed, position: u64) -> bool {
+    /// Whether a scrub may find a double fault: the damage that the disk
+    /// shows now costs the whole copy.
+    fn may_refuse_now(self, ctx: &SimContext) -> bool {
         match self {
             Self::Faulty => true,
             Self::Honest => false,
-            Self::Keyed => allowed.whole && allowed.holds(position),
+            Self::Keyed => shown(ctx).is_some_and(|damage| damage.costs_copy_of(SHARD)),
+        }
+    }
+
+    /// Whether a merge may refuse the live write at `position`: the disk
+    /// shows both copies of that very record bad now.
+    fn may_lose(self, ctx: &SimContext, position: u64) -> bool {
+        let record = Keys::shared(ctx).record_id(position);
+        match self {
+            Self::Faulty => true,
+            Self::Honest => false,
+            Self::Keyed => shown(ctx).is_some_and(|damage| {
+                let mut lost = damage.lost.iter();
+                lost.any(|(shard, id)| shard == SHARD && *id == record)
+            }),
         }
     }
 }
 
+/// The damage that the disk shows now, or `None` once the run has ended.
+fn shown(ctx: &SimContext) -> Option<RecordDamage> {
+    ctx.storage().record_damage().ok()
+}
+
 /// On the keyed disk: the damage the simulator showed, counted in records,
-/// at each open since the journal was last rebuilt from the ledger.
+/// at each open since the journal was last rebuilt from the ledger, and the
+/// records damaged while the store ran.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Allowed {
     /// The records the disk showed damaged, by the id the journal declared.
     ids: BTreeSet<u64>,
-    /// The disk showed damage that costs the whole copy.
+    /// The disk showed damage that costs the whole copy, at an open.
     whole: bool,
     /// What the journal is keyed by: how a position names its record.
     keys: Option<Keys>,
@@ -663,8 +685,14 @@ pub(crate) struct Allowed {
 impl Allowed {
     /// Add what the disk shows now, for a journal keyed by `keys`.
     fn add(&mut self, damage: &RecordDamage, keys: Keys) {
-        self.keys = Some(keys);
         self.whole |= damage.costs_copy_of(SHARD);
+        self.add_records(damage, keys);
+    }
+
+    /// Add the records that the disk shows damaged now, and no whole copy:
+    /// two faults on a write that nobody wants cost a running store nothing.
+    fn add_records(&mut self, damage: &RecordDamage, keys: Keys) {
+        self.keys = Some(keys);
         self.ids.extend(
             damage
                 .damaged
@@ -819,6 +847,7 @@ pub(crate) async fn open(ctx: &SimContext, disk: Disk) -> Opened {
             Ok(damage) => ledger.with(|state| {
                 state.allowed.add(&damage, keys);
                 state.noted = None;
+                state.lost_dead = None;
             }),
             Err(error) => return Opened::Ended(Ended::Open(OpenError::Io(error))),
         }
@@ -1543,7 +1572,7 @@ enum Maintained {
 /// while the store runs, with no crash after it, so that a merge or a scrub
 /// meets it and not an open. The write is one that was live at an earlier
 /// call: now it is live, or dead, or gone with its pair. The ledger learns
-/// at once what the disk shows.
+/// at once which records the disk shows damaged.
 async fn strike_running(
     ctx: &SimContext,
     journal: &mut Store,
@@ -1566,6 +1595,7 @@ async fn strike_running(
     };
     let live = layout_of(journal, noted.position).await == Some(noted.at.clone());
     let which = ctx.random().random_range(0..4);
+    let mut landed = true;
     for (region, struck) in [
         (&noted.at.record, which != 1),
         (&noted.at.entry, which != 0),
@@ -1574,19 +1604,26 @@ async fn strike_running(
         // A pair that a merge deleted has no file any more, and the engine
         // may refuse the damage.
         if struck {
-            let _ = ctx.storage().corrupt_bytes(&region.path, at..at + 1);
+            let done = ctx.storage().corrupt_bytes(&region.path, at..at + 1);
+            landed &= matches!(done, Ok(true));
         }
     }
     let damage = ctx
         .storage()
         .record_damage()
         .map_err(|error| Ended::Open(OpenError::Io(error)))?;
-    ledger.with(|state| state.allowed.add(&damage, Keys::shared(ctx)));
+    ledger.with(|state| state.allowed.add_records(&damage, Keys::shared(ctx)));
+    if !landed {
+        return Ok(());
+    }
     match (which, live) {
         (0, _) => assert_reachable!("a hint record rotted while the store ran"),
         (1, _) => assert_reachable!("an entry rotted while the store ran"),
         (_, true) => assert_reachable!("both copies of a live write rotted while the store ran"),
-        (_, false) => assert_reachable!("both copies of a dead write rotted while the store ran"),
+        (_, false) => {
+            assert_reachable!("both copies of a dead write rotted while the store ran");
+            ledger.with(|state| state.lost_dead = Some(noted.at.entry.path));
+        }
     }
     Ok(())
 }
@@ -1628,7 +1665,7 @@ async fn maintain(
             }
             Err(ScrubError::DoubleFault { .. }) => {
                 assert_always!(
-                    disk.may_refuse(&ledger.allowed()),
+                    disk.may_refuse_now(ctx),
                     "a scrub finds a double fault only in damage that costs the whole copy"
                 );
                 assert_reachable!("a scrub found a hint record and its entry both damaged");
@@ -1695,6 +1732,8 @@ async fn merge(
 ) -> Result<Option<Merge>, Ended> {
     let before = journal.pairs();
     let size = Before::a_commit(ctx);
+    let lost_dead = ledger.with(|state| state.lost_dead.clone());
+    let lost_dead = lost_dead.filter(|path| holds_file(&before, path));
     let merge = match journal.merge(budget).await {
         Ok(merge) => {
             if budget == u64::MAX && merge.damaged.is_empty() {
@@ -1730,7 +1769,7 @@ async fn merge(
             // The merge finds every live write that the journal counts, or
             // names the one whose two copies are gone.
             assert_always!(
-                disk.may_lose(&ledger.allowed(), position),
+                disk.may_lose(ctx, position),
                 "a merge refuses only a live write whose two copies are damaged (on an honest disk, never)",
                 { "position" => position }
             );
@@ -1741,6 +1780,9 @@ async fn merge(
     };
     if merge.copied > 0 {
         assert_reachable!("a merge copied live entries forward");
+    }
+    if lost_dead.is_some_and(|path| !holds_file(&journal.pairs(), &path)) {
+        assert_reachable!("a merge passed a dead write whose two copies are damaged");
     }
     if merge.pairs_removed > 0 {
         assert_reachable!("a merge deleted a pair");
@@ -1797,6 +1839,13 @@ async fn merge_while_due(
         { "enough" => enough, "budget" => budget, "pairs" => format!("{:?}", journal.pairs()), "sizes" => format!("{:?}", journal.sizes()) }
     );
     Ok(Some(Vec::new()))
+}
+
+/// Whether the data file at `path` is one of `pairs`.
+fn holds_file(pairs: &[u64], path: &str) -> bool {
+    pairs
+        .iter()
+        .any(|pair| path.ends_with(&format!("{pair:020}.data")))
 }
 
 /// A merge with no limit on its budget, that met no damaged entry, copied

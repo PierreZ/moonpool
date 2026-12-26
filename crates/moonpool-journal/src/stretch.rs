@@ -4,9 +4,10 @@
 //! Memory holds the first [`Place`] of each stretch and nothing of the
 //! writes in it. [`expand`] gives them back as an open would: from their
 //! hint records, or from their entries where a record is damaged. An open
-//! stops at a write that lost both. An expand goes past it, to the next
-//! record that is intact, because only the caller knows whether anybody
-//! still wants the lost write: damage on a dead one must stop nothing.
+//! stops at a write that lost both. An expand goes past it, to the next one
+//! that it can place, and at the latest to the next stretch, because only
+//! the caller knows whether anybody still wants the lost write: damage on a
+//! dead one must stop nothing.
 //!
 //! Redpanda keeps one entry for each 32 KiB of a segment in the same way
 //! (`storage/segment_index`), and scans the segment from there.
@@ -15,9 +16,16 @@ use std::ops::Range;
 
 use moonpool_core::LocalStorageFile;
 
-use crate::format::{BLOCK_U64, Ident, RECORD_U64, RECORDS_PER_BLOCK, Slot, align_up, usize_of};
+use crate::format::{
+    BLOCK_U64, ENTRY_HEADER_U64, EntryHeader, Ident, RECORD_U64, RECORDS_PER_BLOCK, Slot, align_up,
+    usize_of,
+};
 use crate::io::read_bytes;
-use crate::recover::{Files, Found, Hints, Place, Resolved, resolve_slot};
+use crate::recover::{Files, Found, Hints, Place, Resolved, resolve_slot, slot_in};
+use crate::runs::RUN_BYTES;
+
+/// Each entry starts on a multiple of this many bytes of its data file.
+const ENTRY_ALIGN: u64 = 8;
 
 /// Where the stretches of one pair start, in order. A stretch ends where the
 /// next one starts, and the last one where the pair ends. Each starts on a
@@ -69,69 +77,149 @@ impl Stretches {
     }
 
     /// Whole stretches from number `from` on: at least one, and as many as
-    /// hold `len` bytes of a hint file that ends at `end`. Where they start,
-    /// where they end in the hint file, and the number of the next one.
-    /// `None` past the last one.
-    pub(crate) fn piece(&self, from: usize, len: u64, end: u64) -> Option<(Place, u64, usize)> {
-        let first = *self.starts.get(from)?;
+    /// hold `len` bytes of the hint file. `end` is where the pair ends. `None`
+    /// past the last stretch.
+    pub(crate) fn piece(&self, from: usize, len: u64, end: Place) -> Option<Piece> {
+        let first = self.starts.get(from)?;
         let next = self.starts[from + 1..]
             .iter()
             .position(|start| start.hint_at - first.hint_at >= len)
             .map_or(self.starts.len(), |more| from + 1 + more);
-        let to = self.starts.get(next).map_or(end, |start| start.hint_at);
-        Some((first, to, next))
+        Some(Piece {
+            starts: self.starts[from..next].to_vec(),
+            end: self.starts.get(next).copied().unwrap_or(end),
+            next,
+        })
     }
 }
 
-/// Which records of a hint file a walk may go on from, past a lost write.
+/// Some stretches that follow each other.
 #[derive(Clone, Debug)]
-pub(crate) struct Bounds {
-    /// Where the walk ends in the hint file, on a block.
-    pub hint_end: u64,
-    /// The batches of the pair: a valid record of another one was written
-    /// here by mistake.
-    pub batches: Range<u64>,
+pub(crate) struct Piece {
+    pub starts: Vec<Place>,
+    /// Where the last one ends.
+    pub end: Place,
+    /// The number of the stretch after them.
+    pub next: usize,
 }
 
-/// The writes from `start` to the end of `bounds` whose hint record or entry
-/// is intact, in order.
+impl Piece {
+    /// Each stretch: where it starts and where it ends.
+    fn stretches(&self) -> impl Iterator<Item = (Place, Place)> {
+        let ends = self.starts.iter().skip(1).chain([&self.end]);
+        self.starts.iter().copied().zip(ends.copied())
+    }
+
+    /// The bytes of the hint file that name the writes: their hint records
+    /// and their long keys. The key area of a batch comes after all its
+    /// records, so a stretch that starts or ends inside a batch has its keys
+    /// in another place.
+    fn hint_ranges(&self) -> Vec<Range<u64>> {
+        let mut ranges: Vec<Range<u64>> = Vec::new();
+        let mut add = |range: Range<u64>| {
+            if range.is_empty() {
+                return;
+            }
+            match ranges.iter_mut().find(|last| last.end == range.start) {
+                Some(last) => last.end = range.end,
+                None => ranges.push(range),
+            }
+        };
+        for (start, end) in self.stretches() {
+            let inside = |place: Place| {
+                let known = place.count.zip(place.key_at).filter(|_| place.index > 0);
+                known.map(|(count, key_at)| (place.slots_end(count), key_at))
+            };
+            match (inside(start), inside(end)) {
+                (_, Some((slots_end, end_key))) if start.batch == end.batch => {
+                    add(start.hint_at..end.hint_at);
+                    add(inside(start).map_or(slots_end, |(_, key_at)| key_at)..end_key);
+                }
+                (from, to) => {
+                    if let Some((slots_end, key_at)) = from {
+                        add(start.hint_at..slots_end);
+                        add(key_at..end.hint_at);
+                    } else {
+                        add(start.hint_at..end.hint_at);
+                    }
+                    if let Some((slots_end, end_key)) = to {
+                        add(slots_end..end_key);
+                    }
+                }
+            }
+        }
+        ranges
+    }
+}
+
+/// What [`expand`] read.
+#[derive(Debug, Default)]
+pub(crate) struct Expanded {
+    /// The writes whose hint record or entry is intact, in order.
+    pub writes: Vec<Resolved>,
+    /// The bytes read of the hint file.
+    pub hint_bytes: u64,
+}
+
+/// The writes of `piece` whose hint record or entry is intact.
 ///
 /// Bytes can read wrong once and then right, so the hint file is read again
 /// before a write is taken for lost. [`resolve_slot`] does the same for an
-/// entry.
+/// entry. After a lost write the walk goes on from the next one that it can
+/// place ([`resync`]), and at the latest from the next stretch, whose start
+/// the journal knows.
 pub(crate) async fn expand<F: LocalStorageFile>(
     files: Files<'_, F>,
-    start: Place,
-    bounds: &Bounds,
+    piece: &Piece,
     tag: u32,
-) -> std::io::Result<Vec<Resolved>> {
-    let mut hints = read_hints(files, start.hint_at..bounds.hint_end, tag).await?;
-    let mut read_again = false;
-    let mut writes = Vec::new();
-    let mut next = Some(start);
-    while let Some(place) = next.filter(|place| place.hint_at < bounds.hint_end) {
-        if let Some(Found { write, .. }) = resolve_slot(files, &hints, place, None, tag).await? {
-            next = after(&place, &write.ident)
-                .or_else(|| next_intact(&hints, place.hint_at + RECORD_U64, bounds));
-            writes.push(write);
-        } else if read_again {
-            next = next_intact(&hints, place.hint_at + RECORD_U64, bounds);
-        } else {
-            let again = read_hints(files, start.hint_at..bounds.hint_end, tag).await?;
-            hints.mend(&again);
-            read_again = true;
+) -> std::io::Result<Expanded> {
+    let ranges = piece.hint_ranges();
+    let bytes: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+    let mut reads = vec![read_windows(files, &ranges, tag).await?];
+    let mut out = Expanded {
+        writes: Vec::new(),
+        hint_bytes: bytes,
+    };
+    for (start, end) in piece.stretches() {
+        let mut next = Some(start);
+        while let Some(place) = next.filter(|place| place.hint_at < end.hint_at) {
+            let mut found = None;
+            for windows in &reads {
+                found = resolve_slot(files, windows, place, None, tag).await?;
+                if found.is_some() {
+                    break;
+                }
+            }
+            if found.is_none() && reads.len() == 1 {
+                reads.push(read_windows(files, &ranges, tag).await?);
+                out.hint_bytes += bytes;
+                continue;
+            }
+            next = found
+                .as_ref()
+                .and_then(|Found { write, .. }| after(&place, &write.ident));
+            out.writes.extend(found.map(|found| found.write));
+            if next.is_none() {
+                next = resync(files, &reads, (place, end), tag).await?;
+            }
         }
     }
-    Ok(writes)
+    Ok(out)
 }
 
-async fn read_hints<F: LocalStorageFile>(
+async fn read_windows<F: LocalStorageFile>(
     files: Files<'_, F>,
-    range: Range<u64>,
+    ranges: &[Range<u64>],
     tag: u32,
-) -> std::io::Result<Hints> {
-    let read = read_bytes(files.hint, range.start, usize_of(range.end - range.start)).await?;
-    Ok(Hints::window(range.start, read.to_vec(), tag).with_unreadable(read.unreadable()))
+) -> std::io::Result<Vec<Hints>> {
+    let mut windows = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let read = read_bytes(files.hint, range.start, usize_of(range.end - range.start)).await?;
+        windows.push(
+            Hints::window(range.start, read.to_vec(), tag).with_unreadable(read.unreadable()),
+        );
+    }
+    Ok(windows)
 }
 
 /// The place after `place`, which holds the write `ident`: in the same
@@ -165,27 +253,79 @@ fn after(place: &Place, ident: &Ident) -> Option<Place> {
     })
 }
 
-/// The place of the first valid record at `from` or later that is where a
-/// record of its batch and its index can be.
-fn next_intact(hints: &Hints, from: u64, bounds: &Bounds) -> Option<Place> {
-    (from..bounds.hint_end)
+/// The next place after `lost` and before `end` that an intact hint record
+/// or an intact entry header names, whichever comes first.
+///
+/// A header does not say where its hint record is. The walk knows that in the
+/// batch of `lost`, and in a later one when each batch up to the next known
+/// place has one hint block. Else the write is passed.
+async fn resync<F: LocalStorageFile>(
+    files: Files<'_, F>,
+    reads: &[Vec<Hints>],
+    (lost, end): (Place, Place),
+    tag: u32,
+) -> std::io::Result<Option<Place>> {
+    let place = |ident: &Ident, hint_at: u64, offset: u64| {
+        let place = Place {
+            batch: ident.batch,
+            index: ident.index,
+            count: Some(ident.count),
+            hint_at,
+            offset,
+            key_at: None,
+        };
+        (follows(&lost, &place) && follows(&place, &end)).then_some(place)
+    };
+    let record = (lost.hint_at + RECORD_U64..end.hint_at)
         .step_by(usize_of(RECORD_U64))
-        .find_map(|hint_at| {
-            let Slot::Valid(hint) = hints.slot(hint_at) else {
-                return None;
-            };
-            let ident = hint.ident;
-            let before = u64::from(ident.index) * RECORD_U64;
-            let placed = bounds.batches.contains(&ident.batch)
-                && hint_at >= before
-                && (hint_at - before).is_multiple_of(BLOCK_U64);
-            placed.then_some(Place {
-                batch: ident.batch,
-                index: ident.index,
-                count: Some(ident.count),
-                hint_at,
-                offset: hint.offset,
-                key_at: None,
+        .find_map(|at| {
+            reads.iter().find_map(|windows| match slot_in(windows, at) {
+                Slot::Valid(hint) => place(&hint.ident, at, hint.offset),
+                _ => None,
             })
-        })
+        });
+    let known = record.unwrap_or(end);
+    let one_block_each =
+        (known.batch_start() - lost.batch_start()) / BLOCK_U64 == known.batch - lost.batch;
+    let stop = known.offset.min(files.data_len);
+    let mut from = lost.offset + ENTRY_ALIGN;
+    while from + ENTRY_HEADER_U64 <= stop {
+        let len = (stop - from).min(RUN_BYTES);
+        let read = read_bytes(files.data, from, usize_of(len)).await?;
+        let final_at = len.saturating_sub(ENTRY_HEADER_U64);
+        for at in (0..=final_at).step_by(usize_of(ENTRY_ALIGN)) {
+            let Some(header) = EntryHeader::decode(&read[usize_of(at)..], tag) else {
+                continue;
+            };
+            let ident = header.ident;
+            if ident.batch < lost.batch || (ident.batch > lost.batch && !one_block_each) {
+                continue;
+            }
+            let hint_at = lost.batch_start()
+                + (ident.batch - lost.batch) * BLOCK_U64
+                + u64::from(ident.index) * RECORD_U64;
+            if let Some(place) = place(&ident, hint_at, from + at) {
+                return Ok(Some(place));
+            }
+        }
+        from += final_at + ENTRY_ALIGN;
+    }
+    Ok(record)
+}
+
+/// Whether a write at `later` can come after one at `place` in a pair: each
+/// batch between them takes at least one hint block. A record that says
+/// something else was written here by mistake.
+fn follows(place: &Place, later: &Place) -> bool {
+    let (Some(from), Some(to)) = (place.checked_start(), later.checked_start()) else {
+        return false;
+    };
+    let blocks = to.checked_sub(from).map(|bytes| bytes / BLOCK_U64);
+    let batches = later.batch.checked_sub(place.batch);
+    place.offset < later.offset
+        && match (batches, blocks) {
+            (Some(0), Some(0)) => place.index < later.index,
+            (Some(0) | None, _) | (_, None) => false,
+            (Some(batches), Some(blocks)) => blocks >= batches,
+        }
 }

@@ -56,12 +56,12 @@ use std::ops::Range;
 
 use super::{Journal, Located};
 use crate::batch::{Batch, Write};
-use crate::format::{BLOCK_U64, Id, Kind, MAX_BATCH_RECORDS, MAX_OFFSET, RECORD_U64};
+use crate::format::{BLOCK_U64, FileHeader, Id, Kind, MAX_BATCH_RECORDS, MAX_OFFSET, RECORD_U64};
 use crate::io::{blocks_held, is_full};
 use crate::key::Key;
 use crate::recover::{Files, Place, Resolved};
 use crate::runs::{RUN_BYTES, Run, Want, plan, read_run};
-use crate::stretch::{Bounds, expand};
+use crate::stretch::{Expanded, Piece, expand};
 use crate::{CommitError, Durable};
 use moonpool_core::LocalStorageProvider;
 
@@ -317,7 +317,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             if pass.stopped.is_some() || pass.damaged {
                 cursor = Some(Cursor {
                     pair: number,
-                    hint_off: pass.stopped.unwrap_or_else(|| self.hint_end_of(number)),
+                    hint_off: pass
+                        .stopped
+                        .unwrap_or_else(|| self.header_after(number).prev_hint_end),
                 });
                 // The pair stays, and no later pair can go before it.
                 break;
@@ -419,60 +421,53 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         copies: &mut Copies<K>,
         pass: &mut PairPass<K>,
     ) -> Result<(), CommitError<K>> {
-        let hint_end = self.hint_end_of(number);
+        let hint_end = self.header_after(number).prev_hint_end;
         if from >= hint_end {
             return Ok(());
         }
         let mut at = self.pairs[&number].stretches.holding(from);
         let mut len = FIRST_HINT_READ;
         while pass.stopped.is_none() && pass.handled.len() < live {
-            let piece = self.pairs[&number].stretches.piece(at, len, hint_end);
-            let Some((start, end, next)) = piece else {
+            let stretches = &self.pairs[&number].stretches;
+            let Some(piece) = stretches.piece(at, len, self.end_of(number)) else {
                 break;
             };
             if copies.full() {
-                pass.stopped = Some(start.hint_at);
+                pass.stopped = Some(piece.starts[0].hint_at);
                 break;
             }
-            let bounds = Bounds {
-                hint_end: end,
-                batches: self.batches_of(number),
-            };
-            let writes = match self
-                .expand_pair(number, start, &bounds, &mut pass.data_len)
-                .await
-            {
-                Ok(writes) => writes,
+            let expanded = self.expand_pair(number, &piece, &mut pass.data_len).await;
+            let Expanded { writes, hint_bytes } = match expanded {
+                Ok(expanded) => expanded,
                 Err(error) => return Err(self.read_failed(error)),
             };
-            copies.out.hints_read += (end - start.hint_at) / RECORD_U64;
+            copies.out.hints_read += hint_bytes.div_ceil(RECORD_U64);
             let found: Vec<(K, Located)> = writes
                 .iter()
                 .filter_map(|write| self.live_at(number, write))
                 .filter(|(key, _)| !pass.handled.contains(key))
                 .collect();
             self.copy_live(number, &found, copies, pass).await?;
-            at = next;
+            at = piece.next;
             len = (len * 2).min(RUN_BYTES);
         }
         Ok(())
     }
 
-    /// The writes of pair `number` from `start` to the end of `bounds`.
+    /// The writes of `piece` of pair `number`.
     async fn expand_pair(
         &self,
         number: u64,
-        start: Place,
-        bounds: &Bounds,
+        piece: &Piece,
         data_len: &mut Option<u64>,
-    ) -> std::io::Result<Vec<Resolved>> {
+    ) -> std::io::Result<Expanded> {
         let pair = &self.pairs[&number];
         let files = Files {
             data: &pair.data,
             data_len: self.data_len_of(number, data_len).await?,
             hint: &pair.hint,
         };
-        expand(files, start, bounds, self.tag).await
+        expand(files, piece, self.tag).await
     }
 
     /// The key of `write` and the keydir's record of it, if the keydir still
@@ -562,21 +557,29 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         pass.handled.insert(key);
     }
 
-    /// Where pair `number`'s hint records end: the next pair's header
-    /// fences it.
-    fn hint_end_of(&self, number: u64) -> u64 {
+    /// The header of the pair after pair `number`.
+    fn header_after(&self, number: u64) -> &FileHeader {
         let (_, next) = self
             .pairs
             .range(number + 1..)
             .next()
             .expect("an input pair has a pair after it");
         debug_assert_eq!(next.header.prev, number, "pairs chain one to the next");
-        next.header.prev_hint_end
+        &next.header
     }
 
-    /// The batches of the closed pair `number`.
-    fn batches_of(&self, number: u64) -> Range<u64> {
-        self.pairs[&number].header.prev_last_batch + 1..self.pair_last_batch(number) + 1
+    /// Where the write after the last one of the closed pair `number` would
+    /// be: the next pair's header fences it.
+    fn end_of(&self, number: u64) -> Place {
+        let next = self.header_after(number);
+        Place {
+            batch: next.prev_last_batch + 1,
+            index: 0,
+            count: None,
+            hint_at: next.prev_hint_end,
+            offset: next.prev_data_end,
+            key_at: None,
+        }
     }
 
     /// The length of pair `number`'s data file, kept in `known`: it is read

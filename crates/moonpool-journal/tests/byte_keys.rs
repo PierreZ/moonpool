@@ -350,10 +350,10 @@ async fn hints_read_by_a_merge(len: usize) -> u64 {
     hints
 }
 
-/// A merge finds a long key in its key area as it goes through the pair: long
-/// keys cost about the hint reads of short ones.
+/// A merge reads the long keys of a stretch together with its hint records:
+/// they cost about the hint reads of short ones.
 #[test]
-fn a_merge_of_long_keys_reads_the_hint_file_once() {
+fn a_merge_reads_the_long_keys_of_a_stretch_with_its_hints() {
     runtime().block_on(async {
         let short = hints_read_by_a_merge(50).await;
         let long = hints_read_by_a_merge(60).await;
@@ -574,5 +574,169 @@ fn a_journal_opened_under_another_key_type_is_refused() {
         );
         let (journal, _) = reopen(&mut sim).await.expect("open");
         check(&mut sim, journal, &[b"abc".to_vec()], 1).await;
+    });
+}
+
+/// Merges of one live key of `len` bytes whose entry is damaged, on a disk
+/// where one read in ten gives the bytes of another place: how many found
+/// both copies damaged.
+async fn two_faults_seen(len: usize) -> usize {
+    let mut refused = 0;
+    for seed in 0..150 {
+        let mut sim = sim(seed);
+        let key = key(b'k', len);
+        let journal = create(&mut sim).await;
+        drop(put(&mut sim, journal, std::slice::from_ref(&key), 1).await);
+        let (mut journal, _) = reopen(&mut sim).await.expect("reopen");
+        let entry = layout(&mut sim, &mut journal, key).await.entry;
+        flip(&mut sim, entry.path, entry.bytes.start + 30).await;
+        let mut disk = StorageConfiguration::fast_local();
+        disk.misdirect_read_probability = 0.1;
+        sim.set_storage_config(disk);
+        match run(
+            &mut sim,
+            move |_| async move { journal.merge(1 << 20).await },
+        )
+        .await
+        {
+            Ok(merge) => assert_eq!(merge.damaged.len(), 1, "seed {seed}"),
+            Err(CommitError::DoubleFault { .. }) => refused += 1,
+            Err(error) => panic!("seed {seed}: {error}"),
+        }
+    }
+    refused
+}
+
+/// A read can give wrong bytes once. The merge reads a key area again before
+/// it takes a write for lost, as it does for a hint record.
+#[test]
+fn a_wrong_read_of_a_key_area_is_read_again() {
+    runtime().block_on(async {
+        let (short, long) = (two_faults_seen(8).await, two_faults_seen(200).await);
+        assert!(long <= short, "{long} refusals, {short} for a short key");
+    });
+}
+
+/// A small random generator, for the shape of a case.
+struct Draw(u64);
+
+impl Draw {
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % limit
+    }
+
+    fn of<T: Copy>(&mut self, choices: &[T]) -> T {
+        let at = self.below(choices.len() as u64);
+        choices[usize::try_from(at).expect("small")]
+    }
+}
+
+async fn open_with(sim: &mut SimWorld, config: JournalConfig) -> J {
+    run(sim, move |provider| async move {
+        Journal::open(provider, DIR, JOURNAL, config).await
+    })
+    .await
+    .expect("one fault never refuses")
+    .expect("a journal")
+    .0
+}
+
+/// Damage one copy of some of the live `keys`.
+async fn damage_one_copy(sim: &mut SimWorld, journal: &mut J, keys: Vec<Vec<u8>>, draw: &mut Draw) {
+    let one_in = draw.of(&[2, 10, 40]);
+    let mut spots = Vec::new();
+    for key in keys {
+        if draw.below(one_in) != 0 {
+            continue;
+        }
+        let layout = layout(sim, journal, key).await;
+        let (region, into) = match draw.below(4) {
+            0 => (layout.entry, 30),
+            1 => (layout.key.unwrap_or(layout.record), 0),
+            _ => (layout.record, 30),
+        };
+        spots.push((region.path, region.bytes.start + into));
+    }
+    for (path, offset) in spots {
+        flip(sim, path, offset).await;
+    }
+}
+
+/// Journals of random batches and stretches, with one copy of some live
+/// writes damaged before or after an open: a merge never refuses, and every
+/// key keeps its value or is known damaged.
+#[test]
+fn a_merge_of_random_stretches_loses_nothing_to_one_fault_per_write() {
+    runtime().block_on(async {
+        for seed in 1..=40u64 {
+            let mut draw = Draw(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            for _ in 0..5 {
+                draw.below(2);
+            }
+            let mut sim = sim(seed);
+            let mut config = config();
+            config.stretch = draw.of(&[1, 4096, 10_000, 32 << 10]);
+            drop(create(&mut sim).await);
+            let mut journal = open_with(&mut sim, config.clone()).await;
+            let pool: Vec<Vec<u8>> = (0..150)
+                .map(|tag| key(tag, draw.of(&[1, 8, 56, 57, 200, 900])))
+                .collect();
+            let mut model = std::collections::BTreeMap::new();
+            for version in 1..=3 + draw.below(12) {
+                let (count, first) = (draw.of(&[1, 2, 31, 32, 33, 64, 100, 140]), draw.below(150));
+                let batch: Vec<Vec<u8>> = (0..count)
+                    .map(|i| pool[usize::try_from((first + i * 7) % 150).expect("small")].clone())
+                    .collect();
+                journal = put(&mut sim, journal, &batch, version).await;
+                model.extend(batch.into_iter().map(|key| (key, version)));
+            }
+            let opens_first = draw.below(2) == 0;
+            if opens_first {
+                drop(journal);
+                journal = open_with(&mut sim, config.clone()).await;
+            }
+            let keys = model.keys().cloned().collect();
+            damage_one_copy(&mut sim, &mut journal, keys, &mut draw).await;
+            if !opens_first {
+                drop(journal);
+                journal = open_with(&mut sim, config.clone()).await;
+            }
+            for _ in 0..60 {
+                let budget = draw.of(&[0, 3000, 1 << 20]);
+                let (back, merge) = run(&mut sim, move |_| async move {
+                    let merge = journal.merge(budget).await;
+                    (journal, merge)
+                })
+                .await;
+                journal = back;
+                let merge = merge.unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+                for (key, _) in merge.damaged {
+                    let version = model[&key] + 100;
+                    journal = put(&mut sim, journal, std::slice::from_ref(&key), version).await;
+                    model.insert(key, version);
+                }
+                if merge.done {
+                    break;
+                }
+            }
+            let held: Vec<Vec<u8>> = journal.keys().map(|(key, _)| key).collect();
+            assert!(held.iter().eq(model.keys()), "seed {seed}");
+            for (key, version) in model {
+                let wanted = payload(&key, version);
+                let (back, entry) = run(&mut sim, move |_| async move {
+                    let entry = journal.read(&key).await;
+                    (journal, entry)
+                })
+                .await;
+                journal = back;
+                match entry {
+                    Ok(entry) => assert_eq!(entry.payload, wanted, "seed {seed}"),
+                    Err(error) => assert!(matches!(error, ReadError::Damaged { .. }), "{error}"),
+                }
+            }
+        }
     });
 }

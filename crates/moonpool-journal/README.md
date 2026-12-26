@@ -111,9 +111,8 @@ kv.commit(batch).await?;
   nothing live, once the metainfo that lets it go is durable (bitcask's
   merge). Each call goes on from a cursor in the oldest pair, so it costs
   the stretches it passes, not the size of the keydir. The copies of a call
-  lie in key order. Loop
-  until the pairs that were old at the start are gone, not until only one
-  pair is left. A damaged
+  lie in key order, after the largest one. Loop until the pairs that were
+  old at the start are gone, not until only one pair is left. A damaged
   entry is reported and keeps its pair. `needs_merge()` says when a merge
   is worth its writes: 60 % of the bytes that the batches take are dead or
   padding (bitcask's `frag_merge_trigger`), from `merge_from` bytes on

@@ -184,9 +184,10 @@ read 15.5 MiB, in 1,298 calls instead of 3,174, and 89 ms instead of 140.
 
 The merge finds the live entries by walking each input pair's hint records,
 so it now also reads the hint files: about 2 MiB more in all, and about 190
-more read calls (the first hint read of a pair is one block, and each next
-one twice as large, up to 1 MiB; it is now one stretch, or more). The bytes and calls above are this run's;
-the times are within the noise of this disk (the same run on the code
+more read calls (in this run the first hint read of a pair was one block,
+and each next one twice as large, up to 1 MiB; a merge now reads whole
+stretches, which this run does not measure). The bytes and calls above are
+this run's; the times are within the noise of this disk (the same run on the code
 before the cursor: 103, 117 and 197 ms).
 
 ## Merge calls on a large keydir

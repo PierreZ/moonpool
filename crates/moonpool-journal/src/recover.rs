@@ -249,29 +249,6 @@ impl Hints {
         key_area_len(&idents)
     }
 
-    /// Take each record that is valid in `again`, a second read of the same
-    /// bytes, and not here.
-    pub(crate) fn mend(&mut self, again: &Self) {
-        assert_eq!(self.base, again.base, "a second read of the same bytes");
-        for at in (self.base..self.end().min(again.end())).step_by(RECORD_SIZE) {
-            let valid = |hints: &Self| matches!(hints.slot(at), Slot::Valid(_));
-            if !valid(self) && valid(again) {
-                let range = usize_of(at - self.base)..usize_of(at + RECORD_U64 - self.base);
-                self.bytes[range.clone()].copy_from_slice(&again.bytes[range]);
-                self.unreadable = std::mem::take(&mut self.unreadable)
-                    .into_iter()
-                    .flat_map(|bad| {
-                        [
-                            bad.start..bad.end.min(at),
-                            bad.start.max(at + RECORD_U64)..bad.end,
-                        ]
-                    })
-                    .filter(|bad| !bad.is_empty())
-                    .collect();
-            }
-        }
-    }
-
     /// Mark `ranges` (offsets in `bytes`) as bytes the medium failed to
     /// read: their slots are [`Slot::Unreadable`], never "never written".
     pub(crate) fn with_unreadable(mut self, ranges: &[std::ops::Range<usize>]) -> Self {
@@ -499,11 +476,16 @@ pub(crate) struct Slots {
 /// holds it and from the file otherwise, if it matches `key_crc`.
 async fn key_from_area<F: LocalStorageFile>(
     hint: &BlockFile<F>,
-    hints: &Hints,
+    windows: &[Hints],
     range: std::ops::Range<u64>,
     key_crc: u32,
 ) -> std::io::Result<Option<Vec<u8>>> {
-    let key = match hints.held(range.clone()) {
+    let held = windows
+        .iter()
+        .map(|hints| hints.held(range.clone()))
+        .find(|held| !matches!(held, Held::Outside))
+        .unwrap_or(Held::Outside);
+    let key = match held {
         Held::Bytes(bytes) => bytes.to_vec(),
         Held::Unreadable => return Ok(None),
         Held::Outside => {
@@ -533,10 +515,23 @@ pub(crate) struct Place {
 }
 
 impl Place {
+    /// Where the hint records of the batch start.
+    pub(crate) fn batch_start(&self) -> u64 {
+        self.hint_at - u64::from(self.index) * RECORD_U64
+    }
+
+    /// [`batch_start`](Self::batch_start), when it is on a block, as that of
+    /// each batch.
+    pub(crate) fn checked_start(&self) -> Option<u64> {
+        self.hint_at
+            .checked_sub(u64::from(self.index) * RECORD_U64)
+            .filter(|start| start.is_multiple_of(BLOCK_U64))
+    }
+
     /// Where the hint blocks of the batch of `count` writes end, and its key
     /// area starts.
     pub(crate) fn slots_end(&self, count: u16) -> u64 {
-        self.hint_at - u64::from(self.index) * RECORD_U64 + slot_blocks(count) * BLOCK_U64
+        self.batch_start() + slot_blocks(count) * BLOCK_U64
     }
 
     /// Where the next long key of the batch of `count` writes is, from this
@@ -561,12 +556,20 @@ pub(crate) struct Found {
     pub header: Option<EntryHeader>,
 }
 
+/// The slot at `at` in the one of `windows` that holds it.
+pub(crate) fn slot_in(windows: &[Hints], at: u64) -> Slot {
+    windows
+        .iter()
+        .find(|hints| hints.base <= at && at + RECORD_U64 <= hints.end())
+        .map_or(Slot::Zero, |hints| hints.slot(at))
+}
+
 /// The write at `place` from its hint record, or from its entry where the
 /// record is damaged (`entry`, or read here). `None` when its identity
 /// survived nowhere.
 pub(crate) async fn resolve_slot<F: LocalStorageFile>(
     files: Files<'_, F>,
-    hints: &Hints,
+    windows: &[Hints],
     place: Place,
     entry: Option<EntryRead>,
     tag: u32,
@@ -579,14 +582,14 @@ pub(crate) async fn resolve_slot<F: LocalStorageFile>(
         offset,
         ..
     } = place;
-    let hint = hint_at(hints.slot(at), batch, index, count, Some(offset));
+    let hint = hint_at(slot_in(windows, at), batch, index, count, Some(offset));
     if let Some(hint) = hint {
         let long_at = place.long_at(&hint.ident);
         let key = match (hint.inline_key(), long_at) {
             (Some(key), _) => Some(key.to_vec()),
             (None, Some(start)) => {
                 let range = start..start + u64::from(hint.ident.key_len);
-                key_from_area(files.hint, hints, range, hint.ident.key_crc).await?
+                key_from_area(files.hint, windows, range, hint.ident.key_crc).await?
             }
             (None, None) => None,
         };
@@ -626,7 +629,7 @@ pub(crate) async fn resolve_slot<F: LocalStorageFile>(
     let area_bad = match long_at {
         Some(start) if hint.is_none() => {
             let range = start..start + u64::from(header.ident.key_len);
-            key_from_area(files.hint, hints, range, header.ident.key_crc)
+            key_from_area(files.hint, windows, range, header.ident.key_crc)
                 .await?
                 .is_none()
         }
@@ -678,8 +681,14 @@ pub(crate) async fn resolve<F: LocalStorageFile>(
             key_at: Some(key_at),
         };
         let entry = first_entry.take();
-        let Some(Found { write, header }) =
-            resolve_slot(files, hints, place, entry, context.tag).await?
+        let Some(Found { write, header }) = resolve_slot(
+            files,
+            std::slice::from_ref(hints),
+            place,
+            entry,
+            context.tag,
+        )
+        .await?
         else {
             out.both_damaged = Some(index);
             break;

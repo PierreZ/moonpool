@@ -141,7 +141,7 @@
 //!   bitcask's merge. Each call goes on from a cursor in the oldest pair, so
 //!   it costs the stretches it passes, not the keydir. A stretch is about
 //!   [`JournalConfig::stretch`] bytes of entries whose hint records are read
-//!   together. The copies of a call lie in key order.
+//!   together. The copies of a call lie in key order, after the largest one.
 //!   [`Journal::needs_merge`] says when it is worth its writes, and the
 //!   active pair is then closed first when at least half of the bytes are in
 //!   it. A

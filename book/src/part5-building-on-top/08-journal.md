@@ -358,9 +358,15 @@ passes, not the size of the keydir, and a call that has met every live key of
 the pair (the keydir counts them per pair) reads no further.
 
 A write whose hint record is damaged comes from its entry, as at an open. The
-merge reads the hint records again first, because bytes can read wrong once
-and then right. A write whose hint record and entry are both damaged stops
-nothing when no key points at it. When a key does, the pair ends with fewer
+merge reads the hint records and the long keys again first, because bytes can
+read wrong once and then right. A write whose hint record and entry are both
+damaged stops nothing when no key points at it: the merge goes on from the
+next hint record, or the next entry header, that fits between the writes
+around it. When that write lost its hint record too and lies in another batch,
+its entry says which batch, not where the hint record is. The merge then knows
+the place only when each batch up to the next known one has one hint block;
+else it goes on from the next stretch, whose start it holds in memory, and a
+live write that it did not meet is lost for it. When a key does, the pair ends with fewer
 keys met than the keydir counts, and the merge answers
 `CommitError::DoubleFault` with that key: the next open would refuse too. A
 live entry that is known damaged is reported by every call, until the caller
