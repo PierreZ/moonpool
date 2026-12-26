@@ -96,11 +96,10 @@ impl Resolved {
     }
 }
 
-/// What the scan of one pair found.
+/// What the scan of one pair found, but for the writes, which go to the
+/// caller batch by batch.
 #[derive(Debug, Default)]
 pub(crate) struct FileScan {
-    /// The batches, in order, each with its writes in order.
-    pub batches: Vec<Vec<Resolved>>,
     pub last_batch: u64,
     pub data_end: u64,
     pub hint_end: u64,
@@ -155,14 +154,14 @@ pub(crate) enum Held<'a> {
     Outside,
 }
 
-/// The hint file's slots from `base` on, and the highest valid batch at or
-/// after each.
+/// The hint file's slots from `base` on: a window, or the whole file with
+/// the highest valid batch at or after each slot.
 pub(crate) struct Hints {
     /// The offset in the hint file of `bytes[0]`.
     base: u64,
     bytes: Vec<u8>,
     /// `later[slot]`: the highest batch of a valid record at `slot` or
-    /// after.
+    /// after. Empty for a window, which says nothing of what follows it.
     later: Vec<u64>,
     tag: u32,
     /// Offsets in the hint file the medium failed to read.
@@ -170,13 +169,15 @@ pub(crate) struct Hints {
 }
 
 impl Hints {
-    fn new(bytes: Vec<u8>, tag: u32) -> Self {
-        Self::window(0, bytes, tag)
-    }
-
-    /// The hint records in `bytes`, read from offset `base` of the hint
-    /// file.
-    pub(crate) fn window(base: u64, bytes: Vec<u8>, tag: u32) -> Self {
+    /// Every hint record of the `len` bytes of `file`: what the judge of a
+    /// tail needs, because what follows a batch says whether it is the last.
+    async fn whole<F: LocalStorageFile>(
+        file: &BlockFile<F>,
+        len: u64,
+        tag: u32,
+    ) -> std::io::Result<Self> {
+        let read = read_bytes(file, 0, usize_of(len)).await?;
+        let bytes = read.to_vec();
         let slots = bytes.len() / RECORD_SIZE;
         let mut later = vec![0; slots + 1];
         for slot in (0..slots).rev() {
@@ -186,13 +187,64 @@ impl Hints {
             };
             later[slot] = later[slot + 1].max(batch);
         }
+        Ok(Self {
+            later,
+            ..Self::window(0, bytes, tag).with_unreadable(read.unreadable())
+        })
+    }
+
+    /// The hint records in `bytes`, read from offset `base` of the hint
+    /// file.
+    pub(crate) fn window(base: u64, bytes: Vec<u8>, tag: u32) -> Self {
         Self {
             base,
             bytes,
-            later,
+            later: Vec::new(),
             tag,
             unreadable: Vec::new(),
         }
+    }
+
+    /// Make this window hold `range` of the hint file `file`, or what the
+    /// file holds of it before `end`: when it does not yet, read from the
+    /// start of `range` on, at least `least` bytes.
+    async fn cover<F: LocalStorageFile>(
+        &mut self,
+        file: &BlockFile<F>,
+        range: std::ops::Range<u64>,
+        (end, least): (u64, u64),
+    ) -> std::io::Result<()> {
+        let to = range.end.min(end);
+        if range.start >= to || (self.base <= range.start && to <= self.end()) {
+            return Ok(());
+        }
+        let to = to.max(range.start.saturating_add(least)).min(end);
+        let read = read_bytes(file, range.start, usize_of(to - range.start)).await?;
+        *self =
+            Self::window(range.start, read.to_vec(), self.tag).with_unreadable(read.unreadable());
+        Ok(())
+    }
+
+    /// Whether one of the `count` records at `hint_off` is a valid one of
+    /// `batch`: it proves that the entries were durable before it was
+    /// written.
+    fn prove(&self, batch: u64, count: u16, hint_off: u64) -> bool {
+        (0..u64::from(count)).any(|index| {
+            matches!(self.slot(hint_off + index * RECORD_U64),
+                Slot::Valid(hint) if hint.ident.batch == batch)
+        })
+    }
+
+    /// The bytes that the long keys of the batch of `count` records at
+    /// `hint_off` take in its key area, by its valid records.
+    fn long_keys(&self, hint_off: u64, count: u16) -> u64 {
+        let idents: Vec<Ident> = (0..u64::from(count))
+            .filter_map(|index| match self.slot(hint_off + index * RECORD_U64) {
+                Slot::Valid(hint) => Some(hint.ident),
+                _ => None,
+            })
+            .collect();
+        key_area_len(&idents)
     }
 
     /// Mark `ranges` (offsets in `bytes`) as bytes the medium failed to
@@ -271,8 +323,13 @@ impl Hints {
     }
 
     /// Whether a valid record of a batch after `batch` is at `from` or
-    /// later: a later batch exists, so `batch` is not the tail.
+    /// later: a later batch exists, so `batch` is not the tail. For the
+    /// [`whole`](Self::whole) file only.
     fn later_than(&self, from: u64, batch: u64) -> bool {
+        assert!(
+            !self.later.is_empty(),
+            "a window does not know what follows it"
+        );
         let slot = usize_of(from.saturating_sub(self.base) / RECORD_U64).min(self.later.len() - 1);
         self.later[slot] > batch
     }
@@ -533,30 +590,71 @@ pub(crate) async fn resolve<F: LocalStorageFile>(
     Ok(out)
 }
 
+/// Make `hints` hold the records and the key area of the batch at `place`
+/// (its number, then its offsets in the hint and the data file), and tell
+/// its size as [`batch_size`] does. The whole file of the last pair holds
+/// them already. `limits` is that of [`Hints::cover`].
+async fn cover_batch<F: LocalStorageFile>(
+    files: Files<'_, F>,
+    hints: &mut Hints,
+    place: (u64, u64, u64),
+    limits: (u64, u64),
+    context: &Context,
+) -> Result<(Option<u16>, Option<EntryRead>), OpenError> {
+    let (_, hint_off, _) = place;
+    let first_block = hint_off..hint_off + BLOCK_U64;
+    hints.cover(files.hint, first_block, limits).await?;
+    // With no size from the first block nor from the first entry, the first
+    // write is lost, so the scan of a fenced pair stops here, whatever a
+    // record after the window says.
+    let size = batch_size(files, hints, place, context).await?;
+    if let Some(count) = size.0 {
+        let slots_end = hint_off + slot_blocks(count) * BLOCK_U64;
+        hints.cover(files.hint, hint_off..slots_end, limits).await?;
+        // A damaged record hides the length of its long key: resolve reads
+        // from the file what is then outside.
+        let keys_end = slots_end + hints.long_keys(hint_off, count);
+        hints.cover(files.hint, hint_off..keys_end, limits).await?;
+    }
+    Ok(size)
+}
+
 /// Scan one pair. `first_batch` is the pair's first batch; `fence` is where
 /// the next pair's header says it ends (`None`: the last pair, whose tail a
-/// crash may have torn).
+/// crash may have torn). `take` gets the writes of each batch, in order.
+///
+/// The hint file of a fenced pair is read `window` bytes at a time, or a
+/// batch at a time when one is larger: the fence says what the pair holds.
+/// The one of the last pair is read whole, because the judge of its tail
+/// asks what follows a batch.
 pub(crate) async fn scan<F: LocalStorageFile>(
-    data: &BlockFile<F>,
-    hint: &BlockFile<F>,
+    (data, hint): (&BlockFile<F>, &BlockFile<F>),
     first_batch: u64,
     fence: Option<Fence>,
+    window: u64,
     context: &Context,
+    mut take: impl FnMut(&[Resolved]) -> Result<(), OpenError>,
 ) -> Result<FileScan, OpenError> {
     let data_len = blocks_held(data).await? * BLOCK_U64;
     let hint_len = match fence {
         Some(fence) => fence.hint_end.min(blocks_held(hint).await? * BLOCK_U64),
         None => blocks_held(hint).await? * BLOCK_U64,
     };
-    let read = read_bytes(hint, 0, usize_of(hint_len)).await?;
-    let hints = Hints::new(read.to_vec(), context.tag).with_unreadable(read.unreadable());
+    let mut hints = match fence {
+        Some(_) => Hints::window(0, Vec::new(), context.tag),
+        None => Hints::whole(hint, hint_len, context.tag).await?,
+    };
+    let limits = (hint_len, window);
     let files = Files {
         data,
         data_len,
         hint,
     };
 
-    let mut out = FileScan::default();
+    let mut out = FileScan {
+        last_batch: first_batch - 1,
+        ..FileScan::default()
+    };
     let mut batch = first_batch;
     let mut hint_off = BLOCK_U64;
     let mut data_off = BLOCK_U64;
@@ -569,8 +667,8 @@ pub(crate) async fn scan<F: LocalStorageFile>(
             }
             break;
         }
-        let (count, first_entry) =
-            batch_size(files, &hints, (batch, hint_off, data_off), context).await?;
+        let place = (batch, hint_off, data_off);
+        let (count, first_entry) = cover_batch(files, &mut hints, place, limits, context).await?;
         let Some(count) = count else {
             // Nothing names this batch: the end of the log, unless something
             // proves it was written.
@@ -589,14 +687,8 @@ pub(crate) async fn scan<F: LocalStorageFile>(
             break;
         };
         let slots_end = hint_off + slot_blocks(count) * BLOCK_U64;
-        // A valid hint record of this batch proves its entries were durable
-        // before it was written.
-        let proven = (0..u64::from(count)).any(|index| {
-            matches!(hints.slot(hint_off + index * RECORD_U64),
-                Slot::Valid(hint) if hint.ident.batch == batch)
-        });
         let tail = fence.is_none() && !hints.later_than(slots_end, batch);
-        let witnessed = proven
+        let witnessed = hints.prove(batch, count, hint_off)
             || !tail
             || context.high_water >= batch
             || hints_were_written(files, &hints, (hint_off, data_off)).await?;
@@ -639,14 +731,11 @@ pub(crate) async fn scan<F: LocalStorageFile>(
             out.rewrite.push(rewrite);
         }
         out.rebuilt += rebuilt;
-        out.batches.push(writes);
+        take(&writes)?;
         out.last_batch = batch;
         batch += 1;
         hint_off += region;
         data_off = align_up(offset, BLOCK_U64);
-    }
-    if out.batches.is_empty() {
-        out.last_batch = first_batch - 1;
     }
     out.data_end = data_off;
     out.hint_end = hint_off;

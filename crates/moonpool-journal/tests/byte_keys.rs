@@ -195,13 +195,17 @@ fn keys_of_every_length_survive_reopen_in_byte_order() {
         let layout = layout(&mut sim, &mut journal, wide[11].clone()).await;
         assert!(layout.key.expect("a long key").bytes.start >= 4096);
         drop(journal);
-        let (journal, recovery) = reopen(&mut sim).await.expect("open");
-        assert_eq!(recovery.rebuilt, 0);
-        let journal = check(&mut sim, journal, &keys, 1).await;
-        let journal = check(&mut sim, journal, &wide, 2).await;
         let mut all: Vec<Vec<u8>> = keys.iter().chain(&wide).cloned().collect();
         all.sort();
-        assert!(journal.keys().map(|(k, _)| k).eq(all));
+        // The first open reads the hint file whole, and seals the pair. The
+        // second one reads it in windows.
+        for _ in 0..2 {
+            let (journal, recovery) = reopen(&mut sim).await.expect("open");
+            assert_eq!(recovery.rebuilt, 0);
+            let journal = check(&mut sim, journal, &keys, 1).await;
+            let journal = check(&mut sim, journal, &wide, 2).await;
+            assert!(journal.keys().map(|(k, _)| k).eq(all.iter().cloned()));
+        }
     });
 }
 

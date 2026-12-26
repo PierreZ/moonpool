@@ -84,6 +84,11 @@ pub struct JournalConfig {
     /// of [`BLOCK`], at least four blocks (below that every write appends).
     /// Default: 256 KiB.
     pub grow_step: u64,
+    /// The bytes of a hint file that an open reads at once
+    /// ([`Journal::open`]). A larger batch is read whole, and so is the hint
+    /// file of the last pair, because an open looks past a batch to say
+    /// whether it is the last one. A multiple of [`BLOCK`]. Default: 1 MiB.
+    pub hint_window: u64,
     /// The shard the journal is one copy of, as the program names it with
     /// `moonpool_buggify::shard!`: each put is then declared as a record of
     /// that shard, its key's [`Key::record_id`] the record's identifier
@@ -131,6 +136,7 @@ impl JournalConfig {
             max_file_size: 64 << 10,
             merge_from: 128 << 10,
             grow_step: 16 << 10,
+            hint_window: 2 * BLOCK_U64,
             ..Self::default()
         }
     }
@@ -153,6 +159,7 @@ impl Default for JournalConfig {
             merge_from: 8 << 20,
             direct_io: DirectIo::Disabled,
             grow_step: 256 << 10,
+            hint_window: 1 << 20,
             shard: None,
             claims: Vec::new(),
             families: Vec::new(),
@@ -239,6 +246,11 @@ fn check_config(config: &JournalConfig) -> Result<(), OpenError> {
     {
         return Err(OpenError::InvalidConfig(
             "grow_step is not a multiple of BLOCK in 4 * BLOCK..=MAX_FILE_SIZE",
+        ));
+    }
+    if config.hint_window == 0 || !config.hint_window.is_multiple_of(BLOCK_U64) {
+        return Err(OpenError::InvalidConfig(
+            "hint_window is not a multiple of BLOCK above zero",
         ));
     }
     if config.merge_from < MERGE_BATCH {
@@ -522,18 +534,24 @@ impl<K: Key> Keydir<K> {
         self.remove_range((Bound::Unbounded, Bound::Excluded(floor)));
     }
 
-    /// Apply one write whose key bytes are `key`.
+    /// Apply one write of the log whose key bytes are `key`. A put below
+    /// `floor` holds nothing any more.
     ///
     /// # Errors
     /// [`OpenError::WrongKeyType`] when the key type has no value for the
     /// bytes.
-    fn apply(&mut self, at: Located, key: &[u8]) -> Result<(), OpenError> {
+    fn apply(&mut self, at: Located, key: &[u8], floor: &K) -> Result<(), OpenError> {
         let wrong = || OpenError::WrongKeyType {
             batch: at.ident.batch,
             len: key.len(),
         };
         match at.ident.kind {
-            Kind::Put => self.insert(K::from_bytes(key).ok_or_else(wrong)?, at),
+            Kind::Put => {
+                let key = K::from_bytes(key).ok_or_else(wrong)?;
+                if key >= *floor {
+                    self.insert(key, at);
+                }
+            }
             Kind::Clear => {
                 let (start, end) = decode_range::<K>(at.ident.range(key)).ok_or_else(wrong)?;
                 self.remove_range((start.as_ref(), end.as_ref()));
@@ -607,10 +625,12 @@ impl<P: LocalStorageProvider, K: Key> std::fmt::Debug for Journal<P, K> {
 }
 
 /// Scan every pair in order, each fenced by the header of the next, into a
-/// keydir; the scan of the last pair comes back with its number.
+/// keydir of the keys from `floor` on; the scan of the last pair comes back
+/// with its number.
 async fn scan_pairs<F: LocalStorageFile, K: Key>(
     pairs: &BTreeMap<u64, Pair<F>>,
     headers: &[FileHeader],
+    (floor, window): (&K, u64),
     context: &Context,
     recovery: &mut Recovery<K>,
 ) -> Result<(Keydir<K>, Option<(u64, FileScan)>), OpenError> {
@@ -623,20 +643,20 @@ async fn scan_pairs<F: LocalStorageFile, K: Key>(
             hint_end: next.prev_hint_end,
         });
         let found = scan(
-            &pair.data,
-            &pair.hint,
+            (&pair.data, &pair.hint),
             headers[at].prev_last_batch + 1,
             fence,
+            window,
             context,
+            |writes| {
+                writes.iter().try_for_each(|write| {
+                    keydir.apply(Located::from((*number, write)), &write.key, floor)
+                })
+            },
         )
         .await?;
         recovery.rebuilt += found.rebuilt;
         recovery.torn |= found.torn;
-        for batch in &found.batches {
-            for write in batch {
-                keydir.apply(Located::from((*number, write)), &write.key)?;
-            }
-        }
         last = Some((*number, found));
     }
     Ok((keydir, last))
@@ -1064,7 +1084,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             high_water: meta.high_water,
             seq_stamp: meta.seq_stamp(),
         };
-        let (mut keydir, last) = scan_pairs(&pairs, &headers, &context, &mut recovery).await?;
+        let limits = (&floor, config.hint_window);
+        let (keydir, last) = scan_pairs(&pairs, &headers, limits, &context, &mut recovery).await?;
 
         // Until the new pair fences it, the last pair's hint file past its
         // last record (grown zeros, the hints of a torn batch) is read by
@@ -1087,7 +1108,6 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 batch: last_batch + 1,
             });
         }
-        keydir.remove_below(&floor);
         recovery.corrupt = keydir.damaged();
         recovery.last_batch = last_batch;
 
@@ -2020,7 +2040,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         self.last_batch = number;
         for (at, key) in located.into_iter().zip(&keys) {
             self.keydir
-                .apply(at, key)
+                .apply(at, key, &self.floor)
                 .map_err(|_| std::io::Error::other("the journal wrote a key it cannot read"))?;
         }
         Ok(())

@@ -246,6 +246,10 @@ what the device holds. A commit can fail because the kernel could not write
 its pages back (fsyncgate). The kernel then marks those pages clean, and a
 restart without a power loss would read the failed batch as written. Then
 the open reads the hint files pair by pair and rebuilds the keydir. It reads
+a hint file `JournalConfig::hint_window` bytes at a time (1 MiB by default,
+8 KiB in `small()`), so it does not hold the whole file in memory. Only the
+hint file of the last pair is read whole: a crash may have torn its last
+batch, and what follows a damaged batch says whether it is the last. It reads
 an entry only where its hint is damaged, and every entry of the last batch.
 
 Where the journal reads many entries (the last batch at open, `replay`, the
