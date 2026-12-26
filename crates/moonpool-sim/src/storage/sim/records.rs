@@ -1398,9 +1398,32 @@ impl RecordBook {
         self.settle_overtaken((file, &KeyMap::default()), Settling::Deleted);
     }
 
+    /// A crash or a failed writeback gave bytes back, and a file carries
+    /// `keys` now: a kept record has no hole where its key is.
+    fn fill_holes(&mut self, keys: &KeyMap) {
+        if self.holed.is_empty() {
+            return;
+        }
+        for (run, key) in keys.runs() {
+            let (number, index) = split_key(key);
+            let has_hole = self.holed.contains(&number)
+                && (self.declarations.get(&number))
+                    .and_then(|by| by.locations.get(usize::from(index)))
+                    .is_some_and(|at| at.absent.iter().any(|hole| overlaps(hole, &run)));
+            if has_hole && let Some(location) = self.edit_location(key) {
+                let mut absent = std::mem::take(&mut location.absent).into_vec();
+                cut_from(&mut absent, &run);
+                location.absent = absent.into();
+            }
+        }
+    }
+
     /// Settle what the code gave to other bytes in `file`, which carries
     /// `keys` now.
     fn settle_overtaken(&mut self, (file, keys): (FileId, &KeyMap), how: Settling<'_>) {
+        if matches!(how, Settling::TakenBack(_) | Settling::Crashed { .. }) {
+            self.fill_holes(keys);
+        }
         let declarations = &mut self.declarations;
         let waits_for = |at: &Location, of: Option<FileId>| {
             let taken = at.overtaken.as_ref();
