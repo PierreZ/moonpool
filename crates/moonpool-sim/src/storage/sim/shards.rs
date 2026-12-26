@@ -921,6 +921,7 @@ impl StorageState {
         after.lost.extend(fault.lost.iter().cloned());
         after.given_up.extend(fault.given_up.iter().cloned());
         after.unreadable.extend(fault.unreadable.iter().cloned());
+        after.tears.extend(fault.tears.iter().cloned());
         for (directory, shards) in &fault.lost_keyed {
             after
                 .lost_keyed
@@ -1833,26 +1834,31 @@ impl StorageState {
         // directory are, and keep a write that has none, or one it tears:
         // its corrupt bytes are then judged with the keys of the last sync
         // alone.
+        let without_key: Vec<(String, Range<u64>)> = fresh
+            .iter()
+            .filter_map(|(file_id, sectors)| Some((self.files.get(file_id)?, sectors)))
+            .flat_map(|(file, sectors)| {
+                sectors
+                    .iter()
+                    .map(|sector| sector * size..(sector + 1) * size)
+                    .filter(|bytes| {
+                        let mut keys = file.image.keys().overlapping(bytes.clone());
+                        keys.all(|(_, key)| torn.contains(&split_key(key).0))
+                    })
+                    .map(|bytes| (file.path.clone(), bytes))
+            })
+            .collect();
+        // Beside a part of a unit that an earlier crash tore, the corrupt
+        // bytes are a second fault: each hypothesis says that it tears them.
         let unkeyed = Hypothesis {
-            damage: fresh
-                .iter()
-                .filter_map(|(file_id, sectors)| Some((self.files.get(file_id)?, sectors)))
-                .flat_map(|(file, sectors)| {
-                    sectors
-                        .iter()
-                        .map(|sector| sector * size..(sector + 1) * size)
-                        .filter(|bytes| {
-                            let mut keys = file.image.keys().overlapping(bytes.clone());
-                            keys.all(|(_, key)| torn.contains(&split_key(key).0))
-                        })
-                        .map(|bytes| (file.path.clone(), bytes))
-                })
-                .collect(),
+            tears: without_key.clone(),
+            damage: without_key,
             crash: true,
             durable: true,
             ..Hypothesis::default()
         };
         let fault = Hypothesis {
+            tears: damage.clone(),
             damage,
             crash: true,
             torn,
@@ -9033,6 +9039,119 @@ mod tests {
         sim.simulate_crash_for_process(ip(A), true);
         let marks = sim.inner.read().storage.state.copy_marks(ip(A));
         assert!(marks.damaged.is_empty(), "{marks:?}");
+    }
+
+    /// Every crash leaves a latent fault on each new sector that the engine
+    /// allows, and takes back a length with no sync.
+    fn latent_crash() -> StorageConfiguration {
+        StorageConfiguration {
+            clean_crash_probability: 0.0,
+            correlated_rollback_probability: 0.0,
+            crash_lost_probability: 0.0,
+            crash_latent_fault_probability: 1.0,
+            length_survives_crash_probability: 0.0,
+            ..StorageConfiguration::fast_local()
+        }
+    }
+
+    /// Whether the rule allows a latent fault on the new sectors of A, and then
+    /// the shards that count their copy lost after a paid crash of A.
+    fn crash_with_latent_faults(sim: &mut SimWorld) -> (bool, BTreeSet<String>) {
+        sim.refresh_shard_copies(None);
+        let allowed = {
+            let world = sim.inner.read();
+            let state = &world.storage.state;
+            let fresh = state.fresh_sectors(ip(A));
+            assert!(!fresh.is_empty(), "a write that is not durable");
+            state.fresh_latent_allowed(ip(A), &latent_crash(), &fresh)
+        };
+        assert!(sim.admit_fault(&Fault::Reboot(ip(A))).is_ok());
+        sim.simulate_crash_for_process(ip(A), true);
+        let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+        (allowed, marks.damaged.into_iter().collect())
+    }
+
+    /// A later boot writes the hints again beside entries that a crash tore.
+    /// The next crash can leave a latent fault on these hints: a second fault
+    /// in the batch, which costs the copy, so the rule refuses it. It is free
+    /// when the code says that the entries are whole.
+    #[test]
+    fn a_latent_fault_on_new_hints_beside_torn_entries_costs() {
+        use moonpool_buggify::record::{Location, unit};
+        for keeps in [false, true] {
+            let mut sim = torn_batch();
+            sim.set_process_storage_config(ip(A), latent_crash());
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let hint = provider.open("d/hint", options).await.expect("open");
+                if keeps {
+                    let [(data, entries), hints] = BATCH;
+                    unit(|| [Location::kept(data, entries), hints.into()]);
+                }
+                hint.write_at(512, &[7; 1024]).await.expect("hints");
+                std::mem::forget(hint);
+            });
+            let after = crash_with_latent_faults(&mut sim);
+            assert_eq!(after, (keeps, BTreeSet::new()));
+        }
+    }
+
+    /// The latent fault costs a shard whose last record of the directory the
+    /// code cut with no sync: the crash undoes the cut.
+    #[test]
+    fn a_latent_fault_beside_torn_entries_costs_the_records_that_a_crash_brings_back() {
+        let mut seen = 0;
+        for seed in 0..32 {
+            let (mut sim, book) = world();
+            for (owner, path, id) in [(A, "d/t", 1), (A, "e/t", 2), (B, "d/t", 1)] {
+                let provider = sim.storage_provider(ip(owner));
+                owned(&mut sim, owner, async move {
+                    let directory = super::directory_of(path);
+                    provider.create_dir_all(directory).await.expect("mkdir");
+                    put_synced(&provider, path, Some(("t", id))).await;
+                });
+            }
+            let mut sim = pairs_in((sim, book.clone()));
+            book.declare(
+                Some(ip(A)),
+                Duration::ZERO,
+                Declaration {
+                    name: "t".to_string(),
+                    keep: Some(Keep::Majority),
+                    sets: Some(vec![replicas([A, B])]),
+                    epoch: None,
+                    site: "test:t",
+                    repairs: Some(false),
+                },
+            );
+            sim.refresh_shard_copies(None);
+            crate::sim::rng::set_sim_seed(seed);
+            let tears = StorageConfiguration {
+                clean_crash_probability: 0.0,
+                ..StorageConfiguration::fast_local()
+            };
+            sim.set_process_storage_config(ip(A), tears);
+            batch(&mut sim, Stop::Entries, true);
+            sim.simulate_crash_for_process(ip(A), true);
+            if batch_torn(&sim) != [true, false] {
+                continue;
+            }
+            seen += 1;
+            sim.set_process_storage_config(ip(A), latent_crash());
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let old = provider.open("d/t", options.clone()).await.expect("open");
+                old.set_len(0).await.expect("cut");
+                let hint = provider.open("d/hint", options).await.expect("open");
+                hint.write_at(512, &[7; 1024]).await.expect("hints");
+                std::mem::forget((old, hint));
+            });
+            let after = crash_with_latent_faults(&mut sim);
+            assert_eq!(after, (false, BTreeSet::new()), "seed {seed}");
+        }
+        assert!(seen > 0, "some crash tears the entries");
     }
 
     /// The end of a boot that can tear the batch pays for the damage that is

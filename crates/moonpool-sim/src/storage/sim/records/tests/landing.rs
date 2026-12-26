@@ -2043,3 +2043,40 @@ fn what_a_kill_leaves_on_the_disk_is_given_away_for_good() {
         assert_eq!(view_of_holes(&sim), before, "{kills}");
     }
 }
+
+/// The code writes other bytes over a part of a durable record or over all of
+/// it, with no sync, and keeps the record. A crash takes the other bytes back:
+/// the record is whole again.
+#[test]
+fn a_crash_that_gives_a_kept_record_its_bytes_back_ends_the_hole() {
+    use moonpool_buggify::record::Location;
+
+    for first in [0, 1] {
+        let job = |provider: crate::SimStorageProvider| async move {
+            let data = filled(&provider, "d/data", 2).await;
+            moonpool_buggify::record!("s", 5, [("d/data", 0..2 * SECTOR)]);
+            put_sector(&data, 0).await;
+            put_sector(&data, 1).await;
+            data.sync_all().await.expect("sync");
+            for sector in first..2 {
+                put_other(&data, sector).await;
+            }
+            moonpool_buggify::record!("s", 5, [Location::kept("d/data", 0..2 * SECTOR)]);
+        };
+        let config = crate::StorageConfiguration::fast_local();
+        let is_back = |sim: &SimWorld| [0, 1].map(|at| id_at(sim, "d/data", at)) == [Some(5); 2];
+        let sim = crashed(&config, job, is_back);
+        assert_eq!(view_of_holes(&sim), RecordView::default(), "{first}");
+        for sector in [0, 1] {
+            let costs = price(&sim, "d/data", sector).damaged;
+            assert_eq!(costs, damaged(&[("s", 5)]), "{first}");
+        }
+        let sim = crashed(&config, job, |sim| {
+            !is_back(sim) && has_key(sim, "d/data", 0)
+        });
+        if first == 1 {
+            let left = view_of_holes(&sim).damaged;
+            assert_eq!(left, damaged(&[("s", 5)]), "the crash kept the other bytes");
+        }
+    }
+}
