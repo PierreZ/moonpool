@@ -9339,6 +9339,91 @@ mod tests {
         assert_eq!(units(&sim), 2, "other bytes");
     }
 
+    /// A boot leaves the entries of a batch in a file that ends inside their
+    /// padding. The next boot reads them whole, says so, and writes the hints
+    /// again. A crash that tears these hints tears no entry: the file is as
+    /// short as it was when the code read it, and wrong bytes in the hints
+    /// cost nothing.
+    #[test]
+    fn entries_kept_in_a_short_file_stay_whole_after_a_crash() {
+        use moonpool_buggify::record::{Location, unit};
+        let mut torn = 0;
+        for seed in 0..24 {
+            let mut sim = pairs_at_the_edge();
+            crate::sim::rng::set_sim_seed(seed);
+            batch(&mut sim, Stop::EntriesDurable, false);
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let data = provider.open("d/data", options).await.expect("open");
+                data.set_len(1536).await.expect("cut the padding");
+                data.sync_all().await.expect("sync");
+                let options = OpenOptions::read_write();
+                let hint = provider.open("d/hint", options).await.expect("open");
+                hint.write_at(512, &[6; 1024]).await.expect("wrong hints");
+                hint.sync_all().await.expect("sync");
+            });
+            assert_eq!(exposed(&sim, NOW), HINTS, "nobody read the entries");
+            let config = StorageConfiguration {
+                clean_crash_probability: 0.0,
+                correlated_rollback_probability: 0.0,
+                crash_lost_probability: 0.5,
+                length_survives_crash_probability: 1.0,
+                ..StorageConfiguration::fast_local()
+            };
+            sim.set_process_storage_config(ip(A), config);
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let hint = provider.open("d/hint", options).await.expect("open");
+                unit(|| {
+                    let [(data, entries), (hint, hints)] = BATCH;
+                    [Location::kept(data, entries), Location::new(hint, hints)]
+                });
+                hint.write_at(512, &[7; 1024]).await.expect("hints");
+                std::mem::forget(hint);
+            });
+            assert_eq!(exposed(&sim, NOW), [], "seed {seed}: the code read them");
+            assert_eq!(exposed(&sim, CRASH), ENTRIES, "seed {seed}: torn hints");
+            sim.refresh_shard_copies(None);
+            assert!(sim.admit_fault(&Fault::Reboot(ip(A))).is_ok(), "no copy");
+            sim.simulate_crash_for_process(ip(A), true);
+            let left = exposed(&sim, NOW);
+            assert!(left.is_empty() || left == ENTRIES, "seed {seed}: {left:?}");
+            torn += left.len();
+            let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+            assert!(marks.damaged.is_empty(), "seed {seed}: the store opens");
+        }
+        assert!(torn > 0, "no crash tore the hints");
+    }
+
+    /// The code cuts the entries of a batch in the middle, with no sync, and
+    /// a kill leaves the cache on the disk. The cut is durable then, as after
+    /// a sync: the entries are torn.
+    #[test]
+    fn a_kill_that_keeps_a_cut_tears_the_batch() {
+        for kills in [false, true] {
+            let mut sim = pairs_at_the_edge();
+            batch(&mut sim, Stop::Hints, false);
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let data = provider.open("d/data", options).await.expect("open");
+                data.set_len(1536).await.expect("cut");
+                if !kills {
+                    data.sync_all().await.expect("sync");
+                }
+                std::mem::forget(data);
+            });
+            if kills {
+                sim.simulate_kill_keep_cache_for_process(ip(A));
+            } else {
+                sim.simulate_exit_for_process(ip(A));
+            }
+            assert_eq!(exposed(&sim, NOW), HINTS, "{kills}");
+        }
+    }
+
     /// Why the code writes no more of a batch that it wrote in part.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum End {

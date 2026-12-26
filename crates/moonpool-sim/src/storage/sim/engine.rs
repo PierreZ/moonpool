@@ -2318,16 +2318,7 @@ impl StorageEngine {
                 super::half_written::sectors_taken_back(&report)
             };
             self.state.take_back_writes(*file_id, &taken);
-            if !keep_cache {
-                let kept = super::half_written::sectors_kept(&report);
-                if let Some(file) = self.state.files.get(file_id) {
-                    self.state
-                        .records
-                        .kept_new((*file_id, &file.image), durable_before, &kept);
-                }
-                self.state.note_garbage(*file_id, durable_before, &report);
-                self.state.clip_units(*file_id);
-            }
+            self.settle_crashed_file(*file_id, durable_before, keep_cache, &report);
             for sector in &report.lost_synced {
                 self.state.record_fault(StorageFaultRecord {
                     path: path.clone(),
@@ -2381,6 +2372,38 @@ impl StorageEngine {
             actions.fault(event);
         }
         actions
+    }
+
+    /// The crash of `report` resolved the file `file_id`, which had
+    /// `durable_before` durable bytes: settle what the code gave away in it,
+    /// and what the units of writes have there.
+    fn settle_crashed_file(
+        &mut self,
+        file_id: FileId,
+        durable_before: u64,
+        keep_cache: bool,
+        report: &FileCrashReport,
+    ) {
+        if let Some(file) = self.state.files.get(&file_id) {
+            let image = &file.image;
+            if keep_cache {
+                // The cache is on the disk now, as after a sync, but for what
+                // a failed writeback stranded.
+                let is_durable = |bytes: &Range<u64>| image.is_durable(bytes);
+                self.state
+                    .records
+                    .synced((file_id, image.keys()), is_durable);
+            } else {
+                let kept = super::half_written::sectors_kept(report);
+                self.state
+                    .records
+                    .kept_new((file_id, image), durable_before, &kept);
+            }
+        }
+        if !keep_cache {
+            self.state.note_garbage(file_id, durable_before, report);
+        }
+        self.state.clip_units(file_id);
     }
 
     /// The declarations that the crash of `ip` tore, on the disk as it left it.
