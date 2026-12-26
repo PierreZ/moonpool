@@ -46,7 +46,8 @@ impl Process for ChainNode {
         let ledger = Ledger::shared(ctx.state());
         let disk = self.0;
         loop {
-            let Some(life) = unless_shutdown(ctx, live(ctx, &ledger, (disk, Writer::Chain))).await
+            let Some(life) =
+                unless_shutdown(ctx, Box::pin(live(ctx, &ledger, (disk, Writer::Chain)))).await
             else {
                 return Ok(());
             };

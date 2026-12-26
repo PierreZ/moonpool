@@ -41,7 +41,7 @@
 use std::ops::Bound;
 
 use moonpool_journal::{
-    CommitError, JournalId, MAX_BATCH_RECORDS, MAX_KEY, META_MAX, OpenError, ReadError,
+    CommitError, Durable, JournalId, MAX_BATCH_RECORDS, MAX_KEY, META_MAX, OpenError, ReadError,
 };
 use moonpool_sim::{RandomProvider, SimContext, StorageProvider, assert_always, assert_reachable};
 
@@ -365,13 +365,14 @@ impl Edges {
 /// Sends `edge`, a refusal or a read, to `journal`, and checks its answer.
 ///
 /// # Errors
-/// An I/O error of the provider, which ends the opening.
+/// An I/O error of the provider, which ends the opening;
+/// [`CommitError::DoubleFault`] for a live write that lost both copies.
 pub(crate) async fn call(
     ctx: &SimContext,
     journal: &mut Store,
     ledger: &Ledger,
     edge: Edge,
-) -> Result<(), std::io::Error> {
+) -> Result<(), CommitError> {
     if edge.is_refusal() {
         refuse(journal, ledger, (edge, Keys::shared(ctx))).await;
         Ok(())
@@ -502,7 +503,7 @@ async fn read(
     journal: &mut Store,
     ledger: &Ledger,
     edge: Edge,
-) -> Result<(), std::io::Error> {
+) -> Result<(), CommitError> {
     let random = ctx.random();
     let (acked, floor, _) = ledger.view();
     let range: (Bound<u64>, Bound<u64>) = match edge {
@@ -549,7 +550,11 @@ async fn read(
         }
         _ => return Ok(()),
     };
-    let replay = journal.replay(ctx, range).await?;
+    let replay = journal.replay(ctx, range).await;
+    let replay = replay.map_err(|error| CommitError::Io {
+        error,
+        durable: Durable::No,
+    })?;
     let positions: Vec<u64> = replay.iter().map(|(p, _)| *p).collect();
     let want: Vec<u64> = acked
         .keys()
@@ -562,6 +567,9 @@ async fn read(
         { "replay" => positions.len(), "acked" => want.len() }
     );
     for (position, answer) in replay {
+        if let Err(ReadError::DoubleFault { key }) = answer {
+            return Err(CommitError::DoubleFault { key });
+        }
         if let Ok(entry) = answer {
             check_stamp(position, &entry.id, entry.stamp);
             assert_always!(
