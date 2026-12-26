@@ -13,7 +13,7 @@
 //! (`storage/segment_index`), and scans the segment from there.
 
 use std::collections::BTreeMap;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use moonpool_core::LocalStorageFile;
 
@@ -284,57 +284,258 @@ async fn salvage<F: LocalStorageFile>(
         let at = (ident.batch, ident.index);
         (lost.batch, lost.index) < at && at < (end.batch, end.index)
     };
+    // By offset, and by the CRC of the entry header: an entry that was written
+    // over another one does not hide what the record of that one says.
     let mut writes = BTreeMap::new();
-    let mut seen = BTreeMap::new();
-    let mut keys = LongKeys::after(&lost);
+    let mut idents = BTreeMap::new();
+    let mut long = Vec::new();
     for at in (lost.hint_at + RECORD_U64..end.hint_at).step_by(usize_of(RECORD_U64)) {
         for windows in reads {
             let Slot::Valid(hint) = slot_in(windows, at) else {
                 continue;
             };
-            if !between(&hint.ident) || writes.contains_key(&hint.offset) {
+            if !between(&hint.ident) {
                 continue;
             }
-            seen.insert((hint.ident.batch, hint.ident.index), hint.ident.count);
-            if let Some(key) = keys.key_of(files, reads, (&hint, at), tag).await? {
-                let want = Want {
-                    offset: hint.offset,
-                    ident: hint.ident,
-                    entry_crc: hint.entry_crc,
-                };
-                writes.insert(hint.offset, Named { want, key });
+            idents.insert((hint.ident.batch, hint.ident.index), hint.ident);
+            if let Some(key) = hint.inline_key() {
+                writes.insert((hint.offset, hint.entry_crc), named(&hint, key.to_vec()));
+            } else {
+                long.push((hint, at));
             }
         }
     }
-    // One read can come back wrong, so a hole is searched twice.
-    for _ in 0..2 {
-        if whole(&seen, &lost, &end) {
-            break;
+    if !whole(&idents, &lost, &end) {
+        // One read can come back wrong, and a hole can be a write that is
+        // gone, so the search never knows that it is done: it always runs
+        // twice.
+        for _ in 0..2 {
+            let range = lost.offset + ENTRY_ALIGN..end.offset;
+            for (offset, header) in headers(files, range, tag).await? {
+                if !between(&header.ident) || writes.contains_key(&(offset, header.crc)) {
+                    continue;
+                }
+                if let Some(key) = entry_key(files, (offset, header.crc), tag).await? {
+                    idents.insert((header.ident.batch, header.ident.index), header.ident);
+                    let want = Want {
+                        offset,
+                        ident: header.ident,
+                        entry_crc: header.crc,
+                    };
+                    writes.insert((offset, header.crc), Named { want, key });
+                }
+            }
         }
-        for (offset, header) in headers(files, lost.offset + ENTRY_ALIGN..end.offset, tag).await? {
-            if !between(&header.ident) || writes.contains_key(&offset) {
-                continue;
-            }
-            let entry = read_entry(files.data, files.data_len, offset, tag).await?;
-            if let EntryRead::Intact(header, key) | EntryRead::HeaderOnly(header, key) = entry
-                && between(&header.ident)
-            {
-                seen.insert((header.ident.batch, header.ident.index), header.ident.count);
-                let want = Want {
-                    offset,
-                    ident: header.ident,
-                    entry_crc: header.crc,
-                };
-                writes.insert(offset, Named { want, key });
-            }
+    }
+    long.retain(|(hint, _)| !writes.contains_key(&(hint.offset, hint.entry_crc)));
+    let mut wanted = Vec::new();
+    for (hint, at) in long {
+        if let Some(places) = key_places(&idents, (&lost, &end), (&hint, at)) {
+            wanted.push((hint, places));
+        } else if let Some(key) = entry_key(files, (hint.offset, hint.entry_crc), tag).await? {
+            writes.insert((hint.offset, hint.entry_crc), named(&hint, key));
+        }
+    }
+    for (hint, key) in find_keys(reads, wanted) {
+        let key = match key {
+            Some(key) => Some(key),
+            None => entry_key(files, (hint.offset, hint.entry_crc), tag).await?,
+        };
+        if let Some(key) = key {
+            writes.insert((hint.offset, hint.entry_crc), named(&hint, key));
         }
     }
     Ok(writes.into_values().collect())
 }
 
-/// Whether `seen` (the size of its batch for each write, by batch and index)
-/// holds every write after `lost` and before `end`.
-fn whole(seen: &BTreeMap<(u64, u16), u16>, lost: &Place, end: &Place) -> bool {
+/// The write that `hint` names, under `key`.
+fn named(hint: &Hint, key: Vec<u8>) -> Named {
+    let want = Want {
+        offset: hint.offset,
+        ident: hint.ident,
+        entry_crc: hint.entry_crc,
+    };
+    Named { want, key }
+}
+
+/// The key in the entry at `offset`, when that entry has an intact header
+/// with this CRC.
+async fn entry_key<F: LocalStorageFile>(
+    files: Files<'_, F>,
+    (offset, header_crc): (u64, u32),
+    tag: u32,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let entry = read_entry(files.data, files.data_len, offset, tag).await?;
+    Ok(match entry {
+        EntryRead::Intact(header, key) | EntryRead::HeaderOnly(header, key) => {
+            (header.crc == header_crc).then_some(key)
+        }
+        EntryRead::Damaged => None,
+    })
+}
+
+/// Where the long key of the write that `hint` names can start in the key
+/// area of its batch; `hint` is the record at `at`. The keys lie in the order
+/// of the writes, so one place, but for the writes before it that nothing
+/// names (they are not in `idents`): each may have had a long key. All lie
+/// before `end`. `None` when no batch can have its record there: it lies in a
+/// wrong place.
+fn key_places(
+    idents: &BTreeMap<(u64, u16), Ident>,
+    (lost, end): (&Place, &Place),
+    (hint, at): (&Hint, u64),
+) -> Option<RangeInclusive<u64>> {
+    let Ident {
+        batch,
+        index,
+        count,
+        ..
+    } = hint.ident;
+    let (from, area) = if batch == lost.batch {
+        (lost.index, lost.area_at(count))
+    } else {
+        let start = at.checked_sub(u64::from(index) * RECORD_U64)?;
+        (0, start + slot_blocks(count) * BLOCK_U64)
+    };
+    let before = || idents.range((batch, from)..(batch, index));
+    let known: u64 = before()
+        .filter(|(_, ident)| ident.long_key())
+        .map(|(_, ident)| u64::from(ident.key_len))
+        .sum();
+    let unknown = u64::from(index - from) - u64_of(before().count());
+    let first = area + known;
+    let widest = first + unknown * u64_of(MAX_KEY);
+    let stop = if batch == end.batch {
+        end.key_at
+    } else {
+        end.hint_at - u64::from(end.index) * RECORD_U64
+    };
+    Some(first..=widest.min(stop.saturating_sub(u64::from(hint.ident.key_len))))
+}
+
+/// The key of each of `wanted`: the first bytes that match its CRC among the
+/// places where it can start.
+///
+/// The keys of one length are looked for together, so many lost writes cost
+/// one pass over the key area for each length, not one for each key.
+fn find_keys(
+    reads: &[Vec<Hints>],
+    wanted: Vec<(Hint, RangeInclusive<u64>)>,
+) -> Vec<(Hint, Option<Vec<u8>>)> {
+    let mut by_len: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
+    for (index, (hint, _)) in wanted.iter().enumerate() {
+        by_len.entry(hint.ident.key_len).or_default().push(index);
+    }
+    let low = |sum: u32| usize::from(sum.to_le_bytes()[0]);
+    let mut keys = vec![None; wanted.len()];
+    for (len, indexes) in by_len {
+        let len = u64::from(len);
+        let places = indexes.iter().map(|index| &wanted[*index].1);
+        let first = places.clone().map(|places| *places.start()).min();
+        let last = places.map(|places| *places.end()).max();
+        let (Some(first), Some(last)) = (first, last) else {
+            continue;
+        };
+        // By the low byte of their CRC, so a place meets few of them.
+        let mut by_low = vec![Vec::new(); 256];
+        for index in indexes {
+            by_low[low(wanted[index].0.ident.key_crc)].push(index);
+        }
+        for window in reads.iter().flatten() {
+            let first = first.max(window.start());
+            let last = last.min(window.end().saturating_sub(len));
+            if first > last {
+                continue;
+            }
+            for (at, sum) in Crcs::new(window.span(first..last + len), usize_of(len)) {
+                let at = first + u64_of(at);
+                for index in &by_low[low(sum)] {
+                    let (hint, places) = &wanted[*index];
+                    if keys[*index].is_none() && hint.ident.key_crc == sum && places.contains(&at) {
+                        keys[*index] = window.bytes_at(at..at + len).map(<[u8]>::to_vec);
+                    }
+                }
+            }
+        }
+    }
+    let hints = wanted.into_iter().map(|(hint, _)| hint);
+    hints.zip(keys).collect()
+}
+
+/// The CRC of each `len` bytes in a row of some bytes, and where they start,
+/// from the first on.
+///
+/// Each follows from the one before it, so all of them cost the length of the
+/// bytes, not that times `len`. Apart from `zeros`, a CRC of a fixed length is
+/// the exclusive or of what each of its bits adds, so a byte leaves the sum as
+/// it entered it.
+struct Crcs<'a> {
+    bytes: &'a [u8],
+    len: usize,
+    /// Where the next `len` bytes start.
+    at: usize,
+    /// The CRC of the bytes at `at`, without `zeros`.
+    sum: u32,
+    /// The CRC of `len` zeros.
+    zeros: u32,
+    /// What each value of a byte adds as the last byte, and as the one before
+    /// the first.
+    enters: [u32; 256],
+    leaves: [u32; 256],
+}
+
+impl<'a> Crcs<'a> {
+    /// `bytes` holds `len` bytes or more.
+    fn new(bytes: &'a [u8], len: usize) -> Self {
+        let zeros = crc(&vec![0; len]);
+        Self {
+            bytes,
+            len,
+            at: 0,
+            sum: crc(&bytes[..len]) ^ zeros,
+            zeros,
+            enters: byte_sums(0),
+            leaves: byte_sums(len),
+        }
+    }
+}
+
+impl Iterator for Crcs<'_> {
+    type Item = (usize, u32);
+
+    fn next(&mut self) -> Option<(usize, u32)> {
+        if self.at + self.len > self.bytes.len() {
+            return None;
+        }
+        let found = (self.at, self.sum ^ self.zeros);
+        if let Some(next) = self.bytes.get(self.at + self.len) {
+            let [low, ..] = self.sum.to_le_bytes();
+            self.sum = (self.sum >> 8)
+                ^ self.enters[usize::from(low ^ next)]
+                ^ self.leaves[usize::from(self.bytes[self.at])];
+        }
+        self.at += 1;
+        Some(found)
+    }
+}
+
+/// What each value of a byte adds to a CRC when `after` bytes follow it.
+fn byte_sums(after: usize) -> [u32; 256] {
+    let mut bytes = vec![0; after + 1];
+    let zeros = crc(&bytes);
+    let mut sums = [0; 256];
+    for bit in 0..8 {
+        bytes[0] = 1 << bit;
+        let sum = crc(&bytes) ^ zeros;
+        for low in 0..1 << bit {
+            sums[(1 << bit) + low] = sum ^ sums[low];
+        }
+    }
+    sums
+}
+
+/// Whether `seen` (writes by batch and index) holds every write after `lost` and before `end`.
+fn whole(seen: &BTreeMap<(u64, u16), Ident>, lost: &Place, end: &Place) -> bool {
     let next = |(batch, index): (u64, u16), count: u16| {
         if index + 1 < count {
             (batch, index + 1)
@@ -343,16 +544,16 @@ fn whole(seen: &BTreeMap<(u64, u16), u16>, lost: &Place, end: &Place) -> bool {
         }
     };
     let mut in_batch = seen.range((lost.batch, 0)..(lost.batch + 1, 0));
-    let count = lost.count.or(in_batch.next().map(|(_, count)| *count));
+    let count = lost.count.or(in_batch.next().map(|(_, ident)| ident.count));
     let Some(count) = count else {
         return false;
     };
     let mut wanted = next((lost.batch, lost.index), count);
-    for (at, count) in seen {
+    for (at, ident) in seen {
         if *at != wanted {
             return false;
         }
-        wanted = next(wanted, *count);
+        wanted = next(wanted, ident.count);
     }
     wanted == (end.batch, end.index)
 }
@@ -381,82 +582,21 @@ async fn headers<F: LocalStorageFile>(
     Ok(found)
 }
 
-/// Finds the long keys of writes that come after a lost one: the lost write
-/// may have had a long key too, so where the next ones start in the key area
-/// of its batch is not known.
-struct LongKeys {
-    /// In this batch, no key that is still to find starts before this offset
-    /// of the hint file.
-    batch: u64,
-    from: u64,
-}
+#[cfg(test)]
+mod tests {
+    use super::Crcs;
+    use crate::format::crc;
 
-impl LongKeys {
-    fn after(lost: &Place) -> Self {
-        Self {
-            batch: lost.batch,
-            from: lost.key_at,
+    #[test]
+    fn the_crc_of_each_part_is_the_one_of_its_bytes() {
+        let bytes: Vec<u8> = (0..=250)
+            .cycle()
+            .map(|at: u8| at ^ (at >> 3))
+            .take(1200)
+            .collect();
+        for len in [1, 57, 300, 1200] {
+            let wanted: Vec<_> = bytes.windows(len).map(crc).enumerate().collect();
+            assert_eq!(Crcs::new(&bytes, len).collect::<Vec<_>>(), wanted, "{len}");
         }
-    }
-
-    /// The key of the write that `hint` names, a valid record at `at`: its
-    /// own bytes, or the copy in the key area right after the last key, or
-    /// the one in the entry, or a copy anywhere in the key area.
-    async fn key_of<F: LocalStorageFile>(
-        &mut self,
-        files: Files<'_, F>,
-        reads: &[Vec<Hints>],
-        (hint, at): (&Hint, u64),
-        tag: u32,
-    ) -> std::io::Result<Option<Vec<u8>>> {
-        if let Some(key) = hint.inline_key() {
-            return Ok(Some(key.to_vec()));
-        }
-        // Where the record would put the start of its batch. When the record
-        // lies in a wrong place, no key there matches its CRC.
-        let into = u64::from(hint.ident.index) * RECORD_U64;
-        let area = at
-            .checked_sub(into)
-            .map(|start| start + slot_blocks(hint.ident.count) * BLOCK_U64);
-        if let Some(area) = area
-            && hint.ident.batch != self.batch
-        {
-            (self.batch, self.from) = (hint.ident.batch, area);
-        }
-        let from = area.map(|area| area.max(self.from));
-        let len = u64::from(hint.ident.key_len);
-        let copy_at = |windows: &[Hints], start: u64| {
-            let range = start..start + len;
-            let bytes = windows.iter().find_map(|w| w.bytes_at(range.clone()))?;
-            (crc(bytes) == hint.ident.key_crc).then(|| bytes.to_vec())
-        };
-        if let Some(from) = from
-            && let Some(key) = reads.iter().find_map(|windows| copy_at(windows, from))
-        {
-            self.from = from + len;
-            return Ok(Some(key));
-        }
-        let entry = read_entry(files.data, files.data_len, hint.offset, tag).await?;
-        if let EntryRead::Intact(header, key) | EntryRead::HeaderOnly(header, key) = entry
-            && header.crc == hint.entry_crc
-        {
-            return Ok(Some(key));
-        }
-        let Some(from) = from else {
-            return Ok(None);
-        };
-        for windows in reads {
-            let end = windows.iter().map(Hints::end).max().unwrap_or(0);
-            // Each write of the batch before this one has one key at most.
-            let furthest = from + into / RECORD_U64 * u64_of(MAX_KEY) + len;
-            let end = end.min(furthest);
-            for start in (from + 1)..=end.saturating_sub(len) {
-                if let Some(key) = copy_at(windows, start) {
-                    self.from = start + len;
-                    return Ok(Some(key));
-                }
-            }
-        }
-        Ok(None)
     }
 }

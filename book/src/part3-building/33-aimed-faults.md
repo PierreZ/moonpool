@@ -160,6 +160,7 @@ Code that drops a store for good says `record::give_up(directory)` before it del
 |---|---|
 | `record_copies(ip)` | The copy of each record on the disk: per shard, store and identifier, the last declaration whose locations all landed (`RecordCopy`: `shard`, `id`, `locations`, `stands`, and `declaration`, a number that grows each time the program writes the record again). A test aims damage at one record with it. |
 | `record_damage(ip)` | What the disk shows, counted in records (`RecordDamage`): the damaged records, the shards whose whole copy is lost, and damage that costs the machine. `costs_copy_of(shard)` says when the program may refuse its copy. Among the damaged records, `reads_wrong` holds those that a read surely shows damaged (rot, a latent fault or an unreadable sector on their own bytes), with the number of the declaration that wrote the copy. The others can hold the right bytes: a misdirected read showed the program other ones once, or a latent fault struck another record of the sector. So judge "this record is damaged" against `damaged`, and "my store is whole" against `reads_wrong`. |
+| `reads_wrong(ip, path, bytes)` | Whether a read of these bytes surely shows damage. For a test that knows which bytes of a record the program needs. |
 | `record_at(ip, path, offset)` | The shard and identifier whose key is on one byte, or `None`. |
 
 None of them takes simulated time or draws randomness.

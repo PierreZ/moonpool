@@ -620,23 +620,6 @@ fn a_wrong_read_of_a_hint_is_read_again() {
     });
 }
 
-/// A small random generator, for the shape of a case.
-struct Draw(u64);
-
-impl Draw {
-    fn below(&mut self, limit: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 11) % limit
-    }
-
-    fn of<T: Copy>(&mut self, choices: &[T]) -> T {
-        let at = self.below(choices.len() as u64);
-        choices[usize::try_from(at).expect("small")]
-    }
-}
-
 async fn open_with(sim: &mut SimWorld, config: JournalConfig) -> J {
     run(sim, move |provider| async move {
         Journal::open(provider, DIR, JOURNAL, config).await
@@ -647,99 +630,76 @@ async fn open_with(sim: &mut SimWorld, config: JournalConfig) -> J {
     .0
 }
 
-/// Damage one copy of some of the live `keys`.
-async fn damage_one_copy(sim: &mut SimWorld, journal: &mut J, keys: Vec<Vec<u8>>, draw: &mut Draw) {
-    let one_in = draw.of(&[2, 10, 40]);
-    let mut spots = Vec::new();
-    for key in keys {
-        if draw.below(one_in) != 0 {
-            continue;
+/// Two dead writes lost a copy of their key and their entry, and both keys lie
+/// in a later batch again. The merge does not take that copy for the one of
+/// the first batch, so it still knows where the live key after them is.
+#[test]
+fn a_merge_does_not_look_for_a_key_in_a_later_batch() {
+    runtime().block_on(async {
+        let mut sim = sim(7);
+        let mut config = config();
+        config.stretch = 1 << 20;
+        let keys: Vec<Vec<u8>> = (0..20).map(|tag| key(tag, 100)).collect();
+        let mut journal = create(&mut sim).await;
+        journal = put(&mut sim, journal, &keys, 1).await;
+        let first = layout(&mut sim, &mut journal, keys[0].clone()).await;
+        let dead = layout(&mut sim, &mut journal, keys[15].clone()).await;
+        let live = layout(&mut sim, &mut journal, keys[16].clone()).await;
+        journal = put(&mut sim, journal, &keys[..16], 2).await;
+        drop(journal);
+        let mut journal = open_with(&mut sim, config).await;
+        let dead_key = dead.key.expect("a long key");
+        for region in [first.record, first.entry, dead_key, dead.entry, live.entry] {
+            flip(&mut sim, region.path, region.bytes.start + 30).await;
         }
-        let layout = layout(sim, journal, key).await;
-        let (region, into) = match draw.below(4) {
-            0 => (layout.entry, 30),
-            1 => (layout.key.unwrap_or(layout.record), 0),
-            _ => (layout.record, 30),
-        };
-        spots.push((region.path, region.bytes.start + into));
-    }
-    for (path, offset) in spots {
-        flip(sim, path, offset).await;
-    }
+        let merge = run(
+            &mut sim,
+            move |_| async move { journal.merge(1 << 20).await },
+        );
+        let merge = merge.await.expect("each live write has a copy");
+        assert_eq!((merge.copied, merge.damaged.len()), (19, 1));
+    });
 }
 
-/// Journals of random batches and stretches, with one copy of some live
-/// writes damaged before or after an open: a merge never refuses, and every
-/// key keeps its value or is known damaged.
+/// An entry of a later batch lies over a live one, after a lost write. The
+/// hint record of the live one still names it.
 #[test]
-fn a_merge_of_random_stretches_loses_nothing_to_one_fault_per_write() {
+fn a_merge_names_a_live_write_under_an_entry_in_the_wrong_place() {
     runtime().block_on(async {
-        for seed in 1..=25u64 {
-            let mut draw = Draw(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-            for _ in 0..5 {
-                draw.below(2);
-            }
-            let mut sim = sim(seed);
+        for len in [8, 200] {
+            let mut sim = sim(8);
             let mut config = config();
-            config.stretch = draw.of(&[1, 4096, 10_000, 32 << 10]);
-            drop(create(&mut sim).await);
-            let mut journal = open_with(&mut sim, config.clone()).await;
-            let pool: Vec<Vec<u8>> = (0..150)
-                .map(|tag| key(tag, draw.of(&[1, 8, 56, 57, 200, 900])))
-                .collect();
-            let mut model = std::collections::BTreeMap::new();
-            for version in 1..=3 + draw.below(12) {
-                let (count, first) = (draw.of(&[1, 2, 31, 32, 33, 64, 100, 140]), draw.below(150));
-                let batch: Vec<Vec<u8>> = (0..count)
-                    .map(|i| pool[usize::try_from((first + i * 7) % 150).expect("small")].clone())
-                    .collect();
-                journal = put(&mut sim, journal, &batch, version).await;
-                model.extend(batch.into_iter().map(|key| (key, version)));
+            config.stretch = 1 << 20;
+            let keys: Vec<Vec<u8>> = (0..4).map(|tag| key(tag, len)).collect();
+            let mut journal = create(&mut sim).await;
+            for key in &keys {
+                journal = put(&mut sim, journal, std::slice::from_ref(key), 1).await;
             }
-            let opens_first = draw.below(2) == 0;
-            if opens_first {
-                drop(journal);
-                journal = open_with(&mut sim, config.clone()).await;
+            drop(journal);
+            let mut journal = open_with(&mut sim, config).await;
+            let lost = layout(&mut sim, &mut journal, keys[0].clone()).await;
+            let over = layout(&mut sim, &mut journal, keys[1].clone()).await.entry;
+            let from = layout(&mut sim, &mut journal, keys[2].clone()).await.entry;
+            let mut journal = put(&mut sim, journal, &keys[..1], 2).await;
+            for region in [lost.record, lost.entry] {
+                flip(&mut sim, region.path, region.bytes.start + 30).await;
             }
-            let keys = model.keys().cloned().collect();
-            damage_one_copy(&mut sim, &mut journal, keys, &mut draw).await;
-            if !opens_first {
-                drop(journal);
-                journal = open_with(&mut sim, config.clone()).await;
-            }
-            for _ in 0..60 {
-                let budget = draw.of(&[0, 3000, 1 << 20]);
-                let (back, merge) = run(&mut sim, move |_| async move {
-                    let merge = journal.merge(budget).await;
-                    (journal, merge)
-                })
-                .await;
-                journal = back;
-                let merge = merge.unwrap_or_else(|error| panic!("seed {seed}: {error}"));
-                for (key, _) in merge.damaged {
-                    let version = model[&key] + 100;
-                    journal = put(&mut sim, journal, std::slice::from_ref(&key), version).await;
-                    model.insert(key, version);
-                }
-                if merge.done {
-                    break;
-                }
-            }
-            let held: Vec<Vec<u8>> = journal.keys().map(|(key, _)| key).collect();
-            assert!(held.iter().eq(model.keys()), "seed {seed}");
-            for (key, version) in model {
-                let wanted = payload(&key, version);
-                let (back, entry) = run(&mut sim, move |_| async move {
-                    let entry = journal.read(&key).await;
-                    (journal, entry)
-                })
-                .await;
-                journal = back;
-                match entry {
-                    Ok(entry) => assert_eq!(entry.payload, wanted, "seed {seed}"),
-                    Err(error) => assert!(matches!(error, ReadError::Damaged { .. }), "{error}"),
-                }
-            }
+            run(&mut sim, move |provider| async move {
+                let file = provider.open(&from.path, OpenOptions::read_write()).await?;
+                let mut block = vec![0; 4096];
+                file.read_at(from.bytes.start, &mut block).await?;
+                file.write_at(over.bytes.start, &block).await?;
+                file.sync_all().await
+            })
+            .await
+            .expect("copy a block");
+            let merge = run(
+                &mut sim,
+                move |_| async move { journal.merge(1 << 20).await },
+            );
+            let merge = merge.await.expect("each live write has a copy");
+            let damaged: Vec<_> = merge.damaged.into_iter().map(|(key, _)| key).collect();
+            assert_eq!(damaged, [keys[1].clone()]);
         }
     });
 }

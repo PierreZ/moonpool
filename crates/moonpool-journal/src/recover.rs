@@ -291,6 +291,17 @@ impl Hints {
             .get(start..start + usize_of(range.end - range.start))
     }
 
+    /// The offset in the hint file of the first slot held.
+    pub(crate) fn start(&self) -> u64 {
+        self.base
+    }
+
+    /// The bytes of `range` of the hint file, which the window holds; what
+    /// the medium failed to read is zeros.
+    pub(crate) fn span(&self, range: std::ops::Range<u64>) -> &[u8] {
+        &self.bytes[usize_of(range.start - self.base)..usize_of(range.end - self.base)]
+    }
+
     /// The offset in the hint file past the last slot held.
     pub(crate) fn end(&self) -> u64 {
         self.base + u64_of(self.bytes.len())

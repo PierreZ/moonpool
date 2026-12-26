@@ -1803,9 +1803,12 @@ async fn merge(
             // The merge finds every live write that the journal counts, or
             // names the one whose two copies are gone.
             let held = ledger.with(|state| state.acked.get(&position).map(|(_, p)| p.len()));
-            let len = u64_of(held.unwrap_or(0));
+            let excused = match held {
+                Some(len) => disk.may_lose(ctx, journal, (position, u64_of(len))).await,
+                None => false,
+            };
             assert_always!(
-                disk.may_lose(ctx, journal, (position, len)).await,
+                excused,
                 "a merge refuses only a live write whose two copies are damaged (on an honest disk, never)",
                 { "position" => position }
             );
