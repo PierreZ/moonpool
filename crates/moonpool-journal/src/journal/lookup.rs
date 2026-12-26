@@ -189,11 +189,12 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         let end = range.end_bound().cloned();
         let mut bytes = 0_u64;
         loop {
-            // The keys that should fill the limit. Their sizes are not known
-            // yet, so another round may have to follow.
+            // The keys that should fill the limit, and one more: it is the key
+            // left out. Their sizes are not known yet, so another round may
+            // have to follow.
             let mut round = Vec::new();
             let mut expected = bytes;
-            while expected <= limit
+            while (round.is_empty() || expected <= limit)
                 && let Some((key, spot, size)) = self.keydir.next_from(from.as_ref())
                 && (Bound::Unbounded, end.as_ref()).contains(&key)
             {

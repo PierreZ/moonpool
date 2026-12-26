@@ -383,6 +383,24 @@ fn copies(ctx: &SimContext) -> BTreeMap<u64, RecordCopy> {
         .collect()
 }
 
+/// The [`StateHandle`](moonpool_sim::StateHandle) key of the newest copies.
+const NEWEST: &str = "journal_newest_copies";
+
+/// The newest copy of each record that the journal declared, as far as this
+/// function saw it. A copy that faults ruined leaves [`copies`], or an older
+/// one takes its place there, but the journal still means the newest one.
+fn newest_copies(ctx: &SimContext) -> BTreeMap<u64, RecordCopy> {
+    let mut newest: BTreeMap<u64, RecordCopy> = ctx.state().get(NEWEST).unwrap_or_default();
+    for (record, copy) in copies(ctx) {
+        let known = newest.entry(record).or_insert_with(|| copy.clone());
+        if copy.declaration > known.declaration {
+            *known = copy;
+        }
+    }
+    ctx.state().publish(NEWEST, newest.clone());
+    newest
+}
+
 /// The [`StateHandle`](moonpool_sim::StateHandle) key of the strike's target.
 const TARGET: &str = "journal_target";
 
@@ -681,13 +699,9 @@ impl Disk {
             Self::Honest => false,
             Self::Keyed => {
                 let record = Keys::shared(ctx).record_id(position);
-                let Some(copy) = copies(ctx).remove(&record) else {
-                    // The simulator holds no place for a record that faults
-                    // ruined: it counts the whole copy as lost.
-                    return self.may_refuse_now(ctx);
-                };
-                copy.locations
-                    .split_last()
+                newest_copies(ctx)
+                    .get(&record)
+                    .and_then(|copy| copy.locations.split_last())
                     .is_some_and(|((entry, at), hint)| {
                         let identity = at.start..at.start + ENTRY_HEADER + u64_of(key_len);
                         hint.iter().any(|(path, at)| bad(path, at.clone())) && bad(entry, identity)
@@ -871,7 +885,12 @@ async fn outlive(
     let Ended::Commit(CommitError::DoubleFault { key: position }) = ended else {
         return Err(ended);
     };
-    let live = journal.positions().iter().any(|(at, _)| *at == position);
+    // What the ledger says is live, not only what the journal says.
+    let written = ledger.with(|state| {
+        let in_flight = state.pending.iter().flat_map(|batch| &batch.puts);
+        state.acked.contains_key(&position) || in_flight.into_iter().any(|(at, _)| *at == position)
+    });
+    let live = written && journal.positions().iter().any(|(at, _)| *at == position);
     assert_always!(
         live && disk.may_lose(ctx, position, journal.key_len(position)),
         "a running journal refuses only a live write whose two copies are damaged (on an honest disk, never)",
@@ -1170,6 +1189,7 @@ async fn run(
         return ended;
     }
     loop {
+        newest_copies(ctx);
         let call = Edges::shared(ctx);
         let done = if ctx.random().random_range(0..6) == 0 {
             maintain(ctx, &mut journal, ledger, (disk, writer)).await
@@ -1318,6 +1338,7 @@ impl Expected<'_> {
         let mut found: BTreeMap<u64, Value> = BTreeMap::new();
         let mut rewrite: Vec<(u64, Value)> = Vec::new();
         let mut clear = Vec::new();
+        let mut lost = None;
         for (position, read) in replay {
             match read {
                 Ok(entry) => {
@@ -1387,7 +1408,8 @@ impl Expected<'_> {
                 }
                 Err(ReadError::DoubleFault { key }) => {
                     assert_reachable!("a replay named a live write whose two copies are damaged");
-                    return Err(CommitError::DoubleFault { key });
+                    // The other positions are judged first.
+                    lost.get_or_insert(key);
                 }
                 Err(error) => {
                     assert_always!(false, "a replay reports damage, nothing else", {
@@ -1395,6 +1417,9 @@ impl Expected<'_> {
                     });
                 }
             }
+        }
+        if let Some(key) = lost {
+            return Err(CommitError::DoubleFault { key });
         }
         Ok(Judged {
             found,
@@ -1723,6 +1748,7 @@ async fn strike_running(
     let Some(noted) = noted.filter(|_| ctx.random().random_bool(0.3)) else {
         return Ok(());
     };
+    newest_copies(ctx);
     // Not from a layout: the journal would remember where the write is, and
     // not look at what the strike did.
     let record = Keys::shared(ctx).record_id(noted.position);
@@ -2099,7 +2125,7 @@ async fn check_live(
         })
     })?;
     check_known_damage(journal);
-    let mut damaged = Vec::new();
+    let (mut damaged, mut lost) = (Vec::new(), None);
     for (position, read) in replay {
         let value = acked.get(&position);
         match read {
@@ -2122,7 +2148,8 @@ async fn check_live(
             }
             Err(ReadError::DoubleFault { key }) => {
                 assert_reachable!("a replay named a live write whose two copies are damaged");
-                return Err(Ended::Commit(CommitError::DoubleFault { key }));
+                // The other positions are judged first.
+                lost.get_or_insert(key);
             }
             Err(error) => assert_always!(false, "a replay reports damage, nothing else", {
                 "position" => position, "error" => error
@@ -2135,6 +2162,9 @@ async fn check_live(
         "a journal remembers the damage that a read reports",
         { "found" => damaged.len(), "known" => known.len() }
     );
+    if let Some(key) = lost {
+        return Err(Ended::Commit(CommitError::DoubleFault { key }));
+    }
     Ok(damaged)
 }
 
@@ -2354,8 +2384,11 @@ async fn step(
     match commit_or_lose_power(ctx, journal, &batch).await {
         Ok(()) => {}
         Err(error @ CommitError::DoubleFault { key: lost }) => {
+            let healed = pending.puts.iter().any(|(position, _)| *position == lost)
+                || pending.clears.iter().any(|range| range.contains(&lost))
+                || pending.floor.is_some_and(|floor| lost < floor);
             assert_always!(
-                pending.puts.iter().all(|(position, _)| *position != lost),
+                !healed,
                 "a commit writes a lost entry again, and refuses for others only",
                 { "position" => lost }
             );

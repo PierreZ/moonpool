@@ -327,7 +327,13 @@ async fn case(seed: u64, met: &mut Met) {
                     let replay = journal.replay(start..=end, limit).await.expect("replay");
                     (journal, replay)
                 });
-                met.cut_replays += u32::from(replay.await.next.is_some());
+                let replay = replay.await;
+                met.cut_replays += u32::from(replay.next.is_some());
+                // The two journals share the code that cuts a replay.
+                let all = twins.journals[1].keys().map(|(key, _)| key);
+                let cut = |key: &u64| replay.next.is_none_or(|next| *key < next);
+                let want = all.filter(|key| (start..=end).contains(key)).filter(cut);
+                assert!(want.eq(replay.entries.iter().map(|(key, _)| *key)));
             }
             8 | 9 => {
                 let budget = draw.of(&[0, 1000, 20_000, 1 << 20]);

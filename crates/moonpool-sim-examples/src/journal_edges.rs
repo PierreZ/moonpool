@@ -566,9 +566,11 @@ async fn read(
         "a replay returns exactly the acknowledged positions in its range",
         { "replay" => positions.len(), "acked" => want.len() }
     );
+    let mut lost = None;
     for (position, answer) in replay {
         if let Err(ReadError::DoubleFault { key }) = answer {
-            return Err(CommitError::DoubleFault { key });
+            lost.get_or_insert(key);
+            continue;
         }
         if let Ok(entry) = answer {
             check_stamp(position, &entry.id, entry.stamp);
@@ -584,7 +586,11 @@ async fn read(
         Edge::ReplayEmpty => assert_reachable!("journal edge: a replay of an empty range"),
         _ => assert_reachable!("journal edge: a replay of a reversed range"),
     }
-    Ok(())
+    // Once the other positions are judged.
+    match lost {
+        Some(key) => Err(CommitError::DoubleFault { key }),
+        None => Ok(()),
+    }
 }
 
 /// At a boot, before the node opens its journal: an open under another
