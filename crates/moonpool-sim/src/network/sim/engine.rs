@@ -451,8 +451,8 @@ impl NetworkSimulation {
         }
     }
 
-    /// Drop what `id` received but never read — its application closed or shut
-    /// its receive side, so nothing will read it now — and return the bytes
+    /// Drop what `id` received but never read — it is reset, or its receive
+    /// side is cut, so nothing will read it now — and return the bytes
     /// to the peer's window, waking a writer parked on them. The kernel does
     /// the same: a receive buffer freed by a close was acknowledged already.
     fn discard_receive_buffer(&mut self, id: ConnectionId, wakes: &mut WakeBatch) {
@@ -1420,11 +1420,10 @@ impl NetworkSimulation {
         })
     }
 
-    pub(crate) fn close_graceful(
-        &mut self,
-        id: ConnectionId,
-        now: Duration,
-    ) -> (NetworkActions, WakeBatch) {
+    /// The application closed `id`. A drained socket sends its FIN behind the
+    /// queued bytes. A socket with unread bytes loses acknowledged data, so
+    /// it is reset instead, as in a kernel.
+    pub(crate) fn close(&mut self, id: ConnectionId, now: Duration) -> (NetworkActions, WakeBatch) {
         let mut actions = NetworkActions::default();
         let mut wakes = WakeBatch::default();
         let Some((send_closed, is_closed, send_in_progress, queue_empty)) = self.close_snapshot(id)
@@ -1434,35 +1433,33 @@ impl NetworkSimulation {
         if is_closed {
             return (actions, wakes);
         }
-        // A send side already shut by `shutdown_send` has its FIN on the
-        // wire or pending behind the queue; the close adds the receive half
-        // and must not send a second FIN. A send side that a random close
-        // cut has no FIN, and the bytes it discarded are lost: a FIN now
-        // would let the peer take a cut stream as complete, so the close
-        // sends an RST instead, as a kernel does for a socket that lost data.
+        // A send side that a random close cut has no FIN, and the bytes it
+        // discarded are lost: a FIN now would let the peer take a cut stream
+        // as complete, so this close is a reset too.
         let fin_sent = self.connection(id).is_some_and(|c| c.flags.fin_queued());
         let cut = send_closed && !fin_sent;
+        if cut {
+            crate::assert_reachable!("network: a close after a send-side cut sends an RST");
+        }
+        if cut || self.has_readable_data(id) {
+            return self.abort_endpoint(id, now);
+        }
+        // A send side already shut by `shutdown_send` has its FIN on the
+        // wire or pending behind the queue; the close adds the receive half
+        // and must not send a second FIN.
         if let Some(c) = self.state.connections.get_mut(&id) {
             c.flags.set_is_closed(true);
             c.flags.set_send_closed(true);
             c.close_reason = CloseReason::Graceful;
-            if !cut {
-                c.flags.set_fin_queued(true);
-            }
-            if !fin_sent && !cut && (send_in_progress || !queue_empty) {
+            c.flags.set_fin_queued(true);
+            if !fin_sent && (send_in_progress || !queue_empty) {
                 c.flags.set_graceful_close_pending(true);
             }
         }
         wakes.push(self.waiters.reads.take(&id));
-        // A close frees what this side never read; the peer's writer gets the
-        // window back (and, on its next write, the FIN below).
-        self.discard_receive_buffer(id, &mut wakes);
         // The FIN goes on the wire behind whatever is already in flight; it
         // can never overtake the stream's last bytes.
-        if cut {
-            crate::assert_reachable!("network: a close after a send-side cut sends an RST");
-            self.put_rst_in_flight(id, now, &mut actions);
-        } else if !fin_sent && !send_in_progress && queue_empty {
+        if !fin_sent && !send_in_progress && queue_empty {
             self.put_fin_in_flight(id, now, &mut actions);
         }
         (actions, wakes)
@@ -1519,6 +1516,23 @@ impl NetworkSimulation {
         self.discard_receive_buffer(id, &mut wakes);
         self.wake_all_waiters(id, &mut wakes);
         wakes
+    }
+
+    /// An RST reached `id` behind its peer's FIN. The stream towards `id` is
+    /// complete, so the reader keeps its unread bytes and the EOF behind
+    /// them. Only the send side is gone, and a write fails with
+    /// `BrokenPipe`, as Linux answers a reset in `CLOSE_WAIT`.
+    pub(super) fn shut_send_after_fin(&mut self, id: ConnectionId, wakes: &mut WakeBatch) {
+        let Some(c) = self.state.connections.get_mut(&id) else {
+            return;
+        };
+        c.flags.set_send_closed(true);
+        c.flags.set_send_in_progress(false);
+        c.flags.set_send_stalled(false);
+        c.flags.set_graceful_close_pending(false);
+        self.discard_send_queue(id);
+        self.discard_in_flight(id);
+        self.wake_all_waiters(id, wakes);
     }
 
     fn wake_all_waiters(&mut self, id: ConnectionId, wakes: &mut WakeBatch) {
@@ -1597,7 +1611,7 @@ impl NetworkSimulation {
     /// it wakes to the error. Bytes it already put on the wire stay there
     /// and still land. Its peer is untouched: it learns of the close only
     /// through the network.
-    fn close_endpoint_locally(&mut self, id: ConnectionId, wakes: &mut WakeBatch) {
+    pub(super) fn close_endpoint_locally(&mut self, id: ConnectionId, wakes: &mut WakeBatch) {
         let Some(c) = self.state.connections.get_mut(&id) else {
             return;
         };

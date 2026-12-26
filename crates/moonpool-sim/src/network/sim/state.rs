@@ -320,12 +320,13 @@ impl ConnectionState {
 /// outstanding <= capacity
 /// ```
 ///
-/// where `vanished` are bytes a black hole swallowed: they never land, so the
-/// credit they took is never returned, and a black-holed direction fills its
-/// window and blocks instead of accepting data forever.
+/// where `vanished` are bytes a black hole swallowed, or that landed on a
+/// closed socket: nobody acknowledges them, so the credit they took is never
+/// returned. A black-holed direction fills its window and blocks instead of
+/// accepting data forever, and a closed socket answers with an RST.
 ///
 /// Moving bytes between the stages neither acquires nor releases. Bytes a
-/// closed or receive-shut peer discards on arrival are released (the kernel
+/// receive-shut peer discards on arrival are released (the kernel
 /// acknowledges what it throws away), and bytes a close discards from the
 /// local queue are released too, so a writer is never left parked on credits
 /// nothing can return.
