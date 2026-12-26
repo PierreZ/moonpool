@@ -63,6 +63,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: DeterminateSystems/magic-nix-cache-action@main
+      # The dependencies build once for each Cargo.lock, not in every run.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: checks
+          cache-on-failure: true
       - name: Run scripts/check.sh
         run: scripts/check.sh
       # A broken link of the API documentation fails the PR, not the reader.
@@ -77,6 +82,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: DeterminateSystems/magic-nix-cache-action@main
+      # The dependencies build once for each Cargo.lock, not in every run.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+          cache-on-failure: true
       # The watchdog samples any test still running after 8s with gdb, before
       # nextest's slow-timeout kills it without a word.
       - name: Run cargo nextest
@@ -141,6 +151,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: DeterminateSystems/magic-nix-cache-action@main
+      # The dependencies build once for each Cargo.lock, not in every run.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: portability
+          cache-on-failure: true
       - name: Clippy (no exploration, all targets)
         run: nix develop --command cargo clippy -p moonpool-sim --no-default-features --all-targets -- --deny warnings
       - name: Tests (no exploration)
@@ -319,6 +334,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: DeterminateSystems/magic-nix-cache-action@main
+      # The dependencies build once for each Cargo.lock, not in every run.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos
+          cache-on-failure: true
       # The watchdog samples any test still running after 8s with `sample`,
       # before nextest's slow-timeout kills it without a word.
       - name: Run explorer and sim tests
