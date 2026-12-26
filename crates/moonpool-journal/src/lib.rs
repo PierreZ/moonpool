@@ -90,7 +90,8 @@
 //!   place each in memory. When a stretch closes, its live entries become
 //!   **extents**: one for each run of keys that follow one another, with the
 //!   count and the bytes of the run. Positions written in order take one
-//!   extent for a whole stretch; keys in no order take one each. A read of
+//!   extent for a whole stretch; positions in no order take one each. Byte
+//!   keys keep one place each. A read of
 //!   an old key first reads the stretch's hint records, then the entry; the
 //!   last few stretches read stay in memory. [`JournalConfig::exact_index`]
 //!   keeps one place for each key instead.

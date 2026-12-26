@@ -52,9 +52,10 @@ section compares each number with what `basho/bitcask` does at `d84c8d9`.
 - **A journal of positions written in order holds about half a byte per key**
   in memory: 0.5 MiB for a million keys, where one place for each key took
   215 MiB. A closed stretch of the data file (32 KiB) keeps one extent for
-  each run of keys, not one place for each key. A key that follows no other
-  still costs 225 bytes for a `u64` and 270 for 16 bytes, as do all keys with
-  `JournalConfig::exact_index`.
+  each run of keys, not one place for each key. A `u64` key that follows no
+  other takes a run of its own: about 63 bytes for positions written in random
+  order. Byte keys have no runs, so each has its place: 270 bytes per key for
+  16-byte keys. With `JournalConfig::exact_index` a `u64` key costs 225 bytes.
 - **A replay of old keys reads their hint records too**: 260 MiB in place of
   138 MiB for a million keys of 64 B.
 - **Byte keys cost their length on disk and at open.** At a million keys,
@@ -317,13 +318,14 @@ payload):
 | 1000000 | 29733 | 3906.3 MiB | 1000000 | 163 | 59707 | 7877.4 MiB | 2001962 |
 
 With extents, a replay reads the hint records of each old stretch before its
-entries. On another machine, one run before and one after:
+entries, each stretch once also when many writers interleave. On another
+machine, one run before and one after:
 
 | keys | ms before | ms after | bytes before | bytes after | calls before | calls after |
 |---|---|---|---|---|---|---|
-| 10000 | 5 | 15 | 1.4 MiB | 2.6 MiB | 2 | 42 |
-| 100000 | 70 | 188 | 13.8 MiB | 26.0 MiB | 14 | 405 |
-| 1000000 | 640 | 1676 | 137.9 MiB | 259.9 MiB | 140 | 4047 |
+| 10000 | 5 | 26 | 1.4 MiB | 2.6 MiB | 2 | 42 |
+| 100000 | 70 | 148 | 13.8 MiB | 26.0 MiB | 14 | 405 |
+| 1000000 | 640 | 1836 | 137.9 MiB | 259.9 MiB | 140 | 4047 |
 
 A replay of a million keys read 3.9 GiB in a million calls (30 s); it then
 reads 138 MiB in 140 calls (0.49 s; 122 MiB in 123 calls in format 7, with
@@ -343,11 +345,11 @@ come from the source, not from a run.
 | syncs per write | `sync_strategy` `none` (the default): no sync, the OS writes back. `o_sync`: the data file and the hint file are both opened `O_SYNC`, so each `put` is two synchronous writes. `{seconds, N}`: a timer syncs | two durable writes per **batch**, always; a batch of any size is whole or absent after a crash |
 | bytes per entry | 14-byte header (CRC, timestamp, key size, value size) + key + value, appended with no padding | 72-byte header (with the caller's stamp) + key + payload, 8-byte aligned; each batch padded to a 4 KiB block in both files |
 | hint record | 18 bytes + key (timestamp, key size, total size, tombstone bit, offset); one CRC over the whole hint file | 128 bytes with its own CRC, the whole identity and the stamp, and the key inline up to 56 bytes (a longer key goes to the batch's key area, with its own CRC): one damaged hint names one entry |
-| keydir per key | a `malloc` of the 32-byte `bitcask_keydir_entry` (file id, total size, offset, epoch, timestamp, key size) + the key, and a pointer slot in a khash table. For an 8-byte key, about 60 to 70 bytes (estimated from the structs and glibc's rounding) | about 0.5 bytes for positions written in order (measured): one extent for each run of keys in a stretch. A key in no run costs 225 bytes (`u64`) or 270 (16 bytes) |
+| keydir per key | a `malloc` of the 32-byte `bitcask_keydir_entry` (file id, total size, offset, epoch, timestamp, key size) + the key, and a pointer slot in a khash table. For an 8-byte key, about 60 to 70 bytes (estimated from the structs and glibc's rounding) | about 0.5 bytes for positions written in order, 63 in random order (measured): one extent for each run of keys in a stretch. A 16-byte key costs 270: byte keys have no runs |
 | merge trigger | `needs_merge/2`: fragmentation ≥ 60% or dead bytes > 512 MiB trigger; files with ≥ 40% fragmentation, > 128 MiB dead or < 10 MiB join the merge | `needs_merge()`: dead bytes and padding ≥ 60% of the bytes that the batches take, and at least `merge_from` (8 MiB) of them; the caller then calls `merge(budget)`, whose input is always the oldest pairs |
 | merge output | new data and hint files written beside the writer, then the old files deleted | the copies are one batch in the active pair, whole or absent; old pairs go once the metainfo that lets them go is durable |
 | open | reads each hint file (falls back to the data file without one) | syncs and drops the cache of each file, reads each hint record, and every entry of the last batch, in runs |
-| merge, live or dead | `out_of_date/8` asks the keydir of each entry the fold meets: same timestamp, file id and offset | the merge asks the keydir of each hint record: same pair and same hint record; a walk that misses a live position falls back to the keydir for that pair |
+| merge, live or dead | `out_of_date/8` asks the keydir of each entry the fold meets: same timestamp, file id and offset | the merge asks the keydir of each hint record: same pair and same hint record; a walk that misses a live key names it, `DoubleFault`: both its copies are lost |
 | fold, merge input | `fold_file_loop/8` reads the whole data file in chunks of 64 KiB, doubled while one entry does not fit, up to 128 MiB, dead entries too | the merge walks the input pair's hint records from a cursor kept between calls (one block, doubled per read up to 1 MiB) and asks the keydir of each; it reads only the live entries, in runs of up to 1 MiB, with gaps of one block or less read through; an entry larger than a run is read alone |
 | one `get` | one `pread` of the entry's total size, from the keydir | the same for a key of the last stretch, or of the last few stretches read; else first a read of the hint records of its stretch |
 
@@ -363,17 +365,16 @@ What the numbers say against bitcask:
   a sector that holds acknowledged data. For one small record per commit
   that is 64 times the payload; for batches it falls to 1 to 2.
 - **Memory.** For positions written in order, the journal holds far less than
-  bitcask. For keys in no order it costs about three to four times
-  bitcask's per key, because each entry keeps its full identity, its stamp
-  and the offset of its hint record.
+  bitcask, and about the same in random order. A byte key costs about three
+  to four times bitcask's, because its entry keeps the full identity, the
+  stamp and the offset of the hint record.
 
 ## For the next review
 
 Measured here, not changed yet:
 
-1. **A key that follows no other costs 225 bytes or more.** Byte keys are
-   nearly all of this kind. The identity lives in the hint record and the
-   entry header too.
+1. **A byte key costs 270 bytes or more.** The identity lives in the hint
+   record and the entry header too.
 2. **Small commits write 16 KiB.** Padding is the price of never rewriting
    an acknowledged sector, and the zeros written ahead double it. A caller
    that commits one small record at a time should batch.

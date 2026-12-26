@@ -139,8 +139,9 @@ the number of entries in it. A read of an old position finds its extent,
 reads the hint records of the stretch, takes the place of the entry from
 them, and reads the entry; the last few stretches read stay in memory. An
 overwrite or a `clear` cuts an extent, so a commit may read hint records
-too, always before it writes. `JournalConfig::exact_index` keeps one place
-for each key, for a store that wants no such read.
+too, always before it writes. Byte keys have no runs, so each keeps its place
+in memory. `JournalConfig::exact_index` does the same for positions, for a
+store that wants no such read.
 
 The hint record on disk is then the only copy of an old entry's identity
 beside the entry. A running journal that finds both damaged answers

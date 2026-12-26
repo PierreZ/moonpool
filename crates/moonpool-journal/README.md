@@ -76,7 +76,7 @@ kv.commit(batch).await?;
   (`JournalConfig::stretch` bytes) have one place each in memory. When a
   stretch closes, each run of live keys that follow one another becomes one
   extent. Positions written in order take one extent for a whole stretch;
-  keys in no order take one each. A read of an old key reads the hint
+  positions in no order take one each, and byte keys keep one place each. A read of an old key reads the hint
   records of its stretch, then the entry; the last few stretches read stay
   in memory. `exact_index` keeps one place for each key instead.
 - **A stamp on every write.** `put` and `clear` take a `u64` stamp, the
