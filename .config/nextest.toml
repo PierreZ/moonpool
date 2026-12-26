@@ -57,6 +57,15 @@ slow-timeout = { period = "10s", terminate-after = 4 }
 filter = 'package(moonpool-sim) and binary(attrition_cadence)'
 slow-timeout = { period = "10s", terminate-after = 4 }
 
+# The stale socket test runs 64 seeds, each twice under the determinism canary:
+# about 2.3 s in the debug profile locally, 3 to 9 s on a CI runner, and past
+# the 10 s kill on a loaded one. It needs the 64 seeds, because its rarest
+# failure comes in about one of twenty. A wider budget, still far short of a
+# hang.
+[[profile.default.overrides]]
+filter = 'package(moonpool-sim) and test(=unix::a_daemon_that_deletes_its_stale_socket_always_comes_back)'
+slow-timeout = { period = "10s", terminate-after = 3 }
+
 # The busy-yield test under the CPU model polls one task a million times,
 # and each poll is a CPU slot and a world step: about 6.5s in the debug
 # profile locally, past the 10s kill on a loaded CI runner. The bound is
