@@ -299,7 +299,8 @@ impl<K: Key> Keydir<K> {
     }
 
     /// The first key at or after `from` (after it, when excluded) that holds
-    /// something, where, and about how many bytes: the mean of its extent.
+    /// something, where, and about how many bytes its entry takes: the mean of
+    /// its extent.
     pub(super) fn next_from(&self, from: Bound<&K>) -> Option<(K, Spot, u64)> {
         let exact = self.slots.range((from, Bound::Unbounded)).next();
         let start = match from {
@@ -308,11 +309,14 @@ impl<K: Key> Keydir<K> {
             Bound::Unbounded => Some(K::min_key()),
         };
         let run = start.and_then(|start| self.extents.next_from(&start));
-        let of_exact = |(key, at): (&K, &Located)| (key.clone(), Spot::Exact(*at), at.bytes());
+        let of_exact =
+            |(key, at): (&K, &Located)| (key.clone(), Spot::Exact(*at), at.ident.footprint());
         match (exact, run) {
             (Some(exact), Some((run, _))) if *exact.0 < run => Some(of_exact(exact)),
             (_, Some((run, extent))) => {
-                Some((run, Spot::In(extent.stretch), extent.bytes / extent.count))
+                // The bytes of an extent count the hint records too.
+                let mean = (extent.bytes / extent.count).saturating_sub(RECORD_U64);
+                Some((run, Spot::In(extent.stretch), mean))
             }
             (exact, None) => exact.map(of_exact),
         }
@@ -484,8 +488,13 @@ impl<K: Key> Keydir<K> {
         }
     }
 
-    /// The stretches with an extent whose bytes are a guess.
-    pub(super) fn guessed(&self) -> Vec<StretchId> {
+    /// The stretches with an extent whose bytes are a guess. A write since the
+    /// guess can have taken all of them.
+    pub(super) fn guessed(&mut self) -> Vec<StretchId> {
+        self.guessed.retain(|stretch, guessed| {
+            guessed.retain(|first| self.extents.starting(first, *stretch).is_some());
+            !guessed.is_empty()
+        });
         self.guessed.keys().copied().collect()
     }
 

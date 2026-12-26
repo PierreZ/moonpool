@@ -481,7 +481,7 @@ async fn scan_pairs<F: LocalStorageFile, K: Key>(
     (floor, config): (&K, &JournalConfig),
     context: &Context,
     recovery: &mut Recovery<K>,
-) -> Result<(Scanned<K>, Option<(u64, FileScan)>), OpenError> {
+) -> Result<(Keydir<K>, Option<(u64, FileScan)>), OpenError> {
     let mut keydir = Keydir::new(config.exact_index);
     let mut last = None;
     for (at, (number, pair)) in pairs.iter_mut().enumerate() {
@@ -521,10 +521,6 @@ async fn scan_pairs<F: LocalStorageFile, K: Key>(
     }
     Ok((keydir, last))
 }
-
-/// The keydir that a scan built, and the stretches of its extents whose bytes
-/// are a guess.
-type Scanned<K> = Keydir<K>;
 
 /// Hint blocks to write back: the pair, and per batch the offset in its
 /// hint file, the bytes and the writes they name.

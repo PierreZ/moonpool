@@ -426,7 +426,14 @@ pub(crate) fn identity_lost(
         .and_then(<[_]>::split_last)
         .is_some_and(|((entry, at), hint)| {
             let identity = at.start..at.start + ENTRY_HEADER + u64_of(key_len);
-            hint.iter().any(|(path, at)| bad(path, at.clone())) && bad(entry, identity)
+            // The hint record, then the key in the key area. What follows them
+            // to the end of their block is declared with them.
+            let lens = [u64_of(RECORD_SIZE), u64_of(key_len)];
+            let hint_bad = hint
+                .iter()
+                .zip(lens)
+                .any(|((path, at), len)| bad(path, at.start..at.end.min(at.start + len)));
+            hint_bad && bad(entry, identity)
         })
 }
 

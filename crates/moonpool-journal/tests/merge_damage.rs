@@ -775,7 +775,6 @@ fn cases<K: Tagged>(first: u64, seeds: u64) -> Met {
         met.refused,
         met.reported
     );
-    eprintln!("MET {} {} {}", met.refused, met.reported, met.unread);
     met
 }
 

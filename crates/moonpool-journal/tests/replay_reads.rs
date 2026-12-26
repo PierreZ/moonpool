@@ -71,9 +71,9 @@ fn a_replay_of_interleaved_writers_reads_each_stretch_once() {
             }
             assert_eq!(keys, WRITERS * EACH);
             let made = reads.count.get() - before;
-            // One of the hint records and one of the entries for each batch,
-            // and some that two parts of the replay share.
-            let most = 4 * batches + 4 * parts * WRITERS;
+            // One for each batch, and the stretches at a border, which two
+            // parts of the replay share: one of each writer.
+            let most = batches + parts * WRITERS;
             assert!(
                 made <= most,
                 "limit {limit}: {made} reads of {batches} batches, {parts} parts"
