@@ -196,8 +196,9 @@ pub enum CommitError<K: std::fmt::Debug = u64> {
     /// [`OpenError::DoubleFault`]. Rebuild the journal from peers, as after
     /// [`ScrubError::DoubleFault`](crate::ScrubError::DoubleFault).
     ///
-    /// No commit answers this yet: the journal holds the identity of each
-    /// live entry in memory. A merge does.
+    /// A batch needs the identity of a live entry that it overwrites or
+    /// clears, and of the entries stored beside it. A batch that overwrites
+    /// or clears every lost key named so far goes through.
     #[error("double fault at key {key:?}: its hint record and its entry are both damaged")]
     DoubleFault {
         /// The live key that was lost.
@@ -238,8 +239,8 @@ pub enum ReadError<K: std::fmt::Debug = u64> {
     /// with [`OpenError::DoubleFault`]. Rebuild the journal from peers, as
     /// after [`ScrubError::DoubleFault`](crate::ScrubError::DoubleFault).
     ///
-    /// No read answers this yet: the journal holds the identity of each
-    /// live entry in memory, so it answers [`Damaged`](Self::Damaged).
+    /// The key is live: a key that was never written, or was removed, answers
+    /// [`Empty`](Self::Empty).
     #[error("double fault at key {key:?}: its hint record and its entry are both damaged")]
     DoubleFault {
         /// The key asked for.

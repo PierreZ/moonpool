@@ -304,6 +304,13 @@ fn located(world: &mut World, journal: &mut J, position: u64) -> Option<Write> {
     })
 }
 
+/// The batch of act 1 that wrote the entry of `now` where it is: `None` for
+/// a merge copy.
+fn committed_at(now: &Write, writes: &[Write]) -> Option<u64> {
+    let same = |w: &&Write| w.pair == now.pair && w.entry == now.entry;
+    writes.iter().find(same)?.batch
+}
+
 type J = Journal<SimStorageProvider>;
 
 /// The world, its disk, and the seed of its executor.
@@ -562,14 +569,19 @@ impl Scenario {
     }
 
     /// Act 3: a commit cut by a crash, then an open. `None` when the open
-    /// refused.
-    fn crash(&mut self, mut journal: J) -> (Option<J>, CrashAct) {
+    /// refused. It leaves one position of `in_place` alone: act 4 needs an
+    /// entry that is still where act 1 put it.
+    fn crash(&mut self, mut journal: J, in_place: &[u64]) -> (Option<J>, CrashAct) {
         let version = 1 + self.versions.iter().max().copied().unwrap_or(0);
         let mut positions = Vec::new();
         while positions.len() < 3 {
             let position = self.draw.below(POSITIONS);
-            if !positions.contains(&position) {
-                positions.push(position);
+            if positions.contains(&position) {
+                continue;
+            }
+            positions.push(position);
+            if !in_place.is_empty() && in_place.iter().all(|kept| positions.contains(kept)) {
+                positions.pop();
             }
         }
         let mut batch = Batch::new();
@@ -640,13 +652,7 @@ impl Scenario {
         // now (not a merge copy), with the batch of that commit.
         let (victim, batch) = keydir(&mut self.world, &mut journal)
             .into_iter()
-            .filter_map(|k| {
-                writes
-                    .iter()
-                    .find(|w| w.pair == k.pair && w.entry == k.entry)
-                    .and_then(|w| w.batch)
-                    .map(|b| (k, b))
-            })
+            .filter_map(|k| committed_at(&k, writes).map(|b| (k, b)))
             .min_by_key(|(w, _)| (w.pair, w.entry[0]))
             .unwrap_or_else(|| panic!("a live entry of act 1 is where its commit put it"));
         // A byte of the payload, past the 64-byte entry header.
@@ -779,7 +785,14 @@ pub fn journal(config: &JournalRunConfig) -> JournalRun {
     };
     let (journal, writes, before) = scenario.bitcask();
     let (journal, merge) = scenario.merge(journal);
-    let (journal, crash) = scenario.crash(journal);
+    let in_place: Vec<u64> = merge
+        .after
+        .keydir
+        .iter()
+        .filter(|now| committed_at(now, &writes).is_some())
+        .map(|now| now.position)
+        .collect();
+    let (journal, crash) = scenario.crash(journal, &in_place);
     let (rot, twins) = match journal {
         Some(journal) => {
             let (journal, rot) = scenario.rot(journal, &writes);

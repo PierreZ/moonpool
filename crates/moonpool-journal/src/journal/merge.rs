@@ -55,16 +55,17 @@
 //! pair go, so such a copy reads as damaged and comes back from a peer.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 use std::ops::Range;
 
-use super::{Journal, Located};
+use super::Journal;
+use super::keydir::{Located, Spot, entries_of, key_of};
 use crate::batch::{Batch, Write};
-use crate::format::{BLOCK_U64, FileHeader, Id, Kind, MAX_BATCH_RECORDS, MAX_OFFSET, RECORD_U64};
+use crate::format::{BLOCK_U64, FileHeader, Id, MAX_BATCH_RECORDS, MAX_OFFSET, RECORD_U64};
 use crate::io::{blocks_held, is_full};
 use crate::key::Key;
-use crate::recover::{Files, Place};
 use crate::runs::{RUN_BYTES, Run, Want, plan, read_run};
-use crate::stretch::{Expanded, Named, Piece, expand};
+use crate::stretch::{Expanded, Named};
 use crate::{CommitError, Durable};
 use moonpool_core::LocalStorageProvider;
 
@@ -346,9 +347,16 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         let before: Vec<u64> = self.pairs.range(..active).map(|(n, _)| *n).collect();
         if !batch.is_empty() || self.first_live_pair() > self.first_pair() {
             let floor = self.floor.clone();
-            match self.commit_unchecked(batch, floor, entry_bytes, true).await {
+            match self
+                .commit_unchecked(batch, (floor, entry_bytes, true))
+                .await
+            {
                 Ok(()) => {}
-                Err(error @ (CommitError::CopyChanged { .. } | CommitError::NoSpace { .. })) => {
+                Err(
+                    error @ (CommitError::CopyChanged { .. }
+                    | CommitError::NoSpace { .. }
+                    | CommitError::DoubleFault { .. }),
+                ) => {
                     // Nothing of the batch was written: the next call
                     // starts where this one did.
                     self.merge_at = started_at;
@@ -379,16 +387,14 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         copies: &mut Copies<K>,
     ) -> Result<PairPass<K>, CommitError<K>> {
         let mut pass = PairPass::default();
-        let live = self.keydir.refs.get(&number).copied().unwrap_or(0);
+        let live = self.keydir.live_in(number);
         if live == 0 {
             return Ok(pass);
         }
         // The keydir knows what a damaged entry was, so no hint record is
         // needed for it. The caller has not written these again.
-        for (key, id) in self.keydir.damaged() {
-            if self.keydir.slots[&key].file == number {
-                Self::report_damaged(key, id, copies, &mut pass);
-            }
+        for (key, id) in self.keydir.damaged_in(number) {
+            Self::report_damaged(key, id, copies, &mut pass);
         }
         let mut from = start.map_or(BLOCK_U64, |cursor| cursor.hint_off);
         loop {
@@ -406,10 +412,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         }
         let lost = self
             .keydir
-            .slots
-            .iter()
-            .find(|(key, located)| located.file == number && !pass.handled.contains(key))
-            .map(|(key, _)| key.clone())
+            .missing(number, &pass.handled)
             .expect("the keydir counts more live keys in the pair than were met");
         Err(CommitError::DoubleFault { key: lost })
     }
@@ -439,50 +442,48 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 pass.stopped = Some(piece.starts[0].hint_at);
                 break;
             }
-            let expanded = self.expand_pair(number, &piece, &mut pass.data_len).await;
+            let expanded = match self.data_len_of(number, &mut pass.data_len).await {
+                Ok(len) => self.expand_piece(number, &piece, len).await,
+                Err(error) => Err(error),
+            };
             let Expanded { writes, hint_bytes } = match expanded {
                 Ok(expanded) => expanded,
                 Err(error) => return Err(self.read_failed(error)),
             };
             copies.out.hints_read += hint_bytes.div_ceil(RECORD_U64);
-            let found: Vec<(K, Located)> = writes
-                .iter()
-                .filter_map(|write| self.live_at(number, write))
-                .filter(|(key, _)| !pass.handled.contains(key))
-                .collect();
+            let live_writes = writes.iter().filter_map(|named| {
+                let key = self.live_key(number, named)?;
+                (!pass.handled.contains(&key)).then_some((key, named))
+            });
+            let mut found: Vec<(K, Located)> =
+                entries_of(number, live_writes).into_iter().collect();
+            found.sort_by_key(|(_, located)| located.offset);
             self.copy_live(number, &found, copies, pass).await?;
+            if let Some(stopped) = pass.stopped {
+                // The commit of the copies cuts this stretch: it is read.
+                let stretch = (number, self.pairs[&number].stretches.holding(stopped));
+                let of_it = writes.iter().filter_map(|named| {
+                    let same = self.stretch_of(number, &named.want.ident) == stretch;
+                    Some((key_of(named).filter(|_| same)?, named))
+                });
+                let entries = entries_of(number, of_it);
+                self.keep(stretch, entries);
+            }
             at = piece.next;
             len = (len * 2).min(RUN_BYTES);
         }
         Ok(())
     }
 
-    /// The writes of `piece` of pair `number`.
-    async fn expand_pair(
-        &self,
-        number: u64,
-        piece: &Piece,
-        data_len: &mut Option<u64>,
-    ) -> std::io::Result<Expanded> {
-        let pair = &self.pairs[&number];
-        let files = Files {
-            data: &pair.data,
-            data_len: self.data_len_of(number, data_len).await?,
-            hint: &pair.hint,
+    /// The key of `named`, a write of pair `number`, if it is the live one.
+    fn live_key(&self, number: u64, named: &Named) -> Option<K> {
+        let key = key_of(named)?;
+        let live = match self.keydir.spot(&key)? {
+            Spot::Exact(at) => at.file == number && at.want() == named.want,
+            // Its stretch put it once.
+            Spot::In(stretch) => stretch == self.stretch_of(number, &named.want.ident),
         };
-        expand(files, piece, self.tag).await
-    }
-
-    /// The key of `write` and the keydir's record of it, if the keydir still
-    /// points at this very write in pair `number`: it is live.
-    fn live_at(&self, number: u64, write: &Named) -> Option<(K, Located)> {
-        if write.want.ident.kind != Kind::Put {
-            return None;
-        }
-        let key = K::from_bytes(&write.key)?;
-        let located = *self.keydir.slots.get(&key)?;
-        let same = located.file == number && located.want() == write.want;
-        same.then_some((key, located))
+        live.then_some(key)
     }
 
     /// Copy `live` (keys of pair `number`, in hint order, not known damaged)
@@ -500,7 +501,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         let mut run: Option<(Range<usize>, Run)> = None;
         for (index, (key, located)) in live.iter().enumerate() {
             if copies.full() {
-                pass.stopped = Some(located.hint_at);
+                pass.stopped = Some(self.resume_at(located));
                 return Ok(());
             }
             let want = wants[index];
@@ -530,7 +531,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             if let Some(entry) = payload {
                 let footprint = want.ident.footprint();
                 if copies.entry_bytes.saturating_add(footprint) > MAX_OFFSET / 2 {
-                    pass.stopped = Some(located.hint_at);
+                    pass.stopped = Some(self.resume_at(located));
                     return Ok(());
                 }
                 copies.entry_bytes += footprint;
@@ -544,7 +545,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 );
                 pass.handled.insert(key.clone());
             } else {
-                self.keydir.mark_damaged(key, located.file, located.offset);
+                if let Err(error) = self.note_damaged(key, located).await {
+                    return Err(self.read_failed(error));
+                }
                 Self::report_damaged(key.clone(), located.ident.id, copies, pass);
             }
         }
@@ -570,18 +573,12 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         &next.header
     }
 
-    /// Where the write after the last one of the closed pair `number` would
-    /// be: the next pair's header fences it.
-    fn end_of(&self, number: u64) -> Place {
-        let next = self.header_after(number);
-        Place {
-            batch: next.prev_last_batch + 1,
-            index: 0,
-            count: None,
-            hint_at: next.prev_hint_end,
-            offset: next.prev_data_end,
-            key_at: 0,
-        }
+    /// Where the next call finds the write at `located`: its hint record, or
+    /// the start of its stretch when nothing says where that one is.
+    fn resume_at(&self, located: &Located) -> u64 {
+        let (number, stretch) = self.stretch_of(located.file, &located.ident);
+        let start = || self.pairs[&number].stretches.start(stretch).hint_at;
+        located.hint_at.map_or_else(start, NonZeroU64::get)
     }
 
     /// The length of pair `number`'s data file, kept in `known`: it is read
@@ -604,9 +601,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         read_run(&self.pairs[&number].data, len, wants, self.tag).await
     }
 
-    /// A read of the merge input failed before anything was written: the
-    /// journal is poisoned, as for a failed commit.
-    fn read_failed(&mut self, error: std::io::Error) -> CommitError<K> {
+    /// A read of a merge or of a commit failed before anything was written:
+    /// the journal is poisoned, as for a failed write.
+    pub(super) fn read_failed(&mut self, error: std::io::Error) -> CommitError<K> {
         self.poisoned = true;
         CommitError::Io {
             error,

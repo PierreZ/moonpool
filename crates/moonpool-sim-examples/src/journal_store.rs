@@ -378,6 +378,11 @@ async fn read_in<K: SimKey>(
     journal.read(K::of(position)).await
 }
 
+/// What `position` holds in `journal`.
+fn state_in<K: SimKey>(journal: &Journal<SimStorageProvider, K>, position: u64) -> State {
+    journal.state(K::of(position))
+}
+
 /// The length of the key of `position` in `journal`.
 fn key_len<K: SimKey>(_: &Journal<SimStorageProvider, K>, position: u64) -> usize {
     K::of(position).byte_len()
@@ -499,6 +504,11 @@ impl Store {
         each!(self, j => j.keys().map(|(k, s)| (k.position(), s)).collect())
     }
 
+    /// What `position` holds.
+    pub(crate) fn state(&self, position: u64) -> State {
+        each!(self, j => state_in(j, position))
+    }
+
     /// Where `position` lives.
     pub(crate) async fn layout(&mut self, position: u64) -> Result<Option<Layout>, ReadError> {
         each!(self, j => layout_in(j, position).await)
@@ -536,8 +546,13 @@ impl Store {
             // An entry on the disk: 72 bytes of header, its key and its
             // payload, padded. The length of a damaged one is not known.
             let sizes = part.entries.iter().map(|(position, read)| {
-                let key = each!(&*self, j => key_len(j, *position));
-                let payload = read.as_ref().map_or(0, |entry| entry.payload.len());
+                let key = self.key_len(*position);
+                let payload = match read {
+                    Ok(entry) => entry.payload.len(),
+                    // Nothing says how long it was.
+                    Err(ReadError::DoubleFault { .. }) => return 0,
+                    Err(_) => 0,
+                };
                 (72 + key + payload).next_multiple_of(8) as u64
             });
             let bytes: u64 = sizes.sum();
@@ -569,9 +584,22 @@ impl Store {
         Ok(answers)
     }
 
-    /// Commit `ops`.
+    /// Commit `ops`. Judges that a commit that names a lost write changed
+    /// nothing.
     pub(crate) async fn commit(&mut self, ops: &Ops) -> Result<(), CommitError> {
-        each!(self, j => j.commit(ops.batch()).await.map_err(commit_error))
+        let held = |store: &Self| (store.last_batch(), store.sizes(), store.pairs());
+        let before = held(self);
+        let answer = each!(self, j => j.commit(ops.batch()).await.map_err(commit_error));
+        assert_always!(
+            !matches!(answer, Err(CommitError::DoubleFault { .. })) || held(self) == before,
+            "a commit that names a lost write writes nothing"
+        );
+        answer
+    }
+
+    /// The length of the key of `position`.
+    pub(crate) fn key_len(&self, position: u64) -> usize {
+        each!(self, j => key_len(j, position))
     }
 
     /// Merge with `budget`.

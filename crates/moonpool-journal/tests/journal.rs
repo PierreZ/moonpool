@@ -3636,6 +3636,9 @@ async fn judge(sim: &mut SimWorld) -> Verdict {
             Ok(bytes) => assert_eq!(bytes, payload(position, 1, 100)),
             Err(ReadError::Damaged { .. }) => damaged.push(position),
             Err(ReadError::Empty { .. }) => lost.push(position),
+            // The hint record failed after the open read it: the next open
+            // must refuse this journal.
+            Err(ReadError::DoubleFault { .. }) => return Verdict::Refused,
             Err(error) => panic!("position {position}: {error}"),
         }
     }

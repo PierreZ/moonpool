@@ -27,6 +27,14 @@
 //! - the replay returns `ReadError::Damaged` with that position and that id;
 //! - the open refuses with an evidence variant of `OpenError`.
 //!
+//! A running journal may refuse too: strikes also damage both copies of a
+//! write while the journal runs, before a read and before a commit. A read, a
+//! commit or a merge then answers `DoubleFault` with a key. The judge accepts
+//! it only when that key is live and the disk may have lost its hint record
+//! and its entry; a commit that answers it must have changed nothing. The
+//! node then rebuilds the journal from the ledger, as a replica does from its
+//! peers.
+//!
 //! The journal must never return other bytes, an older id as the current
 //! one, or nothing. For a write that was not acknowledged, absent, old and
 //! new are all correct; a mixed payload is not, and neither is part of a
@@ -114,14 +122,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use moonpool_journal::{
-    BLOCK, CommitError, Durable, ID_SIZE, Id, JournalConfig, JournalId, MERGE_BATCH, OpenError,
-    RECORD_SIZE, Recovery,
+    BLOCK, CommitError, Durable, ID_SIZE, INLINE_KEY, Id, JournalConfig, JournalId, MERGE_BATCH,
+    OpenError, RECORD_SIZE, Recovery,
 };
 use moonpool_journal::{Layout, Merge, ReadError, Region, Scrub, ScrubError, State};
 use moonpool_sim::{
-    FaultContext, FaultFocus, FaultInjector, Process, RandomProvider, RebootKind, RecordCopy,
-    RecordDamage, SimContext, SimulationResult, StorageFault, StorageFaultMask, StorageProvider,
-    TimeProvider, Workload, assert_always, assert_reachable, assert_sometimes, assert_unreachable,
+    FaultContext, FaultFocus, FaultInjector, OpenOptions, Process, RandomProvider, RebootKind,
+    RecordCopy, RecordDamage, SimContext, SimulationResult, StorageFault, StorageFaultMask,
+    StorageFile, StorageProvider, TimeProvider, Workload, assert_always, assert_reachable,
+    assert_sometimes, assert_unreachable,
 };
 
 use crate::journal_edges::Edges;
@@ -366,13 +375,66 @@ impl Put {
 /// The record copies of the journal's shard on this process's disk, by
 /// position.
 fn copies(ctx: &SimContext) -> BTreeMap<u64, RecordCopy> {
+    copies_of(ctx, SHARD)
+}
+
+/// The record copies of `shard` on this process's disk, by record.
+fn copies_of(ctx: &SimContext, shard: &str) -> BTreeMap<u64, RecordCopy> {
     ctx.storage()
         .record_copies()
         .unwrap_or_default()
         .into_iter()
-        .filter(|copy| copy.shard == SHARD)
+        .filter(|copy| copy.shard == shard)
         .map(|copy| (copy.id, copy))
         .collect()
+}
+
+/// The newest copy of each record of `shard` that a journal of this process
+/// declared, as far as this function saw it: call it after each write. A copy
+/// that faults ruined leaves [`copies_of`], or an older one takes its place
+/// there, but the journal still means the newest one.
+pub(crate) fn newest_copies(ctx: &SimContext, shard: &str) -> BTreeMap<u64, RecordCopy> {
+    let known = format!("newest_copies/{}/{shard}", ctx.my_ip());
+    let mut newest: BTreeMap<u64, RecordCopy> = ctx.state().get(&known).unwrap_or_default();
+    for (record, copy) in copies_of(ctx, shard) {
+        let known = newest.entry(record).or_insert_with(|| copy.clone());
+        if copy.declaration > known.declaration {
+            *known = copy;
+        }
+    }
+    ctx.state().publish(&known, newest.clone());
+    newest
+}
+
+/// Whether both copies of the identity of a live write are damaged now, so
+/// that a running journal may answer `DoubleFault` for its key of `key_len`
+/// bytes. One is its hint record, and its key in the key area when it has one
+/// there. The other is the header and the key of its entry. Where they are
+/// comes from what the journal declared when it wrote them.
+pub(crate) fn identity_lost(
+    ctx: &SimContext,
+    (shard, record): (&str, u64),
+    key_len: usize,
+) -> bool {
+    let bad = |path: &str, bytes: Range<u64>| {
+        let wrong = ctx.storage().reads_wrong(path, &bytes);
+        wrong.unwrap_or(false)
+    };
+    let newest = newest_copies(ctx, shard);
+    let places = newest.get(&record).map(|copy| copy.locations.as_slice());
+    places
+        .and_then(<[_]>::split_last)
+        .is_some_and(|((entry, at), hint)| {
+            let identity = at.start..at.start + ENTRY_HEADER + u64_of(key_len);
+            // The hint record, then the key in the key area. What follows them
+            // to the end of their block is declared with them.
+            let lens = [u64_of(RECORD_SIZE), u64_of(key_len)];
+            let hint_bad = hint
+                .iter()
+                .zip(lens)
+                .any(|((path, at), len)| bad(path, at.start..at.end.min(at.start + len)));
+            hint_bad && bad(entry, identity)
+        })
 }
 
 /// The [`StateHandle`](moonpool_sim::StateHandle) key of the strike's target.
@@ -585,9 +647,6 @@ impl Ledger {
 pub(crate) enum Ended {
     Open(OpenError),
     Commit(CommitError),
-    /// A merge refused a live write whose two copies are damaged: rebuild
-    /// from the ledger.
-    Lost,
 }
 
 /// The disk the node runs on, which decides how strict the oracle is.
@@ -661,25 +720,16 @@ impl Disk {
         }
     }
 
-    /// Whether a merge may refuse the live write at `position`, whose
-    /// payload has `len` bytes: both copies of its identity are damaged now.
-    /// One is its hint record, and its key in the key area when it has one
-    /// there. The other is the header and the key of its entry.
-    async fn may_lose(self, ctx: &SimContext, journal: &mut Store, write: (u64, u64)) -> bool {
-        let (position, len) = write;
-        let bad = |path: &str, bytes: Range<u64>| {
-            let wrong = ctx.storage().reads_wrong(path, &bytes);
-            wrong.unwrap_or(false)
-        };
+    /// Whether a running journal may refuse the live write at `position`,
+    /// whose key has `key_len` bytes ([`identity_lost`]).
+    fn may_lose(self, ctx: &SimContext, position: u64, key_len: usize) -> bool {
         match self {
             Self::Faulty => true,
             Self::Honest => false,
-            Self::Keyed => layout_of(journal, position).await.is_some_and(|at| {
-                let entry = at.entry.bytes;
-                let hint = bad(&at.record.path, at.record.bytes)
-                    || at.key.is_some_and(|key| bad(&key.path, key.bytes));
-                hint && bad(&at.entry.path, entry.start..entry.end - len)
-            }),
+            Self::Keyed => {
+                let record = Keys::shared(ctx).record_id(position);
+                identity_lost(ctx, (SHARD, record), key_len)
+            }
         }
     }
 }
@@ -756,7 +806,8 @@ impl Process for JournalNode {
         let ledger = Ledger::shared(ctx.state());
         let disk = self.0;
         loop {
-            let Some(life) = unless_shutdown(ctx, live(ctx, &ledger, (disk, Writer::Random))).await
+            let Some(life) =
+                unless_shutdown(ctx, Box::pin(live(ctx, &ledger, (disk, Writer::Random)))).await
             else {
                 return Ok(());
             };
@@ -808,7 +859,6 @@ pub(crate) async fn react(ctx: &SimContext, ended: Ended) -> SimulationResult<()
         }
         Ended::Open(error) => Err(invalid_state(format!("journal open failed: {error}"))),
         Ended::Commit(error) => Err(invalid_state(format!("journal commit failed: {error}"))),
-        Ended::Lost => Err(invalid_state("a merge outside of a run lost a write")),
     }
 }
 
@@ -837,9 +887,39 @@ pub(crate) async fn live(
     };
     note_recovery(ctx, &recovery).await;
     if let Err(error) = reconcile(ctx, &mut journal, ledger, (disk, writer)).await {
-        return Ended::Commit(error);
+        match outlive(ctx, journal, ledger, disk, Ended::Commit(error)).await {
+            Ok(rebuilt) => journal = rebuilt,
+            Err(ended) => return ended,
+        }
     }
     run(ctx, journal, ledger, (disk, writer)).await
+}
+
+/// A running journal answered `ended`. When a live write lost both copies of
+/// its identity, the node rebuilds the journal from the ledger, as after an
+/// open that refuses: the next one would. Anything else ends the opening.
+async fn outlive(
+    ctx: &SimContext,
+    journal: Store,
+    ledger: &Ledger,
+    disk: Disk,
+    ended: Ended,
+) -> Result<Store, Ended> {
+    let Ended::Commit(CommitError::DoubleFault { key: position }) = ended else {
+        return Err(ended);
+    };
+    // What the ledger says is live, not only what the journal says.
+    let written = ledger.with(|state| {
+        let in_flight = state.pending.iter().flat_map(|batch| &batch.puts);
+        state.acked.contains_key(&position) || in_flight.into_iter().any(|(at, _)| *at == position)
+    });
+    let live = written && journal.positions().iter().any(|(at, _)| *at == position);
+    assert_always!(
+        live && disk.may_lose(ctx, position, journal.key_len(position)),
+        "a running journal refuses only a live write whose two copies are damaged (on an honest disk, never)",
+        { "position" => position, "live" => live }
+    );
+    rebuild(ctx, ledger).await
 }
 
 /// What [`open`] found.
@@ -938,18 +1018,23 @@ pub(crate) async fn open(ctx: &SimContext, disk: Disk) -> Opened {
 /// of rebuilt hints and a scrub's repair have their own tests in
 /// `moonpool-journal`: a failed writeback can leave a hint record the
 /// journal rebuilt only in memory, with no key on its bytes.
-async fn check_keys(ctx: &SimContext, journal: &mut Store, disk: Disk, positions: &[u64]) {
+async fn check_keys(
+    ctx: &SimContext,
+    journal: &mut Store,
+    disk: Disk,
+    positions: &[u64],
+) -> Result<(), CommitError> {
     if disk == Disk::Faulty {
         // A phantom or misdirected write keeps a declared write off its
         // bytes, and the journal finds out only when it reads them.
-        return;
+        return Ok(());
     }
     let provider = ctx.storage();
     let Ok(damage) = provider.record_damage() else {
-        return;
+        return Ok(());
     };
     if damage.costs_copy_of(SHARD) {
-        return;
+        return Ok(());
     }
     let keys = Keys::shared(ctx);
     for &position in positions {
@@ -958,7 +1043,7 @@ async fn check_keys(ctx: &SimContext, journal: &mut Store, disk: Disk, positions
             continue;
         }
         // An earlier put of the batch at the same position, or a clear.
-        let Some(layout) = layout_of(journal, position).await else {
+        let Some(layout) = layout_of(ctx, journal, disk, position).await? else {
             continue;
         };
         let regions = [
@@ -985,33 +1070,89 @@ async fn check_keys(ctx: &SimContext, journal: &mut Store, disk: Disk, positions
             );
         }
     }
+    Ok(())
 }
 
-/// Where `position` lives, if it is live. A live key always has its layout.
-async fn layout_of(journal: &mut Store, position: u64) -> Option<Layout> {
-    let answer = journal.layout(position).await;
-    let error = answer.as_ref().err().map(ToString::to_string);
-    assert_always!(
-        error.is_none(),
-        "the journal knows where each live write lies",
-        { "position" => position, "error" => format!("{error:?}") }
-    );
-    answer.ok().flatten()
+/// Where `position` lives: `None` when nothing is live there, or when a write
+/// before it lost both copies, so that nothing says where its own damaged hint
+/// record is.
+///
+/// # Errors
+/// [`CommitError::DoubleFault`] when both copies of the write are lost, for
+/// [`outlive`] to judge; an I/O error of the provider.
+async fn layout_of(
+    ctx: &SimContext,
+    journal: &mut Store,
+    disk: Disk,
+    position: u64,
+) -> Result<Option<Layout>, CommitError> {
+    match journal.layout(position).await {
+        Ok(layout) => Ok(layout),
+        Err(ReadError::DoubleFault { key }) => Err(CommitError::DoubleFault { key }),
+        Err(ReadError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
+            let record = Keys::shared(ctx).record_id(position);
+            let hint = copies(ctx).get(&record).and_then(Put::of);
+            let hint = hint.map(|put| put.record);
+            let excused = match disk {
+                Disk::Faulty => true,
+                Disk::Honest => false,
+                Disk::Keyed => hint.is_some_and(|at| {
+                    let wrong = ctx.storage().reads_wrong(&at.path, &at.bytes);
+                    wrong.unwrap_or(false)
+                }),
+            };
+            assert_always!(
+                excused,
+                "the journal knows where each live write lies",
+                { "position" => position, "error" => error }
+            );
+            Ok(None)
+        }
+        Err(ReadError::Io(error)) => Err(CommitError::Io {
+            error,
+            durable: Durable::No,
+        }),
+        Err(error) => {
+            assert_always!(false, "a layout is there for each live write", {
+                "position" => position, "error" => error
+            });
+            Ok(None)
+        }
+    }
 }
 
-/// The bytes that the live writes take, from where each one lies.
-async fn live_regions(journal: &mut Store) -> u64 {
+/// The bytes that the live writes take, from what the ledger holds. Each
+/// layout that the journal gives must agree.
+async fn live_regions(
+    ctx: &SimContext,
+    journal: &mut Store,
+    ledger: &Ledger,
+    disk: Disk,
+) -> Result<u64, CommitError> {
     let len = |region: &Region| region.bytes.end - region.bytes.start;
     let mut sum = 0;
-    for (position, _) in journal.positions() {
-        let Some(at) = layout_of(journal, position).await else {
+    let (acked, ..) = ledger.view();
+    for (position, (_, payload)) in acked {
+        let key = u64_of(journal.key_len(position));
+        let area = if key > u64_of(INLINE_KEY) { key } else { 0 };
+        let entry = ENTRY_HEADER + key + u64_of(payload.len());
+        // An entry is padded to 8 bytes.
+        sum += u64_of(RECORD_SIZE) + area + entry.next_multiple_of(8);
+        let Some(at) = layout_of(ctx, journal, disk, position).await? else {
             continue;
         };
-        // An entry is padded to 8 bytes.
-        sum +=
-            len(&at.record) + at.key.as_ref().map_or(0, len) + len(&at.entry).next_multiple_of(8);
+        let lens = [
+            len(&at.record),
+            at.key.as_ref().map_or(0, len),
+            len(&at.entry),
+        ];
+        assert_always!(
+            lens == [u64_of(RECORD_SIZE), area, entry],
+            "a layout is as long as the write there",
+            { "position" => position, "layout" => format!("{at:?}") }
+        );
     }
-    sum
+    Ok(sum)
 }
 
 /// The journal lists as damaged the keys whose state is corrupt, with the
@@ -1060,6 +1201,19 @@ async fn check_files(ctx: &SimContext, journal: &Store) -> Result<(), Ended> {
     Ok(())
 }
 
+/// Each file of the journal and its size: `None` when an I/O error of the
+/// disk hides one.
+async fn file_sizes(ctx: &SimContext) -> Option<Vec<(String, u64)>> {
+    let mut sizes = Vec::new();
+    for name in ctx.storage().list_dir(DIR).await.ok()? {
+        let path = format!("{DIR}/{name}");
+        let file = ctx.storage().open(&path, OpenOptions::read_only()).await;
+        sizes.push((name, file.ok()?.size().await.ok()?));
+    }
+    sizes.sort_unstable();
+    Some(sizes)
+}
+
 /// Commit until an error ends it; now and then merge or scrub instead.
 async fn run(
     ctx: &SimContext,
@@ -1071,25 +1225,25 @@ async fn run(
         return ended;
     }
     loop {
-        if ctx.random().random_range(0..6) == 0 {
-            match maintain(ctx, &mut journal, ledger, (disk, writer)).await {
-                Ok(Maintained::Kept) => {}
-                Ok(Maintained::Rebuild) | Err(Ended::Lost) => match rebuild(ctx, ledger).await {
-                    Ok(rebuilt) => journal = rebuilt,
-                    Err(ended) => return ended,
-                },
-                Err(ended) => return ended,
-            }
-        } else if let Some(edge) = Edges::shared(ctx)
-            .call(ctx)
-            .filter(|_| writer == Writer::Random)
-        {
-            if let Err(error) = crate::journal_edges::call(ctx, &mut journal, ledger, edge).await {
-                // A read failed: nothing was written.
-                return Ended::Open(OpenError::Io(error));
-            }
-        } else if let Err(error) = step(ctx, &mut journal, ledger, (writer, disk)).await {
-            return Ended::Commit(error);
+        newest_copies(ctx, SHARD);
+        let call = Edges::shared(ctx);
+        let done = if ctx.random().random_range(0..6) == 0 {
+            maintain(ctx, &mut journal, ledger, (disk, writer)).await
+        } else if let Some(edge) = call.call(ctx).filter(|_| writer == Writer::Random) {
+            let called = crate::journal_edges::call(ctx, &mut journal, ledger, edge).await;
+            called.map(|()| Maintained::Kept).map_err(Ended::Commit)
+        } else {
+            let stepped = strike_and_step(ctx, &mut journal, ledger, (writer, disk)).await;
+            stepped.map(|()| Maintained::Kept).map_err(Ended::Commit)
+        };
+        let rebuilt = match done {
+            Ok(Maintained::Kept) => Ok(journal),
+            Ok(Maintained::Rebuild) => rebuild(ctx, ledger).await,
+            Err(ended) => outlive(ctx, journal, ledger, disk, ended).await,
+        };
+        match rebuilt {
+            Ok(rebuilt) => journal = rebuilt,
+            Err(ended) => return ended,
         }
         let pause = Duration::from_millis(ctx.random().random_range(1..20));
         // A sleep only fails at shutdown, which the caller watches for.
@@ -1213,10 +1367,14 @@ struct Judged {
 
 impl Expected<'_> {
     /// Check each position the replay returned.
-    fn judge(&self, replay: Vec<(u64, Result<moonpool_journal::Entry, ReadError>)>) -> Judged {
+    fn judge(
+        &self,
+        replay: Vec<(u64, Result<moonpool_journal::Entry, ReadError>)>,
+    ) -> Result<Judged, CommitError> {
         let mut found: BTreeMap<u64, Value> = BTreeMap::new();
         let mut rewrite: Vec<(u64, Value)> = Vec::new();
         let mut clear = Vec::new();
+        let mut lost = None;
         for (position, read) in replay {
             match read {
                 Ok(entry) => {
@@ -1284,6 +1442,11 @@ impl Expected<'_> {
                         None => clear.push((position, id)),
                     }
                 }
+                Err(ReadError::DoubleFault { key }) => {
+                    assert_reachable!("a replay named a live write whose two copies are damaged");
+                    // The other positions are judged first.
+                    lost.get_or_insert(key);
+                }
                 Err(error) => {
                     assert_always!(false, "a replay reports damage, nothing else", {
                         "position" => position, "error" => error
@@ -1291,11 +1454,14 @@ impl Expected<'_> {
                 }
             }
         }
-        Judged {
+        if let Some(key) = lost {
+            return Err(CommitError::DoubleFault { key });
+        }
+        Ok(Judged {
             found,
             rewrite,
             clear,
-        }
+        })
     }
 }
 
@@ -1362,7 +1528,7 @@ async fn reconcile(
         mut found,
         rewrite,
         clear,
-    } = expected.judge(replay);
+    } = expected.judge(replay)?;
     let cleared = to_clear(writer, &clear, &mut found);
     for (position, value) in &acked {
         let kept = found.contains_key(position)
@@ -1594,20 +1760,20 @@ enum Maintained {
 }
 
 /// On the keyed disk, now and then: damage one or both copies of a write
-/// while the store runs, with no crash after it, so that a merge or a scrub
-/// meets it and not an open. The write is one that was live at an earlier
+/// while the store runs, with no crash after it, so that a merge, a scrub, a
+/// replay or a commit meets it and not an open. The write is one that was live at an earlier
 /// call: now it is live, or dead, or gone with its pair. The ledger learns
 /// at once which records the disk shows damaged.
 async fn strike_running(
     ctx: &SimContext,
     journal: &mut Store,
     ledger: &Ledger,
-) -> Result<(), Ended> {
+) -> Result<(), CommitError> {
     let noted = ledger.with(|state| state.noted.take());
     let positions = journal.positions();
     if !positions.is_empty() {
         let (position, _) = &positions[ctx.random().random_range(0..positions.len())];
-        let at = layout_of(journal, *position).await;
+        let at = layout_of(ctx, journal, Disk::Keyed, *position).await?;
         ledger.with(|state| {
             state.noted = at.map(|at| Noted {
                 position: *position,
@@ -1618,7 +1784,16 @@ async fn strike_running(
     let Some(noted) = noted.filter(|_| ctx.random().random_bool(0.3)) else {
         return Ok(());
     };
-    let live = layout_of(journal, noted.position).await == Some(noted.at.clone());
+    newest_copies(ctx, SHARD);
+    // Not from a layout: the journal would remember where the write is, and
+    // not look at what the strike did.
+    let record = Keys::shared(ctx).record_id(noted.position);
+    let now = copies(ctx).get(&record).and_then(Put::of);
+    let live = journal.state(noted.position) != State::Empty
+        && now.is_some_and(|put| {
+            let entry = &noted.at.entry;
+            put.entry.path == entry.path && put.entry.bytes.start == entry.bytes.start
+        });
     let which = ctx.random().random_range(0..4);
     let mut landed = true;
     for (region, struck) in [
@@ -1642,7 +1817,10 @@ async fn strike_running(
     let damage = ctx
         .storage()
         .record_damage()
-        .map_err(|error| Ended::Open(OpenError::Io(error)))?;
+        .map_err(|error| CommitError::Io {
+            error,
+            durable: Durable::No,
+        })?;
     ledger.with(|state| state.allowed.add_records(&damage, Keys::shared(ctx)));
     if !landed {
         return Ok(());
@@ -1657,6 +1835,20 @@ async fn strike_running(
         }
     }
     Ok(())
+}
+
+/// One commit of a random batch, on the keyed disk sometimes just after a
+/// [strike](strike_running): the commit, or a later call, meets the damage.
+async fn strike_and_step(
+    ctx: &SimContext,
+    journal: &mut Store,
+    ledger: &Ledger,
+    (writer, disk): (Writer, Disk),
+) -> Result<(), CommitError> {
+    if disk == Disk::Keyed && ctx.random().random_range(0..6) == 0 {
+        strike_running(ctx, journal, ledger).await?;
+    }
+    step(ctx, journal, ledger, (writer, disk)).await
 }
 
 /// Merge the oldest pairs or scrub a stretch of the journal, with a random
@@ -1675,7 +1867,9 @@ async fn maintain(
 ) -> Result<Maintained, Ended> {
     let budget = Edges::shared(ctx).budget(ctx);
     if disk == Disk::Keyed {
-        strike_running(ctx, journal, ledger).await?;
+        strike_running(ctx, journal, ledger)
+            .await
+            .map_err(Ended::Commit)?;
     }
     let mut full = false;
     let mut damaged = if ctx.random().random_bool(0.5) {
@@ -1708,7 +1902,9 @@ async fn maintain(
     };
     check_files(ctx, journal).await?;
     let (written, live) = journal.sizes();
-    let regions = live_regions(journal).await;
+    let regions = live_regions(ctx, journal, ledger, disk)
+        .await
+        .map_err(Ended::Commit)?;
     assert_always!(
         live == regions && live <= written,
         "the live bytes of a journal are those of its live writes, inside its batches",
@@ -1765,8 +1961,11 @@ async fn merge(
     let size = Before::a_commit(ctx);
     let lost_dead = ledger.with(|state| state.lost_dead.clone());
     let lost_dead = match lost_dead {
-        Some(dead) if live_after(journal, &dead).await => Some(dead.path),
-        _ => None,
+        Some(dead) => {
+            let after = live_after(ctx, journal, disk, &dead).await;
+            after.map_err(Ended::Commit)?.then_some(dead.path)
+        }
+        None => None,
     };
     let merge = match journal.merge(budget).await {
         Ok(merge) => {
@@ -1799,21 +1998,11 @@ async fn merge(
             assert_reachable!("a merge found the disk full");
             return Ok(None);
         }
-        Err(CommitError::DoubleFault { key: position }) => {
+        Err(error @ CommitError::DoubleFault { .. }) => {
             // The merge finds every live write that the journal counts, or
             // names the one whose two copies are gone.
-            let held = ledger.with(|state| state.acked.get(&position).map(|(_, p)| p.len()));
-            let excused = match held {
-                Some(len) => disk.may_lose(ctx, journal, (position, u64_of(len))).await,
-                None => false,
-            };
-            assert_always!(
-                excused,
-                "a merge refuses only a live write whose two copies are damaged (on an honest disk, never)",
-                { "position" => position }
-            );
             assert_reachable!("a merge refused a live write whose two copies are damaged");
-            return Err(Ended::Lost);
+            return Err(Ended::Commit(error));
         }
         Err(error) => return Err(Ended::Commit(error)),
     };
@@ -1884,16 +2073,21 @@ async fn merge_while_due(
 
 /// Whether a live write lies after `entry` in its data file, so a merge goes
 /// past `entry` before it deletes the file.
-async fn live_after(journal: &mut Store, entry: &Region) -> bool {
+async fn live_after(
+    ctx: &SimContext,
+    journal: &mut Store,
+    disk: Disk,
+    entry: &Region,
+) -> Result<bool, CommitError> {
     for (position, _) in journal.positions() {
-        let at = layout_of(journal, position).await;
+        let at = layout_of(ctx, journal, disk, position).await?;
         if at.is_some_and(|at| {
             at.entry.path == entry.path && at.entry.bytes.start > entry.bytes.start
         }) {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// Whether the data file at `path` is one of `pairs`.
@@ -1967,7 +2161,7 @@ async fn check_live(
         })
     })?;
     check_known_damage(journal);
-    let mut damaged = Vec::new();
+    let (mut damaged, mut lost) = (Vec::new(), None);
     for (position, read) in replay {
         let value = acked.get(&position);
         match read {
@@ -1988,10 +2182,24 @@ async fn check_live(
                 );
                 damaged.push((position, id));
             }
+            Err(ReadError::DoubleFault { key }) => {
+                assert_reachable!("a replay named a live write whose two copies are damaged");
+                // The other positions are judged first.
+                lost.get_or_insert(key);
+            }
             Err(error) => assert_always!(false, "a replay reports damage, nothing else", {
                 "position" => position, "error" => error
             }),
         }
+    }
+    let known = journal.damaged();
+    assert_always!(
+        damaged.iter().all(|found| known.contains(found)),
+        "a journal remembers the damage that a read reports",
+        { "found" => damaged.len(), "known" => known.len() }
+    );
+    if let Some(key) = lost {
+        return Err(Ended::Commit(CommitError::DoubleFault { key }));
     }
     Ok(damaged)
 }
@@ -2093,6 +2301,83 @@ async fn commit_or_lose_power(
     commit.await
 }
 
+/// Where the puts of the acknowledged batch `pending` are, for a strike.
+fn target_of(ctx: &SimContext, pending: &Pending) -> Target {
+    // Where the batch's puts live, as the journal declared them: no
+    // knowledge of the format here.
+    let held = copies(ctx);
+    let keys = Keys::shared(ctx);
+    let puts: Vec<Put> = pending
+        .puts
+        .iter()
+        .filter_map(|(position, _)| held.get(&keys.record_id(*position)).and_then(Put::of))
+        .collect();
+    // The batch's hint records, one after another in one file. A phantom
+    // write on the faulty disk can keep this batch's hints off the disk;
+    // its positions then show their older copies, and the strikes that
+    // need that order skip the batch.
+    let consecutive = puts.len() == pending.puts.len()
+        && puts.iter().enumerate().all(|(index, put)| {
+            put.record.path == puts[0].record.path
+                && put.record.bytes.start
+                    == puts[0].record.bytes.start + u64_of(index * RECORD_SIZE)
+        });
+    Target {
+        puts,
+        // Two puts at one position share one layout, so the hint records no
+        // longer follow the puts one for one: the strikes that need that
+        // order skip such a batch.
+        puts_only: consecutive
+            && pending.clears.is_empty()
+            && pending
+                .puts
+                .iter()
+                .enumerate()
+                .all(|(i, (p, _))| pending.puts[i + 1..].iter().all(|(q, _)| q != p)),
+    }
+}
+
+/// What the batch `pending` does to the runs of positions that the journal
+/// holds. A run is positions that follow each other, with their entries in one
+/// data file: where the index can keep one entry for all of them.
+fn note_shape(ctx: &SimContext, journal: &Store, pending: &Pending) {
+    if Keys::shared(ctx) != Keys::Numbers {
+        return;
+    }
+    let held = copies(ctx);
+    let keys = Keys::shared(ctx);
+    let file = |position: u64| {
+        let copy = held.get(&keys.record_id(position))?;
+        copy.locations.last().map(|(path, _)| path.clone())
+    };
+    let live: BTreeSet<u64> = journal.positions().into_iter().map(|(p, _)| p).collect();
+    let run = |from: u64, to: u64| {
+        live.range(from..=to).count() == 3 && (from..to).all(|at| file(at) == file(at + 1))
+    };
+    let inside = |at: u64| at > 0 && at < u64::MAX && run(at - 1, at + 1);
+    let holds = |at: Option<u64>| at.is_some_and(|at| live.contains(&at));
+    for (position, _) in &pending.puts {
+        if inside(*position) {
+            assert_reachable!("a write took a position in the middle of a run");
+        }
+        let (before, after) = (position.checked_sub(1), position.checked_add(1));
+        if !live.contains(position) && holds(before) && holds(after) {
+            assert_reachable!("a late write filled a hole between two positions");
+        }
+    }
+    for clear in &pending.clears {
+        if clear.start() == clear.end() && inside(*clear.start()) {
+            assert_reachable!("a clear took a position in the middle of a run");
+        }
+    }
+    if let Some(floor) = pending.floor
+        && floor < u64::MAX
+        && inside(floor)
+    {
+        assert_reachable!("a floor cut a run in two");
+    }
+}
+
 /// One commit of a random batch.
 async fn step(
     ctx: &SimContext,
@@ -2113,6 +2398,7 @@ async fn step(
         },
     };
     let batch = pending.batch();
+    note_shape(ctx, journal, &pending);
     ledger.start(pending.clone(), journal.last_batch());
     let active = journal.pairs().last().copied();
     // A wide batch: random faults spare the hint files it may write while
@@ -2131,8 +2417,33 @@ async fn step(
         let _ = ctx.storage().focus_faults(focus);
     }
     let before = Before::a_commit(ctx);
+    // Only this disk loses a record while the store runs and is judged by it.
+    let files = match disk {
+        Disk::Keyed => file_sizes(ctx).await,
+        Disk::Faulty | Disk::Honest => None,
+    };
     match commit_or_lose_power(ctx, journal, &batch).await {
         Ok(()) => {}
+        Err(error @ CommitError::DoubleFault { key: lost }) => {
+            let healed = pending.puts.iter().any(|(position, _)| *position == lost)
+                || pending.clears.iter().any(|range| range.contains(&lost))
+                || pending.floor.is_some_and(|floor| lost < floor);
+            assert_always!(
+                !healed,
+                "a commit writes a lost entry again, and refuses for others only",
+                { "position" => lost }
+            );
+            assert_reachable!("a commit refused a live write beside its own that is lost");
+            if let (Some(before), Some(after)) = (files, file_sizes(ctx).await) {
+                assert_always!(
+                    before == after,
+                    "a commit that names a lost write leaves each file as it was",
+                    { "before" => format!("{before:?}"), "after" => format!("{after:?}") }
+                );
+            }
+            let _ = ctx.storage().clear_fault_focus();
+            return ledger.finish(pending, Err(error));
+        }
         Err(error @ CommitError::NoSpace { .. }) => {
             let payloads = pending.puts.iter().map(|(_, (_, p))| p.len());
             check_no_space(ctx, before, payloads);
@@ -2158,38 +2469,7 @@ async fn step(
     if journal.pairs().last().copied() != active {
         assert_reachable!("a commit rolled onto a new file pair");
     }
-    // Where the batch's puts live, as the journal declared them: no
-    // knowledge of the format here.
-    let held = copies(ctx);
-    let keys = Keys::shared(ctx);
-    let puts: Vec<Put> = pending
-        .puts
-        .iter()
-        .filter_map(|(position, _)| held.get(&keys.record_id(*position)).and_then(Put::of))
-        .collect();
-    // The batch's hint records, one after another in one file. A phantom
-    // write on the faulty disk can keep this batch's hints off the disk;
-    // its positions then show their older copies, and the strikes that
-    // need that order skip the batch.
-    let consecutive = puts.len() == pending.puts.len()
-        && puts.iter().enumerate().all(|(index, put)| {
-            put.record.path == puts[0].record.path
-                && put.record.bytes.start
-                    == puts[0].record.bytes.start + u64_of(index * RECORD_SIZE)
-        });
-    let target = Target {
-        puts,
-        // Two puts at one position share one layout, so the hint records no
-        // longer follow the puts one for one: the strikes that need that
-        // order skip such a batch.
-        puts_only: consecutive
-            && pending.clears.is_empty()
-            && pending
-                .puts
-                .iter()
-                .enumerate()
-                .all(|(i, (p, _))| pending.puts[i + 1..].iter().all(|(q, _)| q != p)),
-    };
+    let target = target_of(ctx, &pending);
     // While this batch is the last one, random faults spare its hint
     // records past the first block: a strike on that block then leaves
     // records that witness the batch for sure, and the oracle can hold the
@@ -2207,9 +2487,9 @@ async fn step(
     }
     let _ = ctx.storage().focus_faults(focus);
     let puts: Vec<u64> = pending.puts.iter().map(|(position, _)| *position).collect();
-    check_keys(ctx, journal, disk, &puts).await;
     // Acknowledged: the batch is durable.
     ledger.finish(pending, Ok(()))?;
+    check_keys(ctx, journal, disk, &puts).await?;
     Targets::shared(ctx.state()).set(Some(target));
     Ok(())
 }

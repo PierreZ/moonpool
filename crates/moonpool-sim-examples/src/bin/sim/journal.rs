@@ -142,7 +142,7 @@ const FULL_DISK_MUST_REACH: [&str; 4] = [
 /// kept the copy past a lost record, each rewrite of hint records that
 /// declares them (the open's and the scrub's), and damage on both copies of
 /// a write that no open meets first.
-const KEYED_MUST_REACH: [&str; 11] = [
+const KEYED_MUST_REACH: [&str; 13] = [
     "a key strike rotted a long key in its key area",
     "a key strike rotted one location of a record",
     "an open on the keyed disk kept the copy past a lost record",
@@ -154,6 +154,17 @@ const KEYED_MUST_REACH: [&str; 11] = [
     "both copies of a dead write rotted while the store ran",
     "a merge refused a live write whose two copies are damaged",
     "a merge passed a dead write whose two copies are damaged",
+    "a replay named a live write whose two copies are damaged",
+    "a commit refused a live write beside its own that is lost",
+];
+
+/// What the runs of a random writer must reach: each way to cut a run of
+/// positions that the index keeps as one.
+const RUNS_MUST_REACH: [&str; 4] = [
+    "a write took a position in the middle of a run",
+    "a late write filled a hole between two positions",
+    "a clear took a position in the middle of a run",
+    "a floor cut a run in two",
 ];
 
 /// What every run must reach on the seeds that draw byte keys
@@ -174,7 +185,9 @@ fn run(name: &'static str, disk: Disk, writer: Writer, seeds: usize) -> Run {
         .must_reach(BYTE_KEYS_MUST_REACH)
         .canary(8);
     match writer {
-        Writer::Random => run.must_reach(journal_edges::MUST_REACH),
+        Writer::Random => run
+            .must_reach(journal_edges::MUST_REACH)
+            .must_reach(RUNS_MUST_REACH),
         Writer::Chain => run,
     }
 }
