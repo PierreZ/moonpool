@@ -325,6 +325,7 @@
 
 mod batch;
 mod error;
+mod extents;
 mod format;
 mod io;
 mod journal;

@@ -46,6 +46,16 @@ pub trait Key: sealed::Sealed + Clone + Ord + Debug + Send + Sync + 'static {
     /// simulation's few thousand keys, that is negligible.
     fn record_id(&self) -> u64;
 
+    /// The key that comes `count` keys after this one, with no key between
+    /// that is not counted. `None` past the last key, and for a type whose
+    /// keys do not follow each other: between two byte keys there is always
+    /// room for one more.
+    fn after(&self, count: u64) -> Option<Self>;
+
+    /// How many keys after `first` this one comes: the inverse of
+    /// [`after`](Self::after). `None` when it comes before `first`.
+    fn since(&self, first: &Self) -> Option<u64>;
+
     /// The key's bytes on disk.
     fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.byte_len());
@@ -74,6 +84,14 @@ impl Key for u64 {
     fn record_id(&self) -> u64 {
         *self
     }
+
+    fn after(&self, count: u64) -> Option<Self> {
+        self.checked_add(count)
+    }
+
+    fn since(&self, first: &Self) -> Option<u64> {
+        self.checked_sub(*first)
+    }
 }
 
 impl Key for Vec<u8> {
@@ -98,6 +116,14 @@ impl Key for Vec<u8> {
         self.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
             (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
         })
+    }
+
+    fn after(&self, _: u64) -> Option<Self> {
+        None
+    }
+
+    fn since(&self, _: &Self) -> Option<u64> {
+        None
     }
 }
 
