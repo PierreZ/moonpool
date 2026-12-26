@@ -901,6 +901,7 @@ impl StorageState {
         let mut after = now.clone();
         after.damage.extend(fault.damage.iter().cloned());
         after.lost.extend(fault.lost.iter().cloned());
+        after.given_up.extend(fault.given_up.iter().cloned());
         after.unreadable.extend(fault.unreadable.iter().cloned());
         for (directory, shards) in &fault.lost_keyed {
             after
@@ -5168,6 +5169,328 @@ mod tests {
                 sim.refresh_shard_copies(None);
                 assert_eq!(book.lost("s"), BTreeSet::new(), "renamed: {renamed}");
                 assert_eq!(book.tick(Duration::from_millis(1)), Vec::new());
+            }
+        }
+    }
+
+    /// A crash brings back the older file of a store that no shard claims yet.
+    /// Its record names no shard, so it may be of any copy: the crash pays for
+    /// a copy, and the engine refuses the one too many. When the code gave the
+    /// store up before, the file costs nothing.
+    #[test]
+    fn an_older_file_with_a_record_of_no_shard_costs_a_copy() {
+        for way in ["rename", "delete", "give up", "give up renamed"] {
+            let (mut sim, book) = world();
+            sim.set_storage_config(StorageConfiguration {
+                unsynced_dir_entry_loss_probability: 1.0,
+                ..StorageConfiguration::fast_local()
+            });
+            declare_no_repairs(&book);
+            for machine in [A, B, C] {
+                write_record(&mut sim, machine, "d/f", Some(1), true);
+            }
+            for machine in [A, B, C] {
+                let provider = sim.storage_provider(ip(machine));
+                owned(&mut sim, machine, async move {
+                    provider.create_dir_all("n").await.expect("directory");
+                    provider.sync_dir(".").await.expect("sync the root");
+                    for path in ["n/meta", "n/new"] {
+                        let file = provider.open(path, OpenOptions::create_write());
+                        let file = file.await.expect("open");
+                        moonpool_buggify::record!("", 7, [(path, 0..512), (path, 512..1024)]);
+                        file.write_at(0, &[8; 1024]).await.expect("write");
+                        file.sync_all().await.expect("sync");
+                        provider.sync_dir("n").await.expect("sync dir");
+                    }
+                    if way == "give up renamed" {
+                        // A journal writes its first file under another name.
+                        provider.rename("n/new", "n/meta").await.expect("rename");
+                        provider.sync_dir("n").await.expect("sync dir");
+                    }
+                    if way.starts_with("give up") {
+                        moonpool_buggify::record::give_up("n");
+                    }
+                    if way == "rename" {
+                        provider.rename("n/new", "n/meta").await.expect("rename");
+                    } else {
+                        provider.delete("n/meta").await.expect("delete");
+                    }
+                });
+                sim.simulate_crash_for_process(ip(machine), true);
+                sim.refresh_shard_copies(None);
+                assert_eq!(book.tick(Duration::from_millis(1)), Vec::new(), "{way}");
+            }
+            let lost = BTreeSet::from_iter((!way.starts_with("give up")).then_some(ip(A)));
+            assert_eq!(book.lost("s"), lost, "{way}");
+        }
+    }
+
+    /// A disk whose crash loses every entry that is not synced, with the store
+    /// `d` of the shard `s` and the store `e` of the shard `t` on each machine.
+    fn two_stores(repairs: bool) -> (SimWorld, ShardBook) {
+        let (mut sim, book) = world();
+        sim.set_storage_config(StorageConfiguration {
+            unsynced_dir_entry_loss_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        });
+        for name in ["s", "t"] {
+            let declaration = Declaration {
+                name: name.to_string(),
+                keep: Some(Keep::Majority),
+                sets: Some(vec![replicas([A, B, C])]),
+                epoch: None,
+                site: "two stores",
+                repairs: Some(repairs),
+            };
+            book.declare(Some(ip(A)), Duration::ZERO, declaration);
+        }
+        for machine in [A, B, C] {
+            let provider = sim.storage_provider(ip(machine));
+            owned(&mut sim, machine, async move {
+                for directory in ["d", "e", "m", "n"] {
+                    provider.create_dir_all(directory).await.expect("directory");
+                }
+                provider.sync_dir(".").await.expect("sync the root");
+                put_synced(&provider, "d/f", Some(("s", 1))).await;
+                put_synced(&provider, "e/f", Some(("t", 1))).await;
+            });
+        }
+        (sim, book)
+    }
+
+    /// Write 512 bytes at the new file `path`, with the record `of` a shard
+    /// and an id, and sync them and the name.
+    async fn put_synced<P: StorageProvider>(
+        provider: &P,
+        path: &'static str,
+        of: Option<(&'static str, u64)>,
+    ) {
+        let file = provider.open(path, OpenOptions::create_write());
+        let file = file.await.expect("open");
+        if let Some((shard, id)) = of {
+            moonpool_buggify::record!(shard, id, [(path, 0..512)]);
+        }
+        file.write_at(0, &[8; 512]).await.expect("write");
+        file.sync_all().await.expect("sync");
+        let directory = super::directory_of(path);
+        provider.sync_dir(directory).await.expect("sync dir");
+    }
+
+    /// The shards that count their copy on `A` lost.
+    fn shards_lost_on_a(sim: &SimWorld, book: &ShardBook) -> Vec<&'static str> {
+        sim.refresh_shard_copies(None);
+        let is_lost = |shard: &&str| book.lost(shard).contains(&ip(A));
+        ["s", "t"].into_iter().filter(is_lost).collect()
+    }
+
+    /// A journal claims its `meta` file for its shard, and its data files hold
+    /// records that name no shard. A crash that takes the delete of a data file
+    /// back costs that shard, and no other one of the machine, also when both
+    /// files come back in one unit.
+    #[test]
+    fn an_older_file_of_a_claimed_store_costs_no_other_shard() {
+        for repairs in [false, true] {
+            for in_one_unit in [false, true] {
+                let case = format!("repairs: {repairs}, one unit: {in_one_unit}");
+                let (mut sim, book) = two_stores(repairs);
+                let provider = sim.storage_provider(ip(A));
+                owned(&mut sim, A, async move {
+                    put_synced(&provider, "n/data", Some(("", 7))).await;
+                    put_synced(&provider, "n/meta", None).await;
+                    moonpool_buggify::record::claim("s", "n/meta");
+                    if in_one_unit {
+                        let renamed = provider.rename("n/meta", "n/data");
+                        renamed.await.expect("rename");
+                    } else {
+                        provider.delete("n/data").await.expect("delete");
+                    }
+                });
+                // `t` can lose no other copy.
+                sim.corrupt_process_file_bytes(ip(B), "e/f", 0..512)
+                    .expect("the file is there");
+                sim.refresh_shard_copies(None);
+                assert_eq!(book.lost("t").len(), usize::from(!repairs), "{case}");
+                let name = (ip(A), "n/data".to_string());
+                let older = sim.inner.read().storage.state.durable_paths[&name];
+                sim.simulate_crash_for_process(ip(A), true);
+                let now = sim
+                    .inner
+                    .read()
+                    .storage
+                    .state
+                    .path_to_file
+                    .get(&name)
+                    .copied();
+                assert_eq!(now, Some(older), "the crash is refused, {case}");
+                assert!(!shards_lost_on_a(&sim, &book).contains(&"t"), "{case}");
+                assert_eq!(book.tick(Duration::from_millis(1)), Vec::new(), "{case}");
+            }
+        }
+    }
+
+    /// What a store left when the code gave it up costs nothing when a crash
+    /// brings it back, under any name the record had, for a shard that repairs
+    /// too. The price before the crash says the same.
+    #[test]
+    fn a_file_given_up_that_comes_back_costs_nothing() {
+        for repairs in [false, true] {
+            for renamed in [false, true] {
+                for overwritten in [false, true] {
+                    let case = format!("{repairs}, renamed {renamed}, overwritten {overwritten}");
+                    let (mut sim, book) = two_stores(repairs);
+                    let provider = sim.storage_provider(ip(A));
+                    owned(&mut sim, A, async move {
+                        let first = if renamed { "n/new" } else { "n/meta" };
+                        put_synced(&provider, first, Some(("", 7))).await;
+                        if renamed {
+                            provider.rename(first, "n/meta").await.expect("rename");
+                            provider.sync_dir("n").await.expect("sync dir");
+                        }
+                        if overwritten {
+                            let file = provider.open("n/meta", OpenOptions::read_write());
+                            let file = file.await.expect("open");
+                            file.write_at(0, &[0; 512]).await.expect("write");
+                            moonpool_buggify::record::give_up("n");
+                        } else {
+                            moonpool_buggify::record::give_up("n");
+                            provider.delete("n/meta").await.expect("delete");
+                        }
+                    });
+                    let dirty = sim.inner.read().storage.state.copy_marks(ip(A)).dirty;
+                    assert!(dirty.is_empty(), "{case}: {dirty:?}");
+                    if !overwritten {
+                        let inner = sim.inner.read();
+                        let unit = [(ip(A), "n/meta".to_string())];
+                        let loss = inner.storage.loss_of(ip(A), &unit, true);
+                        let (price, _) = inner.storage.state.price(ip(A), &loss);
+                        assert!(!price.machine && !price.unowned, "{case}");
+                    }
+                    sim.simulate_crash_for_process(ip(A), true);
+                    assert!(shards_lost_on_a(&sim, &book).is_empty(), "{case}");
+                }
+            }
+        }
+    }
+
+    /// The price of a returned record that names no shard, at its edges: a claim
+    /// that the same unit takes says nothing about it, a file given up hides no
+    /// file in use at its name, and a record that the code abandoned costs
+    /// nothing.
+    #[test]
+    fn the_price_of_an_older_file_follows_what_is_left() {
+        for (way, both) in [("claim goes", true), ("in use", true), ("abandoned", false)] {
+            // Bytes with no record cost only a shard that repairs.
+            let (mut sim, book) = two_stores(way == "in use");
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                match way {
+                    "claim goes" => {
+                        put_synced(&provider, "n/a", Some(("", 7))).await;
+                        provider.rename("n/a", "n/b").await.expect("rename");
+                        moonpool_buggify::record::claim("s", "n/b");
+                    }
+                    "in use" => {
+                        put_synced(&provider, "n/a", Some(("", 7))).await;
+                        moonpool_buggify::record::give_up("n");
+                        provider.delete("n/a").await.expect("delete");
+                        let file = provider.open("n/a", OpenOptions::create_write());
+                        let file = file.await.expect("open");
+                        file.write_at(0, &[9; 512]).await.expect("write");
+                        file.sync_all().await.expect("sync");
+                    }
+                    _ => {
+                        moonpool_buggify::record!("", 7, [("n/a", 0..512), ("n/z", 0..512)]);
+                        put_synced(&provider, "n/a", None).await;
+                    }
+                }
+            });
+            if way == "abandoned" {
+                sim.simulate_crash_for_process(ip(A), true);
+                let provider = sim.storage_provider(ip(A));
+                owned(&mut sim, A, async move {
+                    provider.delete("n/a").await.expect("delete");
+                });
+            }
+            let unit = ["n/a", "n/b"].map(|path| (ip(A), path.to_string()));
+            let unit = &unit[..if way == "claim goes" { 2 } else { 1 }];
+            let inner = sim.inner.read();
+            let fault = inner.storage.loss_of(ip(A), unit, true);
+            let state = &inner.storage.state;
+            let (price, _) = state.price(ip(A), &fault);
+            let (whole, _) = state.costs_on(ip(A), &price, &state.machine_shards(ip(A)));
+            assert_eq!(whole.len(), if both { 2 } else { 0 }, "{way}: {whole:?}");
+            drop(inner);
+            sim.simulate_crash_for_process(ip(A), true);
+            let lost = shards_lost_on_a(&sim, &book);
+            // The disk does not remember the new file with no record that the
+            // older one replaced: only the price before counts it.
+            let is_left = both && way != "in use";
+            assert_eq!(lost.len(), if is_left { 2 } else { 0 }, "{way}: {lost:?}");
+        }
+    }
+
+    /// A record of a store given up that the disk holds no byte of any more
+    /// costs nothing, as one with bytes.
+    #[test]
+    fn a_hole_in_a_store_given_up_costs_nothing() {
+        for give_up in [false, true] {
+            let (mut sim, book) = two_stores(false);
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                put_synced(&provider, "n/a", Some(("", 7))).await;
+                let file = provider.open("n/a", OpenOptions::read_write());
+                let file = file.await.expect("open");
+                moonpool_buggify::record!("", 8, [("n/a", 512..1024)]);
+                file.write_at(512, &[8; 512]).await.expect("write");
+            });
+            sim.simulate_crash_for_process(ip(A), true);
+            owned(&mut sim, A, async move {
+                let kept = moonpool_buggify::record::Location::kept("n/a", 512..1024);
+                moonpool_buggify::record!("", 8, [kept]);
+                if give_up {
+                    moonpool_buggify::record::give_up("n");
+                }
+            });
+            let lost = shards_lost_on_a(&sim, &book);
+            assert_eq!(lost.is_empty(), give_up, "{lost:?}");
+        }
+    }
+
+    /// A record of a store in use pays, also when a file that the code gave up
+    /// has now the name that the record was declared at, and when a part of
+    /// the record is in a file given up.
+    #[test]
+    fn a_record_in_use_pays_beside_a_file_given_up() {
+        for way in ["old name", "two files"] {
+            for give_up in [false, true] {
+                let (mut sim, book) = two_stores(false);
+                let provider = sim.storage_provider(ip(A));
+                owned(&mut sim, A, async move {
+                    if way == "old name" {
+                        put_synced(&provider, "n/x", Some(("", 7))).await;
+                    } else {
+                        moonpool_buggify::record!("", 7, [("n/x", 0..512), ("n/y", 0..512)]);
+                        put_synced(&provider, "n/x", None).await;
+                        put_synced(&provider, "n/y", None).await;
+                    }
+                    provider.rename("n/x", "m/x").await.expect("rename");
+                    if way == "old name" {
+                        put_synced(&provider, "n/x", None).await;
+                    }
+                    provider.sync_dir("n").await.expect("sync dir");
+                    provider.sync_dir("m").await.expect("sync dir");
+                    if give_up {
+                        moonpool_buggify::record::give_up("n");
+                    }
+                });
+                for path in ["m/x", "n/y"] {
+                    if way == "two files" || path == "m/x" {
+                        sim.corrupt_process_file_bytes(ip(A), path, 0..512)
+                            .expect("the file is there");
+                    }
+                }
+                let lost = shards_lost_on_a(&sim, &book);
+                assert_eq!(lost, ["s", "t"], "{way}, give up: {give_up}");
             }
         }
     }

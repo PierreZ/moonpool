@@ -835,6 +835,15 @@ impl RecordBook {
         )
     }
 
+    /// Whether a file that a crash brings back holds a record that names no
+    /// shard, without the abandoned ones.
+    pub(crate) fn holds_unnamed_durably(&self, image: &FileImage) -> bool {
+        (image.keys().runs())
+            .chain(image.durable_keys().runs())
+            .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
+            .any(|declaration| declaration.shard.is_empty() && !declaration.abandoned)
+    }
+
     /// The version of the declarations that the disk of `ip` can show: those
     /// of `ip` and those with no owner, or all of them (see
     /// `Declarations::shared`).
@@ -2057,7 +2066,7 @@ impl RecordBook {
                     .into_iter()
                     .chain(claimed_in(declaration, fault))
                     .collect();
-                view.unowned |= lost.is_empty() && !fault.gave_up(declaration);
+                view.unowned |= lost.is_empty() && !fault.gave_up(number);
                 view.whole.extend(lost.iter().cloned());
                 view.ruined.extend(lost);
             }
@@ -2103,7 +2112,7 @@ impl RecordBook {
                 continue;
             }
             let owners = owners(declaration, fault);
-            view.unowned |= spent && owners.is_empty() && !fault.gave_up(declaration);
+            view.unowned |= spent && owners.is_empty() && !fault.gave_up(number);
             for owner in owners {
                 if spent {
                     view.unreadable.insert(Arc::clone(&owner));
@@ -2433,6 +2442,42 @@ impl super::state::StorageState {
         read(&files, index)
     }
 
+    /// The files on the disk of `ip` that a store left when the code gave it
+    /// up, and the declarations with bytes in no other file. A declaration
+    /// says the names that its files had then, and a rename changes them, so
+    /// the keys say it: those of now, and those that a crash goes back to.
+    fn given_up_on(&self, ip: IpAddr) -> (BTreeSet<String>, BTreeSet<u64>) {
+        let numbers = |image: &FileImage| -> BTreeSet<u64> {
+            // A record that the disk lost whole is a hole there.
+            let of = |keys: &KeyMap| -> Vec<u64> {
+                let runs = keys.runs().chain(keys.open_holes());
+                runs.map(|(_, key)| split_key(key).0).collect()
+            };
+            let mut numbers = of(image.keys());
+            numbers.extend(of(image.durable_keys()));
+            numbers.into_iter().collect()
+        };
+        let named = || {
+            let files = self.path_to_file.range((ip, String::new())..);
+            files
+                .take_while(|((owner, _), _)| *owner == ip)
+                .filter_map(|((_, path), file_id)| Some((path, self.files.get(file_id)?)))
+        };
+        let (mut paths, mut records) = (BTreeSet::new(), BTreeSet::new());
+        for (path, file) in named().filter(|(_, file)| file.given_up) {
+            paths.insert(path.clone());
+            records.extend(numbers(&file.image));
+        }
+        if !records.is_empty() {
+            for (_, file) in named().filter(|(_, file)| !file.given_up) {
+                for number in numbers(&file.image) {
+                    records.remove(&number);
+                }
+            }
+        }
+        (paths, records)
+    }
+
     /// [`read_records`](Self::read_records), of the files in the directory
     /// `within` when it names one.
     fn read_files(
@@ -2449,13 +2494,7 @@ impl super::state::StorageState {
                 .insert(shard);
         }
         let cut = self.cut_files_of(ip, fault);
-        let given_up: BTreeSet<String> = self
-            .path_to_file
-            .range((ip, String::new())..)
-            .take_while(|((owner, _), _)| *owner == ip)
-            .filter(|(_, file_id)| self.files.get(file_id).is_some_and(|file| file.given_up))
-            .map(|((_, path), _)| path.clone())
-            .collect();
+        let (mut given_up, given_up_records) = self.given_up_on(ip);
         let ends = fault.ends_boot();
         let repairs = |shard: &String| self.repairs_of(shard);
         // A store that repairs pays for wrong bytes with no record anyway.
@@ -2470,6 +2509,8 @@ impl super::state::StorageState {
                 )
             };
         let left = self.left_directories(ip, &given_up, fault);
+        // Files that the fault brings back, with no name now.
+        given_up.extend(fault.given_up.iter().cloned());
         let plain = claimed.is_empty()
             && cut.is_empty()
             && linked.is_empty()
@@ -2482,6 +2523,7 @@ impl super::state::StorageState {
             on_disk = Hypothesis {
                 claimed,
                 given_up,
+                given_up_records,
                 left,
                 cut,
                 exposed,
@@ -2583,6 +2625,9 @@ pub(crate) struct Hypothesis {
     /// them that names no shard any more costs nobody: the code deletes the
     /// file that claimed the store before the rest.
     pub(crate) given_up: BTreeSet<String>,
+    /// The declarations with bytes in the files `given_up` and in no other
+    /// file of the disk.
+    pub(crate) given_up_records: BTreeSet<u64>,
     /// The directories with records or claims only in the files `given_up`
     /// ([`StorageState::left_directories`]): the code may start a new store
     /// there, and a file of that one costs what it costs beside no store.
@@ -2658,10 +2703,10 @@ impl Hypothesis {
         self.crash || self.exit
     }
 
-    /// Whether `declaration` is a record of a store that the code gave up.
-    fn gave_up(&self, declaration: &Declaration) -> bool {
-        let mut locations = declaration.locations.iter();
-        locations.any(|at| self.given_up.contains(&*at.path))
+    /// Whether the declaration `number` is a record of a store that the code
+    /// gave up.
+    fn gave_up(&self, number: u64) -> bool {
+        self.given_up_records.contains(&number)
     }
 
     /// The fault damages `bytes` of `path`.
