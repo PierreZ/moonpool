@@ -53,7 +53,7 @@ impl<K> Default for Extents<K> {
 
 impl<K: Key> Extents<K> {
     /// The last key of an extent.
-    fn last(first: &K, extent: &Extent) -> K {
+    pub(crate) fn last(first: &K, extent: &Extent) -> K {
         Self::nth(first, extent.count - 1)
     }
 

@@ -460,6 +460,11 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             found.sort_by_key(|(_, located)| located.offset);
             self.copy_live(number, &found, copies, pass).await?;
             if let Some(stopped) = pass.stopped {
+                if stopped > self.pairs[&number].stretches.start(at).hint_at {
+                    moonpool_assertions::reachable!(
+                        "journal: a merge stopped in the middle of a stretch"
+                    );
+                }
                 // The commit of the copies cuts this stretch: it is read.
                 let stretch = (number, self.pairs[&number].stretches.holding(stopped));
                 let of_it = writes.iter().filter_map(|named| {

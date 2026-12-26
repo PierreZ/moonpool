@@ -386,9 +386,14 @@ What the numbers say:
 - **A floor over whole extents reads nothing more than the exact index.** The
   two reads of 16 KiB in every row read back the two copies of the metainfo. With 64
   and 128 KiB, the stretches of the first journal do not end where its batches
-  end, so most of its floors cut an extent.
-- **The open costs about the same** with every index: it reads every hint
-  record in each case.
+  end, so most of its floors cut an extent. In the second journal each floor
+  moves by one key, so with every size most floors cut an extent too: the
+  first cut of a stretch reads its hint records, and the next ones find them
+  in memory. That one read, spread over the floors of a stretch, is the 4 KiB
+  above the 16.
+- **The open takes 10 to 14 % longer** with stretches in the first journal
+  (one run). It reads every hint record with every index, so a larger stretch
+  does not make it shorter.
 
 The times of the commits move by a factor of two between runs on this disk, so
 compare their read calls and bytes. The default stays 32 KiB: 64 KiB saves 0.2

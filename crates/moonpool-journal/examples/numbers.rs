@@ -1086,7 +1086,7 @@ async fn stretch_rows(
     let held = live_heap().saturating_sub(heap_before);
 
     // Old keys in a scattered order. The first half is for the floor, and the
-    // last tenth can be in the stretch that is not closed yet.
+    // last tenth stays out: its writes are the newest, not old.
     let old = |call: u64| records / 2 + call.wrapping_mul(0x9E37_79B1) % (records * 2 / 5);
     let (mut read, mut cut, mut floor) = (Cost::new()?, Cost::new()?, Cost::new()?);
     for call in 0..plan.calls {

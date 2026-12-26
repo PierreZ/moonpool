@@ -15,11 +15,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use moonpool_assertions::reachable;
 use moonpool_core::LocalStorageFile;
 
 use crate::format::{
-    BLOCK_U64, ENTRY_HEADER_U64, EntryHeader, Hint, Ident, RECORD_U64, RECORDS_PER_BLOCK, Slot,
-    align_up, crc, u64_of, usize_of,
+    BLOCK, BLOCK_U64, ENTRY_HEADER_U64, EntryHeader, Hint, Ident, RECORD_U64, RECORDS_PER_BLOCK,
+    Slot, align_up, crc, u64_of, usize_of,
 };
 use crate::io::read_bytes;
 use crate::recover::{EntryRead, Files, Found, Hints, Place, read_entry, resolve_slot, slot_in};
@@ -213,7 +214,9 @@ pub(crate) async fn expand<F: LocalStorageFile>(
 ) -> std::io::Result<Expanded> {
     let ranges = hint_ranges(piece.stretches());
     let bytes: u64 = ranges.iter().map(|range| range.end - range.start).sum();
-    let mut reads = vec![read_windows(files, &ranges, tag).await?];
+    let mut first = read_bytes_of(files, &ranges).await?;
+    wrong_once(&mut first);
+    let mut reads = vec![windows_of(first, tag)];
     let mut out = Expanded {
         writes: Vec::new(),
         hint_bytes: bytes,
@@ -228,7 +231,14 @@ pub(crate) async fn expand<F: LocalStorageFile>(
                     break;
                 }
             }
-            if let Some(Found { write, .. }) = found {
+            if let Some(Found { write, header }) = found {
+                if header.is_some() {
+                    reachable!("journal: an expand rebuilt a hint record from its entry");
+                } else if reads.len() == 2
+                    && !matches!(slot_in(&reads[0], write.hint_at), Slot::Valid(_))
+                {
+                    reachable!("journal: an expand read a hint record wrong once, then right");
+                }
                 place = after(&place, &write.ident);
                 out.writes.push(Named {
                     want: write.want(),
@@ -237,7 +247,7 @@ pub(crate) async fn expand<F: LocalStorageFile>(
                     key: write.key,
                 });
             } else if reads.len() == 1 {
-                reads.push(read_windows(files, &ranges, tag).await?);
+                reads.push(windows_of(read_bytes_of(files, &ranges).await?, tag));
                 out.hint_bytes += bytes;
             } else {
                 let rest = salvage(files, &reads, (place, end), tag).await?;
@@ -249,19 +259,57 @@ pub(crate) async fn expand<F: LocalStorageFile>(
     Ok(out)
 }
 
-async fn read_windows<F: LocalStorageFile>(
+/// The bytes of one range of a hint file: where they start, the bytes, and
+/// the ranges in them that the medium failed to read.
+type HintBytes = (u64, Vec<u8>, Vec<Range<usize>>);
+
+async fn read_bytes_of<F: LocalStorageFile>(
     files: Files<'_, F>,
     ranges: &[Range<u64>],
-    tag: u32,
-) -> std::io::Result<Vec<Hints>> {
-    let mut windows = Vec::with_capacity(ranges.len());
+) -> std::io::Result<Vec<HintBytes>> {
+    let mut out = Vec::with_capacity(ranges.len());
     for range in ranges {
         let read = read_bytes(files.hint, range.start, usize_of(range.end - range.start)).await?;
-        windows.push(
-            Hints::window(range.start, read.to_vec(), tag).with_unreadable(read.unreadable()),
-        );
+        out.push((range.start, read.to_vec(), read.unreadable().to_vec()));
     }
-    Ok(windows)
+    Ok(out)
+}
+
+fn windows_of(read: Vec<HintBytes>, tag: u32) -> Vec<Hints> {
+    let windows = read.into_iter();
+    windows
+        .map(|(start, bytes, unreadable)| {
+            if !unreadable.is_empty() {
+                reachable!("journal: an expand met a read error in a hint file");
+            }
+            Hints::window(start, bytes, tag).with_unreadable(&unreadable)
+        })
+        .collect()
+}
+
+/// In a simulation, now and then: one block of the first read comes back
+/// wrong or not at all, as from a bus that fails once. The disk is right, and
+/// so is the second read, so no answer of the journal may change.
+fn wrong_once(read: &mut [HintBytes]) {
+    let blocks: usize = read.iter().map(|(_, bytes, _)| bytes.len() / BLOCK).sum();
+    let Some(at) = moonpool_buggify::buggify_pick!(0.05, blocks * 2) else {
+        return;
+    };
+    let (mut block, fails) = (at / 2, at % 2 == 0);
+    for (_, bytes, unreadable) in read {
+        let held = bytes.len() / BLOCK;
+        if block < held {
+            let range = block * BLOCK..(block + 1) * BLOCK;
+            if fails {
+                bytes[range.clone()].fill(0);
+                unreadable.push(range);
+            } else {
+                bytes[range].iter_mut().for_each(|byte| *byte ^= 0x5A);
+            }
+            return;
+        }
+        block -= held;
+    }
 }
 
 /// The place after `place`, which holds the write `ident`: in the same

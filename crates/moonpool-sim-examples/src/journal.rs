@@ -505,6 +505,9 @@ struct LedgerState {
     noted: Option<Noted>,
     /// The entry of a dead write whose two copies a strike damaged.
     lost_dead: Option<Region>,
+    /// A live position that a strike damaged: the next batch may put the one
+    /// beside it, which cuts the run of both.
+    struck: Option<u64>,
 }
 
 impl LedgerState {
@@ -948,6 +951,7 @@ pub(crate) async fn open(ctx: &SimContext, disk: Disk) -> Opened {
                 state.allowed.add(&damage, keys);
                 state.noted = None;
                 state.lost_dead = None;
+                state.struck = None;
             }),
             Err(error) => return Opened::Ended(Ended::Open(OpenError::Io(error))),
         }
@@ -1267,6 +1271,7 @@ async fn rebuild(ctx: &SimContext, ledger: &Ledger) -> Result<Store, Ended> {
         state.rebuilding = false;
         state.allowed = Allowed::default();
         state.noted = None;
+        state.struck = None;
         state.last = LastBatch {
             witnessed: true,
             before: BTreeMap::new(),
@@ -1794,14 +1799,15 @@ async fn strike_running(
             let entry = &noted.at.entry;
             put.entry.path == entry.path && put.entry.bytes.start == entry.bytes.start
         });
-    let which = ctx.random().random_range(0..4);
+    let which = ctx.random().random_range(0..5);
     let mut landed = true;
     for (region, struck) in [
-        (&noted.at.record, which != 1),
+        (&noted.at.record, which != 1 && which != 4),
         (&noted.at.entry, which != 0),
     ] {
         // Two faults hit what names the write: its hint record, and the
-        // header of its entry. One fault hits any byte.
+        // header of its entry. One fault hits any byte, or that header: only
+        // the hint record names the write then.
         let mut bytes = region.bytes.clone();
         if which > 1 {
             bytes.end = bytes.end.min(bytes.start + ENTRY_HEADER);
@@ -1825,9 +1831,13 @@ async fn strike_running(
     if !landed {
         return Ok(());
     }
+    if live && which > 1 {
+        ledger.with(|state| state.struck = Some(noted.position));
+    }
     match (which, live) {
         (0, _) => assert_reachable!("a hint record rotted while the store ran"),
         (1, _) => assert_reachable!("an entry rotted while the store ran"),
+        (4, _) => assert_reachable!("the header of an entry rotted while the store ran"),
         (_, true) => assert_reachable!("both copies of a live write rotted while the store ran"),
         (_, false) => {
             assert_reachable!("both copies of a dead write rotted while the store ran");
@@ -2378,6 +2388,34 @@ fn note_shape(ctx: &SimContext, journal: &Store, pending: &Pending) {
     }
 }
 
+/// `pending`, every second time with a put beside the position `struck`.
+fn put_beside(
+    ctx: &SimContext,
+    mut pending: Pending,
+    struck: Option<u64>,
+    (floor, version): (u64, u64),
+) -> Pending {
+    let Some(struck) = struck else {
+        return pending;
+    };
+    let random = ctx.random();
+    let beside = if random.random_bool(0.5) {
+        struck.checked_add(1)
+    } else {
+        struck.checked_sub(1)
+    };
+    // Below a floor that the batch raises, a put is refused.
+    let floor = floor.max(pending.floor.unwrap_or(0));
+    let free = |at: &u64| *at >= floor && pending.puts.iter().all(|(put, _)| put != at);
+    if let Some(at) = beside.filter(free)
+        && random.random_bool(0.5)
+    {
+        let value = (id_of(at, version), vec![7; 32]);
+        pending.puts.push((at, value));
+    }
+    pending
+}
+
 /// One commit of a random batch.
 async fn step(
     ctx: &SimContext,
@@ -2391,7 +2429,10 @@ async fn step(
         state.version
     });
     let pending = match writer {
-        Writer::Random => draw(ctx, floor, version),
+        Writer::Random => {
+            let struck = ledger.with(|state| state.struck.take());
+            put_beside(ctx, draw(ctx, floor, version), struck, (floor, version))
+        }
         Writer::Chain => match crate::journal_chain::draw(ctx, journal, version).await {
             Some(pending) => pending,
             None => return Ok(()),
