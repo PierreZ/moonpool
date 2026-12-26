@@ -296,50 +296,90 @@ fn run(seed: u64) {
     }
 }
 
-/// Eight tests of four seeds each, so they run side by side and each one
+/// Sixteen tests of two seeds each, so they run side by side and each one
 /// stays well inside the test time limit on a slow runner.
 fn run_seeds(first: u64) {
-    for seed in first..first + 4 {
+    for seed in first..first + 2 {
         run(seed);
     }
 }
 
 #[test]
-fn the_keys_follow_the_bytes_seeds_0_to_3() {
+fn the_keys_follow_the_bytes_seeds_0_and_1() {
     run_seeds(0);
 }
 
 #[test]
-fn the_keys_follow_the_bytes_seeds_4_to_7() {
+fn the_keys_follow_the_bytes_seeds_2_and_3() {
+    run_seeds(2);
+}
+
+#[test]
+fn the_keys_follow_the_bytes_seeds_4_and_5() {
     run_seeds(4);
 }
 
 #[test]
-fn the_keys_follow_the_bytes_seeds_8_to_11() {
+fn the_keys_follow_the_bytes_seeds_6_and_7() {
+    run_seeds(6);
+}
+
+#[test]
+fn the_keys_follow_the_bytes_seeds_8_and_9() {
     run_seeds(8);
 }
 
 #[test]
-fn the_keys_follow_the_bytes_seeds_12_to_15() {
+fn the_keys_follow_the_bytes_seeds_10_and_11() {
+    run_seeds(10);
+}
+
+#[test]
+fn the_keys_follow_the_bytes_seeds_12_and_13() {
     run_seeds(12);
 }
 
 #[test]
-fn the_keys_follow_the_bytes_seeds_16_to_19() {
+fn the_keys_follow_the_bytes_seeds_14_and_15() {
+    run_seeds(14);
+}
+
+#[test]
+fn the_keys_follow_the_bytes_seeds_16_and_17() {
     run_seeds(16);
 }
 
 #[test]
-fn the_keys_follow_the_bytes_seeds_20_to_23() {
+fn the_keys_follow_the_bytes_seeds_18_and_19() {
+    run_seeds(18);
+}
+
+#[test]
+fn the_keys_follow_the_bytes_seeds_20_and_21() {
     run_seeds(20);
 }
 
 #[test]
-fn the_keys_follow_the_bytes_seeds_24_to_27() {
+fn the_keys_follow_the_bytes_seeds_22_and_23() {
+    run_seeds(22);
+}
+
+#[test]
+fn the_keys_follow_the_bytes_seeds_24_and_25() {
     run_seeds(24);
 }
 
 #[test]
-fn the_keys_follow_the_bytes_seeds_28_to_31() {
+fn the_keys_follow_the_bytes_seeds_26_and_27() {
+    run_seeds(26);
+}
+
+#[test]
+fn the_keys_follow_the_bytes_seeds_28_and_29() {
     run_seeds(28);
+}
+
+#[test]
+fn the_keys_follow_the_bytes_seeds_30_and_31() {
+    run_seeds(30);
 }
