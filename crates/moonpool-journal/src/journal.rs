@@ -6,7 +6,7 @@
 //! is sorted by key.
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
 use std::ops::{Bound, Range, RangeBounds};
 
@@ -483,7 +483,6 @@ async fn scan_pairs<F: LocalStorageFile, K: Key>(
     recovery: &mut Recovery<K>,
 ) -> Result<(Scanned<K>, Option<(u64, FileScan)>), OpenError> {
     let mut keydir = Keydir::new(config.exact_index);
-    let mut guessed = BTreeSet::new();
     let mut last = None;
     for (at, (number, pair)) in pairs.iter_mut().enumerate() {
         let fence = headers.get(at + 1).map(|next| Fence {
@@ -503,7 +502,7 @@ async fn scan_pairs<F: LocalStorageFile, K: Key>(
                     .filter_map(|write| keydir.range_of(&write.ident, &write.key));
                 let ranges = joined(ranges.collect());
                 // The bytes of what stays of a cut extent are not known here.
-                guessed.extend(keydir.cover(&ranges, |_| None));
+                keydir.cover(&ranges, |_| None);
                 for write in writes {
                     let place = (write.hint_at, write.offset);
                     let stretch = pair.stretches.note(&write.ident, place, config.stretch);
@@ -520,12 +519,12 @@ async fn scan_pairs<F: LocalStorageFile, K: Key>(
         recovery.torn |= found.torn;
         last = Some((*number, found));
     }
-    Ok(((keydir, guessed), last))
+    Ok((keydir, last))
 }
 
 /// The keydir that a scan built, and the stretches of its extents whose bytes
 /// are a guess.
-type Scanned<K> = (Keydir<K>, BTreeSet<StretchId>);
+type Scanned<K> = Keydir<K>;
 
 /// Hint blocks to write back: the pair, and per batch the offset in its
 /// hint file, the bytes and the writes they name.
@@ -951,7 +950,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             high_water: meta.high_water,
             seq_stamp: meta.seq_stamp(),
         };
-        let ((keydir, guessed), last) = scan_pairs(
+        let (keydir, last) = scan_pairs(
             &mut pairs,
             &headers,
             (&floor, &config),
@@ -1014,7 +1013,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         let tail = (unused, rewrite, &fence_header);
         journal.start_active_pair(tail, &mut recovery).await?;
         journal.claim_copy();
-        journal.weigh(&guessed).await?;
+        journal.weigh().await?;
         Ok(Some((journal, recovery)))
     }
 
@@ -1522,10 +1521,17 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// record is written only once every entry of its batch is durable, so
     /// an intact hint proves its entry was written.
     ///
+    /// A batch that overwrites or clears a part of a run of old keys first
+    /// reads the hint records of that run's stretch, and holds the length of
+    /// each key of the run until it ends: a batch of keys far apart costs one
+    /// such read for each. A failed read there answers [`CommitError::Io`]
+    /// with [`Durable::No`].
+    ///
     /// # Errors
     /// [`CommitError::BelowFloor`], [`CommitError::KeyTooLarge`],
-    /// [`CommitError::MetaTooLarge`] and [`CommitError::BatchTooLarge`]
-    /// before anything is written; [`CommitError::NoSpace`], with nothing of
+    /// [`CommitError::MetaTooLarge`], [`CommitError::BatchTooLarge`] and
+    /// [`CommitError::DoubleFault`] before anything is written;
+    /// [`CommitError::NoSpace`], with nothing of
     /// the batch left on the disk; [`CommitError::Io`] (the journal is then poisoned: reopen);
     /// [`CommitError::Poisoned`] after an earlier failure.
     pub async fn commit(&mut self, batch: Batch<K>) -> Result<(), CommitError<K>> {
@@ -1797,6 +1803,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             self.pairs.remove(number);
         }
         self.expanded.retain(|((pair, _), _)| *pair >= first);
+        self.keydir.forget_below(first);
         delete_pairs(&self.provider, &self.dir, &dead).await
     }
 

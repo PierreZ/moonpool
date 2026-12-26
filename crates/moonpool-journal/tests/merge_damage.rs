@@ -359,7 +359,7 @@ fn damage(
             }
         }
     }
-    let odds = draw.of(&[2, 3, 10, 40]);
+    let odds = draw.of(&[1, 2, 3, 10, 40]);
     let mut flip = |region: &Region, into: u64| {
         let bytes = now.get_mut(&region.path).expect("the file");
         bytes[usize_of(region.bytes.start + into)] ^= 0x10;
@@ -439,6 +439,16 @@ fn held(files: &Files, wanted: &[u8]) -> bool {
     files.values().any(holds)
 }
 
+/// Whether a file holds `wanted`, which was at `from`, there or some whole
+/// blocks further: the damage copies blocks.
+fn held_apart(files: &Files, wanted: &[u8], from: usize) -> bool {
+    files.values().any(|bytes| {
+        let places = (from % BLOCK..bytes.len()).step_by(BLOCK);
+        let mut parts = places.filter_map(|at| bytes.get(at..at + wanted.len()));
+        parts.any(|part| part == wanted)
+    })
+}
+
 async fn read<K: Tagged>(sim: &mut SimWorld, mut journal: J<K>, key: K) -> (J<K>, Answer<K>) {
     run(sim, move |_| async move {
         let answer = journal.read(&key).await;
@@ -481,7 +491,7 @@ impl<K: Tagged> Dead<K> {
         let stray = damaged.iter().filter(|key| {
             let entry = &live_at[*key].entry;
             let bytes = usize_of(entry.bytes.start)..usize_of(entry.bytes.end);
-            held(now, &before[&entry.path][bytes])
+            held_apart(now, &before[&entry.path][bytes.clone()], bytes.start)
         });
         let stray = stray.cloned().collect();
         Self {
@@ -591,8 +601,15 @@ async fn probe<K: Tagged>(
     met: &mut Met,
 ) -> J<K> {
     // A read of a byte key tells the journal of the damage, and a merge then
-    // reports what it would refuse.
-    if K::follows() || draw.one_in(3) {
+    // reports what it would refuse. A write again takes the lost key away. So
+    // some journals go to the merge as they are.
+    let (reads, writes) = if K::follows() {
+        let both = !draw.one_in(3);
+        (both, both)
+    } else {
+        (draw.one_in(3), draw.one_in(2))
+    };
+    if reads {
         let wanted = |key: &&K| dead.damaged.contains(*key) || draw.one_in(4);
         let wanted: Vec<K> = live.keys().filter(wanted).cloned().collect();
         for key in wanted {
@@ -601,7 +618,7 @@ async fn probe<K: Tagged>(
             dead.judge_read(&key, answer, &live[&key], met);
         }
     }
-    if K::follows() || draw.one_in(2) {
+    if writes {
         for _ in 0..draw.below(8).min(live.len() as u64) {
             let any = live.keys().nth(draw.index(live.len()));
             // Beside a lost key, if there is one: an extent can hold both.
@@ -623,6 +640,12 @@ async fn one_case<K: Tagged>(seed: u64, met: &mut Met) {
     let (live_at, files) = whole(&mut sim, &mut case).await;
     if files.is_empty() {
         return;
+    }
+    if !draw.one_in(4) {
+        // The layouts above made the journal keep the last stretches. A new
+        // one knows none, so it reads what the damage left.
+        drop(case.journal);
+        case.journal = open(&mut sim, &case.config).await;
     }
     let live_bytes = live_at.iter().map(|(key, at)| (key.to_bytes(), at.clone()));
     let spare = !draw.one_in(if K::follows() { 2 } else { 4 });
@@ -671,7 +694,14 @@ async fn one_case<K: Tagged>(seed: u64, met: &mut Met) {
                     "seed {seed}: refused {key:?}, which has a copy"
                 );
                 met.refused += 1;
-                vec![key]
+                let mut again = vec![key.clone()];
+                if draw.one_in(2) {
+                    // A caller that knows of the others does not wait for a
+                    // merge to name each.
+                    let others = dead.lost.iter().filter(|lost| **lost != key);
+                    again.extend(others.cloned());
+                }
+                again
             }
             Err(error) => panic!("seed {seed}: {error}"),
         };
@@ -682,10 +712,16 @@ async fn one_case<K: Tagged>(seed: u64, met: &mut Met) {
             }
             assert!(dead.damaged.contains(&key), "seed {seed}: {key:?} is whole");
             if dead.lost.contains(&key) && !refused && !dead.told.contains(&key) {
-                let record = &live_at[&key].record;
-                let bytes = usize_of(record.bytes.start)..usize_of(record.bytes.end);
-                let known = held(&now, &files[&record.path][bytes])
+                // A copy of its hint record or of its header and key, in a
+                // wrong place.
+                let Layout { record, entry, .. } = &live_at[&key];
+                let part = |region: &Region, len: u64| {
+                    let from = usize_of(region.bytes.start);
+                    held_apart(&now, &files[&region.path][from..from + usize_of(len)], from)
+                };
+                let hint = part(record, record.bytes.end - record.bytes.start)
                     && (key.byte_len() <= INLINE_KEY || held(&now, &key.to_bytes()));
+                let known = hint || part(entry, ENTRY_HEADER + key.byte_len() as u64);
                 assert!(known, "seed {seed}: {key:?} is reported, not refused");
             }
             version += 1;
@@ -713,7 +749,11 @@ async fn one_case<K: Tagged>(seed: u64, met: &mut Met) {
     }
 }
 
-/// Every eighth seed from `first` on.
+/// How many tests share the seeds: one of them takes a few seconds in the
+/// debug profile.
+const SHARDS: usize = 16;
+
+/// The seeds of the shard `first`.
 fn cases<K: Tagged>(first: u64, seeds: u64) -> Met {
     let seeds = std::env::var("MERGE_DAMAGE_SEEDS").map_or(seeds, |seeds| {
         seeds.parse().expect("MERGE_DAMAGE_SEEDS is a number")
@@ -722,7 +762,7 @@ fn cases<K: Tagged>(first: u64, seeds: u64) -> Met {
         .build()
         .expect("runtime");
     let mut met = Met::default();
-    for seed in (first..=seeds).step_by(8) {
+    for seed in (first..=seeds).step_by(SHARDS) {
         runtime.block_on(one_case::<K>(seed, &mut met));
     }
     assert!(
@@ -731,47 +771,13 @@ fn cases<K: Tagged>(first: u64, seeds: u64) -> Met {
         met.refused,
         met.reported
     );
+    eprintln!("MET {} {} {}", met.refused, met.reported, met.unread);
     met
 }
 
-#[test]
-fn a_merge_refuses_only_live_writes_that_lost_both_copies_1() {
-    cases::<Vec<u8>>(1, 96);
-}
-
-#[test]
-fn a_merge_refuses_only_live_writes_that_lost_both_copies_2() {
-    cases::<Vec<u8>>(2, 96);
-}
-
-#[test]
-fn a_merge_refuses_only_live_writes_that_lost_both_copies_3() {
-    cases::<Vec<u8>>(3, 96);
-}
-
-#[test]
-fn a_merge_refuses_only_live_writes_that_lost_both_copies_4() {
-    cases::<Vec<u8>>(4, 96);
-}
-
-#[test]
-fn a_merge_refuses_only_live_writes_that_lost_both_copies_5() {
-    cases::<Vec<u8>>(5, 96);
-}
-
-#[test]
-fn a_merge_refuses_only_live_writes_that_lost_both_copies_6() {
-    cases::<Vec<u8>>(6, 96);
-}
-
-#[test]
-fn a_merge_refuses_only_live_writes_that_lost_both_copies_7() {
-    cases::<Vec<u8>>(7, 96);
-}
-
-#[test]
-fn a_merge_refuses_only_live_writes_that_lost_both_copies_8() {
-    cases::<Vec<u8>>(8, 96);
+/// Byte keys, each with its place in memory.
+fn byte_keys(first: u64) {
+    cases::<Vec<u8>>(first, 96);
 }
 
 /// Positions, whose places are in extents.
@@ -780,42 +786,46 @@ fn positions(first: u64) {
     assert!(met.unread > 0, "no read met a lost write");
 }
 
-#[test]
-fn a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_1() {
-    positions(1);
+macro_rules! shards {
+    ($($name:ident: $cases:ident($first:literal),)*) => {$(
+        #[test]
+        fn $name() {
+            $cases($first);
+        }
+    )*};
 }
 
-#[test]
-fn a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_2() {
-    positions(2);
-}
-
-#[test]
-fn a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_3() {
-    positions(3);
-}
-
-#[test]
-fn a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_4() {
-    positions(4);
-}
-
-#[test]
-fn a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_5() {
-    positions(5);
-}
-
-#[test]
-fn a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_6() {
-    positions(6);
-}
-
-#[test]
-fn a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_7() {
-    positions(7);
-}
-
-#[test]
-fn a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_8() {
-    positions(8);
+shards! {
+    a_merge_refuses_only_live_writes_that_lost_both_copies_1: byte_keys(1),
+    a_merge_refuses_only_live_writes_that_lost_both_copies_2: byte_keys(2),
+    a_merge_refuses_only_live_writes_that_lost_both_copies_3: byte_keys(3),
+    a_merge_refuses_only_live_writes_that_lost_both_copies_4: byte_keys(4),
+    a_merge_refuses_only_live_writes_that_lost_both_copies_5: byte_keys(5),
+    a_merge_refuses_only_live_writes_that_lost_both_copies_6: byte_keys(6),
+    a_merge_refuses_only_live_writes_that_lost_both_copies_7: byte_keys(7),
+    a_merge_refuses_only_live_writes_that_lost_both_copies_8: byte_keys(8),
+    a_merge_refuses_only_live_writes_that_lost_both_copies_9: byte_keys(9),
+    a_merge_refuses_only_live_writes_that_lost_both_copies_10: byte_keys(10),
+    a_merge_refuses_only_live_writes_that_lost_both_copies_11: byte_keys(11),
+    a_merge_refuses_only_live_writes_that_lost_both_copies_12: byte_keys(12),
+    a_merge_refuses_only_live_writes_that_lost_both_copies_13: byte_keys(13),
+    a_merge_refuses_only_live_writes_that_lost_both_copies_14: byte_keys(14),
+    a_merge_refuses_only_live_writes_that_lost_both_copies_15: byte_keys(15),
+    a_merge_refuses_only_live_writes_that_lost_both_copies_16: byte_keys(16),
+    a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_1: positions(1),
+    a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_2: positions(2),
+    a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_3: positions(3),
+    a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_4: positions(4),
+    a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_5: positions(5),
+    a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_6: positions(6),
+    a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_7: positions(7),
+    a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_8: positions(8),
+    a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_9: positions(9),
+    a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_10: positions(10),
+    a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_11: positions(11),
+    a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_12: positions(12),
+    a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_13: positions(13),
+    a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_14: positions(14),
+    a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_15: positions(15),
+    a_journal_of_extents_refuses_only_live_writes_that_lost_both_copies_16: positions(16),
 }

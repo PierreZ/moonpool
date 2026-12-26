@@ -10,7 +10,7 @@
 //! stretch first: [`Extents::parts`] says which ones.
 
 use std::collections::BTreeMap;
-use std::ops::{Bound, Range, RangeInclusive};
+use std::ops::{Bound, RangeInclusive};
 
 use crate::key::Key;
 
@@ -25,6 +25,20 @@ pub(crate) struct Extent {
     pub count: u64,
     /// The bytes that their live entries take.
     pub bytes: u64,
+}
+
+/// What [`Extents::remove`] did to one extent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Taken<K> {
+    pub stretch: StretchId,
+    /// How many keys it lost.
+    pub count: u64,
+    /// Its bytes before.
+    pub before: u64,
+    /// The bytes of what is left of it.
+    pub after: u64,
+    /// The first key of each part that is left with bytes that are a guess.
+    pub guessed: Vec<K>,
 }
 
 /// Extents that never overlap, by their first key.
@@ -118,61 +132,70 @@ impl<K: Key> Extents<K> {
         (start <= end).then_some(start..=end)
     }
 
-    /// Take the keys of `range` away. Returns what each extent lost: its
-    /// stretch, how many keys and their bytes, and whether some bytes are a
-    /// guess.
+    /// Take the keys of `range` away. Returns what that does to each extent
+    /// that it meets.
     ///
     /// `size_of` gives the bytes of one key of a [part](Self::parts): the
     /// caller expanded its stretch. Where it knows none, the bytes that are
-    /// left over go to one of the parts, the one taken away first, so the sum
-    /// of all parts stays right.
+    /// left over go to one of the parts, the one taken away first.
     pub(crate) fn remove(
         &mut self,
         range: &RangeInclusive<K>,
         size_of: impl Fn(&K) -> Option<u64>,
-    ) -> Vec<(Extent, bool)> {
+    ) -> Vec<Taken<K>> {
         let met: Vec<K> = self
             .meeting(range)
             .map(|(first, _)| first.clone())
             .collect();
-        let mut lost = Vec::with_capacity(met.len());
+        let mut all = Vec::with_capacity(met.len());
         for first in met {
             let extent = self.0.remove(&first).expect("met just now");
             let from = range.start().since(&first).unwrap_or(0);
             let to = range.end().since(&first).unwrap_or(0).saturating_add(1);
             let to = to.min(extent.count);
-            if to - from == extent.count {
-                lost.push((extent, false));
+            let mut taken = Taken {
+                stretch: extent.stretch,
+                count: to - from,
+                before: extent.bytes,
+                after: 0,
+                guessed: Vec::new(),
+            };
+            if taken.count == extent.count {
+                all.push(taken);
                 continue;
             }
-            let mut left = extent.bytes;
+            // The bytes that are known of each part, and whether all are.
             let mut parts = [from..to, 0..from, to..extent.count].map(|keys| {
                 let sizes = keys.clone().map(|at| size_of(&Self::nth(&first, at)));
-                let (mut bytes, mut whole) = (0, true);
-                for size in sizes {
-                    bytes += size.unwrap_or(0);
-                    whole &= size.is_some();
-                }
-                let bytes = bytes.min(left);
-                left -= bytes;
+                let (bytes, whole) = sizes.fold((0, true), |(sum, whole), size| {
+                    (sum + size.unwrap_or(0), whole && size.is_some())
+                });
                 (keys, bytes, whole)
             });
-            let guess = parts.iter_mut().find(|(.., whole)| !whole);
-            let guessed = guess.is_some();
-            if let Some((_, bytes, _)) = guess {
-                *bytes += left;
+            let known: u64 = parts.iter().map(|(_, bytes, _)| bytes).sum();
+            if let Some((_, bytes, _)) = parts.iter_mut().find(|(.., whole)| !whole) {
+                *bytes += extent.bytes.saturating_sub(known);
             }
-            let part = |(keys, bytes, _): &(Range<u64>, u64, bool)| Extent {
-                stretch: extent.stretch,
-                count: keys.end - keys.start,
-                bytes: *bytes,
-            };
-            for keep in parts[1..].iter().filter(|(keys, ..)| !keys.is_empty()) {
-                self.0.insert(Self::nth(&first, keep.0.start), part(keep));
+            let [_, below, above] = parts;
+            for (keys, bytes, whole) in [below, above] {
+                if keys.is_empty() {
+                    continue;
+                }
+                taken.after += bytes;
+                let keep = Extent {
+                    stretch: extent.stretch,
+                    count: keys.end - keys.start,
+                    bytes,
+                };
+                let first = Self::nth(&first, keys.start);
+                if !whole {
+                    taken.guessed.push(first.clone());
+                }
+                self.0.insert(first, keep);
             }
-            lost.push((part(&parts[0]), guessed));
+            all.push(taken);
         }
-        lost
+        all
     }
 
     /// The key `at` keys after the first one of an extent.
@@ -188,19 +211,19 @@ impl<K: Key> Extents<K> {
         (0..extent.count).map(move |at| Self::nth(&first, at))
     }
 
-    /// The first key at or after `from`, with its stretch.
-    pub(crate) fn next_from(&self, from: &K) -> Option<(K, StretchId)> {
+    /// The first key at or after `from`, and the extent that holds it.
+    pub(crate) fn next_from(&self, from: &K) -> Option<(K, Extent)> {
         if let Some((_, extent)) = self.holding(from) {
-            return Some((from.clone(), extent.stretch));
+            return Some((from.clone(), *extent));
         }
         let (first, extent) = self.0.range(from..).next()?;
-        Some((first.clone(), extent.stretch))
+        Some((first.clone(), *extent))
     }
 
-    /// Give the extent at `first` its bytes. Returns what it had.
-    pub(crate) fn set_bytes(&mut self, first: &K, bytes: u64) -> u64 {
-        let extent = self.0.get_mut(first).expect("an extent starts there");
-        std::mem::replace(&mut extent.bytes, bytes)
+    /// The extent of `stretch` that starts at `first`, if there is one.
+    pub(crate) fn starting(&mut self, first: &K, stretch: StretchId) -> Option<&mut Extent> {
+        let extent = self.0.get_mut(first)?;
+        (extent.stretch == stretch).then_some(extent)
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&K, &Extent)> {
@@ -280,10 +303,15 @@ mod tests {
                         .map(|v| v.1)
                         .sum();
                     assert_eq!(
-                        lost.iter().map(|(e, _)| e.count).sum::<u64>(),
+                        lost.iter().map(|taken| taken.count).sum::<u64>(),
                         gone.len() as u64
                     );
-                    assert_eq!(lost.iter().map(|(e, _)| e.bytes).sum::<u64>(), size);
+                    assert_eq!(
+                        lost.iter()
+                            .map(|taken| taken.before - taken.after)
+                            .sum::<u64>(),
+                        size
+                    );
                     parts += cut.len();
                     whole += lost.len() - cut.len();
                 }

@@ -4,7 +4,7 @@
 //! journal then [expands](crate::stretch::expand) that stretch. It keeps the
 //! last few, because the next key asked for is mostly in the same one.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::ops::{Bound, RangeBounds, RangeInclusive};
 
 use moonpool_core::LocalStorageProvider;
@@ -103,7 +103,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
 
     /// Read the entries of the closed stretch `stretch` and
     /// [keep](Self::keep) them.
-    async fn read_stretch(&mut self, stretch: StretchId) -> std::io::Result<&Entries<K>> {
+    async fn read_stretch(&mut self, stretch: StretchId) -> std::io::Result<()> {
         let (number, at) = stretch;
         let pair = &self.pairs[&number];
         let piece = pair.stretches.piece(at, 1, self.end_of(number));
@@ -116,7 +116,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             puts.filter_map(|named| Some((key_of(named)?, named))),
         );
         self.keep(stretch, entries);
-        Ok(&self.expanded[0].1)
+        Ok(())
     }
 
     /// The entries of the closed stretch `stretch`, with one for each of
@@ -136,11 +136,15 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             let mut wanted = wanted;
             // A key that was not there before gets one more try: bytes can
             // read wrong once and then right.
-            if wanted.all(|key| self.expanded[0].1.contains_key(&key)) {
-                return Ok(&self.expanded[0].1);
+            if !wanted.all(|key| self.expanded[0].1.contains_key(&key)) {
+                self.read_stretch(stretch).await?;
             }
+        } else {
+            self.read_stretch(stretch).await?;
         }
-        self.read_stretch(stretch).await
+        let entries = &self.expanded[0].1;
+        self.keydir.weigh(stretch, entries);
+        Ok(entries)
     }
 
     /// Where the entry under `key` lies: `None` when nothing is live there.
@@ -177,25 +181,63 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         range: &impl RangeBounds<K>,
         limit: u64,
     ) -> std::io::Result<(Places<K>, Option<K>)> {
-        let mut located = Vec::new();
+        let mut located = Places::new();
         if holds_nothing(&(range.start_bound(), range.end_bound())) {
             return Ok((located, None));
         }
         let mut from = range.start_bound().cloned();
         let end = range.end_bound().cloned();
         let mut bytes = 0_u64;
-        while let Some((key, spot)) = self.keydir.next_from(from.as_ref())
-            && (Bound::Unbounded, end.as_ref()).contains(&key)
-        {
-            let at = self.locate_spot(&key, spot).await?;
-            bytes = bytes.saturating_add(at.map_or(0, |at| at.ident.footprint()));
-            if bytes > limit && !located.is_empty() {
-                return Ok((located, Some(key)));
+        loop {
+            // The keys that should fill the limit. Their sizes are not known
+            // yet, so another round may have to follow.
+            let mut round = Vec::new();
+            let mut expected = bytes;
+            while expected <= limit
+                && let Some((key, spot, size)) = self.keydir.next_from(from.as_ref())
+                && (Bound::Unbounded, end.as_ref()).contains(&key)
+            {
+                expected = expected.saturating_add(size);
+                from = Bound::Excluded(key.clone());
+                round.push((key, spot));
             }
-            from = Bound::Excluded(key.clone());
-            located.push((key, at));
+            if round.is_empty() {
+                return Ok((located, None));
+            }
+            for (key, at) in self.locate_all(round).await? {
+                bytes = bytes.saturating_add(at.map_or(0, |at| at.ident.footprint()));
+                if bytes > limit && !located.is_empty() {
+                    return Ok((located, Some(key)));
+                }
+                located.push((key, at));
+            }
         }
-        Ok((located, None))
+    }
+
+    /// Where each key of `spots` lies. It expands each stretch once, whatever
+    /// the order of the keys in the files.
+    async fn locate_all(&mut self, spots: Vec<(K, Spot)>) -> std::io::Result<Places<K>> {
+        let mut by_stretch: BTreeMap<StretchId, Vec<usize>> = BTreeMap::new();
+        let mut places = Places::with_capacity(spots.len());
+        for (index, (key, spot)) in spots.into_iter().enumerate() {
+            let at = match spot {
+                Spot::Exact(at) => Some(at),
+                Spot::In(stretch) => {
+                    by_stretch.entry(stretch).or_default().push(index);
+                    None
+                }
+            };
+            places.push((key, at));
+        }
+        for (stretch, wanted) in by_stretch {
+            let keys = wanted.iter().map(|index| places[*index].0.clone());
+            let entries = self.entries(stretch, keys).await?;
+            for index in wanted {
+                let (key, at) = &mut places[index];
+                *at = entries.get(key).copied();
+            }
+        }
+        Ok(places)
     }
 
     /// The bytes of each key in an extent that `ranges` cut, and the keys
@@ -212,6 +254,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 }
             }
         }
+        lost.sort_unstable();
         Ok((sizes, lost))
     }
 
@@ -260,39 +303,31 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         at: &Located,
     ) -> std::io::Result<Option<bool>> {
         let stretch = self.stretch_of(at.file, &at.ident);
-        // A lost key beside it makes the bytes of the two parts a guess. Their
-        // sum stays right, and a commit that needs them says what is lost.
+        // A lost key beside it makes the bytes of the parts a guess, until an
+        // expand finds that key again.
         let (mut sizes, _) = self.sizes(&[key.clone()..=key.clone()]).await?;
         sizes.insert(key.clone(), at.bytes());
         let size_of = |key: &K| sizes.get(key).copied();
         Ok(self.keydir.mark_damaged(key, (at, stretch), size_of))
     }
 
-    /// Give each extent of `stretches` its bytes: the scan of an open cut them
-    /// and knew only the sum.
+    /// Give each extent its bytes, at an open: its scan cut some, and knew
+    /// only their sum.
     ///
     /// # Errors
     /// [`OpenError::DoubleFault`] when an entry that the scan just read is
     /// lost: it names the first write of its stretch.
-    pub(super) async fn weigh(&mut self, stretches: &BTreeSet<StretchId>) -> Result<(), OpenError> {
-        for (first, extent) in self.keydir.extents_of(stretches) {
-            let keys = || Extents::keys_of(&first, &extent);
-            let entries = self.entries(extent.stretch, keys()).await?;
-            let mut bytes = 0;
-            for key in keys() {
-                let Some(at) = entries.get(&key) else {
-                    let start = self.pairs[&extent.stretch.0]
-                        .stretches
-                        .start(extent.stretch.1);
-                    return Err(OpenError::DoubleFault {
-                        batch: start.batch,
-                        index: start.index,
-                    });
-                };
-                bytes += at.bytes();
-            }
-            self.keydir.set_bytes(&first, bytes);
+    pub(super) async fn weigh(&mut self) -> Result<(), OpenError> {
+        for stretch in self.keydir.guessed() {
+            self.entries(stretch, std::iter::empty()).await?;
         }
-        Ok(())
+        let Some((pair, at)) = self.keydir.guessed().first().copied() else {
+            return Ok(());
+        };
+        let start = self.pairs[&pair].stretches.start(at);
+        Err(OpenError::DoubleFault {
+            batch: start.batch,
+            index: start.index,
+        })
     }
 }

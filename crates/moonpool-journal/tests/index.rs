@@ -316,7 +316,7 @@ async fn case(seed: u64, met: &mut Met) {
                         let answer = journal.read(key).await;
                         (journal, answer)
                     });
-                    read.await.ok();
+                    met.damaged += u32::from(read.await.is_err_and(damaged));
                 }
             }
             7 => {
@@ -355,6 +355,12 @@ async fn case(seed: u64, met: &mut Met) {
             }
         }
     }
+    for _ in 0..4 {
+        let key = base + draw.below(60);
+        if twins.journals[1].state(key) == State::Live && hurt.insert(key) {
+            met.hints += u32::from(hurt_one(&mut twins, &mut draw, key).await);
+        }
+    }
     for key in base..=base + 59 {
         let at = twins.layout(key).await;
         let read = twins.both("read", |mut journal| async move {
@@ -363,8 +369,13 @@ async fn case(seed: u64, met: &mut Met) {
         });
         let read = read.await;
         assert_eq!(at.is_none(), matches!(read, Err(ReadError::Empty { .. })));
-        met.damaged += u32::from(matches!(read, Err(ReadError::Damaged { .. })));
+        met.damaged += u32::from(read.is_err_and(damaged));
     }
+}
+
+#[expect(clippy::needless_pass_by_value, reason = "for is_err_and")]
+fn damaged(error: ReadError) -> bool {
+    matches!(error, ReadError::Damaged { .. })
 }
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -373,12 +384,16 @@ fn runtime() -> tokio::runtime::Runtime {
         .expect("runtime")
 }
 
-/// Every fourth seed from `first` on. `INDEX_SEEDS` asks for more of them.
+/// How many tests share the seeds: one of them takes a few seconds in the
+/// debug profile.
+const SHARDS: usize = 16;
+
+/// Every seed of the shard `first`. `INDEX_SEEDS` asks for more of them.
 fn cases(first: u64) {
     let seeds = std::env::var("INDEX_SEEDS")
         .map_or(160, |seeds| seeds.parse().expect("INDEX_SEEDS is a number"));
     let mut met = Met::default();
-    for seed in (first..=seeds).step_by(4) {
+    for seed in (first..=seeds).step_by(SHARDS) {
         runtime().block_on(case(seed, &mut met));
     }
     let Met {
@@ -394,29 +409,43 @@ fn cases(first: u64) {
     assert!(least >= Some(3), "too little happened: {met:?}");
 }
 
-#[test]
-fn extents_answer_as_an_exact_index_1() {
-    cases(1);
+macro_rules! shards {
+    ($($name:ident: $first:literal,)*) => {$(
+        #[test]
+        fn $name() {
+            cases($first);
+        }
+    )*};
 }
 
-#[test]
-fn extents_answer_as_an_exact_index_2() {
-    cases(2);
+shards! {
+    extents_answer_as_an_exact_index_1: 1,
+    extents_answer_as_an_exact_index_2: 2,
+    extents_answer_as_an_exact_index_3: 3,
+    extents_answer_as_an_exact_index_4: 4,
+    extents_answer_as_an_exact_index_5: 5,
+    extents_answer_as_an_exact_index_6: 6,
+    extents_answer_as_an_exact_index_7: 7,
+    extents_answer_as_an_exact_index_8: 8,
+    extents_answer_as_an_exact_index_9: 9,
+    extents_answer_as_an_exact_index_10: 10,
+    extents_answer_as_an_exact_index_11: 11,
+    extents_answer_as_an_exact_index_12: 12,
+    extents_answer_as_an_exact_index_13: 13,
+    extents_answer_as_an_exact_index_14: 14,
+    extents_answer_as_an_exact_index_15: 15,
+    extents_answer_as_an_exact_index_16: 16,
 }
 
-#[test]
-fn extents_answer_as_an_exact_index_3() {
-    cases(3);
-}
-
-#[test]
-fn extents_answer_as_an_exact_index_4() {
-    cases(4);
-}
-
-/// Five keys in one closed stretch, and the third one lost both copies. More
-/// stretches come after it. Also where its hint record is.
+/// [`lost`] with the third key alone, and where its hint record is.
 async fn one_lost() -> (SimWorld, J, Region) {
+    let (sim, journal, mut records) = lost(&[3]).await;
+    (sim, journal, records.remove(0))
+}
+
+/// Five keys in one closed stretch, and `keys` of them lost both copies. More
+/// stretches come after it. Also where the hint records of `keys` are.
+async fn lost(keys: &[u64]) -> (SimWorld, J, Vec<Region>) {
     let mut sim = world(7);
     let config = JournalConfig {
         stretch: 1,
@@ -435,16 +464,20 @@ async fn one_lost() -> (SimWorld, J, Region) {
     })
     .await
     .expect("create");
-    let at = sim.drive(journal.layout(3)).await;
-    let at = at.expect("layout").expect("live");
-    flip(&mut sim, at.record.path.clone(), at.record.bytes.start + 20).await;
-    flip(&mut sim, at.entry.path, at.entry.bytes.start + 20).await;
+    let mut records = Vec::new();
+    for key in keys {
+        let at = sim.drive(journal.layout(*key)).await;
+        let at = at.expect("layout").expect("live");
+        flip(&mut sim, at.record.path.clone(), at.record.bytes.start + 20).await;
+        flip(&mut sim, at.entry.path, at.entry.bytes.start + 20).await;
+        records.push(at.record);
+    }
     // The layout made the journal keep that stretch: reads of others let it go.
     for key in 100..107 {
         sim.drive(journal.read(key)).await.expect("whole");
     }
     sim.drive(journal.read(11)).await.expect("whole");
-    (sim, journal, at.record)
+    (sim, journal, records)
 }
 
 fn put(keys: &[u64]) -> Batch {
@@ -560,5 +593,59 @@ fn a_floor_takes_a_lost_key_away() {
                 .map(|(key, _)| key)
                 .eq((11..=15).chain(100..=107))
         );
+    });
+}
+
+/// A batch heals a lost key that it clears or drops below the floor, as one
+/// that it writes again, also when other keys of the run stay.
+#[test]
+fn a_clear_and_a_floor_over_a_part_take_a_lost_key_away() {
+    runtime().block_on(async {
+        for floor in [false, true] {
+            let (mut sim, mut journal, _) = one_lost().await;
+            let live = journal.live_bytes();
+            let mut batch = Batch::new();
+            if floor {
+                batch.truncate_prefix(4);
+            } else {
+                batch.clear(3..=3, 9);
+            }
+            sim.drive(journal.commit(batch)).await.expect("healed");
+            assert_eq!(journal.state(3), State::Empty);
+            sim.drive(journal.read(4)).await.expect("whole");
+            // Each of the five takes the same bytes.
+            let gone = if floor { 3 } else { 1 };
+            let one = live / 18;
+            assert_eq!(journal.live_bytes(), live - gone * one, "floor {floor}");
+        }
+    });
+}
+
+/// Two lost keys leave the bytes of two runs unknown. When their hint records
+/// read right again, the live bytes are exact again.
+#[test]
+fn live_bytes_are_exact_again_when_lost_keys_come_back() {
+    runtime().block_on(async {
+        let (mut sim, mut journal, records) = lost(&[2, 4]).await;
+        let live = journal.live_bytes();
+        let one = live / 18;
+        // Key 3 gets its own entry: it reads as damaged from here.
+        let at = sim.drive(journal.layout(3)).await;
+        let at = at.expect("layout").expect("live");
+        flip(&mut sim, at.entry.path, at.entry.bytes.end - 1).await;
+        let answer = sim.drive(journal.read(3)).await;
+        assert!(
+            matches!(answer, Err(ReadError::Damaged { key: 3, .. })),
+            "{answer:?}"
+        );
+        for record in records {
+            flip(&mut sim, record.path, record.bytes.start + 20).await;
+        }
+        for (gone, key) in [(1, 1), (2, 4), (3, 3), (4, 2), (5, 5)] {
+            let mut batch = Batch::new();
+            batch.clear(key..=key, 9);
+            sim.drive(journal.commit(batch)).await.expect("clear");
+            assert_eq!(journal.live_bytes(), live - gone * one, "key {key}");
+        }
     });
 }

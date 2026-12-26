@@ -218,6 +218,9 @@ pub(super) struct Keydir<K> {
     fresh: BTreeMap<StretchId, BTreeMap<K, Option<NonZeroU64>>>,
     /// Whether closed stretches become extents.
     sparse: bool,
+    /// The first key of each extent whose bytes are a guess, by stretch, until
+    /// an expand finds all its keys.
+    guessed: BTreeMap<StretchId, BTreeSet<K>>,
 }
 
 impl<K: Key> Keydir<K> {
@@ -231,6 +234,7 @@ impl<K: Key> Keydir<K> {
             live_bytes: 0,
             fresh: BTreeMap::new(),
             sparse: !exact && K::follows(),
+            guessed: BTreeMap::new(),
         }
     }
 
@@ -295,8 +299,8 @@ impl<K: Key> Keydir<K> {
     }
 
     /// The first key at or after `from` (after it, when excluded) that holds
-    /// something, and where.
-    pub(super) fn next_from(&self, from: Bound<&K>) -> Option<(K, Spot)> {
+    /// something, where, and about how many bytes: the mean of its extent.
+    pub(super) fn next_from(&self, from: Bound<&K>) -> Option<(K, Spot, u64)> {
         let exact = self.slots.range((from, Bound::Unbounded)).next();
         let start = match from {
             Bound::Included(key) => Some(key.clone()),
@@ -304,12 +308,13 @@ impl<K: Key> Keydir<K> {
             Bound::Unbounded => Some(K::min_key()),
         };
         let run = start.and_then(|start| self.extents.next_from(&start));
+        let of_exact = |(key, at): (&K, &Located)| (key.clone(), Spot::Exact(*at), at.bytes());
         match (exact, run) {
-            (Some((key, at)), Some((run, _))) if *key < run => {
-                Some((key.clone(), Spot::Exact(*at)))
+            (Some(exact), Some((run, _))) if *exact.0 < run => Some(of_exact(exact)),
+            (_, Some((run, extent))) => {
+                Some((run, Spot::In(extent.stretch), extent.bytes / extent.count))
             }
-            (_, Some((run, stretch))) => Some((run, Spot::In(stretch))),
-            (exact, None) => exact.map(|(key, at)| (key.clone(), Spot::Exact(*at))),
+            (exact, None) => exact.map(of_exact),
         }
     }
 
@@ -440,7 +445,8 @@ impl<K: Key> Keydir<K> {
     }
 
     /// The extents that `ranges` ([`joined`]) take a part of, and not the
-    /// whole: their first key, and the extent.
+    /// whole: their first key, and the extent. By stretch, so that a caller
+    /// expands each stretch once.
     pub(super) fn cut_by(&self, ranges: &[RangeInclusive<K>]) -> Vec<(K, Extent)> {
         let mut cut: Vec<K> = ranges
             .iter()
@@ -451,28 +457,65 @@ impl<K: Key> Keydir<K> {
             let extent = *self.extents.holding(&first)?.1;
             Some((first, extent))
         });
-        found.collect()
+        let mut found: Vec<(K, Extent)> = found.collect();
+        found.sort_by_key(|(_, extent)| extent.stretch);
+        found
     }
 
     /// Take the keys of `ranges` out of the extents. `size_of` gives the
-    /// bytes of each key of an extent that they [cut](Self::cut_by). Returns
-    /// the stretches with a cut extent whose bytes are not all known.
+    /// bytes of each key of an extent that they [cut](Self::cut_by). A
+    /// stretch with a part whose bytes it does not all give is
+    /// [guessed](Self::guessed) from then on.
     pub(super) fn cover(
         &mut self,
         ranges: &[RangeInclusive<K>],
         size_of: impl Fn(&K) -> Option<u64>,
-    ) -> Vec<StretchId> {
-        let mut guessed = Vec::new();
+    ) {
         for range in ranges {
-            for (lost, guess) in self.extents.remove(range, &size_of) {
-                let keys = usize::try_from(lost.count).expect("keys that memory counts");
-                self.release(lost.stretch.0, (keys, lost.bytes));
-                if guess {
-                    guessed.push(lost.stretch);
+            for taken in self.extents.remove(range, &size_of) {
+                let keys = usize::try_from(taken.count).expect("keys that memory counts");
+                self.live_bytes += taken.after;
+                self.release(taken.stretch.0, (keys, taken.before));
+                if !taken.guessed.is_empty() {
+                    let known = self.guessed.entry(taken.stretch).or_default();
+                    known.extend(taken.guessed);
                 }
             }
         }
-        guessed
+    }
+
+    /// The stretches with an extent whose bytes are a guess.
+    pub(super) fn guessed(&self) -> Vec<StretchId> {
+        self.guessed.keys().copied().collect()
+    }
+
+    /// Give each extent of `stretch` whose bytes are a guess its bytes, if
+    /// `entries` holds all its keys: some may be lost.
+    pub(super) fn weigh(&mut self, stretch: StretchId, entries: &Entries<K>) {
+        let Some(guessed) = self.guessed.get_mut(&stretch) else {
+            return;
+        };
+        guessed.retain(|first| {
+            // Since the guess, a write may have taken it.
+            let Some(extent) = self.extents.starting(first, stretch) else {
+                return false;
+            };
+            let sizes = Extents::keys_of(first, extent).map(|key| entries.get(&key));
+            let Some(bytes) = sizes.map(|at| at.map(Located::bytes)).sum::<Option<u64>>() else {
+                return true;
+            };
+            self.live_bytes += bytes;
+            self.live_bytes -= std::mem::replace(&mut extent.bytes, bytes);
+            false
+        });
+        if guessed.is_empty() {
+            self.guessed.remove(&stretch);
+        }
+    }
+
+    /// Forget the stretches of the pairs before `first`: they are gone.
+    pub(super) fn forget_below(&mut self, first: u64) {
+        self.guessed.retain(|(pair, _), _| *pair >= first);
     }
 
     /// The range of keys that a write of the log takes: `None` when no extent
@@ -551,22 +594,5 @@ impl<K: Key> Keydir<K> {
             }
             self.extents.close(stretch, entries);
         }
-    }
-
-    /// Each extent of `stretches`, by stretch.
-    pub(super) fn extents_of(&self, stretches: &BTreeSet<StretchId>) -> Vec<(K, Extent)> {
-        let all = self.extents.iter();
-        let mut found: Vec<(K, Extent)> = all
-            .filter(|(_, extent)| stretches.contains(&extent.stretch))
-            .map(|(first, extent)| (first.clone(), *extent))
-            .collect();
-        found.sort_by_key(|(_, extent)| extent.stretch);
-        found
-    }
-
-    /// Give the extent at `first` its bytes.
-    pub(super) fn set_bytes(&mut self, first: &K, bytes: u64) {
-        self.live_bytes += bytes;
-        self.live_bytes -= self.extents.set_bytes(first, bytes);
     }
 }
