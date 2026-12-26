@@ -5,8 +5,9 @@ use std::{
     net::IpAddr,
 };
 
-use super::records::{Hypothesis, directory_of};
-use super::state::{LostEntry, LostName, Name, Unsaid};
+use super::kept::Versioned;
+use super::records::{RecordView, directory_of};
+use super::state::{LostEntry, LostName, Name, StorageState, Unsaid};
 
 use super::FileId;
 use super::engine::{StorageEngine, parent_directory};
@@ -25,6 +26,72 @@ enum NamespaceEntry {
     /// The file of a Unix socket: a name with no bytes.
     Socket(FileId),
     Directory,
+}
+
+/// The names of every disk, and those that a crash lost.
+pub(super) struct Names {
+    files: Versioned<BTreeMap<Name, FileId>>,
+    directories: Versioned<BTreeSet<Name>>,
+    lost: Versioned<BTreeMap<Name, LostEntry>>,
+}
+
+impl Names {
+    fn copy_of(state: &StorageState) -> Self {
+        Self {
+            files: state.path_to_file.clone().into(),
+            directories: state.directories.clone().into(),
+            lost: state.lost_entries.clone().into(),
+        }
+    }
+
+    /// Change places with the names of `state`. Each value keeps its version, so
+    /// what was read of a disk is still good when the same names come back.
+    fn swap(&mut self, state: &mut StorageState) {
+        std::mem::swap(&mut self.files, &mut state.path_to_file);
+        std::mem::swap(&mut self.directories, &mut state.directories);
+        std::mem::swap(&mut self.lost, &mut state.lost_entries);
+    }
+}
+
+/// The disk of a machine between two losses of its crash.
+pub(super) struct Settled {
+    /// The names as they are if the crash takes no other one.
+    names: Names,
+    /// What that disk shows ([`StorageState::views_in_crash`]).
+    views: [RecordView; 4],
+}
+
+/// What a crash leaves at a name that it takes.
+enum RolledBack {
+    /// Nothing, or what the disk had there, with no damage.
+    Entry,
+    /// Nothing, and the name held nothing.
+    Blank,
+    /// An older file, damaged.
+    Older(Returned),
+}
+
+/// An older file that a crash brings back at `name`, damaged.
+pub(super) struct Returned {
+    name: Name,
+    file_id: FileId,
+    /// What the name costs when it is lost with nothing in its place. The disk
+    /// shows the older file and not this loss, so the price counts it: the older
+    /// file took the place of another one, or it has no byte to damage.
+    unseen: Option<LostEntry>,
+}
+
+/// The loss of some names in a crash.
+pub(super) struct Loss {
+    /// What it costs.
+    pub(super) price: RecordView,
+    /// The names after it.
+    after: Names,
+    returned: Vec<Returned>,
+    /// Whether it took a name that held nothing.
+    blank: bool,
+    /// Whether the disk shows nothing of it.
+    free: bool,
 }
 
 impl StorageEngine {
@@ -139,7 +206,7 @@ impl StorageEngine {
             self.resolve_unsynced_entries(ip, probability);
         }
 
-        self.prune_entries_without_parents(ip);
+        self.settle_names(ip);
 
         self.refresh_file_paths(ip);
 
@@ -185,6 +252,8 @@ impl StorageEngine {
         // Asked once, before the crash takes a name: what it takes first
         // does not change the price of the next one.
         let names_stores = self.state.names_stores(ip);
+        let is_judged = !self.state.machine_shards(ip).is_empty();
+        let mut settled = None;
         for unit in self.rename_units(diverged) {
             if sim_random::<f64>() >= probability {
                 continue;
@@ -196,93 +265,164 @@ impl StorageEngine {
             }
             // The fault engine: a lost entry damages the copy its file
             // holds, so a loss the rule does not allow is not made.
-            let lost = self.loss_of(ip, &unit, names_stores);
-            if !self.state.fault_allowed(ip, &lost, true) {
+            if is_judged && settled.is_none() {
+                settled = Some(self.settled(ip));
+            }
+            if !self.lose_unit(ip, &unit, names_stores, settled.as_mut()) {
                 assert_reachable!("fault engine: a directory-entry loss is refused");
                 continue;
             }
+            settled = None;
             assert_reachable!("disk: crash lost an unsynced directory entry");
             if unit.len() > 1 {
                 assert_reachable!("disk: crash rolled back a rename as one unit");
             }
-            for name in unit {
-                self.roll_back_entry(name, names_stores);
+            for (ip, path) in unit {
+                self.state.record_fault(StorageFaultRecord {
+                    path: path.clone(),
+                    kind: StorageFaultKind::DirEntryLost,
+                    sectors: None,
+                });
+                let ip = ip.to_string();
+                let lost = crate::SimFaultEvent::StorageDirEntryLost { ip, path };
+                self.state.loose_faults.push(lost);
             }
         }
     }
 
-    /// What the crash of `ip` costs when it loses the `unit` of names.
+    /// The crash of `ip` loses the `unit` of names, when the rule allows it on
+    /// the `settled` disk, or with no question on a machine with no shard.
+    /// Answers whether the names are lost.
+    fn lose_unit(
+        &mut self,
+        ip: IpAddr,
+        unit: &[Name],
+        names_stores: bool,
+        mut settled: Option<&mut Settled>,
+    ) -> bool {
+        let mut loss = self.try_loss(ip, unit, names_stores, settled.as_deref());
+        if let Some(now) = settled.as_mut().filter(|_| !loss.free) {
+            let machine = self.state.machine_shards(ip);
+            now.names.swap(&mut self.state);
+            let prices = (&loss.price, &now.views[0]);
+            let allowed = self.state.price_allowed(ip, prices, &machine, true);
+            now.names.swap(&mut self.state);
+            if !allowed {
+                return false;
+            }
+        }
+        if loss.blank {
+            assert_reachable!("disk: a crash took back a name that held nothing");
+        }
+        loss.after.swap(&mut self.state);
+        for older in loss.returned {
+            if let Some(file) = self.state.files.get_mut(&older.file_id) {
+                let sectors = file.image.sectors();
+                file.image.mark_damaged(0..sectors);
+            }
+        }
+        true
+    }
+
+    /// The disk of `ip` as it is now, while a crash takes its names.
+    pub(super) fn settled(&mut self, ip: IpAddr) -> Settled {
+        let mut names = Names::copy_of(&self.state);
+        names.swap(&mut self.state);
+        self.settle_names(ip);
+        let views = self.state.views_in_crash(ip, &[]);
+        names.swap(&mut self.state);
+        Settled { names, views }
+    }
+
+    /// What the crash of `ip` costs when it loses the `unit` of names: what the
+    /// disk shows after the loss and does not show on the `settled` disk. The
+    /// names stay. With no `settled` disk nobody asks for the price.
     /// `names_stores`: whether the code said whose its files are
     /// ([`StorageState::names_stores`]); a name that
     /// [held nothing](Self::held_nothing) is then free to lose.
-    pub(super) fn loss_of(&self, ip: IpAddr, unit: &[Name], names_stores: bool) -> Hypothesis {
-        let mut loss = Hypothesis::default();
-        // The directories where a file comes back with a record of no shard.
-        let mut unnamed = BTreeSet::new();
+    pub(super) fn try_loss(
+        &mut self,
+        ip: IpAddr,
+        unit: &[Name],
+        names_stores: bool,
+        settled: Option<&Settled>,
+    ) -> Loss {
+        // The names of the disk wait in `after` while the state holds the copy.
+        let mut after = Names::copy_of(&self.state);
+        after.swap(&mut self.state);
+        let mut returned = Vec::new();
+        let mut blank = false;
         for name in unit {
-            let directory = directory_of(&name.1).to_string();
-            let durable = self.namespace_entry(name, true);
-            // An older file that comes back under a name is damaged until
-            // rewritten: every record it keys is lost with it, and its
-            // claims come back with it.
-            if let NamespaceEntry::File(file_id) = durable {
-                let [shards, families] = self.state.claims_of(ip, &name.1);
-                let claimed = self.state.expand_families(ip, shards, &families);
-                // An entry with no shard would say that a shard claims the
-                // directory.
-                if !claimed.is_empty() {
-                    let there = loss.claimed.entry(directory.clone()).or_default();
-                    there.extend(claimed);
-                }
-                let file = self.state.files.get(&file_id);
-                let given_up = file.is_some_and(|file| file.given_up);
-                let is_visible = self.state.path_to_file.contains_key(name);
-                if given_up && !is_visible {
-                    // Nothing in use is at this name.
-                    loss.given_up.insert(name.1.clone());
-                }
-                let records = &self.state.records;
-                if !given_up && file.is_some_and(|file| records.holds_unnamed_durably(&file.image))
-                {
-                    unnamed.insert(directory.clone());
-                }
-                let keyed =
-                    file.map(|file| self.state.records.shards_durably_keyed_in(&file.image));
-                if let Some(shards) = keyed.filter(|shards| !shards.is_empty()) {
-                    loss.lost_keyed.entry(directory).or_default().extend(shards);
-                }
-            }
-            let taken = self.taken_with(name);
-            let free = match (self.namespace_entry(name, false), durable) {
-                // The file of a socket goes, or it comes back.
-                (NamespaceEntry::Socket(_), _)
-                | (NamespaceEntry::Missing, NamespaceEntry::Socket(_)) => true,
-                _ => names_stores && self.held_nothing(name),
-            };
-            if (taken.is_none() && !free) || matches!(durable, NamespaceEntry::File(_)) {
-                loss.damage.push((name.1.clone(), 0..u64::MAX));
-                loss.lost.push(name.1.clone());
-            }
-            if let Some(entry) = taken {
-                self.state.cost_taken(name, &entry, &mut loss);
+            match self.roll_back_entry(name.clone(), names_stores) {
+                RolledBack::Entry => {}
+                RolledBack::Blank => blank = true,
+                RolledBack::Older(older) => returned.push(older),
             }
         }
-        // A shard that claims another file of the directory owns the record.
-        // The names of the unit go, and their claims with them.
-        unnamed.retain(|directory| !loss.claimed.contains_key(directory));
-        if !unnamed.is_empty() {
-            for (path, _) in self.state.claimed_files(ip) {
-                if !unit.iter().any(|name| name.1 == path) {
-                    unnamed.remove(directory_of(path));
+        after.swap(&mut self.state);
+        let mut price = RecordView::default();
+        if let Some(settled) = settled {
+            let paths: Vec<String> = returned.iter().map(|older| older.name.1.clone()).collect();
+            let has_unseen = returned.iter().any(|older| older.unseen.is_some());
+            for with_unseen in [false, true] {
+                if with_unseen && !has_unseen {
+                    continue;
+                }
+                after.swap(&mut self.state);
+                let mut trial = Names::copy_of(&self.state);
+                after.swap(&mut self.state);
+                for older in returned.iter().filter(|_| with_unseen) {
+                    if let Some(entry) = &older.unseen {
+                        trial.files.remove(&older.name);
+                        trial.lost.insert(older.name.clone(), entry.clone());
+                    }
+                }
+                trial.swap(&mut self.state);
+                self.settle_names(ip);
+                let lost = self.state.views_in_crash(ip, &paths);
+                trial.swap(&mut self.state);
+                for (lost, base) in lost.iter().zip(&settled.views) {
+                    price = RecordView::join(price, &lost.beyond(base));
                 }
             }
         }
-        if !unnamed.is_empty() {
-            // The record may be of any copy. This holds also when another file
-            // has the record whole: a price on the safe side.
-            loss.unsaid = Unsaid::Record;
+        let is_seen = unit.iter().any(|name| after.lost.contains_key(name));
+        let free = price.is_clean() && returned.is_empty() && !is_seen;
+        Loss {
+            price,
+            after,
+            returned,
+            blank,
+            free,
         }
-        loss
+    }
+
+    /// The names of `ip` as they are when the crash that takes them is done: no
+    /// file without its directory, and each lost entry with its owners.
+    fn settle_names(&mut self, ip: IpAddr) {
+        self.prune_entries_without_parents(ip);
+        self.state.note_owners_in_crash(ip, false);
+    }
+
+    /// Whether `name` is a directory whose files are all left of stores that
+    /// the code gave up, or [blank](Self::is_blank).
+    fn held_only_given_up(&self, name: &Name) -> bool {
+        let inside = format!("{}/", name.1);
+        let start = (name.0, inside.clone());
+        let is_inside = |(owner, path): &Name| *owner == name.0 && path.starts_with(&inside);
+        let mut given_up = false;
+        let mut files = (self.state.path_to_file.range(start.clone()..))
+            .take_while(|(name, _)| is_inside(name));
+        let mut lost = (self.state.lost_entries.range(start..)).take_while(|(n, _)| is_inside(n));
+        self.state.directories.contains(name)
+            && files.all(|(name, file_id)| {
+                let file = self.state.files.get(file_id);
+                let left = file.is_some_and(|file| file.given_up);
+                given_up |= left;
+                left || self.is_blank(name, *file_id)
+            })
+            && lost.all(|(_, entry)| entry.empty)
+            && given_up
     }
 
     /// Whether the crash lost a directory that `name` is in, at any depth.
@@ -399,6 +539,8 @@ impl StorageEngine {
             .range(start.clone()..)
             .take_while(|(name, _)| is_inside(name))
             .filter(|(_, file_id)| !self.state.sockets.contains_key(file_id))
+            // The copy in a store that the code gave up is lost already.
+            .filter(|(_, id)| !self.state.files.get(id).is_some_and(|file| file.given_up))
         {
             let store = stores.entry(directory_of(path)).or_default();
             if let Some(file) = self.state.files.get(file_id) {
@@ -493,25 +635,15 @@ impl StorageEngine {
         units.into_iter().map(|(_, names)| names).collect()
     }
 
-    /// Put the durable entry back at `name`. A loss that
-    /// [`loss_of`](Self::loss_of) calls free leaves no lost entry.
-    fn roll_back_entry(&mut self, name: Name, names_stores: bool) {
+    /// Put the durable entry back at `name`. A loss that costs nothing leaves
+    /// no lost entry.
+    fn roll_back_entry(&mut self, name: Name, names_stores: bool) -> RolledBack {
         let visible = self.namespace_entry(&name, false);
         let durable = self.namespace_entry(&name, true);
-        self.state.record_fault(StorageFaultRecord {
-            path: name.1.clone(),
-            kind: StorageFaultKind::DirEntryLost,
-            sectors: None,
-        });
-        self.state
-            .loose_faults
-            .push(crate::SimFaultEvent::StorageDirEntryLost {
-                ip: name.0.to_string(),
-                path: name.1.clone(),
-            });
         let paid = self.in_lost_directory(&name);
         let taken = self.taken_with(&name);
         let holds_nothing = self.held_nothing(&name);
+        let only_given_up = self.held_only_given_up(&name);
         let mut gone = LostEntry {
             was: self.kind_of(&name),
             ..LostEntry::default()
@@ -523,6 +655,9 @@ impl StorageEngine {
                 gone.shards = self.state.records.shards_keyed_in(&file.image);
                 given_up = file.given_up;
             }
+        }
+        let is_file = |entry: &NamespaceEntry| matches!(entry, NamespaceEntry::File(_));
+        if self.state.path_to_file.contains_key(&name) || is_file(&durable) {
             // Its claims name its store too, though the file that showed
             // them is gone.
             [gone.owners, gone.families] = self.state.claims_of(name.0, &name.1);
@@ -547,16 +682,25 @@ impl StorageEngine {
         // file is there again. A store that no shard names yet loses its
         // records all the same.
         let published = self.state.holds_copies(name.0);
+        let mut left = RolledBack::Entry;
         match durable {
             NamespaceEntry::File(file_id) => {
-                let keyed = self.state.files.get(&file_id).is_some_and(|file| {
+                let older = self.state.files.get(&file_id);
+                let keyed = older.is_some_and(|file| {
                     !self.state.records.shards_keyed_in(&file.image).is_empty()
                 });
-                if (published || keyed)
-                    && let Some(file) = self.state.files.get_mut(&file_id)
-                {
-                    let sectors = file.image.sectors();
-                    file.image.mark_damaged(0..sectors);
+                if published || keyed {
+                    let is_empty =
+                        older.is_some_and(|file| !file.given_up && file.image.size() == 0);
+                    let replaces = is_file(&visible);
+                    let costs = is_empty || (replaces && !holds_nothing);
+                    let free = given_up && gone.names_no_shard();
+                    let unseen = (costs && !free && !paid).then_some(gone);
+                    left = RolledBack::Older(Returned {
+                        name: name.clone(),
+                        file_id,
+                        unseen,
+                    });
                 }
                 if let Some(taken) = taken.filter(|_| !paid) {
                     self.state.lost_entries.insert(name.clone(), taken);
@@ -575,13 +719,14 @@ impl StorageEngine {
                 if had_bytes && !paid {
                     gone.empty = holds_nothing;
                     if holds_nothing && names_stores {
-                        assert_reachable!("disk: a crash took back a name that held nothing");
-                    } else if !(given_up && gone.names_no_shard()) {
+                        left = RolledBack::Blank;
+                    } else if !(only_given_up || given_up && gone.names_no_shard()) {
                         self.state.lost_entries.insert(name, taken.unwrap_or(gone));
                     }
                 }
             }
         }
+        left
     }
 
     fn namespace_entry(&self, name: &Name, durable: bool) -> NamespaceEntry {

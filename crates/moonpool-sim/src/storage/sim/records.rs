@@ -794,9 +794,15 @@ fn distinct_shards<'a>(declarations: impl Iterator<Item = &'a Declaration>) -> B
 impl RecordBook {
     /// The shards whose declarations key some byte of `image`.
     pub(crate) fn shards_keyed_in(&self, image: &FileImage) -> BTreeSet<Arc<str>> {
-        distinct_shards(
-            (image.keys().runs()).filter_map(|(_, key)| self.declarations.get(&split_key(key).0)),
-        )
+        distinct_shards(self.declared_in(image))
+    }
+
+    /// The declarations with a key in `image`, and those of the records that
+    /// the code keeps there and that the disk lost whole (a hole).
+    fn declared_in<'a>(&'a self, image: &'a FileImage) -> impl Iterator<Item = &'a Declaration> {
+        let keys = image.keys();
+        (keys.runs().chain(keys.open_holes()))
+            .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
     }
 
     /// The shards of the declarations that `keys` name.
@@ -819,29 +825,9 @@ impl RecordBook {
     /// declarations: their keys count as no key (rule 6).
     pub(crate) fn shards_alive_in(&self, image: &FileImage) -> BTreeSet<Arc<str>> {
         distinct_shards(
-            (image.keys().runs())
-                .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
+            self.declared_in(image)
                 .filter(|declaration| !declaration.abandoned),
         )
-    }
-
-    /// The shards whose declarations key some byte of `image` as of its
-    /// last sync: what a file a crash brings back holds.
-    pub(crate) fn shards_durably_keyed_in(&self, image: &FileImage) -> BTreeSet<Arc<str>> {
-        distinct_shards(
-            (image.keys().runs())
-                .chain(image.durable_keys().runs())
-                .filter_map(|(_, key)| self.declarations.get(&split_key(key).0)),
-        )
-    }
-
-    /// Whether a file that a crash brings back holds a record that names no
-    /// shard, without the abandoned ones.
-    pub(crate) fn holds_unnamed_durably(&self, image: &FileImage) -> bool {
-        (image.keys().runs())
-            .chain(image.durable_keys().runs())
-            .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
-            .any(|declaration| declaration.shard.is_empty() && !declaration.abandoned)
     }
 
     /// The version of the declarations that the disk of `ip` can show: those
@@ -1971,10 +1957,8 @@ impl RecordBook {
         }
         for DiskFile { path, image, .. } in files {
             if fault.lost.iter().any(|lost| lost == path) {
-                let shards: Vec<Arc<str>> = image
-                    .keys()
-                    .runs()
-                    .filter_map(|(_, key)| self.declarations.get(&split_key(key).0))
+                let shards: Vec<Arc<str>> = self
+                    .declared_in(image)
                     .flat_map(|declaration| owners(declaration, fault))
                     .collect();
                 if !shards.is_empty() {
