@@ -62,6 +62,13 @@ impl Part {
         self.bytes.start < bytes.end && bytes.start < self.bytes.end
     }
 
+    /// Leave out the bytes past `size`, when some of the part is before it.
+    fn end_at(&mut self, size: u64) {
+        if self.bytes.start < size {
+            self.bytes.end = self.bytes.end.min(size);
+        }
+    }
+
     /// The bytes of the part in `sector`.
     fn in_sector(&self, sector: u64) -> Range<u64> {
         self.bytes.start.max(sector * SECTOR)..self.bytes.end.min((sector + 1) * SECTOR)
@@ -158,25 +165,19 @@ impl StorageState {
         locations: impl Iterator<Item = &'a moonpool_buggify::record::Location>,
         grows: bool,
     ) {
-        let mut kept = Vec::new();
         let mut parts = Vec::new();
         for at in locations.filter(|at| !at.bytes.is_empty()) {
-            let part = Part {
+            let mut part = Part {
                 path: normalize_path(&at.path).into(),
                 bytes: at.bytes.clone(),
-                missing: if at.kept {
-                    Vec::new()
-                } else {
-                    vec![at.bytes.clone()]
-                },
+                missing: Vec::new(),
             };
             if at.kept {
-                kept.push(part.clone());
+                self.keep_part(owner, &mut part);
+            } else {
+                part.missing.push(at.bytes.clone());
             }
             parts.push(part);
-        }
-        for part in &kept {
-            self.keep_part(owner, part);
         }
         let files: Vec<Arc<str>> = parts.iter().map(|part| Arc::clone(&part.path)).collect();
         let link = (owner, files);
@@ -206,17 +207,29 @@ impl StorageState {
 
     /// The code of `owner` read `kept` whole and writes no more of it: what
     /// an earlier unit misses there is no tear, and what a crash left in its
-    /// whole sectors is no garbage.
-    fn keep_part(&mut self, owner: IpAddr, kept: &Part) {
+    /// whole sectors is no garbage. A file that ends inside `kept` lost only
+    /// bytes that the code does not need (a padding): they are no part of a
+    /// unit from now on, so no later crash takes them again
+    /// ([`Self::clip_units`]).
+    fn keep_part(&mut self, owner: IpAddr, kept: &mut Part) {
         let name = (owner, kept.path.to_string());
         let Some(file_id) = self.path_to_file.get(&name).copied() else {
             return;
         };
         self.unit_bytes_landed(file_id, &kept.bytes);
-        if let Some(file) = self.files.get_mut(&file_id) {
-            let sectors = kept.bytes.start.div_ceil(SECTOR)..kept.bytes.end / SECTOR;
-            file.garbage.retain(|sector, _| !sectors.contains(sector));
-        }
+        let Some(file) = self.files.get_mut(&file_id) else {
+            return;
+        };
+        let sectors = kept.bytes.start.div_ceil(SECTOR)..kept.bytes.end / SECTOR;
+        file.garbage.retain(|sector, _| !sectors.contains(sector));
+        let size = file.image.size();
+        self.on_parts_in(file_id, |unit, at| {
+            let part = &mut unit.parts[at];
+            if part.bytes.end <= kept.bytes.end {
+                part.end_at(size);
+            }
+        });
+        kept.end_at(size);
     }
 
     /// Whether something of `unit` is on the disk or on its way there.
