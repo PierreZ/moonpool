@@ -1,6 +1,9 @@
 //! Namespace resolution: path lookup and what a crash does to unsynced directory entries.
 
-use std::{collections::BTreeMap, net::IpAddr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+};
 
 use super::records::{Hypothesis, directory_of};
 use super::state::{LostEntry, LostName, Name, Unsaid};
@@ -212,8 +215,10 @@ impl StorageEngine {
     /// `names_stores`: whether the code said whose its files are
     /// ([`StorageState::names_stores`]); a name that
     /// [held nothing](Self::held_nothing) is then free to lose.
-    fn loss_of(&self, ip: IpAddr, unit: &[Name], names_stores: bool) -> Hypothesis {
+    pub(super) fn loss_of(&self, ip: IpAddr, unit: &[Name], names_stores: bool) -> Hypothesis {
         let mut loss = Hypothesis::default();
+        // The directories where a file comes back with a record of no shard.
+        let mut unnamed = BTreeSet::new();
         for name in unit {
             let directory = directory_of(&name.1).to_string();
             let durable = self.namespace_entry(name, true);
@@ -222,15 +227,27 @@ impl StorageEngine {
             // claims come back with it.
             if let NamespaceEntry::File(file_id) = durable {
                 let [shards, families] = self.state.claims_of(ip, &name.1);
-                loss.claimed
-                    .entry(directory.clone())
-                    .or_default()
-                    .extend(self.state.expand_families(ip, shards, &families));
-                let keyed = self
-                    .state
-                    .files
-                    .get(&file_id)
-                    .map(|file| self.state.records.shards_durably_keyed_in(&file.image));
+                let claimed = self.state.expand_families(ip, shards, &families);
+                // An entry with no shard would say that a shard claims the
+                // directory.
+                if !claimed.is_empty() {
+                    let there = loss.claimed.entry(directory.clone()).or_default();
+                    there.extend(claimed);
+                }
+                let file = self.state.files.get(&file_id);
+                let given_up = file.is_some_and(|file| file.given_up);
+                let is_visible = self.state.path_to_file.contains_key(name);
+                if given_up && !is_visible {
+                    // Nothing in use is at this name.
+                    loss.given_up.insert(name.1.clone());
+                }
+                let records = &self.state.records;
+                if !given_up && file.is_some_and(|file| records.holds_unnamed_durably(&file.image))
+                {
+                    unnamed.insert(directory.clone());
+                }
+                let keyed =
+                    file.map(|file| self.state.records.shards_durably_keyed_in(&file.image));
                 if let Some(shards) = keyed.filter(|shards| !shards.is_empty()) {
                     loss.lost_keyed.entry(directory).or_default().extend(shards);
                 }
@@ -249,6 +266,21 @@ impl StorageEngine {
             if let Some(entry) = taken {
                 self.state.cost_taken(name, &entry, &mut loss);
             }
+        }
+        // A shard that claims another file of the directory owns the record.
+        // The names of the unit go, and their claims with them.
+        unnamed.retain(|directory| !loss.claimed.contains_key(directory));
+        if !unnamed.is_empty() {
+            for (path, _) in self.state.claimed_files(ip) {
+                if !unit.iter().any(|name| name.1 == path) {
+                    unnamed.remove(directory_of(path));
+                }
+            }
+        }
+        if !unnamed.is_empty() {
+            // The record may be of any copy. This holds also when another file
+            // has the record whole: a price on the safe side.
+            loss.unsaid = Unsaid::Record;
         }
         loss
     }
