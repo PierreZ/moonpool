@@ -66,7 +66,7 @@
 //!         .ok_or("the journal is gone")?;
 //!     assert!(recovery.corrupt.is_empty());
 //!     assert_eq!(journal.meta(), b"vote=3");
-//!     assert!(matches!(journal.state(4), State::Live { .. }));
+//!     assert_eq!(journal.state(4), State::Live);
 //!     let entry = journal.read(9).await?;
 //!     assert_eq!((entry.stamp, entry.payload.as_slice()), (1, &b"set y=9"[..]));
 //!
@@ -86,8 +86,8 @@
 //!   is numeric order, and a journal of positions pays nothing in memory
 //!   for keys it does not use ([`Key`]).
 //! - **A stamp on every write.** [`Batch::put`] and [`Batch::clear`] take a
-//!   `u64` stamp, which [`Entry`], [`State`] and [`ReadError::Damaged`]
-//!   return. A merge keeps it; a damaged entry still reports it.
+//!   `u64` stamp, which [`Entry`], [`State::Corrupt`] and
+//!   [`ReadError::Damaged`] return. A merge keeps it; a damaged entry still reports it.
 //! - **A batch is whole or absent.** After a crash, an open finds every
 //!   write of a committed batch or none of them.
 //! - **Tombstones and a floor.** [`Batch::clear`] removes any range of
@@ -336,7 +336,8 @@ pub use batch::Batch;
 pub use error::{CommitError, Durable, OpenError, ReadError};
 pub use format::{BLOCK, ID_SIZE, INLINE_KEY, Id, MAX_BATCH_RECORDS, META_MAX, RECORD_SIZE};
 pub use journal::{
-    COPY_FLIP, Entry, Journal, JournalConfig, JournalId, Layout, MERGE_BATCH, MERGE_DEAD_PERCENT,
-    Merge, Recovery, Region, SMALL_PAIRS, Scrub, ScrubError, State, destroy,
+    Answer, COPY_FLIP, Entry, Journal, JournalConfig, JournalId, Layout, MERGE_BATCH,
+    MERGE_DEAD_PERCENT, Merge, Recovery, Region, Replay, SMALL_PAIRS, Scrub, ScrubError, State,
+    destroy,
 };
 pub use key::{Key, MAX_KEY};

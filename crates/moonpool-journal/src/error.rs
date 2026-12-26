@@ -189,6 +189,20 @@ pub enum CommitError<K: std::fmt::Debug = u64> {
         /// The key of the copy.
         key: K,
     },
+    /// The hint record of a live key and its entry are both damaged, and the
+    /// batch or the merge needs one of them: nothing on this node says what
+    /// was there. Nothing of the batch was written and the journal is not
+    /// poisoned, but the next open refuses with
+    /// [`OpenError::DoubleFault`]. Rebuild the journal from peers, as after
+    /// [`ScrubError::DoubleFault`](crate::ScrubError::DoubleFault).
+    ///
+    /// No commit or merge answers this yet: the journal holds the identity
+    /// of each live entry in memory.
+    #[error("double fault at key {key:?}: its hint record and its entry are both damaged")]
+    DoubleFault {
+        /// The live key that was lost.
+        key: K,
+    },
     /// An earlier commit failed or was dropped: memory no longer matches the
     /// disk. Reopen.
     #[error("the journal is poisoned by an earlier failure; reopen it")]
@@ -218,5 +232,17 @@ pub enum ReadError<K: std::fmt::Debug = u64> {
         id: crate::Id,
         /// The stamp that survived.
         stamp: u64,
+    },
+    /// The entry and its hint record are both damaged: the key was written,
+    /// and nothing on this node says what was there. The next open refuses
+    /// with [`OpenError::DoubleFault`]. Rebuild the journal from peers, as
+    /// after [`ScrubError::DoubleFault`](crate::ScrubError::DoubleFault).
+    ///
+    /// No read answers this yet: the journal holds the identity of each
+    /// live entry in memory, so it answers [`Damaged`](Self::Damaged).
+    #[error("double fault at key {key:?}: its hint record and its entry are both damaged")]
+    DoubleFault {
+        /// The key asked for.
+        key: K,
     },
 }

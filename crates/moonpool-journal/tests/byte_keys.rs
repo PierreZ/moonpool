@@ -9,8 +9,8 @@ use std::ops::Bound;
 
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_journal::{
-    Batch, CommitError, ID_SIZE, INLINE_KEY, Id, Journal, JournalConfig, JournalId, MAX_KEY,
-    OpenError, ReadError, Recovery, State,
+    Batch, CommitError, ID_SIZE, INLINE_KEY, Id, Journal, JournalConfig, JournalId, Layout,
+    MAX_KEY, OpenError, ReadError, Recovery, State,
 };
 use moonpool_sim::{SimStorageProvider, SimWorld, StorageConfiguration};
 
@@ -138,14 +138,21 @@ async fn check(sim: &mut SimWorld, mut journal: J, keys: &[Vec<u8>], version: u6
             assert_eq!(entry.id, id(key, version), "key of {} bytes", key.len());
             assert_eq!(entry.stamp, stamp(key, version));
             assert_eq!(entry.payload, payload(key, version));
-            assert!(matches!(
-                journal.state(key),
-                State::Live { stamp: s, .. } if s == stamp(key, version)
-            ));
+            assert_eq!(journal.state(key), State::Live);
+            let layout = journal.layout(key).await.expect("read").expect("live");
+            assert_eq!(layout.id, id(key, version));
         }
         journal
     })
     .await
+}
+
+/// Where the live `key` is on the disk.
+async fn layout(sim: &mut SimWorld, journal: &mut J, key: Vec<u8>) -> Layout {
+    sim.drive(journal.layout(key))
+        .await
+        .expect("the journal knows its places")
+        .expect("live")
 }
 
 async fn flip(sim: &mut SimWorld, path: String, offset: u64) {
@@ -185,7 +192,7 @@ fn keys_of_every_length_survive_reopen_in_byte_order() {
         // Long keys only, many in one batch: its key area spans blocks.
         let wide: Vec<Vec<u8>> = (0..12).map(|i| key(b'f' + i, 900)).collect();
         journal = put(&mut sim, journal, &wide, 2).await;
-        let layout = journal.layout(wide[11].clone()).expect("live");
+        let layout = layout(&mut sim, &mut journal, wide[11].clone()).await;
         assert!(layout.key.expect("a long key").bytes.start >= 4096);
         drop(journal);
         let (journal, recovery) = reopen(&mut sim).await.expect("open");
@@ -194,7 +201,7 @@ fn keys_of_every_length_survive_reopen_in_byte_order() {
         let journal = check(&mut sim, journal, &wide, 2).await;
         let mut all: Vec<Vec<u8>> = keys.iter().chain(&wide).cloned().collect();
         all.sort();
-        assert!(journal.keys().map(|(k, _)| k.clone()).eq(all));
+        assert!(journal.keys().map(|(k, _)| k).eq(all));
     });
 }
 
@@ -229,7 +236,7 @@ fn clears_take_every_bound_and_floors_sit_between_prefix_keys() {
         drop(journal);
         let (journal, _) = reopen(&mut sim).await.expect("open");
         assert_eq!(journal.floor(), &vec![0]);
-        let live: Vec<Vec<u8>> = journal.keys().map(|(k, _)| k.clone()).collect();
+        let live: Vec<Vec<u8>> = journal.keys().map(|(k, _)| k).collect();
         assert_eq!(live, vec![b"a".to_vec(), b"ab".to_vec(), b"ba".to_vec()]);
         let journal = check(&mut sim, journal, &live, 1).await;
         // Below the floor and too long: refused before any write.
@@ -372,9 +379,8 @@ fn a_damaged_key_area_is_rebuilt_from_the_entry_and_repaired_by_scrub() {
         journal = put(&mut sim, journal, &[long.clone(), b"s".to_vec()], 1).await;
         // A later batch: the damaged one is not the last.
         journal = put(&mut sim, journal, &[b"t".to_vec()], 1).await;
-        let area = journal
-            .layout(long.clone())
-            .expect("live")
+        let area = layout(&mut sim, &mut journal, long.clone())
+            .await
             .key
             .expect("long");
         drop(journal);
@@ -410,7 +416,7 @@ fn a_scrub_repairs_both_the_hint_and_the_key_area_of_a_long_key() {
         let mut journal = create(&mut sim).await;
         journal = put(&mut sim, journal, &[long.clone(), b"s".to_vec()], 1).await;
         journal = put(&mut sim, journal, &[b"t".to_vec()], 1).await;
-        let layout = journal.layout(long.clone()).expect("live");
+        let layout = layout(&mut sim, &mut journal, long.clone()).await;
         let area = layout.key.expect("long");
         drop(journal);
         // The hint record and the key area copy: only the entry holds the
@@ -460,7 +466,7 @@ fn a_scrub_repairs_the_padding_of_the_key_area() {
         // A short key last: the last long key owns the padding.
         journal = put(&mut sim, journal, &[long.clone(), b"s".to_vec()], 1).await;
         journal = put(&mut sim, journal, &[b"t".to_vec()], 1).await;
-        let layout = journal.layout(long.clone()).expect("live");
+        let layout = layout(&mut sim, &mut journal, long.clone()).await;
         let area = layout.key.expect("long");
         flip(&mut sim, area.path.clone(), area.bytes.end + 1000).await;
         let journal = run(&mut sim, move |_| async move {
@@ -486,7 +492,7 @@ fn a_long_key_lost_in_both_copies_refuses_to_open() {
         let mut journal = create(&mut sim).await;
         journal = put(&mut sim, journal, std::slice::from_ref(&long), 1).await;
         journal = put(&mut sim, journal, &[b"t".to_vec()], 1).await;
-        let layout = journal.layout(long).expect("live");
+        let layout = layout(&mut sim, &mut journal, long).await;
         let area = layout.key.expect("long");
         drop(journal);
         flip(&mut sim, area.path.clone(), area.bytes.start + 7).await;
@@ -510,7 +516,7 @@ fn damage_reports_the_key_and_its_stamp() {
         let mut journal = create(&mut sim).await;
         // The last batch: the open reads its entries and finds the damage.
         journal = put(&mut sim, journal, std::slice::from_ref(&long), 5).await;
-        let entry = journal.layout(long.clone()).expect("live").entry;
+        let entry = layout(&mut sim, &mut journal, long.clone()).await.entry;
         drop(journal);
         // The payload's last byte: header and key stay whole.
         flip(&mut sim, entry.path.clone(), entry.bytes.end - 1).await;
