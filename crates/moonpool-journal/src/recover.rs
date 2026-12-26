@@ -219,6 +219,8 @@ impl Hints {
             return Ok(());
         }
         let to = to.max(range.start.saturating_add(least)).min(end);
+        // The old window goes before the new one comes.
+        self.bytes = Vec::new();
         let read = read_bytes(file, range.start, usize_of(to - range.start)).await?;
         *self =
             Self::window(range.start, read.to_vec(), self.tag).with_unreadable(read.unreadable());
@@ -419,12 +421,12 @@ pub(crate) fn hint_at(
 /// The size of the batch that starts at `hint_off` and `data_off`: from a
 /// valid record of it in its first hint block, or from its first entry
 /// (which comes back, read), or from a valid record of it in any later
-/// hint block.
+/// hint block that `hints` holds.
 ///
-/// Every hint record of a batch witnesses it, the last of its 65 535 too:
-/// a batch whose first hint block and first entry are both damaged is still
-/// found here, and the scan refuses it as a double fault instead of taking
-/// it for the end of the log.
+/// With the whole file in `hints`, every hint record of a batch witnesses
+/// it, the last of its 65 535 too: a batch whose first hint block and first
+/// entry are both damaged is still found here, and the scan refuses it as a
+/// double fault instead of taking it for the end of the log.
 pub(crate) async fn batch_size<F: LocalStorageFile>(
     files: Files<'_, F>,
     hints: &Hints,
