@@ -161,6 +161,7 @@ SimulationBuilder::new()
 | `chaos_duration(d)` | The window in which new faults may be injected. | [Chaos in Moonpool](./07-chaos.md) |
 | `enable_chaos(surfaces)` | Enable `Chaos` surfaces with a `ChaosMode` each. | this chapter, [Swarm Testing](./28-swarm-testing.md) |
 | `swarm_operations()` | Per-seed subset of each workload's operation alphabet via `swarm_op_enabled`. | [Designing Workloads](./19-designing-workloads.md#swarm-the-alphabet) |
+| `buggify_activation(chance)` | The chance that a buggify site is active in a seed. 0.5 by default; `0.0` for a run that a person watches. | [Buggify](./08-buggify.md) |
 | `set_iterations(n)` | `IterationControl::FixedCount(n)`. | this chapter |
 | `until_coverage_stable(plateau, cap)` | `IterationControl::UntilCoverageStable`. The default is `(10, 1000)`. | [Running and Observing](./05-running.md#stop-conditions) |
 | `set_debug_seeds(seeds)` | Use these seeds first. | [Reproducing](./21-reproducing.md) |

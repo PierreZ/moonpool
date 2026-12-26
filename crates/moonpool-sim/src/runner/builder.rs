@@ -110,7 +110,7 @@ pub(super) enum TimelineCapture {
 /// |----------|---------|
 /// | The system under test | [`processes`](Self::processes), [`cluster`](Self::cluster), [`tags`](Self::tags) |
 /// | The test driver | [`workload_factory`](Self::workload_factory), [`workloads`](Self::workloads), [`workload`](Self::workload) |
-/// | Chaos | [`enable_chaos`](Self::enable_chaos), [`chaos_duration`](Self::chaos_duration), [`fault_factory`](Self::fault_factory), [`network_fault_mask`](Self::network_fault_mask), [`storage_fault_mask`](Self::storage_fault_mask), [`faults`](Self::faults), [`only`](Self::only), [`swarm_operations`](Self::swarm_operations) |
+/// | Chaos | [`enable_chaos`](Self::enable_chaos), [`chaos_duration`](Self::chaos_duration), [`fault_factory`](Self::fault_factory), [`network_fault_mask`](Self::network_fault_mask), [`storage_fault_mask`](Self::storage_fault_mask), [`faults`](Self::faults), [`only`](Self::only), [`swarm_operations`](Self::swarm_operations), [`buggify_activation`](Self::buggify_activation) |
 /// | Deployment shape | [`link_latency`](Self::link_latency), [`tcp_send_window_bytes`](Self::tcp_send_window_bytes), [`accept_backlog_capacity`](Self::accept_backlog_capacity), [`udp_receive_buffer_bytes`](Self::udp_receive_buffer_bytes), [`max_spawns`](Self::max_spawns) |
 /// | Checks and observation | [`invariant`](Self::invariant), [`invariant_fn`](Self::invariant_fn), [`trace_level`](Self::trace_level), [`capture_timeline`](Self::capture_timeline), [`metrics_factory`](Self::metrics_factory), [`check_determinism`](Self::check_determinism) |
 /// | Seeds and stopping | [`until_coverage_stable`](Self::until_coverage_stable), [`set_iterations`](Self::set_iterations), [`set_debug_seeds`](Self::set_debug_seeds), [`replay_timeline`](Self::replay_timeline), [`run_time_budget`](Self::run_time_budget), [`wall_clock_budget`](Self::wall_clock_budget), [`corpus_file`](Self::corpus_file), `enable_exploration` (feature `exploration`) |
@@ -170,6 +170,9 @@ pub struct SimulationBuilder<P: ProviderBundle = SimProviders> {
     /// Internal flag (not a public builder method) so the opt-in stays inside the
     /// `enable_chaos`/`Chaos` model.
     pub(super) buggify_knobs: bool,
+    /// The chance that a buggify site is active in a seed
+    /// ([`Self::buggify_activation`]).
+    pub(super) buggify_activation: f64,
     pub(super) swarm_operations: bool,
     /// Run every seed twice and fail it when the second run's draw
     /// fingerprints differ from the first's (see
@@ -219,6 +222,10 @@ pub struct SimulationBuilder<P: ProviderBundle = SimProviders> {
     /// Builds each process boot's and each workload's providers bundle.
     pub(super) providers: Arc<ProviderFactory<P>>,
 }
+
+/// The default [`SimulationBuilder::buggify_activation`]: a site is active
+/// on half the seeds.
+pub const DEFAULT_BUGGIFY_ACTIVATION: f64 = 0.5;
 
 /// The default [`SimulationBuilder::max_spawns`] cap.
 pub const DEFAULT_MAX_SPAWNS: usize = 16;
@@ -290,6 +297,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             accept_backlog_capacity: None,
             udp_receive_buffer_bytes: None,
             buggify_knobs: false,
+            buggify_activation: DEFAULT_BUGGIFY_ACTIVATION,
             swarm_operations: false,
             check_determinism: false,
             trace_level: tracing::level_filters::LevelFilter::INFO,
@@ -1508,6 +1516,35 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     #[must_use]
     pub fn swarm_operations(mut self) -> Self {
         self.swarm_operations = true;
+        self
+    }
+
+    /// Set the chance that a buggify site is active in a seed, from 0.0 to
+    /// 1.0. The default is [`DEFAULT_BUGGIFY_ACTIVATION`].
+    ///
+    /// A site is a `buggify!`, a `buggify_knob!` or a `hint!` of the code
+    /// under test. It decides once per seed if it is active, and an active
+    /// site then fires at its own rate.
+    ///
+    /// `0.0` is for a run that a person watches, such as a
+    /// [`live`](Self::live) run on a web page: no site fires by itself, from
+    /// the first step on, and a fault injector that follows the person's
+    /// commands still works. Together with no
+    /// [`enable_chaos`](Self::enable_chaos), such a run draws no fault. The
+    /// code still sees [`is_simulated`](moonpool_buggify::is_simulated), and
+    /// [`set_activation`](crate::set_activation) still turns a named site on.
+    ///
+    /// Do not lower it in a test campaign: the sites are there to find bugs.
+    ///
+    /// A site draws its activation from the simulation stream whatever the
+    /// chance is, but only an active site draws on each call. So another
+    /// value gives another run of the same seed.
+    ///
+    /// A value out of range, or not a number, makes [`run`](Self::run)
+    /// return [`SimulationError::InvalidConfiguration`].
+    #[must_use]
+    pub fn buggify_activation(mut self, chance: f64) -> Self {
+        self.buggify_activation = chance;
         self
     }
 
