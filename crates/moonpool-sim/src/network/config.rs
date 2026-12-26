@@ -564,7 +564,8 @@ pub struct ChaosConfiguration {
     /// own cooldown, and it picks a direction the way random close does: this
     /// side's sends, the peer's sends, or both. A black-holed connection never recovers; only a new
     /// connection is clean. An abort (`RST`) still reaches the peer, as a
-    /// kernel reset would once the host is back. Recovery mode stops new
+    /// kernel reset would once the host is back; the RST that a closed socket
+    /// answers late data with does not. Recovery mode stops new
     /// black holes but keeps the ones in force. Off by default.
     pub black_hole_probability: f64,
 

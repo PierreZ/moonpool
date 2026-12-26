@@ -318,3 +318,38 @@ fn a_black_hole_swallows_the_reset_of_a_closed_socket() {
     let mut byte = [0_u8; 1];
     assert!(poll_read_once(&mut client, &mut byte).is_pending());
 }
+
+/// A socket that its peer reset sends nothing when it is dropped, with or
+/// without unread bytes: no RST waits on the wire, and the pair is gone.
+#[test]
+fn a_drop_after_a_reset_behind_a_fin_is_silent() {
+    for reply in [&b""[..], &b"unread"[..]] {
+        let (mut sim, mut client, mut server) = connected();
+        drive(&mut sim, server.write_all(reply)).expect("reply accepted");
+        drop(server);
+        drive(&mut sim, client.write_all(b"late")).expect("the client cannot know yet");
+        sim.run_until_empty();
+        assert!(sim.is_send_closed(client.connection_id()));
+        drop(client);
+        assert_eq!(sim.pending_event_count(), 0, "nothing goes on the wire");
+    }
+}
+
+/// A partition holds the closer's reply and FIN, and the late bytes reach it
+/// first: the closed socket drops what it had queued, so the writer sees a
+/// reset with no FIN before it.
+#[test]
+fn a_reset_that_overtakes_the_fin_loses_the_queued_reply() {
+    let (mut sim, mut client, mut server) = connected();
+    sim.partition_pair(server_ip(), client_ip(), Duration::from_secs(5));
+    assert!(matches!(
+        poll_write_once(&mut server, b"reply"),
+        Poll::Ready(Ok(5))
+    ));
+    assert!(sim.step(), "the reply stalls under the cut");
+    drop(server);
+    drive(&mut sim, client.write_all(b"late")).expect("the client cannot know yet");
+    let mut byte = [0_u8; 1];
+    let error = drive(&mut sim, client.read(&mut byte)).expect_err("the reply is gone");
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+}

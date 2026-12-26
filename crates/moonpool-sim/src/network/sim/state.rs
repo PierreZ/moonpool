@@ -91,9 +91,10 @@ pub(crate) enum InFlightPayload {
     Data(Vec<u8>),
     /// A graceful close; always the last item of a stream.
     Fin,
-    /// A reset from an endpoint whose process died or whose application
-    /// aborted it; always the last item of a stream. It lands like data: behind the bytes already on the wire,
-    /// after the link latency, and never across a partition.
+    /// A reset from an endpoint whose process died, whose application
+    /// aborted it, or that was closed when data reached it; always the last
+    /// item of a stream. It lands like data: behind the bytes already on the
+    /// wire, after the link latency, and never across a partition.
     Rst,
 }
 
@@ -128,6 +129,7 @@ impl ConnectionFlags {
     const RESET_ON_ARRIVAL: u16 = 1 << 11;
     const APP_RELEASED: u16 = 1 << 12;
     const FIN_QUEUED: u16 = 1 << 13;
+    const PEER_RESET: u16 = 1 << 14;
 
     fn get(self, mask: u16) -> bool {
         (self.0 & mask) != 0
@@ -244,6 +246,17 @@ impl ConnectionFlags {
 
     pub(crate) fn set_fin_queued(&mut self, value: bool) {
         self.set_bit(Self::FIN_QUEUED, value);
+    }
+
+    /// The peer's RST landed here behind its FIN: the send side is gone, the
+    /// application still reads, and this endpoint sends nothing any more, not
+    /// even an RST of its own when it closes.
+    pub(crate) fn peer_reset(self) -> bool {
+        self.get(Self::PEER_RESET)
+    }
+
+    pub(crate) fn set_peer_reset(&mut self, value: bool) {
+        self.set_bit(Self::PEER_RESET, value);
     }
 }
 

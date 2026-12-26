@@ -570,13 +570,17 @@ impl NetworkSimulation {
         self.put_last_in_flight(id, InFlightPayload::Fin, now, actions);
     }
 
-    /// Put `id`'s RST on the wire, behind every item in flight.
+    /// Put `id`'s RST on the wire, behind every item in flight. An endpoint
+    /// that its peer reset already is silent.
     pub(super) fn put_rst_in_flight(
         &mut self,
         id: ConnectionId,
         now: Duration,
         actions: &mut NetworkActions,
     ) {
+        if self.connection(id).is_some_and(|c| c.flags.peer_reset()) {
+            return;
+        }
         self.put_last_in_flight(id, InFlightPayload::Rst, now, actions);
     }
 

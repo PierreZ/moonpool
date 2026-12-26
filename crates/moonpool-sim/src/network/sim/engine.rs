@@ -1437,11 +1437,12 @@ impl NetworkSimulation {
         // discarded are lost: a FIN now would let the peer take a cut stream
         // as complete, so this close is a reset too.
         let fin_sent = self.connection(id).is_some_and(|c| c.flags.fin_queued());
-        let cut = send_closed && !fin_sent;
+        let peer_reset = self.connection(id).is_some_and(|c| c.flags.peer_reset());
+        let cut = send_closed && !fin_sent && !peer_reset;
         if cut {
             crate::assert_reachable!("network: a close after a send-side cut sends an RST");
         }
-        if cut || self.has_readable_data(id) {
+        if cut || peer_reset || self.has_readable_data(id) {
             return self.abort_endpoint(id, now);
         }
         // A send side already shut by `shutdown_send` has its FIN on the
@@ -1526,6 +1527,7 @@ impl NetworkSimulation {
         let Some(c) = self.state.connections.get_mut(&id) else {
             return;
         };
+        c.flags.set_peer_reset(true);
         c.flags.set_send_closed(true);
         c.flags.set_send_in_progress(false);
         c.flags.set_send_stalled(false);
