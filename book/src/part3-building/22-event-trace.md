@@ -19,6 +19,7 @@ The scheduler coordinates delayed work without owning resource state. It hands `
 | `Network(ProcessSendBuffer)` | The next chunk of a connection's send queue goes onto the wire. | `network/sim/delivery.rs` |
 | `Network(Delivery { connection_id, seq })` | An in-flight item (data or FIN) reached its delivery time. A wake-up, not a payload: the item still sits in the sender's flight, so a partition injected after scheduling still decides its fate. | `network/sim/delivery.rs` |
 | `Network(PartitionRestore / SendPartitionClear / RecvPartitionClear)` | An expired cut is removed and held items are re-timed. | `network/sim/faults.rs` |
+| `Network(ConnectsReleased)` | A partition ended: the connects that it held go on. | `network/sim/engine.rs` |
 | `Network(ClogClear / ReadClogClear)` | A clog expires, only if the event still matches the active deadline. | `network/sim/faults.rs` |
 | `Network(Maintenance)` | A wake-up to evaluate network maintenance at this time. | `network/sim/engine.rs` |
 | `Storage(StorageEvent)` | One exact read, write, sync or set-length completes, by operation id and handle id. | `storage/sim/complete.rs`, scheduled in `storage/sim/engine.rs` |

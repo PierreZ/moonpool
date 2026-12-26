@@ -80,6 +80,8 @@ A partition cuts one direction between two IPs. Random partitions arrive as a Po
 
 A partition **stalls** the bytes of a stream. It never drops them. (It does drop [datagrams](#datagrams).) A chunk queued or in flight on the cut direction freezes where it is and is re-timed by the length of the cut when the partition heals, with no new random draw. The peer reads the original bytes in order, or sees the connection fail. It never reads a later chunk in place of a missing one, which would corrupt the next frame of h2 on the same connection. A FIN is a chunk like any other, so the peer sees the last bytes, then EOF, never EOF first.
 
+A partition also holds a **connect**. A TCP handshake crosses the link in both directions, so a cut of one direction is enough: `connect` waits, and it returns at the heal, with no new random draw. The answer comes from the server that listens at the heal: it refuses the connect when nothing listens there, and a server that restarted during the cut takes it. When the cut lasts, the connect fails with `TimedOut` 127 simulated seconds after the call, which is where Linux stops its SYN retries. A connect that already waits for room in a full accept backlog does not see the cut before the listener has room. Put a timeout around a connect, as in production.
+
 A scripted injector cuts and heals by hand:
 
 ```rust

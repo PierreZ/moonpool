@@ -68,10 +68,7 @@ fn tick_maintenance(sim: &mut SimWorld, ticks: usize) {
 #[test]
 fn recovery_mode_stops_new_random_partitions() {
     let mut config = NetworkConfiguration::fast_local();
-    config.chaos.partition_rate = f64::INFINITY;
-    config.chaos.partition_duration = Duration::from_millis(50)..Duration::from_millis(51);
-    config.chaos.partition_strategy = PartitionStrategy::IsolateSingle;
-    let mut sim = SimWorld::new_with_network_config_and_seed(config, 20_260_901);
+    let mut sim = SimWorld::new_with_network_config_and_seed(config.clone(), 20_260_901);
 
     // Two connected endpoints give the partition roller something to cut.
     let server = sim.network_provider(ip(2));
@@ -80,6 +77,11 @@ fn recovery_mode_stops_new_random_partitions() {
     let _client_stream = drive(&mut sim, client.connect("10.0.1.2:8080")).expect("connect");
     let (_server_stream, _) = drive(&mut sim, listener.accept()).expect("accept");
 
+    // Only now: a partition at every tick would let no connect through.
+    config.chaos.partition_rate = f64::INFINITY;
+    config.chaos.partition_duration = Duration::from_millis(50)..Duration::from_millis(51);
+    config.chaos.partition_strategy = PartitionStrategy::IsolateSingle;
+    sim.set_network_config(config);
     tick_maintenance(&mut sim, 4);
     assert!(
         sim.is_partitioned(ip(1), ip(2)) || sim.is_partitioned(ip(2), ip(1)),

@@ -130,6 +130,7 @@ impl ConnectionFlags {
     const APP_RELEASED: u16 = 1 << 12;
     const FIN_QUEUED: u16 = 1 << 13;
     const PEER_RESET: u16 = 1 << 14;
+    const IN_HANDSHAKE: u16 = 1 << 15;
 
     fn get(self, mask: u16) -> bool {
         (self.0 & mask) != 0
@@ -224,6 +225,16 @@ impl ConnectionFlags {
 
     pub(crate) fn set_reset_on_arrival(&mut self, value: bool) {
         self.set_bit(Self::RESET_ON_ARRIVAL, value);
+    }
+
+    /// The server end of a connect that no listener has yet: on a real server,
+    /// no socket exists for it.
+    pub(crate) fn in_handshake(self) -> bool {
+        self.get(Self::IN_HANDSHAKE)
+    }
+
+    pub(crate) fn set_in_handshake(&mut self, value: bool) {
+        self.set_bit(Self::IN_HANDSHAKE, value);
     }
 
     /// The application dropped its stream: no handle will ever ask about
