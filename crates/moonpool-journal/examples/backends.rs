@@ -591,7 +591,7 @@ async fn reopen<P: LocalStorageProvider>(
         return Err(format!("recovery found damage: {recovery:?}").into());
     }
     let replaying = Instant::now();
-    let entries = journal.replay(..).await?;
+    let entries = journal.replay(.., u64::MAX).await?.entries;
     let replay = replaying.elapsed();
     for (_, entry) in &entries {
         if let Err(error) = entry {

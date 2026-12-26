@@ -255,7 +255,7 @@ The engine says whether a fault may land. Two more tools shape where random faul
 
 ```rust
 // Inside a process: aim this disk's faults at the journal's newest record.
-let layout = journal.layout(position).expect("a live position");
+let layout = journal.layout(position).await?.expect("a live position");
 let focus = FaultFocus::new()
     .background(0.1) // the zeros, barely
     .spot(&layout.record.path, layout.record.bytes.clone(), 8.0);

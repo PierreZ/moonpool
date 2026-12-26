@@ -54,13 +54,15 @@ kv.commit(batch).await?;
 | Type or method | Role |
 |---|---|
 | `Journal<P, K = u64>` | `create`, `open` (recover), `commit`, `read`, `replay`, `keys`, over any `LocalStorageProvider`; `Send` when `P` is. `K` is `u64` (positions) or `Vec<u8>` (byte keys up to `MAX_KEY`, 4 KiB) |
+| `Journal::replay` / `Replay` | The keys of a range, in order, up to a limit in bytes, each with what a read answers, and the key where the limit stopped it |
 | `Key` | The sealed trait of the two key types: bytes on disk, compared as bytes |
 | `Journal::peek_meta` | Read a closed journal's metainfo without recovery, repair or sync (`u64` keys). Only an open makes the value safe to act on |
 | `Batch` | What one commit makes durable, whole or not at all: `put`, `clear`, `truncate_prefix`, `set_meta` |
 | `JournalConfig` | The size at which a data file rolls (`max_file_size`, bitcask's knob); the step by which the active files grow ahead with zeros (`grow_step`); the longest key (`max_key_len`); direct I/O; the shard the journal is one copy of (`shard`): each put is then declared to the simulator with `record!`, its key's record id the identifier (the position, or a 64-bit hash of a byte key), so damage costs one key, not the whole copy, and a snapshot put with `Batch::put_for` costs each key that it replaced |
 | `Id` / `JournalId` | The caller's 24-byte identity per entry; the journal's own identity |
-| `State` / `Entry` / `Recovery` | What a key holds (`Live`, `Corrupt`, each with its stamp); an entry read back (key, stamp, id, payload); what opening found and repaired |
-| `Journal::layout` / `Layout` / `Region` | The file and byte range of a key's hint record, its copy in the key area (long keys), and its entry, for diagnostics |
+| `State` / `Entry` / `Recovery` | What a key holds, known without a read (`Empty`, `Live`, or `Corrupt` with the identity and the stamp that survived); an entry read back (key, stamp, id, payload); what opening found and repaired |
+| `Journal::damaged` | The keys whose entry is known damaged, with their identity, without a walk of all keys |
+| `Journal::layout` / `Layout` / `Region` | Async: the identity, and the file and byte range of a key's hint record, its copy in the key area (long keys), and its entry, for diagnostics |
 | `Journal::pairs` | The numbers of the file pairs on disk |
 | `destroy` | Deletes a journal that the caller gives up. A crash that cuts the deletion leaves the whole journal, `OpenError::MetaLost` or nothing, never a shorter journal |
 | `OpenError` / `CommitError` / `ReadError` / `Durable` | Operating errors versus evidence of damage (`OpenError::is_evidence`) |
@@ -72,7 +74,7 @@ kv.commit(batch).await?;
   8 bytes big-endian, so byte order is numeric order.
 - **A stamp on every write.** `put` and `clear` take a `u64` stamp, the
   caller's (a time, a logical clock, a versionstamp), as bitcask keeps a
-  timestamp. Reads, states and damage reports return it; a merge keeps it.
+  timestamp. Reads and damage reports return it; a merge keeps it.
 - **A batch is whole or absent** after a crash.
 - **Tombstones and a floor.** `clear` removes any range of keys, with any
   bounds, an unbounded end too. `truncate_prefix` raises the floor and deletes

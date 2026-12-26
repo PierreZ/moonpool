@@ -10,7 +10,7 @@ use std::task::Poll;
 
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
 use moonpool_journal::{
-    Batch, COPY_FLIP, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId,
+    Batch, COPY_FLIP, CommitError, Durable, ID_SIZE, Id, Journal, JournalConfig, JournalId, Layout,
     MERGE_BATCH, Merge, OpenError, ReadError, Recovery, Scrub, ScrubError, State, destroy,
 };
 use moonpool_sim::{
@@ -136,6 +136,25 @@ async fn read(
     .await
 }
 
+/// The live `position` carries the identity and the stamp of its put at
+/// `version`, in its entry and in its layout.
+async fn assert_written(sim: &mut SimWorld, mut journal: J, position: u64, version: u64) -> J {
+    assert_eq!(
+        layout(sim, &mut journal, position).await.id,
+        id(position, version)
+    );
+    let (journal, entry) = run(sim, move |_| async move {
+        let entry = journal.read(position).await;
+        (journal, entry)
+    })
+    .await;
+    let entry = entry.expect("intact");
+    assert_eq!(entry.key, position);
+    assert_eq!(entry.id, id(position, version));
+    assert_eq!(entry.stamp, stamp(position, version));
+    journal
+}
+
 /// Flip one bit of `path` at `offset`: bit rot at an exact spot.
 async fn flip(sim: &mut SimWorld, path: String, offset: u64) {
     run(sim, |provider| async move {
@@ -170,9 +189,27 @@ async fn names(sim: &mut SimWorld) -> Vec<String> {
     names
 }
 
+/// Where the live `position` is on the disk, stepping the world until the
+/// journal knows it.
+async fn layout(sim: &mut SimWorld, journal: &mut J, position: u64) -> Layout {
+    sim.drive(layout_now(journal, position)).await
+}
+
+/// Where the live `position` is on the disk, in a world that runs.
+async fn layout_now(journal: &mut J, position: u64) -> Layout {
+    let layout = journal.layout(position).await;
+    layout
+        .expect("the journal knows its places")
+        .expect("a live position")
+}
+
 /// A byte of `position`'s hint record, and a byte of its payload.
-fn spots(journal: &J, position: u64) -> ((String, u64), (String, u64)) {
-    let layout = journal.layout(position).expect("a live position");
+async fn spots(
+    sim: &mut SimWorld,
+    journal: &mut J,
+    position: u64,
+) -> ((String, u64), (String, u64)) {
+    let layout = layout(sim, journal, position).await;
     (
         (layout.record.path, layout.record.bytes.start + 30),
         (layout.entry.path, layout.entry.bytes.end - 1),
@@ -181,8 +218,8 @@ fn spots(journal: &J, position: u64) -> ((String, u64), (String, u64)) {
 
 /// A byte of `position`'s entry header: damage there leaves nothing of the
 /// entry, where a payload byte leaves its header.
-fn header_spot(journal: &J, position: u64) -> (String, u64) {
-    let layout = journal.layout(position).expect("a live position");
+async fn header_spot(sim: &mut SimWorld, journal: &mut J, position: u64) -> (String, u64) {
+    let layout = layout(sim, journal, position).await;
     (layout.entry.path, layout.entry.bytes.start + 30)
 }
 
@@ -219,14 +256,8 @@ fn positions_in_any_order_survive_reopen() {
             let (back, bytes) = read(&mut sim, journal, position).await;
             journal = back;
             assert_eq!(bytes.expect("intact"), payload(position, version, len));
-            assert_eq!(
-                journal.state(position),
-                State::Live {
-                    id: id(position, version),
-                    len: u32::try_from(len).expect("small"),
-                    stamp: stamp(position, version),
-                }
-            );
+            assert_eq!(journal.state(position), State::Live);
+            journal = assert_written(&mut sim, journal, position, version).await;
         }
     });
 }
@@ -510,8 +541,8 @@ fn a_clear_reaches_the_last_position_and_stays_across_a_reopen() {
 fn a_damaged_hint_record_is_rebuilt_from_its_intact_entry() {
     runtime().block_on(async {
         let mut sim = sim(5);
-        let journal = five(&mut sim).await;
-        let ((hint, at), _) = spots(&journal, 3);
+        let mut journal = five(&mut sim).await;
+        let ((hint, at), _) = spots(&mut sim, &mut journal, 3).await;
         drop(journal);
         flip(&mut sim, hint, at).await;
         let (journal, recovery) = reopen(&mut sim).await.expect("one fault never refuses");
@@ -526,22 +557,25 @@ fn a_damaged_hint_record_is_rebuilt_from_its_intact_entry() {
 fn a_damaged_entry_under_an_intact_hint_is_reported_by_identity_never_dropped() {
     runtime().block_on(async {
         let mut sim = sim(6);
-        let journal = five(&mut sim).await;
-        let (_, (entry, at)) = spots(&journal, 2);
+        let mut journal = five(&mut sim).await;
+        let (_, (entry, at)) = spots(&mut sim, &mut journal, 2).await;
         drop(journal);
         flip(&mut sim, entry, at).await;
         // Before the last batch, the open trusts the hint; the read finds
         // the damage and names the entry.
         let (journal, _) = reopen(&mut sim).await.expect("reopen");
-        assert!(matches!(journal.state(2), State::Live { .. }));
+        assert_eq!(journal.state(2), State::Live);
         let (mut journal, bytes) = read(&mut sim, journal, 2).await;
         assert!(
             matches!(bytes, Err(ReadError::Damaged { key: 2, id, .. }) if id == id_of(2)),
             "{bytes:?}"
         );
-        let replay = run(&mut sim, move |_| async move { journal.replay(..).await })
-            .await
-            .expect("replay");
+        let replay = run(&mut sim, move |_| async move {
+            journal.replay(.., u64::MAX).await
+        })
+        .await
+        .expect("replay")
+        .entries;
         let damaged: Vec<u64> = replay
             .iter()
             .filter(|(_, read)| read.is_err())
@@ -559,8 +593,8 @@ fn a_damaged_entry_under_an_intact_hint_is_reported_by_identity_never_dropped() 
 fn a_read_that_finds_damage_marks_the_entry_corrupt_and_the_scrub_does_not_report_it_again() {
     runtime().block_on(async {
         let mut sim = sim(6);
-        let journal = five(&mut sim).await;
-        let (_, (entry, at)) = spots(&journal, 2);
+        let mut journal = five(&mut sim).await;
+        let (_, (entry, at)) = spots(&mut sim, &mut journal, 2).await;
         drop(journal);
         flip(&mut sim, entry, at).await;
         let (journal, _) = reopen(&mut sim).await.expect("reopen");
@@ -572,11 +606,13 @@ fn a_read_that_finds_damage_marks_the_entry_corrupt_and_the_scrub_does_not_repor
         // The caller knows the damage: the journal keeps it, so a scrub of a
         // running node does not report it again after each reopen.
         assert!(matches!(journal.state(2), State::Corrupt { .. }));
+        assert_eq!(known_damage(&journal), [(2, id_of(2))]);
         let (journal, pass) = scrub_pass(&mut sim, journal, 64 << 10).await;
         assert_eq!(pass.damaged, Vec::new(), "known damage is not news");
         // A write of the key ends the damage.
         let journal = put(&mut sim, journal, &[(2, 2, 100)]).await;
-        assert!(matches!(journal.state(2), State::Live { .. }));
+        assert_eq!(journal.state(2), State::Live);
+        assert_eq!(known_damage(&journal), []);
         let (_, bytes) = read(&mut sim, journal, 2).await;
         assert_eq!(bytes.expect("written again"), payload(2, 2, 100));
     });
@@ -586,18 +622,18 @@ fn a_read_that_finds_damage_marks_the_entry_corrupt_and_the_scrub_does_not_repor
 fn a_replay_that_finds_damage_marks_the_entry_corrupt() {
     runtime().block_on(async {
         let mut sim = sim(6);
-        let journal = five(&mut sim).await;
-        let (_, (entry, at)) = spots(&journal, 2);
+        let mut journal = five(&mut sim).await;
+        let (_, (entry, at)) = spots(&mut sim, &mut journal, 2).await;
         drop(journal);
         flip(&mut sim, entry, at).await;
         let (mut journal, _) = reopen(&mut sim).await.expect("reopen");
-        assert!(matches!(journal.state(2), State::Live { .. }));
+        assert_eq!(journal.state(2), State::Live);
         let (journal, replay) = run(&mut sim, move |_| async move {
-            let replay = journal.replay(..).await;
+            let replay = journal.replay(.., u64::MAX).await;
             (journal, replay)
         })
         .await;
-        let replay = replay.expect("replay");
+        let replay = replay.expect("replay").entries;
         assert!(
             replay
                 .iter()
@@ -610,8 +646,89 @@ fn a_replay_that_finds_damage_marks_the_entry_corrupt() {
     });
 }
 
+#[test]
+fn a_replay_stops_at_its_limit_and_goes_on_from_there() {
+    runtime().block_on(async {
+        let mut sim = sim(6);
+        let mut journal = five(&mut sim).await;
+        let (_, (entry, at)) = spots(&mut sim, &mut journal, 2).await;
+        flip(&mut sim, entry, at).await;
+        // An entry of `five`: its header, its key and 100 bytes, padded.
+        let entry = (72_u64 + 8 + 100).next_multiple_of(8);
+        // The range, the limit, the positions of each part.
+        let cases: [(_, u64, &[&[u64]]); 7] = [
+            (1..6, 0, &[&[1], &[2], &[3], &[4], &[5]]),
+            (1..6, entry, &[&[1], &[2], &[3], &[4], &[5]]),
+            (1..6, 2 * entry - 1, &[&[1], &[2], &[3], &[4], &[5]]),
+            (1..6, 2 * entry, &[&[1, 2], &[3, 4], &[5]]),
+            (2..5, 3 * entry, &[&[2, 3, 4]]),
+            (0..4, u64::MAX, &[&[1, 2, 3]]),
+            (9..12, 0, &[&[]]),
+        ];
+        for (range, limit, parts) in cases {
+            let mut start = range.start;
+            for (index, want) in parts.iter().enumerate() {
+                let end = range.end;
+                let (back, part) = run(&mut sim, move |_| async move {
+                    let part = journal.replay(start..end, limit).await;
+                    (journal, part)
+                })
+                .await;
+                journal = back;
+                let part = part.expect("replay");
+                let keys: Vec<u64> = part.entries.iter().map(|(key, _)| *key).collect();
+                assert_eq!(keys, *want, "{range:?} up to {limit}");
+                for (key, read) in &part.entries {
+                    assert_eq!(read.is_err(), *key == 2, "{key}: {read:?}");
+                }
+                let next = parts.get(index + 1).map(|keys| keys[0]);
+                assert_eq!(part.next, next, "{range:?} up to {limit}");
+                start = next.unwrap_or(end);
+            }
+        }
+    });
+}
+
 fn id_of(position: u64) -> Id {
     id(position, 1)
+}
+
+/// What [`Journal::damaged`] lists: the keys whose state is corrupt, and no
+/// other.
+fn known_damage(journal: &J) -> Vec<(u64, Id)> {
+    let known = journal.damaged();
+    let corrupt: Vec<(u64, Id)> = journal
+        .positions()
+        .filter_map(|(position, state)| match state {
+            State::Corrupt { id, .. } => Some((position, id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(known, corrupt);
+    known
+}
+
+#[test]
+fn the_known_damage_goes_with_a_clear_a_floor_or_a_new_write() {
+    runtime().block_on(async {
+        let mut sim = sim(6);
+        let mut journal = five(&mut sim).await;
+        for position in 1..=4 {
+            let (_, (entry, at)) = spots(&mut sim, &mut journal, position).await;
+            flip(&mut sim, entry, at).await;
+        }
+        let (back, pass) = scrub_pass(&mut sim, journal, 64 << 10).await;
+        journal = back;
+        let all: Vec<(u64, Id)> = (1..=4).map(|p| (p, id_of(p))).collect();
+        assert_eq!(pass.damaged, all, "the scrub reports each once");
+        assert_eq!(known_damage(&journal), all);
+        let mut batch = Batch::new();
+        batch.clear(3..4, 1).truncate_prefix(2);
+        journal = commit(&mut sim, journal, batch).await.expect("commit");
+        assert_eq!(known_damage(&journal), [(2, id_of(2)), (4, id_of(4))]);
+        journal = put(&mut sim, journal, &[(2, 2, 100), (4, 2, 100)]).await;
+        assert_eq!(known_damage(&journal), []);
+    });
 }
 
 #[test]
@@ -619,8 +736,8 @@ fn a_damaged_entry_in_the_last_batch_with_an_intact_hint_is_corrupt() {
     runtime().block_on(async {
         let mut sim = sim(7);
         let journal = create(&mut sim).await;
-        let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100)]).await;
-        let (_, (entry, at)) = spots(&journal, 2);
+        let mut journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100)]).await;
+        let (_, (entry, at)) = spots(&mut sim, &mut journal, 2).await;
         drop(journal);
         flip(&mut sim, entry, at).await;
         let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
@@ -632,7 +749,7 @@ fn a_damaged_entry_in_the_last_batch_with_an_intact_hint_is_corrupt() {
                 stamp: stamp(2, 1)
             }
         );
-        assert!(matches!(journal.state(1), State::Live { .. }));
+        assert_eq!(journal.state(1), State::Live);
         // It stays corrupt across opens until the caller writes it again.
         drop(journal);
         // Sealed now: the open trusts its hint and the read finds the
@@ -644,7 +761,7 @@ fn a_damaged_entry_in_the_last_batch_with_an_intact_hint_is_corrupt() {
             "{bytes:?}"
         );
         let journal = put(&mut sim, journal, &[(2, 2, 10)]).await;
-        assert!(matches!(journal.state(2), State::Live { .. }));
+        assert_eq!(journal.state(2), State::Live);
     });
 }
 
@@ -652,9 +769,9 @@ fn a_damaged_entry_in_the_last_batch_with_an_intact_hint_is_corrupt() {
 fn a_damaged_hint_and_entry_before_the_last_batch_refuse_to_open() {
     runtime().block_on(async {
         let mut sim = sim(8);
-        let journal = five(&mut sim).await;
-        let ((hint, hint_at), _) = spots(&journal, 3);
-        let (entry, entry_at) = header_spot(&journal, 3);
+        let mut journal = five(&mut sim).await;
+        let ((hint, hint_at), _) = spots(&mut sim, &mut journal, 3).await;
+        let (entry, entry_at) = header_spot(&mut sim, &mut journal, 3).await;
         drop(journal);
         flip(&mut sim, hint, hint_at).await;
         flip(&mut sim, entry, entry_at).await;
@@ -670,8 +787,8 @@ fn a_damaged_hint_and_entry_before_the_last_batch_refuse_to_open() {
 fn a_damaged_hint_and_payload_under_an_intact_header_are_corruption() {
     runtime().block_on(async {
         let mut sim = sim(9);
-        let journal = five(&mut sim).await;
-        let ((hint, hint_at), (entry, entry_at)) = spots(&journal, 3);
+        let mut journal = five(&mut sim).await;
+        let ((hint, hint_at), (entry, entry_at)) = spots(&mut sim, &mut journal, 3).await;
         drop(journal);
         flip(&mut sim, hint, hint_at).await;
         flip(&mut sim, entry, entry_at).await;
@@ -699,9 +816,9 @@ async fn last_batch_without_hints(sim: &mut SimWorld, tear_entry: bool, witnesse
     if witnessed {
         batch.set_meta("witness");
     }
-    let journal = commit(sim, journal, batch).await.expect("commit");
-    let layout = journal.layout(2).expect("live");
-    let (entry, entry_at) = header_spot(&journal, 3);
+    let mut journal = commit(sim, journal, batch).await.expect("commit");
+    let layout = layout(sim, &mut journal, 2).await;
+    let (entry, entry_at) = header_spot(sim, &mut journal, 3).await;
     drop(journal);
     zero(sim, layout.record.path, layout.record.bytes.start, 4096).await;
     if tear_entry {
@@ -715,11 +832,11 @@ async fn last_batch_without_hints(sim: &mut SimWorld, tear_entry: bool, witnesse
 fn a_last_batch_with_whole_entries_and_no_hints_is_kept_and_its_hints_written_back() {
     runtime().block_on(async {
         let mut sim = sim(10);
-        let journal = last_batch_without_hints(&mut sim, false, false).await;
-        assert!(matches!(journal.state(2), State::Live { .. }));
-        assert!(matches!(journal.state(3), State::Live { .. }));
+        let mut journal = last_batch_without_hints(&mut sim, false, false).await;
+        assert_eq!(journal.state(2), State::Live);
+        assert_eq!(journal.state(3), State::Live);
         // The hints are back on disk: a fault on an entry now is one fault.
-        let (_, (entry, at)) = spots(&journal, 2);
+        let (_, (entry, at)) = spots(&mut sim, &mut journal, 2).await;
         drop(journal);
         flip(&mut sim, entry, at).await;
         let (journal, recovery) = reopen(&mut sim).await.expect("one fault");
@@ -739,7 +856,7 @@ fn a_torn_last_batch_is_dropped_whole() {
         let journal = last_batch_without_hints(&mut sim, true, false).await;
         assert_eq!(journal.state(2), State::Empty, "no part of a torn batch");
         assert_eq!(journal.state(3), State::Empty);
-        assert!(matches!(journal.state(1), State::Live { .. }));
+        assert_eq!(journal.state(1), State::Live);
         assert_eq!(journal.last_batch(), 1);
         // The next batch takes the dropped number; the fence keeps the
         // torn bytes out of every later open.
@@ -766,9 +883,9 @@ fn damage_on_the_empty_hints_of_a_torn_last_batch_refuses_to_open() {
         let mut sim = sim(13);
         let journal = create(&mut sim).await;
         let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
-        let journal = put(&mut sim, journal, &[(2, 1, 100)]).await;
-        let hints = journal.layout(2).expect("live").record;
-        let (entry, entry_at) = header_spot(&journal, 2);
+        let mut journal = put(&mut sim, journal, &[(2, 1, 100)]).await;
+        let hints = layout(&mut sim, &mut journal, 2).await.record;
+        let (entry, entry_at) = header_spot(&mut sim, &mut journal, 2).await;
         drop(journal);
         zero(&mut sim, hints.path.clone(), hints.bytes.start, 4096).await;
         flip(&mut sim, entry, entry_at).await;
@@ -840,7 +957,7 @@ fn what_an_open_reports_after_a_cut_batch(config: &JournalConfig) {
             let mut batch = Batch::new();
             batch.put(1, stamp(1, 1), id(1, 1), payload(1, 1, 100));
             journal.commit(batch).await.expect("commit");
-            let hints = journal.layout(1).expect("live").record;
+            let hints = layout_now(&mut journal, 1).await.record;
             (journal, hints)
         })
         .expect("no step runs out");
@@ -944,7 +1061,7 @@ fn a_dropped_batch_never_hides_the_live_copy_from_the_simulator() {
         sim.simulate_crash_for_process(ip(), true);
         open_as_process(&mut sim, config.clone(), seed % 40);
         sim.simulate_crash_for_process(ip(), true);
-        let Some(Ok((journal, recovery))) = open_as_process(&mut sim, config.clone(), u64::MAX)
+        let Some(Ok((mut journal, recovery))) = open_as_process(&mut sim, config.clone(), u64::MAX)
         else {
             continue;
         };
@@ -953,7 +1070,7 @@ fn a_dropped_batch_never_hides_the_live_copy_from_the_simulator() {
             // The batch landed whole, or reads as an acknowledged one.
             continue;
         }
-        let entry = journal.layout(1).expect("live").entry;
+        let entry = sim.block_on(seed, layout_now(&mut journal, 1)).entry;
         let last = entry.bytes.end - 1..entry.bytes.end;
         sim.corrupt_process_file_bytes(ip(), &entry.path, last)
             .expect("damage the live copy");
@@ -978,9 +1095,9 @@ fn a_witnessed_last_batch_with_two_faults_refuses_to_open() {
         batch
             .put(2, 2, id(2, 1), payload(2, 1, 100))
             .set_meta("witness");
-        let journal = commit(&mut sim, journal, batch).await.expect("commit");
-        let ((hint, hint_at), _) = spots(&journal, 2);
-        let (entry, entry_at) = header_spot(&journal, 2);
+        let mut journal = commit(&mut sim, journal, batch).await.expect("commit");
+        let ((hint, hint_at), _) = spots(&mut sim, &mut journal, 2).await;
+        let (entry, entry_at) = header_spot(&mut sim, &mut journal, 2).await;
         drop(journal);
         flip(&mut sim, hint, hint_at).await;
         flip(&mut sim, entry, entry_at).await;
@@ -1009,16 +1126,16 @@ fn a_witnessed_last_batch_past_its_first_hint_block_with_two_faults_refuses_to_o
         // the second, 64 to 69 in the third. No metainfo in the batch, so
         // only its hints witness it.
         let puts: Vec<(u64, u64, usize)> = (10..80).map(|position| (position, 1, 20)).collect();
-        let journal = put(&mut sim, journal, &puts).await;
-        let first = journal.layout(10).expect("live");
+        let mut journal = put(&mut sim, journal, &puts).await;
+        let first = layout(&mut sim, &mut journal, 10).await;
         assert_eq!(
             first.record.bytes.start % 4096,
             0,
             "a batch starts a hint block"
         );
-        let second = journal.layout(42).expect("live");
+        let second = layout(&mut sim, &mut journal, 42).await;
         assert_eq!(second.record.bytes.start, first.record.bytes.start + 4096);
-        let (entry, entry_at) = header_spot(&journal, 10);
+        let (entry, entry_at) = header_spot(&mut sim, &mut journal, 10).await;
         drop(journal);
         zero(&mut sim, first.record.path, first.record.bytes.start, 4096).await;
         flip(&mut sim, entry, entry_at).await;
@@ -1039,18 +1156,15 @@ fn a_last_batch_past_its_first_hint_block_with_one_fault_is_kept() {
         let journal = create(&mut sim).await;
         let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
         let puts: Vec<(u64, u64, usize)> = (10..80).map(|position| (position, 1, 20)).collect();
-        let journal = put(&mut sim, journal, &puts).await;
-        let first = journal.layout(10).expect("live");
+        let mut journal = put(&mut sim, journal, &puts).await;
+        let first = layout(&mut sim, &mut journal, 10).await;
         drop(journal);
         zero(&mut sim, first.record.path, first.record.bytes.start, 4096).await;
         let (journal, recovery) = reopen(&mut sim).await.expect("one fault");
         assert!(!recovery.torn && recovery.corrupt.is_empty());
         assert_eq!(recovery.rebuilt, 32);
         for position in 10..80 {
-            assert!(
-                matches!(journal.state(position), State::Live { .. }),
-                "{position}"
-            );
+            assert!(journal.state(position) == State::Live, "{position}");
         }
     });
 }
@@ -1065,7 +1179,7 @@ fn a_lost_batch_in_the_middle_is_refused_not_read_as_the_end() {
             journal = put(&mut sim, journal, &[(position, 1, 100)]).await;
         }
         // Batch 2 is in the middle of the active pair: no fence names it.
-        let layout = journal.layout(2).expect("live");
+        let layout = layout(&mut sim, &mut journal, 2).await;
         drop(journal);
         zero(&mut sim, layout.record.path, layout.record.bytes.start, 128).await;
         zero(&mut sim, layout.entry.path, layout.entry.bytes.start, 72).await;
@@ -1092,8 +1206,8 @@ fn a_lost_last_batch_is_refused_when_the_metainfo_proves_it() {
             if with_meta {
                 batch.set_meta(b"after batch 6".to_vec());
             }
-            let journal = commit(&mut sim, journal, batch).await.expect("commit");
-            let layout = journal.layout(6).expect("live");
+            let mut journal = commit(&mut sim, journal, batch).await.expect("commit");
+            let layout = layout(&mut sim, &mut journal, 6).await;
             drop(journal);
             for (path, at) in [
                 (layout.record.path, layout.record.bytes.start),
@@ -1560,7 +1674,7 @@ async fn fail_then_restart_then_crash(seed: u64, failing: Failing) {
     let (journal, _) = reopen(&mut sim)
         .await
         .unwrap_or_else(|error| panic!("{at}: a failed commit must never refuse an open: {error}"));
-    let live = matches!(journal.state(2), State::Live { .. });
+    let live = matches!(journal.state(2), State::Live);
     let meta = journal.meta().to_vec();
     assert_eq!(
         peeked, meta,
@@ -1574,7 +1688,7 @@ async fn fail_then_restart_then_crash(seed: u64, failing: Failing) {
         .await
         .unwrap_or_else(|error| panic!("{at}: after the crash: {error}"));
     assert_eq!(
-        matches!(journal.state(2), State::Live { .. }),
+        matches!(journal.state(2), State::Live),
         live,
         "{at}: the restart read the page cache, not the device"
     );
@@ -1948,14 +2062,9 @@ fn a_merge_copies_the_live_entries_forward_and_deletes_the_old_pairs() {
             let (back, read) = read(&mut sim, journal, *position).await;
             journal = back;
             assert_eq!(read.expect("live"), *bytes, "position {position}");
-            assert_eq!(
-                journal.state(*position),
-                State::Live {
-                    id: id(*position, if position % 2 == 0 { 2 } else { 1 }),
-                    len: u32::try_from(bytes.len()).expect("small"),
-                    stamp: stamp(*position, if position % 2 == 0 { 2 } else { 1 }),
-                }
-            );
+            assert_eq!(journal.state(*position), State::Live);
+            let version = if position % 2 == 0 { 2 } else { 1 };
+            journal = assert_written(&mut sim, journal, *position, version).await;
         }
     });
 }
@@ -1964,8 +2073,8 @@ fn a_merge_copies_the_live_entries_forward_and_deletes_the_old_pairs() {
 fn a_merge_stops_at_a_damaged_entry_and_goes_on_once_it_is_written_again() {
     runtime().block_on(async {
         let mut sim = sim(41);
-        let journal = five(&mut sim).await;
-        let (_, (entry, at)) = spots(&journal, 2);
+        let mut journal = five(&mut sim).await;
+        let (_, (entry, at)) = spots(&mut sim, &mut journal, 2).await;
         drop(journal);
         flip(&mut sim, entry, at).await;
         let (journal, _) = reopen(&mut sim).await.expect("reopen");
@@ -2184,8 +2293,8 @@ fn a_commit_declares_the_zeros_it_grows_each_file_with() {
             journal = put(&mut sim, journal, &[(position, 1, len)]).await;
             moonpool_buggify::record::clear_sink();
             assert_eq!(journal.pairs(), [1], "one pair holds them all");
-            let ((hint, hint_at), _) = spots(&journal, position);
-            let (data, header) = header_spot(&journal, position);
+            let ((hint, hint_at), _) = spots(&mut sim, &mut journal, position).await;
+            let (data, header) = header_spot(&mut sim, &mut journal, position).await;
             let [next_hint, next] = [hint_at, header].map(|at| at / 4096 * 4096);
             let now = [&data, &hint].map(|path| {
                 let bytes = sim.process_file_durable_bytes(ip(), path);
@@ -2338,8 +2447,8 @@ async fn journal_at(sim: &mut SimWorld) -> J {
 fn a_scrub_rewrites_a_rotted_hint_record_from_its_entry() {
     runtime().block_on(async {
         let mut sim = sim(43);
-        let journal = five(&mut sim).await;
-        let ((hint, at), _) = spots(&journal, 3);
+        let mut journal = five(&mut sim).await;
+        let ((hint, at), _) = spots(&mut sim, &mut journal, 3).await;
         flip(&mut sim, hint, at).await;
         let (journal, found) = scrub_pass(&mut sim, journal, 0).await;
         assert_eq!(found.hints_repaired, 1, "{found:?}");
@@ -2360,10 +2469,10 @@ fn a_scrub_reports_a_damaged_entry_and_leaves_a_hint_block_whose_other_entry_is_
         let mut sim = sim(44);
         let journal = create(&mut sim).await;
         let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100), (3, 1, 100)]).await;
-        let journal = put(&mut sim, journal, &[(4, 1, 100)]).await;
+        let mut journal = put(&mut sim, journal, &[(4, 1, 100)]).await;
         // Entry 2's payload rots, and the hint of entry 1 in the same block.
-        let (_, (entry, entry_at)) = spots(&journal, 2);
-        let ((hint, hint_at), _) = spots(&journal, 1);
+        let (_, (entry, entry_at)) = spots(&mut sim, &mut journal, 2).await;
+        let ((hint, hint_at), _) = spots(&mut sim, &mut journal, 1).await;
         flip(&mut sim, entry, entry_at).await;
         flip(&mut sim, hint, hint_at).await;
         let (journal, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
@@ -2389,9 +2498,9 @@ fn a_scrub_reports_a_damaged_entry_and_leaves_a_hint_block_whose_other_entry_is_
 fn a_scrub_refuses_a_hint_and_its_entry_both_damaged() {
     runtime().block_on(async {
         let mut sim = sim(45);
-        let journal = five(&mut sim).await;
-        let ((hint, hint_at), _) = spots(&journal, 3);
-        let (entry, entry_at) = header_spot(&journal, 3);
+        let mut journal = five(&mut sim).await;
+        let ((hint, hint_at), _) = spots(&mut sim, &mut journal, 3).await;
+        let (entry, entry_at) = header_spot(&mut sim, &mut journal, 3).await;
         flip(&mut sim, hint, hint_at).await;
         flip(&mut sim, entry, entry_at).await;
         let (_, found) = scrub(&mut sim, journal, 1 << 20).await;
@@ -2691,7 +2800,7 @@ fn a_merge_goes_on_from_its_cursor() {
             assert_eq!(step.copied, 1, "{step:?}");
             assert_eq!(step.hints_read, 32, "{step:?}");
             assert_eq!(step.keydir_walks, 0, "{step:?}");
-            assert!(matches!(journal.state(position), State::Live { .. }));
+            assert_eq!(journal.state(position), State::Live);
         }
     });
 }
@@ -2719,8 +2828,8 @@ fn a_merge_stops_reading_hints_once_it_met_every_live_position() {
 fn a_merge_walks_the_keydir_for_a_live_entry_whose_hint_record_rotted() {
     runtime().block_on(async {
         let mut sim = sim(50);
-        let journal = five(&mut sim).await;
-        let ((hint, at), _) = spots(&journal, 3);
+        let mut journal = five(&mut sim).await;
+        let ((hint, at), _) = spots(&mut sim, &mut journal, 3).await;
         drop(journal);
         flip(&mut sim, hint, at).await;
         // The open rebuilds position 3 from its entry; the hint file keeps
@@ -2744,10 +2853,10 @@ fn a_merge_walks_the_keydir_for_a_live_entry_whose_hint_record_rotted() {
 fn a_merge_with_a_small_budget_still_copies_a_position_whose_hint_record_rotted() {
     runtime().block_on(async {
         let mut sim = sim(51);
-        let journal = four_hint_blocks(&mut sim).await;
+        let mut journal = four_hint_blocks(&mut sim).await;
         // The record of position 70, in the second block, rots: the cursor
         // passes it, and the keydir walk must still copy position 70.
-        let ((hint, at), _) = spots(&journal, 70);
+        let ((hint, at), _) = spots(&mut sim, &mut journal, 70).await;
         drop(journal);
         flip(&mut sim, hint, at).await;
         let (mut journal, _) = reopen(&mut sim).await.expect("reopen");
@@ -2777,8 +2886,8 @@ fn a_merge_with_a_small_budget_still_copies_a_position_whose_hint_record_rotted(
 fn a_hint_record_repaired_behind_the_cursor_still_takes_the_keydir_walk() {
     runtime().block_on(async {
         let mut sim = sim(54);
-        let journal = four_hint_blocks(&mut sim).await;
-        let ((hint, at), _) = spots(&journal, 1);
+        let mut journal = four_hint_blocks(&mut sim).await;
+        let ((hint, at), _) = spots(&mut sim, &mut journal, 1).await;
         drop(journal);
         flip(&mut sim, hint, at).await;
         let (journal, _) = reopen(&mut sim).await.expect("reopen");
@@ -2803,8 +2912,8 @@ fn a_hint_record_repaired_behind_the_cursor_still_takes_the_keydir_walk() {
 fn a_damaged_entry_the_cursor_passed_is_reported_by_every_call_and_pins_nothing() {
     runtime().block_on(async {
         let mut sim = sim(52);
-        let journal = four_hint_blocks(&mut sim).await;
-        let (_, (entry, at)) = spots(&journal, 2);
+        let mut journal = four_hint_blocks(&mut sim).await;
+        let (_, (entry, at)) = spots(&mut sim, &mut journal, 2).await;
         drop(journal);
         flip(&mut sim, entry, at).await;
         let (mut journal, _) = reopen(&mut sim).await.expect("reopen");
@@ -2839,9 +2948,9 @@ fn an_open_writes_back_rebuilt_hints_next_to_a_damaged_entry() {
     runtime().block_on(async {
         let mut sim = sim(74);
         let journal = create(&mut sim).await;
-        let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100), (3, 1, 100)]).await;
-        let ((hint, hint_at), _) = spots(&journal, 1);
-        let (_, (entry, entry_at)) = spots(&journal, 2);
+        let mut journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100), (3, 1, 100)]).await;
+        let ((hint, hint_at), _) = spots(&mut sim, &mut journal, 1).await;
+        let (_, (entry, entry_at)) = spots(&mut sim, &mut journal, 2).await;
         drop(journal);
         flip(&mut sim, hint, hint_at).await;
         flip(&mut sim, entry, entry_at).await;
@@ -2857,7 +2966,7 @@ fn an_open_writes_back_rebuilt_hints_next_to_a_damaged_entry() {
         // nothing, and the read of 2 still finds its damage.
         let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
         assert_eq!(recovery.rebuilt, 0, "{recovery:?}");
-        assert!(matches!(journal.state(1), State::Live { .. }));
+        assert_eq!(journal.state(1), State::Live);
         let (_, bytes) = read(&mut sim, journal, 2).await;
         assert!(
             matches!(bytes, Err(ReadError::Damaged { key: 2, .. })),
@@ -2878,10 +2987,10 @@ fn an_open_rewrite_keeps_a_damaged_entry_declared() {
     runtime().block_on(async {
         let mut sim = sim(76);
         let journal = create(&mut sim).await;
-        let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100), (3, 1, 100)]).await;
-        let ((hint, hint_at), _) = spots(&journal, 1);
-        let (entry, entry_at) = header_spot(&journal, 2);
-        let record = journal.layout(2).expect("live").record;
+        let mut journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100), (3, 1, 100)]).await;
+        let ((hint, hint_at), _) = spots(&mut sim, &mut journal, 1).await;
+        let (entry, entry_at) = header_spot(&mut sim, &mut journal, 2).await;
+        let record = layout(&mut sim, &mut journal, 2).await.record;
         drop(journal);
         sim.corrupt_process_file_bytes(ip(), &hint, hint_at..hint_at + 1)
             .expect("damage the hint of 1");
@@ -2907,9 +3016,9 @@ fn an_open_writes_the_lost_hint_of_a_damaged_entry_again() {
     runtime().block_on(async {
         let mut sim = sim(77);
         let journal = create(&mut sim).await;
-        let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100), (3, 1, 100)]).await;
-        let ((hint, hint_at), (entry, payload_at)) = spots(&journal, 2);
-        let (_, header_at) = header_spot(&journal, 2);
+        let mut journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100), (3, 1, 100)]).await;
+        let ((hint, hint_at), (entry, payload_at)) = spots(&mut sim, &mut journal, 2).await;
+        let (_, header_at) = header_spot(&mut sim, &mut journal, 2).await;
         drop(journal);
         flip(&mut sim, hint, hint_at).await;
         flip(&mut sim, entry.clone(), payload_at).await;
@@ -2934,8 +3043,8 @@ fn an_open_writes_the_tail_hint_region_again_when_nothing_was_rebuilt() {
     runtime().block_on(async {
         let mut sim = sim(75);
         let journal = create(&mut sim).await;
-        let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
-        let ((hint, at), _) = spots(&journal, 1);
+        let mut journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+        let ((hint, at), _) = spots(&mut sim, &mut journal, 1).await;
         drop(journal);
         let padding = at + 200;
         flip(&mut sim, hint.clone(), padding).await;
@@ -2974,9 +3083,9 @@ fn a_scrub_leaves_no_damage_in_a_last_batch_that_nothing_witnesses() {
         for spot in [Spot::Hint, Spot::HintPadding, Spot::EntryPadding] {
             let mut sim = sim(48);
             let journal = create(&mut sim).await;
-            let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100)]).await;
-            let ((hint, at), _) = spots(&journal, 1);
-            let entry = journal.layout(2).expect("live").entry;
+            let mut journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100)]).await;
+            let ((hint, at), _) = spots(&mut sim, &mut journal, 1).await;
+            let entry = layout(&mut sim, &mut journal, 2).await.entry;
             let (path, at) = match spot {
                 Spot::Hint => (hint, at),
                 Spot::HintPadding => (hint, at + 1_000),
@@ -3020,12 +3129,12 @@ fn a_scrub_witnesses_the_last_batch_before_it_writes_its_hints_again() {
     runtime().block_on(async {
         let mut sim = sim(49);
         let journal = create(&mut sim).await;
-        let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
-        let ((hint, at), _) = spots(&journal, 1);
+        let mut journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+        let ((hint, at), _) = spots(&mut sim, &mut journal, 1).await;
         flip(&mut sim, hint.clone(), at).await;
-        let (journal, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        let (mut journal, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
         assert_eq!(found.hints_repaired, 1, "{found:?}");
-        let (entry, entry_at) = header_spot(&journal, 1);
+        let (entry, entry_at) = header_spot(&mut sim, &mut journal, 1).await;
         drop(journal);
         // As a torn rewrite of the block leaves it, and one more fault.
         run(&mut sim, move |provider| async move {
@@ -3063,12 +3172,12 @@ fn mixed_batch() -> Vec<(u64, u64, usize)> {
 /// Damage, in a journal holding [`mixed_batch`], a payload byte of 50, a
 /// header byte of 120 and a payload byte of 200: three entries whose
 /// neighbours share their blocks and must read intact.
-async fn damage_mixed(sim: &mut SimWorld, journal: &J) -> Vec<(u64, Id)> {
-    let (_, (entry, at)) = spots(journal, 50);
+async fn damage_mixed(sim: &mut SimWorld, journal: &mut J) -> Vec<(u64, Id)> {
+    let (_, (entry, at)) = spots(sim, journal, 50).await;
     flip(sim, entry, at).await;
-    let (entry, at) = header_spot(journal, 120);
+    let (entry, at) = header_spot(sim, journal, 120).await;
     flip(sim, entry, at).await;
-    let (_, (entry, at)) = spots(journal, 200);
+    let (_, (entry, at)) = spots(sim, journal, 200).await;
     flip(sim, entry, at).await;
     vec![(50, id_of(50)), (120, id_of(120)), (200, id_of(200))]
 }
@@ -3078,8 +3187,8 @@ fn a_last_batch_read_in_runs_names_each_damaged_entry_and_only_those() {
     runtime().block_on(async {
         let mut sim = sim(60);
         let journal = create(&mut sim).await;
-        let journal = put(&mut sim, journal, &mixed_batch()).await;
-        let damaged = damage_mixed(&mut sim, &journal).await;
+        let mut journal = put(&mut sim, journal, &mixed_batch()).await;
+        let damaged = damage_mixed(&mut sim, &mut journal).await;
         drop(journal);
         let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
         assert_eq!(recovery.corrupt, damaged);
@@ -3103,19 +3212,19 @@ fn replay_scrub_and_merge_read_in_runs_and_answer_what_each_read_answers() {
         let journal = put(&mut sim, journal, &mixed_batch()).await;
         // A later batch: the mixed one is no longer the tail, so the open
         // trusts its hints and only the reads find the damage.
-        let journal = put(&mut sim, journal, &[(1_000, 1, 10)]).await;
-        let damaged = damage_mixed(&mut sim, &journal).await;
+        let mut journal = put(&mut sim, journal, &[(1_000, 1, 10)]).await;
+        let damaged = damage_mixed(&mut sim, &mut journal).await;
         drop(journal);
         let (mut journal, recovery) = reopen(&mut sim).await.expect("reopen");
         assert_eq!(recovery.corrupt, Vec::new());
 
         let replay = run(&mut sim, move |_| async move {
-            let replay = journal.replay(..).await;
+            let replay = journal.replay(.., u64::MAX).await;
             (journal, replay)
         })
         .await;
         journal = replay.0;
-        let replay = replay.1.expect("replay");
+        let replay = replay.1.expect("replay").entries;
         assert_eq!(replay.len(), 301);
         let mut errors = Vec::new();
         for (position, answer) in replay {
@@ -3273,7 +3382,7 @@ fn a_dead_record_damaged_twice_refuses_the_open() {
         for version in 1..=30 {
             journal = put(&mut sim, journal, &[(version % 8, version, 3000)]).await;
             if version == 1 {
-                first = journal.layout(1);
+                first = Some(layout(&mut sim, &mut journal, 1).await);
             }
             if version % 10 == 0 {
                 let mut batch = Batch::new();
@@ -3329,8 +3438,8 @@ fn key_at(sim: &SimWorld, path: &str, at: u64) -> Option<(String, u64)> {
 }
 
 /// Every byte of `position`'s hint record and entry carries its key.
-fn assert_keyed(sim: &SimWorld, journal: &J, position: u64) {
-    let layout = journal.layout(position).expect("a live position");
+async fn assert_keyed(sim: &mut SimWorld, journal: &mut J, position: u64) {
+    let layout = layout(sim, journal, position).await;
     let want = Some((SHARD.to_string(), position));
     for region in [&layout.record, &layout.entry] {
         for at in [region.bytes.start, region.bytes.end - 1] {
@@ -3349,13 +3458,13 @@ fn a_commit_declares_each_put_and_gives_the_padding_to_the_last() {
     runtime().block_on(async {
         let mut sim = sim(70);
         let journal = create(&mut sim).await;
-        let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 5000), (3, 1, 10)]).await;
+        let mut journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 5000), (3, 1, 10)]).await;
         for position in 1..=3 {
-            assert_keyed(&sim, &journal, position);
+            assert_keyed(&mut sim, &mut journal, position).await;
         }
         // The rest of the batch's last block, in both files, is the last
         // put's: every byte the batch wrote has a key.
-        let last = journal.layout(3).expect("live");
+        let last = layout(&mut sim, &mut journal, 3).await;
         for region in [&last.record, &last.entry] {
             let block_end = region.bytes.end.next_multiple_of(4096);
             assert_eq!(
@@ -3369,10 +3478,10 @@ fn a_commit_declares_each_put_and_gives_the_padding_to_the_last() {
         // again where it lands.
         drop(journal);
         let (journal, _) = reopen(&mut sim).await.expect("reopen");
-        let (journal, merged) = merge(&mut sim, journal, 1 << 20).await;
+        let (mut journal, merged) = merge(&mut sim, journal, 1 << 20).await;
         assert!(merged.copied > 0, "{merged:?}");
         for position in 1..=3 {
-            assert_keyed(&sim, &journal, position);
+            assert_keyed(&mut sim, &mut journal, position).await;
         }
     });
 }
@@ -3390,8 +3499,8 @@ fn a_journal_with_no_shard_declares_nothing() {
         })
         .await
         .expect("create");
-        let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
-        let layout = journal.layout(1).expect("live");
+        let mut journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+        let layout = layout(&mut sim, &mut journal, 1).await;
         assert_eq!(
             key_at(&sim, &layout.record.path, layout.record.bytes.start),
             None
@@ -3409,9 +3518,9 @@ fn the_open_declares_the_hints_it_writes_back() {
         let mut sim = sim(72);
         // The last batch lost its hint block; the open rebuilds the hints
         // from the entries and writes them back.
-        let journal = last_batch_without_hints(&mut sim, false, false).await;
+        let mut journal = last_batch_without_hints(&mut sim, false, false).await;
         for position in [2, 3] {
-            assert_keyed(&sim, &journal, position);
+            assert_keyed(&mut sim, &mut journal, position).await;
         }
     });
 }
@@ -3420,13 +3529,13 @@ fn the_open_declares_the_hints_it_writes_back() {
 fn a_scrub_declares_the_hint_block_it_repairs() {
     runtime().block_on(async {
         let mut sim = sim(73);
-        let journal = five(&mut sim).await;
-        let ((hint, at), _) = spots(&journal, 3);
+        let mut journal = five(&mut sim).await;
+        let ((hint, at), _) = spots(&mut sim, &mut journal, 3).await;
         flip(&mut sim, hint, at).await;
-        let (journal, found) = scrub_pass(&mut sim, journal, 0).await;
+        let (mut journal, found) = scrub_pass(&mut sim, journal, 0).await;
         assert_eq!(found.hints_repaired, 1, "{found:?}");
         for position in 1..=5 {
-            assert_keyed(&sim, &journal, position);
+            assert_keyed(&mut sim, &mut journal, position).await;
         }
     });
 }
@@ -3443,8 +3552,8 @@ fn a_hint_file_that_ends_inside_a_block_keeps_the_records_before_its_end() {
         let puts: Vec<(u64, u64, usize)> = (0..40).map(|position| (position, 1, 100)).collect();
         journal = put(&mut sim, journal, &puts).await;
         // Slot 35 sits in the batch's second slot block, before the cut.
-        let hint = journal.layout(35).expect("live").record;
-        let entry = journal.layout(35).expect("live").entry;
+        let hint = layout(&mut sim, &mut journal, 35).await.record;
+        let entry = layout(&mut sim, &mut journal, 35).await.entry;
         let cut = hint.bytes.end + 128;
         assert_ne!(cut % 4096, 0);
         drop(journal);
@@ -3482,8 +3591,8 @@ async fn byte_at(sim: &mut SimWorld, path: String, offset: u64) -> u8 {
 fn a_scrub_clears_the_padding_of_a_batch_that_rotted() {
     runtime().block_on(async {
         let mut sim = sim(76);
-        let journal = five(&mut sim).await;
-        let layout = journal.layout(3).expect("live");
+        let mut journal = five(&mut sim).await;
+        let layout = layout(&mut sim, &mut journal, 3).await;
         let data = (layout.entry.path.clone(), layout.entry.bytes.end + 10);
         let hint = (layout.record.path.clone(), layout.record.bytes.start + 200);
         flip(&mut sim, data.0.clone(), data.1).await;
@@ -3533,7 +3642,7 @@ fn a_machine_has_its_copy_back_once_a_merge_removed_the_damage() {
             journal = put(&mut sim, journal, &[(position, 1, 100)]).await;
         }
         assert!(shards.lost("other").is_empty(), "no fault yet");
-        let entry = journal.layout(3).expect("live").entry;
+        let entry = layout(&mut sim, &mut journal, 3).await.entry;
         let padding = entry.bytes.end + 10;
         sim.corrupt_process_file_bytes(ip(), &entry.path, padding..padding + 1)
             .expect("corrupt");
@@ -3560,10 +3669,10 @@ fn a_scrub_finds_rot_between_two_entries_of_a_batch() {
         // A payload of 101 bytes leaves some padding before the next entry.
         let journal = put(&mut sim, journal, &[(1, 1, 101), (2, 1, 100)]).await;
         // One more batch witnesses the first one.
-        let journal = put(&mut sim, journal, &[(3, 1, 100)]).await;
-        let entry = journal.layout(1).expect("live").entry;
+        let mut journal = put(&mut sim, journal, &[(3, 1, 100)]).await;
+        let entry = layout(&mut sim, &mut journal, 1).await.entry;
         let padding = entry.bytes.end;
-        let next = journal.layout(2).expect("live").entry;
+        let next = layout(&mut sim, &mut journal, 2).await.entry;
         assert!(padding < next.bytes.start, "some padding: {entry:?}");
         assert_eq!(byte_at(&mut sim, entry.path.clone(), padding).await, 0);
         flip(&mut sim, entry.path.clone(), padding).await;
@@ -3591,8 +3700,8 @@ fn a_crash_during_a_scrub_keeps_an_entry_whose_padding_rotted() {
                 let mut sim = sim(seed);
                 let journal = create(&mut sim).await;
                 let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
-                let journal = put(&mut sim, journal, &[(2, 1, 39)]).await;
-                let entry = journal.layout(2).expect("live").entry;
+                let mut journal = put(&mut sim, journal, &[(2, 1, 39)]).await;
+                let entry = layout(&mut sim, &mut journal, 2).await.entry;
                 let mut journal = put(&mut sim, journal, &[(3, 1, 100)]).await;
                 flip(&mut sim, entry.path, entry.bytes.end + 2000).await;
                 let mut harsh = StorageConfiguration::fast_local();
@@ -3623,8 +3732,8 @@ fn a_merge_deletes_a_pair_whose_dead_entry_rotted() {
     runtime().block_on(async {
         let mut sim = sim(77);
         let journal = create(&mut sim).await;
-        let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
-        let dead = header_spot(&journal, 1);
+        let mut journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
+        let dead = header_spot(&mut sim, &mut journal, 1).await;
         let journal = put(&mut sim, journal, &[(2, 1, 100)]).await;
         let journal = put(&mut sim, journal, &[(1, 2, 100)]).await;
         flip(&mut sim, dead.0, dead.1).await;
@@ -3655,9 +3764,9 @@ fn an_open_leaves_the_hint_padding_of_a_tail_batch_with_a_damaged_entry() {
     runtime().block_on(async {
         let mut sim = sim(78);
         let journal = create(&mut sim).await;
-        let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100)]).await;
-        let ((hint, at), _) = spots(&journal, 1);
-        let entry = header_spot(&journal, 2);
+        let mut journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100)]).await;
+        let ((hint, at), _) = spots(&mut sim, &mut journal, 1).await;
+        let entry = header_spot(&mut sim, &mut journal, 2).await;
         drop(journal);
         let padding = at + 300;
         flip(&mut sim, hint.clone(), padding).await;
@@ -3691,9 +3800,9 @@ fn a_journal_of_claimed_copies_declares_its_entries_and_its_meta_with_no_shard()
         })
         .await
         .expect("create");
-        let journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 5000)]).await;
+        let mut journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 5000)]).await;
         for position in [1, 2] {
-            let layout = journal.layout(position).expect("a live position");
+            let layout = layout(&mut sim, &mut journal, position).await;
             for at in [layout.entry.bytes.start, layout.entry.bytes.end - 1] {
                 assert_eq!(
                     key_at(&sim, &layout.entry.path, at),
@@ -3826,10 +3935,10 @@ fn a_damaged_hint_witnesses_the_last_batch() {
     runtime().block_on(async {
         for header in [true, false] {
             let mut sim = sim(80);
-            let journal = five(&mut sim).await;
-            let ((hint, hint_at), payload) = spots(&journal, 5);
+            let mut journal = five(&mut sim).await;
+            let ((hint, hint_at), payload) = spots(&mut sim, &mut journal, 5).await;
             let (entry, entry_at) = if header {
-                header_spot(&journal, 5)
+                header_spot(&mut sim, &mut journal, 5).await
             } else {
                 payload
             };
@@ -3881,10 +3990,10 @@ fn a_crash_in_the_opens_hint_rewrite_drops_no_batch_with_a_damaged_entry() {
                 let mut sim = sim(seed);
                 sim.set_storage_config(harsh_crash(seed % 2 == 0));
                 let journal = create(&mut sim).await;
-                let journal =
+                let mut journal =
                     put(&mut sim, journal, &[(1, 1, 100), (2, 1, 100), (3, 1, 100)]).await;
-                let ((hint, hint_at), _) = spots(&journal, 1);
-                let (_, (entry, entry_at)) = spots(&journal, 2);
+                let ((hint, hint_at), _) = spots(&mut sim, &mut journal, 1).await;
+                let (_, (entry, entry_at)) = spots(&mut sim, &mut journal, 2).await;
                 drop(journal);
                 flip(&mut sim, hint, hint_at).await;
                 flip(&mut sim, entry, entry_at).await;
@@ -3894,7 +4003,7 @@ fn a_crash_in_the_opens_hint_rewrite_drops_no_batch_with_a_damaged_entry() {
                 assert!(!recovery.torn, "{case}: {recovery:?}");
                 for position in [1, 3] {
                     let state = journal.state(position);
-                    assert!(matches!(state, State::Live { .. }), "{case}: {state:?}");
+                    assert!(matches!(state, State::Live), "{case}: {state:?}");
                 }
                 // Reported by this open, or found by the read when the cut
                 // open already fenced the batch.
@@ -3920,8 +4029,8 @@ fn a_crash_in_an_open_leaves_no_hint_of_an_intact_batch_missing() {
                 sim.set_storage_config(harsh_crash(seed % 2 == 0));
                 let journal = create(&mut sim).await;
                 let journal = put(&mut sim, journal, &[(1, 1, 100)]).await;
-                let journal = put(&mut sim, journal, &[(2, 1, 100)]).await;
-                let record = journal.layout(2).expect("live").record;
+                let mut journal = put(&mut sim, journal, &[(2, 1, 100)]).await;
+                let record = layout(&mut sim, &mut journal, 2).await.record;
                 drop(journal);
                 // A crash cut the commit before its hints.
                 zero(&mut sim, record.path, record.bytes.start, 4096).await;
@@ -3930,7 +4039,7 @@ fn a_crash_in_an_open_leaves_no_hint_of_an_intact_batch_missing() {
                 drop(reopen(&mut sim).await.expect(&case));
                 let (journal, recovery) = reopen(&mut sim).await.expect(&case);
                 assert_eq!(recovery.rebuilt, 0, "{case}: {recovery:?}");
-                assert!(matches!(journal.state(2), State::Live { .. }), "{case}");
+                assert_eq!(journal.state(2), State::Live, "{case}");
             }
         }
     });
@@ -3963,8 +4072,8 @@ fn a_refused_pair_does_not_come_back_over_later_batches() {
             let mut storage = StorageConfiguration::fast_local();
             storage.unsynced_dir_entry_loss_probability = 1.0;
             sim.set_storage_config(storage);
-            let journal = five(&mut sim).await;
-            let entry = journal.layout(3).expect("live").entry;
+            let mut journal = five(&mut sim).await;
+            let entry = layout(&mut sim, &mut journal, 3).await.entry;
             flip(&mut sim, entry.path, entry.bytes.end + 10).await;
             let (mut journal, _) = scrub_pass(&mut sim, journal, 0).await;
             assert!(journal.holds_stale_damage(), "{at}");
@@ -4162,7 +4271,7 @@ fn an_open_on_a_full_disk_writes_back_the_hints_a_crash_cut() {
                 .await
                 .unwrap_or_else(|error| panic!("crash after {budget} events: {error}"));
             rebuilt += u64::from(recovery.hints_rewritten);
-            assert!(matches!(journal.state(0), State::Live { .. }), "{budget}");
+            assert!(matches!(journal.state(0), State::Live), "{budget}");
         }
         assert!(
             rebuilt > 0,

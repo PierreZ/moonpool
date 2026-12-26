@@ -18,13 +18,15 @@
 //! rising, falling, the position, one value for all), and checks it on
 //! every entry and every report of damage it reads back.
 
-use std::ops::Bound;
+use std::ops::{Bound, RangeBounds};
 
 use moonpool_journal::{
     Batch, CommitError, Entry, INLINE_KEY, Id, Journal, JournalConfig, JournalId, Key, Layout,
-    MAX_KEY, Merge, OpenError, ReadError, Recovery, Scrub, ScrubError, State,
+    MAX_KEY, Merge, OpenError, ReadError, Recovery, Replay, Scrub, ScrubError, State,
 };
-use moonpool_sim::{RandomProvider, SimContext, SimStorageProvider, assert_reachable};
+use moonpool_sim::{
+    RandomProvider, SimContext, SimStorageProvider, assert_always, assert_reachable,
+};
 
 /// The [`StateHandle`](moonpool_sim::StateHandle) key of the seed's keys.
 const KEYS: &str = "journal_keys";
@@ -299,6 +301,9 @@ fn commit_error<K: SimKey>(error: CommitError<K>) -> CommitError {
         CommitError::CopyChanged { key } => CommitError::CopyChanged {
             key: key.position(),
         },
+        CommitError::DoubleFault { key } => CommitError::DoubleFault {
+            key: key.position(),
+        },
         CommitError::Poisoned => CommitError::Poisoned,
     }
 }
@@ -312,15 +317,25 @@ fn read_answer<K: SimKey>(answer: Result<Entry<K>, ReadError<K>>) -> Result<Entr
             stamp: entry.stamp,
             payload: entry.payload,
         }),
-        Err(ReadError::Io(error)) => Err(ReadError::Io(error)),
-        Err(ReadError::Empty { key }) => Err(ReadError::Empty {
+        Err(error) => Err(read_error(error)),
+    }
+}
+
+/// A read's refusal in positions.
+fn read_error<K: SimKey>(error: ReadError<K>) -> ReadError {
+    match error {
+        ReadError::Io(error) => ReadError::Io(error),
+        ReadError::Empty { key } => ReadError::Empty {
             key: key.position(),
-        }),
-        Err(ReadError::Damaged { key, id, stamp }) => Err(ReadError::Damaged {
+        },
+        ReadError::Damaged { key, id, stamp } => ReadError::Damaged {
             key: key.position(),
             id,
             stamp,
-        }),
+        },
+        ReadError::DoubleFault { key } => ReadError::DoubleFault {
+            key: key.position(),
+        },
     }
 }
 
@@ -347,8 +362,12 @@ fn recovery<K: SimKey>(recovery: Recovery<K>) -> Recovery {
 }
 
 /// Where `position` lives in `journal`.
-fn layout_in<K: SimKey>(journal: &Journal<SimStorageProvider, K>, position: u64) -> Option<Layout> {
-    journal.layout(K::of(position))
+async fn layout_in<K: SimKey>(
+    journal: &mut Journal<SimStorageProvider, K>,
+    position: u64,
+) -> Result<Option<Layout>, ReadError> {
+    let layout = journal.layout(K::of(position)).await;
+    layout.map_err(read_error)
 }
 
 /// Read `position` from `journal`.
@@ -359,17 +378,30 @@ async fn read_in<K: SimKey>(
     journal.read(K::of(position)).await
 }
 
-/// Replay the positions in `bounds` from `journal`.
+/// The length of the key of `position` in `journal`.
+fn key_len<K: SimKey>(_: &Journal<SimStorageProvider, K>, position: u64) -> usize {
+    K::of(position).byte_len()
+}
+
+/// Replay the positions in `bounds` from `journal`, up to `limit` bytes.
 async fn replay_in<K: SimKey>(
     journal: &mut Journal<SimStorageProvider, K>,
     (start, end): (Bound<u64>, Bound<u64>),
-) -> Result<Vec<(K, Result<Entry<K>, ReadError<K>>)>, std::io::Error> {
+    limit: u64,
+) -> Result<Replay, std::io::Error> {
     let map = |bound: Bound<u64>| match bound {
         Bound::Included(p) => Bound::Included(K::of(p)),
         Bound::Excluded(p) => Bound::Excluded(K::of(p)),
         Bound::Unbounded => Bound::Unbounded,
     };
-    journal.replay((map(start), map(end))).await
+    let replay = journal.replay((map(start), map(end)), limit).await?;
+    let entries = replay.entries.into_iter();
+    Ok(Replay {
+        entries: entries
+            .map(|(k, answer)| (k.position(), read_answer(answer)))
+            .collect(),
+        next: replay.next.map(|key| key.position()),
+    })
 }
 
 /// The journal under test, keyed as the seed drew it, seen in positions.
@@ -462,29 +494,19 @@ impl Store {
         each!(self, j => (j.written_bytes(), j.live_bytes()))
     }
 
-    /// The bytes that the live writes take, from where each one lies.
-    pub(crate) fn live_regions(&self) -> u64 {
-        fn len(region: &moonpool_journal::Region) -> u64 {
-            region.bytes.end - region.bytes.start
-        }
-        each!(self, j => j
-            .keys()
-            .filter_map(|(key, _)| j.layout(key))
-            .map(|at| {
-                // An entry is padded to 8 bytes.
-                len(&at.record) + at.key.as_ref().map_or(0, len) + len(&at.entry).next_multiple_of(8)
-            })
-            .sum())
-    }
-
     /// The live positions and their states, in order.
     pub(crate) fn positions(&self) -> Vec<(u64, State)> {
         each!(self, j => j.keys().map(|(k, s)| (k.position(), s)).collect())
     }
 
     /// Where `position` lives.
-    pub(crate) fn layout(&self, position: u64) -> Option<Layout> {
-        each!(self, j => layout_in(j, position))
+    pub(crate) async fn layout(&mut self, position: u64) -> Result<Option<Layout>, ReadError> {
+        each!(self, j => layout_in(j, position).await)
+    }
+
+    /// The positions whose entry is known damaged.
+    pub(crate) fn damaged(&self) -> Vec<(u64, Id)> {
+        each!(self, j => damaged(j.damaged()))
     }
 
     /// Read `position`.
@@ -492,17 +514,59 @@ impl Store {
         each!(self, j => read_answer(read_in(j, position).await))
     }
 
-    /// Read every position in `range`, in order.
+    /// Read every position in `range`, in order: at once, or in parts of a
+    /// limit that `ctx` draws, each from where the one before stopped.
+    /// Judges that the parts hold their limit, and that together they answer
+    /// each live position of the range once.
     pub(crate) async fn replay(
         &mut self,
-        range: impl std::ops::RangeBounds<u64>,
+        ctx: &SimContext,
+        range: impl RangeBounds<u64>,
     ) -> Result<Vec<(u64, Result<Entry, ReadError>)>, std::io::Error> {
-        let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
-        each!(self, j => Ok(replay_in(j, bounds)
-            .await?
-            .into_iter()
-            .map(|(k, answer)| (k.position(), read_answer(answer)))
-            .collect()))
+        let limit = match ctx.random().random_range(0..3) {
+            0 => 0,
+            1 => ctx.random().random_range(1..32 << 10),
+            _ => u64::MAX,
+        };
+        let end = range.end_bound().cloned();
+        let mut start = Some(range.start_bound().cloned());
+        let mut answers: Vec<(u64, Result<Entry, ReadError>)> = Vec::new();
+        while let Some(from) = start {
+            let part = each!(self, j => replay_in(j, (from, end), limit).await?);
+            // An entry on the disk: 72 bytes of header, its key and its
+            // payload, padded. The length of a damaged one is not known.
+            let sizes = part.entries.iter().map(|(position, read)| {
+                let key = each!(&*self, j => key_len(j, *position));
+                let payload = read.as_ref().map_or(0, |entry| entry.payload.len());
+                (72 + key + payload).next_multiple_of(8) as u64
+            });
+            let bytes: u64 = sizes.sum();
+            assert_always!(
+                bytes <= limit || part.entries.len() == 1,
+                "a replay stops at its limit, or after one entry",
+                { "limit" => limit, "bytes" => bytes, "entries" => part.entries.len() }
+            );
+            if part.next.is_some() {
+                assert_reachable!("a replay stopped at its limit");
+            }
+            assert_always!(
+                part.next.is_none() || (!part.entries.is_empty() && limit < u64::MAX),
+                "a replay stops at a limit only, once it has read an entry",
+                { "limit" => limit }
+            );
+            start = part
+                .next
+                .filter(|_| !part.entries.is_empty())
+                .map(Bound::Included);
+            answers.extend(part.entries);
+        }
+        let live = self.positions().into_iter().map(|(position, _)| position);
+        assert_always!(
+            live.filter(|p| range.contains(p)).eq(answers.iter().map(|(p, _)| *p)),
+            "the parts of a replay answer each live position of the range once",
+            { "limit" => limit, "answers" => answers.len() }
+        );
+        Ok(answers)
     }
 
     /// Commit `ops`.

@@ -290,16 +290,14 @@ fn range(r: &std::ops::Range<u64>) -> [u64; 2] {
 }
 
 /// Where the journal holds `position` now, as a [`Write`].
-fn located(journal: &J, position: u64) -> Option<Write> {
-    let layout: Layout = journal.layout(position)?;
-    let version = match journal.state(position) {
-        State::Live { id, .. } | State::Corrupt { id, .. } => version_of(&id),
-        State::Empty => return None,
-    };
+fn located(world: &mut World, journal: &mut J, position: u64) -> Option<Write> {
+    let layout: Layout = world
+        .run(async { journal.layout(position).await })
+        .unwrap_or_else(|error| panic!("the layout of a live entry: {error}"))?;
     Some(Write {
         batch: None,
         position,
-        version,
+        version: version_of(&layout.id),
         pair: pair_of(&layout.entry.path),
         entry: range(&layout.entry.bytes),
         hint: range(&layout.record.bytes),
@@ -409,10 +407,10 @@ impl World {
         .unwrap_or_else(|error| panic!("flip a bit of {path}: {error}"));
     }
 
-    fn snapshot(&mut self, journal: &J) -> Snapshot {
+    fn snapshot(&mut self, journal: &mut J) -> Snapshot {
         Snapshot {
             files: self.files(),
-            keydir: keydir(journal),
+            keydir: keydir(self, journal),
         }
     }
 }
@@ -425,10 +423,11 @@ fn commit(world: &mut World, mut journal: J, batch: Batch) -> J {
 }
 
 /// The keydir of `journal`, each live position where its entry is.
-fn keydir(journal: &J) -> Vec<Write> {
-    journal
-        .positions()
-        .filter_map(|(position, _)| located(journal, position))
+fn keydir(world: &mut World, journal: &mut J) -> Vec<Write> {
+    let positions: Vec<u64> = journal.positions().map(|(position, _)| position).collect();
+    positions
+        .into_iter()
+        .filter_map(|position| located(world, journal, position))
         .collect()
 }
 
@@ -517,7 +516,7 @@ impl Scenario {
             journal = commit(&mut self.world, journal, batch);
             let last = journal.last_batch();
             writes.extend(put.iter().filter_map(|&position| {
-                located(&journal, position).map(|w| Write {
+                located(&mut self.world, &mut journal, position).map(|w| Write {
                     batch: Some(last),
                     ..w
                 })
@@ -531,7 +530,7 @@ impl Scenario {
                     .0;
             }
         }
-        let before = self.world.snapshot(&journal);
+        let before = self.world.snapshot(&mut journal);
         (journal, writes, before)
     }
 
@@ -552,7 +551,7 @@ impl Scenario {
                 break;
             }
         }
-        let after = self.world.snapshot(&journal);
+        let after = self.world.snapshot(&mut journal);
         let act = MergeAct {
             calls,
             copied,
@@ -599,7 +598,7 @@ impl Scenario {
             verdict: "refused".into(),
             open_error: None,
         };
-        let journal = match self.world.open() {
+        let mut journal = match self.world.open() {
             Ok((journal, recovery)) => {
                 act.torn = recovery.torn;
                 act.rebuilt = recovery.rebuilt;
@@ -613,7 +612,9 @@ impl Scenario {
         let found = positions
             .iter()
             .filter(|&&p| {
-                matches!(journal.state(p), State::Live { id, .. } if version_of(&id) == version)
+                journal.state(p) == State::Live
+                    && located(&mut self.world, &mut journal, p)
+                        .is_some_and(|w| w.version == version)
             })
             .count();
         act.found = u32::try_from(found).unwrap_or(u32::MAX);
@@ -633,11 +634,11 @@ impl Scenario {
 
     /// Act 4a: one bit of the oldest live entry rots: a log that cuts at
     /// the first bad checksum would lose the most after it.
-    fn rot(&mut self, journal: J, writes: &[Write]) -> (J, RotAct) {
+    fn rot(&mut self, mut journal: J, writes: &[Write]) -> (J, RotAct) {
         let last = journal.last_batch();
         // The oldest live entry that a commit of act 1 wrote where it is
         // now (not a merge copy), with the batch of that commit.
-        let (victim, batch) = keydir(&journal)
+        let (victim, batch) = keydir(&mut self.world, &mut journal)
             .into_iter()
             .filter_map(|k| {
                 writes
@@ -654,14 +655,13 @@ impl Scenario {
         let file = format!("{:020}.data", victim.pair);
         self.world.flip(&format!("{DIR}/{file}"), byte);
         let position = victim.position;
-        let mut journal = journal;
-        let (j, read) = self.world.run(async move {
+        let (mut j, read) = self.world.run(async move {
             let read = journal.read(position).await;
             (journal, read)
         });
         let after_read = match j.state(position) {
             State::Corrupt { .. } => "corrupt",
-            State::Live { .. } => "live",
+            State::Live => "live",
             State::Empty => "empty",
         }
         .to_owned();
@@ -673,12 +673,11 @@ impl Scenario {
             ),
             Err(error) => (error.to_string(), false),
         };
-        let others: Vec<(u64, u64)> = keydir(&j)
+        let others: Vec<(u64, u64)> = keydir(&mut self.world, &mut j)
             .iter()
             .filter(|w| w.position != position)
             .map(|w| (w.position, w.version))
             .collect();
-        let mut j = j;
         let (j, others_read) = self.world.run(async move {
             let ok = read_all(&mut j, others).await;
             (j, ok)
@@ -720,8 +719,8 @@ impl Scenario {
     }
 
     /// Act 4b: a hint record of an older pair and metainfo copy A rot.
-    fn twins(&mut self, journal: J) -> TwinsAct {
-        let live = keydir(&journal);
+    fn twins(&mut self, mut journal: J) -> TwinsAct {
+        let live = keydir(&mut self.world, &mut journal);
         let newest = live.iter().map(|w| w.pair).max().unwrap_or(0);
         let pick = live
             .iter()
@@ -752,12 +751,10 @@ impl Scenario {
         let (mut journal, calls) = scrub_pass(&mut self.world, journal);
         act.scrub_hints_repaired = calls.iter().map(|c| c.hints_repaired).sum();
         act.scrub_hints_unrepaired = calls.iter().map(|c| c.hints_unrepaired).sum();
-        let live: Vec<(u64, u64)> = journal
-            .positions()
-            .filter_map(|(p, s)| match s {
-                State::Live { id, .. } => Some((p, version_of(&id))),
-                _ => None,
-            })
+        let live: Vec<(u64, u64)> = keydir(&mut self.world, &mut journal)
+            .iter()
+            .filter(|w| journal.state(w.position) == State::Live)
+            .map(|w| (w.position, w.version))
             .collect();
         act.all_read = self
             .world

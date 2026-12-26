@@ -427,7 +427,7 @@ impl NetworkSimulation {
 
     /// Re-drive every direction whose blocking partitions have healed: thaw
     /// what was frozen in flight, then resume the stalled send queue behind
-    /// it.
+    /// it. A connect whose handshake waited goes on too.
     ///
     /// Runs from each partition-clearing path, so a stream stalled by a
     /// partition that is healed early releases its bytes early instead of
@@ -436,6 +436,9 @@ impl NetworkSimulation {
     /// samples its own when its `ProcessSendBuffer` runs, as it always did.
     pub(super) fn resume_after_heal(&mut self, now: Duration, actions: &mut NetworkActions) {
         self.release_held_in_flight(now, actions);
+        if self.has_released_connect(now) {
+            actions.schedule_at(now, NetworkEvent::ConnectsReleased);
+        }
         let resumed = self
             .state
             .connections

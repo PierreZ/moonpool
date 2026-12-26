@@ -907,7 +907,7 @@ async fn replays(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()>
 
         let before = bench.counter.get();
         let started = Instant::now();
-        let entries = journal.replay(..).await?;
+        let entries = journal.replay(.., u64::MAX).await?.entries;
         let replay_ms = started.elapsed().as_millis();
         let replay = bench.counter.get().since(before);
         if entries.len() as u64 != keys || entries.iter().any(|(_, read)| read.is_err()) {
