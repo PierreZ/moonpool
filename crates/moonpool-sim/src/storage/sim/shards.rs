@@ -9368,6 +9368,33 @@ mod tests {
         assert!(torn > 0, "no crash tore the hints");
     }
 
+    /// The code cuts the entries of a batch in the middle, with no sync, and
+    /// a kill leaves the cache on the disk. The cut is durable then, as after
+    /// a sync: the entries are torn.
+    #[test]
+    fn a_kill_that_keeps_a_cut_tears_the_batch() {
+        for kills in [false, true] {
+            let mut sim = pairs_at_the_edge();
+            batch(&mut sim, Stop::Hints, false);
+            let provider = sim.storage_provider(ip(A));
+            owned(&mut sim, A, async move {
+                let options = OpenOptions::read_write();
+                let data = provider.open("d/data", options).await.expect("open");
+                data.set_len(1536).await.expect("cut");
+                if !kills {
+                    data.sync_all().await.expect("sync");
+                }
+                std::mem::forget(data);
+            });
+            if kills {
+                sim.simulate_kill_keep_cache_for_process(ip(A));
+            } else {
+                sim.simulate_exit_for_process(ip(A));
+            }
+            assert_eq!(exposed(&sim, NOW), HINTS, "{kills}");
+        }
+    }
+
     /// Why the code writes no more of a batch that it wrote in part.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum End {
