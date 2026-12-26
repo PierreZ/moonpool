@@ -582,7 +582,7 @@ fn a_journal_opened_under_another_key_type_is_refused() {
 /// both copies damaged.
 async fn two_faults_seen(len: usize) -> usize {
     let mut refused = 0;
-    for seed in 0..100 {
+    for seed in 0..150 {
         let mut sim = sim(seed);
         let key = key(b'k', len);
         let journal = create(&mut sim).await;
@@ -607,13 +607,16 @@ async fn two_faults_seen(len: usize) -> usize {
     refused
 }
 
-/// A read can give wrong bytes once. The merge reads a key area again before
-/// it takes a write for lost, as it does for a hint record.
+/// A read can give wrong bytes once. The merge reads the hint records and the
+/// key area again before it takes a write for lost, so it refuses about one
+/// time in a hundred here, not one in ten.
 #[test]
-fn a_wrong_read_of_a_key_area_is_read_again() {
+fn a_wrong_read_of_a_hint_is_read_again() {
     runtime().block_on(async {
-        let (short, long) = (two_faults_seen(8).await, two_faults_seen(200).await);
-        assert!(long <= short, "{long} refusals, {short} for a short key");
+        for len in [8, 200] {
+            let refused = two_faults_seen(len).await;
+            assert!(refused <= 7, "{refused} of 150, keys of {len} bytes");
+        }
     });
 }
 
