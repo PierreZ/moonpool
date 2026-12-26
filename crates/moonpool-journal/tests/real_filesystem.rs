@@ -82,14 +82,14 @@ async fn committed_bytes_read_back_after_a_reopen() -> Result<(), Box<dyn std::e
         let mut expected = 0_u64;
         for round in 0..6_usize {
             for &len in &lens[..=round % lens.len()] {
-                assert!(matches!(journal.state(expected), State::Live { .. }));
+                assert_eq!(journal.state(expected), State::Live);
                 let entry = journal.read(expected).await?;
                 assert_eq!(entry.payload, payload(expected, len), "{name}: {expected}");
                 expected += 1;
             }
         }
         assert_eq!(expected, position);
-        let replayed = journal.replay(..).await?;
+        let replayed = journal.replay(.., u64::MAX).await?.entries;
         assert_eq!(replayed.len(), usize::try_from(position)?);
         for (at, entry) in replayed {
             assert_eq!(entry?.key, at, "{name}");

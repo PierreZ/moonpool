@@ -13,7 +13,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
-use moonpool_journal::{Batch, Id, Journal, OpenError, ReadError};
+use moonpool_journal::{Batch, Id, Journal, OpenError};
 use moonpool_sim::{SimStorageProvider, SimWorld, StorageConfiguration, WritebackErrorReporting};
 
 mod tools;
@@ -500,21 +500,20 @@ async fn judge(
     let snapshot = ledger.lock().expect("ledger").clone();
     let pending = snapshot.pending.clone().unwrap_or_default();
     let (journal, replay) = run(sim, move |_| async move {
-        let replay = journal.replay(..).await;
+        let replay = journal.replay(.., u64::MAX).await;
         (journal, replay)
     })
     .await;
     let replay = replay.unwrap_or_else(|error| panic!("{at}: replay: {error}"));
     let mut found: BTreeMap<u64, Value> = BTreeMap::new();
-    for (position, read) in replay {
+    for (position, read) in replay.entries {
         match read {
             Ok(entry) => {
                 found.insert(position, (entry.id, entry.payload));
             }
-            Err(ReadError::Damaged { .. } | ReadError::Empty { .. }) => panic!(
-                "{at}: position {position} reads as damaged, and no fault damaged a durable byte"
+            Err(error) => panic!(
+                "{at}: position {position} does not read, and no fault damaged a durable byte: {error}"
             ),
-            Err(ReadError::Io(error)) => panic!("{at}: read {position}: {error}"),
         }
     }
 

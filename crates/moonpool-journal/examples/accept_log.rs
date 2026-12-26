@@ -82,7 +82,7 @@ fn rot(region: &Region) -> Result<()> {
 /// Returns the damaged slots with the ballots their records kept.
 async fn replay(journal: &mut Journal<TokioStorageProvider>) -> Result<Vec<(u64, u64)>> {
     let mut damaged = Vec::new();
-    for (slot, read) in journal.replay(..).await? {
+    for (slot, read) in journal.replay(.., u64::MAX).await?.entries {
         match read {
             Ok(entry) => println!(
                 "  slot {slot}: ballot {} value {:?}",
@@ -142,7 +142,7 @@ async fn main() -> Result<()> {
     assert_eq!(slots, [4, 7, 9]);
 
     println!("3. rot: slot 7's bytes are damaged on disk");
-    let layout = journal.layout(7).ok_or("slot 7 is live")?;
+    let layout = journal.layout(7).await?.ok_or("slot 7 is live")?;
     drop(journal);
     rot(&layout.entry)?;
     let mut journal = open(&dir).await?;
@@ -183,7 +183,7 @@ async fn main() -> Result<()> {
     journal.commit(batch).await?;
 
     println!("6. scrub: a hint record rots while the journal runs");
-    let layout = journal.layout(9).ok_or("slot 9 is live")?;
+    let layout = journal.layout(9).await?.ok_or("slot 9 is live")?;
     rot(&layout.record)?;
     let mut repaired = 0;
     loop {

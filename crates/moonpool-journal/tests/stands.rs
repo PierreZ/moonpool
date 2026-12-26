@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use moonpool_core::{OpenOptions, StorageFile, StorageProvider};
-use moonpool_journal::{Batch, CommitError, Id, Journal, JournalConfig, JournalId};
+use moonpool_journal::{Batch, CommitError, Id, Journal, JournalConfig, JournalId, Layout};
 use moonpool_sim::{
     FaultContext, FaultInjector, Process, RebootKind, SimContext, SimStorageProvider,
     SimulationBuilder, SimulationError, SimulationResult, StateHandle, TimeProvider, Workload,
@@ -90,9 +90,15 @@ async fn wait_for<T: Clone + Send + Sync + 'static>(
     }
 }
 
+/// Where the live [`SNAPSHOT`] is on the disk.
+async fn layout(journal: &mut J) -> io::Result<Layout> {
+    let found = journal.layout(SNAPSHOT).await.map_err(io::Error::other)?;
+    Ok(found.expect("live"))
+}
+
 /// Break one byte of the hint record of [`SNAPSHOT`].
-async fn break_hint(disk: &SimStorageProvider, journal: &J) -> io::Result<()> {
-    let hint = journal.layout(SNAPSHOT).expect("live").record;
+async fn break_hint(disk: &SimStorageProvider, journal: &mut J) -> io::Result<()> {
+    let hint = layout(journal).await?.record;
     let file = disk.open(&hint.path, OpenOptions::read_write()).await?;
     let mut byte = [0; 1];
     file.read_at(hint.bytes.start, &mut byte).await?;
@@ -132,14 +138,14 @@ impl Process for Machine {
         journal.commit(snapshot(1..3)).await.map_err(failed)?;
         Self::done(ctx, "put").await?;
 
-        break_hint(&disk, &journal).await?;
+        break_hint(&disk, &mut journal).await?;
         drop(journal);
         let opened = J::open(disk.clone(), DIR, ID, config()).await;
         let (mut journal, recovery) = opened.map_err(failed)?.expect("a journal");
         assert!(recovery.hints_rewritten, "{recovery:?}");
         Self::done(ctx, "open").await?;
 
-        break_hint(&disk, &journal).await?;
+        break_hint(&disk, &mut journal).await?;
         let found = journal.scrub(1 << 20).await.map_err(failed)?;
         assert_eq!(found.hints_repaired, 1, "{found:?}");
         Self::done(ctx, "scrub").await?;
@@ -148,7 +154,7 @@ impl Process for Machine {
         for key in 10..=30 {
             journal.commit(batch(key, 3000)).await.map_err(failed)?;
         }
-        let before = journal.layout(SNAPSHOT).expect("live").entry.path;
+        let before = layout(&mut journal).await.map_err(failed)?.entry.path;
         loop {
             match journal.merge(1 << 20).await {
                 Ok(merged) if merged.done => break,
@@ -158,7 +164,8 @@ impl Process for Machine {
                 Err(error) => return Err(failed(error)),
             }
         }
-        assert_ne!(journal.layout(SNAPSHOT).expect("live").entry.path, before);
+        let after = layout(&mut journal).await.map_err(failed)?.entry.path;
+        assert_ne!(after, before);
         Self::done(ctx, "merge").await?;
 
         journal.commit(snapshot(1..5)).await.map_err(failed)?;

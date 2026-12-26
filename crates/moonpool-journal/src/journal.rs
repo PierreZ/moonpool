@@ -6,7 +6,7 @@
 //! is sorted by key.
 
 use std::borrow::Borrow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, Range, RangeBounds};
 
 use moonpool_buggify::record::Location;
@@ -255,15 +255,9 @@ fn check_config(config: &JournalConfig) -> Result<(), OpenError> {
 pub enum State {
     /// Nothing: never written, cleared, or below the floor.
     Empty,
-    /// An entry, believed intact (read it to check).
-    Live {
-        /// Its identity.
-        id: Id,
-        /// Its payload length.
-        len: u32,
-        /// The caller's stamp.
-        stamp: u64,
-    },
+    /// An entry, believed intact: [read](Journal::read) it to check it, and
+    /// for its identity, its stamp and its payload.
+    Live,
     /// The entry's bytes are damaged and its hint record or its entry
     /// header proves it was written: corruption. Fetch it again from a peer.
     Corrupt {
@@ -285,6 +279,20 @@ pub struct Entry<K = u64> {
     pub stamp: u64,
     /// The caller's bytes.
     pub payload: Vec<u8>,
+}
+
+/// What a [`Journal::read`] answers: the entry, or why there is none.
+pub type Answer<K = u64> = Result<Entry<K>, ReadError<K>>;
+
+/// What a [`Journal::replay`] read.
+#[derive(Debug)]
+pub struct Replay<K: std::fmt::Debug = u64> {
+    /// Each key it reached, in order, with what a [`Journal::read`] of it
+    /// answers.
+    pub entries: Vec<(K, Answer<K>)>,
+    /// The first live key of the range that the limit left out: start the
+    /// next replay there. `None` when the replay reached the end.
+    pub next: Option<K>,
 }
 
 /// What opening found and did.
@@ -333,6 +341,8 @@ impl<K> Default for Recovery<K> {
 /// and to aim a storage fault at one structure in a test.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
+    /// The identity the hint record gives the entry.
+    pub id: Id,
     /// The hint record. When it and the entry header are both damaged, the
     /// open refuses the journal.
     pub record: Region,
@@ -427,6 +437,8 @@ fn decode_range<K: Key>(range: ByteRange<'_>) -> Option<KeyRange<K>> {
 struct Keydir<K> {
     slots: BTreeMap<K, Located>,
     refs: BTreeMap<u64, usize>,
+    /// The keys of `slots` whose entry is known damaged.
+    damaged: BTreeSet<K>,
     /// The sum of [`Located::bytes`] over `slots`.
     live_bytes: u64,
 }
@@ -436,6 +448,7 @@ impl<K> Default for Keydir<K> {
         Self {
             slots: BTreeMap::new(),
             refs: BTreeMap::new(),
+            damaged: BTreeSet::new(),
             live_bytes: 0,
         }
     }
@@ -444,27 +457,33 @@ impl<K> Default for Keydir<K> {
 impl<K: Key> Keydir<K> {
     /// The keys whose entry is known damaged.
     fn damaged(&self) -> Vec<(K, Id)> {
-        self.slots
+        self.damaged
             .iter()
-            .filter(|(_, at)| at.damaged)
-            .map(|(key, at)| (key.clone(), at.ident.id))
+            .map(|key| (key.clone(), self.slots[key].ident.id))
             .collect()
     }
 
-    /// Mark the entry under `key` damaged, when the keydir still points
-    /// at `at`: a read found its bytes damaged.
-    fn mark_damaged(&mut self, key: &K, at: &Located) {
-        if let Some(slot) = self.slots.get_mut(key)
-            && slot.file == at.file
-            && slot.offset == at.offset
-        {
-            slot.damaged = true;
+    /// Mark the entry under `key` damaged, when the keydir still points at
+    /// the one at `offset` in pair `file`: its bytes were found damaged.
+    /// `None` when the keydir points elsewhere, else whether the damage is
+    /// new.
+    fn mark_damaged(&mut self, key: &K, file: u64, offset: u64) -> Option<bool> {
+        let slot = self.slots.get_mut(key)?;
+        if slot.file != file || slot.offset != offset {
+            return None;
         }
+        slot.damaged = true;
+        Some(self.damaged.insert(key.clone()))
     }
 
     fn insert(&mut self, key: K, at: Located) {
         *self.refs.entry(at.file).or_default() += 1;
         self.live_bytes += at.bytes();
+        if at.damaged {
+            self.damaged.insert(key.clone());
+        } else {
+            self.damaged.remove(&key);
+        }
         if let Some(old) = self.slots.insert(key, at) {
             self.release(&old);
         }
@@ -491,6 +510,7 @@ impl<K: Key> Keydir<K> {
             .map(|(key, _)| key.clone())
             .collect();
         for key in gone {
+            self.damaged.remove(&key);
             if let Some(old) = self.slots.remove(&key) {
                 self.release(&old);
             }
@@ -856,7 +876,7 @@ impl<P: LocalStorageProvider> Journal<P, u64> {
     /// Every position that holds something, in order: [`keys`](Self::keys)
     /// of a journal of positions.
     pub fn positions(&self) -> impl Iterator<Item = (u64, State)> + '_ {
-        self.keys().map(|(position, state)| (*position, state))
+        self.keys()
     }
 }
 
@@ -1370,11 +1390,21 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     }
 
     /// Every key that holds something, in order.
-    pub fn keys(&self) -> impl Iterator<Item = (&K, State)> + '_ {
+    pub fn keys(&self) -> impl Iterator<Item = (K, State)> + '_ {
         self.keydir
             .slots
             .iter()
-            .map(|(key, at)| (key, state_of(at)))
+            .map(|(key, at)| (key.clone(), state_of(at)))
+    }
+
+    /// The keys whose entry is known damaged, in order, with the identity
+    /// that survived: what [`state`](Self::state) answers
+    /// [`State::Corrupt`] for. An open, a read, a merge or a scrub found the
+    /// damage, and no batch wrote or dropped the key since. This costs the
+    /// damaged keys, not a walk of all of them.
+    #[must_use]
+    pub fn damaged(&self) -> Vec<(K, Id)> {
+        self.keydir.damaged()
     }
 
     /// Declare the live records of `writes`, all the writes of the batch
@@ -1429,11 +1459,22 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
 
     /// Where `key`'s hint record and entry live: for diagnostics, and
     /// to aim a storage fault in a test. `None` when nothing is live there.
-    #[must_use]
-    pub fn layout(&self, key: impl Borrow<K>) -> Option<Layout> {
-        let at = self.keydir.slots.get(key.borrow())?;
+    ///
+    /// # Errors
+    /// As for [`read`](Self::read), but the entry itself is not checked: the
+    /// layout of a damaged entry is where the damage is.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "the memory of the journal holds each place today; #954 moves the old ones to the disk"
+    )]
+    pub async fn layout(&mut self, key: impl Borrow<K>) -> Result<Option<Layout>, ReadError<K>> {
+        let Some(at) = self.keydir.slots.get(key.borrow()) else {
+            return Ok(None);
+        };
         let hint = format!("{}/{}", self.dir, hint_name(at.file));
-        Some(Layout {
+        Ok(Some(Layout {
+            id: at.ident.id,
             record: Region {
                 path: hint.clone(),
                 bytes: at.hint_at..at.hint_at + RECORD_U64,
@@ -1450,7 +1491,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                         + u64::from(at.ident.key_len)
                         + u64::from(at.ident.len),
             },
-        })
+        }))
     }
 
     /// Read the entry under `key` and check it against its identity.
@@ -1466,7 +1507,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// [`ReadError::Empty`] when nothing is live there;
     /// [`ReadError::Damaged`] when the bytes are damaged (a medium error
     /// counts); [`ReadError::Io`] when the provider fails otherwise.
-    pub async fn read(&mut self, key: impl Borrow<K>) -> Result<Entry<K>, ReadError<K>> {
+    pub async fn read(&mut self, key: impl Borrow<K>) -> Answer<K> {
         let key = key.borrow();
         let empty = || ReadError::Empty { key: key.clone() };
         let at = *self.keydir.slots.get(key).ok_or_else(empty)?;
@@ -1483,7 +1524,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         // The keydir names only entries that the file holds.
         let run = read_run(&pair.data, u64::MAX, &[want], self.tag).await?;
         let Some(entry) = run.checked(&want, self.tag) else {
-            self.keydir.mark_damaged(key, &at);
+            self.keydir.mark_damaged(key, at.file, at.offset);
             return Err(damaged());
         };
         Ok(Entry {
@@ -1494,8 +1535,14 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         })
     }
 
-    /// Read every key in `range`, in order: what each
-    /// [`read`](Self::read) answers.
+    /// Read the keys in `range`, in order, until their entries take `limit`
+    /// bytes: what each [`read`](Self::read) answers, and where to go on.
+    ///
+    /// An entry counts the bytes it takes on the disk (its header, its key
+    /// and its payload, padded to 8 bytes), damaged or not. The replay stops
+    /// before the entry that would pass `limit`, but it always reads the
+    /// first one, so a caller that goes on from [`Replay::next`] reaches the
+    /// end with any limit. `u64::MAX` reads the whole range at once.
     ///
     /// The entries are read pair by pair in file order, in runs
     /// (`runs`): entries that sit close together cost one
@@ -1509,19 +1556,24 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     pub async fn replay(
         &mut self,
         range: impl RangeBounds<K>,
-    ) -> Result<Vec<(K, Result<Entry<K>, ReadError<K>>)>, std::io::Error> {
+        limit: u64,
+    ) -> Result<Replay<K>, std::io::Error> {
         let bounds = (range.start_bound(), range.end_bound());
-        if holds_nothing(&bounds) {
-            return Ok(Vec::new());
+        let mut located: Vec<(&K, Located)> = Vec::new();
+        let mut next = None;
+        let mut bytes = 0_u64;
+        if !holds_nothing(&bounds) {
+            for (key, at) in self.keydir.slots.range(bounds) {
+                bytes = bytes.saturating_add(at.ident.footprint());
+                if bytes > limit && !located.is_empty() {
+                    next = Some(key.clone());
+                    break;
+                }
+                located.push((key, *at));
+            }
         }
-        let located: Vec<(&K, Located)> = self
-            .keydir
-            .slots
-            .range(bounds)
-            .map(|(key, at)| (key, *at))
-            .collect();
         // A key whose pair is gone reads as empty, as for `read`.
-        let mut answers: Vec<Result<Entry<K>, ReadError<K>>> = located
+        let mut answers: Vec<Answer<K>> = located
             .iter()
             .map(|(key, _)| {
                 Err(ReadError::Empty {
@@ -1570,15 +1622,15 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 }
             }
         }
-        let answers = located
+        let entries = located
             .into_iter()
             .zip(answers)
             .map(|((key, _), answer)| (key.clone(), answer))
             .collect();
         for (key, at) in found_damaged {
-            self.keydir.mark_damaged(&key, &at);
+            self.keydir.mark_damaged(&key, at.file, at.offset);
         }
-        Ok(answers)
+        Ok(Replay { entries, next })
     }
 
     /// Make `batch` durable: whole, or absent after a crash.
@@ -2293,11 +2345,7 @@ fn state_of(at: &Located) -> State {
             stamp: at.ident.stamp,
         }
     } else {
-        State::Live {
-            id: at.ident.id,
-            len: at.ident.len,
-            stamp: at.ident.stamp,
-        }
+        State::Live
     }
 }
 

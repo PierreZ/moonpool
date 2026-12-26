@@ -63,11 +63,11 @@ async fn check(
 ) -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(journal.meta(), [ROUNDS - 1; 7], "{name}: the last metainfo");
     for &(position, len) in written {
-        assert!(matches!(journal.state(position), State::Live { .. }));
+        assert_eq!(journal.state(position), State::Live);
         let entry = journal.read(position).await?;
         assert_eq!(entry.payload, payload(position, len), "{name}: {position}");
     }
-    let replayed = journal.replay(..).await?;
+    let replayed = journal.replay(.., u64::MAX).await?.entries;
     assert_eq!(replayed.len(), written.len(), "{name}");
     for ((at, entry), &(position, _)) in replayed.into_iter().zip(written) {
         assert_eq!(at, position, "{name}");

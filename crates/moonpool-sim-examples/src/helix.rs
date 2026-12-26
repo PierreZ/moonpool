@@ -386,7 +386,7 @@ async fn turn(
 ) -> Result<(), Ended> {
     let me = ctx.my_ip().to_string();
     let truth = cluster.with(|state| state.truth.clone());
-    let replay = journal.replay(..).await?;
+    let replay = journal.replay(.., u64::MAX).await?.entries;
     let mut held: BTreeMap<u64, u64> = BTreeMap::new();
     let mut damaged = Vec::new();
     for (position, read) in replay {
@@ -403,6 +403,11 @@ async fn turn(
             }
             Err(ReadError::Damaged { .. }) => damaged.push(position),
             Err(ReadError::Io { .. } | ReadError::Empty { .. }) => {}
+            Err(error @ ReadError::DoubleFault { .. }) => {
+                assert_always!(false, "helix: a read knows the identity of what it lost", {
+                    "position" => position, "error" => error
+                });
+            }
         }
     }
     if !damaged.is_empty() {

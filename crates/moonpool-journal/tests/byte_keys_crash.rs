@@ -289,12 +289,12 @@ async fn recover(sim: &mut SimWorld, at: &str) -> J {
 async fn judge(sim: &mut SimWorld, mut journal: J, ledger: &Shared, at: &str) -> J {
     let (journal, replay) = sim
         .drive(async move {
-            let replay = journal.replay(..).await;
+            let replay = journal.replay(.., u64::MAX).await;
             (journal, replay)
         })
         .await;
     let replay = replay.unwrap_or_else(|error| panic!("{at}: replay: {error}"));
-    let entries = replay.into_iter().map(|(key, read)| {
+    let entries = replay.entries.into_iter().map(|(key, read)| {
         let entry =
             read.unwrap_or_else(|error| panic!("{at}: key of {} bytes: {error}", key.len()));
         assert_eq!(entry.key, key, "{at}");

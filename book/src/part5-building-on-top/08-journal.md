@@ -52,9 +52,11 @@ journal.commit(batch).await?;
 The **stamp** is a `u64` the caller gives with every put and every clear,
 as bitcask keeps a timestamp with each entry: a time, a logical clock, an
 FDB-style versionstamp. It has no default. The journal stores it twice (in
-the hint record and in the entry), returns it in `Entry`, `State::Live`,
+the hint record and in the entry), returns it in `Entry`,
 `State::Corrupt` and `ReadError::Damaged`, keeps it through a merge, and
-never makes one up or compares two.
+never makes one up or compares two. `Journal::state` answers without a read,
+so for an entry believed intact (`State::Live`) it says no more than that:
+read the entry for its identity, its stamp and its payload.
 
 Keys compare as their bytes on disk, as in bitcask: shorter first when one
 is a prefix of the other. A `u64` key is its 8 bytes big-endian, so byte
@@ -71,7 +73,9 @@ let mut batch = Batch::new();
 batch.put(b"user/42".to_vec(), versionstamp, id, profile);
 batch.clear(b"session/".to_vec()..b"session0".to_vec(), versionstamp); // a prefix
 kv.commit(batch).await?;
-for (key, read) in kv.replay(b"user/".to_vec()..b"user0".to_vec()).await? { /* .. */ }
+let part = kv.replay(b"user/".to_vec()..b"user0".to_vec(), 1 << 20).await?;
+for (key, read) in part.entries { /* .. */ }
+// `part.next`: the key where the limit of 1 MiB stopped it, or `None`.
 ```
 
 `Batch::clear(range, stamp)` removes keys (a Raft suffix truncation). It
@@ -405,7 +409,8 @@ Bitcask has no scrub; each structure here has a twin, and the scrub uses it:
   a `read` or a `replay` already found it: those answer `ReadError::Damaged`
   and mark the entry corrupt too, so a caller that reopens after a damage and
   replays it is not told again at its next scrub. A write of the key ends the
-  mark; a reopen forgets it (it lives in memory). A
+  mark; a reopen forgets it (it lives in memory). `Journal::damaged` lists
+  the marked keys without a walk of all of them. A
   damaged hint record is rebuilt from its entry's header, and its 4 KiB hint
   block is rewritten when every entry the block names is intact, so a torn
   rewrite loses nothing an open cannot rebuild (`Scrub::hints_repaired`;
@@ -548,7 +553,7 @@ area, a long key lost in both copies, and the wrong key type. A harness can also
 toward one structure with a `FaultFocus` spot:
 
 ```rust,ignore
-let layout = journal.layout(position).expect("a live position");
+let layout = journal.layout(position).await?.expect("a live position");
 let focus = FaultFocus::new()
     .background(0.1)
     .spot(&layout.record.path, layout.record.bytes.clone(), 8.0)
@@ -678,7 +683,8 @@ the floor, or below the floor its own batch raises (`BelowFloor`),
 `MAX_BATCH_RECORDS + 1` writes (`BatchTooLarge`). After each refusal an
 empty batch commits and nothing changed. A read of a position that holds
 nothing answers `Empty`; a replay of a part, of an empty range or of a
-reversed range returns exactly the acknowledged positions in it; a merge
+reversed range returns exactly the acknowledged positions in it, read at once
+or in parts of a drawn limit; a merge
 or a scrub runs with a budget of zero or of `u64::MAX`; at a boot an open
 under another journal's id never opens the files and a create over the
 journal answers `AlreadyExists`; and the commit after a failed one answers

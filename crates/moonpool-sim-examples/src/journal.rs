@@ -115,7 +115,7 @@ use moonpool_journal::{
     BLOCK, CommitError, Durable, ID_SIZE, Id, JournalConfig, JournalId, MERGE_BATCH, OpenError,
     RECORD_SIZE, Recovery,
 };
-use moonpool_journal::{Merge, ReadError, Scrub, ScrubError, State};
+use moonpool_journal::{Layout, Merge, ReadError, Region, Scrub, ScrubError, State};
 use moonpool_sim::{
     FaultContext, FaultFocus, FaultInjector, Process, RandomProvider, RebootKind, RecordCopy,
     RecordDamage, SimContext, SimulationResult, StorageFault, StorageFaultMask, StorageProvider,
@@ -929,7 +929,7 @@ pub(crate) async fn open(ctx: &SimContext, disk: Disk) -> Opened {
 /// of rebuilt hints and a scrub's repair have their own tests in
 /// `moonpool-journal`: a failed writeback can leave a hint record the
 /// journal rebuilt only in memory, with no key on its bytes.
-fn check_keys(ctx: &SimContext, journal: &Store, disk: Disk, positions: &[u64]) {
+async fn check_keys(ctx: &SimContext, journal: &mut Store, disk: Disk, positions: &[u64]) {
     if disk == Disk::Faulty {
         // A phantom or misdirected write keeps a declared write off its
         // bytes, and the journal finds out only when it reads them.
@@ -949,7 +949,7 @@ fn check_keys(ctx: &SimContext, journal: &Store, disk: Disk, positions: &[u64]) 
             continue;
         }
         // An earlier put of the batch at the same position, or a clear.
-        let Some(layout) = journal.layout(position) else {
+        let Some(layout) = layout_of(journal, position).await else {
             continue;
         };
         let regions = [
@@ -976,6 +976,52 @@ fn check_keys(ctx: &SimContext, journal: &Store, disk: Disk, positions: &[u64]) 
             );
         }
     }
+}
+
+/// Where `position` lives, if it is live. A live key always has its layout.
+async fn layout_of(journal: &mut Store, position: u64) -> Option<Layout> {
+    let answer = journal.layout(position).await;
+    let error = answer.as_ref().err().map(ToString::to_string);
+    assert_always!(
+        error.is_none(),
+        "the journal knows where each live write lies",
+        { "position" => position, "error" => format!("{error:?}") }
+    );
+    answer.ok().flatten()
+}
+
+/// The bytes that the live writes take, from where each one lies.
+async fn live_regions(journal: &mut Store) -> u64 {
+    let len = |region: &Region| region.bytes.end - region.bytes.start;
+    let mut sum = 0;
+    for (position, _) in journal.positions() {
+        let Some(at) = layout_of(journal, position).await else {
+            continue;
+        };
+        // An entry is padded to 8 bytes.
+        sum +=
+            len(&at.record) + at.key.as_ref().map_or(0, len) + len(&at.entry).next_multiple_of(8);
+    }
+    sum
+}
+
+/// The journal lists as damaged the keys whose state is corrupt, with the
+/// same identity, and no other.
+fn check_known_damage(journal: &Store) {
+    let known = journal.damaged();
+    let corrupt: Vec<(u64, Id)> = journal
+        .positions()
+        .into_iter()
+        .filter_map(|(position, state)| match state {
+            State::Corrupt { id, .. } => Some((position, id)),
+            State::Live | State::Empty => None,
+        })
+        .collect();
+    assert_always!(
+        known == corrupt,
+        "the damage a journal lists is that of its corrupt keys",
+        { "known" => known.len(), "corrupt" => corrupt.len() }
+    );
 }
 
 /// The directory holds the metainfo file and the two files of each pair the
@@ -1269,7 +1315,7 @@ async fn reconcile(
     let absent_puts = check_known_absent(journal, &mut pending, (&acked, &meta, floor), before);
     check_floor_and_meta(journal, &pending, (&meta, floor));
 
-    let replay = match journal.replay(..).await {
+    let replay = match journal.replay(ctx, ..).await {
         Ok(replay) => replay,
         Err(error) => {
             return Err(CommitError::Io {
@@ -1285,6 +1331,7 @@ async fn reconcile(
             { "position" => position, "last_batch" => journal.last_batch() }
         );
     }
+    check_known_damage(journal);
     check_whole_or_absent(journal, &pending, &replay, (&acked, &meta, floor));
     if writer == Writer::Chain {
         crate::journal_chain::check(&replay, journal.floor());
@@ -1579,13 +1626,13 @@ async fn maintain(
     };
     check_files(ctx, journal).await?;
     let (written, live) = journal.sizes();
-    let regions = journal.live_regions();
+    let regions = live_regions(journal).await;
     assert_always!(
         live == regions && live <= written,
         "the live bytes of a journal are those of its live writes, inside its batches",
         { "written" => written, "live" => live, "regions" => regions }
     );
-    damaged.extend(check_live(journal, ledger, disk).await?);
+    damaged.extend(check_live(ctx, journal, ledger, disk).await?);
     damaged.sort_unstable_by_key(|(position, _)| *position);
     damaged.dedup();
     if damaged.is_empty() {
@@ -1783,6 +1830,7 @@ fn note_scrub(scrub: &Scrub) {
 /// faulty disk, is reported damaged under its acknowledged id. Returns the
 /// damaged ones.
 async fn check_live(
+    ctx: &SimContext,
     journal: &mut Store,
     ledger: &Ledger,
     disk: Disk,
@@ -1794,12 +1842,13 @@ async fn check_live(
         "a live journal holds exactly the acknowledged positions",
         { "journal" => positions.len(), "acked" => acked.len() }
     );
-    let replay = journal.replay(..).await.map_err(|error| {
+    let replay = journal.replay(ctx, ..).await.map_err(|error| {
         Ended::Commit(CommitError::Io {
             error,
             durable: Durable::No,
         })
     })?;
+    check_known_damage(journal);
     let mut damaged = Vec::new();
     for (position, read) in replay {
         let value = acked.get(&position);
@@ -2040,7 +2089,7 @@ async fn step(
     }
     let _ = ctx.storage().focus_faults(focus);
     let puts: Vec<u64> = pending.puts.iter().map(|(position, _)| *position).collect();
-    check_keys(ctx, journal, disk, &puts);
+    check_keys(ctx, journal, disk, &puts).await;
     // Acknowledged: the batch is durable.
     ledger.finish(pending, Ok(()))?;
     Targets::shared(ctx.state()).set(Some(target));

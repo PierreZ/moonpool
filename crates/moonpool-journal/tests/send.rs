@@ -19,7 +19,8 @@ where
     Plain: Send + Sync,
 {
     is_send(&journal.read(0));
-    is_send(&journal.replay(..));
+    is_send(&journal.replay(.., 1));
+    is_send(&journal.layout(0));
     is_send(&journal.commit(Batch::new()));
 }
 

@@ -459,13 +459,12 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 .then(|| K::from_bytes(&write.key))
                 .flatten()
                 .and_then(|key| {
-                    let at = self.keydir.slots.get_mut(&key)?;
-                    (at.file == number && at.offset == write.offset).then_some((key, at))
+                    let new = self.keydir.mark_damaged(&key, number, write.offset)?;
+                    Some((key, new))
                 });
             match live {
-                Some((key, at)) => {
-                    if !at.damaged {
-                        at.damaged = true;
+                Some((key, new)) => {
+                    if new {
                         out.damaged.push((key, write.ident.id));
                     }
                 }

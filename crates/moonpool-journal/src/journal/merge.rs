@@ -611,9 +611,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 );
                 pass.handled.insert(key.clone());
             } else {
-                if let Some(at) = self.keydir.slots.get_mut(key) {
-                    at.damaged = true;
-                }
+                self.keydir.mark_damaged(key, located.file, located.offset);
                 Self::report_damaged(key.clone(), located, copies, pass);
             }
         }

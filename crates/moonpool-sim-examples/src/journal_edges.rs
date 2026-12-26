@@ -549,7 +549,7 @@ async fn read(
         }
         _ => return Ok(()),
     };
-    let replay = journal.replay(range).await?;
+    let replay = journal.replay(ctx, range).await?;
     let positions: Vec<u64> = replay.iter().map(|(p, _)| *p).collect();
     let want: Vec<u64> = acked
         .keys()
