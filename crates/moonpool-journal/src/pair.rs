@@ -14,6 +14,7 @@ use moonpool_core::{BlockFile, DirectIo, LocalStorageFile, LocalStorageProvider,
 use crate::format::{BLOCK, BLOCK_U64, FileHeader};
 use crate::io::{block_buf, write_blocks_durable};
 use crate::meta::META_RECORD;
+use crate::stretch::Stretches;
 
 /// The chance a simulation reboots at a moment the journal names.
 pub(crate) const HINT_PROB: f64 = 0.05;
@@ -76,6 +77,8 @@ pub(crate) struct Pair<F> {
     /// The header both files hold: the scrub rewrites a damaged copy from
     /// it.
     pub header: FileHeader,
+    /// The parts that its batches are cut in.
+    pub stretches: Stretches,
 }
 
 impl<F: LocalStorageFile> Pair<F> {
@@ -162,6 +165,7 @@ pub(crate) async fn create<P: LocalStorageProvider>(
             )
             .await?,
             header: *header,
+            stretches: Stretches::default(),
         });
     }
     let hint = files.pop().expect("two files");
@@ -170,6 +174,7 @@ pub(crate) async fn create<P: LocalStorageProvider>(
         data,
         hint,
         header: *header,
+        stretches: Stretches::default(),
     })
 }
 

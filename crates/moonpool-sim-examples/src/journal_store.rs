@@ -583,7 +583,6 @@ impl Store {
                 pairs_removed: merge.pairs_removed,
                 damaged: damaged(merge.damaged),
                 hints_read: merge.hints_read,
-                keydir_walks: merge.keydir_walks,
                 done: merge.done,
             }),
             Err(error) => Err(commit_error(error)),

@@ -4589,6 +4589,9 @@ mod tests {
             !sim.record_damage(ip(A)).costs_copy_of("s"),
             "one bad location costs the record"
         );
+        assert!(sim.reads_wrong(ip(A), "d/hint", &(100..101)));
+        assert!(!sim.reads_wrong(ip(A), "d/data", &(0..512)), "not yet");
+        assert!(!sim.reads_wrong(ip(A), "d/none", &(0..512)), "no file");
         sim.corrupt_process_file_bytes(ip(A), "d/data", 0..512)
             .expect("corrupt");
         let damage = sim.record_damage(ip(A));

@@ -3092,7 +3092,7 @@ impl StorageEngine {
 
     /// Whether a read of `bytes` of `ip`'s file at `path` surely shows
     /// damage.
-    fn reads_wrong(&self, ip: IpAddr, path: &str, bytes: &Range<u64>) -> bool {
+    pub(crate) fn reads_wrong(&self, ip: IpAddr, path: &str, bytes: &Range<u64>) -> bool {
         self.file_id_of(ip, path)
             .ok()
             .and_then(|file_id| self.state.files.get(&file_id))

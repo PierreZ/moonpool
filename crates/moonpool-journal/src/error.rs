@@ -196,8 +196,8 @@ pub enum CommitError<K: std::fmt::Debug = u64> {
     /// [`OpenError::DoubleFault`]. Rebuild the journal from peers, as after
     /// [`ScrubError::DoubleFault`](crate::ScrubError::DoubleFault).
     ///
-    /// No commit or merge answers this yet: the journal holds the identity
-    /// of each live entry in memory.
+    /// No commit answers this yet: the journal holds the identity of each
+    /// live entry in memory. A merge does.
     #[error("double fault at key {key:?}: its hint record and its entry are both damaged")]
     DoubleFault {
         /// The live key that was lost.

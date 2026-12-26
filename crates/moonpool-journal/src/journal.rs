@@ -30,6 +30,7 @@ use crate::records;
 use crate::recover::{Context, Fence, FileScan, Resolved, scan};
 use crate::reserve;
 use crate::runs::{Want, plan, read_run};
+use crate::stretch::Stretches;
 use crate::{CommitError, Durable, OpenError, ReadError};
 
 mod merge;
@@ -89,6 +90,12 @@ pub struct JournalConfig {
     /// file of the last pair, because an open looks past a batch to say
     /// whether it is the last one. A multiple of [`BLOCK`]. Default: 1 MiB.
     pub hint_window: u64,
+    /// The bytes of a data file in one stretch: the journal keeps in memory
+    /// where each stretch starts, and reads the hint records of a stretch
+    /// together when it needs the writes in it ([`Journal::merge`]). A
+    /// stretch ends at the first batch or hint block after this many bytes.
+    /// Default: 32 KiB, what Redpanda puts under one entry of its index.
+    pub stretch: u64,
     /// The shard the journal is one copy of, as the program names it with
     /// `moonpool_buggify::shard!`: each put is then declared as a record of
     /// that shard, its key's [`Key::record_id`] the record's identifier
@@ -137,6 +144,7 @@ impl JournalConfig {
             merge_from: 128 << 10,
             grow_step: 16 << 10,
             hint_window: 2 * BLOCK_U64,
+            stretch: BLOCK_U64,
             ..Self::default()
         }
     }
@@ -160,6 +168,7 @@ impl Default for JournalConfig {
             direct_io: DirectIo::Disabled,
             grow_step: 256 << 10,
             hint_window: 1 << 20,
+            stretch: 32 << 10,
             shard: None,
             claims: Vec::new(),
             families: Vec::new(),
@@ -252,6 +261,9 @@ fn check_config(config: &JournalConfig) -> Result<(), OpenError> {
         return Err(OpenError::InvalidConfig(
             "hint_window is not a multiple of BLOCK above zero",
         ));
+    }
+    if config.stretch == 0 {
+        return Err(OpenError::InvalidConfig("stretch is zero"));
     }
     if config.merge_from < MERGE_BATCH {
         return Err(OpenError::InvalidConfig("merge_from is below MERGE_BATCH"));
@@ -602,7 +614,7 @@ pub struct Journal<P: LocalStorageProvider, K: Key = u64> {
     scrub_at: Option<scrub::Cursor>,
     /// Where the next [`Journal::merge`] goes on in the oldest pair's hint
     /// file; `None` starts at the oldest pair's first record.
-    merge_at: Option<merge::Cursor<K>>,
+    merge_at: Option<merge::Cursor>,
     /// The newest pair that a scrub found damage in that nothing repairs:
     /// an entry no key points at any more. Its bytes have no twin, and the
     /// open still reads them, so one more fault on that batch makes the
@@ -626,17 +638,17 @@ impl<P: LocalStorageProvider, K: Key> std::fmt::Debug for Journal<P, K> {
 
 /// Scan every pair in order, each fenced by the header of the next, into a
 /// keydir of the keys from `floor` on; the scan of the last pair comes back
-/// with its number.
+/// with its number. Each pair learns its stretches.
 async fn scan_pairs<F: LocalStorageFile, K: Key>(
-    pairs: &BTreeMap<u64, Pair<F>>,
+    pairs: &mut BTreeMap<u64, Pair<F>>,
     headers: &[FileHeader],
-    (floor, window): (&K, u64),
+    (floor, config): (&K, &JournalConfig),
     context: &Context,
     recovery: &mut Recovery<K>,
 ) -> Result<(Keydir<K>, Option<(u64, FileScan)>), OpenError> {
     let mut keydir = Keydir::default();
     let mut last = None;
-    for (at, (number, pair)) in pairs.iter().enumerate() {
+    for (at, (number, pair)) in pairs.iter_mut().enumerate() {
         let fence = headers.get(at + 1).map(|next| Fence {
             last_batch: next.prev_last_batch,
             data_end: next.prev_data_end,
@@ -646,9 +658,11 @@ async fn scan_pairs<F: LocalStorageFile, K: Key>(
             (&pair.data, &pair.hint),
             headers[at].prev_last_batch + 1,
             fence,
-            window,
+            config.hint_window,
             context,
             |writes| {
+                let places = writes.iter().map(|w| (w.ident, w.hint_at, w.offset));
+                pair.stretches.note(places, config.stretch);
                 writes.iter().try_for_each(|write| {
                     keydir.apply(Located::from((*number, write)), &write.key, floor)
                 })
@@ -1065,7 +1079,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         recovery.files_removed += listed.1;
         let listed = listed.0;
 
-        let (pairs, headers) = Self::open_pairs(
+        let (mut pairs, headers) = Self::open_pairs(
             &provider,
             dir,
             id,
@@ -1084,8 +1098,14 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             high_water: meta.high_water,
             seq_stamp: meta.seq_stamp(),
         };
-        let limits = (&floor, config.hint_window);
-        let (keydir, last) = scan_pairs(&pairs, &headers, limits, &context, &mut recovery).await?;
+        let (keydir, last) = scan_pairs(
+            &mut pairs,
+            &headers,
+            (&floor, &config),
+            &context,
+            &mut recovery,
+        )
+        .await?;
 
         // Until the new pair fences it, the last pair's hint file past its
         // last record (grown zeros, the hints of a torn batch) is read by
@@ -1137,25 +1157,37 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             stale: None,
         };
 
+        let tail = (unused, rewrite, &fence_header);
+        journal.start_active_pair(tail, &mut recovery).await?;
+        journal.claim_copy();
+        Ok(Some((journal, recovery)))
+    }
+
+    /// The end of an open: the pair that takes the next batch, `unused` or a
+    /// new one that seals the last one, and good header copies everywhere.
+    async fn start_active_pair(
+        &mut self,
+        (unused, rewrite, fence_header): (Option<u64>, Option<Rewrite>, &FileHeader),
+        recovery: &mut Recovery<K>,
+    ) -> Result<(), OpenError> {
         if let Some(number) = unused {
             // A pair with no batch in it has no tail to fence: it stays the
             // active one. It goes on with both header copies written again,
             // as a new pair does: a crash may have taken the zeros of one,
             // which no read shows (see `tail_rewrite`).
-            journal.header_owed = !journal.write_headers_at_open(number, true).await?;
+            self.header_owed = !self.write_headers_at_open(number, true).await?;
         } else {
-            recovery.hints_rewritten = journal.seal_tail(rewrite, &fence_header).await?;
+            recovery.hints_rewritten = self.seal_tail(rewrite, fence_header).await?;
         }
         if recovery.headers_damaged > 0 {
             // The twins served. A second fault on one of them would refuse
             // the journal, so no pair waits for a scrub.
-            let numbers: Vec<u64> = journal.pairs.keys().copied().collect();
+            let numbers: Vec<u64> = self.pairs.keys().copied().collect();
             for number in numbers {
-                journal.write_headers_at_open(number, false).await?;
+                self.write_headers_at_open(number, false).await?;
             }
         }
-        journal.claim_copy();
-        Ok(Some((journal, recovery)))
+        Ok(())
     }
 
     /// Write the damaged header copies of pair `number` at open, or with
@@ -1348,7 +1380,13 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 });
             }
             headers.push(header);
-            pairs.insert(number, Pair { data, hint, header });
+            let pair = Pair {
+                data,
+                hint,
+                header,
+                stretches: Stretches::default(),
+            };
+            pairs.insert(number, pair);
         }
         Ok((pairs, headers))
     }
@@ -2038,6 +2076,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         self.data_end = data_end;
         self.hint_end = hint_end;
         self.last_batch = number;
+        let places = located.iter().map(|at| (at.ident, at.hint_at, at.offset));
+        let pair = self.pairs.get_mut(&active).expect("the active pair");
+        pair.stretches.note(places, self.config.stretch);
         for (at, key) in located.into_iter().zip(&keys) {
             self.keydir
                 .apply(at, key, &self.floor)

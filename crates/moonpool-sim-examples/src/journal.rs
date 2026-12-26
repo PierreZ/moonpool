@@ -93,7 +93,9 @@
 //!   which damage bytes picked from the records the journal declared
 //!   (`JournalConfig::shard`). The simulator's count of that damage, in
 //!   records, bounds the journal: no whole copy lost, no refused open, and
-//!   damage reported only on the records it counts.
+//!   damage reported only on the records it counts. The node also damages a
+//!   write while the store runs: a merge refuses only a live write whose two
+//!   copies the disk shows damaged.
 //!
 //! The journal declares its puts on every disk: after each commit, on the
 //! honest and keyed disks, the bytes of each put carry the key of its
@@ -106,7 +108,7 @@
 //! so it survives the reboots that the node's memory does not.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -152,6 +154,9 @@ const WINDOW: u64 = 96;
 /// first block and leave records that still witness it.
 const RECORDS_PER_BLOCK: usize = BLOCK / RECORD_SIZE;
 
+/// The bytes of an entry's header, at its start.
+const ENTRY_HEADER: u64 = 72;
+
 /// The path of pair `number`'s hint file, as `moonpool-journal` names it.
 fn hint_path(number: u64) -> String {
     format!("{DIR}/{number:020}.hint")
@@ -168,6 +173,15 @@ pub(crate) fn config() -> JournalConfig {
     JournalConfig {
         shard: Some(SHARD.to_string()),
         ..JournalConfig::small()
+    }
+}
+
+/// [`config`] with a stretch drawn for one opening: a few writes, or half of
+/// a pair. The disk does not depend on it.
+fn config_now(ctx: &SimContext) -> JournalConfig {
+    JournalConfig {
+        stretch: [1, 4 << 10, 32 << 10][ctx.random().random_range(0..3)],
+        ..config()
     }
 }
 
@@ -399,57 +413,12 @@ impl Targets {
 #[derive(Clone, Default)]
 pub struct Ledger(Arc<Mutex<LedgerState>>);
 
-/// Whether hint records may be missing on the keyed disk.
-///
-/// Damage outlives the entry it struck: an open that finds a damaged entry
-/// in the last batch seals the pair before it writes the lost hints of that
-/// batch back, and a crash may cut that write. The hints stay missing once
-/// the entry is written again, until a scrub writes them.
-#[derive(Clone, Copy, Default)]
-struct HintDamage {
-    /// The disk showed damage, and no whole scrub pass ended clean since.
-    possible: bool,
-    /// The scrub pass under way left something damaged.
-    pass_left_some: bool,
-    /// The merge cursor may have passed a damaged record. A cursor goes on
-    /// where the last call stopped, so a scrub that repairs the record
-    /// behind it does not bring it back: the walk still ends one live
-    /// position short.
-    behind_cursor: bool,
-}
-
-impl HintDamage {
-    /// An open, on a disk that shows damage or not: the next scrub starts a
-    /// pass, and the next merge a walk.
-    fn open(&mut self, damaged: bool) {
-        self.possible |= damaged;
-        self.pass_left_some = false;
-        self.behind_cursor = false;
-    }
-
-    /// A merge call ended. Returns whether damage may have hidden a live
-    /// position from the hint walks it finished.
-    fn merge(&mut self, merge: &Merge) -> bool {
-        let hidden = self.possible || self.behind_cursor;
-        if self.possible {
-            self.behind_cursor = !merge.done;
-        } else if merge.pairs_removed > 0 {
-            // The pair the cursor was in is the oldest, so it is gone: the
-            // cursor is now in a pair that this call walked from its start.
-            self.behind_cursor = false;
-        }
-        hidden
-    }
-
-    /// A step of a scrub pass ended.
-    fn scrub(&mut self, scrub: &Scrub) {
-        self.pass_left_some |=
-            !scrub.damaged.is_empty() || scrub.hints_unrepaired > 0 || scrub.stale > 0;
-        if scrub.pass_done {
-            self.possible &= self.pass_left_some;
-            self.pass_left_some = false;
-        }
-    }
+/// A write that a strike may damage while the store runs: where the copy of
+/// `position` was when the node looked last. It may be dead since.
+#[derive(Clone)]
+struct Noted {
+    position: u64,
+    at: Layout,
 }
 
 #[derive(Default)]
@@ -470,8 +439,10 @@ struct LedgerState {
     version: u64,
     /// What the keyed disk may show as damage.
     allowed: Allowed,
-    /// What damage on the keyed disk may have left in the hint files.
-    hints: HintDamage,
+    /// The write that the next strike on the running store may damage.
+    noted: Option<Noted>,
+    /// The entry of a dead write whose two copies a strike damaged.
+    lost_dead: Option<Region>,
 }
 
 impl LedgerState {
@@ -614,6 +585,9 @@ impl Ledger {
 pub(crate) enum Ended {
     Open(OpenError),
     Commit(CommitError),
+    /// A merge refused a live write whose two copies are damaged: rebuild
+    /// from the ledger.
+    Lost,
 }
 
 /// The disk the node runs on, which decides how strict the oracle is.
@@ -667,8 +641,8 @@ impl Disk {
         }
     }
 
-    /// Whether an open may refuse on evidence, or a scrub find a double
-    /// fault: the damage costs the whole copy.
+    /// Whether an open may refuse on evidence: the damage costs the whole
+    /// copy.
     fn may_refuse(self, allowed: &Allowed) -> bool {
         match self {
             Self::Faulty => true,
@@ -677,25 +651,52 @@ impl Disk {
         }
     }
 
-    /// Whether the disk may hide a live position from a hint walk, where
-    /// the keyed disk showed damage that is `hidden` from the walk or not
-    /// ([`HintDamage::merge`]).
-    fn may_hide(self, hidden: bool) -> bool {
+    /// Whether a scrub may find a double fault: the damage that the disk
+    /// shows now costs the whole copy.
+    fn may_refuse_now(self, ctx: &SimContext) -> bool {
         match self {
             Self::Faulty => true,
             Self::Honest => false,
-            Self::Keyed => hidden,
+            Self::Keyed => shown(ctx).is_some_and(|damage| damage.costs_copy_of(SHARD)),
+        }
+    }
+
+    /// Whether a merge may refuse the live write at `position`, whose
+    /// payload has `len` bytes: both copies of its identity are damaged now.
+    /// One is its hint record, and its key in the key area when it has one
+    /// there. The other is the header and the key of its entry.
+    async fn may_lose(self, ctx: &SimContext, journal: &mut Store, write: (u64, u64)) -> bool {
+        let (position, len) = write;
+        let bad = |path: &str, bytes: Range<u64>| {
+            let wrong = ctx.storage().reads_wrong(path, &bytes);
+            wrong.unwrap_or(false)
+        };
+        match self {
+            Self::Faulty => true,
+            Self::Honest => false,
+            Self::Keyed => layout_of(journal, position).await.is_some_and(|at| {
+                let entry = at.entry.bytes;
+                let hint = bad(&at.record.path, at.record.bytes)
+                    || at.key.is_some_and(|key| bad(&key.path, key.bytes));
+                hint && bad(&at.entry.path, entry.start..entry.end - len)
+            }),
         }
     }
 }
 
+/// The damage that the disk shows now, or `None` once the run has ended.
+fn shown(ctx: &SimContext) -> Option<RecordDamage> {
+    ctx.storage().record_damage().ok()
+}
+
 /// On the keyed disk: the damage the simulator showed, counted in records,
-/// at each open since the journal was last rebuilt from the ledger.
+/// at each open since the journal was last rebuilt from the ledger, and the
+/// records damaged while the store ran.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Allowed {
     /// The records the disk showed damaged, by the id the journal declared.
     ids: BTreeSet<u64>,
-    /// The disk showed damage that costs the whole copy.
+    /// The disk showed damage that costs the whole copy, at an open.
     whole: bool,
     /// What the journal is keyed by: how a position names its record.
     keys: Option<Keys>,
@@ -704,8 +705,14 @@ pub(crate) struct Allowed {
 impl Allowed {
     /// Add what the disk shows now, for a journal keyed by `keys`.
     fn add(&mut self, damage: &RecordDamage, keys: Keys) {
-        self.keys = Some(keys);
         self.whole |= damage.costs_copy_of(SHARD);
+        self.add_records(damage, keys);
+    }
+
+    /// Add the records that the disk shows damaged now, and no whole copy:
+    /// two faults on a write that nobody wants cost a running store nothing.
+    fn add_records(&mut self, damage: &RecordDamage, keys: Keys) {
+        self.keys = Some(keys);
         self.ids.extend(
             damage
                 .damaged
@@ -801,6 +808,7 @@ pub(crate) async fn react(ctx: &SimContext, ended: Ended) -> SimulationResult<()
         }
         Ended::Open(error) => Err(invalid_state(format!("journal open failed: {error}"))),
         Ended::Commit(error) => Err(invalid_state(format!("journal commit failed: {error}"))),
+        Ended::Lost => Err(invalid_state("a merge outside of a run lost a write")),
     }
 }
 
@@ -858,7 +866,8 @@ pub(crate) async fn open(ctx: &SimContext, disk: Disk) -> Opened {
         match provider.record_damage() {
             Ok(damage) => ledger.with(|state| {
                 state.allowed.add(&damage, keys);
-                state.hints.open(state.allowed.any());
+                state.noted = None;
+                state.lost_dead = None;
             }),
             Err(error) => return Opened::Ended(Ended::Open(OpenError::Io(error))),
         }
@@ -871,14 +880,14 @@ pub(crate) async fn open(ctx: &SimContext, disk: Disk) -> Opened {
     {
         assert_reachable!("an open found less room than a new pair needs");
     }
-    let opened = match Store::open(provider.clone(), (DIR, ID, config()), keys).await {
+    let opened = match Store::open(provider.clone(), (DIR, ID, config_now(ctx)), keys).await {
         Ok(Some(found)) => Ok(found),
         Err(OpenError::Io(error)) if error.kind() == std::io::ErrorKind::StorageFull => {
             // The reserve is there for this, on every disk.
             assert_always!(false, "a journal opens on a full disk");
             Err(OpenError::Io(error))
         }
-        Ok(None) => Store::create(provider.clone(), (DIR, ID, config()), keys, b"")
+        Ok(None) => Store::create(provider.clone(), (DIR, ID, config_now(ctx)), keys, b"")
             .await
             .map(|journal| (journal, Recovery::default())),
         Err(error) => Err(error),
@@ -1065,7 +1074,7 @@ async fn run(
         if ctx.random().random_range(0..6) == 0 {
             match maintain(ctx, &mut journal, ledger, (disk, writer)).await {
                 Ok(Maintained::Kept) => {}
-                Ok(Maintained::Rebuild) => match rebuild(ctx, ledger).await {
+                Ok(Maintained::Rebuild) | Err(Ended::Lost) => match rebuild(ctx, ledger).await {
                     Ok(rebuilt) => journal = rebuilt,
                     Err(ended) => return ended,
                 },
@@ -1103,7 +1112,7 @@ async fn rebuild(ctx: &SimContext, ledger: &Ledger) -> Result<Store, Ended> {
     ledger.with(|state| {
         state.rebuilding = false;
         state.allowed = Allowed::default();
-        state.hints = HintDamage::default();
+        state.noted = None;
         state.last = LastBatch {
             witnessed: true,
             before: BTreeMap::new(),
@@ -1125,9 +1134,14 @@ pub(crate) async fn rebuild_from(
     moonpool_journal::destroy(&provider, DIR)
         .await
         .map_err(io)?;
-    let mut journal = Store::create(provider, (DIR, ID, config()), Keys::shared(ctx), meta)
-        .await
-        .map_err(Ended::Open)?;
+    let mut journal = Store::create(
+        provider,
+        (DIR, ID, config_now(ctx)),
+        Keys::shared(ctx),
+        meta,
+    )
+    .await
+    .map_err(Ended::Open)?;
     for (position, (id, payload)) in acked {
         let mut batch = Ops::new();
         batch.put(*position, *id, payload.clone());
@@ -1579,6 +1593,72 @@ enum Maintained {
     Rebuild,
 }
 
+/// On the keyed disk, now and then: damage one or both copies of a write
+/// while the store runs, with no crash after it, so that a merge or a scrub
+/// meets it and not an open. The write is one that was live at an earlier
+/// call: now it is live, or dead, or gone with its pair. The ledger learns
+/// at once which records the disk shows damaged.
+async fn strike_running(
+    ctx: &SimContext,
+    journal: &mut Store,
+    ledger: &Ledger,
+) -> Result<(), Ended> {
+    let noted = ledger.with(|state| state.noted.take());
+    let positions = journal.positions();
+    if !positions.is_empty() {
+        let (position, _) = &positions[ctx.random().random_range(0..positions.len())];
+        let at = layout_of(journal, *position).await;
+        ledger.with(|state| {
+            state.noted = at.map(|at| Noted {
+                position: *position,
+                at,
+            });
+        });
+    }
+    let Some(noted) = noted.filter(|_| ctx.random().random_bool(0.3)) else {
+        return Ok(());
+    };
+    let live = layout_of(journal, noted.position).await == Some(noted.at.clone());
+    let which = ctx.random().random_range(0..4);
+    let mut landed = true;
+    for (region, struck) in [
+        (&noted.at.record, which != 1),
+        (&noted.at.entry, which != 0),
+    ] {
+        // Two faults hit what names the write: its hint record, and the
+        // header of its entry. One fault hits any byte.
+        let mut bytes = region.bytes.clone();
+        if which > 1 {
+            bytes.end = bytes.end.min(bytes.start + ENTRY_HEADER);
+        }
+        let at = ctx.random().random_range(bytes);
+        // A pair that a merge deleted has no file any more, and the engine
+        // may refuse the damage.
+        if struck {
+            let done = ctx.storage().corrupt_bytes(&region.path, at..at + 1);
+            landed &= matches!(done, Ok(true));
+        }
+    }
+    let damage = ctx
+        .storage()
+        .record_damage()
+        .map_err(|error| Ended::Open(OpenError::Io(error)))?;
+    ledger.with(|state| state.allowed.add_records(&damage, Keys::shared(ctx)));
+    if !landed {
+        return Ok(());
+    }
+    match (which, live) {
+        (0, _) => assert_reachable!("a hint record rotted while the store ran"),
+        (1, _) => assert_reachable!("an entry rotted while the store ran"),
+        (_, true) => assert_reachable!("both copies of a live write rotted while the store ran"),
+        (_, false) => {
+            assert_reachable!("both copies of a dead write rotted while the store ran");
+            ledger.with(|state| state.lost_dead = Some(noted.at.entry));
+        }
+    }
+    Ok(())
+}
+
 /// Merge the oldest pairs or scrub a stretch of the journal, with a random
 /// budget. Then check, in this life, that every acknowledged position reads
 /// its value (or, on the faulty disk, is reported damaged under its id),
@@ -1594,6 +1674,9 @@ async fn maintain(
     (disk, writer): (Disk, Writer),
 ) -> Result<Maintained, Ended> {
     let budget = Edges::shared(ctx).budget(ctx);
+    if disk == Disk::Keyed {
+        strike_running(ctx, journal, ledger).await?;
+    }
     let mut full = false;
     let mut damaged = if ctx.random().random_bool(0.5) {
         let merge = merge(ctx, journal, ledger, (disk, budget)).await?;
@@ -1609,12 +1692,11 @@ async fn maintain(
         match journal.scrub(budget).await {
             Ok(scrub) => {
                 note_scrub(&scrub);
-                ledger.with(|state| state.hints.scrub(&scrub));
                 scrub.damaged
             }
             Err(ScrubError::DoubleFault { .. }) => {
                 assert_always!(
-                    disk.may_refuse(&ledger.allowed()),
+                    disk.may_refuse_now(ctx),
                     "a scrub finds a double fault only in damage that costs the whole copy"
                 );
                 assert_reachable!("a scrub found a hint record and its entry both damaged");
@@ -1681,13 +1763,16 @@ async fn merge(
 ) -> Result<Option<Merge>, Ended> {
     let before = journal.pairs();
     let size = Before::a_commit(ctx);
-    let mut hidden = false;
+    let lost_dead = ledger.with(|state| state.lost_dead.clone());
+    let lost_dead = match lost_dead {
+        Some(dead) if live_after(journal, &dead).await => Some(dead.path),
+        _ => None,
+    };
     let merge = match journal.merge(budget).await {
         Ok(merge) => {
             if budget == u64::MAX && merge.damaged.is_empty() {
                 check_all_merged(&before, &journal.pairs());
             }
-            hidden = ledger.with(|state| state.hints.merge(&merge));
             merge
         }
         Err(CommitError::CopyChanged { key: position }) => {
@@ -1714,10 +1799,31 @@ async fn merge(
             assert_reachable!("a merge found the disk full");
             return Ok(None);
         }
+        Err(CommitError::DoubleFault { key: position }) => {
+            // The merge finds every live write that the journal counts, or
+            // names the one whose two copies are gone.
+            let held = ledger.with(|state| state.acked.get(&position).map(|(_, p)| p.len()));
+            let excused = match held {
+                Some(len) => disk.may_lose(ctx, journal, (position, u64_of(len))).await,
+                None => false,
+            };
+            assert_always!(
+                excused,
+                "a merge refuses only a live write whose two copies are damaged (on an honest disk, never)",
+                { "position" => position }
+            );
+            assert_reachable!("a merge refused a live write whose two copies are damaged");
+            return Err(Ended::Lost);
+        }
         Err(error) => return Err(Ended::Commit(error)),
     };
     if merge.copied > 0 {
         assert_reachable!("a merge copied live entries forward");
+    }
+    if merge.damaged.is_empty()
+        && lost_dead.is_some_and(|path| !holds_file(&journal.pairs(), &path))
+    {
+        assert_reachable!("a merge passed a dead write whose two copies are damaged");
     }
     if merge.pairs_removed > 0 {
         assert_reachable!("a merge deleted a pair");
@@ -1727,15 +1833,6 @@ async fn merge(
     }
     if merge.done {
         assert_reachable!("a merge left only the active pair");
-    }
-    if merge.keydir_walks > 0 {
-        // Only a hint record that was damaged when the walk passed it, or
-        // a hint block the medium failed to read, hides a live position.
-        assert_always!(
-            disk.may_hide(hidden),
-            "a merge's hint walk meets every live position on a disk with no damage"
-        );
-        assert_reachable!("a merge walked the keydir for a pair its hints did not cover");
     }
     Ok(Some(merge))
 }
@@ -1783,6 +1880,27 @@ async fn merge_while_due(
         { "enough" => enough, "budget" => budget, "pairs" => format!("{:?}", journal.pairs()), "sizes" => format!("{:?}", journal.sizes()) }
     );
     Ok(Some(Vec::new()))
+}
+
+/// Whether a live write lies after `entry` in its data file, so a merge goes
+/// past `entry` before it deletes the file.
+async fn live_after(journal: &mut Store, entry: &Region) -> bool {
+    for (position, _) in journal.positions() {
+        let at = layout_of(journal, position).await;
+        if at.is_some_and(|at| {
+            at.entry.path == entry.path && at.entry.bytes.start > entry.bytes.start
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the data file at `path` is one of `pairs`.
+fn holds_file(pairs: &[u64], path: &str) -> bool {
+    pairs
+        .iter()
+        .any(|pair| path.ends_with(&format!("{pair:020}.data")))
 }
 
 /// A merge with no limit on its budget, that met no damaged entry, copied

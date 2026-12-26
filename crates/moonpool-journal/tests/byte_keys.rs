@@ -277,19 +277,15 @@ fn merge_and_scrub_keep_long_keys_and_their_stamps() {
         }
         let pairs = journal.pairs().len();
         assert!(pairs > 2, "{pairs} pairs");
-        let (journal, walks) = run(&mut sim, move |_| async move {
-            let mut walks = 0;
+        let journal = run(&mut sim, move |_| async move {
             loop {
                 let merge = journal_merge(&mut journal).await;
-                walks += merge.keydir_walks;
                 if merge.done {
-                    return (journal, walks);
+                    return journal;
                 }
             }
         })
         .await;
-        // Long keys are found by the keydir walk, which is no damage.
-        assert_eq!(walks, 0);
         let journal = check(&mut sim, journal, &keys, 40).await;
         let journal = run(&mut sim, move |_| async move {
             let mut journal = journal;
@@ -324,7 +320,7 @@ async fn hints_read_by_a_merge(len: usize) -> u64 {
     // The open starts a new pair: the one with the keys is an input now.
     let (mut journal, _) = reopen(&mut sim).await.expect("open");
     let old = journal.pairs()[0];
-    let (mut hints, mut calls, mut walks) = (0, 0, 0);
+    let (mut hints, mut calls) = (0, 0);
     while journal.pairs()[0] == old {
         let (back, merge) = run(&mut sim, move |_| async move {
             let merge = journal.merge(8 << 10).await.expect("merge");
@@ -334,7 +330,6 @@ async fn hints_read_by_a_merge(len: usize) -> u64 {
         journal = back;
         assert_eq!(merge.damaged, Vec::new());
         hints += merge.hints_read;
-        walks += merge.keydir_walks;
         calls += 1;
         assert!(calls < 1_000, "the merge never ends");
         if calls == 2 {
@@ -345,7 +340,6 @@ async fn hints_read_by_a_merge(len: usize) -> u64 {
         }
     }
     assert!(calls > 10, "{calls} calls show no cursor");
-    assert_eq!(walks, 0, "no hint is damaged");
     assert_eq!(journal.keys().count(), 999);
     let journal = check(&mut sim, journal, &[name(700)], 2).await;
     let others: Vec<Vec<u8>> = keys
@@ -356,10 +350,10 @@ async fn hints_read_by_a_merge(len: usize) -> u64 {
     hints
 }
 
-/// The hint walk passes the keys it cannot name, and the walk that finds
-/// them happens once: long keys cost about the hint reads of short ones.
+/// A merge reads the long keys of a stretch together with its hint records:
+/// they cost about the hint reads of short ones.
 #[test]
-fn a_merge_of_long_keys_reads_the_hint_file_once() {
+fn a_merge_reads_the_long_keys_of_a_stretch_with_its_hints() {
     runtime().block_on(async {
         let short = hints_read_by_a_merge(50).await;
         let long = hints_read_by_a_merge(60).await;
@@ -580,5 +574,261 @@ fn a_journal_opened_under_another_key_type_is_refused() {
         );
         let (journal, _) = reopen(&mut sim).await.expect("open");
         check(&mut sim, journal, &[b"abc".to_vec()], 1).await;
+    });
+}
+
+/// Merges of one live key of `len` bytes whose entry is damaged, on a disk
+/// where one read in ten gives the bytes of another place: how many found
+/// both copies damaged.
+async fn two_faults_seen(len: usize) -> usize {
+    let mut refused = 0;
+    for seed in 0..150 {
+        let mut sim = sim(seed);
+        let key = key(b'k', len);
+        let journal = create(&mut sim).await;
+        drop(put(&mut sim, journal, std::slice::from_ref(&key), 1).await);
+        let (mut journal, _) = reopen(&mut sim).await.expect("reopen");
+        let entry = layout(&mut sim, &mut journal, key).await.entry;
+        flip(&mut sim, entry.path, entry.bytes.start + 30).await;
+        let mut disk = StorageConfiguration::fast_local();
+        disk.misdirect_read_probability = 0.1;
+        sim.set_storage_config(disk);
+        match run(
+            &mut sim,
+            move |_| async move { journal.merge(1 << 20).await },
+        )
+        .await
+        {
+            Ok(merge) => assert_eq!(merge.damaged.len(), 1, "seed {seed}"),
+            Err(CommitError::DoubleFault { .. }) => refused += 1,
+            Err(error) => panic!("seed {seed}: {error}"),
+        }
+    }
+    refused
+}
+
+/// A read can give wrong bytes once. The merge reads the hint records and the
+/// key area again before it takes a write for lost, so it refuses about one
+/// time in a hundred here, not one in ten.
+#[test]
+fn a_wrong_read_of_a_hint_is_read_again() {
+    runtime().block_on(async {
+        for len in [8, 200] {
+            let refused = two_faults_seen(len).await;
+            assert!(refused <= 7, "{refused} of 150, keys of {len} bytes");
+        }
+    });
+}
+
+async fn open_with(sim: &mut SimWorld, config: JournalConfig) -> J {
+    run(sim, move |provider| async move {
+        Journal::open(provider, DIR, JOURNAL, config).await
+    })
+    .await
+    .expect("one fault never refuses")
+    .expect("a journal")
+    .0
+}
+
+/// A clear holds two keys, so a lost one can take the room of two longest
+/// keys before the next key.
+#[test]
+fn a_merge_finds_a_long_key_after_a_lost_clear_with_long_bounds() {
+    runtime().block_on(async {
+        for (start, end) in [(57, 57), (MAX_KEY, 1), (MAX_KEY, 100), (MAX_KEY, MAX_KEY)] {
+            let mut sim = sim(1);
+            let mut config = config();
+            config.stretch = 1 << 20;
+            drop(create(&mut sim).await);
+            let mut journal = open_with(&mut sim, config.clone()).await;
+            let mut batch = Batch::new();
+            batch.clear(vec![1; start]..=vec![2; end], 1);
+            let live = key(3, 200);
+            batch.put(live.clone(), 1, id(&live, 1), vec![7; 40]);
+            journal = commit(&mut sim, journal, batch).await.expect("commit");
+            drop(journal);
+            let mut journal = open_with(&mut sim, config).await;
+            let at = layout(&mut sim, &mut journal, live.clone()).await;
+            let clear = (72 + start + end).next_multiple_of(8) as u64;
+            flip(&mut sim, at.record.path, at.record.bytes.start - 100).await;
+            flip(
+                &mut sim,
+                at.entry.path.clone(),
+                at.entry.bytes.start - clear + 30,
+            )
+            .await;
+            flip(&mut sim, at.entry.path, at.entry.bytes.start + 30).await;
+            let merge = run(
+                &mut sim,
+                move |_| async move { journal.merge(1 << 20).await },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{start} {end}: {error}"));
+            let found: Vec<Vec<u8>> = merge.damaged.into_iter().map(|(key, _)| key).collect();
+            assert_eq!(found, [live], "{start} {end}");
+        }
+    });
+}
+
+/// The bytes before a live key can have the CRC of that key.
+#[test]
+fn a_merge_tells_two_keys_with_one_crc_apart() {
+    runtime().block_on(async {
+        for entry_lost in [false, true] {
+            let mut sim = sim(1);
+            let mut config = config();
+            config.stretch = 1 << 20;
+            drop(create(&mut sim).await);
+            let mut journal = open_with(&mut sim, config.clone()).await;
+            let live = key(3, 200);
+            // A multiple of the polynomial of CRC32C changes no CRC.
+            let mut dead = live.clone();
+            let multiple = 1 | 0x82F6_3B78_u64 << 1;
+            for (byte, change) in dead.iter_mut().zip(multiple.to_le_bytes()) {
+                *byte ^= change;
+            }
+            assert_eq!(crc32c::crc32c(&live), crc32c::crc32c(&dead));
+            journal = put(&mut sim, journal, &[dead.clone(), live.clone()], 1).await;
+            drop(journal);
+            let mut journal = open_with(&mut sim, config).await;
+            let lost = layout(&mut sim, &mut journal, dead.clone()).await;
+            let at = layout(&mut sim, &mut journal, live.clone()).await;
+            assert!(lost.entry.bytes.start < at.entry.bytes.start);
+            journal = put(&mut sim, journal, &[dead], 2).await;
+            let mut spots = vec![lost.record, lost.entry];
+            spots.extend(entry_lost.then_some(at.entry));
+            for region in spots {
+                flip(&mut sim, region.path, region.bytes.start + 30).await;
+            }
+            let merge = run(
+                &mut sim,
+                move |_| async move { journal.merge(1 << 20).await },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{entry_lost}: {error}"));
+            assert_eq!(merge.damaged.len(), usize::from(entry_lost));
+        }
+    });
+}
+
+/// Two dead writes lost a copy of their key and their entry, and both keys lie
+/// in a later batch again. That copy does not change what the merge knows of
+/// the live key after them.
+#[test]
+fn a_merge_finds_a_live_key_when_a_later_batch_repeats_the_lost_ones() {
+    runtime().block_on(async {
+        let mut sim = sim(7);
+        let mut config = config();
+        config.stretch = 1 << 20;
+        let keys: Vec<Vec<u8>> = (0..20).map(|tag| key(tag, 100)).collect();
+        let mut journal = create(&mut sim).await;
+        journal = put(&mut sim, journal, &keys, 1).await;
+        let first = layout(&mut sim, &mut journal, keys[0].clone()).await;
+        let dead = layout(&mut sim, &mut journal, keys[15].clone()).await;
+        let live = layout(&mut sim, &mut journal, keys[16].clone()).await;
+        journal = put(&mut sim, journal, &keys[..16], 2).await;
+        drop(journal);
+        let mut journal = open_with(&mut sim, config).await;
+        let dead_key = dead.key.expect("a long key");
+        for region in [first.record, first.entry, dead_key, dead.entry, live.entry] {
+            flip(&mut sim, region.path, region.bytes.start + 30).await;
+        }
+        let merge = run(
+            &mut sim,
+            move |_| async move { journal.merge(1 << 20).await },
+        );
+        let merge = merge.await.expect("each live write has a copy");
+        assert_eq!((merge.copied, merge.damaged.len()), (19, 1));
+    });
+}
+
+/// An entry of a later batch lies over a live one, after a lost write. The
+/// hint record of the live one still names it.
+#[test]
+fn a_merge_names_a_live_write_under_an_entry_in_the_wrong_place() {
+    runtime().block_on(async {
+        for len in [8, 200] {
+            let mut sim = sim(8);
+            let mut config = config();
+            config.stretch = 1 << 20;
+            let keys: Vec<Vec<u8>> = (0..4).map(|tag| key(tag, len)).collect();
+            let mut journal = create(&mut sim).await;
+            for key in &keys {
+                journal = put(&mut sim, journal, std::slice::from_ref(key), 1).await;
+            }
+            drop(journal);
+            let mut journal = open_with(&mut sim, config).await;
+            let lost = layout(&mut sim, &mut journal, keys[0].clone()).await;
+            let over = layout(&mut sim, &mut journal, keys[1].clone()).await.entry;
+            let from = layout(&mut sim, &mut journal, keys[2].clone()).await.entry;
+            let mut journal = put(&mut sim, journal, &keys[..1], 2).await;
+            for region in [lost.record, lost.entry] {
+                flip(&mut sim, region.path, region.bytes.start + 30).await;
+            }
+            run(&mut sim, move |provider| async move {
+                let file = provider.open(&from.path, OpenOptions::read_write()).await?;
+                let mut block = vec![0; 4096];
+                file.read_at(from.bytes.start, &mut block).await?;
+                file.write_at(over.bytes.start, &block).await?;
+                file.sync_all().await
+            })
+            .await
+            .expect("copy a block");
+            let merge = run(
+                &mut sim,
+                move |_| async move { journal.merge(1 << 20).await },
+            );
+            let merge = merge.await.expect("each live write has a copy");
+            let damaged: Vec<_> = merge.damaged.into_iter().map(|(key, _)| key).collect();
+            assert_eq!(damaged, [keys[1].clone()]);
+        }
+    });
+}
+
+/// A dead write lost both copies, and a live one after it one copy: its hint
+/// record, its key in the key area, or its entry. The merge finds it, in the
+/// batch of the lost write and in the next ones.
+#[test]
+fn a_merge_finds_long_keys_after_a_lost_write() {
+    runtime().block_on(async {
+        for len in [8, 200] {
+            for (seed, damaged) in [(1, "record"), (2, "key"), (3, "entry")] {
+                let mut sim = sim(seed);
+                let mut config = config();
+                config.stretch = 1 << 20;
+                drop(create(&mut sim).await);
+                let mut journal = open_with(&mut sim, config.clone()).await;
+                let keys: Vec<Vec<u8>> = (0..9).map(|tag| key(tag, len)).collect();
+                for batch in keys.chunks(3) {
+                    journal = put(&mut sim, journal, batch, 1).await;
+                }
+                drop(journal);
+                let mut journal = open_with(&mut sim, config).await;
+                let lost = layout(&mut sim, &mut journal, keys[0].clone()).await;
+                let mut spots = vec![lost.record, lost.entry];
+                for live in [1, 2, 4, 6] {
+                    let at = layout(&mut sim, &mut journal, keys[live].clone()).await;
+                    spots.push(match damaged {
+                        "record" => at.record,
+                        "key" => at.key.unwrap_or(at.record),
+                        _ => at.entry,
+                    });
+                }
+                journal = put(&mut sim, journal, &keys[..1], 2).await;
+                for region in spots {
+                    flip(&mut sim, region.path, region.bytes.start + 30).await;
+                }
+                let merge = run(
+                    &mut sim,
+                    move |_| async move { journal.merge(1 << 20).await },
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{len} {damaged}: {error}"));
+                let found: Vec<Vec<u8>> = merge.damaged.into_iter().map(|(key, _)| key).collect();
+                let wanted = if damaged == "entry" { 4 } else { 0 };
+                assert_eq!(found.len(), wanted, "{len} {damaged}");
+                assert_eq!(merge.copied, 8 - u32::try_from(wanted).expect("small"));
+            }
+        }
     });
 }

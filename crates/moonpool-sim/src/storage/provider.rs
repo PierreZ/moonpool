@@ -91,6 +91,16 @@ impl SimStorageProvider {
         Ok(self.sim()?.record_damage(self.owner_ip))
     }
 
+    /// Whether a read of `bytes` of this process's file at `path` surely
+    /// shows damage ([`SimWorld::reads_wrong`](crate::SimWorld::reads_wrong)).
+    ///
+    /// # Errors
+    ///
+    /// An I/O error if the simulation has shut down.
+    pub fn reads_wrong(&self, path: &str, bytes: &std::ops::Range<u64>) -> io::Result<bool> {
+        Ok(self.sim()?.reads_wrong(self.owner_ip, path, bytes))
+    }
+
     /// Remove this process's fault focus.
     ///
     /// # Errors
