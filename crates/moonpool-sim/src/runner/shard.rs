@@ -652,6 +652,13 @@ impl ShardBook {
         pure(|| book.engine.check(fault))
     }
 
+    /// [`check`](Self::check) of the loss of each of `ids` on the copy of
+    /// `shard` on `ip`: whether the rule allows each one.
+    pub(crate) fn check_records(&self, ip: IpAddr, shard: &str, ids: &BTreeSet<u64>) -> bool {
+        let book = self.lock();
+        pure(|| book.engine.allows_records(ip, shard, ids.iter().copied()))
+    }
+
     /// Judge `fault` with the one rule and count the answer. Read the state
     /// of the copies off the disks with [`refresh`](Self::refresh) first.
     pub(crate) fn judge(&self, fault: &Fault) -> Result<(), Refusal> {

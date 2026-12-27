@@ -251,11 +251,11 @@ impl StorageEngine {
         if growth == 0 {
             return false;
         }
+        let Some(capacity) = self.disk_capacity(owner_ip) else {
+            return false;
+        };
         let held = self.state.file_bytes(owner_ip);
-        let full = self
-            .disk_capacity(owner_ip)
-            .is_some_and(|capacity| !capacity.fits(held, growth));
-        if !full {
+        if capacity.fits(held, growth) {
             return false;
         }
         if !detached && self.state.crash_error_allowed(owner_ip) {
@@ -572,6 +572,13 @@ impl StorageEngine {
     /// or an open handle). A file whose only remaining link is an open
     /// handle is an unlinked-but-open file, freed when that handle closes.
     pub(super) fn drop_file_if_unlinked(&mut self, file_id: FileId) {
+        // Most files still have the name that they know, which spares the
+        // walk over every name.
+        let known = (self.state.files.get(&file_id))
+            .and_then(|file| (self.state.path_to_file).get(&(file.owner_ip, file.path.clone())));
+        if known == Some(&file_id) {
+            return;
+        }
         let named = self
             .state
             .path_to_file

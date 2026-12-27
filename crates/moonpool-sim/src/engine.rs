@@ -1576,6 +1576,26 @@ impl Engine {
         self.check_with(fault, &self.exposure(fault.machine()))
     }
 
+    /// Whether the rule allows the loss of each of `ids`, one at a time, on
+    /// the copy of `shard` on `ip`: [`check`](Self::check) of each
+    /// [`Fault::Record`], with one look at how the copies stand.
+    pub(crate) fn allows_records(
+        &self,
+        ip: IpAddr,
+        shard: &str,
+        ids: impl IntoIterator<Item = u64>,
+    ) -> bool {
+        let mut ids = ids.into_iter().peekable();
+        if ids.peek().is_none() {
+            return true;
+        }
+        let exposure = self.exposure(ip);
+        ids.all(|id| {
+            let fault = self.as_struck(&Fault::Record(ip, shard.to_string(), id));
+            self.check_with(&fault, &exposure).is_ok()
+        })
+    }
+
     /// Whether the rule allows a disk error on `ip` that the code may
     /// answer with a crash of its own: a [`Fault::Reboot`] judged with every
     /// copy on `ip` whole and dirty. The code keeps running between the error

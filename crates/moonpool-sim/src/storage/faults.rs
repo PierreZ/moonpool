@@ -246,6 +246,15 @@ fn is_normal(path: &str) -> bool {
         && !path.ends_with('/')
 }
 
+/// [`normalize_path`], without an allocation for a path that is in its form.
+pub(crate) fn normalized(path: &str) -> std::borrow::Cow<'_, str> {
+    if is_normal(path) {
+        path.into()
+    } else {
+        normalize_path(path).into()
+    }
+}
+
 /// Lexical normalization: empty and `.` components dropped, `..` folded.
 pub(crate) fn normalize_path(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
