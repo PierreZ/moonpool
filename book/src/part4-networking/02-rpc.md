@@ -181,7 +181,8 @@ answers it. While a frame is partly through a session with `peer`, in either
 direction, and its bytes still pass, it returns the bytes carried so far.
 Otherwise it returns `None`. A protocol that counts only the silent time in
 its timeouts, and sends no large message again while the first one moves,
-never fills a slow link with copies.
+does not fill a slow link with copies. Bytes in the buffer of the operating
+system count as passed, so the sender may hear `None` a few megabytes early.
 
 Two listening runtimes that call each other share one connection.
 `InboundSharing::SameIp` (the default) adopts an accepted session only when

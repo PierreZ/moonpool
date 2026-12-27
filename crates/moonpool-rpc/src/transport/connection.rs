@@ -748,8 +748,10 @@ impl Connection {
     /// a byte that passed within `silence`.
     pub(crate) fn carried(&self, now: Duration, silence: Duration) -> (u64, bool) {
         let queue = self.lock();
-        let moving = queue.closed.is_none()
-            && (queue.sent.is_moving(now, silence) || queue.came.is_moving(now, silence));
+        if queue.closed.is_some() {
+            return (0, false);
+        }
+        let moving = queue.sent.is_moving(now, silence) || queue.came.is_moving(now, silence);
         (queue.sent.bytes.saturating_add(queue.came.bytes), moving)
     }
 

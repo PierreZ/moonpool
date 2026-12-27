@@ -347,7 +347,14 @@ impl Workload for Client {
             let cut = async {
                 let _ = ctx.time().sleep(cut_after).await;
                 link.dead.store(true, Ordering::Relaxed);
-                ctx.time().now()
+                let died = ctx.time().now();
+                // The session is still open: only the silence says it.
+                let _ = ctx.time().sleep(config().peer.ping_interval * 3 / 2).await;
+                assert_always!(
+                    rpc.moving(server).is_none(),
+                    "a silent link carries no transfer, also inside a frame"
+                );
+                died
             };
             let injected_before = injected();
             let (outcome, died) = futures::join!(client.try_get_reply(&blob), cut);
@@ -357,10 +364,6 @@ impl Workload for Client {
                 matches!(&outcome, Err(error) if *error.reason() == ErrorReason::Disconnected)
                     || injected() > injected_before,
                 "a dead link ends the session"
-            );
-            assert_always!(
-                rpc.moving(server).is_none(),
-                "a dead link carries no transfer"
             );
             // A wait in progress that saw bytes, a jittered interval and a
             // whole ping timeout.

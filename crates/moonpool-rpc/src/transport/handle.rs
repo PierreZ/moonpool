@@ -181,9 +181,9 @@ impl<P: RpcProviders> RpcHandle<P> {
     /// and a byte of that direction passed within
     /// [`PeerPolicy::ping_interval`](crate::PeerPolicy::ping_interval).
     /// Then it returns the bytes that the open sessions with `peer` carried
-    /// so far, in both directions; the count starts again with a new
-    /// session. Otherwise it returns `None`: nothing is on its way, or the
-    /// link is silent.
+    /// so far, in both directions. The sum can fall, because a session that
+    /// closes leaves it. Otherwise it returns `None`: nothing is on its way,
+    /// or the link is silent.
     ///
     /// Messages between two runtimes share one session and arrive in order,
     /// so a small one waits behind a large one. A caller that measures how
@@ -198,7 +198,8 @@ impl<P: RpcProviders> RpcHandle<P> {
     /// then only the sessions that this runtime opened count.
     ///
     /// Bytes that the operating system took and still holds in the buffer of
-    /// the socket count as passed.
+    /// the socket count as passed: a sender may hear `None` while the last
+    /// megabytes of its frame are still there. The receiver sees them come.
     #[must_use]
     pub fn moving(&self, peer: SocketAddr) -> Option<u64> {
         self.upgrade()?.moving(peer)
