@@ -1680,7 +1680,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "tcp_send_window_bytes must be positive")]
     fn a_zero_send_window_is_rejected() {
-        rejected(|config| config.tcp_send_window_bytes = 0);
+        rejected(|config| config.tcp_send_window_bytes = Some(0));
     }
 
     #[test]
@@ -1688,7 +1688,7 @@ mod tests {
     fn a_zero_send_window_is_rejected_on_reconfiguration() {
         let mut sim = SimWorld::new();
         let mut config = NetworkConfiguration::fast_local();
-        config.tcp_send_window_bytes = 0;
+        config.tcp_send_window_bytes = Some(0);
         sim.set_network_config(config);
     }
 }

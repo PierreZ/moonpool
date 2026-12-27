@@ -596,7 +596,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         // applied verbatim, whatever the chaos mode.
         network_config.link_latency.clone_from(&self.link_latency);
         if let Some(window) = self.tcp_send_window_bytes {
-            network_config.tcp_send_window_bytes = window;
+            network_config.tcp_send_window_bytes = Some(window);
         }
         if let Some(capacity) = self.accept_backlog_capacity {
             network_config.accept_backlog_capacity = capacity;

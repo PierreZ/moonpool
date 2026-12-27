@@ -17,7 +17,7 @@ Enabled by `Chaos::Network(mode)`, limited by `network_fault_mask`. Each family 
 | `ConnectFailure` | `1 << 4` | `connect` fails or hangs. | `connect_failure_mode`, `connect_failure_probability` |
 | `ClockDrift` | `1 << 5` | One world-wide `timer()` runs ahead of `now()` up to a bound. It is not per node; see `Chaos::Clocks`. | `clock_drift_enabled`, `clock_drift_max` |
 | `BuggifiedDelay` | `1 << 6` | Timers fire late by an extra random delay. | `buggified_delay_enabled`, `buggified_delay_max`, `buggified_delay_probability` |
-| `PairLatency` | `1 << 7` | One IP pair gets permanent extra latency. | `max_pair_latency` |
+| `PairLatency` | `1 << 7` | One IP pair gets permanent extra latency, and rarely a slow link too. | `max_pair_latency`, `slow_link_probability` |
 | `BlackHole` | `1 << 8` | A connection whose sends vanish silently and forever. The idle drop black-holes an idle connection in simulated time. | `black_hole_probability`, `black_hole_cooldown`, `idle_drop_rate` |
 | `DatagramLoss` | `1 << 9` | A datagram for another host is lost as it leaves. One draw per datagram, none for a program that sends no datagram. | `datagrams.loss_probability` |
 | `DatagramDuplication` | `1 << 10` | A datagram for another host arrives, and a second copy arrives late. One draw per datagram that is not lost. | `datagrams.duplication_probability`, `datagrams.lateness` |

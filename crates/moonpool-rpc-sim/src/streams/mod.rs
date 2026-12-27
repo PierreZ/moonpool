@@ -52,7 +52,7 @@ mod workload;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use moonpool_sim::SimulationBuilder;
+use moonpool_sim::{SLOW_LINK_WINDOW_BYTES, SimulationBuilder};
 
 pub use faults::StreamsFaults;
 pub use policy::streams_config;
@@ -96,5 +96,7 @@ pub fn streams_campaign(config: StreamsConfig, records: &StreamsRecords) -> Simu
         .fault_factory(|| Box::new(StreamsFaults::default()))
         .enable_chaos(crate::faults())
         .network_fault_mask(crate::without_corruption())
+        // A small window on each link: the clog must fill it.
+        .tcp_send_window_bytes(SLOW_LINK_WINDOW_BYTES)
         .chaos_duration(Duration::from_secs(8))
 }

@@ -459,7 +459,8 @@ pub use observability::{
 pub use network::{
     ChaosConfiguration, ConnectFailureMode, DatagramChaos, DeathNotice, DeliveredBytes,
     LatencyDistribution, LinkLatencyConfig, NetworkConfiguration, NetworkFault, NetworkFaultMask,
-    NetworkTap, PartitionStrategy, SimNetworkProvider, sample_duration, sample_latency,
+    NetworkTap, PartitionStrategy, SLOW_LINK_WINDOW_BYTES, SimNetworkProvider, sample_duration,
+    sample_latency,
 };
 
 // Storage exports

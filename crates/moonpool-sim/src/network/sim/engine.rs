@@ -12,9 +12,9 @@ use crate::{
     SimulationError, SimulationResult,
     chaos::fault_events::SimFaultEvent,
     locality::LocalityInfo,
-    network::{LinkLatencyConfig, NetworkConfiguration},
+    network::{LinkLatencyConfig, NetworkConfiguration, SLOW_LINK_WINDOW_BYTES},
     sim::{
-        rng::sim_random_range,
+        rng::{sim_random_bool, sim_random_range},
         wakers::{WakeBatch, WakerRegistry},
     },
 };
@@ -143,6 +143,16 @@ impl std::fmt::Debug for TapSlot {
     }
 }
 
+/// Draw the window of a stream over a link with `latency`: up to 5 MB, and at
+/// least what 25 MB each second need to cross it (`sim2.actor.cpp:355`).
+fn sample_window(latency: Duration) -> usize {
+    const BYTES_PER_MICROSECOND: u128 = 25;
+    let crossing = latency.saturating_add(Duration::from_millis(2));
+    let floor = usize::try_from(BYTES_PER_MICROSECOND.saturating_mul(crossing.as_micros()))
+        .unwrap_or(usize::MAX);
+    sim_random_range(0..5_000_000_usize).max(floor)
+}
+
 /// Reject a configuration the engine cannot run: a value that would panic
 /// deep inside a send or a delivery, or park every writer for good.
 ///
@@ -155,7 +165,7 @@ fn validate_config(config: &NetworkConfiguration) {
         "accept backlog capacity must be positive"
     );
     assert!(
-        config.tcp_send_window_bytes > 0,
+        config.tcp_send_window_bytes != Some(0),
         "tcp_send_window_bytes must be positive: a zero window parks every write"
     );
     assert!(
@@ -530,7 +540,6 @@ impl NetworkSimulation {
         client_addr: &str,
         server_addr: &str,
     ) -> (ConnectionId, ConnectionId) {
-        let send_window = self.state.config.tcp_send_window_bytes;
         let client_conn = ConnectionId(self.state.next_connection_id);
         self.state.next_connection_id += 1;
         let server_conn = ConnectionId(self.state.next_connection_id);
@@ -568,21 +577,26 @@ impl NetworkSimulation {
             }
             None => format!("unknown:{}", sim_random_range(40000u16..60000)),
         };
-        let connection = |local_ip, remote_ip, peer_address, paired_connection| ConnectionState {
-            local_ip,
-            remote_ip,
-            peer_address,
-            receive_buffer: VecDeque::new(),
-            paired_connection: Some(paired_connection),
-            send_buffer: VecDeque::new(),
-            in_flight: VecDeque::new(),
-            in_flight_held_since: None,
-            next_in_flight_seq: 0,
-            last_delivery_at: None,
-            flags: ConnectionFlags::default(),
-            close_reason: CloseReason::None,
-            window: SendWindow::new(send_window),
-        };
+        // FDB SimClogging: the permanent latency and speed of a pair, fixed at
+        // first contact for both directions.
+        let client_window = self.stream_window(client_endpoint, server_endpoint);
+        let server_window = self.stream_window(server_endpoint, client_endpoint);
+        let connection =
+            |local_ip, remote_ip, peer_address, paired_connection, window| ConnectionState {
+                local_ip,
+                remote_ip,
+                peer_address,
+                receive_buffer: VecDeque::new(),
+                paired_connection: Some(paired_connection),
+                send_buffer: VecDeque::new(),
+                in_flight: VecDeque::new(),
+                in_flight_held_since: None,
+                next_in_flight_seq: 0,
+                last_delivery_at: None,
+                flags: ConnectionFlags::default(),
+                close_reason: CloseReason::None,
+                window: SendWindow::new(window),
+            };
         self.state.connections.insert(
             client_conn,
             connection(
@@ -590,6 +604,7 @@ impl NetworkSimulation {
                 server_endpoint,
                 server_addr.to_owned(),
                 server_conn,
+                client_window,
             ),
         );
         let mut server = connection(
@@ -597,6 +612,7 @@ impl NetworkSimulation {
             client_endpoint,
             ephemeral_peer_addr,
             client_conn,
+            server_window,
         );
         server.flags.set_in_handshake(true);
         self.state.connections.insert(server_conn, server);
@@ -1364,6 +1380,25 @@ impl NetworkSimulation {
             })
     }
 
+    /// The window of a new stream that sends from `local` to `remote`: the
+    /// configured one, or one sized for the link as `Sim2Conn::connect` does
+    /// (`sim2.actor.cpp:355`). An end with no address has no link to size for.
+    fn stream_window(&mut self, local: Option<IpAddr>, remote: Option<IpAddr>) -> usize {
+        let link = local.zip(remote);
+        // The first stream of a pair fixes the link, also under a fixed window.
+        let latency = link.map_or(Duration::ZERO, |(local, remote)| {
+            self.pair_base_latency(local, remote)
+        });
+        let slow = link.is_some_and(|pair| self.state.slow_links.contains(&pair));
+        self.state.config.tcp_send_window_bytes.unwrap_or_else(|| {
+            if slow {
+                SLOW_LINK_WINDOW_BYTES
+            } else {
+                sample_window(latency)
+            }
+        })
+    }
+
     /// The fixed extra latency of the link from `local` to `remote`, sampled
     /// at first contact.
     pub(super) fn pair_base_latency(&mut self, local: IpAddr, remote: IpAddr) -> Duration {
@@ -1379,11 +1414,14 @@ impl NetworkSimulation {
         if range.end.is_zero() && link.is_none() {
             return Duration::ZERO;
         }
-        let mut latency = if range.end.is_zero() {
-            Duration::ZERO
-        } else {
-            crate::network::sample_duration(&range)
-        };
+        let mut latency = Duration::ZERO;
+        if !range.end.is_zero() {
+            latency = crate::network::sample_duration(&range);
+            if sim_random_bool(self.state.config.chaos.slow_link_probability) {
+                crate::assert_reachable!("network: a link is slow for the whole run");
+                self.state.slow_links.insert((local, remote));
+            }
+        }
         if let Some(link) = &link {
             latency = latency.saturating_add(self.sample_link_latency(link, local, remote));
         }

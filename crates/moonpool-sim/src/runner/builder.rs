@@ -563,8 +563,9 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     /// A small window makes a slow reader back its writer up early, which is
     /// how flow-control bugs (a server that keeps streaming into a client
     /// that stopped reading, a pipeline that deadlocks on its own replies)
-    /// become reachable in a short run. Deployment shape rather than chaos:
-    /// applied verbatim on every seed and consumes no draws.
+    /// become reachable in a short run. Without it each stream draws a window
+    /// that suits the speed of its link; the value here replaces that draw on
+    /// every seed, also on a slow link.
     #[must_use]
     pub fn tcp_send_window_bytes(mut self, bytes: usize) -> Self {
         self.tcp_send_window_bytes = Some(bytes);

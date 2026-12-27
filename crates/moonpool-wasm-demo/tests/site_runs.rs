@@ -41,15 +41,18 @@ fn first(run: &Run, name: &str) -> Option<usize> {
 }
 
 /// The story of the home page: the bank drops the reply of the first
-/// transfer, the customer sends the transfer again, and with the bug Alice
-/// pays two times. Nothing else goes wrong before that.
+/// transfer, the customer sends the transfer again and gets the second
+/// reply, and with the bug Alice pays two times. Nothing else goes wrong
+/// before that.
 fn lost_reply_first(run: &Run) -> bool {
-    match (first(run, "reply_dropped"), first(run, "transfer_done")) {
-        (Some(dropped), Some(done)) => {
-            dropped < done && !run.report.passed && first(run, "transfer_gave_up").is_none()
-        }
-        _ => false,
-    }
+    let Some(done) = first(run, "transfer_done") else {
+        return false;
+    };
+    let dropped = run.events[..done]
+        .iter()
+        .filter(|e| e.name == "reply_dropped")
+        .count();
+    dropped == 1 && !run.report.passed && first(run, "transfer_gave_up").is_none()
 }
 
 /// The runs of each page, by file name under `website/site/src/runs/`.
