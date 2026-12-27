@@ -3,8 +3,8 @@
 //! The same work goes to two journals, one with
 //! [`JournalConfig::exact_index`] and one without. Their files hold the same
 //! bytes, so every answer must be the same: what memory knows must not change
-//! what the journal says. The damage of these cases leaves one copy of each
-//! write; `merge_damage.rs` takes both.
+//! what the journal says. The damage of these cases leaves one copy of what
+//! each write is, and can take its value; `merge_damage.rs` takes both copies.
 
 use std::collections::BTreeSet;
 use std::fmt::Debug;
@@ -19,6 +19,9 @@ use moonpool_sim::{SimStorageProvider, SimWorld, StorageConfiguration};
 
 const JOURNAL: JournalId = JournalId(0x1DE7);
 const DIRS: [&str; 2] = ["exact", "extents"];
+
+/// Where the payload of an entry starts: after its header and its key.
+const PAYLOAD: u64 = 72 + 8;
 
 type J = Journal<SimStorageProvider>;
 
@@ -214,23 +217,29 @@ impl Twins {
 struct Met {
     damaged: u32,
     hints: u32,
+    values: u32,
     copied: u32,
     removed: u32,
     cut_replays: u32,
 }
 
-/// Damage one copy of the live entry under `key`: whether it is the hint
-/// record.
-async fn hurt_one(twins: &mut Twins, draw: &mut Draw, key: u64) -> bool {
+/// Damage the live entry under `key`: its hint record, its entry, or the
+/// hint record and the payload, which leaves the header to say what the write
+/// was.
+async fn hurt_one(twins: &mut Twins, draw: &mut Draw, key: u64, met: &mut Met) {
     let at = twins.layout(key).await.expect("live");
-    let hint = draw.one_in(2);
-    if hint {
+    let len = at.entry.bytes.end - at.entry.bytes.start;
+    let kind = draw.below(3);
+    if kind != 1 {
         twins.damage(&at.record, draw.below(128)).await;
-    } else {
-        let len = at.entry.bytes.end - at.entry.bytes.start;
-        twins.damage(&at.entry, draw.below(len)).await;
+        met.hints += 1;
     }
-    hint
+    if kind == 1 {
+        twins.damage(&at.entry, draw.below(len)).await;
+    } else if kind == 2 && len > PAYLOAD {
+        twins.damage(&at.entry, PAYLOAD).await;
+        met.values += 1;
+    }
 }
 
 /// A batch of puts, a clear before or after them, and a floor.
@@ -294,7 +303,7 @@ async fn case(seed: u64, met: &mut Met) {
     // The last keys of all, or the first ones.
     let base = draw.of(&[0, 0, u64::MAX - 59]);
     let mut twins = Twins::create(seed, config).await;
-    // The keys with one damaged copy: the other one stays.
+    // The keys that `hurt_one` damaged: a second hit could take both copies.
     let mut hurt = BTreeSet::new();
     let mut floor = base;
     for version in 1..=30 + draw.below(40) {
@@ -356,7 +365,7 @@ async fn case(seed: u64, met: &mut Met) {
             _ => {
                 let key = any(&mut draw);
                 if twins.journals[1].state(key) == State::Live && hurt.insert(key) {
-                    met.hints += u32::from(hurt_one(&mut twins, &mut draw, key).await);
+                    hurt_one(&mut twins, &mut draw, key, met).await;
                 }
             }
         }
@@ -364,7 +373,7 @@ async fn case(seed: u64, met: &mut Met) {
     for _ in 0..4 {
         let key = base + draw.below(60);
         if twins.journals[1].state(key) == State::Live && hurt.insert(key) {
-            met.hints += u32::from(hurt_one(&mut twins, &mut draw, key).await);
+            hurt_one(&mut twins, &mut draw, key, met).await;
         }
     }
     for key in base..=base + 59 {
@@ -405,11 +414,12 @@ fn cases(first: u64) {
     let Met {
         damaged,
         hints,
+        values,
         copied,
         removed,
         cut_replays,
     } = met;
-    let least = [damaged, hints, copied, removed, cut_replays]
+    let least = [damaged, hints, values, copied, removed, cut_replays]
         .into_iter()
         .min();
     assert!(least >= Some(3), "too little happened: {met:?}");
@@ -441,6 +451,40 @@ shards! {
     extents_answer_as_an_exact_index_14: 14,
     extents_answer_as_an_exact_index_15: 15,
     extents_answer_as_an_exact_index_16: 16,
+}
+
+/// A scrub reports a live key whose value is lost, also when its hint record
+/// is damaged too and only the header of the entry still says what the write
+/// was. No later scrub reports it, so a caller that hears nothing goes on with
+/// a value that it does not have.
+#[test]
+fn a_scrub_reports_a_lost_value_beside_a_damaged_hint() {
+    runtime().block_on(async {
+        for with_hint in [false, true] {
+            let config = JournalConfig {
+                stretch: 1,
+                ..JournalConfig::small()
+            };
+            let mut twins = Twins::create(7, config).await;
+            // Later batches close the stretch of the first one.
+            for first in [1, 11, 21] {
+                let keys: Vec<u64> = (first..first + 5).collect();
+                twins.commit(|| put(&keys)).await;
+            }
+            let at = twins.layout(3).await.expect("live");
+            if with_hint {
+                twins.damage(&at.record, 20).await;
+            }
+            twins.damage(&at.entry, PAYLOAD).await;
+            for found in [&[(3, [9; ID_SIZE])][..], &[]] {
+                let scrub = twins.both("scrub", |mut journal| async move {
+                    let scrub = journal.scrub(u64::MAX).await.expect("scrub");
+                    (journal, scrub)
+                });
+                assert_eq!(scrub.await.damaged, found, "with the hint: {with_hint}");
+            }
+        }
+    });
 }
 
 /// [`lost`] with the third key alone, and where its hint record is.
