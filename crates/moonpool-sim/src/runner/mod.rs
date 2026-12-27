@@ -30,6 +30,7 @@
 //! | [`topology`] | [`WorkloadTopology`]: what one process or workload sees of the cluster |
 //! | [`app_metrics`] | [`MetricsHandle`]: per-node application metrics |
 //! | [`report`] | [`SimulationReport`], [`SimulationMetrics`], [`BugRecipe`](report::BugRecipe) |
+//! | [`seed_reach`] | [`SeedReach`]: how many seeds reached each assertion site |
 //! | [`display`] | The report renderer |
 
 pub mod app_metrics;
@@ -60,6 +61,7 @@ pub(crate) mod process_manager;
 pub mod report;
 mod run_loop;
 pub mod seed_plan;
+pub mod seed_reach;
 pub mod shard;
 pub(crate) mod stall;
 pub mod tags;
@@ -89,6 +91,7 @@ pub use pause::Pause;
 pub use process::{Attrition, AttritionScope, Process, RebootKind};
 pub use report::{SimulationMetrics, SimulationReport};
 pub use seed_plan::SeedPlan;
+pub use seed_reach::SeedReach;
 pub use shard::{
     GroupConfig, GroupFaults, SHARD_BOOK_KEY, ShardBook, ShardCounts, ShardEvent, ShardReport,
     ShardState, Shards, replica_ip,

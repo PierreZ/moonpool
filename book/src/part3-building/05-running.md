@@ -65,7 +65,7 @@ The builder gives the defaults, and the command line changes them:
 | `--jobs <count>` | The threads. By default one per core, and one for a campaign that needs one thread. |
 | `--canary <count>` | The seeds that run twice after each run, 0 for none. With `--seed`, 1 runs the replayed seeds twice. |
 | `--budget <seconds>` | Stop each run after this long. |
-| `--report-json <path>` | Write the verdict of each run to this file. |
+| `--report-json <path>` | Write the verdict of each run, and how many seeds reached each assertion site, to this file. |
 
 With xtask, the flags come after `--`: `cargo xtask sim run journal -- --run honest --seeds 5000`.
 

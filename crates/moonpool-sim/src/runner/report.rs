@@ -25,6 +25,7 @@ use moonpool_core::metrics::{
 
 use crate::SimulationResult;
 use crate::chaos::AssertionStats;
+use crate::runner::seed_reach::SeedReach;
 
 /// Format a fork-recipe (`(rng_call_count, seed)` pairs) as a human-readable
 /// timeline: each segment `count@seed`, joined by ` -> ` (matches
@@ -360,6 +361,8 @@ pub struct AssertionDetail {
     pub combinations_seen: u32,
     /// Computed status based on kind and counts.
     pub status: AssertionStatus,
+    /// How many seeds reached the site ([`SimulationReport::reach`]).
+    pub seeds_reached: u64,
 }
 
 /// Summary of one `assert_sometimes_each!` site (grouped by msg).
@@ -375,6 +378,8 @@ pub struct BucketSiteSummary {
     pub buckets_discovered: usize,
     /// Total hit count across all buckets.
     pub total_hits: u64,
+    /// How many seeds hit one bucket or more ([`SimulationReport::reach`]).
+    pub seeds_reached: u64,
 }
 
 /// Comprehensive report of a simulation run with statistical analysis.
@@ -445,6 +450,14 @@ pub struct SimulationReport {
     pub assertion_details: Vec<AssertionDetail>,
     /// Per-site summaries of `assert_sometimes_each!` buckets.
     pub bucket_summaries: Vec<BucketSiteSummary>,
+    /// How many seeds reached each assertion site, by its full message, in
+    /// the sense of [`reached`](Self::reached). A seed counts once, however
+    /// often it hits the site, and a red seed counts too.
+    ///
+    /// It counts the seeds' own runs. An exploration timeline is no seed: a
+    /// site that only timelines reached is [`reached`](Self::reached), and
+    /// has no seed here.
+    pub reach: SeedReach,
     /// True when `UntilCoverageStable` hit its iteration cap without saturating.
     pub convergence_timeout: bool,
     /// True when the [`wall_clock_budget`](super::builder::SimulationBuilder::wall_clock_budget)

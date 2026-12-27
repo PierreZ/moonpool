@@ -298,7 +298,7 @@ fn help(program: &str, runs: &[&str]) -> String {
          \x20 --jobs <count>        threads (default: one per core)\n\
          \x20 --canary <count>      seeds to run twice after each run, 0 for none\n\
          \x20 --budget <seconds>    stop each run after this long\n\
-         \x20 --report-json <path>  write the verdict of each run to this file\n",
+         \x20 --report-json <path>  write the verdict and the reach of each run to this file\n",
         runs.join(", ")
     )
 }
@@ -392,6 +392,7 @@ impl Outcome {
             "assertion_violations": report.assertion_violations,
             "coverage_violations": report.coverage_violations,
             "convergence_timeout": report.convergence_timeout,
+            "reach": report.reach,
             "budget_spent": report.wall_clock_budget_spent,
             "jobs": report.jobs,
             "elapsed_seconds": report.elapsed.as_secs_f64(),
@@ -415,7 +416,7 @@ impl Outcome {
 /// | `--jobs <count>` | The threads of [`run`]. By default [`cores`], and 1 for a campaign that needs one thread |
 /// | `--canary <count>` | The seeds that run twice after each run; 0 for none. With `--seed`, 1 or more runs these seeds twice |
 /// | `--budget <seconds>` | [`wall_clock_budget`](SimulationBuilder::wall_clock_budget) of each run, its canary not included |
-/// | `--report-json <path>` | Write the verdict of each run to this file |
+/// | `--report-json <path>` | Write the verdict of each run, with its [`reach`](SimulationReport::reach), to this file |
 ///
 /// The exit code is 0 when every run passed, 1 when one did not, and 2 for a
 /// wrong command line, a refused configuration or a report file that cannot
@@ -719,6 +720,8 @@ mod tests {
         assert_eq!(report["runs"][0]["seeds"], 100);
         assert_eq!(report["runs"][1]["run"], "green");
         assert_eq!(report["runs"][1]["passed"], true);
+        assert_eq!(report["runs"][1]["reach"]["seeds"], 3);
+        assert_eq!(report["runs"][1]["reach"]["sites"]["quiet ran"], 3);
         assert_eq!(exit("--run green", &[red(), green()]), 0);
     }
 

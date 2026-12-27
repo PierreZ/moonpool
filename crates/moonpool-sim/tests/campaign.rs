@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use moonpool_sim::{
-    Attrition, AttritionScope, Chaos, ChaosMode, Process, RandomProvider, SimContext,
+    Attrition, AttritionScope, Chaos, ChaosMode, Process, RandomProvider, SeedReach, SimContext,
     SimulationBuilder, SimulationError, SimulationReport, SimulationResult, TimeProvider, Workload,
     assert_always, assert_sometimes, assert_sometimes_each, campaign,
 };
@@ -101,6 +101,7 @@ fn facts(report: &SimulationReport) -> Vec<String> {
         format!("{:?}", runs.collect::<Vec<_>>()),
         format!("{:?}", slots.collect::<Vec<_>>()),
         format!("{:?}", buckets.collect::<Vec<_>>()),
+        format!("{:?}", report.reach),
     ]
 }
 
@@ -119,11 +120,47 @@ fn the_report_does_not_depend_on_the_number_of_threads() {
     }
 }
 
+/// The count of a campaign is what its seeds reach when each one runs alone,
+/// the red ones too.
+#[test]
+fn the_reach_of_a_campaign_is_the_sum_of_its_seeds() {
+    let campaign = chaotic().set_iterations(60).run().expect("valid");
+    assert!(campaign.failed_runs > 0);
+    let mut sum = SeedReach::default();
+    for &seed in &campaign.seeds_used {
+        let alone = chaotic()
+            .set_debug_seeds(vec![seed])
+            .set_iterations(1)
+            .run()
+            .expect("valid");
+        // In a run of one seed, a site was reached by that seed or by none.
+        assert_eq!(alone.reach.seeds, 1);
+        for site in ["the draw is five", "the draw is out of range", "a draw"] {
+            let reached = u64::from(alone.reached(site));
+            assert_eq!(alone.reach.of(site), reached, "seed {seed}: {site}");
+        }
+        sum.absorb(&alone.reach);
+    }
+    assert_eq!(campaign.reach, sum);
+    let five = campaign.reach.of("the draw is five");
+    assert!((1..60).contains(&five), "{five} of 60 seeds");
+    assert_eq!(campaign.reach.of("the draw is out of range"), 0);
+    let site = campaign.site("the draw is five").expect("the site ran");
+    assert_eq!(site.seeds_reached, five);
+    assert_eq!(campaign.bucket_summaries[0].seeds_reached, 60);
+    assert!(campaign.to_string().contains(&format!("in {five} seeds")));
+}
+
 #[test]
 fn the_determinism_canary_runs_on_several_threads() {
     let report = campaign::run(4, || chaotic().check_determinism()).expect("valid");
     let alone = chaotic().run().expect("valid");
     assert_eq!(report.seeds_failing, alone.seeds_failing);
+    // The replay of a seed is no other seed. It only adds the site of the canary.
+    let mut reach = report.reach;
+    let canary = "determinism canary: replay matched the recorded draw sequence";
+    assert_eq!(reach.sites.remove(canary), Some(reach.seeds));
+    assert_eq!(reach, alone.reach);
 }
 
 /// Waits, in wall-clock time, until `threads` seeds run at once.

@@ -66,11 +66,11 @@ The report groups buckets by site:
 
 ```text
 ━━━ Buckets (23 across 2 sites) ━━━━━━━━━━━━━━━━━━━━━━━━━━
-  "gate"                               21 buckets    48,120 hits
-  "lock opens"                          2 buckets        19 hits
+  "gate"                               21 buckets    48,120 hits  in 1,000 seeds
+  "lock opens"                          2 buckets        19 hits  in 14 seeds
 ```
 
-`SimulationReport::bucket_summaries` carries the same numbers as `BucketSiteSummary { msg, buckets_discovered, total_hits }`.
+`SimulationReport::bucket_summaries` carries the same numbers as `BucketSiteSummary { msg, buckets_discovered, total_hits, seeds_reached }`.
 
 The explorer uses buckets to spread its budget. Antithesis showed this with The Legend of Zelda: a `SOMETIMES_EACH` keyed on screen coordinates made the explorer visit all 128 overworld screens instead of circling the start area. For a state machine the same idea is one line:
 

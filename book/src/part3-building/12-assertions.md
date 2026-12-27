@@ -95,9 +95,9 @@ Both lists are on `SimulationReport` as `assertion_violations` and `coverage_vio
 ```text
 ━━━ Assertions (4) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   ✓  always       "dungeon bug: treasure found on the ..."  1,000 pass  0 fail
-  ✓  sometimes    "near treasure"                            412 / 1,000  (41.2%)
-  ○  sometimes    "stairs without key"                         0 / 1,000  (0.0%)
-  ✓  numeric      "dungeon level reached"                    1,000 pass  0 fail  best: 6
+  ✓  sometimes    "near treasure"                            412 / 1,000  (41.2%)  in 412 seeds
+  ○  sometimes    "stairs without key"                         0 / 1,000  (0.0%)  in 0 seeds
+  ✓  numeric      "dungeon level reached"                    1,000 pass  0 fail  best: 6  in 1,000 seeds
 
 ━━━ Coverage Gaps ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   ○  assert_sometimes!('stairs without key') has 0% success rate (1000 checks)
@@ -106,6 +106,14 @@ Both lists are on `SimulationReport` as `assertion_violations` and `coverage_vio
 A slot keeps 63 bytes of its message, so a long message has a cut name in `assertion_results` (with a hash suffix when two cut names collide). To ask about one site, give its full message to the report: `report.reached(msg)` says whether the run reached it: a coverage site once it is satisfied (a `sometimes_all` only when every proposition held at once, a `sometimes_each` once it filled a bucket), an always-style site once it was evaluated (read `site(msg).status` for its verdict). `report.stats(msg)` gives its `AssertionStats` and `report.site(msg)` its `AssertionDetail`; a `sometimes_each` site has no slot, so those two answer `None` for it. Each finds the site by the hash of the whole message, so a test never has to copy the cut.
 
 `✓` is pass, `✗` is a contract failure, `○` is a coverage miss. `report.is_failure()` is true for failed seeds, always violations and dropped allocations. It is **not** true for coverage gaps: a CI job that wants coverage enforced checks `coverage_violations` and `convergence_timeout` as well.
+
+## How Many Seeds Reached a Site
+
+One hit makes a `sometimes` green. It does not say how close the campaign was to missing it. `report.reach` is a `SeedReach { seeds, sites }`: how many seeds ran, and for each site, by its full message, how many of them reached it. `report.reach.of(msg)` asks about one site. A seed counts once, however often it hits the site. A red seed counts too. An exploration timeline does not, because it is not a seed.
+
+A site that 2 seeds of 1,000 reached is thin: the next change can lose it, and few seeds test the code behind it. Do not mark it as rare. Give it a steer, a fault aimed at it or a workload that goes there more often, and look at the count again.
+
+`SeedReach` is a `serde` value and `absorb` adds up two of them. So a nightly job can write one file for each campaign, add them up, and keep the sums as history. `campaign::main` writes it as `reach` for each run in its `--report-json` file.
 
 ## Assertions Decide When to Stop
 

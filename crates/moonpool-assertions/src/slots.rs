@@ -351,12 +351,16 @@ pub fn assertion_bool(kind: AssertKind, must_hit: bool, condition: bool, msg: &s
         match kind {
             AssertKind::Always | AssertKind::AlwaysOrUnreachable | AssertKind::NumericAlways => {
                 let previous = record(slot, condition);
+                crate::reach::reached(hash, msg);
                 if !condition && previous == 0 {
                     eprintln!("[ASSERTION FAILED] {msg} (kind={kind:?})");
                 }
             }
             AssertKind::Sometimes | AssertKind::Reachable => {
                 record(slot, condition);
+                if condition {
+                    crate::reach::reached(hash, msg);
+                }
                 // CAS discovered from 0 → 1 on first success
                 if condition
                     && atomic(&raw const (*slot).discovered)
@@ -370,6 +374,7 @@ pub fn assertion_bool(kind: AssertKind, must_hit: bool, condition: bool, msg: &s
                 // Being reached at all is a "pass" (the assertion is that we should NOT reach)
                 // We track it as pass_count = times reached (bad), fail_count unused
                 let previous = record(slot, true);
+                crate::reach::reached(hash, msg);
                 if previous == 0 {
                     eprintln!("[UNREACHABLE REACHED] {msg}");
                 }
@@ -408,6 +413,9 @@ pub fn assertion_numeric(
     // Safety: slot points to valid memory.
     unsafe {
         let previous = record(slot, passes);
+        if passes || kind == AssertKind::NumericAlways {
+            crate::reach::reached(hash, msg);
+        }
         if !passes && kind == AssertKind::NumericAlways && previous == 0 {
             eprintln!("[NUMERIC ASSERTION FAILED] {msg} (left={left}, right={right}, cmp={cmp:?})");
         }
@@ -459,6 +467,9 @@ pub fn assertion_sometimes_all(msg: &str, named_bools: &[(&str, bool)]) {
     unsafe {
         // Increment pass_count (always, for statistics)
         record(slot, true);
+        if !named_bools.is_empty() && named_bools.iter().all(|(_, held)| *held) {
+            crate::reach::reached(hash, msg);
+        }
 
         atomic(&raw const (*slot).frontier_target).fetch_max(target, Ordering::Relaxed);
 

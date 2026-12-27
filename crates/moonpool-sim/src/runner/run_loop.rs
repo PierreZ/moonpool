@@ -71,6 +71,7 @@ enum IterationOutcome {
 
 /// Per-run outcomes passed into the final-report builder.
 struct FinalReportInputs {
+    reach: SeedReach,
     run_id: u64,
     jobs: usize,
     elapsed: Duration,
@@ -252,8 +253,9 @@ impl Drop for StopOnPanic<'_> {
 /// run (normal, early return, panic): the select! offset override (or later
 /// selects on this thread keep drawing from a stale sim stream instead of the
 /// entropy fallback), the determinism canary (or the next run on this thread
-/// records into this run's fingerprints), and buggify with its sinks and knob
-/// values (or code outside a run keeps firing faults).
+/// records into this run's fingerprints), buggify with its sinks and knob
+/// values (or code outside a run keeps firing faults), and the record of the
+/// sites that a seed reached (or code outside a run keeps adding to it).
 struct PerRunStateReset;
 
 impl Drop for PerRunStateReset {
@@ -261,6 +263,7 @@ impl Drop for PerRunStateReset {
         crate::sim::uninstall_select_offset();
         crate::sim::stop_determinism_canary();
         crate::chaos::buggify_reset();
+        let _ = moonpool_assertions::reach::finish_run();
     }
 }
 
@@ -285,6 +288,7 @@ impl RunState {
     fn new(campaign: &Campaign) -> Self {
         Self {
             runs: Vec::new(),
+            reach: SeedReach::default(),
             progress_milestone: std::cmp::max(campaign.sequence.limit() / 10, 1),
             pending_return_map: Vec::new(),
             #[cfg(feature = "exploration")]
@@ -309,6 +313,12 @@ impl RunState {
             run.fail(reason);
         }
     }
+
+    /// Count what the seed reached, at the end of its own runs.
+    fn count_reach(&mut self) {
+        self.reach
+            .add_seed(moonpool_assertions::reach::finish_run());
+    }
 }
 
 /// Accumulated mutable state of one thread, threaded through
@@ -316,6 +326,8 @@ impl RunState {
 struct RunState {
     /// The iterations this thread ran, in order.
     runs: Vec<SeedRun>,
+    /// How many of these iterations reached each assertion site.
+    reach: SeedReach,
     /// Iteration interval at which progress is logged.
     progress_milestone: usize,
     /// Map for routing iteration-resolved workloads back to their entry slots,
@@ -355,6 +367,7 @@ struct ResolvedEntries<P: ProviderBundle> {
 }
 
 use super::report::SimulationReport;
+use super::seed_reach::SeedReach;
 
 impl<P: ProviderBundle> SimulationBuilder<P> {
     /// Resolve all entries into a flat workload list for one iteration.
@@ -1471,6 +1484,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             state.runs,
             &self.iteration_control,
             FinalReportInputs {
+                reach: state.reach,
                 run_id: campaign.sequence.run_id(),
                 jobs,
                 elapsed: campaign.start.elapsed(),
@@ -1552,7 +1566,10 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             let deadlocked = self.run_seeds(state, obs_handle, campaign);
             for helper in helpers {
                 match helper.join() {
-                    Ok(runs) => state.runs.extend(runs),
+                    Ok((runs, reach)) => {
+                        state.runs.extend(runs);
+                        state.reach.absorb(&reach);
+                    }
                     Err(panic) => std::panic::resume_unwind(panic),
                 }
             }
@@ -1566,7 +1583,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         mut self,
         campaign: &Campaign,
         table: moonpool_assertions::RegionView,
-    ) -> Vec<SeedRun> {
+    ) -> (Vec<SeedRun>, SeedReach) {
         let _per_run_reset = PerRunStateReset;
         let _region_cleanup = AssertionRegionCleanup;
         // Safety: the calling thread of the campaign owns the regions. It
@@ -1577,7 +1594,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         let (obs_handle, _obs_guard) = self.install_observability();
         let mut state = RunState::new(campaign);
         self.run_seeds(&mut state, &obs_handle, campaign);
-        state.runs
+        (state.runs, state.reach)
     }
 
     /// Execute one iteration of the run loop, of at most `limit`. Returns
@@ -1594,6 +1611,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             seed,
         } = iteration;
 
+        moonpool_assertions::reach::start_run();
         self.prepare_iteration(obs_handle, seed, iteration_count);
 
         #[cfg(feature = "exploration")]
@@ -1640,6 +1658,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         run.count_faults(census);
         state.runs.push(run);
         if outcome == IterationOutcome::Deadlocked {
+            state.count_reach();
             crate::sim::stop_determinism_canary();
             // Keep the per-seed exploration series aligned with seeds_used.
             #[cfg(feature = "exploration")]
@@ -1661,6 +1680,9 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         if self.check_determinism {
             self.run_determinism_check(state, obs_handle, seed, iteration_count);
         }
+        // The canary replays the same seed. The timelines of the exploration
+        // are no seeds, so the count ends before them.
+        state.count_reach();
 
         #[cfg(feature = "exploration")]
         self.run_exploration_phase(state, obs_handle, seed, iteration_count, root_failed);
@@ -1971,6 +1993,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         inputs: FinalReportInputs,
     ) -> SimulationReport {
         let FinalReportInputs {
+            reach,
             run_id,
             jobs,
             elapsed,
@@ -1995,8 +2018,13 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
         // was dropped in `run()`.
         crate::chaos::exploration_glue::cleanup_assertion_region();
 
-        let assertion_details = build_assertion_details(&raw_assertion_slots);
-        let bucket_summaries = build_bucket_summaries(&raw_each_buckets);
+        let seeds_by_site: SeedsBySite = reach
+            .sites
+            .iter()
+            .map(|(message, seeds)| (moonpool_assertions::msg_hash(message), *seeds))
+            .collect();
+        let assertion_details = build_assertion_details(&raw_assertion_slots, &seeds_by_site);
+        let bucket_summaries = build_bucket_summaries(&raw_each_buckets, &seeds_by_site);
 
         // Detect saturation timeout: the cap was hit without saturating. A
         // deadlock stopped the run before the cap, which is not a timeout.
@@ -2022,6 +2050,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
                 exploration,
                 assertion_details,
                 bucket_summaries,
+                reach,
                 convergence_timeout,
                 wall_clock_budget_spent: budget_spent,
                 corpus_seeds,
@@ -2143,9 +2172,13 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
     }
 }
 
+/// How many seeds reached each site, by the hash of its message.
+type SeedsBySite = std::collections::BTreeMap<u64, u64>;
+
 /// Build [`AssertionDetail`] vec from raw assertion slot snapshots.
 fn build_assertion_details(
     slots: &[moonpool_assertions::AssertionSlotSnapshot],
+    seeds_by_site: &SeedsBySite,
 ) -> Vec<super::report::AssertionDetail> {
     use super::report::{AssertionDetail, AssertionStatus};
     use moonpool_assertions::AssertKind;
@@ -2206,6 +2239,10 @@ fn build_assertion_details(
                 frontier_target: slot.frontier_target,
                 combinations_seen: slot.combinations_seen,
                 status,
+                seeds_reached: seeds_by_site
+                    .get(&slot.msg_hash)
+                    .copied()
+                    .unwrap_or_default(),
             })
         })
         .collect()
@@ -2214,6 +2251,7 @@ fn build_assertion_details(
 /// Build [`BucketSiteSummary`] vec by grouping [`EachBucket`]s by site message.
 fn build_bucket_summaries(
     buckets: &[moonpool_assertions::EachBucket],
+    seeds_by_site: &SeedsBySite,
 ) -> Vec<super::report::BucketSiteSummary> {
     use super::report::BucketSiteSummary;
     use std::collections::BTreeMap;
@@ -2228,6 +2266,10 @@ fn build_bucket_summaries(
                 site_hash: bucket.site_hash,
                 buckets_discovered: 0,
                 total_hits: 0,
+                seeds_reached: seeds_by_site
+                    .get(&bucket.site_hash)
+                    .copied()
+                    .unwrap_or_default(),
             });
 
         entry.buckets_discovered += 1;
@@ -2272,7 +2314,7 @@ mod tests {
             conflicted: false,
         };
 
-        let details = build_assertion_details(std::slice::from_ref(&partial));
+        let details = build_assertion_details(std::slice::from_ref(&partial), &SeedsBySite::new());
         assert_eq!(
             details[0].status,
             crate::runner::report::AssertionStatus::Miss
@@ -2284,7 +2326,7 @@ mod tests {
             frontier: 3,
             ..partial
         };
-        let details = build_assertion_details(&[complete]);
+        let details = build_assertion_details(&[complete], &SeedsBySite::new());
         assert_eq!(
             details[0].status,
             crate::runner::report::AssertionStatus::Pass

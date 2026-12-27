@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use futures::io::{AsyncReadExt, AsyncWriteExt};
 use moonpool_sim::{
     Chaos, ChaosMode, ExplorationConfig, Invariant, NetworkFault, NetworkFaultMask,
-    NetworkProvider, Process, SimContext, SimulationBuilder, SimulationError, SimulationReport,
-    SimulationResult, TcpListenerTrait, TraceQuery, Workload,
+    NetworkProvider, Process, RandomProvider, SimContext, SimulationBuilder, SimulationError,
+    SimulationReport, SimulationResult, TcpListenerTrait, TraceQuery, Workload,
 };
 
 /// Helper to run a simulation and return the report.
@@ -335,6 +335,45 @@ fn test_exploration_basic() {
         exp.discoveries > 0,
         "expected the sometimes assertion to be discovered"
     );
+}
+
+/// Reaches one site on each run, then one of 64 sites that a draw picks.
+struct OneOfManyWorkload;
+
+#[async_trait]
+impl Workload for OneOfManyWorkload {
+    fn name(&self) -> &'static str {
+        "client"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        moonpool_sim::assert_sometimes!(true, "every run");
+        let drawn = ctx.random().random_range(0..64_u32);
+        moonpool_sim::assert_sometimes!(true, format!("drawn {drawn}"));
+        Ok(())
+    }
+}
+
+/// A timeline is no seed: exploration, in this process or in a worker, does
+/// not change how many seeds reached a site.
+#[test]
+fn a_timeline_does_not_count_as_a_seed() {
+    let seeds = || {
+        SimulationBuilder::new()
+            .base_seed(7)
+            .set_iterations(3)
+            .workload_factory(|| Box::new(OneOfManyWorkload))
+    };
+    let plain = run_simulation(seeds());
+    assert_eq!((plain.reach.seeds, plain.reach.of("every run")), (3, 3));
+    for workers in [0, 2] {
+        let explored = run_simulation(seeds().enable_exploration(test_config(workers, 10)));
+        assert_eq!(explored.reach, plain.reach, "{workers} workers");
+        assert!(
+            explored.assertion_details.len() > plain.assertion_details.len(),
+            "the timelines reached more sites"
+        );
+    }
 }
 
 /// A typed network fault mask is reconstructed before every root and

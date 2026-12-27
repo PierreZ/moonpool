@@ -13,6 +13,7 @@ use super::report::{
     AssertionDetail, BucketSiteSummary, ExplorationReport, MetricAggregate, SaturationReport,
     SimulationMetrics, SimulationReport,
 };
+use super::seed_reach::SeedReach;
 
 /// What one iteration of a campaign left for the report.
 #[derive(Debug)]
@@ -144,6 +145,7 @@ pub(crate) fn generate_report(
         exploration: inputs.exploration,
         assertion_details: inputs.assertion_details,
         bucket_summaries: inputs.bucket_summaries,
+        reach: inputs.reach,
         convergence_timeout: inputs.convergence_timeout,
         wall_clock_budget_spent: inputs.wall_clock_budget_spent,
         corpus_seeds: inputs.corpus_seeds,
@@ -228,6 +230,7 @@ pub(crate) struct GenerateReportInputs {
     pub(crate) exploration: Option<ExplorationReport>,
     pub(crate) assertion_details: Vec<AssertionDetail>,
     pub(crate) bucket_summaries: Vec<BucketSiteSummary>,
+    pub(crate) reach: SeedReach,
     pub(crate) convergence_timeout: bool,
     pub(crate) wall_clock_budget_spent: bool,
     pub(crate) corpus_seeds: Vec<u64>,

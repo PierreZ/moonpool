@@ -80,6 +80,11 @@
 //! once across all processes, guarded by an atomic latch. With no hook
 //! installed the accounting is pure.
 //!
+//! ## One run
+//!
+//! The tables add up every run. [`reach`] tells what one run reached, so that
+//! a runner can count the runs that reach each site.
+//!
 //! See [`slots`] and [`buckets`] for the tables, [`region`] for the storage
 //! model and [`hooks`] for the coupling to an exploration backend.
 
@@ -87,6 +92,7 @@
 
 pub mod buckets;
 pub mod hooks;
+pub mod reach;
 pub mod region;
 pub mod slots;
 mod table;

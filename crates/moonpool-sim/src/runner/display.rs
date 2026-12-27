@@ -706,6 +706,23 @@ fn write_assertions(w: &mut impl Write, details: &[AssertionDetail], color: bool
             }
         };
 
+        // An always-style site is judged by its failures, not by its reach.
+        let seeds = match detail.kind {
+            AssertKind::Sometimes
+            | AssertKind::Reachable
+            | AssertKind::NumericSometimes
+            | AssertKind::BooleanSometimesAll => {
+                // Only an exploration timeline reaches a site and is no seed.
+                let only = if detail.status == AssertionStatus::Pass && detail.seeds_reached == 0 {
+                    ", only in timelines"
+                } else {
+                    ""
+                };
+                format!("  in {} seeds{only}", fmt_num(detail.seeds_reached))
+            }
+            _ => String::new(),
+        };
+
         // Pad message for alignment
         let pad = if max_msg + 2 > display_msg.len() {
             max_msg + 2 - display_msg.len()
@@ -715,12 +732,13 @@ fn write_assertions(w: &mut impl Write, details: &[AssertionDetail], color: bool
 
         let _ = writeln!(
             w,
-            "  {icon}  {kind:<12} {display_msg}{padding}{stats}",
+            "  {icon}  {kind:<12} {display_msg}{padding}{stats}{seeds}",
             icon = icon,
             kind = kind,
             display_msg = display_msg,
             padding = " ".repeat(pad),
             stats = stats,
+            seeds = seeds,
         );
     }
 }
@@ -740,10 +758,11 @@ fn write_buckets(w: &mut impl Write, summaries: &[BucketSiteSummary], color: boo
     for bs in summaries {
         let _ = writeln!(
             w,
-            "  {:<34}  {:>3} buckets  {:>8} hits",
+            "  {:<34}  {:>3} buckets  {:>8} hits  in {} seeds",
             format!("\"{}\"", bs.msg),
             bs.buckets_discovered,
             fmt_num(bs.total_hits),
+            fmt_num(bs.seeds_reached),
         );
     }
 }
@@ -886,6 +905,7 @@ mod tests {
             frontier_target: 0,
             combinations_seen: 0,
             status: AssertionStatus::Pass,
+            seeds_reached: 1,
         };
         let mut out = Vec::new();
         write_assertions(&mut out, &[detail], false);
