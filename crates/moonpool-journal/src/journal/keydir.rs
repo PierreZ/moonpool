@@ -382,17 +382,21 @@ impl<K: Key> Keydir<K> {
                 if known.file != at.file || known.offset != at.offset {
                     return None;
                 }
+                self.slots.get_mut(key)?.damaged = true;
+                Some(self.damaged.insert(key.clone()))
             }
             Spot::In(live) => {
                 if live != stretch {
                     return None;
                 }
                 self.cover(&[key.clone()..=key.clone()], size_of);
-                self.insert(key.clone(), *at);
+                let damaged = true;
+                self.insert(key.clone(), Located { damaged, ..*at });
+                // A known damaged key has an entry of its own, so the damage
+                // is new, also when `at` already says it.
+                Some(true)
             }
         }
-        self.slots.get_mut(key)?.damaged = true;
-        Some(self.damaged.insert(key.clone()))
     }
 
     fn insert(&mut self, key: K, at: Located) {
