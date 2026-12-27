@@ -323,7 +323,8 @@ impl Side {
             .filter_map(|(number, places)| {
                 let declaration = book.declarations.get(number)?;
                 let damaged = places.iter().any(|(_, place)| place.damaged);
-                (damaged || declaration.has_hole()).then_some(declaration.id)
+                let holed = declaration.has_hole() || declaration.repairs_hole;
+                (damaged || holed).then_some(declaration.id)
             })
             .collect();
         for number in hurt.iter().filter_map(|id| self.by_id.get(id)).flatten() {

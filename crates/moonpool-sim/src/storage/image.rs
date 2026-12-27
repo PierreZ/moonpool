@@ -1063,10 +1063,24 @@ impl FileImage {
     /// durable, unless the device holds the same bytes. That is judged here, as
     /// at a crash: nothing holds the lost bytes any more, and the store can
     /// read the old ones at once.
-    #[instrument(level = "trace", skip(self))]
-    pub fn drop_cache(&mut self) -> DroppedCache {
-        let (same, dropped) = self.lost_of(self.stranded.iter_ones().collect(), Vec::new());
+    ///
+    /// On an immune sector (weight 0) whose durable bytes are wrong, the write
+    /// landed after all, as at a crash.
+    #[instrument(level = "trace", skip(self, weight))]
+    pub fn drop_cache(&mut self, weight: &dyn Fn(u64) -> f64) -> DroppedCache {
+        let stranded = self.stranded.iter_ones();
+        let (heals, stranded) = stranded.partition(|sector| self.must_heal(*sector, weight));
+        let heals: Vec<u64> = heals;
+        for sector in heals {
+            self.land_stranded(sector);
+            // The part past the durable end is in the cache alone.
+            if self.shared_bounds(sector) != self.visible_bounds(sector) {
+                self.dirty.set(as_index(sector));
+            }
+        }
+        let (same, dropped) = self.lost_of(stranded, Vec::new());
         for sector in same {
+            assert_reachable!("disk: a stranded write of the same bytes loses nothing");
             self.land_stranded(sector);
         }
         let mut lost_synced = Vec::new();
@@ -1083,7 +1097,7 @@ impl FileImage {
             self.stranded.clear(as_index(sector));
             // The sector reads its durable bytes again, so it takes their
             // marks back: a rot the dropped write had healed is there again.
-            self.restore_marks(sector);
+            self.roll_back_marks(sector, weight);
             // Whole on the device: nothing left to resolve. A tail past the
             // durable end stays dirty, its length still volatile.
             if shared == self.visible_bounds(sector) {
@@ -1113,9 +1127,9 @@ impl FileImage {
     }
 
     /// The device holds the bytes of the stranded `sector` after all: a sync
-    /// made the length durable, and the fill there is what the write put.
+    /// made the length durable, and the fill there is what the write put, or
+    /// the write healed a sector that gets no fault.
     fn land_stranded(&mut self, sector: u64) {
-        assert_reachable!("disk: a stranded write of the same bytes loses nothing");
         self.commit_sector(sector);
         self.stranded.clear(as_index(sector));
     }
@@ -1186,7 +1200,7 @@ impl FileImage {
         let durable_end = self.committed.len() as u64;
         // The unsynced length change resolves first: the new length either
         // survives or the file reverts to its last durable length.
-        self.resolve_length(config, &mut report);
+        self.resolve_length(config, weight, &mut report);
 
         let dirty = self.dirty_sectors();
         let lied: Vec<u64> = dirty
@@ -1308,6 +1322,7 @@ impl FileImage {
         let stranded = stranded.filter(|sector| self.stranded.is_set(as_index(*sector)));
         let (same, _) = self.lost_of(stranded.collect(), Vec::new());
         for sector in same {
+            assert_reachable!("disk: a stranded write of the same bytes loses nothing");
             self.land_stranded(sector);
         }
         for sector in dirty {
@@ -2085,10 +2100,20 @@ impl FileImage {
 
     /// Resolve an unsynced length change at a crash: the new length
     /// survives, survives in part, or the file reverts to its last durable
-    /// length.
-    fn resolve_length(&mut self, config: &StorageConfiguration, report: &mut FileCrashReport) {
+    /// length. A shrink that cut damage off an immune sector (its weight is
+    /// zero) survives: the old length would bring that damage back.
+    fn resolve_length(
+        &mut self,
+        config: &StorageConfiguration,
+        weight: &dyn Fn(u64) -> f64,
+        report: &mut FileCrashReport,
+    ) {
         if self.visible.len() != self.committed.len() {
-            if sim_random::<f64>() < config.length_survives_crash_probability {
+            let mut survives = sim_random::<f64>() < config.length_survives_crash_probability;
+            let cut_off = self.damage_past_end();
+            survives |=
+                (cut_off.iter()).any(|bytes| weight(bytes.start / SECTOR_SIZE as u64) <= 0.0);
+            if survives {
                 assert_reachable!("disk crash: an unsynced length change survived");
                 // Everything the file gained reads the fill pattern, the rest
                 // of a partial tail sector included: the durable image must not
@@ -3095,7 +3120,7 @@ mod tests {
             assert_eq!(image.fail_writeback(false, &always_eligible), vec![1]);
             sync_now(&mut image, &StorageConfiguration::fast_local());
             if drops {
-                assert_eq!(image.drop_cache(), super::DroppedCache::default());
+                assert_eq!(image.drop_cache(&|_| 1.0), super::DroppedCache::default());
             } else {
                 assert!(
                     image
@@ -3183,7 +3208,7 @@ mod tests {
         image.write(size, &[4; SECTOR_SIZE]);
 
         assert_eq!(
-            image.drop_cache().sectors,
+            image.drop_cache(&|_| 1.0).sectors,
             vec![0],
             "a sector written again stays"
         );
@@ -3193,7 +3218,7 @@ mod tests {
         image.read(size, &mut buf).expect("read");
         assert_eq!(buf, [4; SECTOR_SIZE], "a dirty sector keeps its write");
         assert!(
-            image.drop_cache().sectors.is_empty(),
+            image.drop_cache(&|_| 1.0).sectors.is_empty(),
             "nothing is stranded now"
         );
     }
@@ -3524,7 +3549,7 @@ mod tests {
         image.write(0, &[2; SECTOR_SIZE]);
         assert_eq!(sync_now(&mut image, &lying), vec![0]);
         assert_eq!(image.fail_writeback(false, &always_eligible), vec![0]);
-        let dropped = image.drop_cache();
+        let dropped = image.drop_cache(&|_| 1.0);
         assert_eq!((dropped.sectors, dropped.lost_synced), (vec![0], vec![0]));
         assert_eq!(image.visible_bytes(), [1; SECTOR_SIZE], "the old bytes");
         assert!(image.damage_overlaps(0..1), "the synced write is lost");
@@ -3556,7 +3581,7 @@ mod tests {
             assert_eq!(sync_now(&mut image, &lying), vec![0]);
             image.set_len(300);
             image.fail_writeback(false, &always_eligible);
-            let dropped = image.drop_cache();
+            let dropped = image.drop_cache(&|_| 1.0);
             assert_eq!((dropped.sectors, dropped.lost_synced), (vec![0], vec![]));
             image.crash("f", &losing, true, &always_eligible);
             assert_eq!(image.visible_bytes()[..100], [1; 100], "seed {seed}");
@@ -3577,7 +3602,7 @@ mod tests {
         image.write(0, &[2; 10]);
         sync_now(&mut image, &lying);
         image.fail_writeback(false, &always_eligible);
-        assert_eq!(image.drop_cache().lost_synced, vec![0]);
+        assert_eq!(image.drop_cache(&|_| 1.0).lost_synced, vec![0]);
         assert!(image.damage_overlaps(0..10));
         assert!(!image.damage_overlaps(10..SECTOR_SIZE as u64));
     }
@@ -3665,7 +3690,7 @@ mod tests {
         assert!(image.corrupt_bytes(46..47));
         image.write(0, &[1; SECTOR_SIZE]);
         assert_eq!(image.fail_writeback(false, &always_eligible), vec![0]);
-        assert_eq!(image.drop_cache().sectors, vec![0]);
+        assert_eq!(image.drop_cache(&|_| 1.0).sectors, vec![0]);
         let mut buf = [0u8; SECTOR_SIZE];
         image.read(0, &mut buf).expect("read");
         assert_ne!(buf, [1; SECTOR_SIZE], "the rotted durable bytes come back");
@@ -3732,7 +3757,7 @@ mod tests {
                     _ => {
                         // Every unsynced write is lost.
                         image.fail_writeback(false, &always_eligible);
-                        image.drop_cache();
+                        image.drop_cache(&|_| 1.0);
                         wrote = synced;
                     }
                 }
@@ -3834,7 +3859,7 @@ mod tests {
         assert!(!image.damage_overlaps(0..512));
         // Every unsynced write is lost.
         image.fail_writeback(false, &always_eligible);
-        image.drop_cache();
+        image.drop_cache(&|_| 1.0);
         assert!(image.reads_wrong(&(40..60)), "back with the old bytes");
         image.end_boot();
         image.write(0, &[2; SECTOR_SIZE]);
@@ -3943,7 +3968,7 @@ mod tests {
         image.write(0, &[2; SECTOR_SIZE]);
         assert!(image.corrupt_bytes(46..47));
         assert_eq!(image.fail_writeback(false, &always_eligible), vec![0]);
-        assert_eq!(image.drop_cache().sectors, vec![0]);
+        assert_eq!(image.drop_cache(&|_| 1.0).sectors, vec![0]);
         let mut buf = [0u8; SECTOR_SIZE];
         image.read(0, &mut buf).expect("read");
         assert_ne!(buf, [1; SECTOR_SIZE], "the rotted bytes come back");
@@ -4137,7 +4162,7 @@ mod tests {
                         image.fail_writeback(sim_random_bool(0.5), &|_| weight);
                     }
                     7 => {
-                        image.drop_cache();
+                        image.drop_cache(&|_| 1.0);
                     }
                     8 => image.set_len(at),
                     12 | 13 => {
@@ -4297,7 +4322,7 @@ mod tests {
         image.fail_writeback(false, &always_eligible);
         image.keep_cache("f", true);
         image.end_boot();
-        image.drop_cache();
+        image.drop_cache(&|_| 1.0);
         image.crash("f", &config, true, &always_eligible);
     }
 

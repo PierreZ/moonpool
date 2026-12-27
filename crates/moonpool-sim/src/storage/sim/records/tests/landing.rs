@@ -2555,3 +2555,170 @@ fn a_crash_that_keeps_a_cut_inside_a_sector_gives_the_place_away() {
     let after = price(&sim, "d/data", 0);
     assert!(after.whole.is_empty(), "{after:?}");
 }
+
+/// The code repairs a record with a hole in place: it keeps what is there, and
+/// then declares the record again to write it. The hole ends when that write
+/// is there, also when the boot ends before or a crash takes the write back.
+/// `first` sectors of the record landed before, of two.
+#[test]
+fn a_repair_that_dies_early_leaves_the_hole() {
+    use moonpool_buggify::record::Location;
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Repair {
+        /// It ends before any write.
+        Declared,
+        /// The hint of the new declaration has a new place.
+        NewHint,
+        /// The new declaration is longer than the old one.
+        Longer,
+        /// One sector of two is written.
+        Half(u64),
+        /// All of it is written, and durable.
+        Whole,
+        /// Another record takes the second sector.
+        Padding,
+        /// The write was on its way before the declaration.
+        Early,
+        /// The code wrote the record whole in another place first.
+        Elsewhere,
+    }
+    use Repair::{Declared, Early, Elsewhere, Half, Longer, NewHint, Padding, Whole};
+
+    let ways = [
+        (Declared, true),
+        (NewHint, true),
+        (Longer, true),
+        (Half(0), true),
+        (Half(1), true),
+        (Whole, false),
+        (Padding, false),
+        (Early, false),
+        (Elsewhere, false),
+    ];
+    for first in [0, 1] {
+        for (way, hole) in ways {
+            let mut sim = cut_record(11, first);
+            let provider = sim.storage_provider(ip());
+            owned(&mut sim, async move {
+                let data = provider.open("d/data", OpenOptions::read_write());
+                let data = data.await.expect("open");
+                moonpool_buggify::record!("s", 5, [Location::kept("d/data", 0..2 * SECTOR)]);
+                let again = || moonpool_buggify::record!("s", 5, [("d/data", 0..2 * SECTOR)]);
+                match way {
+                    Declared => again(),
+                    NewHint => moonpool_buggify::record!(
+                        "s",
+                        5,
+                        [("d/hint", 0..SECTOR), ("d/data", 0..2 * SECTOR)]
+                    ),
+                    Longer => moonpool_buggify::record!("s", 5, [("d/data", 0..3 * SECTOR)]),
+                    Half(sector) => {
+                        again();
+                        put_sector(&data, sector).await;
+                    }
+                    Whole => {
+                        again();
+                        put_sector(&data, 0).await;
+                        put_sector(&data, 1).await;
+                    }
+                    Padding => {
+                        again();
+                        moonpool_buggify::record!("s", 6, [("d/data", SECTOR..2 * SECTOR)]);
+                        put_sector(&data, 1).await;
+                        put_sector(&data, 0).await;
+                    }
+                    Early => {
+                        let bytes = [1; 2 * SECTOR_BYTES];
+                        let mut write = Box::pin(data.write_at(0, &bytes));
+                        start(&mut write).await;
+                        again();
+                        write.await.expect("write");
+                    }
+                    Elsewhere => {
+                        moonpool_buggify::record!("s", 5, [("d/data", 3 * SECTOR..4 * SECTOR)]);
+                        put_sector(&data, 3).await;
+                        data.sync_all().await.expect("sync");
+                        again();
+                    }
+                }
+                data.sync_all().await.expect("sync");
+            });
+            let what = format!("{first} {way:?}");
+            // With the first sector there already, the second one is all of it.
+            let hole = hole && (first, way) != (1, Half(1));
+            // The write of a repair in the middle of a boot can still come,
+            // and until then the hole is there.
+            let lost: &[(&str, u64)] = if hole { &[("s", 5)] } else { &[] };
+            assert_eq!(view_of_holes(&sim).damaged, damaged(lost), "{what}");
+            for end in [true, false] {
+                if end {
+                    sim.simulate_exit_for_process(ip());
+                } else {
+                    sim.simulate_crash_for_process(ip(), true);
+                }
+                let view = view_of_holes(&sim);
+                assert_eq!(view.damaged, damaged(lost), "{what}, exit {end}");
+                assert!(view.whole.is_empty() && !view.machine, "{what}, exit {end}");
+            }
+            if hole {
+                let costs = price(&sim, "d/data", 1);
+                assert!(
+                    costs.whole.is_empty(),
+                    "{what}: damage in the hole is not more"
+                );
+            }
+        }
+    }
+}
+
+/// The repair is written with no sync. Before the crash the record reads, and
+/// the price of the crash is the hole. After it, the hole is there exactly
+/// where the crash took some of the repair back.
+#[test]
+fn a_repair_that_a_crash_takes_back_leaves_the_hole() {
+    use moonpool_buggify::record::Location;
+
+    for first in [0, 1] {
+        let mut ends = [0, 0];
+        for seed in 0..24 {
+            let mut sim = cut_record(seed, first);
+            let provider = sim.storage_provider(ip());
+            owned(&mut sim, async move {
+                let data = provider.open("d/data", OpenOptions::read_write());
+                let data = data.await.expect("open");
+                moonpool_buggify::record!("s", 5, [Location::kept("d/data", 0..2 * SECTOR)]);
+                moonpool_buggify::record!("s", 5, [("d/data", 0..2 * SECTOR)]);
+                put_sector(&data, 0).await;
+                put_sector(&data, 1).await;
+            });
+            assert_eq!(view_of_holes(&sim), RecordView::default(), "{first} {seed}");
+            sim.simulate_crash_for_process(ip(), true);
+            let is_whole = [0, 1].map(|at| id_at(&sim, "d/data", at)) == [Some(5); 2];
+            let lost: &[(&str, u64)] = if is_whole { &[] } else { &[("s", 5)] };
+            let view = view_of_holes(&sim);
+            assert_eq!(view.damaged, damaged(lost), "{first} {seed}");
+            assert!(view.whole.is_empty(), "{first} {seed}");
+            ends[usize::from(is_whole)] += 1;
+        }
+        assert!(ends.iter().all(|end| *end > 0), "both ends: {ends:?}");
+    }
+}
+
+/// The boot that wrote record 5 in two sectors of `d/data` ended after `first`
+/// of them.
+fn cut_record(seed: u64, first: u64) -> SimWorld {
+    let mut sim = world(seed);
+    sim.set_storage_config(crate::StorageConfiguration::fast_local());
+    let provider = sim.storage_provider(ip());
+    owned(&mut sim, async move {
+        let data = filled(&provider, "d/data", 4).await;
+        filled(&provider, "d/hint", 1).await;
+        moonpool_buggify::record!("s", 5, [("d/data", 0..2 * SECTOR)]);
+        for sector in 0..first {
+            put_sector(&data, sector).await;
+        }
+        data.sync_all().await.expect("sync");
+    });
+    sim.simulate_exit_for_process(ip());
+    sim
+}
