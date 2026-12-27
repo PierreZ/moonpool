@@ -11,7 +11,7 @@
 //! five rules of `record!` that shares no code with it, one key and one
 //! damage flag for each sector. The two answers must agree on every case.
 //!
-//! The sectors a range of a file may lose together are checked too, against
+//! The sectors that a file may lose together are checked too, against
 //! a walk that asks for one sector at a time.
 //!
 //! Many seeds are judged; no seed is pinned.
@@ -716,15 +716,15 @@ fn step(sim: &mut SimWorld, rng: &mut Rng, decls: &mut Vec<Decl>, disks: &mut [D
     }
 }
 
-/// The sectors of a file a fault may damage together
+/// The sectors among `sectors` of a file that a fault may damage together
 /// ([`StorageState::allowed_sectors`]) are those of a walk that takes each
 /// sector in order while the rule allows it beside the ones taken.
-fn check_range(sim: &SimWorld, m: usize, path: &'static str, case: &str) {
+fn check_sectors(sim: &SimWorld, m: usize, path: &'static str, sectors: &[u64], case: &str) {
     let inner = sim.inner.read();
     let state = &inner.storage.state;
     let mut walked = Hypothesis::default();
     let mut expected = BTreeSet::new();
-    for sector in 0..SECTORS {
+    for &sector in sectors {
         let bytes = sector * SECTOR..(sector + 1) * SECTOR;
         walked.damage.push((path.to_string(), bytes));
         if state.fault_allowed(ip(m), &walked, false) {
@@ -733,8 +733,11 @@ fn check_range(sim: &SimWorld, m: usize, path: &'static str, case: &str) {
             walked.damage.pop();
         }
     }
-    let got = state.allowed_sectors(ip(m), path, 0..SECTORS, &|s| s..s + 1);
-    assert_eq!(got, expected, "{case}: {path} on machine {m}");
+    let got = state.allowed_sectors(ip(m), path, sectors.iter().copied(), &|s| s..s + 1);
+    assert_eq!(
+        got, expected,
+        "{case}: {sectors:?} of {path} on machine {m}"
+    );
 }
 
 /// Judge each step of one random program. With `cuts`, the code cuts files
@@ -743,6 +746,7 @@ fn run(seed: u64, cuts: bool) {
     let mut sim = world(seed);
     let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
     let mut cutter = Rng(seed);
+    let mut hits = Rng(!seed);
     let mut decls = Vec::new();
     let mut disks = vec![Disk::default(); MACHINES];
     let mut refused = 0;
@@ -807,7 +811,11 @@ fn run(seed: u64, cuts: bool) {
         }
         let case = format!("seed {seed} step {at}");
         for path in FILES {
-            check_range(&sim, at % MACHINES, path, &case);
+            let all: Vec<u64> = (0..SECTORS).collect();
+            check_sectors(&sim, at % MACHINES, path, &all, &case);
+            // A random fault hits some sectors of a transfer, and not a whole run.
+            let some: Vec<u64> = (0..SECTORS).filter(|_| hits.chance(50)).collect();
+            check_sectors(&sim, at % MACHINES, path, &some, &case);
         }
     }
     assert!(refused > 0, "seed {seed}: no case was refused");
