@@ -1689,6 +1689,28 @@ impl RecordBook {
         }
     }
 
+    /// The code of `owner` gives up what it wrote in `places`: each
+    /// declaration with bytes there never finished
+    /// ([`Declaration::abandoned`]).
+    pub(crate) fn withdraw(&mut self, owner: IpAddr, places: &[(String, Range<u64>)]) {
+        let meets = |at: &Location| {
+            let mut places = places.iter();
+            places.any(|(path, bytes)| *at.path == **path && overlaps(&at.bytes, bytes))
+        };
+        let given_up: Vec<u64> = self
+            .of_owner(self.declarations.keys(), Some(owner))
+            .filter(|(_, by)| by.locations.iter().any(meets))
+            .map(|(number, _)| number)
+            .collect();
+        for number in &given_up {
+            if let Ok(at) = self.pending.binary_search(number) {
+                self.pending.remove(at);
+            }
+            self.adopting.remove(number);
+        }
+        self.abandon(given_up);
+    }
+
     /// Whether the book holds many more declarations than at its last
     /// sweep, so a sweep of the dead ones is worth a pass over the disks.
     pub(crate) fn wants_sweep(&self) -> bool {
@@ -3172,6 +3194,20 @@ impl StorageEngine {
         self.state.declare_growth(owner, zeros, beside);
     }
 
+    /// Keep a [`withdraw`](moonpool_buggify::record::withdraw) of a task of
+    /// `owner`.
+    pub(crate) fn withdraw_records(
+        &mut self,
+        owner: IpAddr,
+        locations: &[moonpool_buggify::record::Location],
+    ) {
+        let places: Vec<(String, Range<u64>)> = locations
+            .iter()
+            .map(|at| (normalize_path(&at.path), at.bytes.clone()))
+            .collect();
+        self.state.records.withdraw(owner, &places);
+    }
+
     /// Keep a [`give_up`](moonpool_buggify::record::give_up) of a task of
     /// `owner`: no file in `directory` on its disk holds a copy.
     pub(crate) fn give_up_store(&mut self, owner: IpAddr, directory: &str) {
@@ -4074,6 +4110,51 @@ mod tests {
                 std::task::Poll::Pending
             }))
             .expect("the job ends");
+    }
+
+    /// The disk was full in the middle of a batch, after a record of it was
+    /// whole and durable. The code gives the batch up and cuts one file after
+    /// the other. The older copy is the copy all the time.
+    #[test]
+    fn a_record_that_the_code_withdraws_hides_no_older_copy() {
+        for (withdraws, cuts) in [(true, 0), (true, 1), (true, 2), (false, 1)] {
+            let mut sim = world(3);
+            put(&mut sim, &[0]);
+            let provider = sim.storage_provider(ip());
+            let job = async move {
+                let hint = provider.open("d/hint", OpenOptions::read_write());
+                let hint = hint.await.expect("open");
+                let data = provider.open("d/data", OpenOptions::read_write());
+                let data = data.await.expect("open");
+                let new = 4 * SECTOR..5 * SECTOR;
+                moonpool_buggify::record!("s", 0, [("d/hint", new.clone()), ("d/data", new)]);
+                for file in [&data, &hint] {
+                    let write = file.write_at(4 * SECTOR, &[4; SECTOR_BYTES]);
+                    write.await.expect("write");
+                    file.sync_all().await.expect("sync");
+                }
+                if withdraws {
+                    let end = 4 * SECTOR..u64::MAX;
+                    let places = [("d/hint", end.clone()), ("d/data", end)];
+                    moonpool_buggify::record::withdraw(|| places);
+                }
+                for file in [&data, &hint].into_iter().take(cuts) {
+                    file.set_len(4 * SECTOR).await.expect("cut");
+                    file.sync_all().await.expect("sync");
+                }
+            };
+            owned(&mut sim, job);
+            let copies = sim.record_copies(ip());
+            let old = copies.iter().any(|copy| copy.locations[0].1 == (0..SECTOR));
+            assert_eq!(old, withdraws, "{cuts} cuts: {copies:?}");
+            corrupt(&sim, "d/data", 0);
+            let expected = if withdraws {
+                damaged(&[("s", 0)])
+            } else {
+                damaged(&[])
+            };
+            assert_eq!(view(&sim).damaged, expected, "{cuts} cuts");
+        }
     }
 
     #[test]

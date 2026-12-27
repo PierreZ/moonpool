@@ -197,6 +197,11 @@ pub trait Sink {
         let _ = (zeros, beside);
     }
 
+    /// A [`withdraw`] call ran: the caller wrote no record in `locations`.
+    fn withdraw(&self, locations: &[Location]) {
+        let _ = locations;
+    }
+
     /// A [`give_up`] call ran: no file in `directory` holds a copy of a
     /// shard on the caller's machine any more.
     fn give_up(&self, directory: &str) {
@@ -325,6 +330,26 @@ pub fn grow<P: AsRef<Path>>(locations: impl FnOnce() -> [(P, Range<u64>); 2]) {
         if let Some(sink) = slot.borrow().as_ref() {
             let [zeros, beside] = locations();
             sink.grow(&zeros.into(), &beside.into());
+        }
+    });
+}
+
+/// The code gives up the records that it began to write in `locations`: it
+/// answers that they are not written, and it takes the bytes away next. Say it
+/// before the first of these cuts, with bytes that hold no other record.
+///
+/// A disk that is full stops a batch in the middle, and some records of the
+/// batch are then whole on the disk. Without this call the simulator takes
+/// such a record for the copy, and its older copy, which the code still
+/// reads, for one that the code replaced. From this call on the declarations
+/// there are those of a write that never finished, as after a crash: the
+/// older copy is the copy.
+///
+/// Inert outside a simulation, where the locations are not evaluated.
+pub fn withdraw<L: Into<Location>, const N: usize>(locations: impl FnOnce() -> [L; N]) {
+    SINK.with(|slot| {
+        if let Some(sink) = slot.borrow().as_ref() {
+            sink.withdraw(&self::locations(locations()));
         }
     });
 }

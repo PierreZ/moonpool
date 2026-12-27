@@ -1961,6 +1961,15 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// it was written, and no later open finds any of it. A cut needs no
     /// space, so an error here is never an [`is_full`] one.
     async fn cut_back(&mut self, active: u64) -> std::io::Result<()> {
+        if self.declares_units() {
+            let (data, hint) = self.paths(active);
+            moonpool_buggify::record::withdraw(|| {
+                [
+                    (&data, self.data_end..u64::MAX),
+                    (&hint, self.hint_end..u64::MAX),
+                ]
+            });
+        }
         let pair = &self.pairs[&active];
         pair::trim(pair, self.data_end, self.hint_end).await?;
         self.data_grown = self.data_end;
