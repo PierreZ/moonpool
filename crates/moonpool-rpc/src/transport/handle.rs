@@ -191,6 +191,12 @@ impl<P: RpcProviders> RpcHandle<P> {
     /// a wait counts only the time with no transfer under way, and never
     /// sends a large message again while the first still moves.
     ///
+    /// A session that `peer` opened counts by the listen address that its
+    /// `Hello` gives, also where [`InboundSharing`](crate::InboundSharing)
+    /// does not adopt it. That address is not verified, so base no more than
+    /// patience on the answer. A peer that does not share gives no address:
+    /// then only the sessions that this runtime opened count.
+    ///
     /// Bytes that the operating system took and still holds in the buffer of
     /// the socket count as passed.
     #[must_use]

@@ -1124,6 +1124,41 @@ async fn claim(address: &str, listen: &str) -> tokio::net::TcpStream {
     stream
 }
 
+/// A large frame that comes in on a session which this runtime only serves
+/// counts as a transfer with the peer that sends it: two runtimes that do
+/// not share one session have one for each direction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transfer_on_a_served_session_is_seen() {
+    use tokio::io::AsyncWriteExt;
+    let (server, server_driver) = listen(fast()).await;
+    let address = server.address().expect("listening").to_string();
+    // The socket comes from another host than the claim says: not adopted.
+    let peer = "10.9.9.9:4500".parse().expect("literal");
+    let mut session = claim(&address, "10.9.9.9:4500").await;
+    assert!(
+        eventually(|| server
+            .stats()
+            .is_some_and(|stats| stats.unverified_listen_addresses == 1))
+        .await
+    );
+    assert_eq!(server.moving(peer), None, "no frame is on its way");
+    let slow_link = tokio::spawn(async move {
+        let length = (512u32 * 1024).to_le_bytes();
+        session.write_all(&length).await.expect("write");
+        // Far less than the frame, at a pace that is never silent.
+        while session.write_all(&[0; 64]).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(
+        eventually(|| server.moving(peer).is_some()).await,
+        "a part of a frame came in: {:?}",
+        server.stats()
+    );
+    slow_link.abort();
+    server_driver.abort();
+}
+
 /// A frame that crosses the close of the peer (a ping, say) turns that close
 /// into a reset. On an idle session it is no failure either: one connect
 /// failure long after it does not mark the address failed.

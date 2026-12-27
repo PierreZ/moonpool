@@ -1006,6 +1006,7 @@ mod tests {
                 version: 1,
                 incarnation: Incarnation::from_raw(1),
                 max_frame_bytes: 1 << 20,
+                listen: Some(peer),
             },
             Duration::ZERO,
         );

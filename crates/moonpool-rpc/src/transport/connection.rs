@@ -291,6 +291,8 @@ pub(crate) struct PeerHello {
     pub(crate) version: u16,
     /// The largest frame payload the peer accepts.
     pub(crate) max_frame_bytes: u32,
+    /// Where the peer says that it listens. Not verified.
+    pub(crate) listen: Option<SocketAddr>,
 }
 
 /// One session's shared half: what callers and responders queue into and
@@ -730,6 +732,15 @@ impl Connection {
     /// Whether a frame is partly written.
     fn set_writing(&self, inside: bool) {
         self.lock().sent.inside = inside;
+    }
+
+    /// Whether this session is with the runtime at `address`: the peer it is
+    /// (or was) selected for, or an accepted session whose peer says that it
+    /// listens there.
+    pub(crate) fn is_with(&self, address: SocketAddr) -> bool {
+        let queue = self.lock();
+        let listen = queue.peer_hello.and_then(|hello| hello.listen);
+        queue.peer_address == Some(address) || listen == Some(address)
     }
 
     /// The bytes that this session carried in both directions, and whether a
