@@ -404,11 +404,11 @@ where
     let batch = shared.config.limits.max_frames_per_batch;
     let mut arrivals = Arrivals::default();
     let read = read_loop(
+        connection,
         reader,
         shared.config.max_frame_bytes,
         shared.config.read_chunk_bytes,
         batch,
-        || connection.is_guarded(),
         |bytes| arrivals.note(shared, connection, bytes),
         |payload| {
             // Before the handshake only a Hello is valid, whose layout every
@@ -426,6 +426,7 @@ where
         writer,
         batch,
         |call_id, frame| shared.admit_transmit(connection, call_id, frame),
+        |bytes| connection.note_sent(shared.now(), bytes),
         // A session closed from this side closes its stream (a TLS
         // close_notify), for at most the handshake budget.
         || async {
@@ -494,7 +495,7 @@ struct Arrivals {
 impl Arrivals {
     fn note<P: RpcProviders>(&mut self, shared: &Shared<P>, connection: &Connection, bytes: usize) {
         let now = shared.now();
-        connection.note_received(now);
+        connection.note_received(now, bytes);
         self.bytes = self.bytes.saturating_add(bytes);
         if now.saturating_sub(self.since) < shared.config.peer.ping_interval {
             return;

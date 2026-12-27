@@ -428,6 +428,28 @@ impl<P: RpcProviders> Shared<P> {
         connection.close_if_idle(now, idle, selected)
     }
 
+    /// The bytes that the open sessions with `peer` carried, if a frame is on
+    /// its way on one of them ([`RpcHandle::moving`](super::RpcHandle::moving)).
+    /// The session that a simultaneous connect left unselected counts too:
+    /// the peer may send on it.
+    pub(super) fn moving(&self, peer: SocketAddr) -> Option<u64> {
+        let now = self.now();
+        let silence = self.config.peer.ping_interval;
+        let state = self.lock();
+        let candidate = state.peers.get(&peer)?.usable_candidate();
+        let sessions = state
+            .connections
+            .values()
+            .filter(|connection| connection.peer_address() == Some(peer))
+            .chain(&candidate);
+        let (bytes, moving) = sessions
+            .map(|session| session.carried(now, silence))
+            .fold((0_u64, false), |(sum, any), (bytes, moving)| {
+                (sum.saturating_add(bytes), any || moving)
+            });
+        moving.then_some(bytes)
+    }
+
     /// Queue a ping on `connection`.
     pub(super) fn ping(&self, connection: &Connection) {
         let nonce = {

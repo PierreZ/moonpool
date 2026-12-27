@@ -258,6 +258,7 @@ impl Workload for Client {
         }
         .map_err(|error| failed("client runtime", error))?;
         let client = reference.bind(&rpc);
+        let server = reference.endpoint().address();
 
         // A counter, summed over both runtimes.
         let both = |counter: fn(&RpcStats) -> u64| {
@@ -281,7 +282,20 @@ impl Workload for Client {
                 };
                 let sent = ctx.time().now();
                 let injected_before = injected();
-                let outcome = client.try_get_reply(&blob).await;
+                // What the handle says of the transfer while it runs: a count
+                // that grows, or nothing.
+                let mut counts = Vec::new();
+                let watch = async {
+                    loop {
+                        let _ = ctx.time().sleep(TICK).await;
+                        counts.extend(rpc.moving(server));
+                    }
+                };
+                let outcome = moonpool_sim::select! {
+                    biased;
+                    outcome = client.try_get_reply(&blob) => outcome,
+                    () = watch => unreachable!("the watch has no end"),
+                };
                 let took = ctx.time().now().saturating_sub(sent);
                 // The server publishes its counters once more.
                 let _ = ctx.time().sleep(TICK * 2).await;
@@ -293,8 +307,27 @@ impl Workload for Client {
                     "a slow transfer completes",
                     { "upload" => upload, "size" => size, "took" => format!("{took:?}"),
                       "rate" => link.bytes_per_second,
-                      "error" => format!("{:?}", outcome.err()) }
+                      "error" => format!("{:?}", outcome.as_ref().err()) }
                 );
+                if outcome.is_ok() {
+                    assert_always!(
+                        counts.is_sorted(),
+                        "the bytes of a transfer under way only grow"
+                    );
+                    // The pace alone gives a transfer ten ticks or more.
+                    assert_always!(
+                        size < link.bytes_per_second || !counts.is_empty(),
+                        "a transfer of a second is seen on its way"
+                    );
+                    // A ping or a pong can still wait for the room of the
+                    // next tick, so the link is free in a moment, not at once.
+                    let mut free = false;
+                    for _ in 0..10 {
+                        free |= rpc.moving(server).is_none();
+                        let _ = ctx.time().sleep(TICK).await;
+                    }
+                    assert_always!(free, "nothing is on its way once the reply is in");
+                }
                 let pause = Duration::from_millis(random.random_range(0..3000));
                 let _ = ctx.time().sleep(pause).await;
             }
@@ -324,6 +357,10 @@ impl Workload for Client {
                 matches!(&outcome, Err(error) if *error.reason() == ErrorReason::Disconnected)
                     || injected() > injected_before,
                 "a dead link ends the session"
+            );
+            assert_always!(
+                rpc.moving(server).is_none(),
+                "a dead link carries no transfer"
             );
             // A wait in progress that saw bytes, a jittered interval and a
             // whole ping timeout.
