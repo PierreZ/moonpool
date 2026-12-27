@@ -742,6 +742,10 @@ pub(crate) struct StorageState {
     pub(crate) next_file_id: u64,
     pub(crate) next_handle_id: u64,
     pub(crate) next_operation_id: u64,
+    /// How many times the engine asked what a fault costs. Each answer reads
+    /// the disk, so a test counts them.
+    #[cfg(test)]
+    pub(super) prices: std::sync::atomic::AtomicU64,
     pub(crate) config: StorageConfiguration,
     pub(crate) per_process_configs: BTreeMap<IpAddr, StorageConfiguration>,
     pub(crate) disk_episodes: BTreeMap<IpAddr, DiskDegradationState>,
@@ -886,6 +890,8 @@ impl StorageState {
             next_file_id: 0,
             next_handle_id: 0,
             next_operation_id: 0,
+            #[cfg(test)]
+            prices: std::sync::atomic::AtomicU64::new(0),
             config,
             per_process_configs: BTreeMap::new(),
             disk_episodes: BTreeMap::new(),
