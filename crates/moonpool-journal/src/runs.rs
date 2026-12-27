@@ -96,8 +96,9 @@ pub(crate) struct Run {
     /// The file offset of `bytes[0]`.
     start: u64,
     bytes: ReadBytes,
-    /// The entries that only a second read found intact, by file offset.
-    again: Vec<(u64, ReadBytes)>,
+    /// A second read of the entries that the first one found damaged, and the
+    /// file offset of its first byte.
+    again: Option<(u64, ReadBytes)>,
 }
 
 impl Run {
@@ -105,11 +106,15 @@ impl Run {
     /// run, decodes, names `want`'s identity and header CRC, and its key and
     /// payload match their CRCs. `None`: the entry is damaged.
     pub(crate) fn checked(&self, want: &Want, tag: u32) -> Option<Checked<'_>> {
-        if let Some((_, bytes)) = self.again.iter().find(|(at, _)| *at == want.offset) {
-            return check(bytes, want, tag);
-        }
-        let at = usize_of(want.offset.checked_sub(self.start)?);
-        check(self.bytes.get(at..)?, want, tag)
+        let first = Some((self.start, &self.bytes));
+        let again = self.again.as_ref().map(|(start, bytes)| (*start, bytes));
+        [first, again]
+            .into_iter()
+            .flatten()
+            .find_map(|(start, bytes)| {
+                let at = usize_of(want.offset.checked_sub(start)?);
+                check(bytes.get(at..)?, want, tag)
+            })
     }
 
     /// Whether the padding after the payload of `want`, up to `stop` (the
@@ -140,9 +145,9 @@ fn check<'a>(bytes: &'a [u8], want: &Want, tag: u32) -> Option<Checked<'a>> {
 /// Read the run that covers `wants` (in offset order, not empty) from a data
 /// file of `data_len` bytes, to the end of its last block. What lies past
 /// `data_len` is not read: an entry that ends there is damaged, as a read of it
-/// alone would find. An entry that does not check out is read once more on its
-/// own before it counts as damaged: one read can come back wrong over a disk
-/// that is whole.
+/// alone would find. The entries that do not check out are read once more, with
+/// one call for all of them, before they count as damaged: one read can come back
+/// wrong over a disk that is whole.
 pub(crate) async fn read_run<F: LocalStorageFile>(
     data: &BlockFile<F>,
     data_len: u64,
@@ -160,16 +165,15 @@ pub(crate) async fn read_run<F: LocalStorageFile>(
     let mut run = Run {
         start,
         bytes: read_bytes(data, start, len).await?,
-        again: Vec::new(),
+        again: None,
     };
-    for want in wants {
-        if want.end() > end || run.checked(want, tag).is_some() {
-            continue;
-        }
-        let bytes = read_bytes(data, want.offset, usize_of(want.end() - want.offset)).await?;
-        if check(&bytes, want, tag).is_some() {
-            run.again.push((want.offset, bytes));
-        }
+    let mut damaged = wants
+        .iter()
+        .filter(|want| want.end() <= end && run.checked(want, tag).is_none());
+    if let Some(first) = damaged.next() {
+        let end = damaged.map(Want::end).fold(first.end(), u64::max);
+        let bytes = read_bytes(data, first.offset, usize_of(end - first.offset)).await?;
+        run.again = Some((first.offset, bytes));
     }
     Ok(run)
 }

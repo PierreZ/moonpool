@@ -277,7 +277,14 @@ input of a merge, a scrub), it reads them **in runs**: entries that sit at
 most one block apart are read with one call, up to 1 MiB, and each one is
 then checked in memory, with the same checks as a read of it alone. A
 block the medium fails to read is zero-filled, so only the entries that
-touch it are damaged. Bitcask folds a file the same way, in chunks
+touch it are damaged. A read can also come back wrong once over a disk that
+is whole, so what does not check is read once more, with one call. The hint
+records and the long keys beside them go the same way: the journal reads them
+again before it takes one for damaged and goes to its entry. A `replay` reads the hint records of up to eight
+stretches at once, when its keys follow each other there. So the count of the
+disk calls does not follow the count of the keys, which matters on a disk of a
+hundred operations each second, because the owner of the journal waits for
+each of them. Bitcask folds a file the same way, in chunks
 (`fold_file_loop/8`), but reads every entry of the file; here the keydir
 or the hint records say which entries to read.
 
@@ -438,7 +445,7 @@ Bitcask has no scrub; each structure here has a twin, and the scrub uses it:
 - each **metainfo copy** that is not the value the open holds is rewritten
   from it, one copy at a time, so even two damaged copies come back;
 - each **file header copy** that is not the header the pair holds is
-  rewritten;
+  rewritten, when the walk comes to the pair;
 - the walk then goes batch by batch, oldest pair first, as an open does,
   and reads every hint record and every entry, live or dead. A damaged live
   entry is marked `State::Corrupt` and reported in `Scrub::damaged`, unless
@@ -478,8 +485,9 @@ so damage there does not stay for good. The filler is not zeros, because a
 write that the device lost reads as zeros. A pass over a journal that is
 whole writes nothing.
 
-Each call goes on where the last one stopped, checks at least one batch, and
-sets `Scrub::pass_done` at the end of a pass. Each file is synced and its
+Each call goes on where the last one stopped, checks at least one batch (or the
+file headers of the last pair, when no batch is left), and sets `Scrub::pass_done` at the end of a pass. No call reads more because the
+journal has many files. Each file is synced and its
 cached pages dropped before it is read, so the scrub sees the device. A hint
 record and its entry both damaged is `ScrubError::DoubleFault`: the next open
 would refuse too, and the caller rebuilds from its peers. A failed rewrite

@@ -97,7 +97,7 @@ pub struct Scrub<K = u64> {
     /// again: see [`stale`](Self::stale).
     pub padding_repaired: u32,
     /// This call ended a pass over every batch of every pair. The next call
-    /// starts a new pass, with the metainfo and the file headers.
+    /// starts a new pass, with the metainfo.
     pub pass_done: bool,
 }
 
@@ -157,12 +157,15 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// [`OpenError::DoubleFault`](crate::OpenError::DoubleFault). A scrub
     /// finds the first fault before the second. Call it on a schedule, with
     /// a budget that fits beside the commits; each call goes on where the
-    /// last one stopped and checks at least one batch.
+    /// last one stopped and checks at least one batch, or the file headers
+    /// of the last pair when no batch is left.
     ///
-    /// A pass starts with the metainfo and the file headers: each copy that
-    /// is not the value this open holds is rewritten from it, durably, one
-    /// at a time, and so is a damaged reserve. Then each call walks batches, oldest pair first, as an
-    /// open does, and reads every hint record and every entry:
+    /// A pass starts with the metainfo, and with the file headers of a pair when
+    /// it comes to the pair: each copy that is not the value this open holds is
+    /// rewritten from it, durably, one at a time, and so is a damaged reserve.
+    /// So no call reads more in a journal of many pairs. Each call walks batches,
+    /// oldest pair first, as an open does, and reads every hint record and every
+    /// entry:
     ///
     /// - a damaged live entry is marked corrupt and reported
     ///   ([`Scrub::damaged`]);
@@ -206,6 +209,22 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 // A merge deleted the pair: go on with the oldest one left.
                 cursor = self.pair_start(self.first_pair());
             }
+            let full = out.batches > 0 && out.bytes_read >= budget;
+            if synced != Some(cursor.pair) {
+                if full {
+                    // Also before a pair with no batch: its file headers wait
+                    // for the next call, and the pass is not done.
+                    self.scrub_at = Some(cursor);
+                    return Ok(out);
+                }
+                let pair = &self.pairs[&cursor.pair];
+                read_from_device(&pair.data).await?;
+                read_from_device(&pair.hint).await?;
+                synced = Some(cursor.pair);
+                if cursor.hint_off == BLOCK_U64 {
+                    self.scrub_headers(cursor.pair, &mut out).await?;
+                }
+            }
             if cursor.batch > self.pair_last_batch(cursor.pair) {
                 if let Some((&next, _)) = self.pairs.range(cursor.pair + 1..).next() {
                     cursor = self.pair_start(next);
@@ -215,23 +234,17 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 self.scrub_at = None;
                 return Ok(out);
             }
-            if out.batches > 0 && out.bytes_read >= budget {
+            if full {
                 self.scrub_at = Some(cursor);
                 return Ok(out);
-            }
-            if synced != Some(cursor.pair) {
-                let pair = &self.pairs[&cursor.pair];
-                read_from_device(&pair.data).await?;
-                read_from_device(&pair.hint).await?;
-                synced = Some(cursor.pair);
             }
             cursor = self.scrub_batch(cursor, &mut out).await?;
             out.batches += 1;
         }
     }
 
-    /// Rewrite each metainfo copy and file header copy that is not the
-    /// value this open holds, and the reserve when it is damaged.
+    /// Rewrite each metainfo copy that is not the value this open holds, and the
+    /// reserve when it is damaged.
     async fn scrub_copies(&mut self, out: &mut Scrub<K>) -> Result<(), ScrubError> {
         // A copy rewrite may be in flight from here on (the scrubs of the
         // meta file and of the reserve read and write in one call).
@@ -239,16 +252,17 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         out.meta_repaired = self.meta_file.scrub(&self.meta).await?;
         out.reserve_repaired = reserve::scrub(&self.provider, &self.dir).await?;
         self.poisoned = false;
-        let numbers: Vec<u64> = self.pairs.keys().copied().collect();
-        for number in numbers {
-            for file in [&self.pairs[&number].data, &self.pairs[&number].hint] {
-                read_from_device(file).await?;
-            }
-            match self.write_headers(number, |intact| !intact).await {
-                Err(error) if is_full(&error) => out.headers_unrepaired += 1,
-                written => out.headers_repaired += written?,
-            }
+        Ok(())
+    }
+
+    /// Rewrite each file header copy of pair `number` that is not the header the
+    /// pair holds. The files were read through to the device before.
+    async fn scrub_headers(&mut self, number: u64, out: &mut Scrub<K>) -> Result<(), ScrubError> {
+        match self.write_headers(number, |intact| !intact).await {
+            Err(error) if is_full(&error) => out.headers_unrepaired += 1,
+            written => out.headers_repaired += written?,
         }
+        out.bytes_read += 2 * BLOCK_U64;
         Ok(())
     }
 
