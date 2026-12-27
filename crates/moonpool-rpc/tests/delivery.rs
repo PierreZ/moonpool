@@ -1129,6 +1129,7 @@ async fn claim(address: &str, listen: &str) -> tokio::net::TcpStream {
 /// not share one session have one for each direction.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transfer_on_a_served_session_is_seen() {
+    use moonpool_rpc::protocol::{encode_frame, guard_frame};
     use tokio::io::AsyncWriteExt;
     let (server, server_driver) = listen(fast()).await;
     let address = server.address().expect("listening").to_string();
@@ -1143,10 +1144,10 @@ async fn a_transfer_on_a_served_session_is_seen() {
     );
     assert_eq!(server.moving(peer), None, "no frame is on its way");
     let slow_link = tokio::spawn(async move {
-        let length = (512u32 * 1024).to_le_bytes();
-        session.write_all(&length).await.expect("write");
+        let frame = encode_frame(&vec![7; 512 << 10], u32::MAX).expect("frame");
         // Far less than the frame, at a pace that is never silent.
-        while session.write_all(&[0; 64]).await.is_ok() {
+        for part in guard_frame(&frame).chunks(64) {
+            session.write_all(part).await.expect("write");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     });
@@ -1155,6 +1156,8 @@ async fn a_transfer_on_a_served_session_is_seen() {
         "a part of a frame came in: {:?}",
         server.stats()
     );
+    let stats = server.stats().expect("running");
+    assert_eq!(stats.protocol_violations, 0, "{stats:?}");
     slow_link.abort();
     server_driver.abort();
 }
