@@ -167,7 +167,8 @@ and under the simulator in its own `#[test]`.
   sequences differ.
 - `SimulationReport` with failing seeds, assertion and coverage violations,
   exploration results and application metrics. `report.reached(msg)` and
-  `report.stats(msg)` find one assertion site by its full message.
+  `report.stats(msg)` find one assertion site by its full message, and
+  `report.reach` counts the seeds that reached each site.
 
 ### Chaos and faults
 

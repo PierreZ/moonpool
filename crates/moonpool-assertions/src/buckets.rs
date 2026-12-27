@@ -252,6 +252,8 @@ pub fn assertion_sometimes_each(msg: &str, keys: &[(&str, i64)], quality: &[(&st
         return;
     };
 
+    crate::reach::reached(site_hash, msg);
+
     // Safety: bucket points to valid memory. Atomic operations are used for
     // cross-process safety when concurrent worker processes share the region.
     unsafe {
