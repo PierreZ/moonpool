@@ -925,6 +925,9 @@ impl StorageState {
 
     /// What `fault` costs on `ip`'s disk now, and what the disk shows now.
     fn price(&self, ip: IpAddr, fault: &Hypothesis) -> (RecordView, Arc<(Hypothesis, RecordView)>) {
+        #[cfg(test)]
+        self.prices
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let before = self.kept.get(
             self,
             ip,
@@ -1206,7 +1209,7 @@ impl StorageState {
         unit: &dyn Fn(u64) -> Range<u64>,
     ) -> BTreeSet<u64> {
         let sectors: Vec<u64> = sectors.into_iter().collect();
-        if self.machine_shards(owner).is_empty() {
+        if sectors.is_empty() || self.machine_shards(owner).is_empty() {
             return sectors.into_iter().collect();
         }
         let size = crate::storage::SECTOR_SIZE as u64;
@@ -6230,6 +6233,51 @@ mod tests {
             }
             assert_eq!(hits.len(), 4, "each way to hit two sectors: {hits:?}");
         }
+    }
+
+    /// B lost its copy, so the rule refuses each fault on the disk of A. A fault
+    /// that hits few sectors of a large write or a large read asks for few prices:
+    /// one read of the disk for each sector would take minutes.
+    #[test]
+    fn a_large_transfer_asks_the_price_of_the_sectors_that_a_fault_hits() {
+        const LEN: usize = 1 << 20;
+        let (mut sim, _book) = world();
+        for machine in [A, B, C] {
+            write_unsynced(&mut sim, machine, "data");
+            sync(&mut sim, machine, "data");
+        }
+        sim.corrupt_process_file_bytes(ip(B), "data", 0..512)
+            .expect("corrupt");
+        sim.set_storage_config(StorageConfiguration {
+            write_corruption_probability: 0.005,
+            read_corruption_probability: 0.005,
+            ..StorageConfiguration::fast_local()
+        });
+        let asked = |sim: &SimWorld| {
+            let inner = sim.inner.read();
+            let prices = &inner.storage.state.prices;
+            prices.swap(0, std::sync::atomic::Ordering::Relaxed)
+        };
+        let provider = sim.storage_provider(ip(A));
+        asked(&sim);
+        owned(&mut sim, A, async move {
+            let file = provider
+                .open("data", OpenOptions::read_write())
+                .await
+                .expect("open");
+            file.write_at(0, &vec![7; LEN]).await.expect("write");
+            let mut back = vec![0; LEN];
+            let read = file.read_at(0, &mut back).await.expect("read");
+            assert_eq!(read, LEN);
+            assert!(back.iter().all(|byte| *byte == 7), "the rule refuses all");
+        });
+        let sectors = (LEN / SECTOR_SIZE) as u64;
+        let prices = asked(&sim);
+        assert!(prices > 0, "no fault hit a sector");
+        assert!(
+            prices < sectors / 4,
+            "{prices} prices for {sectors} sectors"
+        );
     }
 
     /// The code of A writes `len` bytes in two sectors of `e/f`, the first one

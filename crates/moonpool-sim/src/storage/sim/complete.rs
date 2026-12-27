@@ -86,25 +86,16 @@ impl StorageEngine {
         let mut read_faulted = false;
         if config.read_corruption_probability > 0.0 {
             let weigh = self.state.weigher(owner_ip, &path);
-            let mut allowed = None;
-            for sector in sectors.clone() {
-                let roll = sim_random::<f64>();
-                let weight = weigh(sector);
-                if roll < weighted(config.read_corruption_probability, weight)
-                    && allowed
-                        .get_or_insert_with(|| {
-                            self.state
-                                .allowed_sectors(owner_ip, &path, sectors.clone(), &one)
-                        })
-                        .contains(&sector)
-                {
-                    let size = SECTOR_SIZE as u64;
-                    let bytes = sector * size..(sector + 1) * size;
-                    let struck = self.state.strike(owner_ip, &path, &[bytes], Keys::Now);
-                    self.plant_latent(pending.file_id, sector);
-                    self.state.note_strike(pending.file_id, struck);
-                    read_faulted = true;
-                }
+            let hit = hit_sectors(sectors.clone(), |sector| {
+                weighted(config.read_corruption_probability, weigh(sector))
+            });
+            for sector in self.state.allowed_sectors(owner_ip, &path, hit, &one) {
+                let size = SECTOR_SIZE as u64;
+                let bytes = sector * size..(sector + 1) * size;
+                let struck = self.state.strike(owner_ip, &path, &[bytes], Keys::Now);
+                self.plant_latent(pending.file_id, sector);
+                self.state.note_strike(pending.file_id, struck);
+                read_faulted = true;
             }
         }
         if read_faulted {
@@ -629,25 +620,16 @@ impl StorageEngine {
             return BTreeSet::new();
         }
         let owner = self.state.files.get(&file_id).map(|file| file.owner_ip);
-        let mut corrupted = BTreeSet::new();
         let weigh = owner.map(|owner| self.state.weigher(owner, path));
-        let mut allowed = None;
-        for sector in sectors.clone() {
-            let roll = sim_random::<f64>();
+        let hit = hit_sectors(sectors, |sector| {
             let weight = weigh.as_ref().map_or(0.0, |weigh| weigh(sector));
-            if roll < weighted(config.write_corruption_probability, weight)
-                && owner.is_some_and(|owner| {
-                    allowed
-                        .get_or_insert_with(|| {
-                            self.state
-                                .allowed_sectors(owner, path, sectors.clone(), &one)
-                        })
-                        .contains(&sector)
-                })
-            {
-                self.plant_latent(file_id, sector);
-                corrupted.insert(sector);
-            }
+            weighted(config.write_corruption_probability, weight)
+        });
+        let corrupted = owner.map_or_else(BTreeSet::new, |owner| {
+            self.state.allowed_sectors(owner, path, hit, &one)
+        });
+        for &sector in &corrupted {
+            self.plant_latent(file_id, sector);
         }
         if !corrupted.is_empty() {
             assert_reachable!("disk fault: write planted latent corruption");
@@ -1217,4 +1199,13 @@ fn mark_reverted(
             }
         }
     }
+}
+
+/// The sectors of `sectors` that a random fault hits, each with the probability that
+/// `rate` gives it. Every sector takes one draw. The rule is asked about these
+/// sectors alone: a large write has thousands of them, and each price reads the disk.
+fn hit_sectors(sectors: Range<u64>, rate: impl Fn(u64) -> f64) -> Vec<u64> {
+    sectors
+        .filter(|sector| sim_random::<f64>() < rate(*sector))
+        .collect()
 }
