@@ -23,7 +23,9 @@ use crate::format::{
     Slot, align_up, crc, u64_of, usize_of,
 };
 use crate::io::read_bytes;
-use crate::recover::{EntryRead, Files, Found, Hints, Place, read_entry, resolve_slot, slot_in};
+use crate::recover::{
+    EntryRead, Files, Found, Hints, Place, hint_at, read_entry, resolve_slot, slot_in,
+};
 use crate::runs::{RUN_BYTES, Want};
 
 /// Each entry starts on a multiple of this many bytes of its data file.
@@ -204,8 +206,9 @@ pub(crate) struct Expanded {
 /// The writes of `piece` whose hint record or entry is intact.
 ///
 /// Bytes can read wrong once and then right, so the hint file is read again
-/// before a write is taken for lost. [`resolve_slot`] does the same for an
-/// entry. After a lost write, the places of the next ones do not follow from
+/// before a hint record is taken for damaged: its write then comes from its entry,
+/// with disk calls for each entry, and one wrong block names many of them.
+/// [`resolve_slot`] reads an entry again too. After a lost write, the places of the next ones do not follow from
 /// it, so [`salvage`] takes the rest of the stretch.
 pub(crate) async fn expand<F: LocalStorageFile>(
     files: Files<'_, F>,
@@ -215,7 +218,7 @@ pub(crate) async fn expand<F: LocalStorageFile>(
     let ranges = hint_ranges(piece.stretches());
     let bytes: u64 = ranges.iter().map(|range| range.end - range.start).sum();
     let mut first = read_bytes_of(files, &ranges).await?;
-    let injected = wrong_once(&mut first);
+    wrong_once(&mut first);
     let mut reads = vec![windows_of(first, tag)];
     let mut out = Expanded {
         writes: Vec::new(),
@@ -224,8 +227,24 @@ pub(crate) async fn expand<F: LocalStorageFile>(
     for (start, end) in piece.stretches() {
         let mut place = start;
         while place.hint_at < end.hint_at {
+            let names = |windows: &&Vec<Hints>| {
+                let slot = slot_in(windows, place.hint_at);
+                hint_at(
+                    slot,
+                    place.batch,
+                    place.index,
+                    place.count,
+                    Some(place.offset),
+                )
+                .is_some()
+            };
+            if reads.len() == 1 && !names(&&reads[0]) {
+                reads.push(windows_of(read_bytes_of(files, &ranges).await?, tag));
+                out.hint_bytes += bytes;
+            }
             let mut found = None;
-            for windows in &reads {
+            let (intact, others): (Vec<_>, Vec<_>) = reads.iter().partition(names);
+            for windows in intact.into_iter().chain(others) {
                 found = resolve_slot(files, windows, place, None, tag).await?;
                 if found.is_some() {
                     break;
@@ -233,9 +252,7 @@ pub(crate) async fn expand<F: LocalStorageFile>(
             }
             if let Some(Found { write, header }) = found {
                 if header.is_some() {
-                    if !injected {
-                        reachable!("journal: an expand rebuilt a hint record from its entry");
-                    }
+                    reachable!("journal: an expand rebuilt a hint record from its entry");
                 } else if reads.len() == 2
                     && !matches!(slot_in(&reads[0], write.hint_at), Slot::Valid(_))
                 {
@@ -292,11 +309,10 @@ fn windows_of(read: Vec<HintBytes>, tag: u32) -> Vec<Hints> {
 /// In a simulation, now and then: one block of the first read comes back
 /// wrong or not at all, as from a bus that fails once. The disk is right, and
 /// so is the second read, so no answer of the journal may change.
-/// Whether it did.
-fn wrong_once(read: &mut [HintBytes]) -> bool {
+fn wrong_once(read: &mut [HintBytes]) {
     let blocks: usize = read.iter().map(|(_, bytes, _)| bytes.len() / BLOCK).sum();
     let Some(at) = moonpool_buggify::buggify_pick!(0.05, blocks * 2) else {
-        return false;
+        return;
     };
     let (mut block, fails) = (at / 2, at % 2 == 0);
     for (_, bytes, unreadable) in read {
@@ -309,11 +325,10 @@ fn wrong_once(read: &mut [HintBytes]) -> bool {
             } else {
                 bytes[range].iter_mut().for_each(|byte| *byte ^= 0x5A);
             }
-            return true;
+            return;
         }
         block -= held;
     }
-    false
 }
 
 /// The place after `place`, which holds the write `ident`: in the same

@@ -1,6 +1,8 @@
 //! What a replay reads when keys that follow each other lie far apart in the
-//! files, as when many writers interleave: each stretch once. And what a
-//! commit reads that takes whole extents away: no stretch at all.
+//! files, as when many writers interleave: each stretch once. What it reads when
+//! each key was written alone: some stretches with each read. And what a
+//! commit reads that takes whole extents away: no stretch at all. And what
+//! one step of a scrub reads: no more in a journal of many files.
 
 #[path = "support/device.rs"]
 #[expect(dead_code, reason = "this test makes no wrong write")]
@@ -17,6 +19,23 @@ use moonpool_journal::{Batch, ID_SIZE, Journal, JournalConfig, JournalId};
 const WRITERS: u64 = 32;
 const EACH: u64 = 256;
 
+/// A disk that counts its reads.
+fn counted() -> (Reads, FaultyProvider) {
+    let reads = Reads {
+        count: Rc::default(),
+        target: u64::MAX,
+        wrong: Wrong::Zeros,
+    };
+    let provider = FaultyProvider {
+        inner: TokioStorageProvider::new(),
+        faults: Faults {
+            reads: Some(reads.clone()),
+            writes: None,
+        },
+    };
+    (reads, provider)
+}
+
 #[test]
 fn a_replay_of_interleaved_writers_reads_each_stretch_once() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -26,18 +45,7 @@ fn a_replay_of_interleaved_writers_reads_each_stretch_once() {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("journal-replay-reads-{}", std::process::id()));
         std::fs::create_dir_all(&root).expect("dir");
-        let reads = Reads {
-            count: Rc::default(),
-            target: u64::MAX,
-            wrong: Wrong::Zeros,
-        };
-        let provider = FaultyProvider {
-            inner: TokioStorageProvider::new(),
-            faults: Faults {
-                reads: Some(reads.clone()),
-                writes: None,
-            },
-        };
+        let (reads, provider) = counted();
         let config = JournalConfig {
             stretch: 4096,
             ..JournalConfig::default()
@@ -84,21 +92,105 @@ fn a_replay_of_interleaved_writers_reads_each_stretch_once() {
     });
 }
 
+/// The number of the first read of a replay of keys that were written one by
+/// one, and how many reads it makes. The read number `target` comes back wrong.
+async fn reads_of_one_by_one(root: &Path, target: u64) -> [u64; 2] {
+    let (mut reads, mut provider) = counted();
+    reads.target = target;
+    provider.faults.reads = Some(reads.clone());
+    let dir = root.join(format!("wrong-{target}"));
+    let dir = dir.to_str().expect("UTF-8");
+    let config = JournalConfig::default();
+    let mut journal = Journal::<_, u64>::create(provider, dir, JournalId(9), config, b"")
+        .await
+        .expect("create");
+    // Each batch takes one block of each file: a stretch holds eight.
+    for key in 0..ONE_BY_ONE {
+        let mut batch = Batch::new();
+        batch.put(key, 0, [0; ID_SIZE], key.to_le_bytes().to_vec());
+        journal.commit(batch).await.expect("commit");
+    }
+    let before = reads.count.get();
+    let all = journal.replay(.., u64::MAX).await.expect("replay");
+    let values = all.entries.into_iter().map(|(key, entry)| {
+        let entry = entry.expect("intact");
+        (key, entry.payload)
+    });
+    assert!(values.eq((0..ONE_BY_ONE).map(|key| (key, key.to_le_bytes().to_vec()))));
+    [before, reads.count.get() - before]
+}
+
+/// The keys of [`reads_of_one_by_one`].
+const ONE_BY_ONE: u64 = 256;
+
+/// A disk that does one hundred operations each second gives a page of old
+/// records in time only when their count does not follow the count of keys: not
+/// on a disk that reads well, and not when one read comes back wrong.
+#[test]
+fn a_replay_of_keys_written_one_by_one_reads_many_stretches_at_once() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("journal-one-by-one-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("dir");
+        let [before, clean] = reads_of_one_by_one(&root, u64::MAX).await;
+        // 32 stretches, eight with each read, and the entries in one run.
+        assert!(clean <= 5, "{clean} reads of {ONE_BY_ONE} keys");
+        for target in before..before + clean {
+            let [_, made] = reads_of_one_by_one(&root, target).await;
+            let at = target - before;
+            assert_eq!(made, clean + 1, "read {at} of {clean} came back wrong");
+        }
+        std::fs::remove_dir_all(&root).expect("remove");
+    });
+}
+
+/// The owner of the journal does nothing else while one step of a scrub runs, so
+/// the reads of a step do not follow the count of the files.
+#[test]
+fn a_step_of_a_scrub_reads_no_more_in_a_journal_of_many_files() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("journal-scrub-reads-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("dir");
+        let (reads, provider) = counted();
+        let dir = root.join("journal");
+        let dir = dir.to_str().expect("UTF-8");
+        let config = JournalConfig::small();
+        let mut journal = Journal::<_, u64>::create(provider, dir, JournalId(11), config, b"")
+            .await
+            .expect("create");
+        for key in 0..256 {
+            let mut batch = Batch::new();
+            batch.put(key, 0, [0; ID_SIZE], vec![1; 3_000]);
+            journal.commit(batch).await.expect("commit");
+        }
+        let files = journal.pairs().len();
+        assert!(files >= 16, "{files} pairs");
+        let (mut steps, mut most, mut done) = (0, 0, false);
+        while !done {
+            let before = reads.count.get();
+            let step = journal.scrub(0).await.expect("scrub");
+            done = step.pass_done;
+            most = most.max(reads.count.get() - before);
+            steps += 1;
+        }
+        assert!(steps >= 256, "{steps} steps: each one checks one batch");
+        // The metainfo, the reserve, the headers of one pair and one batch.
+        assert!(most <= 8, "{most} reads in a step, {files} pairs");
+        std::fs::remove_dir_all(&root).expect("remove");
+    });
+}
+
 /// The reads of one commit that raises the floor, and of one that clears,
 /// each over whole extents. With `exact`, one place for each key.
 async fn reads_of_whole_extents(root: &Path, exact: bool) -> [u64; 2] {
-    let reads = Reads {
-        count: Rc::default(),
-        target: u64::MAX,
-        wrong: Wrong::Zeros,
-    };
-    let provider = FaultyProvider {
-        inner: TokioStorageProvider::new(),
-        faults: Faults {
-            reads: Some(reads.clone()),
-            writes: None,
-        },
-    };
+    let (reads, provider) = counted();
     let config = JournalConfig {
         stretch: 4096,
         exact_index: exact,
