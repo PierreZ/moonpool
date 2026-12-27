@@ -29,7 +29,7 @@ use super::records::{Holes, Hypothesis, RecordView, Rekey, directory_of, gaps_in
 use super::state::{FileId, FileState, HandleId, LostEntry, Name, StorageState, Unsaid, Wait};
 use crate::engine::{Aim, Fault, Quorum, Refusal, Span};
 use crate::runner::shard::CopyMarks;
-use crate::storage::faults::normalize_path;
+use crate::storage::faults::{normalize_path, normalized};
 use crate::storage::image::FileImage;
 use crate::storage::keys::{Key, KeyMap, split_key};
 
@@ -43,12 +43,8 @@ impl StorageState {
         if machine.is_empty() {
             return marks;
         }
-        let keyed: BTreeSet<Arc<str>> = self.with_index(ip, |files, index| {
-            let files = files.iter().map(|file| file.path);
-            files
-                .filter(|path| !self.is_given_up(ip, path))
-                .flat_map(|path| index.shards_in(&self.records, path))
-                .collect()
+        let keyed: BTreeSet<Arc<str>> = self.with_index(ip, |_, index| {
+            index.shards_in(&self.records, |path| !self.is_given_up(ip, path))
         });
         if self.kept.is_checked() {
             let read: BTreeSet<Arc<str>> = self
@@ -146,7 +142,8 @@ impl StorageState {
     fn is_given_up(&self, ip: IpAddr, path: &str) -> bool {
         self.given_up
             .get(&ip)
-            .is_some_and(|directories| directories.contains(directory_of(&normalize_path(path))))
+            .filter(|directories| !directories.is_empty())
+            .is_some_and(|directories| directories.contains(directory_of(&normalized(path))))
     }
 
     /// The directories of `ip` that hold records or claims only in what a
@@ -218,9 +215,14 @@ impl StorageState {
                 runs.iter().any(|(_, key)| names_shard(*key))
             })
         };
+        // The names below a directory stand together.
+        let below = match directory {
+            "" => String::new(),
+            directory => format!("{directory}/"),
+        };
         self.path_to_file
-            .range((ip, String::new())..)
-            .take_while(|(name, _)| name.0 == ip)
+            .range((ip, below.clone())..)
+            .take_while(|(name, _)| name.0 == ip && name.1.starts_with(&below))
             .filter(|(name, _)| directory_of(&name.1) == directory)
             .any(|(name, seen)| {
                 let Some(on_disk) = self.durable_paths.get(name) else {
@@ -559,11 +561,8 @@ impl StorageState {
     /// Whether a file of `ip` that has bytes to lose has a name that is not
     /// durable.
     fn has_fresh_name(&self, ip: IpAddr) -> bool {
-        self.path_to_file
-            .range((ip, String::new())..)
-            .take_while(|((owner, _), _)| *owner == ip)
-            .filter(|(_, file_id)| !self.sockets.contains_key(file_id))
-            .any(|(name, file_id)| self.durable_paths.get(name) != Some(file_id))
+        self.fresh_names(ip)
+            .any(|(_, file_id)| !self.sockets.contains_key(file_id))
     }
 
     /// The disk after `crash` with the keys of the last sync, and with those of
@@ -586,14 +585,16 @@ impl StorageState {
     fn disk_after_crash(&self, ip: IpAddr, mut now: Hypothesis, names_kept: bool) -> Hypothesis {
         let size = crate::storage::SECTOR_SIZE as u64;
         let fresh_sectors = self.fresh_sectors(ip);
-        for ((owner, path), file_id) in self.path_to_file.iter() {
-            if *owner != ip {
-                continue;
-            }
+        let fresh_names: BTreeSet<&String> = if names_kept {
+            BTreeSet::new()
+        } else {
+            self.fresh_names(ip).map(|(path, _)| path).collect()
+        };
+        for (path, file_id) in self.names_from(ip) {
             let Some(file) = self.files.get(file_id) else {
                 continue;
             };
-            if !names_kept && self.durable_paths.get(&(ip, path.clone())) != Some(file_id) {
+            if fresh_names.contains(path) {
                 now.damage.push((path.clone(), 0..u64::MAX));
                 now.lost.push(path.clone());
                 continue;
@@ -886,11 +887,16 @@ impl StorageState {
     /// Whether a file of `ip` in `directory`, made as number `next` or
     /// later, holds a record durable and whole.
     pub(super) fn is_fenced(&self, ip: IpAddr, directory: &str, next: FileId) -> bool {
+        // Most cuts and units are newer than every file of the machine.
+        let mut later = self.files.range(next..);
+        if !later.any(|(_, file)| file.owner_ip == ip) {
+            return false;
+        }
         self.records.any_whole(
             self.images_of(ip)
                 .filter(|(path, file_id, _)| {
                     *file_id >= next
-                        && directory_of(&normalize_path(path)) == directory
+                        && directory_of(&normalized(path)) == directory
                         && self.durable_paths.get(&(ip, (*path).to_string())) == Some(file_id)
                 })
                 .map(|(_, _, image)| image.durable_keys()),
@@ -1105,10 +1111,16 @@ impl StorageState {
             // A record that the disk had lost before costs nothing new.
             let held = held.filter(|id| !before.loses(&(Arc::clone(&name), *id)));
             let ids: BTreeSet<u64> = lost.ids.iter().copied().chain(held).collect();
-            for id in ids {
-                if !self.fault_ok(&Fault::Record(ip, shard.clone(), id), count) {
-                    return false;
-                }
+            let allowed = if count {
+                let mut faults = ids
+                    .into_iter()
+                    .map(|id| Fault::Record(ip, shard.clone(), id));
+                faults.all(|fault| self.fault_ok(&fault, true))
+            } else {
+                (self.shards.as_ref()).is_none_or(|book| book.check_records(ip, &shard, &ids))
+            };
+            if !allowed {
+                return false;
             }
         }
         // Damage on a copy that is damaged whole costs it nothing new, so

@@ -372,9 +372,11 @@ fn scale(time: Duration, part: Duration, whole: Duration) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
     use std::time::Duration;
 
     use super::Service;
+    use crate::{OpenOptions, SimWorld, StorageFile, StorageProvider};
 
     fn ms(count: u64) -> Duration {
         Duration::from_millis(count)
@@ -388,6 +390,39 @@ mod tests {
             throttled: ms(1000),
             throttle_end: ms(throttle_end),
         }
+    }
+
+    /// A deleted file uses its bytes until its last handle closes, and a
+    /// machine pays for no file of another one.
+    #[test]
+    fn the_bytes_of_a_disk_are_those_of_its_reachable_files() {
+        let machines = [1, 2].map(|last| IpAddr::from([10, 0, 1, last]));
+        let mut sim = SimWorld::new_with_seed(3);
+        let held = |sim: &SimWorld| {
+            let world = sim.inner.read();
+            machines.map(|ip| world.storage.state.file_bytes(ip))
+        };
+        let mut open = Vec::new();
+        for (ip, len) in machines.into_iter().zip([4096, 12288]) {
+            let provider = sim.storage_provider(ip);
+            let file = sim
+                .block_on(3, async move {
+                    let file = provider.open("f", OpenOptions::create_write()).await?;
+                    file.write_at(0, &vec![7; len]).await?;
+                    file.sync_all().await?;
+                    std::io::Result::Ok(file)
+                })
+                .expect("write");
+            open.push(file);
+        }
+        let both = held(&sim);
+        assert!(0 < both[0] && both[0] < both[1], "{both:?}");
+        let provider = sim.storage_provider(machines[0]);
+        sim.block_on(3, async move { provider.delete("f").await })
+            .expect("delete");
+        assert_eq!(held(&sim), both, "the handle holds the deleted file");
+        open.remove(0);
+        assert_eq!(held(&sim), [0, both[1]]);
     }
 
     #[test]
@@ -596,6 +631,17 @@ impl DiskActivity {
 /// A name in a process's namespace: the owning process and the path.
 pub(crate) type Name = (IpAddr, String);
 
+/// The part of `names` that belongs to `ip`, in the order of the paths.
+fn names_of_machine(
+    names: &BTreeMap<Name, FileId>,
+    ip: IpAddr,
+) -> impl Iterator<Item = (&String, &FileId)> {
+    names
+        .range((ip, String::new())..)
+        .take_while(move |((owner, _), _)| *owner == ip)
+        .map(|((_, path), file_id)| (path, file_id))
+}
+
 /// A directory entry that a crash lost.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LostEntry {
@@ -788,6 +834,9 @@ pub(crate) struct StorageState {
     /// The files that the code reads together, with the owner of the disk
     /// (see `units.rs`).
     pub(crate) linked: Versioned<BTreeSet<(IpAddr, Vec<std::sync::Arc<str>>)>>,
+    /// The names and the links as they were when the links of each machine
+    /// were last read ([`unlink_gone`](Self::unlink_gone)).
+    pub(super) links_read: BTreeMap<IpAddr, [super::kept::Version; 3]>,
     /// Names whose directory entry a crash lost: a machine that holds a
     /// copy shows it damaged until a file is there again, or until the code
     /// deleted the whole store ([`forget_deleted_store`](Self::forget_deleted_store)).
@@ -858,6 +907,7 @@ impl StorageState {
             units: Vec::new(),
             kept: super::kept::KeptReads::default(),
             linked: BTreeSet::new().into(),
+            links_read: BTreeMap::new(),
             lost_entries: BTreeMap::new().into(),
             immune: BTreeSet::new(),
             fault_records: Vec::new(),
@@ -885,20 +935,35 @@ impl StorageState {
         self.path_to_file.contains_key(name) && !self.is_socket(name)
     }
 
+    /// The names of `ip` as they are now, in order, each with its file.
+    pub(super) fn names_from(&self, ip: IpAddr) -> impl Iterator<Item = (&String, &FileId)> {
+        names_of_machine(&self.path_to_file, ip)
+    }
+
+    /// The names of `ip` that a crash can take away, or give back to another
+    /// file: the disk does not hold them as they are now.
+    pub(super) fn fresh_names(&self, ip: IpAddr) -> impl Iterator<Item = (&String, &FileId)> {
+        // Both maps have the same order, so one walk reads the two.
+        let mut durable = names_of_machine(&self.durable_paths, ip).peekable();
+        self.names_from(ip).filter(move |(path, file_id)| {
+            while durable.next_if(|(on_disk, _)| on_disk < path).is_some() {}
+            durable.next_if(|(on_disk, _)| on_disk == path) != Some((*path, *file_id))
+        })
+    }
+
     /// The disk space the files `ip` owns use in all: the allocated bytes
     /// of every file with a visible name or an open handle, an unlinked file
     /// still open included. An unlinked, closed file uses none, even while
     /// its durable name can still bring it back at a crash: a real
     /// filesystem frees its blocks without a sync of the directory.
     pub(crate) fn file_bytes(&self, ip: IpAddr) -> u64 {
-        let named: BTreeSet<FileId> = self.path_to_file.values().copied().collect();
-        let open: BTreeSet<FileId> = self.open_files().collect();
-        self.files
+        let named = (self.names_from(ip)).map(|(_, file_id)| *file_id);
+        let reached: BTreeSet<FileId> = named.chain(self.open_files()).collect();
+        reached
             .iter()
-            .filter(|(file_id, file)| {
-                file.owner_ip == ip && (named.contains(file_id) || open.contains(file_id))
-            })
-            .map(|(_, file)| file.image.allocated_bytes())
+            .filter_map(|file_id| self.files.get(file_id))
+            .filter(|file| file.owner_ip == ip)
+            .map(|file| file.image.allocated_bytes())
             .fold(0, u64::saturating_add)
     }
 

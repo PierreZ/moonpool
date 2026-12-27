@@ -16,9 +16,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::{Declaration, Hits, Hypothesis, Joins, Place, RecordBook, SeenDeclarations};
+use super::{
+    Carried, Declaration, Hits, Hypothesis, Joins, Place, RecordBook, SeenDeclarations,
+    directory_of,
+};
 use crate::storage::image::FileImage;
-use crate::storage::keys::{KeyMap, split_key};
+use crate::storage::keys::{Key, KeyMap, split_key};
 use crate::storage::sim::kept::Version;
 
 /// One file of a disk, as a view reads it.
@@ -66,6 +69,9 @@ pub(super) struct Side {
     by_id: BTreeMap<u64, BTreeSet<u64>>,
     /// For each file, the shards of its quiet records, with their count.
     shards: BTreeMap<Arc<str>, BTreeMap<Arc<str>, usize>>,
+    /// The sums of `shards` over the files of each directory. A disk has many
+    /// files and few directories.
+    in_directories: BTreeMap<Arc<str>, BTreeMap<Arc<str>, usize>>,
     /// The files that quiet records join, two by two, with their count.
     pairs: BTreeMap<(Arc<str>, Arc<str>), usize>,
 }
@@ -98,6 +104,24 @@ fn count<K: Ord + Clone>(counts: &mut BTreeMap<K, usize>, name: &K, more: bool) 
         0 => counts.remove(name),
         now => counts.insert(name.clone(), now),
     };
+}
+
+/// Count one more `shard` at `place`, or one less.
+fn count_shard(
+    shards: &mut BTreeMap<Arc<str>, BTreeMap<Arc<str>, usize>>,
+    place: &str,
+    shard: &Arc<str>,
+    more: bool,
+) {
+    if !shards.contains_key(place) {
+        shards.insert(place.into(), BTreeMap::new());
+    }
+    if let Some(counts) = shards.get_mut(place) {
+        count(counts, shard, more);
+        if counts.is_empty() {
+            shards.remove(place);
+        }
+    }
 }
 
 /// The files of `places`, each once.
@@ -196,11 +220,14 @@ impl Side {
             return;
         };
         for path in files_of(&shown.places) {
-            let shards = self.shards.entry(Arc::clone(path)).or_default();
-            count(shards, &declaration.shard, more);
-            if shards.is_empty() {
-                self.shards.remove(path);
-            }
+            count_shard(&mut self.shards, path, &declaration.shard, more);
+            let directory = directory_of(path);
+            count_shard(
+                &mut self.in_directories,
+                directory,
+                &declaration.shard,
+                more,
+            );
         }
         if let Joins::Two(first, other) = declaration.joins() {
             count(
@@ -223,14 +250,20 @@ impl Side {
     ) -> Looked<'a> {
         let mut numbers = self.loud.clone();
         numbers.extend(fault.torn.iter().filter(|n| self.records.contains_key(n)));
-        let mut hits: BTreeMap<&str, Hits> = BTreeMap::new();
+        let struck = Hits::by_file(&fault.damage);
+        // The keys on the bytes that the fault damages, in each file.
+        let mut hit: BTreeMap<&str, BTreeSet<Key>> = BTreeMap::new();
         // The places in the file of the write that the fault rides on.
         let mut rewritten: Option<(&str, Looked<'a>)> = None;
         for file in files {
-            let struck = Hits::on(file.path, &fault.damage);
             let held = fault.keys_of(file.image);
-            for hit in &struck.0 {
-                numbers.extend(held.touching(hit.clone()).map(|(_, key)| split_key(key).0));
+            let struck = struck.get(file.path);
+            if let Some(struck) = struck {
+                let ranges = struck.0.iter();
+                let keys = ranges.flat_map(|bytes| held.touching(bytes.clone()));
+                let keys: BTreeSet<Key> = keys.map(|(_, key)| key).collect();
+                numbers.extend(keys.iter().map(|key| split_key(*key).0));
+                hit.insert(file.path, keys);
             }
             if let Some(rekey) = fault.rekey.as_ref().filter(|by| by.path == file.path) {
                 let mut changed: BTreeSet<u64> = held
@@ -243,8 +276,8 @@ impl Side {
                 let mut places: Looked<'a> = changed.iter().map(|n| (*n, Vec::new())).collect();
                 for (bytes, key) in fault.runs_of(file.path, file.image) {
                     if let Some(places) = places.get_mut(&split_key(key).0) {
-                        let damaged =
-                            file.image.damage_overlaps(bytes.clone()) || struck.overlaps(&bytes);
+                        let damaged = file.image.damage_overlaps(bytes.clone())
+                            || struck.is_some_and(|struck| struck.overlaps(&bytes));
                         places.extend(
                             book.place_of(&bytes, key, damaged)
                                 .map(|place| (file.path, place)),
@@ -259,12 +292,7 @@ impl Side {
                 numbers.extend(changed);
                 rewritten = Some((file.path, places));
             }
-            if !struck.0.is_empty() {
-                hits.insert(file.path, struck);
-            }
         }
-        let images: BTreeMap<&str, &FileImage> =
-            files.iter().map(|file| (file.path, file.image)).collect();
         let under_fault = |number: u64| {
             let changed = rewritten
                 .as_ref()
@@ -276,11 +304,11 @@ impl Side {
                 .filter(|(path, _)| changed.is_none_or(|(rewritten, _)| rewritten != &**path))
                 .map(|(path, place)| {
                     let mut place = *place;
-                    if let Some(hits) = hits.get(&**path)
-                        && let Some(image) = images.get(&**path)
-                    {
-                        place.damaged |= place.is_hit(fault.keys_of(image), hits);
-                    }
+                    // The key can stand on bytes outside the location too: a
+                    // record that is written again shorter keeps its key on
+                    // the old bytes.
+                    let hit = hit.get(&**path);
+                    place.damaged |= hit.is_some_and(|keys| keys.contains(&place.key()));
                     (&**path, place)
                 })
                 .collect();
@@ -318,8 +346,8 @@ impl Side {
         })
     }
 
-    /// For each file, the shards of the quiet records there that are not in
-    /// `looked`.
+    /// For each directory, the shards of the quiet records in its files that
+    /// are not in `looked`.
     pub(super) fn quiet_shards(
         &self,
         book: &RecordBook,
@@ -328,20 +356,22 @@ impl Side {
         let mut seen: BTreeMap<(&str, &str), usize> = BTreeMap::new();
         for (shown, declaration) in self.quiet_among(book, looked) {
             for path in files_of(&shown.places) {
-                *seen.entry((path, &declaration.shard)).or_default() += 1;
+                *seen
+                    .entry((directory_of(path), &declaration.shard))
+                    .or_default() += 1;
             }
         }
-        let is_left = |path: &str, shard: &str, count: usize| {
-            count > seen.get(&(path, shard)).copied().unwrap_or(0)
+        let is_left = |directory: &str, shard: &str, count: usize| {
+            count > seen.get(&(directory, shard)).copied().unwrap_or(0)
         };
-        self.shards
+        self.in_directories
             .iter()
-            .map(|(path, shards)| {
+            .map(|(directory, shards)| {
                 let shards = shards
                     .iter()
-                    .filter(|(shard, count)| is_left(path, shard, **count))
+                    .filter(|(shard, count)| is_left(directory, shard, **count))
                     .map(|(shard, _)| Arc::clone(shard));
-                (&**path, shards.collect())
+                (&**directory, shards.collect())
             })
             .collect()
     }
@@ -376,10 +406,12 @@ pub(super) fn look_at_all<'a>(
     fault: &Hypothesis,
 ) -> Looked<'a> {
     let mut looked = Looked::new();
+    let struck = Hits::by_file(&fault.damage);
     for file in files {
-        let struck = Hits::on(file.path, &fault.damage);
+        let struck = struck.get(file.path);
         for (bytes, key) in fault.runs_of(file.path, file.image) {
-            let damaged = file.image.damage_overlaps(bytes.clone()) || struck.overlaps(&bytes);
+            let damaged = file.image.damage_overlaps(bytes.clone())
+                || struck.is_some_and(|struck| struck.overlaps(&bytes));
             if let Some(place) = book.place_of(&bytes, key, damaged) {
                 let places = looked.entry(place.number).or_default();
                 places.push((file.path, place));
@@ -413,21 +445,8 @@ impl DiskIndex {
         };
         self.followed = end;
         let mut touched = [BTreeSet::new(), BTreeSet::new()];
-        let paths: BTreeSet<&str> = files.iter().map(|file| file.path).collect();
-        let gone: Vec<Arc<str>> = (self.files.keys())
-            .filter(|path| !paths.contains(&***path))
-            .cloned()
-            .collect();
-        for path in gone {
-            self.read(book, &path, None, &mut touched);
-        }
-        for file in files {
-            let known = self.files.get_key_value(file.path);
-            if known.is_some_and(|(_, known)| known.version == file.version) {
-                continue;
-            }
-            let path = known.map_or_else(|| file.path.into(), |(path, _)| Arc::clone(path));
-            self.read(book, &path, Some(file), &mut touched);
+        for (path, file) in self.changed_files(files) {
+            self.read(book, &path, file, &mut touched);
         }
         for (side, mut numbers) in [&mut self.now, &mut self.synced].into_iter().zip(touched) {
             numbers.extend(&changed);
@@ -435,6 +454,28 @@ impl DiskIndex {
                 side.settle(book, number);
             }
         }
+    }
+
+    /// The files to read again, and those that are gone. Both lists are in the
+    /// order of the paths, so one walk over the two finds them.
+    fn changed_files<'f, 'a>(
+        &self,
+        files: &'f [DiskFile<'a>],
+    ) -> Vec<(Arc<str>, Option<&'f DiskFile<'a>>)> {
+        let mut changed = Vec::new();
+        let mut known = self.files.iter().peekable();
+        for file in files {
+            while let Some((gone, _)) = known.next_if(|(path, _)| &***path < file.path) {
+                changed.push((Arc::clone(gone), None));
+            }
+            match known.next_if(|(path, _)| &***path == file.path) {
+                Some((_, known)) if known.version == file.version => {}
+                Some((path, _)) => changed.push((Arc::clone(path), Some(file))),
+                None => changed.push((file.path.into(), Some(file))),
+            }
+        }
+        changed.extend(known.map(|(gone, _)| (Arc::clone(gone), None)));
+        changed
     }
 
     /// Read `file`, now at `path`, or forget the one that was there.
@@ -492,19 +533,49 @@ impl DiskIndex {
         }
     }
 
-    /// The shards of the records with a key in the file at `path`.
-    pub(crate) fn shards_in(&self, book: &RecordBook, path: &str) -> BTreeSet<Arc<str>> {
-        let quiet = self
-            .now
-            .shards
-            .get(path)
-            .into_iter()
-            .flat_map(BTreeMap::keys);
-        let loud = self.now.loud.iter().filter_map(|number| {
-            let shown = self.now.records.get(number)?;
-            let holds = shown.places.iter().any(|(at, _)| **at == *path);
-            holds.then(|| Some(&book.declarations.get(number)?.shard))?
-        });
-        quiet.chain(loud).cloned().collect()
+    /// How many bytes of each location of the declarations carry its key now.
+    /// With `only`, of the records with one of its identifiers.
+    pub(super) fn carried(&self, only: Option<&BTreeSet<u64>>) -> Carried {
+        let numbers: Vec<u64> = match only {
+            Some(ids) => (ids.iter().filter_map(|id| self.now.by_id.get(id)))
+                .flatten()
+                .copied()
+                .collect(),
+            None => self.now.records.keys().copied().collect(),
+        };
+        let mut carried = Carried::new();
+        for number in numbers {
+            let shown = self.now.records.get(&number);
+            for (_, place) in shown.into_iter().flat_map(|shown| &shown.places) {
+                let locations = carried.entry(number).or_default();
+                *locations.entry(place.index).or_default() += place.carried;
+            }
+        }
+        carried
+    }
+
+    /// The shards of the records with a key in a file that `counts`.
+    pub(crate) fn shards_in(
+        &self,
+        book: &RecordBook,
+        counts: impl Fn(&str) -> bool,
+    ) -> BTreeSet<Arc<str>> {
+        let mut shards = BTreeSet::new();
+        for (path, quiet) in &self.now.shards {
+            // Nearly every file adds nothing new.
+            if quiet.keys().any(|shard| !shards.contains(shard)) && counts(path) {
+                shards.extend(quiet.keys().cloned());
+            }
+        }
+        for number in &self.now.loud {
+            if let (Some(shown), Some(declaration)) =
+                (self.now.records.get(number), book.declarations.get(number))
+                && !shards.contains(&declaration.shard)
+                && shown.places.iter().any(|(path, _)| counts(path))
+            {
+                shards.insert(Arc::clone(&declaration.shard));
+            }
+        }
+        shards
     }
 }

@@ -32,7 +32,7 @@ use super::half_written::{sectors_of, split_by_sector};
 use super::kept::Version;
 use super::state::{FileId, Unsaid};
 use crate::engine::Span;
-use crate::storage::faults::normalize_path;
+use crate::storage::faults::{normalize_path, normalized};
 use crate::storage::image::FileImage;
 use crate::storage::keys::{Key, KeyMap, LOCATION_BITS, key_of, split_key};
 
@@ -681,6 +681,10 @@ type KeyRuns = Vec<(Range<u64>, Key)>;
 #[derive(Debug, Default)]
 pub(crate) struct SeenDeclarations(Vec<Place>);
 
+/// For each declaration, how many bytes of each of its locations carry its
+/// key.
+type Carried = BTreeMap<u64, BTreeMap<u16, u64>>;
+
 /// What one disk shows of one location.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Place {
@@ -706,13 +710,9 @@ impl Place {
         }
     }
 
-    /// Whether `hits` strike bytes that carry its key in `keys`. The key can
-    /// stand on bytes outside the location too: a record that is written
-    /// again shorter keeps its key on the old bytes.
-    fn is_hit(&self, keys: &KeyMap, hits: &Hits) -> bool {
-        let key = key_of(self.number, usize::from(self.index));
-        let mut hits = hits.0.iter();
-        hits.any(|hit| keys.touching(hit.clone()).any(|(_, by)| by == key))
+    /// The key of the location.
+    fn key(&self) -> Key {
+        key_of(self.number, usize::from(self.index))
     }
 }
 
@@ -767,12 +767,19 @@ impl SeenDeclarations {
 struct Hits(Vec<Range<u64>>);
 
 impl Hits {
-    fn on(path: &str, damage: &[(String, Range<u64>)]) -> Self {
-        let mut hits: Vec<Range<u64>> = damage
-            .iter()
-            .filter(|(at, _)| at == path)
-            .map(|(_, hit)| hit.clone())
-            .collect();
+    /// The ranges of `damage` in each file that it names.
+    fn by_file(damage: &[(String, Range<u64>)]) -> BTreeMap<&str, Self> {
+        let mut files: BTreeMap<&str, Vec<Range<u64>>> = BTreeMap::new();
+        for (path, hit) in damage {
+            files.entry(path).or_default().push(hit.clone());
+        }
+        let joined = files
+            .into_iter()
+            .map(|(path, hits)| (path, Self::new(hits)));
+        joined.collect()
+    }
+
+    fn new(mut hits: Vec<Range<u64>>) -> Self {
         hits.sort_by_key(|hit| (hit.start, hit.end));
         hits.dedup_by(|next, first| {
             let touch = next.start <= first.end;
@@ -1656,11 +1663,8 @@ impl RecordBook {
     }
 
     /// How many bytes of each location of each declaration carry its key.
-    fn carried<'a>(
-        &self,
-        maps: impl IntoIterator<Item = &'a KeyMap>,
-    ) -> BTreeMap<u64, BTreeMap<u16, u64>> {
-        let mut carried: BTreeMap<u64, BTreeMap<u16, u64>> = BTreeMap::new();
+    fn carried<'a>(&self, maps: impl IntoIterator<Item = &'a KeyMap>) -> Carried {
+        let mut carried = Carried::new();
         for map in maps {
             for (bytes, key) in map.runs() {
                 let (number, index) = split_key(key);
@@ -1782,10 +1786,9 @@ impl RecordBook {
         fault: &Hypothesis,
     ) -> [Directories; 2] {
         let mut dirs = [Directories::new(), Directories::new()];
-        for (path, shards) in side.quiet_shards(self, looked) {
+        for (directory, shards) in side.quiet_shards(self, looked) {
             if !shards.is_empty() {
-                let shards_there = dirs[0].entry(directory_of(path).to_string());
-                shards_there.or_default().extend(shards);
+                dirs[0].insert(directory.to_string(), shards);
             }
         }
         for (number, places) in looked {
@@ -1849,11 +1852,19 @@ impl RecordBook {
             damage.or_default().in_use |= !fault.given_up.contains(path);
         }
         let mut bare_files = BTreeSet::new();
+        let hurt = fault.hurt_files();
         for DiskFile { path, image, .. } in files {
-            if !fault.may_hurt(path, image) {
+            // With no damaged byte, `Hypothesis::bare_in` finds nothing.
+            if !hurt.contains(path) && !image.has_damage() && image.unreadable_sectors().is_empty()
+            {
                 continue;
             }
-            let mut kept = fault.runs_of(path, image);
+            // The full read, which checks the answer of the index, takes every
+            // key.
+            let mut kept = match index {
+                Some(_) => fault.runs_near(path, image, &fault.asked_in(path, image)),
+                None => fault.runs_of(path, image),
+            };
             kept.retain(|(_, key)| {
                 let number = split_key(*key).0;
                 self.declarations.contains_key(&number) && !abandoned.contains(&number)
@@ -2176,15 +2187,12 @@ impl RecordBook {
 }
 
 impl RecordBook {
-    /// The copy of each record that `images` hold: per shard, store and
-    /// identifier, the last declaration whose locations all carry its key.
-    pub(crate) fn copies<'a>(
-        &self,
-        images: impl IntoIterator<Item = &'a FileImage>,
-    ) -> Vec<crate::storage::RecordCopy> {
-        let carried = self.carried(images.into_iter().map(FileImage::keys));
+    /// The copy of each record among the declarations that `carried` says the
+    /// bytes of: per shard, store and identifier, the last declaration whose
+    /// locations all carry its key.
+    fn copies(&self, carried: &Carried) -> Vec<crate::storage::RecordCopy> {
         let mut last: BTreeMap<(&str, &str, u64), (u64, &Declaration, bool)> = BTreeMap::new();
-        for (number, locations) in &carried {
+        for (number, locations) in carried {
             let Some(declaration) = self
                 .declarations
                 .get(number)
@@ -2247,14 +2255,21 @@ impl RecordView {
 }
 
 impl super::state::StorageState {
-    /// The copy of each record on `ip`'s disk ([`RecordBook::copies`]).
-    pub(crate) fn record_copies(&self, ip: IpAddr) -> Vec<crate::storage::RecordCopy> {
-        let files = self
-            .path_to_file
-            .range((ip, String::new())..)
-            .take_while(|((owner, _), _)| *owner == ip)
-            .filter_map(|(_, file_id)| self.files.get(file_id).map(|file| &file.image));
-        self.records.copies(files)
+    /// The copy of each record on `ip`'s disk ([`RecordBook::copies`]). With
+    /// `only`, of the records with one of its identifiers.
+    pub(crate) fn record_copies(
+        &self,
+        ip: IpAddr,
+        only: Option<&BTreeSet<u64>>,
+    ) -> Vec<crate::storage::RecordCopy> {
+        let copies = self.with_index(ip, |_, index| self.records.copies(&index.carried(only)));
+        if self.kept.is_checked() {
+            let maps = self.images_of(ip).map(|(_, _, image)| image.keys());
+            let mut read = self.records.copies(&self.records.carried(maps));
+            read.retain(|copy| only.is_none_or(|ids| ids.contains(&copy.id)));
+            assert_eq!(copies, read, "the index of the disk of {ip} is old");
+        }
+        copies
     }
 
     /// Whether the code on `ip` may hold the record of `key` lost in memory
@@ -2279,7 +2294,7 @@ impl super::state::StorageState {
         }
         // The owners of a record with no shard (see `owners`).
         let mut owners = (self.claimed_files(ip).into_iter())
-            .filter(|(path, _)| *directory_of(&normalize_path(path)) == *declaration.store)
+            .filter(|(path, _)| *directory_of(&normalized(path)) == *declaration.store)
             .peekable();
         owners.peek().is_none() || owners.any(|(_, shard)| of(&shard))
     }
@@ -2368,7 +2383,7 @@ impl super::state::StorageState {
                 .filter(|(_, key)| refused.contains(&split_key(*key).0))
                 .map(|(bytes, _)| bytes.clone())
                 .collect();
-            if stores.contains(directory_of(&normalize_path(&file.path))) {
+            if stores.contains(directory_of(&normalized(&file.path))) {
                 kept.extend(gaps_in(&runs, 0..file.image.size()));
             }
             for bytes in kept {
@@ -2382,7 +2397,7 @@ impl super::state::StorageState {
     fn stores_of(&self, ip: IpAddr, shards: &BTreeSet<String>) -> BTreeSet<String> {
         let claimed = (self.claimed_files(ip).into_iter())
             .filter(|(_, shard)| shards.contains(&**shard))
-            .map(|(path, _)| directory_of(&normalize_path(path)).to_string());
+            .map(|(path, _)| directory_of(&normalized(path)).to_string());
         let keyed = (self.files.values())
             .filter(|file| file.owner_ip == ip)
             .flat_map(|file| file.image.keys().runs())
@@ -2413,15 +2428,15 @@ impl super::state::StorageState {
             .range((ip, String::new())..)
             .take_while(|((owner, _), _)| *owner == ip)
         {
-            let normalized = normalize_path(path);
-            if let Some(shards) = claims.and_then(|claims| claims.get(&normalized)) {
+            let path_there = normalized(path);
+            if let Some(shards) = claims.and_then(|claims| claims.get(&*path_there)) {
                 claimed.extend(
                     shards
                         .iter()
                         .map(|shard| (path.as_str(), Arc::clone(shard))),
                 );
             }
-            if let Some(prefixes) = families.and_then(|families| families.get(&normalized)) {
+            if let Some(prefixes) = families.and_then(|families| families.get(&*path_there)) {
                 claimed.extend(
                     machine
                         .iter()
@@ -2792,15 +2807,30 @@ impl Hypothesis {
     /// the order of the bytes. The write's keys stand in both readings:
     /// where the damage it brings is still there after a crash, its keys
     /// are too.
-    pub(super) fn runs_of(&self, path: &str, image: &FileImage) -> Vec<(Range<u64>, Key)> {
+    pub(super) fn runs_of(&self, path: &str, image: &FileImage) -> KeyRuns {
+        self.written_over(path, self.keys_of(image).runs().collect())
+    }
+
+    /// The runs of [`runs_of`](Self::runs_of) that `hits` touch, and maybe
+    /// some others.
+    fn runs_near(&self, path: &str, image: &FileImage, hits: &Hits) -> KeyRuns {
         let held = self.keys_of(image);
-        let Some(Rekey { bytes, keys, .. }) =
-            self.rekey.as_ref().filter(|rekey| rekey.path == path)
-        else {
-            return held.runs().collect();
+        let near = hits.0.iter().flat_map(|hit| held.touching(hit.clone()));
+        let mut near: KeyRuns = near.collect();
+        // One run can reach into two hits, and these stand in order.
+        near.dedup();
+        self.written_over(path, near)
+    }
+
+    /// `runs`, some keys on `path`, once the fault's write gave its bytes
+    /// its own.
+    fn written_over(&self, path: &str, runs: KeyRuns) -> KeyRuns {
+        let rekey = self.rekey.as_ref().filter(|rekey| rekey.path == path);
+        let Some(Rekey { bytes, keys, .. }) = rekey else {
+            return runs;
         };
-        let mut runs: Vec<(Range<u64>, Key)> = held
-            .runs()
+        let mut runs: KeyRuns = runs
+            .into_iter()
             .flat_map(|(run, key)| {
                 subtract(&run, bytes)
                     .into_iter()
@@ -2828,13 +2858,26 @@ impl Hypothesis {
         held.open_holes().collect()
     }
 
-    /// Whether some byte of `path` may be damaged, on the disk or by this
-    /// fault. When not, [`Self::bare_in`] finds nothing there.
-    fn may_hurt(&self, path: &str, image: &FileImage) -> bool {
-        self.damage.iter().any(|(at, _)| at == path)
-            || self.unreadable.iter().any(|(at, _)| at == path)
-            || image.has_damage()
-            || !image.unreadable_sectors().is_empty()
+    /// The files with a byte that this fault damages.
+    fn hurt_files(&self) -> BTreeSet<&str> {
+        let struck = self.damage.iter().chain(&self.unreadable);
+        struck.map(|(path, _)| path.as_str()).collect()
+    }
+
+    /// The bytes of `path` that [`bare_in`](Self::bare_in) asks about: those
+    /// that a mark or the fault damages.
+    fn asked_in(&self, path: &str, image: &FileImage) -> Hits {
+        let size = crate::storage::SECTOR_SIZE as u64;
+        let marked = image.damaged_sectors();
+        let sectors = marked.into_iter().chain(image.unreadable_sectors());
+        let struck = [&self.damage, &self.unreadable, &self.tears, &self.strikes];
+        let struck = struck.into_iter().flatten().filter(|(at, _)| at == path);
+        Hits::new(
+            sectors
+                .map(|sector| sector * size..(sector + 1) * size)
+                .chain(struck.map(|(_, hit)| hit.clone()))
+                .collect(),
+        )
     }
 
     /// Whether bytes of `path` with no key are damaged, and then whether a
@@ -3093,7 +3136,7 @@ impl StorageEngine {
 
     /// The copy of each record on `ip`'s disk.
     pub(crate) fn record_copies(&self, ip: IpAddr) -> Vec<crate::storage::RecordCopy> {
-        self.state.record_copies(ip)
+        self.state.record_copies(ip, None)
     }
 
     /// The damage `ip`'s disk shows, in records, as the fault engine counts
@@ -3113,9 +3156,10 @@ impl StorageEngine {
             .record_view(ip, &self.state.disk_now(ip))
             .report();
         if !damage.damaged.is_empty() {
+            let damaged = damage.damaged.iter().map(|(_, id)| *id).collect();
             damage.reads_wrong = self
                 .state
-                .record_copies(ip)
+                .record_copies(ip, Some(&damaged))
                 .into_iter()
                 .filter(|copy| {
                     copy.locations
@@ -3564,7 +3608,7 @@ mod tests {
                 .into_iter()
                 .chain([("d/other".to_string(), 0..40)])
                 .collect();
-        let hits = super::Hits::on("d/f", &damage);
+        let hits = &super::Hits::by_file(&damage)["d/f"];
         for start in 0..20 {
             for end in start + 1..21 {
                 let mut alone = damage.iter().filter(|(path, _)| path == "d/f");

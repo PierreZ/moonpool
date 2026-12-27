@@ -356,11 +356,52 @@ impl StorageState {
                     }))
         });
         self.units = units;
-        let gone: Vec<_> = self
-            .linked
+        self.unlink_gone(owner);
+    }
+
+    /// Forget the links of `owner` whose files are all gone. Only a change of
+    /// the names or of the links can end one, and each sync asks, so the
+    /// links are read again only after such a change.
+    fn unlink_gone(&mut self, owner: IpAddr) {
+        let version = |state: &Self| {
+            [
+                state.path_to_file.version(),
+                state.durable_paths.version(),
+                state.linked.version(),
+            ]
+        };
+        if self.links_read.get(&owner) == Some(&version(self)) {
+            if self.kept.is_checked() {
+                let gone = self.gone_links(owner);
+                assert!(
+                    gone.is_empty(),
+                    "the kept links of {owner} are old: {gone:?}"
+                );
+            }
+            return;
+        }
+        for link in &self.gone_links(owner) {
+            self.linked.remove(link);
+        }
+        self.links_read.insert(owner, version(self));
+    }
+
+    /// The links of `owner` whose files are all gone.
+    fn gone_links(&self, owner: IpAddr) -> Vec<(IpAddr, Vec<Arc<str>>)> {
+        // The first file of nearly every link has its name. The links and the
+        // names stand in the same order, so one walk over both finds it.
+        let mut names = self.names_from(owner).map(|(name, _)| &**name).peekable();
+        let mut is_first_there = |files: &[Arc<str>]| {
+            files.first().is_some_and(|first| {
+                while names.next_if(|name| *name < &**first).is_some() {}
+                names.peek().is_some_and(|name| *name == &**first)
+            })
+        };
+        self.linked
             .iter()
             .filter(|(ip, files)| {
                 *ip == owner
+                    && !is_first_there(files)
                     && !files.iter().any(|path| {
                         let name = (owner, path.to_string());
                         self.path_to_file.contains_key(&name)
@@ -368,10 +409,7 @@ impl StorageState {
                     })
             })
             .cloned()
-            .collect();
-        for link in &gone {
-            self.linked.remove(link);
-        }
+            .collect()
     }
 
     /// The disk of `ip` is empty: nothing is left of its units.
