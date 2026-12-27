@@ -175,6 +175,15 @@ never reports, becomes an ordinary disconnect. A served session that falls
 silent while replies are still owed is probed too, because a consumer that
 gave up during a partition once left its producer blocked on credit forever.
 
+A caller has the same question about its own waits: is the peer dead, or is
+its answer behind ten megabytes on a slow link? `RpcHandle::moving(peer)`
+answers it. While a frame is partly through a session with `peer`, in either
+direction, and its bytes still pass, it returns the bytes carried so far.
+Otherwise it returns `None`. A protocol that counts only the silent time in
+its timeouts, and sends no large message again while the first one moves,
+does not fill a slow link with copies. Bytes in the buffer of the operating
+system count as passed, so the sender may hear `None` a few megabytes early.
+
 Two listening runtimes that call each other share one connection.
 `InboundSharing::SameIp` (the default) adopts an accepted session only when
 its socket really comes from the IP its `Hello` claims. But what happens to

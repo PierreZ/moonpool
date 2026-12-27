@@ -240,6 +240,7 @@ impl<P: RpcProviders> Shared<P> {
                 incarnation,
                 version,
                 max_frame_bytes,
+                listen,
             },
             self.now(),
         );
@@ -426,6 +427,24 @@ impl<P: RpcProviders> Shared<P> {
         // Checked and closed under the state lock: no call can be queued on
         // it in between.
         connection.close_if_idle(now, idle, selected)
+    }
+
+    /// The bytes that the open sessions with `peer` carried, if a frame is on
+    /// its way on one of them ([`RpcHandle::moving`](super::RpcHandle::moving)).
+    /// A session that this runtime only serves counts too: the peer sends its
+    /// requests on it.
+    pub(super) fn moving(&self, peer: SocketAddr) -> Option<u64> {
+        let now = self.now();
+        let silence = self.config.peer.ping_interval;
+        let state = self.lock();
+        let sessions = state.connections.values();
+        let (bytes, moving) = sessions
+            .filter(|session| session.is_with(peer))
+            .map(|session| session.carried(now, silence))
+            .fold((0_u64, false), |(sum, any), (bytes, moving)| {
+                (sum.saturating_add(bytes), any || moving)
+            });
+        moving.then_some(bytes)
     }
 
     /// Queue a ping on `connection`.

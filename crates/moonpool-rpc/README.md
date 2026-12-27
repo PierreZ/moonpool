@@ -47,7 +47,7 @@ client from one trait.
 | Type | Role |
 |---|---|
 | `RpcDriver<P, U>` | The owned runtime: listener, connections, registry, pending calls. Poll `run()`; drop it to stop at once, or call `RpcHandle::shutdown(grace)` to drain first (`ShutdownReport`) |
-| `RpcHandle<P>` | Weak, cloneable handle: `register`, `register_with`, `register_group`, `register_well_known`, `failure_monitor`, `stats`, `probe` |
+| `RpcHandle<P>` | Weak, cloneable handle: `register`, `register_with`, `register_group`, `register_well_known`, `failure_monitor`, `moving` (is a transfer with this peer under way?), `stats`, `probe` |
 | `RpcMethod` | One method: `Request` and `Reply` types, an explicit `u32` `MethodId` and a `u16` `SchemaVersion` |
 | `Wire` / `CodecId` | The body codec seam. Every `prost::Message` is `Wire` with the default `prost` feature |
 | `ServiceRef<M>` | A runtime-free reference and a protobuf message: address, 128-bit incarnation, 64-bit token and generation, method, schema, codecs, access class |

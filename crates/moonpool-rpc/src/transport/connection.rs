@@ -210,6 +210,34 @@ struct QueueState {
     last_received: Duration,
     /// When a request or reply last went through (idleness).
     last_used: Duration,
+    /// The bytes the socket took from this side.
+    sent: Moves,
+    /// The bytes the socket brought.
+    came: Moves,
+}
+
+/// The bytes that one direction of a session carried so far.
+#[derive(Debug, Default, Clone, Copy)]
+struct Moves {
+    bytes: u64,
+    /// When the last of them passed.
+    last: Duration,
+    /// A frame is partly through: its first bytes passed (or wait for room
+    /// in the socket), and its last did not.
+    inside: bool,
+}
+
+impl Moves {
+    fn note(&mut self, now: Duration, bytes: usize) {
+        self.bytes = self.bytes.saturating_add(bytes as u64);
+        self.last = self.last.max(now);
+    }
+
+    /// Whether a frame is on its way at `now`: partly through, and a byte
+    /// of it passed within `silence`.
+    fn is_moving(&self, now: Duration, silence: Duration) -> bool {
+        self.inside && now.saturating_sub(self.last) < silence
+    }
 }
 
 impl QueueState {
@@ -263,6 +291,8 @@ pub(crate) struct PeerHello {
     pub(crate) version: u16,
     /// The largest frame payload the peer accepts.
     pub(crate) max_frame_bytes: u32,
+    /// Where the peer says that it listens. Not verified.
+    pub(crate) listen: Option<SocketAddr>,
 }
 
 /// One session's shared half: what callers and responders queue into and
@@ -333,6 +363,8 @@ impl Connection {
                 received: 0,
                 last_received: now,
                 last_used: now,
+                sent: Moves::default(),
+                came: Moves::default(),
             }),
             limits: QueueLimits {
                 // The handshake frame does not count against the reserve.
@@ -679,11 +711,48 @@ impl Connection {
         self.lock().draining
     }
 
-    /// Bytes arrived at `now`, whether or not they complete a frame.
-    pub(crate) fn note_received(&self, now: Duration) {
+    /// `bytes` arrived at `now`, whether or not they complete a frame.
+    pub(crate) fn note_received(&self, now: Duration, bytes: usize) {
         let mut queue = self.lock();
         queue.received += 1;
         queue.last_received = queue.last_received.max(now);
+        queue.came.note(now, bytes);
+    }
+
+    /// The socket took `bytes` of a frame at `now`.
+    pub(crate) fn note_sent(&self, now: Duration, bytes: usize) {
+        self.lock().sent.note(now, bytes);
+    }
+
+    /// Whether a frame is partly read.
+    fn set_reading(&self, inside: bool) {
+        self.lock().came.inside = inside;
+    }
+
+    /// Whether a frame is partly written.
+    fn set_writing(&self, inside: bool) {
+        self.lock().sent.inside = inside;
+    }
+
+    /// Whether this session is with the runtime at `address`: the peer it is
+    /// (or was) selected for, or an accepted session whose peer says that it
+    /// listens there.
+    pub(crate) fn is_with(&self, address: SocketAddr) -> bool {
+        let queue = self.lock();
+        let listen = queue.peer_hello.and_then(|hello| hello.listen);
+        queue.peer_address == Some(address) || listen == Some(address)
+    }
+
+    /// The bytes that this session carried in both directions, and whether a
+    /// frame of either direction is on its way at `now`: partly through, with
+    /// a byte that passed within `silence`.
+    pub(crate) fn carried(&self, now: Duration, silence: Duration) -> (u64, bool) {
+        let queue = self.lock();
+        if queue.closed.is_some() {
+            return (0, false);
+        }
+        let moving = queue.sent.is_moving(now, silence) || queue.came.is_moving(now, silence);
+        (queue.sent.bytes.saturating_add(queue.came.bytes), moving)
     }
 
     /// A request, reply or stream frame went through at `now` (not a ping).
@@ -923,11 +992,14 @@ async fn yield_now() {
 /// execute it); a refused frame is skipped and its call completed by the
 /// callback. A frame sent with [`Transmit::SendThenCut`] is flushed, then
 /// the session ends from this side as [`CloseReason::Injected`].
+///
+/// `on_write` runs each time the socket took bytes, with how many.
 pub(crate) async fn write_loop<W, B>(
     connection: &Connection,
     mut writer: W,
     batch: usize,
     admit_transmit: impl Fn(Option<u64>, &[u8]) -> Transmit,
+    on_write: impl Fn(usize),
     close_bound: impl Fn() -> B,
 ) -> CloseReason
 where
@@ -966,9 +1038,20 @@ where
             } else {
                 outgoing.bytes
             };
-            if let Err(error) = writer.write_all(&bytes).await {
-                return CloseReason::Io(error.to_string());
+            connection.set_writing(true);
+            let mut left = &bytes[..];
+            while !left.is_empty() {
+                match writer.write(left).await {
+                    Ok(0) => return CloseReason::Io("the socket takes no more bytes".into()),
+                    Ok(took) => {
+                        on_write(took);
+                        left = &left[took..];
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => return CloseReason::Io(error.to_string()),
+                }
             }
+            connection.set_writing(false);
         }
         // The frame left the queue: release what its admission reserved.
         drop(outgoing.release);
@@ -1008,15 +1091,15 @@ where
 /// the reader or the control frames behind it.
 ///
 /// `on_read` runs once per socket read, with how many bytes it brought,
-/// before the frames that they complete. `guarded` says, once the first
-/// frame (the peer's `Hello`) was handled, whether the next ones carry a
-/// length guard.
+/// before the frames that they complete. Once the first frame (the peer's
+/// `Hello`) was handled, the connection says whether the next ones carry a
+/// length guard. After each read it learns whether a frame is partly in.
 pub(crate) async fn read_loop<R: AsyncRead + Unpin>(
+    connection: &Connection,
     mut reader: R,
     max_frame_bytes: u32,
     chunk_bytes: usize,
     batch: usize,
-    guarded: impl Fn() -> bool,
     mut on_read: impl FnMut(usize),
     mut on_frame: impl FnMut(Vec<u8>) -> Result<(), CloseReason>,
 ) -> CloseReason {
@@ -1056,7 +1139,7 @@ pub(crate) async fn read_loop<R: AsyncRead + Unpin>(
                     if handshake {
                         handshake = false;
                         decoder.set_max_frame_bytes(max_frame_bytes);
-                        decoder.set_guarded(guarded());
+                        decoder.set_guarded(connection.is_guarded());
                     }
                     handled += 1;
                     if handled >= batch.max(1) {
@@ -1064,7 +1147,10 @@ pub(crate) async fn read_loop<R: AsyncRead + Unpin>(
                         yield_now().await;
                     }
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    connection.set_reading(!decoder.is_idle());
+                    break;
+                }
                 Err(error @ (FrameError::Checksum { .. } | FrameError::Guard { .. })) => {
                     return CloseReason::Checksum(error.to_string());
                 }

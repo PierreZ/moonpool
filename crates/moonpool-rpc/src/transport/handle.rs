@@ -176,6 +176,35 @@ impl<P: RpcProviders> RpcHandle<P> {
         self.upgrade().and_then(|shared| shared.address)
     }
 
+    /// Whether a transfer is under way between this runtime and the one at
+    /// `peer`, in either direction: a frame is partly through its session,
+    /// and a byte of that direction passed within
+    /// [`PeerPolicy::ping_interval`](crate::PeerPolicy::ping_interval).
+    /// Then it returns the bytes that the open sessions with `peer` carried
+    /// so far, in both directions. The sum can fall, because a session that
+    /// closes leaves it. Otherwise it returns `None`: nothing is on its way,
+    /// or the link is silent.
+    ///
+    /// Messages between two runtimes share one session and arrive in order,
+    /// so a small one waits behind a large one. A caller that measures how
+    /// long a peer is silent uses this to tell a slow link from a dead peer:
+    /// a wait counts only the time with no transfer under way, and never
+    /// sends a large message again while the first still moves.
+    ///
+    /// A session that `peer` opened counts by the listen address that its
+    /// `Hello` gives, also where [`InboundSharing`](crate::InboundSharing)
+    /// does not adopt it. That address is not verified, so base no more than
+    /// patience on the answer. A peer that does not share gives no address:
+    /// then only the sessions that this runtime opened count.
+    ///
+    /// Bytes that the operating system took and still holds in the buffer of
+    /// the socket count as passed: a sender may hear `None` while the last
+    /// megabytes of its frame are still there. The receiver sees them come.
+    #[must_use]
+    pub fn moving(&self, peer: SocketAddr) -> Option<u64> {
+        self.upgrade()?.moving(peer)
+    }
+
     /// A snapshot of the counters, while the runtime runs.
     #[must_use]
     pub fn stats(&self) -> Option<RpcStats> {
