@@ -1859,7 +1859,12 @@ impl RecordBook {
             {
                 continue;
             }
-            let mut kept = fault.runs_near(path, image, &fault.asked_in(path, image));
+            // The full read, which checks the answer of the index, takes every
+            // key.
+            let mut kept = match index {
+                Some(_) => fault.runs_near(path, image, &fault.asked_in(path, image)),
+                None => fault.runs_of(path, image),
+            };
             kept.retain(|(_, key)| {
                 let number = split_key(*key).0;
                 self.declarations.contains_key(&number) && !abandoned.contains(&number)

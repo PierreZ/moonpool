@@ -371,21 +371,33 @@ impl StorageState {
             ]
         };
         if self.links_read.get(&owner) == Some(&version(self)) {
+            if self.kept.is_checked() {
+                let gone = self.gone_links(owner);
+                assert!(
+                    gone.is_empty(),
+                    "the kept links of {owner} are old: {gone:?}"
+                );
+            }
             return;
         }
+        for link in &self.gone_links(owner) {
+            self.linked.remove(link);
+        }
+        self.links_read.insert(owner, version(self));
+    }
+
+    /// The links of `owner` whose files are all gone.
+    fn gone_links(&self, owner: IpAddr) -> Vec<(IpAddr, Vec<Arc<str>>)> {
         // The first file of nearly every link has its name. The links and the
         // names stand in the same order, so one walk over both finds it.
-        let mut names = (self.path_to_file.range((owner, String::new())..))
-            .map_while(|((ip, name), _)| (*ip == owner).then_some(&**name))
-            .peekable();
+        let mut names = self.names_from(owner).map(|(name, _)| &**name).peekable();
         let mut is_first_there = |files: &[Arc<str>]| {
             files.first().is_some_and(|first| {
                 while names.next_if(|name| *name < &**first).is_some() {}
                 names.peek().is_some_and(|name| *name == &**first)
             })
         };
-        let gone: Vec<_> = self
-            .linked
+        self.linked
             .iter()
             .filter(|(ip, files)| {
                 *ip == owner
@@ -397,11 +409,7 @@ impl StorageState {
                     })
             })
             .cloned()
-            .collect();
-        for link in &gone {
-            self.linked.remove(link);
-        }
-        self.links_read.insert(owner, version(self));
+            .collect()
     }
 
     /// The disk of `ip` is empty: nothing is left of its units.

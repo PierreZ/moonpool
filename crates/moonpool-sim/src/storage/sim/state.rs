@@ -372,9 +372,11 @@ fn scale(time: Duration, part: Duration, whole: Duration) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
     use std::time::Duration;
 
     use super::Service;
+    use crate::{OpenOptions, SimWorld, StorageFile, StorageProvider};
 
     fn ms(count: u64) -> Duration {
         Duration::from_millis(count)
@@ -388,6 +390,39 @@ mod tests {
             throttled: ms(1000),
             throttle_end: ms(throttle_end),
         }
+    }
+
+    /// A deleted file uses its bytes until its last handle closes, and a
+    /// machine pays for no file of another one.
+    #[test]
+    fn the_bytes_of_a_disk_are_those_of_its_reachable_files() {
+        let machines = [1, 2].map(|last| IpAddr::from([10, 0, 1, last]));
+        let mut sim = SimWorld::new_with_seed(3);
+        let held = |sim: &SimWorld| {
+            let world = sim.inner.read();
+            machines.map(|ip| world.storage.state.file_bytes(ip))
+        };
+        let mut open = Vec::new();
+        for (ip, len) in machines.into_iter().zip([4096, 12288]) {
+            let provider = sim.storage_provider(ip);
+            let file = sim
+                .block_on(3, async move {
+                    let file = provider.open("f", OpenOptions::create_write()).await?;
+                    file.write_at(0, &vec![7; len]).await?;
+                    file.sync_all().await?;
+                    std::io::Result::Ok(file)
+                })
+                .expect("write");
+            open.push(file);
+        }
+        let both = held(&sim);
+        assert!(0 < both[0] && both[0] < both[1], "{both:?}");
+        let provider = sim.storage_provider(machines[0]);
+        sim.block_on(3, async move { provider.delete("f").await })
+            .expect("delete");
+        assert_eq!(held(&sim), both, "the handle holds the deleted file");
+        open.remove(0);
+        assert_eq!(held(&sim), [0, both[1]]);
     }
 
     #[test]

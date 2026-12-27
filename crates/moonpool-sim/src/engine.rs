@@ -3992,6 +3992,19 @@ mod tests {
             ruined.check(&Fault::Record(ip(2), "s".into(), 7)).is_err(),
             "damage on one record loses the whole copy"
         );
+        // One look for many records answers as a check of each one.
+        for engine in [&repaired, &ruined] {
+            for at in 1..=4 {
+                for ids in [&[][..], &[7], &[7, 9]] {
+                    let mut each = ids.iter().map(|id| Fault::Record(ip(at), "s".into(), *id));
+                    assert_eq!(
+                        engine.allows_records(ip(at), "s", ids.iter().copied()),
+                        each.all(|fault| engine.check(&fault).is_ok()),
+                        "records {ids:?} on machine {at}"
+                    );
+                }
+            }
+        }
         // Once machine 2 is back with its writes synced, damage on a clean
         // copy is judged by the count of clean copies, as for any shard.
         ruined.crash_landed(ip(2));
