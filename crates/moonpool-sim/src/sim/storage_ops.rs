@@ -7,6 +7,7 @@ use std::{
 
 use tracing::instrument;
 
+use crate::runner::shard::Shows;
 use crate::storage::{
     StorageConfiguration, StorageError,
     sim::{
@@ -353,7 +354,9 @@ impl SimWorld {
             return;
         };
         let names = book.shards_of(ip);
-        inner.storage.refresh_shard_names(Some(&names));
+        book.reading(Shows::Torn, || {
+            inner.storage.refresh_shard_names(Some(&names));
+        });
         book.crash_landed(ip);
     }
 

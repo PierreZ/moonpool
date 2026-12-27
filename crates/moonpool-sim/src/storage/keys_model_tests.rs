@@ -258,7 +258,7 @@ fn run(seed: u64) {
                 image.fail_writeback(draws.chance(50), &|_| 1.0);
             }
             17 => {
-                image.drop_cache();
+                image.drop_cache(&|_| 1.0);
             }
             18 => image.allocate(draws.below(MAX_LEN / 4 + 1) * 4),
             _ => {

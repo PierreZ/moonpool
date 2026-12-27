@@ -265,15 +265,26 @@ pub(crate) struct CopyMarks {
     pub(crate) keyed: BTreeSet<String>,
 }
 
+/// Who placed the new damage that a read of the disks shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Shows {
+    /// The engine, which judged it.
+    #[default]
+    Judged,
+    /// The kill of the machine, which just landed.
+    Torn,
+    /// A scenario, with no judgement: nobody lost it.
+    Unjudged,
+}
+
 #[derive(Debug, Default)]
 struct Book {
     engine: Engine,
     shards: BTreeMap<String, ShardState>,
     events: Vec<ShardEvent>,
     counts: ShardCounts,
-    /// The disks are read for damage that nobody judged
-    /// ([`ShardBook::reading_unjudged`]).
-    unjudged: bool,
+    /// What the reads of the disks show now ([`ShardBook::reading`]).
+    shows: Shows,
     /// The machines of each dynamic group that no declaration named yet:
     /// they hold the group's guard.
     guards: BTreeMap<String, BTreeSet<IpAddr>>,
@@ -843,10 +854,12 @@ impl ShardBook {
         // so a fault that this read is the first to show landed before the
         // code said so, and took its room first.
         let mut holed: Vec<(IpAddr, String, CopyRead)> = Vec::new();
-        let judged = !book.unjudged;
+        let shows = book.shows;
         for (ip, held, mut marks) in marks {
-            if judged {
-                book.engine.expect_damage(ip);
+            match shows {
+                Shows::Judged => book.engine.expect_damage(ip),
+                Shows::Torn => book.engine.expect_torn(ip),
+                Shows::Unjudged => {}
             }
             for name in held {
                 let read = CopyRead {
@@ -878,12 +891,11 @@ impl ShardBook {
         }
     }
 
-    /// The next reads show damage that a scenario placed with no judgement
-    /// (`true`), so it is lost by nobody; or are ordinary reads again. An
-    /// ordinary read shows only damage that the engine judged, or that the
-    /// kill of the machine tore.
-    pub(crate) fn reading_unjudged(&self, unjudged: bool) {
-        self.lock().unjudged = unjudged;
+    /// Run `read`, whose reads of the disks show new damage from `shows`.
+    pub(crate) fn reading(&self, shows: Shows, read: impl FnOnce()) {
+        self.lock().shows = shows;
+        read();
+        self.lock().shows = Shows::Judged;
     }
 
     /// The records of `shard` to judge when a copy loses `span`

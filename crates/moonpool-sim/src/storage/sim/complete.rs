@@ -380,6 +380,8 @@ impl StorageEngine {
             &config,
         );
         let mut fault_kind = None;
+        // The write lands now, or never does.
+        self.state.pending_ops.remove(&operation_id);
         let mut struck =
             self.strike_of_write((owner_ip, &path), &landing, (offset, data.len()), &keys);
         match landing {

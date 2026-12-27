@@ -469,12 +469,18 @@ impl StorageState {
         let mut unowned = Vec::new();
         let mut lost_owned: BTreeMap<String, BTreeSet<std::sync::Arc<str>>> = BTreeMap::new();
         let mut taken = Hypothesis::default();
+        let mut lost_claims = BTreeSet::new();
         for (name, entry) in lost {
+            let [shards, families] = entry.claims.clone();
+            lost_claims.extend(self.expand_families(ip, shards, &families));
             if entry.directory.is_some() {
                 self.cost_taken(name, entry, &mut taken);
                 continue;
             }
             let owners = self.owners_of(ip, entry);
+            if owners.is_empty() && entry.waits {
+                continue;
+            }
             if owners.is_empty() {
                 // A record that names no shard may be of any copy.
                 if entry.shards.contains("") {
@@ -520,6 +526,7 @@ impl StorageState {
             lost: unowned,
             lost_keyed,
             lost_owned,
+            lost_claims,
             unsaid: taken.unsaid,
             ..Hypothesis::default()
         }
@@ -531,7 +538,7 @@ impl StorageState {
     pub(super) fn cost_taken(&self, name: &Name, entry: &LostEntry, fault: &mut Hypothesis) {
         let owners = self.owners_of(name.0, entry);
         fault.unsaid = fault.unsaid.max(entry.directory.unwrap_or_default());
-        if owners.is_empty() {
+        if owners.is_empty() && !entry.waits {
             // A family with no shard yet.
             fault.unsaid = fault.unsaid.max(Unsaid::Bytes);
         }
@@ -555,6 +562,19 @@ impl StorageState {
                 };
                 !(claims.is_empty() && families.is_empty())
                     || self.files.get(file_id).is_some_and(|file| keyed(file))
+            })
+    }
+
+    /// Whether a file beside `name` holds a record of a shard, or is claimed
+    /// for one.
+    pub(super) fn is_store_of_shard(&self, name: &Name) -> bool {
+        let directory = directory_of(&name.1);
+        self.images_of(name.0)
+            .filter(|(path, _, _)| directory_of(path) == directory)
+            .any(|(path, _, image)| {
+                let mut keyed = self.records.shards_alive_in(image);
+                keyed.remove("");
+                !keyed.is_empty() || !self.claims_of(name.0, path)[0].is_empty()
             })
     }
 
@@ -939,6 +959,7 @@ impl StorageState {
             let owned = after.lost_owned.entry(directory.clone()).or_default();
             owned.extend(shards.iter().cloned());
         }
+        after.lost_claims.extend(fault.lost_claims.iter().cloned());
         after.unsaid = after.unsaid.max(fault.unsaid);
         after.claimed.clone_from(&fault.claimed);
         after.rekey.clone_from(&fault.rekey);
@@ -972,6 +993,20 @@ impl StorageState {
         // that the crash itself leaves (`fault.crash`) commits its write
         // with its keys.
         let ends_writes = (now.crash && !fault.crash) || fault.loses_names();
+        if now.crash && !fault.crash {
+            // The crash can also keep some of the sectors of a write that is
+            // not synced and take others back. The record is then torn, and
+            // the damage is on bytes with no key.
+            let torn = self.declarations_torn(ip, |_, _| true);
+            if !torn.is_empty() {
+                let tear = |disk: &Hypothesis| {
+                    let mut disk = disk.clone();
+                    disk.torn.extend(torn.iter().copied());
+                    self.record_view(ip, &disk)
+                };
+                price = price.join(&tear(&after).beyond(&tear(now)));
+            }
+        }
         if ends_writes && !fault.durable {
             let mut synced = now.clone();
             synced.durable = true;
@@ -1425,8 +1460,9 @@ impl StorageState {
     /// The crash of `ip` is resolved: note whose store each entry it lost
     /// belongs to, from the records and the claims that the directory holds
     /// now, and from the other entries lost there. On a machine that no
-    /// shard names, an entry with no owner is forgotten: nobody can say
-    /// whose it was, and it would cost every shard that comes there later.
+    /// shard names, an entry with no owner and no family is forgotten: nobody
+    /// can say whose it was, and it would cost every shard that comes there
+    /// later. One with a family waits for a shard of it.
     pub(crate) fn note_owners_of_lost_entries(&mut self, ip: IpAddr) {
         self.note_owners_in_crash(ip, true);
         self.forget_unowned_entries(ip);
@@ -1514,22 +1550,26 @@ impl StorageState {
     }
 
     /// On a machine that no shard names, an entry lost with no owner costs
-    /// nobody, now or later.
+    /// nobody, now or later, but for a later shard of its family
+    /// ([`LostEntry::waits`]).
     fn forget_unowned_entries(&mut self, ip: IpAddr) {
         if !self.holds_copies(ip) {
             let unowned: Vec<Name> = self
                 .lost_entries
                 .iter()
-                .filter(|((owner, _), entry)| *owner == ip && self.owners_of(ip, entry).is_empty())
+                .filter(|((owner, _), entry)| {
+                    *owner == ip && entry.owners.is_empty() && entry.families.is_empty()
+                })
                 .map(|(name, _)| name.clone())
                 .collect();
             for name in unowned {
                 self.lost_entries.remove(&name);
             }
-            // The same for the part of a lost directory with no owner.
             for ((owner, _), entry) in self.lost_entries.iter_mut() {
-                if *owner == ip && entry.directory.is_some() {
-                    entry.directory = Some(Unsaid::Nothing);
+                if *owner == ip {
+                    entry.waits = entry.owners.is_empty();
+                    // The same for the part of a lost directory with no owner.
+                    entry.directory = entry.directory.map(|_| Unsaid::Nothing);
                 }
             }
         }
@@ -1839,7 +1879,9 @@ impl StorageState {
                     .map(move |sector| (path.clone(), sector * size..(sector + 1) * size))
             })
             .collect();
-        let torn = self.fresh_declarations_torn(ip, fresh);
+        let torn = self.declarations_torn(ip, |file_id, sector| {
+            (fresh.get(&file_id)).is_some_and(|fresh| fresh.contains(&sector))
+        });
         // The crash can lose the keys that say whose the other bytes of the
         // directory are, and keep a write that has none, or one it tears:
         // its corrupt bytes are then judged with the keys of the last sync
@@ -1907,31 +1949,25 @@ impl StorageState {
             .collect()
     }
 
-    /// The declarations keyed on a sector of `fresh` and on another sector
-    /// of `ip` that is not synced: a crash can lose one of the two and keep
-    /// the other.
-    fn fresh_declarations_torn(
-        &self,
-        ip: IpAddr,
-        fresh: &BTreeMap<FileId, BTreeSet<u64>>,
-    ) -> BTreeSet<u64> {
+    /// The declarations keyed on two sectors of `ip` that are not synced, one
+    /// of which `counts`: a crash can lose one of the two and keep the other.
+    fn declarations_torn(&self, ip: IpAddr, counts: impl Fn(FileId, u64) -> bool) -> BTreeSet<u64> {
         // Per declaration: its sectors that are not synced, and whether one
-        // of them is fresh.
+        // of them counts.
         let mut unsynced: BTreeMap<u64, (usize, bool)> = BTreeMap::new();
         for (_, file_id, image) in self.images_of(ip) {
-            let fresh = fresh.get(&file_id);
             for sector in image.dirty_sectors() {
                 let numbers: BTreeSet<u64> = declarations_on(image, sector).collect();
                 for number in numbers {
                     let entry = unsynced.entry(number).or_default();
                     entry.0 += 1;
-                    entry.1 |= fresh.is_some_and(|fresh| fresh.contains(&sector));
+                    entry.1 |= counts(file_id, sector);
                 }
             }
         }
         unsynced
             .into_iter()
-            .filter(|(_, (count, fresh))| *count >= 2 && *fresh)
+            .filter(|(_, (count, counted))| *count >= 2 && *counted)
             .map(|(number, _)| number)
             .collect()
     }
@@ -2083,6 +2119,8 @@ fn costs(
 
 #[cfg(test)]
 mod tests {
+    mod low_prices;
+
     use std::{collections::BTreeSet, net::IpAddr, ops::Range, time::Duration};
 
     use moonpool_buggify::shard::{Declaration, Keep, Replica, replicas};

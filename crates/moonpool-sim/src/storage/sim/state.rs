@@ -491,7 +491,7 @@ mod tests {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct PendingStorageOp {
     pub(crate) handle_id: HandleId,
     pub(crate) file_id: FileId,
@@ -656,6 +656,12 @@ pub(crate) struct LostEntry {
     /// The same, for the families that a file there is claimed for: the
     /// entry also costs a shard of the family declared later.
     pub(crate) families: BTreeSet<Arc<str>>,
+    /// The claims on the lost files themselves: the shards, and the families.
+    pub(crate) claims: [BTreeSet<Arc<str>>; 2],
+    /// Set for the store of a family, lost while no shard named the machine:
+    /// the entry costs nobody until a shard of the family comes. No other
+    /// shard was there to lose anything.
+    pub(crate) waits: bool,
     /// The files with a key or a claim that the crash left in the directory
     /// (`None` until the crash is resolved).
     pub(crate) files: Option<BTreeSet<FileId>>,
@@ -685,6 +691,13 @@ pub(crate) enum LostName {
 }
 
 impl LostEntry {
+    /// Note the `claims` on a file that this entry stands for.
+    pub(super) fn add_claims(&mut self, claims: &[BTreeSet<Arc<str>>; 2]) {
+        for (mine, more) in self.claims.iter_mut().zip(claims) {
+            mine.extend(more.iter().cloned());
+        }
+    }
+
     /// Whether the entry at `path` stands for nothing but files of the store
     /// in `directory`: a file there, or the directory itself.
     pub(crate) fn is_of_store(&self, path: &str, directory: &str) -> bool {

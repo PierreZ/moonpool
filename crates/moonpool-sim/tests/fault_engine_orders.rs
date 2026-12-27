@@ -900,15 +900,7 @@ impl World {
         }
         let mut after = self.clone();
         after.model.apply(event);
-        // Known gap (#804, point 10): a read blames the code for all the
-        // damage on a machine that crashes itself, also for a fault that the
-        // engine admitted there. The test tells the engine of that fault
-        // itself, which the simulator does not do.
-        let shown = match event {
-            Event::Damage(m, _) => !self.model.machines[m].own,
-            Event::Repair(..) => true,
-            _ => false,
-        };
+        let shown = matches!(event, Event::Damage(..) | Event::Repair(..));
         after.tell(event, shown);
         after.model.read(event);
         // (b): a judged fault costs no set its rule, now or as it lands.

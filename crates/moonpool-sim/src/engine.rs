@@ -60,8 +60,9 @@
 //!   decided wipe, a crash over a dirty copy, a crash that a disk error
 //!   paid for, damage the caller judged and a later read shows,
 //!   `Engine::expect_damage`);
-//! - **the code**: its own crash, a write after it decided that crash, a
-//!   copy it listed empty or damaged, when the rule has no room for the
+//! - **the code**: its own crash and what that crash tears
+//!   (`Engine::expect_torn`), a write after it decided that crash, a copy it
+//!   listed empty or damaged, when the rule has no room for the
 //!   loss. A loss of the code that fits uses the room, as a fault the
 //!   engine admits does, so it can hide no later one;
 //! - **nobody**: any other damage a disk shows.
@@ -1211,12 +1212,21 @@ impl Engine {
     }
 
     /// The read of `ip`'s disk that comes now shows only damage that the
-    /// caller judged ([`check`](Self::check)), or that the kill of the
-    /// machine tears: new damage is caused as whatever took the machine
-    /// down, or by the engine while the machine runs. It holds until
+    /// caller judged ([`check`](Self::check)): new damage is the engine's,
+    /// also while the code takes the machine down itself. It holds until
     /// [`expect_nothing`](Self::expect_nothing). Damage that shows on a disk
     /// where none is expected was judged by nobody.
     pub fn expect_damage(&mut self, ip: IpAddr) {
+        for shard in self.shards.values_mut().filter(|shard| shard.holds(ip)) {
+            shard.expected.insert(ip, Cause::Judged);
+        }
+    }
+
+    /// The kill of `ip` landed, and the read of its disk that comes now shows
+    /// what it tore: new damage is caused as whatever took the machine down.
+    /// Judged damage that no read showed before counts as torn too. It holds as
+    /// [`expect_damage`](Self::expect_damage) does.
+    pub fn expect_torn(&mut self, ip: IpAddr) {
         let causes: Vec<(String, Cause)> = self
             .shards
             .iter()

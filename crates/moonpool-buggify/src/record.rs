@@ -53,7 +53,8 @@
 //! A store whose shard is empty holds no record, and still holds a copy:
 //! [`claim`] says that a file belongs to the machine's copy of a shard.
 //! While the disk holds that file, the copy is there; a wipe or a delete
-//! of the file ends it. A machine that a wipe emptied holds no copy until
+//! of the file ends it. A crash that takes the last claimed file, with no
+//! record left, costs the copy. A machine that a wipe emptied holds no copy until
 //! a record lands on it or its code claims a file again, so a copy that
 //! the code lists on a machine where it never runs again stays lost.
 //!

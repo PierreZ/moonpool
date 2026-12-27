@@ -68,7 +68,7 @@ enum RolledBack {
     /// Nothing, and the name held nothing.
     Blank,
     /// An older file, damaged.
-    Older(Returned),
+    Older(Box<Returned>),
 }
 
 /// An older file that a crash brings back at `name`, damaged.
@@ -356,7 +356,7 @@ impl StorageEngine {
             match self.roll_back_entry(name.clone(), names_stores) {
                 RolledBack::Entry => {}
                 RolledBack::Blank => blank = true,
-                RolledBack::Older(older) => returned.push(older),
+                RolledBack::Older(older) => returned.push(*older),
             }
         }
         after.swap(&mut self.state);
@@ -547,9 +547,10 @@ impl StorageEngine {
                 let shards = self.state.records.shards_keyed_in(&file.image);
                 store.shards.extend(shards);
             }
-            let [owners, families] = self.state.claims_of(*ip, path);
-            store.owners.extend(owners);
-            store.families.extend(families);
+            let claims = self.state.claims_of(*ip, path);
+            store.owners.extend(claims[0].iter().cloned());
+            store.families.extend(claims[1].iter().cloned());
+            taken.add_claims(&claims);
         }
         for ((_, path), entry) in self
             .state
@@ -557,6 +558,7 @@ impl StorageEngine {
             .range(start..)
             .take_while(|(name, _)| is_inside(name))
         {
+            taken.add_claims(&entry.claims);
             let store = if let Some(before) = entry.directory {
                 unsaid = unsaid.max(before);
                 &mut taken
@@ -660,7 +662,8 @@ impl StorageEngine {
         if self.state.path_to_file.contains_key(&name) || is_file(&durable) {
             // Its claims name its store too, though the file that showed
             // them is gone.
-            [gone.owners, gone.families] = self.state.claims_of(name.0, &name.1);
+            gone.claims = self.state.claims_of(name.0, &name.1);
+            [gone.owners, gone.families] = gone.claims.clone();
             if !gone.shards.is_empty() {
                 let claimed =
                     self.state
@@ -680,8 +683,9 @@ impl StorageEngine {
         // What the disk shows for the copies it holds: an older file there
         // is damaged until rewritten, and no file there is damaged until a
         // file is there again. A store that no shard names yet loses its
-        // records all the same.
-        let published = self.state.holds_copies(name.0);
+        // records all the same, and so does one that names its shard only in
+        // a file beside this one.
+        let published = self.state.holds_copies(name.0) || self.state.is_store_of_shard(&name);
         let mut left = RolledBack::Entry;
         match durable {
             NamespaceEntry::File(file_id) => {
@@ -696,11 +700,11 @@ impl StorageEngine {
                     let costs = is_empty || (replaces && !holds_nothing);
                     let free = given_up && gone.names_no_shard();
                     let unseen = (costs && !free && !paid).then_some(gone);
-                    left = RolledBack::Older(Returned {
+                    left = RolledBack::Older(Box::new(Returned {
                         name: name.clone(),
                         file_id,
                         unseen,
-                    });
+                    }));
                 }
                 if let Some(taken) = taken.filter(|_| !paid) {
                     self.state.lost_entries.insert(name.clone(), taken);

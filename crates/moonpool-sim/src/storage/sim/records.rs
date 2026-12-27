@@ -60,6 +60,11 @@ struct Declaration {
     /// (`record::Location::kept`): it holds the record from the declaration
     /// on, and no end of the boot takes it back.
     held: bool,
+    /// It writes a copy with holes again in place (`RecordBook::owed`). The
+    /// code held that copy, so the record is damaged until all of the repair
+    /// is there: a boot that ends before, or a crash that takes the repair
+    /// back, does not abandon the declaration.
+    repairs_hole: bool,
 }
 
 /// A declaration that [`RecordBook::copy_damage`] found on a disk.
@@ -106,6 +111,25 @@ struct Location {
     /// declaration of the record was cut there. The code says that it holds
     /// the record, so the hole counts as damage until a write fills it.
     absent: Box<[Range<u64>]>,
+}
+
+/// The holes of a copy, by path.
+type Holed = Vec<(Arc<str>, Range<u64>)>;
+
+/// A copy that a new declaration writes again, by number, and its holes.
+struct Repaired(u64, Holed);
+
+impl Repaired {
+    /// Nothing of the copy is at `bytes` of `path` to carry the key of the
+    /// location that repairs it: its holes there get `key`.
+    fn keep_holes(&self, image: &mut FileImage, (path, bytes): (&str, &Range<u64>), key: Key) {
+        for (_, hole) in self.1.iter().filter(|(at, _)| **at == *path) {
+            let part = hole.start.max(bytes.start)..hole.end.min(bytes.end);
+            if !part.is_empty() {
+                image.add_hole(&part, key);
+            }
+        }
+    }
 }
 
 /// Bytes that landed, in their order, each run with the number of the
@@ -279,6 +303,14 @@ impl Declaration {
     /// Whether a part of a kept location never landed.
     fn has_hole(&self) -> bool {
         self.locations.iter().any(|at| !at.absent.is_empty())
+    }
+
+    /// The key of the location that has a part of `bytes` of `path`.
+    fn key_on(&self, number: u64, path: &str, bytes: &Range<u64>) -> Option<Key> {
+        let mut locations = self.locations_in(number, path);
+        locations
+            .find(|(_, at)| overlaps(&at.bytes, bytes))
+            .map(|(key, _)| key)
     }
 
     /// The files that its locations join.
@@ -509,8 +541,11 @@ pub(crate) struct RecordBook {
     /// write (see `Location::adopted`).
     adopting: BTreeSet<u64>,
     /// The declarations that had a hole when they were made (see
-    /// `Location::absent`).
+    /// `Location::absent`), or that repair one (see `RecordBook::owed`).
     holed: BTreeSet<u64>,
+    /// The holes of the copy that a declaration repairs in place, by path. Few
+    /// declarations do, so this is not a field of each [`Declaration`].
+    owed: BTreeMap<u64, Holed>,
     /// The declarations that lost bytes to others, until a sync, a crash or
     /// a delete settles it (see `Overtaken`).
     overtaken: BTreeSet<u64>,
@@ -926,6 +961,7 @@ impl RecordBook {
                 locations,
                 abandoned: false,
                 held: false,
+                repairs_hole: false,
             },
         );
         self.pending.push(number);
@@ -1138,6 +1174,71 @@ impl RecordBook {
         self.drop_landed([number]);
     }
 
+    /// The copy of the record of declaration `number` before it, when that one
+    /// had a hole or repairs one. Not when the code wrote the record whole in
+    /// another place since then.
+    fn holed_before(&self, number: u64) -> Option<u64> {
+        let is_copy = |old: &u64| {
+            self.same_record(key_of(*old, 0), number)
+                && (self.declarations.get(old)).is_some_and(|old| !old.abandoned)
+        };
+        let old = *self.holed.range(..number).rev().find(|old| is_copy(old))?;
+        let mut since = self.declarations.range(old + 1..number);
+        let is_replaced = since.any(|(new, _)| is_copy(new) && !self.is_pending(*new));
+        (!is_replaced).then_some(old)
+    }
+
+    /// The holes of declaration `old`, when the disk shows it (`now` are the
+    /// keys there), and the last sync (`durable`) does not hold all of it.
+    fn holes_of<'a>(
+        &self,
+        old: u64,
+        now: impl IntoIterator<Item = &'a KeyMap>,
+        durable: impl IntoIterator<Item = &'a KeyMap>,
+    ) -> Option<Repaired> {
+        let declaration = self.declarations.get(&old)?;
+        let mut locations = declaration.locations.iter();
+        if !self.carried(now).contains_key(&old) || locations.any(|at| at.is_retired(Reading::Now))
+        {
+            return None;
+        }
+        let holes: Holed = if declaration.repairs_hole {
+            let durable = self.carried(durable);
+            let holds = |(index, at): (u16, &Location)| {
+                let carried = durable.get(&old).and_then(|places| places.get(&index));
+                at.holds(Reading::Now, carried.copied().unwrap_or_default())
+            };
+            if (0u16..).zip(&declaration.locations).all(holds) {
+                return None;
+            }
+            self.owed.get(&old).cloned().unwrap_or_default()
+        } else {
+            let holes = declaration.locations.iter().flat_map(|at| {
+                let holes = at.absent.iter();
+                holes.map(|hole| (Arc::clone(&at.path), hole.clone()))
+            });
+            holes.collect()
+        };
+        (!holes.is_empty()).then_some(Repaired(old, holes))
+    }
+
+    /// Whether the code keeps a location of declaration `number`.
+    fn keeps_any(&self, number: u64) -> bool {
+        let declaration = self.declarations.get(&number);
+        declaration.is_some_and(|by| by.locations.iter().any(|at| at.kept))
+    }
+
+    /// Declaration `number` repairs `holes` in place (see
+    /// `RecordBook::owed`).
+    fn repairs(&mut self, number: u64, holes: Holed) {
+        crate::assert_reachable!("fault engine: the code repairs a hole in place");
+        if let Some(declaration) = self.declarations.edit(number) {
+            declaration.repairs_hole = true;
+            self.holed.insert(number);
+            self.owed.insert(number, holes);
+        }
+    }
+
     /// Whether declaration `number` still waits for a write.
     fn is_pending(&self, number: u64) -> bool {
         self.pending.binary_search(&number).is_ok()
@@ -1247,8 +1348,13 @@ impl RecordBook {
     /// got when the program made it. The code may have declared the same
     /// record again since then. Where that declaration has the bytes, because
     /// it adopted them or because its own write landed first, they stay its
-    /// bytes. `held` names the keys that they have there now.
-    fn keys_at_landing(&self, keys: &[(Range<u64>, Key)], held: &KeyMap) -> Vec<(Range<u64>, Key)> {
+    /// bytes. `held` names the keys that they have there now, in the file at
+    /// `path`. Where it repairs a hole, the write fills that hole.
+    fn keys_at_landing(
+        &self,
+        keys: &[(Range<u64>, Key)],
+        (path, held): (&str, &KeyMap),
+    ) -> Vec<(Range<u64>, Key)> {
         let mut map = KeyMap::default();
         for (bytes, key) in keys {
             map.assign(bytes.clone(), *key);
@@ -1257,8 +1363,35 @@ impl RecordBook {
                     map.assign(run, later);
                 }
             }
+            for (hole, later) in self.owed_on(path, bytes) {
+                if self.same_record(*key, split_key(later).0) {
+                    map.assign(hole, later);
+                }
+            }
         }
         map.runs().collect()
+    }
+
+    /// The parts of `bytes` in `path` where a declaration repairs a hole, each
+    /// with the key of its location there (see `RecordBook::owed`).
+    fn owed_on(&self, path: &str, bytes: &Range<u64>) -> Vec<(Range<u64>, Key)> {
+        let mut parts = Vec::new();
+        for (number, holes) in &self.owed {
+            let declaration = self.declarations.get(number);
+            let Some(declaration) = declaration.filter(|by| !by.abandoned) else {
+                continue;
+            };
+            for (at, hole) in holes {
+                let part = hole.start.max(bytes.start)..hole.end.min(bytes.end);
+                if **at == *path
+                    && !part.is_empty()
+                    && let Some(key) = declaration.key_on(*number, path, &part)
+                {
+                    parts.push((part, key));
+                }
+            }
+        }
+        parts
     }
 
     /// The write that carried `keys` to `file` landed: its locations are
@@ -1484,7 +1617,7 @@ impl RecordBook {
         self.pending.retain(|number| {
             let of_boot = is_of_boot(declarations, number);
             if of_boot && let Some(declaration) = declarations.edit(*number) {
-                declaration.abandoned = true;
+                declaration.abandoned = !declaration.repairs_hole;
             }
             !of_boot
         });
@@ -1531,12 +1664,12 @@ impl RecordBook {
     }
 
     /// Whether `ip` may hold a record with a hole in a location that it
-    /// keeps (see `Location::absent`).
+    /// keeps (see `Location::absent`) or repairs (see `RecordBook::owed`).
     pub(crate) fn may_hold_holes(&self, ip: IpAddr) -> bool {
         self.holed
             .iter()
             .filter_map(|number| self.declarations.get(number))
-            .any(|declaration| declaration.owner == Some(ip) && declaration.has_hole())
+            .any(|by| by.owner == Some(ip) && (by.has_hole() || by.repairs_hole))
     }
 
     /// The declarations that the process at `ip` still writes.
@@ -1624,6 +1757,7 @@ impl RecordBook {
             here.map(|place| place.carried).sum()
         };
         !declaration.abandoned
+            && !declaration.repairs_hole
             && !declaration.held
             && !self.is_pending(number)
             && !matches!(declaration.joins(), Joins::More)
@@ -1684,11 +1818,12 @@ impl RecordBook {
         carried
     }
 
-    /// Abandon the declarations `numbers` (see [`Declaration::abandoned`]).
+    /// Abandon the declarations `numbers` that a crash tore (see
+    /// [`Declaration::abandoned`]).
     pub(crate) fn abandon(&mut self, numbers: Vec<u64>) {
         for number in numbers {
             if let Some(declaration) = self.declarations.edit(number) {
-                declaration.abandoned = true;
+                declaration.abandoned |= !declaration.repairs_hole;
             }
         }
     }
@@ -1711,8 +1846,10 @@ impl RecordBook {
                 self.pending.remove(at);
             }
             self.adopting.remove(number);
+            if let Some(declaration) = self.declarations.edit(*number) {
+                declaration.abandoned = true;
+            }
         }
-        self.abandon(given_up);
     }
 
     /// Whether the book holds many more declarations than at its last
@@ -1737,6 +1874,7 @@ impl RecordBook {
         for numbers in [&mut self.adopting, &mut self.holed, &mut self.overtaken] {
             numbers.retain(|number| declarations.contains_key(number));
         }
+        (self.owed).retain(|number, _| declarations.contains_key(number));
         self.standing.retain(|_, copies| {
             copies.retain(|number, _| declarations.contains_key(number));
             !copies.is_empty()
@@ -1765,6 +1903,10 @@ impl RecordBook {
                     let key = key_of(number, index);
                     holes.extend(location.absent.iter().map(|part| (part.clone(), key)));
                 }
+            }
+            let owed = self.owed.get(&number).into_iter().flatten();
+            for (at, hole) in owed.filter(|(at, _)| **at == *path) {
+                holes.extend((declaration.key_on(number, at, hole)).map(|key| (hole.clone(), key)));
             }
         }
         for (hole, key) in holes {
@@ -2055,14 +2197,17 @@ impl RecordBook {
 
     /// The declarations of `seen` whose keys count as no key (rule 6):
     /// abandoned already, or, under a crash or the end of a boot, still
-    /// being written by a process, or torn by the crash.
+    /// being written by a process, or torn by the crash. The repair of a hole
+    /// is not: the record is damaged until it is there.
     fn abandoned_in(&self, seen: &SeenDeclarations, fault: &Hypothesis) -> BTreeSet<u64> {
         let reading = fault.reading();
         seen.iter()
             .filter(|(number, seen)| {
                 self.declarations.get(number).is_some_and(|declaration| {
-                    declaration.abandoned
-                        || fault.torn.contains(number)
+                    if declaration.abandoned || declaration.repairs_hole {
+                        return declaration.abandoned;
+                    }
+                    fault.torn.contains(number)
                         || (fault.exit && declaration.owner.is_some() && self.is_pending(*number))
                         || (fault.crash
                             && self.crash_abandons(*number, declaration, (reading, *seen)))
@@ -2091,16 +2236,11 @@ impl RecordBook {
             let (mut hurt, mut spent) = (false, true);
             // A declaration whose writes are still coming is not bad where
             // they have not landed yet: the code is writing it.
-            let writing = self.is_pending(number);
+            let repairs = declaration.repairs_hole;
+            let writing = self.is_pending(number) || repairs;
             for (index, location) in declaration.locations.iter().enumerate() {
                 let index = u16::try_from(index).unwrap_or(u16::MAX);
                 let (carried, damaged) = seen.at(index);
-                // A hole is not a bad location: it costs the record, and not
-                // the rest of the store.
-                let hurts =
-                    damaged || (fault.holes == Holes::Damaged && location.shows_hole(carried));
-                hurt |= hurts;
-                spent &= hurts;
                 let landed = if fault.crash {
                     location.holds(reading, carried)
                 } else {
@@ -2108,6 +2248,14 @@ impl RecordBook {
                 };
                 let held = landed || declaration.stands_without(location, reading);
                 complete &= held;
+                // A hole is not a bad location: it costs the record, and not
+                // the rest of the store. Where the code repairs a hole, what is
+                // not there yet is one.
+                let hole = location.shows_hole(carried)
+                    || (repairs && !held && !location.is_gone(reading));
+                let hurts = damaged || (fault.holes == Holes::Damaged && hole);
+                hurt |= hurts;
+                spent &= hurts;
                 removed |= location.is_retired(reading) && !held;
                 // Nor where it writes over adopted bytes, or beside a
                 // location that it keeps.
@@ -2539,6 +2687,40 @@ impl super::state::StorageState {
         (paths, records)
     }
 
+    /// The shards of `ip` whose code repairs nothing and that lost, now or with
+    /// `fault`, the last file that was claimed for them, with no record left.
+    /// A claim says that the file belongs to the shard, so nothing of the copy
+    /// is there any more. A store that repairs pays for each lost file.
+    fn lost_last_claim(&self, ip: IpAddr, fault: &Hypothesis) -> BTreeSet<Arc<str>> {
+        if fault.lost.is_empty() && fault.lost_claims.is_empty() {
+            return BTreeSet::new();
+        }
+        let is_lost = |path: &str| fault.lost.iter().any(|lost| lost == path);
+        let mut claimed = self.claimed_files(ip);
+        claimed.retain(|(path, _)| !fault.given_up.contains(*path));
+        let gone = claimed.iter().filter(|(path, _)| is_lost(path));
+        let mut bare: BTreeSet<Arc<str>> = (gone.map(|(_, shard)| shard))
+            .chain(&fault.lost_claims)
+            .filter(|shard| !self.repairs_of(shard))
+            .cloned()
+            .collect();
+        for (_, shard) in claimed.iter().filter(|(path, _)| !is_lost(path)) {
+            bare.remove(shard);
+        }
+        if bare.is_empty() {
+            return bare;
+        }
+        for (path, _, image) in self.images_of(ip).filter(|(path, _, _)| !is_lost(path)) {
+            for (_, key) in fault.runs_of(path, image) {
+                let declaration = self.records.declarations.get(&split_key(key).0);
+                for shard in declaration.iter().flat_map(|by| owners(by, fault)) {
+                    bare.remove(&shard);
+                }
+            }
+        }
+        bare
+    }
+
     /// [`read_records`](Self::read_records), of the files in the directory
     /// `within` when it names one.
     fn read_files(
@@ -2621,6 +2803,11 @@ impl super::state::StorageState {
             read
         };
         view.struck = self.is_struck(ip);
+        if within.is_none() {
+            let bare = self.lost_last_claim(ip, fault);
+            view.whole.extend(bare.iter().cloned());
+            view.ruined.extend(bare);
+        }
         (view, seen)
     }
 }
@@ -2673,6 +2860,8 @@ pub(crate) struct Hypothesis {
     /// there: an entry costs them, and never every shard on the machine,
     /// also when no file there shows a key or a claim any more.
     pub(crate) lost_owned: BTreeMap<String, BTreeSet<Arc<str>>>,
+    /// The shards that lost a file that was claimed for them.
+    pub(crate) lost_claims: BTreeSet<Arc<str>>,
     /// What a directory that a crash lost held in stores that nothing names.
     pub(crate) unsaid: Unsaid,
     /// For each directory, the shards that a file present there claims
@@ -3103,7 +3292,8 @@ impl crate::storage::sim::state::StorageState {
         keys: &[(Range<u64>, Key)],
     ) -> Vec<(Range<u64>, Key)> {
         self.files.get(&file_id).map_or_else(Vec::new, |file| {
-            self.records.keys_at_landing(keys, file.image.keys())
+            self.records
+                .keys_at_landing(keys, (&file.path, file.image.keys()))
         })
     }
 }
@@ -3331,6 +3521,26 @@ impl StorageEngine {
             .max()
     }
 
+    /// The copy of the record of declaration `number` that the disk of `ip`
+    /// shows, when a part of it is a hole that no sync filled, with its holes.
+    fn hole_before(&self, ip: IpAddr, number: u64) -> Option<Repaired> {
+        if self.state.records.keeps_any(number) {
+            // It holds the record already.
+            return None;
+        }
+        let old = self.state.records.holed_before(number)?;
+        let maps = |durable: bool| {
+            (self.state.images_of(ip)).map(move |(_, _, image)| {
+                if durable {
+                    image.durable_keys()
+                } else {
+                    image.keys()
+                }
+            })
+        };
+        self.state.records.holes_of(old, maps(false), maps(true))
+    }
+
     /// A new declaration of a record adopts the bytes that an earlier
     /// declaration of the same record, in the same store, keys on `ip`'s
     /// disk inside its locations: each such run of the earlier key, all of
@@ -3344,6 +3554,8 @@ impl StorageEngine {
     fn adopt(&mut self, ip: IpAddr, number: u64) -> Option<u64> {
         let mut last = None;
         let (mut named, mut any_gone) = (None, false);
+        let repaired = self.hole_before(ip, number);
+        let mut repairs = false;
         for (index, (path, bytes, key)) in (self.state.records.locations_of(number))
             .into_iter()
             .enumerate()
@@ -3422,6 +3634,14 @@ impl StorageEngine {
                 if is_gone {
                     file.image.add_hole(&bytes, key);
                 }
+                if let Some(repaired) = &repaired
+                    && old_keys.iter().any(|key| split_key(*key).0 == repaired.0)
+                {
+                    repairs = true;
+                    if taken.is_empty() {
+                        repaired.keep_holes(&mut file.image, (&path, &bytes), key);
+                    }
+                }
             }
             self.state.records.retire(old_keys);
             let landed: Vec<Range<u64>> = taken
@@ -3430,6 +3650,9 @@ impl StorageEngine {
                 .filter(|run| !run.is_empty())
                 .collect();
             self.state.records.adopted(key, (&landed, is_gone), &others);
+        }
+        if repairs && let Some(Repaired(_, holes)) = repaired {
+            self.state.records.repairs(number, holes);
         }
         // A copy with nothing left of its entry is known by its hint, or by
         // what the crash tore.

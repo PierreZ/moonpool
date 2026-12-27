@@ -18,6 +18,7 @@ use super::{
         SyncedNames, Wait, WritebackErrors,
     },
 };
+use crate::runner::shard::Shows;
 use crate::storage::keys::{Key, split_key};
 use crate::{
     assert_reachable,
@@ -780,9 +781,7 @@ impl StorageEngine {
         self.refresh_shards();
         let placed = damage(self);
         if let Some(book) = self.shard_book() {
-            book.reading_unjudged(true);
-            self.refresh_shards();
-            book.reading_unjudged(false);
+            book.reading(Shows::Unjudged, || self.refresh_shards());
         }
         placed
     }
@@ -1928,11 +1927,21 @@ impl StorageEngine {
                 self.complete_read(&pending, &mut actions)
             }
             (PendingOpType::Write, StorageOperation::WriteComplete { .. }) => {
+                let mut pending = pending;
+                let data = pending.data.take();
+                // The disk still has to put the bytes down. A price that it asks
+                // for before reads the disks, and must see this write on its
+                // way: `complete_write` takes it off the list with its bytes.
+                self.state
+                    .pending_ops
+                    .insert(event.operation_id(), pending.clone().into());
+                pending.data = data;
                 let written = (pending.owner_ip, pending.keys.clone());
                 let bytes = pending.offset..pending.offset.saturating_add(pending.len as u64);
                 let path = self.state.files.get(&pending.file_id);
                 let path = path.map_or_default(|file| file.path.clone());
                 let result = self.complete_write(event.operation_id(), pending, &mut actions);
+                self.state.pending_ops.remove(&event.operation_id());
                 // A full disk took nothing, and the program trims what the
                 // batch left.
                 let full = |error: &StorageError| {
@@ -2133,11 +2142,15 @@ impl StorageEngine {
         let file = self
             .state
             .files
-            .get_mut(&file_id)
+            .get(&file_id)
             .ok_or(StorageError::InvalidFileHandle { handle_id })?;
         let (owner_ip, path) = (file.owner_ip, file.path.clone());
         let before = file.image.keys().clone();
-        let dropped = file.image.drop_cache();
+        let weigh = self.state.weigher(owner_ip, &path);
+        let Some(file) = self.state.files.get_mut(&file_id) else {
+            return Err(StorageError::InvalidFileHandle { handle_id });
+        };
+        let dropped = file.image.drop_cache(&weigh);
         for sector in dropped.lost_synced {
             self.state.record_fault(StorageFaultRecord {
                 path: path.clone(),
