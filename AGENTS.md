@@ -103,6 +103,10 @@ because release-plz writes the changelogs from them (`commit-and-release` skill)
 - In `moonpool-sim`, component state and wakers stay out of `SimInner`, and no
   waker is invoked while the world lock is held. Read the `changing-the-world`
   skill before you edit `crates/moonpool-sim/src/{sim,network,storage,executor}`.
+- **A small API.** Do not ask the user for what the simulator can find by itself. Each
+  macro argument and each trait method has a use that you can name.
+- **No published crate that is not deterministic.** Such code is an example with a
+  warning.
 
 ## Testing
 The tests exist to find bugs. Every seed must pass, with no deadlock or hang, and
@@ -125,6 +129,10 @@ every `assert_sometimes!` must fire.
   after every simulation step, so read with a cursor (`since`), not a `snapshot`.
   Correctness facts are plain `tracing` events, the same that production sees
   (`book/src/part3-building/17-events-and-invariants.md`).
+- **No tuned seed, no longer wait.** A test never depends on one seed, and a red seed is
+  not cured by a longer timeout: the test waits for the state.
+- **Faults go near the limit of what the code under test can heal, never past it.** A
+  state that nothing can repair must not be reachable, and a judge does not accept it.
 
 ## Storage
 There is one provider, one file abstraction and one simulated file image.
