@@ -171,7 +171,7 @@ SimulationBuilder::new()
 | `enable_exploration(config)` | Frontier exploration from novel assertion outcomes. Needs the `exploration` feature. | [Multiverse Exploration](../part5-building-on-top/01-exploration.md) |
 | `run()` | Run the campaign. `Result<SimulationReport, SimulationError>`. | [Running and Observing](./05-running.md) |
 
-Three groups of methods consume no randomness: the masks, the deployment-shape settings (`tcp_send_window_bytes`, `accept_backlog_capacity`, `udp_receive_buffer_bytes`, `link_latency`) and `trace_level`. Adding them to a campaign changes no seed's schedule. Every `Chaos` surface, every ranged count and `swarm_operations` draw from the simulation stream in a fixed order, so adding one shifts every seed. That is intended, and [Seed-Driven Reproducibility](../part2-foundations/03-seeds.md) explains the one-stream rule behind it.
+Three groups of methods consume no randomness: the masks, the deployment-shape settings (`accept_backlog_capacity`, `udp_receive_buffer_bytes`, `link_latency`) and `trace_level`. Adding them to a campaign changes no seed's schedule. `tcp_send_window_bytes` replaces the draw that each new connection makes for its window, so it does change one. Every `Chaos` surface, every ranged count and `swarm_operations` draw from the simulation stream in a fixed order, so adding one shifts every seed. That is intended, and [Seed-Driven Reproducibility](../part2-foundations/03-seeds.md) explains the one-stream rule behind it.
 
 ## Putting It All Together
 

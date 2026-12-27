@@ -46,7 +46,7 @@ Each family is one `NetworkFault` variant, one bit of the swarm mask, and a few 
 | `ConnectFailure` | `connect_failure_mode` (`Disabled`, `AlwaysFail`, `Probabilistic`), `connect_failure_probability` | Missing connect timeouts. In `Probabilistic` mode a buggified connect fails with `ConnectionRefused` (or, one time in five, `HostUnreachable`). A small share of the others (one in ten) hangs like an unanswered SYN: after 127 simulated seconds it fails with `TimedOut`, as Linux does. |
 | `ClockDrift` | `clock_drift_enabled`, `clock_drift_max` (100 ms) | Leases, TTLs, anything that compares clocks across nodes. |
 | `BuggifiedDelay` | `buggified_delay_enabled`, `buggified_delay_max`, `buggified_delay_probability` (25%) | Timeouts. `TimeProvider::sleep` stretches by a power-law delay, only inside the chaos window. |
-| `PairLatency` | `max_pair_latency` (off at `ZERO..ZERO`) | A stably slow peer. Each ordered IP pair draws one extra latency at first contact and keeps it for the run (FoundationDB's `SimClogging`). |
+| `PairLatency` | `max_pair_latency` (off at `ZERO..ZERO`) | A stably slow peer. Each ordered IP pair draws one extra latency at first contact and keeps it for the run (FoundationDB's `SimClogging`). One pair in a hundred (`slow_link_probability`) is a slow link too: it carries 64 KiB at a time, so 100 ms of latency leave it 640 KB each second. |
 | `BlackHole` | `black_hole_probability`, `black_hole_cooldown`, `idle_drop_rate` | Requests without a deadline, and pooled connections without keep-alive. See below. |
 | `DatagramLoss` | `datagrams.loss_probability` | A protocol over UDP that sends once and waits forever. It strikes datagrams only, never a stream. See [Datagrams](#datagrams). |
 | `DatagramDuplication` | `datagrams.duplication_probability`, `datagrams.lateness` | A request that is applied two times. An old answer that is taken for the answer to a new question. |
@@ -164,12 +164,12 @@ A Unix socket ([`UnixSocketProvider`](../part2-foundations/07-provider-traits.md
 
 ## Deployment Shape
 
-Four builder settings describe the network rather than break it. They apply on every seed and draw no randomness:
+Four builder settings describe the network rather than break it. They apply on every seed and draw no randomness. The window has a draw as its default, and the method replaces it:
 
 | Builder method | Default | Effect |
 |----------------|---------|--------|
 | `.link_latency(LinkLatencyConfig)` | none | Per-distance one-way latency: `same_machine` 10 to 50 µs, `same_zone` 100 to 500 µs, `same_datacenter` 0.5 to 2 ms, `cross_datacenter` 20 to 80 ms. Each IP pair samples once at first contact. Needs a `.cluster()` topology. |
-| `.tcp_send_window_bytes(n)` | 64 KiB | The end-to-end byte window per direction. Credit returns only when the peer's application reads. A small window makes a slow reader back its writer up early. |
+| `.tcp_send_window_bytes(n)` | sized for each link | The end-to-end byte window per direction. By default each stream draws a window of up to 5 MB, and never less than 25 MB each second need over the latency of its link, as in FoundationDB. A value fixes the window of every link, the slow ones too. Credit returns only when the peer's application reads. A small window makes a slow reader back its writer up early. |
 | `.accept_backlog_capacity(n)` | 128 | Unaccepted connections per listener. A full backlog parks `connect()` until an `accept()` returns. A full Unix listener fails the next `connect_unix()`. |
 | `.udp_receive_buffer_bytes(n)` | 212,992 | Receive queue of each UDP socket. A small one makes a slow reader lose datagrams early. |
 

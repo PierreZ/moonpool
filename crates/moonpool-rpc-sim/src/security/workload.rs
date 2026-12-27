@@ -90,7 +90,7 @@ impl SecurityConfig {
     pub fn campaign() -> Self {
         Self {
             operations: 45,
-            weights: [30, 12, 8, 6, 8, 6, 4, 6, 12],
+            weights: [30, 12, 8, 6, 8, 12, 4, 6, 12],
             gap_ms: (10, 200),
         }
     }
@@ -536,7 +536,7 @@ impl SecurityWorkload {
         let probe = Probe::new(id, ctx.random().random_range(200..1500));
         // Ask the script to cut this session while the call is held: the
         // call is then sent again, with a fresh credential, on the next one.
-        if ctx.random().random_bool(0.5) {
+        if ctx.random().random_bool(0.8) {
             let asked = ctx.state().get::<u64>(CUT_REQUESTS_KEY).unwrap_or(0);
             ctx.state().publish(CUT_REQUESTS_KEY, asked + 1);
         }

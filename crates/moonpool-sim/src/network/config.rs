@@ -621,6 +621,14 @@ pub struct ChaosConfiguration {
     /// `ZERO..MAX` case. FDB ref: `sim2.actor.cpp` ~294-299, 352-354.
     pub max_pair_latency: Range<Duration>,
 
+    /// The probability that a link of the `max_pair_latency` family is slow, drawn
+    /// once for each ordered IP pair and kept for the whole run. A stream on a slow
+    /// link carries [`SLOW_LINK_WINDOW_BYTES`] at a time, so a latency of 100 ms
+    /// leaves it 640 KB each second. The other links carry 25 MB each second or
+    /// more ([`NetworkConfiguration::tcp_send_window_bytes`]). Inert while
+    /// `max_pair_latency` is off or the window is fixed.
+    pub slow_link_probability: f64,
+
     /// Network partition strategy.
     /// Controls how nodes are selected for partitioning.
     /// `TigerBeetle` ref: `packet_simulator.zig` partition modes
@@ -676,6 +684,7 @@ impl Default for ChaosConfiguration {
             connect_failure_mode: ConnectFailureMode::Probabilistic, // FDB: SIM_CONNECT_ERROR_MODE = 2
             connect_failure_probability: 0.5,                        // FDB: random01() > 0.5 errors
             max_pair_latency: Duration::ZERO..Duration::ZERO, // FDB: MAX_CLOGGING_LATENCY default 0
+            slow_link_probability: 0.01,
             partition_strategy: PartitionStrategy::default(),
             datagrams: DatagramChaos::default(),
         }
@@ -711,6 +720,7 @@ impl ChaosConfiguration {
             connect_failure_mode: ConnectFailureMode::Disabled,
             connect_failure_probability: 0.5,
             max_pair_latency: Duration::ZERO..Duration::ZERO,
+            slow_link_probability: 0.0,
             partition_strategy: PartitionStrategy::Random, // Default strategy
             datagrams: DatagramChaos::disabled(),
         }
@@ -774,6 +784,8 @@ impl ChaosConfiguration {
             // buggifies MAX_CLOGGING_LATENCY to 0.1s). Kept last so existing RNG
             // draws above are unaffected.
             max_pair_latency: Duration::ZERO..Duration::from_millis(sim_random_range(0..100)),
+            // One link in a hundred. A constant, so the draws keep their values.
+            slow_link_probability: 0.01,
             // Vary max bytes for different scenarios. Appended last (after
             // max_pair_latency) so the RNG draws above keep their per-seed values.
             partial_read_max_bytes: sim_random_range(100..2000),
@@ -1099,12 +1111,16 @@ pub struct NetworkConfiguration {
     /// fills its window and blocks instead of accepting data forever.
     ///
     /// The value is read when a connection is created; changing it later
-    /// applies to new connections only. Default 64 KiB
-    /// ([`DEFAULT_TCP_SEND_WINDOW_BYTES`]); `fast_local` and the per-seed
-    /// configurations keep the default, a smaller window is a deliberate
-    /// choice for a test that wants backpressure to bite early. Must be
-    /// greater than zero.
-    pub tcp_send_window_bytes: usize,
+    /// applies to new connections only.
+    ///
+    /// `None`, the default, sizes each direction for its link, as `FoundationDB`
+    /// does (`sim2.actor.cpp:355`): a draw from 0 to 5 MB, and at least what
+    /// 25 MB each second need over the latency of the link. A small share of the
+    /// links is slow instead and keeps [`SLOW_LINK_WINDOW_BYTES`]
+    /// ([`ChaosConfiguration::slow_link_probability`]). `Some` is the window of every
+    /// link: a small one is a deliberate choice for a test that wants
+    /// backpressure to bite early. Must be greater than zero.
+    pub tcp_send_window_bytes: Option<usize>,
 
     /// Maximum handshaked but unaccepted connections per listener.
     ///
@@ -1132,8 +1148,10 @@ pub struct NetworkConfiguration {
     pub chaos: ChaosConfiguration,
 }
 
-/// Default [`NetworkConfiguration::tcp_send_window_bytes`]: 64 KiB.
-pub const DEFAULT_TCP_SEND_WINDOW_BYTES: usize = 64 * 1024;
+/// The window of each stream on a slow link
+/// ([`ChaosConfiguration::slow_link_probability`]), and of every stream of
+/// [`NetworkConfiguration::fast_local`]: 64 KiB, a TCP window with no scaling.
+pub const SLOW_LINK_WINDOW_BYTES: usize = 64 * 1024;
 
 /// Default number of unaccepted TCP connections held by one listener.
 pub const DEFAULT_ACCEPT_BACKLOG_CAPACITY: usize = 128;
@@ -1177,7 +1195,7 @@ impl Default for NetworkConfiguration {
             },
             // Realism knob, opt-in: distance-blind by default.
             link_latency: None,
-            tcp_send_window_bytes: DEFAULT_TCP_SEND_WINDOW_BYTES,
+            tcp_send_window_bytes: None,
             accept_backlog_capacity: DEFAULT_ACCEPT_BACKLOG_CAPACITY,
             udp_receive_buffer_bytes: DEFAULT_UDP_RECEIVE_BUFFER_BYTES,
             chaos: ChaosConfiguration::default(),
@@ -1393,9 +1411,7 @@ impl NetworkConfiguration {
             // Distance latency models the deployment, not the seed, so chaos
             // runs leave it to the caller (and draw no RNG for it).
             link_latency: None,
-            // The window is a deployment property too: keep it fixed so a
-            // seed's draw schedule is not spent on it.
-            tcp_send_window_bytes: DEFAULT_TCP_SEND_WINDOW_BYTES,
+            tcp_send_window_bytes: None,
             accept_backlog_capacity: DEFAULT_ACCEPT_BACKLOG_CAPACITY,
             udp_receive_buffer_bytes: DEFAULT_UDP_RECEIVE_BUFFER_BYTES,
             chaos: ChaosConfiguration::random_for_seed(),
@@ -1427,7 +1443,7 @@ impl NetworkConfiguration {
             connect_latency: uniform(ten_us, ten_us),
             write_latency: uniform(one_us, one_us),
             link_latency: None,
-            tcp_send_window_bytes: DEFAULT_TCP_SEND_WINDOW_BYTES,
+            tcp_send_window_bytes: Some(SLOW_LINK_WINDOW_BYTES),
             accept_backlog_capacity: DEFAULT_ACCEPT_BACKLOG_CAPACITY,
             udp_receive_buffer_bytes: DEFAULT_UDP_RECEIVE_BUFFER_BYTES,
             chaos: ChaosConfiguration::disabled(),
