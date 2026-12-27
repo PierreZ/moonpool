@@ -111,7 +111,7 @@ fn one_wrong_read_is_no_damage() {
         std::fs::create_dir_all(&whole).expect("dir");
         fill(whole.to_str().expect("UTF-8")).await;
         let mut total = 1;
-        for wrong in [Wrong::Garbage, Wrong::Zeros] {
+        for wrong in [Wrong::Garbage, Wrong::Zeros, Wrong::LastBlock] {
             let mut target = 0;
             while target < total {
                 let dir = root.join(format!("{wrong:?}-{target}"));

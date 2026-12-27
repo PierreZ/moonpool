@@ -157,7 +157,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// [`OpenError::DoubleFault`](crate::OpenError::DoubleFault). A scrub
     /// finds the first fault before the second. Call it on a schedule, with
     /// a budget that fits beside the commits; each call goes on where the
-    /// last one stopped and checks at least one batch.
+    /// last one stopped and checks at least one batch, or the file headers
+    /// of the last pair when no batch is left.
     ///
     /// A pass starts with the metainfo, and with the file headers of a pair when
     /// it comes to the pair: each copy that is not the value this open holds is
@@ -209,7 +210,13 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 cursor = self.pair_start(self.first_pair());
             }
             let full = out.batches > 0 && out.bytes_read >= budget;
-            if synced != Some(cursor.pair) && !full {
+            if synced != Some(cursor.pair) {
+                if full {
+                    // Also before a pair with no batch: its file headers wait
+                    // for the next call, and the pass is not done.
+                    self.scrub_at = Some(cursor);
+                    return Ok(out);
+                }
                 let pair = &self.pairs[&cursor.pair];
                 read_from_device(&pair.data).await?;
                 read_from_device(&pair.hint).await?;

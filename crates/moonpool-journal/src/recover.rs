@@ -562,6 +562,39 @@ pub(crate) fn slot_in(windows: &[Hints], at: u64) -> Slot {
         .map_or(Slot::Zero, |hints| hints.slot(at))
 }
 
+/// The write at `place` from its hint record and, for a long key, from the key
+/// area. `None` when one of them is damaged.
+pub(crate) async fn named_by_hint<F: LocalStorageFile>(
+    files: Files<'_, F>,
+    windows: &[Hints],
+    place: Place,
+) -> std::io::Result<Option<Resolved>> {
+    let slot = slot_in(windows, place.hint_at);
+    let offset = place.offset;
+    let Some(hint) = hint_at(slot, place.batch, place.index, place.count, Some(offset)) else {
+        return Ok(None);
+    };
+    let key_at = place.long_at(&hint.ident);
+    let key = match (hint.inline_key(), key_at) {
+        (Some(key), _) => Some(key.to_vec()),
+        (None, Some(start)) => {
+            let range = start..start + u64::from(hint.ident.key_len);
+            key_from_area(files.hint, windows, range, hint.ident.key_crc).await?
+        }
+        (None, None) => None,
+    };
+    Ok(key.map(|key| Resolved {
+        ident: hint.ident,
+        key,
+        offset,
+        entry_crc: hint.entry_crc,
+        hint_at: place.hint_at,
+        key_at,
+        damaged: false,
+        key_rebuilt: false,
+    }))
+}
+
 /// The write at `place` from its hint record, or from its entry where the
 /// record is damaged (`entry`, or read here). `None` when its identity
 /// survived nowhere.
@@ -572,6 +605,10 @@ pub(crate) async fn resolve_slot<F: LocalStorageFile>(
     entry: Option<EntryRead>,
     tag: u32,
 ) -> std::io::Result<Option<Found>> {
+    if let Some(write) = named_by_hint(files, windows, place).await? {
+        let header = None;
+        return Ok(Some(Found { write, header }));
+    }
     let Place {
         batch,
         index,
@@ -581,32 +618,6 @@ pub(crate) async fn resolve_slot<F: LocalStorageFile>(
         ..
     } = place;
     let hint = hint_at(slot_in(windows, at), batch, index, count, Some(offset));
-    if let Some(hint) = hint {
-        let long_at = place.long_at(&hint.ident);
-        let key = match (hint.inline_key(), long_at) {
-            (Some(key), _) => Some(key.to_vec()),
-            (None, Some(start)) => {
-                let range = start..start + u64::from(hint.ident.key_len);
-                key_from_area(files.hint, windows, range, hint.ident.key_crc).await?
-            }
-            (None, None) => None,
-        };
-        if let Some(key) = key {
-            return Ok(Some(Found {
-                write: Resolved {
-                    ident: hint.ident,
-                    key,
-                    offset,
-                    entry_crc: hint.entry_crc,
-                    hint_at: at,
-                    key_at: long_at,
-                    damaged: false,
-                    key_rebuilt: false,
-                },
-                header: None,
-            }));
-        }
-    }
     let entry = match entry {
         Some(entry) => entry,
         None => read_entry(files.data, files.data_len, offset, tag).await?,

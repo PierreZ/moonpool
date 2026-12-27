@@ -10,12 +10,15 @@ use moonpool_core::{
     AlignedBuf, DirectIo, IoConstraints, LocalStorageFile, LocalStorageProvider, OpenOptions,
     TokioStorageProvider,
 };
+use moonpool_journal::BLOCK;
 
 /// The bytes a wrong read gives.
 #[derive(Clone, Copy, Debug)]
 pub enum Wrong {
     Garbage,
     Zeros,
+    /// Garbage in the last block only.
+    LastBlock,
 }
 
 /// Counts the reads and answers the one numbered `target` wrong.
@@ -34,6 +37,10 @@ impl Reads {
             match self.wrong {
                 Wrong::Garbage => buf.iter_mut().for_each(|byte| *byte ^= 0x5A),
                 Wrong::Zeros => buf.fill(0),
+                Wrong::LastBlock => {
+                    let from = buf.len().saturating_sub(BLOCK);
+                    buf[from..].iter_mut().for_each(|byte| *byte ^= 0x5A);
+                }
             }
         }
     }

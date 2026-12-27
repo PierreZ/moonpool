@@ -24,7 +24,7 @@ use crate::format::{
 };
 use crate::io::read_bytes;
 use crate::recover::{
-    EntryRead, Files, Found, Hints, Place, hint_at, read_entry, resolve_slot, slot_in,
+    EntryRead, Files, Found, Hints, Place, named_by_hint, read_entry, resolve_slot, slot_in,
 };
 use crate::runs::{RUN_BYTES, Want};
 
@@ -206,10 +206,10 @@ pub(crate) struct Expanded {
 /// The writes of `piece` whose hint record or entry is intact.
 ///
 /// Bytes can read wrong once and then right, so the hint file is read again
-/// before a hint record is taken for damaged: its write then comes from its entry,
-/// with disk calls for each entry, and one wrong block names many of them.
-/// [`resolve_slot`] reads an entry again too. After a lost write, the places of the next ones do not follow from
-/// it, so [`salvage`] takes the rest of the stretch.
+/// before a hint record or a long key is taken for damaged. Its write then
+/// comes from its entry, with disk calls for each entry, and one wrong block
+/// names many of them. After a lost write, the places of the next ones do not
+/// follow from it, so [`salvage`] takes the rest of the stretch.
 pub(crate) async fn expand<F: LocalStorageFile>(
     files: Files<'_, F>,
     piece: &Piece,
@@ -227,37 +227,28 @@ pub(crate) async fn expand<F: LocalStorageFile>(
     for (start, end) in piece.stretches() {
         let mut place = start;
         while place.hint_at < end.hint_at {
-            let names = |windows: &&Vec<Hints>| {
-                let slot = slot_in(windows, place.hint_at);
-                hint_at(
-                    slot,
-                    place.batch,
-                    place.index,
-                    place.count,
-                    Some(place.offset),
-                )
-                .is_some()
-            };
-            if reads.len() == 1 && !names(&&reads[0]) {
-                reads.push(windows_of(read_bytes_of(files, &ranges).await?, tag));
-                out.hint_bytes += bytes;
-            }
-            let mut found = None;
-            let (intact, others): (Vec<_>, Vec<_>) = reads.iter().partition(names);
-            for windows in intact.into_iter().chain(others) {
-                found = resolve_slot(files, windows, place, None, tag).await?;
-                if found.is_some() {
-                    break;
+            let mut found = named_by_hint(files, &reads[0], place).await?;
+            if found.is_none() {
+                if reads.len() == 1 {
+                    reads.push(windows_of(read_bytes_of(files, &ranges).await?, tag));
+                    out.hint_bytes += bytes;
                 }
-            }
-            if let Some(Found { write, header }) = found {
-                if header.is_some() {
-                    reachable!("journal: an expand rebuilt a hint record from its entry");
-                } else if reads.len() == 2
-                    && !matches!(slot_in(&reads[0], write.hint_at), Slot::Valid(_))
-                {
+                found = named_by_hint(files, &reads[1], place).await?;
+                if found.is_some() {
                     reachable!("journal: an expand read a hint record wrong once, then right");
                 }
+            }
+            if found.is_none() {
+                for windows in &reads {
+                    let entry = resolve_slot(files, windows, place, None, tag).await?;
+                    if let Some(Found { write, .. }) = entry {
+                        reachable!("journal: an expand rebuilt a hint record from its entry");
+                        found = Some(write);
+                        break;
+                    }
+                }
+            }
+            if let Some(write) = found {
                 place = after(&place, &write.ident);
                 out.writes.push(Named {
                     want: write.want(),
@@ -265,9 +256,6 @@ pub(crate) async fn expand<F: LocalStorageFile>(
                     whole: false,
                     key: write.key,
                 });
-            } else if reads.len() == 1 {
-                reads.push(windows_of(read_bytes_of(files, &ranges).await?, tag));
-                out.hint_bytes += bytes;
             } else {
                 let rest = salvage(files, &reads, (place, end), tag).await?;
                 out.writes.extend(rest);

@@ -2593,6 +2593,24 @@ fn a_scrub_rewrites_metainfo_and_header_copies_even_both_metainfo_copies() {
     });
 }
 
+/// An open ends the last pair and starts one with no batch. Its header copies
+/// are checked too, also by a scrub whose budget ends at the last batch.
+#[test]
+fn a_scrub_checks_the_header_copies_of_a_pair_with_no_batch() {
+    runtime().block_on(async {
+        for budget in [0, 1 << 20] {
+            let mut sim = sim(46);
+            drop(five(&mut sim).await);
+            let (journal, _) = reopen(&mut sim).await.expect("reopen");
+            let newest = *journal.pairs().last().expect("a pair");
+            flip(&mut sim, format!("{DIR}/{newest:020}.hint"), 40).await;
+            let (journal, found) = scrub_pass(&mut sim, journal, budget).await;
+            assert_eq!(found.headers_repaired, 1, "budget {budget}: {found:?}");
+            drop(journal);
+        }
+    });
+}
+
 #[test]
 fn a_scrub_rewrites_a_damaged_reserve() {
     runtime().block_on(async {

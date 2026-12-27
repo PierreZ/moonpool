@@ -99,6 +99,7 @@ pub struct JournalConfig {
     /// The bytes of a data file in one stretch: the journal keeps in memory
     /// where each stretch starts, and reads the hint records of a stretch
     /// together when it needs the writes in it ([`Journal::merge`]). A
+    /// [`Journal::replay`] reads those of up to eight stretches together. A
     /// stretch ends at the first batch or hint block after this many bytes.
     /// A larger one takes less memory, and each read of an old entry reads
     /// more. Default: 32 KiB, what Redpanda puts under one entry of its index.

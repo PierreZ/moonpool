@@ -147,6 +147,64 @@ fn a_replay_of_keys_written_one_by_one_reads_many_stretches_at_once() {
     });
 }
 
+/// The number of the first read of a merge of keys of 100 bytes, too long for
+/// their hint records, and how many reads it makes. The last block of the read
+/// number `target` comes back wrong.
+async fn reads_of_long_keys(root: &Path, target: u64) -> [u64; 2] {
+    let (mut reads, mut provider) = counted();
+    reads.target = target;
+    reads.wrong = Wrong::LastBlock;
+    provider.faults.reads = Some(reads.clone());
+    let dir = root.join(format!("wrong-{target}"));
+    let dir = dir.to_str().expect("UTF-8");
+    let (id, config) = (JournalId(12), JournalConfig::default());
+    let made = provider.clone();
+    let mut journal = Journal::<_, Vec<u8>>::create(made, dir, id, config.clone(), b"")
+        .await
+        .expect("create");
+    let mut batch = Batch::new();
+    for key in 0..100 {
+        batch.put(vec![key; 100], 0, [0; ID_SIZE], vec![key; 8]);
+    }
+    journal.commit(batch).await.expect("commit");
+    drop(journal);
+    // The open ends the pair, so the merge takes it.
+    let (mut journal, _) = Journal::<_, Vec<u8>>::open(provider, dir, id, config)
+        .await
+        .expect("open")
+        .expect("a journal is there");
+    let before = reads.count.get();
+    let merged = journal.merge(u64::MAX).await.expect("merge");
+    let made = reads.count.get() - before;
+    assert_eq!(merged.copied, 100);
+    for key in 0..100 {
+        let entry = journal.read(vec![key; 100]).await.expect("live");
+        assert_eq!(entry.payload, vec![key; 8]);
+    }
+    [before, made]
+}
+
+/// A long key lies beside the hint records. One wrong block of them names many
+/// entries, and does not cost a read for each.
+#[test]
+fn a_merge_of_long_keys_reads_a_wrong_block_once_more() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("journal-long-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("dir");
+        let [before, clean] = reads_of_long_keys(&root, u64::MAX).await;
+        for target in before..before + clean {
+            let [_, made] = reads_of_long_keys(&root, target).await;
+            let at = target - before;
+            assert!(made <= clean + 1, "read {at} of {clean}: {made} reads");
+        }
+        std::fs::remove_dir_all(&root).expect("remove");
+    });
+}
+
 /// The owner of the journal does nothing else while one step of a scrub runs, so
 /// the reads of a step do not follow the count of the files.
 #[test]

@@ -279,8 +279,8 @@ then checked in memory, with the same checks as a read of it alone. A
 block the medium fails to read is zero-filled, so only the entries that
 touch it are damaged. A read can also come back wrong once over a disk that
 is whole, so what does not check is read once more, with one call. The hint
-records go the same way: the journal reads them again before it takes one for
-damaged and goes to its entry. A `replay` reads the hint records of up to eight
+records and the long keys beside them go the same way: the journal reads them
+again before it takes one for damaged and goes to its entry. A `replay` reads the hint records of up to eight
 stretches at once, when its keys follow each other there. So the count of the
 disk calls does not follow the count of the keys, which matters on a disk of a
 hundred operations each second, because the owner of the journal waits for
@@ -485,8 +485,8 @@ so damage there does not stay for good. The filler is not zeros, because a
 write that the device lost reads as zeros. A pass over a journal that is
 whole writes nothing.
 
-Each call goes on where the last one stopped, checks at least one batch, and
-sets `Scrub::pass_done` at the end of a pass. No call reads more because the
+Each call goes on where the last one stopped, checks at least one batch (or the
+file headers of the last pair, when no batch is left), and sets `Scrub::pass_done` at the end of a pass. No call reads more because the
 journal has many files. Each file is synced and its
 cached pages dropped before it is read, so the scrub sees the device. A hint
 record and its entry both damaged is `ScrubError::DoubleFault`: the next open
