@@ -63,7 +63,7 @@ A hint is **not** for a decision of the code. Skipping a resend, shrinking a bat
 
 ## A Worked Example: moonpool-journal
 
-`moonpool-journal` ships three hints inside its batched commit protocol (`crates/moonpool-journal/src/journal.rs`). The journal depends on `moonpool-core` and `moonpool-buggify` only, so every user of the journal gets these power cuts with no code of its own.
+`moonpool-journal` ships three hints inside its batched commit protocol (`crates/moonpool-journal/src/journal.rs`). The journal depends on `moonpool-core`, `moonpool-assertions` and `moonpool-buggify` only, so every user of the journal gets these power cuts with no code of its own.
 
 ```rust
 segment.write(batch.entry_at, &batch.entries).await?;

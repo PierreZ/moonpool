@@ -22,6 +22,9 @@
 //! 5. **Replay and scrub.** A journal of N small records: the bytes and the
 //!    read calls of a `replay` of every position and of one whole `scrub`
 //!    pass.
+//! 6. **Stretches.** The same journal with one place for each key, and with
+//!    stretches of 32, 64 and 128 KiB: the heap it holds, the time of an
+//!    open, of the read of one old record, and what a commit reads.
 //!
 //! `--quick` runs small sizes; CI runs it that way, so the example stays
 //! runnable. The numbers recorded in
@@ -337,6 +340,10 @@ struct Plan {
     merge_file: u64,
     merge_keys: Vec<u64>,
     open_keys: Vec<u64>,
+    /// The commits of one small record each, and the calls that each cost of
+    /// a stretch is measured over.
+    small_commits: u64,
+    calls: u64,
 }
 
 impl Plan {
@@ -348,6 +355,8 @@ impl Plan {
                 merge_file: 128 * KIB,
                 merge_keys: vec![10_000],
                 open_keys: vec![1_000, 10_000],
+                small_commits: 200,
+                calls: 5,
             }
         } else {
             Self {
@@ -356,6 +365,8 @@ impl Plan {
                 merge_file: 2 * MIB,
                 merge_keys: vec![100_000, 1_000_000],
                 open_keys: vec![10_000, 100_000, 1_000_000],
+                small_commits: 20_000,
+                calls: 1_000,
             }
         }
     }
@@ -420,6 +431,7 @@ async fn main() -> Result<()> {
     opens(&mut out, &mut bench, &plan).await?;
     byte_keys(&mut out, &mut bench, &plan).await?;
     replays(&mut out, &mut bench, &plan).await?;
+    stretches(&mut out, &mut bench, &plan).await?;
     print!("{out}");
     remove_if_present(&args.path)?;
     Ok(())
@@ -962,6 +974,151 @@ async fn replays(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()>
     }
     writeln!(out)?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 6. Stretches.
+
+/// What one call cost, over many calls.
+struct Cost {
+    micros: Histogram<u64>,
+    counts: Counts,
+}
+
+impl Cost {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            micros: Histogram::new(3)?,
+            counts: Counts::default(),
+        })
+    }
+
+    fn add(&mut self, started: Instant, counts: Counts) -> Result<()> {
+        self.micros
+            .record(u64::try_from(started.elapsed().as_micros())?)?;
+        self.counts.reads += counts.reads;
+        self.counts.bytes_read += counts.bytes_read;
+        Ok(())
+    }
+
+    /// The cells of a table: p50 and p99, read calls, bytes read.
+    fn cells(&self) -> String {
+        let calls = self.micros.len();
+        format!(
+            "{} | {} | {} | {}",
+            self.micros.value_at_quantile(0.5),
+            self.micros.value_at_quantile(0.99),
+            ratio(self.counts.reads, calls),
+            mebibytes(self.counts.bytes_read / calls.max(1)),
+        )
+    }
+}
+
+/// The journal of [`opens`] and one of small commits, each with one place for
+/// each key and with stretches of a few sizes.
+async fn stretches(out: &mut String, bench: &mut Bench, plan: &Plan) -> Result<()> {
+    let keys = *plan.open_keys.iter().max().ok_or("no key count")?;
+    writeln!(out, "## Stretches\n")?;
+    writeln!(
+        out,
+        "`JournalConfig::stretch` of 32, 64 and 128 KiB, and one place for each \
+         key (`exact_index`), on the same journal opened again. Then {} calls of \
+         each kind, one at a time: the read of one old record, a commit that \
+         writes one old key again (it cuts an extent), and a commit that raises \
+         the floor over the oldest batch.\n",
+        plan.calls
+    )?;
+    for (records, per_commit, size) in [(keys, 1024, 64), (plan.small_commits, 1, 100)] {
+        writeln!(
+            out,
+            "{records} records of {size} B, {per_commit} per commit:\n"
+        )?;
+        writeln!(
+            out,
+            "| index | heap held | bytes per key | open ms | old read p50 µs | p99 µs | read calls | bytes read |"
+        )?;
+        writeln!(out, "|---|---|---|---|---|---|---|---|")?;
+        let mut commits = String::from(
+            "| index | cut p50 µs | p99 µs | read calls | bytes read | floor p50 µs | p99 µs | read calls | bytes read |\n|---|---|---|---|---|---|---|---|---|\n",
+        );
+        for stretch in [None, Some(32 * KIB), Some(64 * KIB), Some(128 * KIB)] {
+            let shape = (records, per_commit, size);
+            let (reads, writes) = stretch_rows(bench, plan, shape, stretch).await?;
+            let name = stretch.map_or("one place for each key".into(), mebibytes);
+            writeln!(out, "| {name} | {reads} |")?;
+            writeln!(commits, "| {name} | {writes} |")?;
+        }
+        writeln!(out, "\n{commits}")?;
+    }
+    Ok(())
+}
+
+/// The two rows of [`stretches`], for its tables of reads and of commits:
+/// `records` of `size` bytes, `per_commit` in each commit, with stretches of `stretch` bytes (`None`: the exact index).
+async fn stretch_rows(
+    bench: &mut Bench,
+    plan: &Plan,
+    (records, per_commit, size): (u64, u64, usize),
+    stretch: Option<u64>,
+) -> Result<(String, String)> {
+    let mut config = JournalConfig {
+        exact_index: stretch.is_none(),
+        ..JournalConfig::default()
+    };
+    config.stretch = stretch.unwrap_or(config.stretch);
+    let payload = vec![0x3C_u8; size];
+    let (mut journal, dir, id) = bench.create("stretch", config.clone()).await?;
+    for first in (0..records).step_by(usize::try_from(per_commit)?) {
+        let mut batch = Batch::new();
+        for position in first..(first + per_commit).min(records) {
+            batch.put(position, position, [0; ID_SIZE], payload.clone());
+        }
+        journal.commit(batch).await?;
+    }
+    drop(journal);
+
+    let heap_before = live_heap();
+    let started = Instant::now();
+    let (mut journal, _recovery) = Journal::<_>::open(bench.provider(), &dir, id, config)
+        .await?
+        .ok_or("the journal is gone")?;
+    let open_ms = started.elapsed().as_millis();
+    let held = live_heap().saturating_sub(heap_before);
+
+    // Old keys in a scattered order. The first half is for the floor, and the
+    // last tenth stays out: its writes are the newest, not old.
+    let old = |call: u64| records / 2 + call.wrapping_mul(0x9E37_79B1) % (records * 2 / 5);
+    let (mut read, mut cut, mut floor) = (Cost::new()?, Cost::new()?, Cost::new()?);
+    for call in 0..plan.calls {
+        let before = bench.counter.get();
+        let started = Instant::now();
+        journal.read(old(call)).await?;
+        read.add(started, bench.counter.get().since(before))?;
+    }
+    for call in 0..plan.calls {
+        let key = old(plan.calls + call);
+        let mut batch = Batch::new();
+        batch.put(key, key, [1; ID_SIZE], payload.clone());
+        let before = bench.counter.get();
+        let started = Instant::now();
+        journal.commit(batch).await?;
+        cut.add(started, bench.counter.get().since(before))?;
+    }
+    for call in 1..=plan.calls.min(records / 2 / per_commit) {
+        let mut batch = Batch::new();
+        batch.truncate_prefix(call * per_commit);
+        let before = bench.counter.get();
+        let started = Instant::now();
+        journal.commit(batch).await?;
+        floor.add(started, bench.counter.get().since(before))?;
+    }
+    let reads = format!(
+        "{} | {} | {open_ms} | {}",
+        mebibytes(held),
+        ratio(held, records),
+        read.cells(),
+    );
+    Ok((reads, format!("{} | {}", cut.cells(), floor.cells())))
 }
 
 // ---------------------------------------------------------------------------

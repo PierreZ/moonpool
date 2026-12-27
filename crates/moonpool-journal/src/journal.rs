@@ -100,7 +100,8 @@ pub struct JournalConfig {
     /// where each stretch starts, and reads the hint records of a stretch
     /// together when it needs the writes in it ([`Journal::merge`]). A
     /// stretch ends at the first batch or hint block after this many bytes.
-    /// Default: 32 KiB, what Redpanda puts under one entry of its index.
+    /// A larger one takes less memory, and each read of an old entry reads
+    /// more. Default: 32 KiB, what Redpanda puts under one entry of its index.
     pub stretch: u64,
     /// Keep the place of each live entry in memory: about 225 bytes for each
     /// key, and no read of an old entry reads its hint record first. Without
@@ -528,10 +529,8 @@ type Rewrite = (u64, Vec<(u64, Vec<u8>, Vec<Resolved>, bool)>);
 
 /// Which records of a batch a rewrite of its hint region declares again.
 enum Rewritten {
-    /// Those whose entry is damaged.
-    DamagedEntries,
-    /// Those whose entry is intact.
-    IntactEntries,
+    /// All of them.
+    All,
     /// Those with a hint record or a key in these bytes of the hint file.
     Block(Range<u64>),
 }
@@ -1065,8 +1064,9 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// not a sealed pair with hints missing. Next to a damaged entry the
     /// fence goes first: a crash that tears this write would otherwise leave
     /// nothing that proves the batch durable, and the next open would drop
-    /// it. From the fence on, every open holds a record with a damaged entry,
-    /// so it is declared before the fence.
+    /// it. From the fence on, every open holds each record of the batch, also
+    /// when a crash keeps its hint record from the disk, so all of them are
+    /// declared before the fence.
     async fn seal_tail(
         &mut self,
         rewrite: Option<Rewrite>,
@@ -1078,13 +1078,15 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             .any(|(_, _, writes, _)| writes.iter().any(|write| write.damaged));
         if damaged {
             for (at, _, writes, _) in &batches {
-                self.declare_rewrite(number, writes, *at, &Rewritten::DamagedEntries);
+                self.declare_rewrite(number, writes, *at, &Rewritten::All);
             }
             self.start_pair(fence).await?;
         }
         let mut rewritten = false;
         for (at, bytes, writes, rebuilt) in batches {
-            self.declare_rewrite(number, &writes, at, &Rewritten::IntactEntries);
+            if !damaged {
+                self.declare_rewrite(number, &writes, at, &Rewritten::All);
+            }
             self.declare_hints_again(number, &writes, at..at + u64_of(bytes.len()));
             let mut buf = block_buf(bytes.len());
             buf.as_mut_slice().copy_from_slice(&bytes);
@@ -1331,8 +1333,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             let slots_end = hint_off + slot_blocks(count) * BLOCK_U64;
             let end = slots_end + key_area_len(writes.iter().map(|w| &w.ident));
             let touches = |write: &Resolved| match rewritten {
-                Rewritten::DamagedEntries => write.damaged,
-                Rewritten::IntactEntries => !write.damaged,
+                Rewritten::All => true,
                 Rewritten::Block(block) => {
                     let slot = write.hint_at..write.hint_at + RECORD_U64;
                     let meets = |r: &Range<u64>| r.start < block.end && block.start < r.end;
@@ -1342,7 +1343,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             records::declare_rewrite::<K>(shard, (&hint, &data), writes, (slots_end, end), |w| {
                 touches(w) && self.is_live(file, w)
             });
-        } else if matches!(rewritten, Rewritten::DamagedEntries) {
+        } else if matches!(rewritten, Rewritten::All) {
             let damaged = |w: &Resolved| w.damaged && self.is_live(file, w);
             records::declare_entries(&data, &records::puts_of::<K>(writes, damaged), true);
         }
@@ -1562,13 +1563,18 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             if longest > self.config.max_key_len {
                 return Err(CommitError::KeyTooLarge { len: longest });
             }
-            if let Write::Put { key, .. } = write
-                && *key < floor
-            {
-                return Err(CommitError::BelowFloor {
-                    key: key.clone(),
-                    floor,
-                });
+            if let Write::Put { key, .. } = write {
+                if *key < floor {
+                    return Err(CommitError::BelowFloor {
+                        key: key.clone(),
+                        floor,
+                    });
+                }
+                if self.keydir.is_alone(key) {
+                    moonpool_assertions::reachable!(
+                        "journal: a put of a key that is an extent alone"
+                    );
+                }
             }
         }
         if batch.writes.len() > MAX_BATCH_RECORDS {
@@ -1955,6 +1961,15 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// it was written, and no later open finds any of it. A cut needs no
     /// space, so an error here is never an [`is_full`] one.
     async fn cut_back(&mut self, active: u64) -> std::io::Result<()> {
+        if self.declares_units() {
+            let (data, hint) = self.paths(active);
+            moonpool_buggify::record::withdraw(|| {
+                [
+                    (&data, self.data_end..u64::MAX),
+                    (&hint, self.hint_end..u64::MAX),
+                ]
+            });
+        }
         let pair = &self.pairs[&active];
         pair::trim(pair, self.data_end, self.hint_end).await?;
         self.data_grown = self.data_end;

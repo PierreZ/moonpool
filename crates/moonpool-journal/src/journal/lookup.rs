@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::ops::{Bound, RangeBounds, RangeInclusive};
 
+use moonpool_assertions::reachable;
 use moonpool_core::LocalStorageProvider;
 
 use super::Journal;
@@ -126,11 +127,16 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         stretch: StretchId,
         wanted: impl Iterator<Item = K>,
     ) -> std::io::Result<&Entries<K>> {
+        // Memory may keep less: damage on the disk then shows at once.
+        if moonpool_buggify::buggify!() {
+            self.expanded.clear();
+        }
         let known = self
             .expanded
             .iter()
             .position(|(known, _)| *known == stretch);
         if let Some(at) = known {
+            reachable!("journal: a stretch that memory keeps answered again");
             let kept = self.expanded.remove(at).expect("found just now");
             self.expanded.push_front(kept);
             let mut wanted = wanted;

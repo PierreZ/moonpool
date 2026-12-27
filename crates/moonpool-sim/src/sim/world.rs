@@ -1104,6 +1104,14 @@ impl moonpool_buggify::record::Sink for RecordSink {
         }
     }
 
+    fn withdraw(&self, locations: &[moonpool_buggify::record::Location]) {
+        if let Some(inner) = self.0.upgrade()
+            && let Some(owner) = crate::executor::current_owner()
+        {
+            inner.change_storage(|storage| storage.withdraw_records(owner, locations));
+        }
+    }
+
     fn give_up(&self, directory: &str) {
         if let Some(inner) = self.0.upgrade()
             && let Some(owner) = crate::executor::current_owner()

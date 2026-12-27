@@ -332,6 +332,74 @@ reads 138 MiB in 140 calls (0.49 s; 122 MiB in 123 calls in format 7, with
 64-byte hint records). The bytes read are now close to the
 bytes on disk.
 
+## Stretches
+
+The same journal with one place for each key (`JournalConfig::exact_index`)
+and with stretches of 32, 64 and 128 KiB (`JournalConfig::stretch`), opened
+again. Then 1,000 calls of each kind, one at a time: the read of one old
+record, a commit that writes one old key again (it cuts an extent), and a
+commit that raises the floor by one batch. One run, all rows on one machine
+(4 CPUs, ext4). The page cache is empty after the open and fills with the
+calls.
+
+1000000 records of 64 B, 1024 per commit:
+
+| index | heap held | bytes per key | open ms | old read p50 µs | p99 µs | read calls | bytes read |
+|---|---|---|---|---|---|---|---|
+| one place for each key | 214.7 MiB | 225.1 | 740 | 122 | 584 | 1.0 | 4.1 KiB |
+| 32.0 KiB | 482.6 KiB | 0.5 | 829 | 524 | 1473 | 2.0 | 36.1 KiB |
+| 64.0 KiB | 254.2 KiB | 0.3 | 812 | 698 | 1708 | 2.0 | 64.1 KiB |
+| 128.0 KiB | 132.7 KiB | 0.1 | 847 | 995 | 1980 | 2.0 | 120.1 KiB |
+
+| index | cut p50 µs | p99 µs | read calls | bytes read | floor p50 µs | p99 µs | read calls | bytes read |
+|---|---|---|---|---|---|---|---|---|
+| one place for each key | 466 | 2791 | 0.0 | 0.0 KiB | 1232 | 3663 | 2.0 | 16.0 KiB |
+| 32.0 KiB | 754 | 2937 | 1.0 | 32.0 KiB | 409 | 2697 | 2.0 | 16.0 KiB |
+| 64.0 KiB | 1328 | 3815 | 1.0 | 60.0 KiB | 1453 | 3941 | 2.9 | 71.9 KiB |
+| 128.0 KiB | 1625 | 4243 | 1.0 | 116.0 KiB | 2087 | 5039 | 3.0 | 128.0 KiB |
+
+20000 records of 100 B, 1 per commit:
+
+| index | heap held | bytes per key | open ms | old read p50 µs | p99 µs | read calls | bytes read |
+|---|---|---|---|---|---|---|---|
+| one place for each key | 4.4 MiB | 230.1 | 131 | 103 | 582 | 1.0 | 4.0 KiB |
+| 32.0 KiB | 295.8 KiB | 15.1 | 128 | 270 | 1216 | 2.0 | 36.0 KiB |
+| 64.0 KiB | 149.9 KiB | 7.7 | 135 | 243 | 1266 | 2.0 | 68.0 KiB |
+| 128.0 KiB | 76.6 KiB | 3.9 | 147 | 364 | 1433 | 2.0 | 132.0 KiB |
+
+| index | cut p50 µs | p99 µs | read calls | bytes read | floor p50 µs | p99 µs | read calls | bytes read |
+|---|---|---|---|---|---|---|---|---|
+| one place for each key | 335 | 2523 | 0.0 | 0.0 KiB | 679 | 2889 | 2.0 | 16.0 KiB |
+| 32.0 KiB | 429 | 2871 | 1.0 | 32.0 KiB | 419 | 2133 | 2.1 | 20.0 KiB |
+| 64.0 KiB | 428 | 2895 | 1.0 | 64.0 KiB | 557 | 3389 | 2.1 | 20.0 KiB |
+| 128.0 KiB | 598 | 2867 | 1.0 | 128.0 KiB | 525 | 2629 | 2.0 | 20.1 KiB |
+
+What the numbers say:
+
+- **Memory follows the disk, not the keys.** A stretch twice as large halves
+  the heap. In the first journal a stretch of 32 KiB holds 256 keys, in the
+  second one 8, because a commit of one small record takes a block.
+- **An old read is two reads**: the hint records of its stretch, then the
+  entry. The first one grows with the stretch.
+- **A commit that cuts an extent reads its hint records once**, before it
+  writes.
+- **A floor over whole extents reads nothing more than the exact index.** The
+  two reads of 16 KiB in every row read back the two copies of the metainfo. With 64
+  and 128 KiB, the stretches of the first journal do not end where its batches
+  end, so most of its floors cut an extent. In the second journal each floor
+  moves by one key, so with every size most floors cut an extent too: the
+  first cut of a stretch reads its hint records, and the next ones find them
+  in memory. That one read, spread over the floors of a stretch, is the 4 KiB
+  above the 16.
+- **The open takes 10 to 14 % longer** with stretches in the first journal
+  (one run). It reads every hint record with every index, so a larger stretch
+  does not make it shorter.
+
+The times of the commits move by a factor of two between runs on this disk, so
+compare their read calls and bytes. The default stays 32 KiB: 64 KiB saves 0.2
+bytes for each key of a packed journal, and an old read takes about a third
+longer.
+
 ## Against bitcask
 
 Read in `basho/bitcask` at `d84c8d9`: `src/bitcask_fileops.erl`

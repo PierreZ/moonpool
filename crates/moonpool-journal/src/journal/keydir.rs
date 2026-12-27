@@ -24,6 +24,8 @@ use std::num::NonZeroU64;
 use std::ops::{Bound, RangeInclusive};
 
 use super::State;
+use moonpool_assertions::reachable;
+
 use crate::batch::holds_nothing;
 use crate::extents::{Extent, Extents, StretchId};
 use crate::format::{ByteRange, Id, Ident, Kind, RECORD_U64};
@@ -440,7 +442,15 @@ impl<K: Key> Keydir<K> {
         let range = (Bound::Unbounded, Bound::Excluded(floor));
         self.remove_exact(range);
         let span = self.span(range);
+        let whole = span.as_ref().and_then(|span| {
+            let (first, extent) = self.extents.holding(span.end())?;
+            (Extents::last(first, extent) == *span.end()).then_some(extent.stretch)
+        });
         self.cover(span.as_slice(), size_of);
+        let next = self.extents.iter().next();
+        if whole.is_some() && whole == next.map(|(_, extent)| extent.stretch) {
+            reachable!("journal: a floor took one extent of a stretch and left another");
+        }
     }
 
     /// The part of `range` where extents can be, as whole keys.
@@ -464,6 +474,12 @@ impl<K: Key> Keydir<K> {
         let mut found: Vec<(K, Extent)> = found.collect();
         found.sort_by_key(|(_, extent)| extent.stretch);
         found
+    }
+
+    /// Whether `key` is an extent of its own.
+    pub(super) fn is_alone(&self, key: &K) -> bool {
+        let extent = self.extents.holding(key);
+        extent.is_some_and(|(_, extent)| extent.count == 1)
     }
 
     /// Take the keys of `ranges` out of the extents. `size_of` gives the
@@ -566,6 +582,16 @@ impl<K: Key> Keydir<K> {
                     return Ok(());
                 }
                 if self.sparse {
+                    let known = self.fresh.get(&stretch);
+                    if known.is_some_and(|puts| puts.contains_key(&key)) {
+                        if self.slots.contains_key(&key) {
+                            reachable!("journal: a stretch holds two puts of one key");
+                        } else {
+                            reachable!(
+                                "journal: a stretch holds a put, a clear and a put of one key"
+                            );
+                        }
+                    }
                     self.fresh
                         .entry(stretch)
                         .or_default()

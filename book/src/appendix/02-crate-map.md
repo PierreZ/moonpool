@@ -20,7 +20,7 @@ moonpool (facade)
  `- moonpool-rpc (feature rpc)            -> moonpool-core, moonpool-buggify
       `- moonpool-rpc-derive (feature rpc-derive)
 
-moonpool-journal   -> moonpool-core, moonpool-buggify   (not in the facade)
+moonpool-journal   -> moonpool-core, moonpool-assertions, moonpool-buggify   (not in the facade)
 moonpool-machine   -> no moonpool crate   (zero dependencies; not in the facade)
 moonpool-walk      -> moonpool-machine, moonpool-assertions, moonpool-buggify   (not in the facade)
 moonpool-quint     -> moonpool-machine   (unpublished; tests only)
