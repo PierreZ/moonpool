@@ -733,7 +733,7 @@ fn check_range(sim: &SimWorld, m: usize, path: &'static str, case: &str) {
             walked.damage.pop();
         }
     }
-    let got = state.allowed_sectors(ip(m), path, 0..SECTORS, None, &|s| s..s + 1);
+    let got = state.allowed_sectors(ip(m), path, 0..SECTORS, &|s| s..s + 1);
     assert_eq!(got, expected, "{case}: {path} on machine {m}");
 }
 

@@ -1168,7 +1168,6 @@ impl StorageState {
         owner: IpAddr,
         path: &str,
         sectors: impl IntoIterator<Item = u64>,
-        rekey: Option<&Rekey>,
         unit: &dyn Fn(u64) -> Range<u64>,
     ) -> BTreeSet<u64> {
         let sectors: Vec<u64> = sectors.into_iter().collect();
@@ -1186,7 +1185,6 @@ impl StorageState {
                 .map(|sector| (path.to_string(), bytes(*sector)))
                 .collect(),
             lost: Vec::new(),
-            rekey: rekey.cloned(),
             ..Hypothesis::default()
         };
         if self.fault_allowed(owner, &fault(&sectors), false) {
@@ -11325,6 +11323,72 @@ mod tests {
                 .keys_for_write(Some(ip(A)), "d/one", 0..512)
                 .is_empty(),
             "the next boot's write has no key"
+        );
+    }
+
+    /// The disk puts a write over other records and corrupts the sector it
+    /// landed on: two faults on one write, each with its price. The second
+    /// price reads the disk, where the bytes that the write missed carry the
+    /// key of its record already. Damage there costs the record, and not the
+    /// whole copy, as it would on bytes with no key.
+    #[test]
+    fn a_misdirected_write_that_is_corrupted_too_costs_records_and_no_copy() {
+        const OLD: [std::ops::Range<u64>; 4] = [0..128, 128..256, 256..384, 384..512];
+        let (mut sim, book) = world();
+        for machine in [A, B, C] {
+            let provider = sim.storage_provider(ip(machine));
+            owned(&mut sim, machine, async move {
+                provider.create_dir_all("d").await.expect("mkdir");
+                let file = provider
+                    .open("d/f", OpenOptions::create_write())
+                    .await
+                    .expect("open");
+                for (id, bytes) in (0..).zip(OLD) {
+                    moonpool_buggify::record!("s", id, [("d/f", bytes.clone())]);
+                    file.write_at(bytes.start, &[7; 128]).await.expect("write");
+                }
+                file.sync_all().await.expect("sync");
+                provider.sync_dir("d").await.expect("sync dir");
+            });
+        }
+        sim.set_storage_config(StorageConfiguration {
+            misdirect_write_probability: 1.0,
+            write_corruption_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        });
+        drop(sim.take_storage_fault_records());
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let file = provider
+                .open("d/f", OpenOptions::read_write())
+                .await
+                .expect("open");
+            // Each other place it fits at is over two of the old records at
+            // most, so the corruption of their sector costs the others.
+            moonpool_buggify::record!("s", 4, [("d/f", 512..640)]);
+            file.write_at(512, &[9; 128]).await.expect("write");
+        });
+        let faults: Vec<_> = (sim.take_storage_fault_records().into_iter())
+            .map(|fault| fault.kind)
+            .collect();
+        assert_eq!(
+            faults,
+            [
+                StorageFaultKind::MisdirectedWrite,
+                StorageFaultKind::WriteCorruption
+            ],
+            "both faults struck the one write"
+        );
+        assert!(
+            !book.knows_damaged(ip(A), "s"),
+            "the price of the corruption read A's copy as lost whole"
+        );
+        sim.refresh_shard_copies(None);
+        assert!(!book.knows_damaged(ip(A), "s"), "A keeps its copy");
+        let marks = sim.inner.read().storage.state.copy_marks(ip(A));
+        assert!(
+            marks.records["s"].damaged.contains(&4),
+            "the record that the write missed is lost"
         );
     }
 

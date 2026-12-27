@@ -94,7 +94,7 @@ impl StorageEngine {
                     && allowed
                         .get_or_insert_with(|| {
                             self.state
-                                .allowed_sectors(owner_ip, &path, sectors.clone(), None, &one)
+                                .allowed_sectors(owner_ip, &path, sectors.clone(), &one)
                         })
                         .contains(&sector)
                 {
@@ -407,31 +407,13 @@ impl StorageEngine {
                 }
                 let ids = (pending.file_id, pending.handle_id);
                 self.land_write(ids, landed_at, offset, &data, pending.rest)?;
-                let corrupted = self.plant_write_corruption(
-                    pending.file_id,
-                    (&path, &keys),
-                    (landed_at, offset),
-                    data.len(),
-                    &config,
-                );
-                if !corrupted.is_empty() {
-                    self.record(
-                        &path,
-                        StorageFaultKind::WriteCorruption,
-                        Some(sector_range(landed_at, data.len())),
-                    );
-                    fault_kind = Some(if fault_kind == Some("misdirected") {
-                        "corruption+misdirected"
-                    } else {
-                        // Each sector had its own price, and the fault
-                        // can spare one. Old damage there is no strike.
-                        struck.retain(|sector| corrupted.contains(sector));
-                        "corruption"
-                    });
-                }
             }
         }
 
+        // The keys come before any other price of the disk: until then, the
+        // damage of a lost write is on bytes with no key, and a read of the
+        // disk counts the whole copy as lost.
+        //
         // Where the code meant the bytes to go, whatever the disk did: the
         // damage marks say when they did not get there.
         let asked = offset..pending.asked_end;
@@ -442,6 +424,22 @@ impl StorageEngine {
             // The disk lost the write or put it elsewhere, and no crash takes
             // the keys that it brought.
             self.state.settle_given_away(pending.file_id);
+        }
+        if let WriteLanding::At(landed_at) = landing {
+            let sectors = sector_range(landed_at, data.len());
+            let corrupted =
+                self.plant_write_corruption(pending.file_id, &path, sectors.clone(), &config);
+            if !corrupted.is_empty() {
+                self.record(&path, StorageFaultKind::WriteCorruption, Some(sectors));
+                fault_kind = Some(if fault_kind == Some("misdirected") {
+                    "corruption+misdirected"
+                } else {
+                    // Each sector had its own price, and the fault
+                    // can spare one. Old damage there is no strike.
+                    struck.retain(|sector| corrupted.contains(sector));
+                    "corruption"
+                });
+            }
         }
         if fault_kind.is_some() {
             self.state.note_strike(pending.file_id, struck);
@@ -613,14 +611,13 @@ impl StorageEngine {
         WriteLanding::At(offset)
     }
 
-    /// Roll write-time latent corruption over the sectors a write touched.
-    /// Returns whether any sector was damaged.
+    /// Roll write-time latent corruption over the `sectors` a write landed on,
+    /// once its bytes and its keys are there. Returns the sectors it damaged.
     fn plant_write_corruption(
         &mut self,
         file_id: FileId,
-        (path, keys): (&str, &[(Range<u64>, Key)]),
-        (landed_at, meant): (u64, u64),
-        len: usize,
+        path: &str,
+        sectors: Range<u64>,
         config: &StorageConfiguration,
     ) -> BTreeSet<u64> {
         if config.write_corruption_probability <= 0.0 {
@@ -629,28 +626,16 @@ impl StorageEngine {
         let owner = self.state.files.get(&file_id).map(|file| file.owner_ip);
         let mut corrupted = BTreeSet::new();
         let weigh = owner.map(|owner| self.state.weigher(owner, path));
-        // The keys land after the corruption: price it with the bytes the
-        // write meant to give them.
-        let rekey = Rekey {
-            path: path.to_string(),
-            bytes: meant..meant.saturating_add(len as u64),
-            keys: keys.to_vec(),
-        };
         let mut allowed = None;
-        for sector in sector_range(landed_at, len) {
+        for sector in sectors.clone() {
             let roll = sim_random::<f64>();
             let weight = weigh.as_ref().map_or(0.0, |weigh| weigh(sector));
             if roll < weighted(config.write_corruption_probability, weight)
                 && owner.is_some_and(|owner| {
                     allowed
                         .get_or_insert_with(|| {
-                            self.state.allowed_sectors(
-                                owner,
-                                path,
-                                sector_range(landed_at, len),
-                                Some(&rekey),
-                                &one,
-                            )
+                            self.state
+                                .allowed_sectors(owner, path, sectors.clone(), &one)
                         })
                         .contains(&sector)
                 })
