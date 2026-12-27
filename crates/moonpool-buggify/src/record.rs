@@ -338,12 +338,14 @@ pub fn grow<P: AsRef<Path>>(locations: impl FnOnce() -> [(P, Range<u64>); 2]) {
 /// answers that they are not written, and it takes the bytes away next. Say it
 /// before the first of these cuts, with bytes that hold no other record.
 ///
-/// A disk that is full stops a batch in the middle, and some records of the
-/// batch are then whole on the disk. Without this call the simulator takes
-/// such a record for the copy, and its older copy, which the code still
-/// reads, for one that the code replaced. From this call on the declarations
-/// there are those of a write that never finished, as after a crash: the
-/// older copy is the copy.
+/// A disk that is full stops a batch in the middle. Its declarations still
+/// wait for the writes that never came, and a later write to the same place
+/// (the zeros that make room for the next batch) would finish them. The
+/// simulator then takes such a record for the copy, and its older copy, which
+/// the code still reads, for one that the code replaced. The same is so for a
+/// record of the batch that was whole already. From this call on the
+/// declarations there are those of a write that never finished, as after a
+/// crash: the older copy is the copy.
 ///
 /// Inert outside a simulation, where the locations are not evaluated.
 pub fn withdraw<L: Into<Location>, const N: usize>(locations: impl FnOnce() -> [L; N]) {

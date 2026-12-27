@@ -4157,6 +4157,47 @@ mod tests {
         }
     }
 
+    /// The disk was full before the hint of a record landed. The code gives
+    /// the batch up, and then writes zeros over the place of the hint to make
+    /// room for the next batch. They finish no record that it withdrew.
+    #[test]
+    fn a_later_write_finishes_no_record_that_the_code_withdrew() {
+        for withdraws in [true, false] {
+            let mut sim = world(3);
+            put(&mut sim, &[0]);
+            let provider = sim.storage_provider(ip());
+            let job = async move {
+                let hint = provider.open("d/hint", OpenOptions::read_write());
+                let hint = hint.await.expect("open");
+                let data = provider.open("d/data", OpenOptions::read_write());
+                let data = data.await.expect("open");
+                let new = 4 * SECTOR..5 * SECTOR;
+                moonpool_buggify::record!("s", 0, [("d/hint", new.clone()), ("d/data", new)]);
+                let write = data.write_at(4 * SECTOR, &[4; SECTOR_BYTES]);
+                write.await.expect("write");
+                data.sync_all().await.expect("sync");
+                if withdraws {
+                    let end = 4 * SECTOR..u64::MAX;
+                    let places = [("d/hint", end.clone()), ("d/data", end)];
+                    moonpool_buggify::record::withdraw(|| places);
+                }
+                data.set_len(4 * SECTOR).await.expect("cut");
+                data.sync_all().await.expect("sync");
+                let zeros = hint.write_at(4 * SECTOR, &[0; SECTOR_BYTES]);
+                zeros.await.expect("write");
+                hint.sync_all().await.expect("sync");
+            };
+            owned(&mut sim, job);
+            corrupt(&sim, "d/data", 0);
+            let expected = if withdraws {
+                damaged(&[("s", 0)])
+            } else {
+                damaged(&[])
+            };
+            assert_eq!(view(&sim).damaged, expected, "withdraws: {withdraws}");
+        }
+    }
+
     #[test]
     fn a_record_declared_again_and_rewritten_in_place_keeps_its_key() {
         let mut sim = world(11);
