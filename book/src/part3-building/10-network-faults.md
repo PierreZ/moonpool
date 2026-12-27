@@ -164,7 +164,7 @@ A Unix socket ([`UnixSocketProvider`](../part2-foundations/07-provider-traits.md
 
 ## Deployment Shape
 
-Four builder settings describe the network rather than break it. They apply on every seed and draw no randomness:
+Four builder settings describe the network rather than break it. They apply on every seed and draw no randomness. The window has a draw as its default, and the method replaces it:
 
 | Builder method | Default | Effect |
 |----------------|---------|--------|

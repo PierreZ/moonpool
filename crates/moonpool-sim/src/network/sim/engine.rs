@@ -1418,6 +1418,7 @@ impl NetworkSimulation {
         if !range.end.is_zero() {
             latency = crate::network::sample_duration(&range);
             if sim_random_bool(self.state.config.chaos.slow_link_probability) {
+                crate::assert_reachable!("network: a link is slow for the whole run");
                 self.state.slow_links.insert((local, remote));
             }
         }

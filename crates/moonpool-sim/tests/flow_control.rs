@@ -648,7 +648,7 @@ fn a_slow_link_keeps_the_small_window_on_each_connection() {
     assert!(
         new_pair
             .iter()
-            .all(|window| *window != SLOW_LINK_WINDOW_BYTES),
+            .all(|window| *window >= 50_000 && *window != SLOW_LINK_WINDOW_BYTES),
         "{new_pair:?}"
     );
 }

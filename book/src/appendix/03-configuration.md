@@ -183,7 +183,7 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 | `connect_latency` | Uniform 1 ms to 11 ms | 1 µs to 10 µs |
 | `write_latency` | Uniform 100 µs to 600 µs | 1 µs to 10 µs |
 | `link_latency` | `None` | `None` |
-| `tcp_send_window_bytes` | `None`: a draw up to 5 MB, and 25 MB/s or more over the latency of the link | same |
+| `tcp_send_window_bytes` | `None`: a draw up to 5 MB, and 25 MB/s or more over the latency of the link | `Some(65536)` (`SLOW_LINK_WINDOW_BYTES`) |
 | `accept_backlog_capacity` | 128 (`DEFAULT_ACCEPT_BACKLOG_CAPACITY`) | same |
 | `udp_receive_buffer_bytes` | 212992 (`DEFAULT_UDP_RECEIVE_BUFFER_BYTES`) | same |
 | `chaos` | `ChaosConfiguration::default()` | `ChaosConfiguration::disabled()` |
