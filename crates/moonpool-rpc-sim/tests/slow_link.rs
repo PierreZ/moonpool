@@ -8,6 +8,7 @@
 //! behind the frame that is going out.
 
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +21,7 @@ use futures::io::{AsyncRead, AsyncWrite};
 use moonpool_rpc::security::SecurityConfig;
 use moonpool_rpc::{
     Acceptor, AccessClass, Connector, ErrorReason, IncomingRequest, MethodId, PeerContext,
-    RpcConfig, RpcDriver, RpcMethod, RpcStats, SchemaVersion, ServiceRef,
+    RpcConfig, RpcDriver, RpcHandle, RpcMethod, RpcStats, SchemaVersion, ServiceRef,
 };
 use moonpool_sim::{
     Process, RandomProvider, SimContext, SimProviders, SimulationBuilder, SimulationError,
@@ -221,6 +222,64 @@ impl Process for Server {
     }
 }
 
+/// Whether the link gets free. A ping or a pong can still wait for the room of
+/// the next tick, so it is free in a moment, not at once.
+async fn soon_free(ctx: &SimContext, rpc: &RpcHandle<SimProviders>, server: SocketAddr) -> bool {
+    let mut free = false;
+    for _ in 0..10 {
+        free |= rpc.moving(server).is_none();
+        let _ = ctx.time().sleep(TICK).await;
+    }
+    free
+}
+
+/// The link dies inside a frame, or before one: the handle says after a
+/// ping interval that nothing moves, and the session ends in a few seconds.
+async fn link_dies(
+    ctx: &SimContext,
+    rpc: &RpcHandle<SimProviders>,
+    reference: &ServiceRef<Transfer>,
+    link: &Link,
+    injected: &impl Fn() -> u64,
+) {
+    let random = ctx.random();
+    let client = reference.bind(rpc);
+    let server = reference.endpoint().address();
+    let upload = random.random_bool(0.5);
+    let blob = Blob {
+        want: if upload { 0 } else { 900_000 },
+        data: vec![1; if upload { 900_000 } else { 0 }],
+    };
+    let cut_after = Duration::from_millis(random.random_range(0..900));
+    let cut = async {
+        let _ = ctx.time().sleep(cut_after).await;
+        link.dead.store(true, Ordering::Relaxed);
+        let died = ctx.time().now();
+        // The session is still open: only the silence says it.
+        let _ = ctx.time().sleep(config().peer.ping_interval * 3 / 2).await;
+        assert_always!(
+            rpc.moving(server).is_none(),
+            "a silent link carries no transfer, also inside a frame"
+        );
+        died
+    };
+    let injected_before = injected();
+    let (outcome, died) = futures::join!(client.try_get_reply(&blob), cut);
+    let found = ctx.time().now().saturating_sub(died);
+    let _ = ctx.time().sleep(TICK * 2).await;
+    assert_always!(
+        matches!(&outcome, Err(error) if *error.reason() == ErrorReason::Disconnected)
+            || injected() > injected_before,
+        "a dead link ends the session"
+    );
+    // A wait in progress that saw bytes, a jittered interval and a
+    // whole ping timeout.
+    assert_always!(
+        found <= Duration::from_secs(7),
+        "a dead link is found in a few seconds"
+    );
+}
+
 struct Client;
 
 #[async_trait]
@@ -319,14 +378,10 @@ impl Workload for Client {
                         size < link.bytes_per_second || !counts.is_empty(),
                         "a transfer of a second is seen on its way"
                     );
-                    // A ping or a pong can still wait for the room of the
-                    // next tick, so the link is free in a moment, not at once.
-                    let mut free = false;
-                    for _ in 0..10 {
-                        free |= rpc.moving(server).is_none();
-                        let _ = ctx.time().sleep(TICK).await;
-                    }
-                    assert_always!(free, "nothing is on its way once the reply is in");
+                    assert_always!(
+                        soon_free(ctx, &rpc, server).await,
+                        "nothing is on its way once the reply is in"
+                    );
                 }
                 let pause = Duration::from_millis(random.random_range(0..3000));
                 let _ = ctx.time().sleep(pause).await;
@@ -337,40 +392,7 @@ impl Workload for Client {
                 "no ping timed out on a link that carries bytes"
             );
 
-            // The link dies inside a frame, or before one.
-            let upload = random.random_bool(0.5);
-            let blob = Blob {
-                want: if upload { 0 } else { 900_000 },
-                data: vec![1; if upload { 900_000 } else { 0 }],
-            };
-            let cut_after = Duration::from_millis(random.random_range(0..900));
-            let cut = async {
-                let _ = ctx.time().sleep(cut_after).await;
-                link.dead.store(true, Ordering::Relaxed);
-                let died = ctx.time().now();
-                // The session is still open: only the silence says it.
-                let _ = ctx.time().sleep(config().peer.ping_interval * 3 / 2).await;
-                assert_always!(
-                    rpc.moving(server).is_none(),
-                    "a silent link carries no transfer, also inside a frame"
-                );
-                died
-            };
-            let injected_before = injected();
-            let (outcome, died) = futures::join!(client.try_get_reply(&blob), cut);
-            let found = ctx.time().now().saturating_sub(died);
-            let _ = ctx.time().sleep(TICK * 2).await;
-            assert_always!(
-                matches!(&outcome, Err(error) if *error.reason() == ErrorReason::Disconnected)
-                    || injected() > injected_before,
-                "a dead link ends the session"
-            );
-            // A wait in progress that saw bytes, a jittered interval and a
-            // whole ping timeout.
-            assert_always!(
-                found <= Duration::from_secs(7),
-                "a dead link is found in a few seconds"
-            );
+            link_dies(ctx, &rpc, &reference, &link, &injected).await;
             Ok(())
         };
         moonpool_sim::select! {
