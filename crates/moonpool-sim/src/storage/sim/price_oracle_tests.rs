@@ -4,7 +4,8 @@
 //! machine), three identifiers. A random
 //! program declares records with `record!` and writes them (sometimes only
 //! some locations land, and some writes fail; some records hold others too),
-//! rewrites sectors with no key, and damages sectors out of band. After each step, every candidate fault (one damaged sector,
+//! rewrites sectors with no key, damages sectors out of band, and in some runs
+//! cuts the end of a file away. After each step, every candidate fault (one damaged sector,
 //! or one file taken away) on every machine is judged twice: by the
 //! simulator ([`StorageState::fault_allowed`]) and by a plain model of the
 //! five rules of `record!` that shares no code with it, one key and one
@@ -33,6 +34,9 @@ const SECTORS: u64 = 6;
 const MACHINES: usize = 3;
 const IDS: u64 = 3;
 const STEPS: usize = 40;
+/// The steps of a program that cuts files: each one does more, and a step
+/// costs more the longer the program is.
+const STEPS_WITH_CUTS: usize = 24;
 /// The files of each machine: shard `s` keeps its records in two stores,
 /// `a/x` (which shares its directory with `a/z`) and `c/w`; shard `t` keeps
 /// its records in `b/y`.
@@ -101,6 +105,8 @@ struct Disk {
     /// they landed: the code never writes them, and does not hold the record
     /// there. It never held it either, so an older copy still counts.
     overtaken: BTreeSet<(usize, usize)>,
+    /// `(declaration, location)` that carried its key at one time.
+    landed: BTreeSet<(usize, usize)>,
 }
 
 /// What a disk shows, in the model's words.
@@ -232,10 +238,11 @@ fn view(
             out.ruined.insert(decl.shard);
         }
         let complete = carried.iter().all(|c| *c);
-        let removed = carried
-            .iter()
-            .enumerate()
-            .any(|(index, c)| !*c && disk.retired.contains(&(number, index)));
+        // The code deletes a record only where it wrote all of it one time.
+        let whole = (0..carried.len()).all(|index| disk.landed.contains(&(number, index)));
+        let mut parts = carried.iter().enumerate();
+        let removed =
+            whole && parts.any(|(index, c)| !*c && disk.retired.contains(&(number, index)));
         let any_hurt = decl
             .locations
             .iter()
@@ -474,6 +481,7 @@ fn model_write(disk: &mut Disk, decls: &[Decl], path: &'static str, sector: u64)
     match new {
         Some(at) => {
             disk.keys.insert((path, sector), at);
+            disk.landed.insert(at);
             // The winner lands; an earlier declaration of the same sector is
             // overtaken, and no later write lands it.
             let covering = disk.pending.iter().copied().filter(covers);
@@ -530,6 +538,7 @@ fn model_adopt(disk: &mut Disk, decls: &[Decl], number: usize) {
             && dir(earlier.locations[0].0) == store
         {
             disk.keys.insert(*at, (number, index));
+            disk.landed.insert((number, index));
             disk.retired.insert((old, j));
             disk.pending.retain(|pending| *pending != (number, index));
             disk.adopted.push((number, index));
@@ -537,7 +546,66 @@ fn model_adopt(disk: &mut Disk, decls: &[Decl], number: usize) {
     }
 }
 
-fn step(sim: &mut SimWorld, rng: &mut Rng, decls: &mut Vec<Decl>, disks: &mut [Disk]) {
+/// On machine `m`, cut `path` at a random sector and give it its length back,
+/// so that the end of it is a hole with no key and no damage.
+fn cut(sim: &mut SimWorld, rng: &mut Rng, disks: &mut [Disk]) {
+    let m = usize::try_from(rng.below(MACHINES as u64)).expect("small");
+    let path = FILES[usize::try_from(rng.below(4)).expect("small")];
+    let first = rng.below(SECTORS);
+    let provider = sim.storage_provider(ip(m));
+    crate::executor::Executor::new(0).block_on(sim.drive(async move {
+        let file = provider.open(path, OpenOptions::read_write());
+        let file = file.await.expect("open");
+        for sectors in [first, SECTORS] {
+            file.set_len(sectors * SECTOR).await.expect("cut");
+            file.sync_all().await.expect("sync");
+        }
+    }));
+    let disk = &mut disks[m];
+    for sector in first..SECTORS {
+        disk.damaged.remove(&(path, sector));
+        let old = disk.keys.remove(&(path, sector));
+        disk.retired.extend(old);
+    }
+}
+
+/// Write with no key over one location of a declaration that still waits for a
+/// write elsewhere.
+fn take_one_of_an_unfinished(
+    sim: &mut SimWorld,
+    rng: &mut Rng,
+    decls: &[Decl],
+    disks: &mut [Disk],
+) {
+    let m = usize::try_from(rng.below(MACHINES as u64)).expect("small");
+    let waits = |number: usize| disks[m].pending.iter().any(|(n, _)| *n == number);
+    let places: Vec<(&'static str, u64)> = (disks[m].keys.iter())
+        .filter(|(_, (number, _))| waits(*number))
+        .map(|(at, _)| *at)
+        .collect();
+    if places.is_empty() {
+        return;
+    }
+    let (path, sector) = places[usize::try_from(rng.below(places.len() as u64)).expect("few")];
+    let lands = Write {
+        path,
+        sector,
+        lands: true,
+    };
+    write(sim, m, None, vec![lands]);
+    model_write(&mut disks[m], decls, path, sector);
+}
+
+/// Damage one sector of machine `m` out of band.
+fn rot(sim: &mut SimWorld, rng: &mut Rng, m: usize, disk: &mut Disk) {
+    let path = FILES[usize::try_from(rng.below(4)).expect("small")];
+    let sector = rng.below(SECTORS);
+    sim.corrupt_process_file_bytes(ip(m), path, sector * SECTOR..(sector + 1) * SECTOR)
+        .expect("corrupt");
+    disk.damaged.insert((path, sector));
+}
+
+fn step(sim: &mut SimWorld, rng: &mut Rng, decls: &mut Vec<Decl>, disks: &mut [Disk], cuts: bool) {
     let m = usize::try_from(rng.below(MACHINES as u64)).expect("small");
     match rng.below(10) {
         0..=5 => {
@@ -570,6 +638,17 @@ fn step(sim: &mut SimWorld, rng: &mut Rng, decls: &mut Vec<Decl>, disks: &mut [D
                 let second = (other, rng.below(SECTORS));
                 if second != first {
                     locations.push(second);
+                }
+                // With two locations, one that the code cut away and one that
+                // carries the key are all of them. With a third one, a
+                // declaration can lose one and wait for another.
+                let third = if cuts {
+                    (home, rng.below(SECTORS))
+                } else {
+                    first
+                };
+                if !locations.contains(&third) {
+                    locations.push(third);
                 }
             }
             // Sometimes the record holds others too, and sometimes it is
@@ -633,13 +712,7 @@ fn step(sim: &mut SimWorld, rng: &mut Rng, decls: &mut Vec<Decl>, disks: &mut [D
             write(sim, m, None, vec![lands]);
             model_write(&mut disks[m], decls, path, sector);
         }
-        _ => {
-            let path = FILES[usize::try_from(rng.below(4)).expect("small")];
-            let sector = rng.below(SECTORS);
-            sim.corrupt_process_file_bytes(ip(m), path, sector * SECTOR..(sector + 1) * SECTOR)
-                .expect("corrupt");
-            disks[m].damaged.insert((path, sector));
-        }
+        _ => rot(sim, rng, m, &mut disks[m]),
     }
 }
 
@@ -664,17 +737,26 @@ fn check_range(sim: &SimWorld, m: usize, path: &'static str, case: &str) {
     assert_eq!(got, expected, "{case}: {path} on machine {m}");
 }
 
-fn run(seed: u64) {
+/// Judge each step of one random program. With `cuts`, the code cuts files
+/// between the steps, and a record can have three locations.
+fn run(seed: u64, cuts: bool) {
     let mut sim = world(seed);
     let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
+    let mut cutter = Rng(seed);
     let mut decls = Vec::new();
     let mut disks = vec![Disk::default(); MACHINES];
     let mut refused = 0;
     // The shards that the disk of a member showed a key of: from then on a
     // copy with no key holds nothing.
     let mut keyed: BTreeSet<&'static str> = BTreeSet::new();
-    for at in 0..STEPS {
-        step(&mut sim, &mut rng, &mut decls, &mut disks);
+    for at in 0..if cuts { STEPS_WITH_CUTS } else { STEPS } {
+        step(&mut sim, &mut rng, &mut decls, &mut disks, cuts);
+        if cuts && cutter.chance(20) {
+            cut(&mut sim, &mut cutter, &mut disks);
+        }
+        if cuts && cutter.chance(40) {
+            take_one_of_an_unfinished(&mut sim, &mut cutter, &decls, &mut disks);
+        }
         for (shard, members, _) in shards() {
             let mut keys = members.iter().flat_map(|m| disks[*m].keys.values());
             if keys.any(|(number, _)| decls[*number].shard == shard) {
@@ -735,17 +817,18 @@ fn run(seed: u64) {
 /// One test per seed: a slow CI runner kills a test at 10 seconds, and two
 /// seeds in one test came close to it. Every seed still runs.
 macro_rules! seeds {
-    ($($name:ident = $seed:literal),* $(,)?) => {
+    ($cuts:literal: $($name:ident = $seed:literal),* $(,)?) => {
         $(
             #[test]
             fn $name() {
-                run($seed);
+                run($seed, $cuts);
             }
         )*
     };
 }
 
 seeds!(
+    false:
     the_price_agrees_with_the_oracle_seed_0 = 0,
     the_price_agrees_with_the_oracle_seed_1 = 1,
     the_price_agrees_with_the_oracle_seed_2 = 2,
@@ -781,4 +864,26 @@ seeds!(
     the_price_agrees_with_the_oracle_seed_93 = 93,
     the_price_agrees_with_the_oracle_seed_110 = 110,
     the_price_agrees_with_the_oracle_seed_361 = 361,
+);
+
+seeds!(
+    true:
+    the_price_agrees_with_the_oracle_with_cuts_seed_0 = 0,
+    the_price_agrees_with_the_oracle_with_cuts_seed_1 = 1,
+    the_price_agrees_with_the_oracle_with_cuts_seed_2 = 2,
+    the_price_agrees_with_the_oracle_with_cuts_seed_3 = 3,
+    the_price_agrees_with_the_oracle_with_cuts_seed_4 = 4,
+    the_price_agrees_with_the_oracle_with_cuts_seed_5 = 5,
+    the_price_agrees_with_the_oracle_with_cuts_seed_6 = 6,
+    the_price_agrees_with_the_oracle_with_cuts_seed_7 = 7,
+    the_price_agrees_with_the_oracle_with_cuts_seed_8 = 8,
+    the_price_agrees_with_the_oracle_with_cuts_seed_9 = 9,
+    // Programs where the code cuts away a part of a record that it never
+    // finished, beside an older copy: about one seed in 40 has one.
+    the_price_agrees_with_the_oracle_with_cuts_seed_38 = 38,
+    the_price_agrees_with_the_oracle_with_cuts_seed_86 = 86,
+    the_price_agrees_with_the_oracle_with_cuts_seed_130 = 130,
+    the_price_agrees_with_the_oracle_with_cuts_seed_151 = 151,
+    the_price_agrees_with_the_oracle_with_cuts_seed_212 = 212,
+    the_price_agrees_with_the_oracle_with_cuts_seed_285 = 285,
 );

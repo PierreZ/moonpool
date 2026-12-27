@@ -77,6 +77,9 @@ struct Location {
     path: Arc<str>,
     bytes: Range<u64>,
     unwritten: Vec<Range<u64>>,
+    /// A byte of it landed for this declaration, or it has none. Without
+    /// this, one whose place another record took first looks written.
+    landed: bool,
     /// The parts it adopted from an earlier declaration of its record
     /// (rule 5) that no write of its owner has landed on yet. They carry its
     /// key already, and the owner's next write there keeps it: a journal
@@ -264,11 +267,13 @@ impl Declaration {
         self.held && !at.kept && !at.is_retired(reading)
     }
 
-    /// Whether every byte of it landed one time, or it held its record from the
-    /// start. When the code cuts away one that it never finished, it deletes no
+    /// Whether each location of it landed one time, but for the padding that
+    /// a later declaration took first, or it held its record from the start.
+    /// When the code cuts away one that it never finished, it deletes no
     /// record: an older copy stays the copy.
     fn was_whole(&self) -> bool {
-        self.held || self.locations.iter().all(|at| at.unwritten.is_empty())
+        let whole = |at: &Location| at.landed && at.unwritten.is_empty();
+        self.held || self.locations.iter().all(whole)
     }
 
     /// Whether a part of a kept location never landed.
@@ -394,7 +399,9 @@ impl Location {
         if carried == 0 {
             return all == 0;
         }
-        if there >= all || self.is_retired(reading) {
+        // A cut leaves a copy only where all of the location landed: what is
+        // left of one that never did was no copy at any time.
+        if there >= all || (self.is_retired(reading) && self.unwritten.is_empty()) {
             return true;
         }
         self.overtaken.as_ref().is_some_and(|taken| {
@@ -868,7 +875,8 @@ impl RecordBook {
             .into_iter()
             .map(|location| {
                 let path = self.intern(&normalize_path(&location.path));
-                let unwritten = if location.bytes.is_empty() {
+                let landed = location.bytes.is_empty();
+                let unwritten = if landed {
                     Vec::new()
                 } else {
                     vec![location.bytes.clone()]
@@ -877,6 +885,7 @@ impl RecordBook {
                     path,
                     bytes: location.bytes,
                     unwritten,
+                    landed,
                     adopted: Vec::new(),
                     retired: false,
                     overtaken: None,
@@ -1073,6 +1082,7 @@ impl RecordBook {
         if let Some(location) = self.edit_location(key) {
             for run in bytes {
                 cut_from(&mut location.unwritten, run);
+                location.landed = true;
                 location.adopted.push(run.clone());
             }
             if location.kept && (is_gone || !bytes.is_empty()) {
@@ -1271,6 +1281,7 @@ impl RecordBook {
                 let place = (owner, Arc::clone(&location.path));
                 (landed.entry(place).or_default()).push((bytes.clone(), number));
                 cut_from(&mut location.unwritten, bytes);
+                location.landed = true;
                 cut_from(&mut location.adopted, bytes);
                 let own = shown.iter().filter(|(_, by)| by == key);
                 for (run, _) in own.filter(|(run, _)| overlaps(run, bytes)) {
@@ -3955,6 +3966,90 @@ mod tests {
         let copies = sim.record_copies(ip());
         assert_eq!(copies.len(), 1, "the old copy: {copies:?}");
         assert_eq!(copies[0].locations[0].1, 0..SECTOR);
+        corrupt(&sim, "d/data", 0);
+        assert_eq!(view(&sim).damaged, damaged(&[("s", 0)]));
+    }
+
+    /// The code gave up a write of a record and used the place for another
+    /// one. The first of the two never landed whole, so the older copy stays
+    /// the copy.
+    #[test]
+    fn a_declaration_whose_place_another_record_took_before_it_landed_deletes_no_record() {
+        let mut sim = world(3);
+        put(&mut sim, &[0]);
+        let provider = sim.storage_provider(ip());
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let hint = provider.open("d/hint", OpenOptions::read_write());
+            let hint = hint.await.expect("open");
+            let data = provider.open("d/data", OpenOptions::read_write());
+            let data = data.await.expect("open");
+            moonpool_buggify::record!(
+                "s",
+                0,
+                [
+                    ("d/hint", 4 * SECTOR..5 * SECTOR),
+                    ("d/data", 4 * SECTOR..5 * SECTOR),
+                    ("d/data", 5 * SECTOR..6 * SECTOR)
+                ]
+            );
+            let write = data.write_at(4 * SECTOR, &[4; 2 * SECTOR_BYTES]);
+            write.await.expect("write");
+            data.sync_all().await.expect("sync");
+            // Its hint never lands. The next record is shorter.
+            moonpool_buggify::record!(
+                "s",
+                1,
+                [
+                    ("d/hint", 4 * SECTOR..5 * SECTOR),
+                    ("d/data", 4 * SECTOR..5 * SECTOR)
+                ]
+            );
+            for file in [&data, &hint] {
+                let write = file.write_at(4 * SECTOR, &[5; SECTOR_BYTES]);
+                write.await.expect("write");
+                file.sync_all().await.expect("sync");
+            }
+        }));
+        let copies = sim.record_copies(ip());
+        let old = copies.iter().find(|copy| copy.id == 0);
+        let old = old.expect("a copy of record 0");
+        assert_eq!(old.locations[0].1, 0..SECTOR, "{copies:?}");
+        corrupt(&sim, "d/data", 0);
+        assert_eq!(view(&sim).damaged, damaged(&[("s", 0)]));
+    }
+
+    /// A location landed in part, and the code then cut a part of that away.
+    /// What is left never held the record: the older copy stays the copy.
+    #[test]
+    fn a_part_of_a_location_that_never_landed_whole_is_no_copy() {
+        let mut sim = world(3);
+        put(&mut sim, &[0]);
+        let provider = sim.storage_provider(ip());
+        crate::executor::Executor::new(0).block_on(sim.drive(async move {
+            let hint = provider.open("d/hint", OpenOptions::read_write());
+            let hint = hint.await.expect("open");
+            let data = provider.open("d/data", OpenOptions::read_write());
+            let data = data.await.expect("open");
+            moonpool_buggify::record!(
+                "s",
+                0,
+                [
+                    ("d/hint", 4 * SECTOR..5 * SECTOR),
+                    ("d/data", 4 * SECTOR..7 * SECTOR)
+                ]
+            );
+            let write = hint.write_at(4 * SECTOR, &[3; SECTOR_BYTES]);
+            write.await.expect("write");
+            hint.sync_all().await.expect("sync");
+            let write = data.write_at(4 * SECTOR, &[4; 2 * SECTOR_BYTES]);
+            write.await.expect("write");
+            data.set_len(5 * SECTOR).await.expect("cut");
+            data.sync_all().await.expect("sync");
+        }));
+        let copies = sim.record_copies(ip());
+        let old = copies.iter().find(|copy| copy.id == 0);
+        let old = old.expect("a copy of record 0");
+        assert_eq!(old.locations[0].1, 0..SECTOR, "{copies:?}");
         corrupt(&sim, "d/data", 0);
         assert_eq!(view(&sim).damaged, damaged(&[("s", 0)]));
     }
