@@ -25,7 +25,7 @@
 //! buffer are the peer's: nothing on the wire can take them back.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     net::IpAddr,
     time::Duration,
 };
@@ -467,6 +467,8 @@ pub(crate) struct NetworkState {
     /// [`next_partition_at`](Self::next_partition_at).
     pub(crate) next_idle_drop_at: Option<Duration>,
     pub(crate) pair_latencies: BTreeMap<(IpAddr, IpAddr), Duration>,
+    /// The ordered pairs whose streams keep the window of a slow link.
+    pub(crate) slow_links: BTreeSet<(IpAddr, IpAddr)>,
     /// Per-process network slowness of a gray failure (see
     /// [`Slowness`](crate::Slowness)): the latency of every chunk to or from
     /// that process is multiplied by it. A process absent here is healthy.
@@ -499,6 +501,7 @@ impl NetworkState {
             next_clog_at: None,
             next_idle_drop_at: None,
             pair_latencies: BTreeMap::new(),
+            slow_links: BTreeSet::new(),
             slow_factors: BTreeMap::new(),
         }
     }

@@ -63,8 +63,8 @@ pub mod sim;
 // Re-export configuration
 pub use config::{
     ChaosConfiguration, ConnectFailureMode, DatagramChaos, LatencyDistribution, LinkLatencyConfig,
-    NetworkConfiguration, NetworkFault, NetworkFaultMask, PartitionStrategy, sample_duration,
-    sample_latency,
+    NetworkConfiguration, NetworkFault, NetworkFaultMask, PartitionStrategy,
+    SLOW_LINK_WINDOW_BYTES, sample_duration, sample_latency,
 };
 
 /// What a [`NetworkTap`] is shown: bytes the simulated network just put in

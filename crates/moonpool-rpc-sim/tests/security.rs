@@ -14,8 +14,7 @@ use moonpool_sim::SimulationReport;
 /// move which of them hits a scenario, and the budget is sized with margin
 /// for the rarest required scenario. Those are the two resent-copy
 /// scenarios (a reliable call's copy served with a fresh credential, or
-/// refused after an earlier copy left): one to three seeds in twenty-four,
-/// so twenty-four seeds missed one of them on some draw schedules.
+/// refused after an earlier copy left): about one seed in nine.
 const SEED_BUDGET: u64 = 48;
 
 fn records() -> SecurityRecords {

@@ -335,11 +335,6 @@ impl NetworkProvider for SimNetworkProvider {
         let (client_id, server_id) = sim.create_connection_pair(&client_addr, addr);
         let mut pending_pair = PendingConnectionPair::new(self.sim.clone(), client_id);
 
-        // FDB SimClogging: fix a permanent per-pair latency at first contact, for
-        // both directions. No-op (returns ZERO, no RNG) when max_pair_latency is off.
-        let _ = sim.connection_base_latency(client_id);
-        let _ = sim.connection_base_latency(server_id);
-
         sim.network_delay(sim.connect_delay(client_id, delay))
             .map_err(io::Error::other)?
             .await

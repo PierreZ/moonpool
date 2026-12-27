@@ -29,7 +29,7 @@ Every value on this page is read from the current source. The code wins when the
 | `swarm_operations()` | off | Draw a per-seed subset of each workload's operation alphabet. |
 | `buggify_activation(f64)` | `DEFAULT_BUGGIFY_ACTIVATION` (0.5) | The chance that a buggify site (`buggify!`, `buggify_knob!`, `hint!`) is active in a seed. `0.0`: no site fires by itself, for a run that a person watches. |
 | `link_latency(LinkLatencyConfig)` | none | Locality-aware link latency. |
-| `tcp_send_window_bytes(usize)` | 64 KiB | Byte window per stream direction. |
+| `tcp_send_window_bytes(usize)` | sized for each link | Byte window per stream direction. |
 | `accept_backlog_capacity(usize)` | 128 | Unaccepted connections per listener, TCP or Unix. Must be above 0. |
 | `udp_receive_buffer_bytes(usize)` | 212,992 | Receive queue of each UDP socket. A datagram takes its length plus 832 bytes. Must be above 0. |
 | `invariant(impl Invariant)` | | Run a cursor-based check after every step. |
@@ -183,7 +183,7 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 | `connect_latency` | Uniform 1 ms to 11 ms | 1 µs to 10 µs |
 | `write_latency` | Uniform 100 µs to 600 µs | 1 µs to 10 µs |
 | `link_latency` | `None` | `None` |
-| `tcp_send_window_bytes` | 65536 (`DEFAULT_TCP_SEND_WINDOW_BYTES`) | same |
+| `tcp_send_window_bytes` | `None`: a draw up to 5 MB, and 25 MB/s or more over the latency of the link | same |
 | `accept_backlog_capacity` | 128 (`DEFAULT_ACCEPT_BACKLOG_CAPACITY`) | same |
 | `udp_receive_buffer_bytes` | 212992 (`DEFAULT_UDP_RECEIVE_BUFFER_BYTES`) | same |
 | `chaos` | `ChaosConfiguration::default()` | `ChaosConfiguration::disabled()` |
@@ -220,6 +220,7 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 | `connect_failure_mode` | `Probabilistic` | one of `Disabled`, `AlwaysFail`, `Probabilistic` |
 | `connect_failure_probability` | 0.5 | 0.40 to 0.60 |
 | `max_pair_latency` | 0 to 0 (off) | 0 to 0..100 ms |
+| `slow_link_probability` | 0.01, inert while `max_pair_latency` is off | 0.01 |
 | `partition_strategy` | `Random` | one of the 9 strategies |
 | `datagrams.loss_probability` | 0.000005 | 0.001 to 0.02; on one seed in four, 0.05 to 0.30 (drawn by the builder, see below) |
 | `datagrams.duplication_probability` | 0.0 | as the loss, with draws of its own |

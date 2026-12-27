@@ -30,9 +30,9 @@ use futures::{
 };
 use moonpool_sim::{
     FaultContext, FaultInjector, LatencyDistribution, NetworkConfiguration, NetworkFaultMask,
-    NetworkProvider, Process, SimContext, SimWorld, SimulationBuilder, SimulationReport,
-    SimulationResult, TcpListenerTrait, TimeProvider, Workload, assert_always, assert_sometimes,
-    buggify_reset, network::sim::SimTcpStream,
+    NetworkProvider, Process, SLOW_LINK_WINDOW_BYTES, SimContext, SimWorld, SimulationBuilder,
+    SimulationReport, SimulationResult, TcpListenerTrait, TimeProvider, Workload, assert_always,
+    assert_sometimes, buggify_reset, network::sim::SimTcpStream,
 };
 
 #[path = "common/drive.rs"]
@@ -71,7 +71,7 @@ fn poll_close_once(stream: &mut (impl AsyncWrite + Unpin)) -> Poll<io::Result<()
 
 fn config(window: usize, latency: Duration) -> NetworkConfiguration {
     let mut config = NetworkConfiguration::fast_local();
-    config.tcp_send_window_bytes = window;
+    config.tcp_send_window_bytes = Some(window);
     config.write_latency = LatencyDistribution::Uniform {
         start: latency,
         end: latency,
@@ -588,4 +588,87 @@ fn a_streamer_into_a_slow_reader_blocks_resumes_and_replays_deterministically() 
         4,
         "one canary verdict per seed"
     );
+}
+
+/// The windows of the two directions of one new connection between machine
+/// `client` and machine `server`.
+fn windows_between(sim: &mut SimWorld, client: u8, server: u8) -> [usize; 2] {
+    let addr = format!("10.0.1.{server}:8080");
+    let server_ip = std::net::IpAddr::from([10, 0, 1, server]);
+    let client_ip = std::net::IpAddr::from([10, 0, 1, client]);
+    let server_provider = sim.network_provider(server_ip);
+    let listener = drive(sim, server_provider.bind(&addr)).expect("bind");
+    let client_provider = sim.network_provider(client_ip);
+    let stream = drive(sim, client_provider.connect(&addr)).expect("connect");
+    let (accepted, _) = drive(sim, listener.accept()).expect("accept");
+    [stream.connection_id(), accepted.connection_id()].map(|id| sim.send_window_bytes(id))
+}
+
+/// A world whose links take 90 to 100 ms, and are slow with probability `slow`.
+fn far_links(slow: f64, window: Option<usize>, seed: u64) -> SimWorld {
+    let mut config = NetworkConfiguration::fast_local();
+    config.chaos.max_pair_latency = Duration::from_millis(90)..Duration::from_millis(100);
+    config.chaos.slow_link_probability = slow;
+    config.tcp_send_window_bytes = window;
+    SimWorld::new_with_network_config_and_seed(config, seed)
+}
+
+/// What 25 MB each second need over a link of 90 ms.
+const FAST_AT_90_MS: usize = 2_250_000;
+
+#[test]
+fn a_link_that_is_far_still_carries_25_mb_each_second() {
+    for seed in 0..50 {
+        let mut sim = far_links(0.0, None, seed);
+        let windows = windows_between(&mut sim, 1, 2);
+        assert!(
+            windows.iter().all(|window| *window >= FAST_AT_90_MS),
+            "seed {seed}: {windows:?}"
+        );
+    }
+}
+
+#[test]
+fn a_slow_link_keeps_the_small_window_on_each_connection() {
+    let mut sim = far_links(1.0, None, 1);
+    assert_eq!(windows_between(&mut sim, 1, 2), [SLOW_LINK_WINDOW_BYTES; 2]);
+    // The link keeps its damage in recovery mode, and a new pair takes none.
+    sim.enter_recovery_mode();
+    let addr = "10.0.1.2:9090";
+    let server_provider = sim.network_provider(server_ip());
+    let listener = drive(&mut sim, server_provider.bind(addr)).expect("bind");
+    let client_provider = sim.network_provider(client_ip());
+    let again = drive(&mut sim, client_provider.connect(addr)).expect("connect");
+    drop(listener);
+    assert_eq!(
+        sim.send_window_bytes(again.connection_id()),
+        SLOW_LINK_WINDOW_BYTES
+    );
+    let new_pair = windows_between(&mut sim, 3, 4);
+    assert!(
+        new_pair
+            .iter()
+            .all(|window| *window != SLOW_LINK_WINDOW_BYTES),
+        "{new_pair:?}"
+    );
+}
+
+#[test]
+fn a_configured_window_wins_over_the_link() {
+    for slow in [0.0, 1.0] {
+        let mut sim = far_links(slow, Some(4096), 1);
+        assert_eq!(windows_between(&mut sim, 1, 2), [4096; 2]);
+    }
+}
+
+/// The default probability leaves almost every link fast, and still gives slow
+/// ones: 5000 worlds of one connection hold 100 slow directions on average.
+#[test]
+fn slow_links_are_rare_and_do_occur() {
+    let probability = NetworkConfiguration::default().chaos.slow_link_probability;
+    let slow = (0..5000)
+        .flat_map(|seed| windows_between(&mut far_links(probability, None, seed), 1, 2))
+        .filter(|window| *window == SLOW_LINK_WINDOW_BYTES)
+        .count();
+    assert!((40..200).contains(&slow), "{slow} slow of 10000");
 }
