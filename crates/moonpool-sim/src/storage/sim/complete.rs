@@ -410,7 +410,7 @@ impl StorageEngine {
             }
         }
 
-        // The keys come before any other price of the disk: until then, the
+        // The keys come before the price of a second fault: until then, the
         // damage of a lost write is on bytes with no key, and a read of the
         // disk counts the whole copy as lost.
         //
@@ -425,6 +425,11 @@ impl StorageEngine {
             // the keys that it brought.
             self.state.settle_given_away(pending.file_id);
         }
+        if fault_kind.is_some() {
+            self.state.note_strike(pending.file_id, struck.clone());
+        }
+        // The corruption is a fault of its own: its price reads the disk with
+        // all that the write and the fault before it left there.
         if let WriteLanding::At(landed_at) = landing {
             let sectors = sector_range(landed_at, data.len());
             let corrupted =
@@ -439,10 +444,8 @@ impl StorageEngine {
                     struck.retain(|sector| corrupted.contains(sector));
                     "corruption"
                 });
+                self.state.note_strike(pending.file_id, struck);
             }
-        }
-        if fault_kind.is_some() {
-            self.state.note_strike(pending.file_id, struck);
         }
         self.fail_writeback((owner_ip, pending.file_id), &path, &config, actions);
         if let Some(write_kind) = fault_kind {

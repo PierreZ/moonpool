@@ -11392,6 +11392,40 @@ mod tests {
         );
     }
 
+    /// The same two faults on a write of a manifest, a file of no store: the
+    /// first one costs each shard that repairs nothing its copy, and the price
+    /// of the second one reads that loss.
+    #[test]
+    fn a_misdirected_write_that_is_corrupted_too_strikes_a_file_of_no_store() {
+        let (mut sim, book) = world();
+        declare_no_repairs(&book);
+        for machine in [A, B, C] {
+            write_record(&mut sim, machine, "d/f", Some(1), true);
+            write_unsynced(&mut sim, machine, "manifest");
+            sync(&mut sim, machine, "manifest");
+        }
+        sim.refresh_shard_copies(None);
+        assert!(!book.knows_damaged(ip(A), "s"), "A's copy reads");
+        sim.set_storage_config(StorageConfiguration {
+            misdirect_write_probability: 1.0,
+            write_corruption_probability: 1.0,
+            ..StorageConfiguration::fast_local()
+        });
+        let provider = sim.storage_provider(ip(A));
+        owned(&mut sim, A, async move {
+            let file = provider
+                .open("manifest", OpenOptions::read_write())
+                .await
+                .expect("open");
+            // It grows the file, so every other place it fits at is not this one.
+            file.write_at(4096, &[9; 512]).await.expect("write");
+        });
+        assert!(
+            book.knows_damaged(ip(A), "s"),
+            "the price of the corruption missed the strike before it"
+        );
+    }
+
     /// Three machines of a `Static(Majority)` group, each with a synced
     /// file and no layout. Damage `B`'s disk out of band when `damage_b`,
     /// then write `A`'s file with every write corrupted. Returns whether
