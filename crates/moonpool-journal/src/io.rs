@@ -96,10 +96,10 @@ fn is_media_error(error: &io::Error) -> bool {
 /// the medium fails to read. Returns the filled buffer and the indexes (from
 /// `first_block`) of the blocks the medium failed to read twice.
 ///
-/// A read that fails is made again in halves, down to one block. So one bad
-/// block of `n` costs about `2 * log2(n)` calls and not `n`, and `n` bad ones cost
-/// `2 * n` at most: a disk of one
-/// hundred operations each second needs seconds for a call for each block.
+/// A read that fails is made again in halves, down to one block: a disk of one
+/// hundred operations each second needs seconds for a call for each block. So
+/// one bad block of `n` costs about `2 * log2(n)` calls and not `n`, and `n` bad
+/// ones cost `2 * n` at most.
 async fn read_blocks<F: LocalStorageFile>(
     file: &BlockFile<F>,
     first_block: u64,
