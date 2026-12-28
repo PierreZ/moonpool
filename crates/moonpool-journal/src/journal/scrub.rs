@@ -30,7 +30,7 @@ use crate::format::{
     usize_of,
 };
 use crate::io::{
-    block_buf, blocks_held, is_full, read_bytes, read_decoded, read_from_device,
+    block_buf, blocks_held, is_all, is_full, read_bytes, read_decoded, read_from_device,
     write_blocks_durable,
 };
 use crate::key::Key;
@@ -96,6 +96,9 @@ pub struct Scrub<K = u64> {
     /// and were written again. The padding after an entry is never written
     /// again: see [`stale`](Self::stale).
     pub padding_repaired: u32,
+    /// Whether the files of the active pair held damage past the last batch, in
+    /// the zeros that they grow ahead. The scrub cut the files at that batch.
+    pub grown_repaired: bool,
     /// This call ended a pass over every batch of every pair. The next call
     /// starts a new pass, with the metainfo.
     pub pass_done: bool,
@@ -115,6 +118,7 @@ impl<K> Default for Scrub<K> {
             reserve_repaired: false,
             stale: 0,
             padding_repaired: 0,
+            grown_repaired: false,
             pass_done: false,
         }
     }
@@ -158,7 +162,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// finds the first fault before the second. Call it on a schedule, with
     /// a budget that fits beside the commits; each call goes on where the
     /// last one stopped and checks at least one batch, or the file headers
-    /// of the last pair when no batch is left.
+    /// of the last pair and the zeros that its files grow ahead when no batch
+    /// is left.
     ///
     /// A pass starts with the metainfo, and with the file headers of a pair when
     /// it comes to the pair: each copy that is not the value this open holds is
@@ -174,6 +179,10 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     ///   intact ([`Scrub::hints_repaired`]), so a torn rewrite loses
     ///   nothing an open cannot rebuild. The metainfo names the last batch
     ///   first when nothing else witnesses it.
+    ///
+    /// A pass ends with the zeros that the active files hold past the last
+    /// batch: when they do not read as zeros, both files are cut there
+    /// ([`Scrub::grown_repaired`]).
     ///
     /// Every file is synced and its cached pages dropped before it is read,
     /// so the checks see the device, not the page cache.
@@ -230,6 +239,12 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                     cursor = self.pair_start(next);
                     continue;
                 }
+                if full {
+                    // The rest of the active files waits for the next call.
+                    self.scrub_at = Some(cursor);
+                    return Ok(out);
+                }
+                self.scrub_grown(cursor.pair, &mut out).await?;
                 out.pass_done = true;
                 self.scrub_at = None;
                 return Ok(out);
@@ -252,6 +267,28 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         out.meta_repaired = self.meta_file.scrub(&self.meta).await?;
         out.reserve_repaired = reserve::scrub(&self.provider, &self.dir).await?;
         self.poisoned = false;
+        Ok(())
+    }
+
+    /// Cut the files of the active pair `number` at its last batch when what they
+    /// hold past it does not read as the zeros that they
+    /// [grew](super::JournalConfig::grow_step): no commit writes there while the
+    /// journal is idle, and an open looks there for the last batch. The next
+    /// commit grows the files again. A cut needs no space, and it writes no block.
+    async fn scrub_grown(&mut self, number: u64, out: &mut Scrub<K>) -> Result<(), ScrubError> {
+        let pair = &self.pairs[&number];
+        let mut whole = true;
+        for (file, end) in [(&pair.data, self.data_end), (&pair.hint, self.hint_end)] {
+            let grown = file.get_ref().size().await?.saturating_sub(end);
+            whole &= is_all(file, end, usize_of(align_up(grown, BLOCK_U64)), 0).await?;
+            out.bytes_read += grown;
+        }
+        if !whole {
+            self.poisoned = true;
+            self.cut_back(number).await?;
+            self.poisoned = false;
+            out.grown_repaired = true;
+        }
         Ok(())
     }
 

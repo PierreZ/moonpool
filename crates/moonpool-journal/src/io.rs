@@ -64,8 +64,19 @@ pub(crate) async fn is_filled<F: LocalStorageFile>(
     at: u64,
     len: usize,
 ) -> io::Result<bool> {
+    is_all(file, at, len, FILLER).await
+}
+
+/// Whether `len` bytes from byte `at` of `file` all read, as `value`. A block
+/// that the medium does not read is no such block, also for a `value` of zero.
+pub(crate) async fn is_all<F: LocalStorageFile>(
+    file: &BlockFile<F>,
+    at: u64,
+    len: usize,
+    value: u8,
+) -> io::Result<bool> {
     let held = read_bytes(file, at, len).await?;
-    Ok(held.iter().all(|byte| *byte == FILLER))
+    Ok(held.unreadable().is_empty() && held.iter().all(|byte| *byte == value))
 }
 
 /// Write the filler over `len` bytes from block `first_block`, durable on

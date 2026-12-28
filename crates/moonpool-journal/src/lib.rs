@@ -162,7 +162,9 @@
 //! - **Scrub.** [`Journal::scrub`] reads the journal back from the device,
 //!   a byte budget per call: it rewrites a damaged metainfo or file header
 //!   copy from the value the open holds, writes a damaged reserve again,
-//!   rebuilds a damaged hint record from its entry, and reports a damaged live entry ([`Scrub::damaged`]),
+//!   rebuilds a damaged hint record from its entry, cuts the active files at the
+//!   last batch when what they hold past it is damaged, and reports a damaged
+//!   live entry ([`Scrub::damaged`]),
 //!   before a second fault on the same twin makes the next open refuse.
 //!
 //! # Feature flags

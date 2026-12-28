@@ -474,6 +474,11 @@ Bitcask has no scrub; each structure here has a twin, and the scrub uses it:
   block** again: the block holds entries, an entry has no second copy on this
   node, and a power loss that tears the write would lose it. Damage in the
   padding of an entry is stale (next point), and a merge copies the entries out.
+- the **zeros that the active files grow ahead**, past the last batch, are
+  read by an open, which looks there for the last batch, and by nothing else.
+  A pass ends with them. When they do not read as zeros, the scrub cuts both
+  files at the last batch (`Scrub::grown_repaired`), as a roll does, and the
+  next commit grows them again.
 - damage that nothing repairs, an entry that no key points at any more,
   the padding of an entry, or hint padding that only a dead entry owns, is
   **stale**: the pair is noted (`Scrub::stale`,
