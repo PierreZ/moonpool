@@ -93,7 +93,8 @@ pub struct Merge<K = u64> {
     /// each from a peer and write it again, or clear it.
     pub damaged: Vec<(K, Id)>,
     /// Hint records this call read: those of the stretches it passed from
-    /// where the last call stopped, padding included, not the whole keydir.
+    /// where the last call stopped, padding, long keys and what lies
+    /// between them included, not the whole keydir.
     pub hints_read: u64,
     /// Only the active pair is left: there is nothing to merge. Live data
     /// larger than one pair never fits in the active pair, so a loop that
@@ -443,7 +444,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 break;
             }
             let expanded = match self.data_len_of(number, &mut pass.data_len).await {
-                Ok(len) => self.expand_piece(number, &piece, len).await,
+                Ok(len) => self.expand_stretches(number, &piece.stretches(), len).await,
                 Err(error) => Err(error),
             };
             let Expanded { writes, hint_bytes } = match expanded {

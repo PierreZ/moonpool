@@ -73,7 +73,7 @@ async fn open_and_read(dir: &str, target: u64, wrong: Wrong) -> (Recovery<Vec<u8
         inner: TokioStorageProvider::new(),
         faults: Faults {
             reads: Some(reads.clone()),
-            writes: None,
+            ..Faults::default()
         },
     };
     let case = format!("read {target} gives {wrong:?}");

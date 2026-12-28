@@ -30,9 +30,10 @@ use crate::io::{ReadBytes, read_bytes};
 /// The most bytes one run reads, unless one entry alone is larger.
 pub(crate) const RUN_BYTES: u64 = 1 << 20;
 
-/// A gap between two entries of this many bytes or fewer is read through:
-/// one more block costs less than one more call.
-const RUN_GAP: u64 = BLOCK_U64;
+/// A gap between two entries, or between two parts of a hint file, of this
+/// many bytes or fewer is read through: one more block costs less than one more
+/// call.
+pub(crate) const RUN_GAP: u64 = BLOCK_U64;
 
 /// An entry the caller expects at `offset`, with the identity and header
 /// CRC it must hold.

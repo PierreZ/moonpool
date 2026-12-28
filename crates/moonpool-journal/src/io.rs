@@ -1,7 +1,7 @@
 //! Block I/O over owned, aligned buffers, and block reads that treat a
 //! failing medium as damaged bytes, CLSTORE's treatment of EIO: the block is
-//! read once more on its own (a passing transport error clears there), and
-//! if the medium still fails it, it is zero-filled. An entry or a metainfo
+//! read again, in the end on its own (a passing transport error clears there),
+//! and if the medium still fails it, it is zero-filled. An entry or a metainfo
 //! copy there then fails its checksum and goes down the one detection path.
 //! A hint record there would read as never written, which a crash can leave
 //! too, so [`read_bytes`] also says which bytes were unreadable, and the
@@ -95,6 +95,11 @@ fn is_media_error(error: &io::Error) -> bool {
 /// Read whole blocks from `first_block` into `buf`, zero-filling every block
 /// the medium fails to read. Returns the filled buffer and the indexes (from
 /// `first_block`) of the blocks the medium failed to read twice.
+///
+/// A read that fails is made again in halves, down to one block: a disk of one
+/// hundred operations each second needs seconds for a call for each block. So
+/// one bad block of `n` costs about `2 * log2(n)` calls and not `n`, and `n` bad
+/// ones cost `2 * n` at most.
 async fn read_blocks<F: LocalStorageFile>(
     file: &BlockFile<F>,
     first_block: u64,
@@ -106,26 +111,41 @@ async fn read_blocks<F: LocalStorageFile>(
         Err(error) if !is_media_error(&error) && !is_end(&error) => return Err(error),
         Err(_) => {}
     }
-    // The failed read took the buffer: the block-by-block retry, the rare
-    // path, reads into a new one.
-    let mut buf = file.buffer(len / BLOCK)?;
+    // The failed read took the buffer: the retry, the rare path, reads into a
+    // new one.
+    let blocks = len / BLOCK;
+    let mut buf = file.buffer(blocks)?;
     let mut unreadable = Vec::new();
-    for (at, chunk) in buf.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
-        let block = first_block + u64_of(at);
+    // The parts still to read, the first one last.
+    let mut parts = halves(0..blocks);
+    while let Some(part) = parts.pop() {
+        let block = first_block + u64_of(part.start);
+        let chunk = &mut buf.as_mut_slice()[part.start * BLOCK..part.end * BLOCK];
         let read = match file.read_blocks(block, chunk).await {
-            Err(error) if is_end(&error) => read_to_end(file, block, chunk).await,
+            Err(error) if is_end(&error) && part.len() == 1 => {
+                read_to_end(file, block, chunk).await
+            }
             read => read,
         };
         match read {
             Ok(()) => {}
-            Err(error) if is_media_error(&error) => {
+            Err(error) if !is_media_error(&error) && !is_end(&error) => return Err(error),
+            Err(_) if part.len() > 1 => parts.extend(halves(part)),
+            Err(_) => {
                 chunk.fill(0);
-                unreadable.push(at);
+                unreadable.push(part.start);
             }
-            Err(error) => return Err(error),
         }
     }
     Ok((buf, unreadable))
+}
+
+/// The two halves of `part`, the second one first. A part of one block stays
+/// whole.
+fn halves(part: Range<usize>) -> Vec<Range<usize>> {
+    let middle = part.start + part.len() / 2;
+    let halves = [middle..part.end, part.start..middle];
+    halves.into_iter().filter(|half| !half.is_empty()).collect()
 }
 
 /// Whether a read error is the file ending inside the blocks asked for.

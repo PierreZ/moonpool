@@ -26,7 +26,7 @@ use crate::io::read_bytes;
 use crate::recover::{
     EntryRead, Files, Found, Hints, Place, named_by_hint, read_entry, resolve_slot, slot_in,
 };
-use crate::runs::{RUN_BYTES, Want};
+use crate::runs::{RUN_BYTES, RUN_GAP, Want};
 
 /// Each entry starts on a multiple of this many bytes of its data file.
 const ENTRY_ALIGN: u64 = 8;
@@ -102,6 +102,14 @@ impl Stretches {
         self.starts.len()
     }
 
+    /// Where stretch number `at` starts and ends. `end` is where the pair ends.
+    pub(crate) fn bounds(&self, at: usize, end: Place) -> (Place, Place) {
+        (
+            self.starts[at],
+            self.starts.get(at + 1).copied().unwrap_or(end),
+        )
+    }
+
     /// Whole stretches from number `from` on: at least one, and as many as
     /// hold `len` bytes of the hint file. `end` is where the pair ends. `None`
     /// past the last stretch.
@@ -131,9 +139,9 @@ pub(crate) struct Piece {
 
 impl Piece {
     /// Each stretch: where it starts and where it ends.
-    fn stretches(&self) -> impl Iterator<Item = (Place, Place)> {
+    pub(crate) fn stretches(&self) -> Vec<(Place, Place)> {
         let ends = self.starts.iter().skip(1).chain([&self.end]);
-        self.starts.iter().copied().zip(ends.copied())
+        self.starts.iter().copied().zip(ends.copied()).collect()
     }
 }
 
@@ -142,7 +150,7 @@ impl Piece {
 /// and their long keys. The key area of a batch comes after all its
 /// records, so a stretch that starts or ends inside a batch has its keys
 /// in another place.
-fn hint_ranges(stretches: impl IntoIterator<Item = (Place, Place)>) -> Vec<Range<u64>> {
+fn hint_ranges(stretches: &[(Place, Place)]) -> Vec<Range<u64>> {
     let mut ranges: Vec<Range<u64>> = Vec::new();
     let mut add = |range: Range<u64>| {
         if range.is_empty() {
@@ -153,7 +161,7 @@ fn hint_ranges(stretches: impl IntoIterator<Item = (Place, Place)>) -> Vec<Range
             None => ranges.push(range),
         }
     };
-    for (start, end) in stretches {
+    for &(start, end) in stretches {
         let inside = |place: Place| {
             let count = place.count.filter(|_| place.index > 0);
             count.map(|count| (place.slots_end(count), place.key_at))
@@ -177,6 +185,21 @@ fn hint_ranges(stretches: impl IntoIterator<Item = (Place, Place)>) -> Vec<Range
         }
     }
     ranges
+}
+
+/// `ranges` as the reads that take them: a gap of [`RUN_GAP`] bytes or fewer
+/// between two of them is read through, as one between two entries. The log of
+/// several families of keys puts the hint records of one family a block apart.
+fn hint_reads(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
+    ranges.sort_by_key(|range| range.start);
+    let mut reads: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match reads.last_mut() {
+            Some(last) if range.start <= last.end + RUN_GAP => last.end = last.end.max(range.end),
+            _ => reads.push(range),
+        }
+    }
+    reads
 }
 
 /// A write that the files of a pair name: what its entry is, where, and its
@@ -203,7 +226,9 @@ pub(crate) struct Expanded {
     pub hint_bytes: u64,
 }
 
-/// The writes of `piece` whose hint record or entry is intact.
+/// The writes of `stretches` (each from its start to its end, in the order of
+/// the file) whose hint record or entry is intact. What a read takes between two
+/// of them is not looked at.
 ///
 /// Bytes can read wrong once and then right, so the hint file is read again
 /// before a hint record or a long key is taken for damaged. Its write then
@@ -212,19 +237,20 @@ pub(crate) struct Expanded {
 /// follow from it, so [`salvage`] takes the rest of the stretch.
 pub(crate) async fn expand<F: LocalStorageFile>(
     files: Files<'_, F>,
-    piece: &Piece,
+    stretches: &[(Place, Place)],
     tag: u32,
 ) -> std::io::Result<Expanded> {
-    let ranges = hint_ranges(piece.stretches());
+    let needed = hint_ranges(stretches);
+    let ranges = hint_reads(needed.clone());
     let bytes: u64 = ranges.iter().map(|range| range.end - range.start).sum();
     let mut first = read_bytes_of(files, &ranges).await?;
-    wrong_once(&mut first);
+    wrong_once(&mut first, &needed);
     let mut reads = vec![windows_of(first, tag)];
     let mut out = Expanded {
         writes: Vec::new(),
         hint_bytes: bytes,
     };
-    for (start, end) in piece.stretches() {
+    for &(start, end) in stretches {
         let mut place = start;
         while place.hint_at < end.hint_at {
             let mut found = named_by_hint(files, &reads[0], place).await?;
@@ -296,26 +322,26 @@ fn windows_of(read: Vec<HintBytes>, tag: u32) -> Vec<Hints> {
 
 /// In a simulation, now and then: one block of the first read comes back
 /// wrong or not at all, as from a bus that fails once. The disk is right, and
-/// so is the second read, so no answer of the journal may change.
-fn wrong_once(read: &mut [HintBytes]) {
-    let blocks: usize = read.iter().map(|(_, bytes, _)| bytes.len() / BLOCK).sum();
-    let Some(at) = moonpool_buggify::buggify_pick!(0.05, blocks * 2) else {
+/// so is the second read, so no answer of the journal may change. The block is
+/// one of the ranges `needed`: nobody looks at the other ones.
+fn wrong_once(read: &mut [HintBytes], needed: &[Range<u64>]) {
+    let mut blocks = needed.iter().flat_map(|range| range.clone().step_by(BLOCK));
+    let count = blocks.clone().count();
+    let Some(at) = moonpool_buggify::buggify_pick!(0.05, count * 2) else {
         return;
     };
-    let (mut block, fails) = (at / 2, at % 2 == 0);
-    for (_, bytes, unreadable) in read {
-        let held = bytes.len() / BLOCK;
-        if block < held {
-            let range = block * BLOCK..(block + 1) * BLOCK;
-            if fails {
-                bytes[range.clone()].fill(0);
-                unreadable.push(range);
-            } else {
-                bytes[range].iter_mut().for_each(|byte| *byte ^= 0x5A);
-            }
-            return;
-        }
-        block -= held;
+    let block = blocks.nth(at / 2).expect("the pick is one of the blocks");
+    let of = |(start, bytes, _): &&mut HintBytes| {
+        (*start..*start + u64_of(bytes.len())).contains(&block)
+    };
+    let (start, bytes, unreadable) = read.iter_mut().find(of).expect("a read takes each range");
+    let from = usize_of(block - *start);
+    let range = from..bytes.len().min(from + BLOCK);
+    if at % 2 == 0 {
+        bytes[range.clone()].fill(0);
+        unreadable.push(range);
+    } else {
+        bytes[range].iter_mut().for_each(|byte| *byte ^= 0x5A);
     }
 }
 
@@ -421,7 +447,7 @@ async fn salvage<F: LocalStorageFile>(
     long.retain(|at, _| !writes.contains_key(at));
     let found = find_keys(
         reads,
-        &hint_ranges([(lost, end)]),
+        &hint_ranges(&[(lost, end)]),
         &long.into_values().collect::<Vec<_>>(),
     );
     let mut writes: Vec<Named> = writes.into_values().chain(found).collect();

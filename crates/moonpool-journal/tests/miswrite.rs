@@ -42,7 +42,6 @@ fn miswriting(target: u64, wrong: Miswrite, cache: Cache) -> FaultyProvider {
     FaultyProvider {
         inner: TokioStorageProvider::new(),
         faults: Faults {
-            reads: None,
             writes: Some(Writes {
                 name: "/meta",
                 count: Rc::default(),
@@ -52,6 +51,7 @@ fn miswriting(target: u64, wrong: Miswrite, cache: Cache) -> FaultyProvider {
                 cache,
                 cached: Rc::default(),
             }),
+            ..Faults::default()
         },
     }
 }

@@ -1,17 +1,20 @@
-//! What a replay reads when keys that follow each other lie far apart in the
-//! files, as when many writers interleave: each stretch once. What it reads when
-//! each key was written alone: some stretches with each read. And what a
-//! commit reads that takes whole extents away: no stretch at all. And what
-//! one step of a scrub reads: no more in a journal of many files.
+//! What a replay reads when keys that follow each other lie far apart in the files,
+//! as when many writers interleave: each stretch once. What it reads when each key
+//! was written alone, also beside another family of keys: many stretches with each
+//! read, and few reads more around a bad block. And what a commit reads that takes
+//! whole extents away: no stretch at all. And what one step of a scrub reads: no
+//! more in a journal of many files.
 
 #[path = "support/device.rs"]
 #[expect(dead_code, reason = "this test makes no wrong write")]
 mod device;
 
+use std::cell::Cell;
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 
-use device::{Faults, FaultyProvider, Reads, Wrong};
+use device::{BadBlock, Faults, FaultyProvider, Reads, Wrong};
 use moonpool_core::TokioStorageProvider;
 use moonpool_journal::{Batch, ID_SIZE, Journal, JournalConfig, JournalId};
 
@@ -30,7 +33,7 @@ fn counted() -> (Reads, FaultyProvider) {
         inner: TokioStorageProvider::new(),
         faults: Faults {
             reads: Some(reads.clone()),
-            writes: None,
+            ..Faults::default()
         },
     };
     (reads, provider)
@@ -136,13 +139,112 @@ fn a_replay_of_keys_written_one_by_one_reads_many_stretches_at_once() {
             .join(format!("journal-one-by-one-{}", std::process::id()));
         std::fs::create_dir_all(&root).expect("dir");
         let [before, clean] = reads_of_one_by_one(&root, u64::MAX).await;
-        // 32 stretches, eight with each read, and the entries in one run.
-        assert!(clean <= 5, "{clean} reads of {ONE_BY_ONE} keys");
+        // The hint records of 32 stretches in one run, and the entries in one.
+        assert!(clean <= 3, "{clean} reads of {ONE_BY_ONE} keys");
         for target in before..before + clean {
             let [_, made] = reads_of_one_by_one(&root, target).await;
             let at = target - before;
             assert_eq!(made, clean + 1, "read {at} of {clean} came back wrong");
         }
+        std::fs::remove_dir_all(&root).expect("remove");
+    });
+}
+
+/// The first key of the second family of [`two_families`].
+const OTHER: u64 = 1 << 32;
+
+/// A journal at `dir` of [`ONE_BY_ONE`] keys of each of two families, written one
+/// by one and in turn. Each batch takes one block of each file, and is a
+/// stretch, so the hint records of one family lie a block apart.
+async fn two_families(dir: &Path, provider: FaultyProvider) -> Journal<FaultyProvider, u64> {
+    let config = JournalConfig {
+        stretch: 4096,
+        ..JournalConfig::default()
+    };
+    let dir = dir.to_str().expect("UTF-8");
+    let mut journal = Journal::create(provider, dir, JournalId(13), config, b"")
+        .await
+        .expect("create");
+    for at in 0..ONE_BY_ONE {
+        for key in [at, OTHER + at] {
+            let mut batch = Batch::new();
+            batch.put(key, 0, [0; ID_SIZE], key.to_le_bytes().to_vec());
+            journal.commit(batch).await.expect("commit");
+        }
+    }
+    journal
+}
+
+/// The reads of a replay of `keys` of [`two_families`], which finds them all.
+async fn reads_of(
+    journal: &mut Journal<FaultyProvider, u64>,
+    reads: &Reads,
+    keys: Range<u64>,
+) -> u64 {
+    let before = reads.count.get();
+    let all = journal.replay(keys.clone(), u64::MAX).await;
+    let entries = all.expect("replay").entries.into_iter();
+    let values = entries.map(|(key, entry)| (key, entry.expect("intact").payload));
+    assert!(values.eq(keys.map(|key| (key, key.to_le_bytes().to_vec()))));
+    reads.count.get() - before
+}
+
+/// A replay of one of two families reads through the blocks of the other one: a
+/// disk that does one hundred operations each second gives no call for each
+/// block in time.
+#[test]
+fn a_replay_of_one_of_two_families_reads_many_stretches_at_once() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("journal-two-families-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("dir");
+        let (reads, provider) = counted();
+        let mut journal = two_families(&root.join("journal"), provider).await;
+        for family in [0, OTHER] {
+            let made = reads_of(&mut journal, &reads, family..family + ONE_BY_ONE).await;
+            // The hint records in two runs, and the entries in three.
+            assert!(made <= 5, "{made} reads of {ONE_BY_ONE} keys");
+        }
+        std::fs::remove_dir_all(&root).expect("remove");
+    });
+}
+
+/// One block of the hint file that the device cannot read does not bring back a
+/// call for each block, whether the replay needs that block or only reads
+/// through it. The entry of the lost hint record answers for it.
+#[test]
+fn a_replay_around_a_bad_hint_block_makes_few_reads() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("journal-bad-hint-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("dir");
+        let (reads, mut provider) = counted();
+        let bad = Rc::new(Cell::new(u64::MAX));
+        provider.faults.bad = Some(BadBlock {
+            name: ".hint",
+            block: Rc::clone(&bad),
+        });
+        let mut journal = two_families(&root.join("journal"), provider).await;
+        // 64 keys from number 64 on lie in 128 blocks of the file.
+        let page = 64..128;
+        let clean = reads_of(&mut journal, &reads, page.clone()).await;
+        let mut needed = 0;
+        for block in 150..160 {
+            bad.set(block);
+            let made = reads_of(&mut journal, &reads, page.clone()).await;
+            assert!(made > clean, "no read touched block {block}");
+            // The halves around the block, a second time where the replay needs
+            // it, and its entry.
+            assert!(made <= 40, "{made} reads around block {block}");
+            needed += u64::from(made > clean + 15);
+        }
+        assert_eq!(needed, 5, "every second block is of the family");
         std::fs::remove_dir_all(&root).expect("remove");
     });
 }

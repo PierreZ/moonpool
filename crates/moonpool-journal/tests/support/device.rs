@@ -117,10 +117,21 @@ impl Writes {
     }
 }
 
-/// The faults of a device: at most one wrong read and one wrong write.
+/// A block that the device cannot read, in the files whose name ends with
+/// `name`: each read that touches it fails.
+#[derive(Clone)]
+pub struct BadBlock {
+    pub name: &'static str,
+    /// Its number in the file. `u64::MAX` for none.
+    pub block: Rc<Cell<u64>>,
+}
+
+/// The faults of a device: at most one wrong read, one bad block and one wrong
+/// write.
 #[derive(Clone, Default)]
 pub struct Faults {
     pub reads: Option<Reads>,
+    pub bad: Option<BadBlock>,
     pub writes: Option<Writes>,
 }
 
@@ -159,6 +170,21 @@ impl FaultyFile {
         writes.land(offset)
     }
 
+    /// Fails a read of `len` bytes at `offset` that touches the bad block. The
+    /// call counts as each other one.
+    fn check(&self, offset: u64, len: usize) -> io::Result<()> {
+        let Some(bad) = &self.faults.bad else {
+            return Ok(());
+        };
+        let block = BLOCK as u64;
+        let touched = offset / block..(offset + len as u64).div_ceil(block);
+        if touched.contains(&bad.block.get()) {
+            self.faults.serve(&mut []);
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        Ok(())
+    }
+
     /// What a read at `offset` gives, from the bytes of the device.
     fn serve(&self, offset: u64, buf: &mut [u8]) {
         self.faults.serve(buf);
@@ -174,6 +200,7 @@ impl LocalStorageProvider for FaultyProvider {
     async fn open(&self, path: &str, options: OpenOptions) -> io::Result<FaultyFile> {
         let mut faults = self.faults.clone();
         faults.writes = faults.writes.filter(|writes| path.ends_with(writes.name));
+        faults.bad = faults.bad.filter(|bad| path.ends_with(bad.name));
         let asked = options.requested_direct_io() != DirectIo::Disabled;
         let has_direct = |writes: &Writes| writes.cache != Cache::Dropped;
         Ok(FaultyFile {
@@ -230,6 +257,7 @@ impl LocalStorageFile for FaultyFile {
     }
 
     async fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.check(offset, buf.len())?;
         let read = LocalStorageFile::read_at(&self.inner, offset, buf).await?;
         self.serve(offset, &mut buf[..read]);
         Ok(read)
@@ -240,6 +268,7 @@ impl LocalStorageFile for FaultyFile {
         offset: u64,
         buf: AlignedBuf,
     ) -> io::Result<(usize, AlignedBuf)> {
+        self.check(offset, buf.len())?;
         let (read, mut buf) = LocalStorageFile::read_at_aligned(&self.inner, offset, buf).await?;
         self.serve(offset, &mut buf.as_mut_slice()[..read]);
         Ok((read, buf))
