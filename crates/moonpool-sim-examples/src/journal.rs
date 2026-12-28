@@ -1847,6 +1847,41 @@ async fn strike_running(
     Ok(())
 }
 
+/// Rot one byte of the zeros that a file of the active pair grew ahead of
+/// its batches: only a scrub finds it, or the commit that writes there.
+async fn strike_grown(ctx: &SimContext, journal: &Store) {
+    let mut tail = [0xFF; 4096];
+    let len = u64_of(tail.len());
+    let Some(pair) = journal.pairs().last().copied() else {
+        return;
+    };
+    let path = if ctx.random().random_bool(0.5) {
+        hint_path(pair)
+    } else {
+        format!("{DIR}/{pair:020}.data")
+    };
+    let Ok(file) = ctx.storage().open(&path, OpenOptions::read_only()).await else {
+        return;
+    };
+    let Some(at) = file
+        .size()
+        .await
+        .ok()
+        .and_then(|size| size.checked_sub(len))
+    else {
+        return;
+    };
+    // A block that a batch wrote holds a header or a record: only a grown
+    // block is all zeros. A short read leaves the filler, and strikes nothing.
+    if file.read_at(at, &mut tail).await.is_err() || tail.iter().any(|byte| *byte != 0) {
+        return;
+    }
+    let at = at + ctx.random().random_range(0..len);
+    if matches!(ctx.storage().corrupt_bytes(&path, at..at + 1), Ok(true)) {
+        assert_reachable!("a byte past the last batch rotted while the store ran");
+    }
+}
+
 /// One commit of a random batch, on the keyed disk sometimes just after a
 /// [strike](strike_running): the commit, or a later call, meets the damage.
 async fn strike_and_step(
@@ -1893,6 +1928,9 @@ async fn maintain(
         }
         damaged
     } else {
+        if disk == Disk::Keyed && ctx.random().random_bool(0.3) {
+            strike_grown(ctx, journal).await;
+        }
         match journal.scrub(budget).await {
             Ok(scrub) => {
                 note_scrub(&scrub);
@@ -2141,6 +2179,9 @@ fn note_scrub(scrub: &Scrub) {
     }
     if scrub.reserve_repaired {
         assert_reachable!("a scrub rewrote the reserve");
+    }
+    if scrub.grown_repaired {
+        assert_reachable!("a scrub cut damage past the last batch");
     }
     if !scrub.damaged.is_empty() {
         assert_reachable!("a scrub found a damaged entry");

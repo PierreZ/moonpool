@@ -4181,6 +4181,47 @@ fn a_crash_during_a_scrub_keeps_an_entry_whose_padding_rotted() {
     });
 }
 
+/// A power loss at any point of a scrub that cuts damage past the last batch
+/// loses no entry, and the open after it refuses nothing.
+#[test]
+fn a_crash_during_the_cut_of_a_scrub_keeps_every_entry() {
+    runtime().block_on(async {
+        for seed in 0..20 {
+            for budget in 0..60 {
+                let mut sim = sim(seed);
+                let journal = create(&mut sim).await;
+                let mut journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 39)]).await;
+                let layout = layout(&mut sim, &mut journal, 1).await;
+                let path = if seed % 2 == 0 {
+                    layout.entry.path
+                } else {
+                    layout.record.path
+                };
+                let size = file_size(&mut sim, path.clone()).await;
+                flip(&mut sim, path, size - 100).await;
+                let mut harsh = StorageConfiguration::fast_local();
+                harsh.clean_crash_probability = 0.0;
+                harsh.crash_lost_probability = 0.3;
+                sim.set_storage_config(harsh);
+                let scrub = tokio::spawn(async move { journal.scrub(1 << 20).await.map(drop) });
+                cut_after(&mut sim, scrub, budget).await;
+                sim.simulate_crash_for_process(ip(), true);
+                sim.set_storage_config(StorageConfiguration::fast_local());
+                let (mut journal, _) = reopen(&mut sim).await.expect("reopen");
+                for (position, len) in [(1, 100), (2, 39)] {
+                    let bytes;
+                    (journal, bytes) = read(&mut sim, journal, position).await;
+                    assert_eq!(
+                        bytes.expect("intact"),
+                        payload(position, 1, len),
+                        "seed {seed}, crash after {budget} steps"
+                    );
+                }
+            }
+        }
+    });
+}
+
 /// Damage on an entry that no key points at any more cannot be repaired
 /// from it: the scrub notes the pair, and the next merge copies its live
 /// entries out and deletes it, the active pair too.
