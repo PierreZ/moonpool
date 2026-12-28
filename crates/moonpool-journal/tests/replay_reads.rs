@@ -1,9 +1,9 @@
-//! What a replay reads when keys that follow each other lie far apart in the
-//! files, as when many writers interleave: each stretch once. What it reads when
-//! each key was written alone, also beside another family of keys: many stretches
-//! with each read, and few reads more around a bad block. And what a commit reads that takes whole extents away: no
-//! stretch at all. And what one step of a scrub reads: no more in a journal of
-//! many files.
+//! What a replay reads when keys that follow each other lie far apart in the files,
+//! as when many writers interleave: each stretch once. What it reads when each key
+//! was written alone, also beside another family of keys: many stretches with each
+//! read, and few reads more around a bad block. And what a commit reads that takes
+//! whole extents away: no stretch at all. And what one step of a scrub reads: no
+//! more in a journal of many files.
 
 #[path = "support/device.rs"]
 #[expect(dead_code, reason = "this test makes no wrong write")]

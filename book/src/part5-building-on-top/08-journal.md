@@ -278,7 +278,8 @@ most one block apart are read with one call, up to 1 MiB, and each one is
 then checked in memory, with the same checks as a read of it alone. A
 block the medium fails to read is zero-filled, so only the entries that
 touch it are damaged. The journal finds that block by reading the run again in
-halves, so one bad block in a run of 256 costs about 16 calls more. A read can also come back wrong once over a disk that
+halves, so one bad block in a run of 256 costs each read of it
+about 16 calls more. A read can also come back wrong once over a disk that
 is whole, so what does not check is read once more, with one call. The hint
 records and the long keys beside them go the same way: the journal reads them
 again before it takes one for damaged and goes to its entry. A `replay` reads the hint

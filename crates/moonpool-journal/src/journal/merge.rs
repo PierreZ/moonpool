@@ -93,8 +93,8 @@ pub struct Merge<K = u64> {
     /// each from a peer and write it again, or clear it.
     pub damaged: Vec<(K, Id)>,
     /// Hint records this call read: those of the stretches it passed from
-    /// where the last call stopped, padding and the blocks between them
-    /// included, not the whole keydir.
+    /// where the last call stopped, padding, long keys and what lies
+    /// between them included, not the whole keydir.
     pub hints_read: u64,
     /// Only the active pair is left: there is nothing to merge. Live data
     /// larger than one pair never fits in the active pair, so a loop that
