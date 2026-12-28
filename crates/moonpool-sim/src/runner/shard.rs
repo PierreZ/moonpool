@@ -225,7 +225,8 @@ impl ShardState {
 /// ([`Shards::below_rule`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BelowRule {
-    /// The shard's name.
+    /// The shard's name. A group whose machines no declaration named yet is
+    /// here under a name that [`Shards::get`] does not know.
     pub shard: String,
     /// The index of the set in [`ShardState::sets`]: 0 for the members.
     pub set: usize,
@@ -237,8 +238,11 @@ pub struct BelowRule {
     pub needs: usize,
 }
 
-impl From<(String, usize, usize, usize, usize)> for BelowRule {
-    fn from((shard, set, keeps, of, needs): (String, usize, usize, usize, usize)) -> Self {
+impl BelowRule {
+    /// The set that the fault engine names as `(shard, set, keeps, of, needs)`.
+    pub(crate) fn of_engine(
+        (shard, set, keeps, of, needs): (String, usize, usize, usize, usize),
+    ) -> Self {
         Self {
             shard,
             set,
@@ -1171,18 +1175,24 @@ impl Shards {
     /// The sets that keep fewer clean copies than their rule needs now,
     /// whatever the cause. The copies are read off the disks first.
     ///
-    /// The run asserts at its end that there is none ("fault engine: every
-    /// shard is back within its rule after the faults stop"). The code can put
-    /// a shard here with no new fault: a call that asks for more copies counts
-    /// the damage that the old rule had room for. So a workload that waits for
-    /// a healthy system waits until this is empty.
+    /// The run asserts at its end, and at the end of each quiet gap between two
+    /// windows of faults, that there is none ("fault engine: every shard is
+    /// back within its rule after the faults stop"). The code can put a shard
+    /// here with no new fault: a call that asks for more copies counts the
+    /// damage that the old rule had room for. So a workload that waits for a
+    /// healthy system waits until this is empty. The list is true for this
+    /// moment only: the code must stay within its rules until the run ends.
+    ///
+    /// The read can change what a decided fault does, as the read of
+    /// [`slack`](Self::slack) can: a wipe of a copy that a shard turns out to
+    /// need lands as a crash.
     #[must_use]
     pub fn below_rule(&self) -> Vec<BelowRule> {
         self.refresh(None);
         self.book
             .below_rule()
             .into_iter()
-            .map(BelowRule::from)
+            .map(BelowRule::of_engine)
             .collect()
     }
 

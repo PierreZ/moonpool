@@ -3635,7 +3635,6 @@ mod tests {
     fn a_call_that_asks_for_more_copies_shows_the_shard_below_its_rule() {
         let (mut sim, book) = world();
         sink_of(&sim, &book);
-        book.set_world(sim.downgrade());
         let shards = crate::runner::shard::Shards::new(book);
         let call = |keep| moonpool_buggify::shard!("s", keep = keep, members = [A, B, C]);
         call(Keep::AtLeast(1));

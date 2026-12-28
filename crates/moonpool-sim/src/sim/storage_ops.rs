@@ -405,7 +405,7 @@ impl SimWorld {
         if book.read_due(now) {
             inner.storage.refresh_shard_names(None);
         }
-        for breach in book.tick(now).into_iter().map(BelowRule::from) {
+        for breach in book.tick(now).into_iter().map(BelowRule::of_engine) {
             crate::assert_always!(
                 false,
                 "fault engine: no shard goes below its rule",
@@ -437,7 +437,7 @@ impl SimWorld {
             return;
         };
         inner.storage.refresh_shard_names(None);
-        for below in book.below_rule().into_iter().map(BelowRule::from) {
+        for below in book.below_rule().into_iter().map(BelowRule::of_engine) {
             crate::assert_always!(
                 false,
                 "fault engine: every shard is back within its rule after the faults stop",
