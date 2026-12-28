@@ -15,7 +15,8 @@ use moonpool_journal::{
     MERGE_BATCH, Merge, OpenError, ReadError, Recovery, Scrub, ScrubError, State, destroy,
 };
 use moonpool_sim::{
-    DiskCapacity, SimStorageProvider, SimWorld, StorageConfiguration, WritebackErrorReporting,
+    DiskCapacity, EioTarget, SimStorageProvider, SimWorld, StorageConfiguration,
+    WritebackErrorReporting,
 };
 
 mod support;
@@ -168,6 +169,15 @@ async fn flip(sim: &mut SimWorld, path: String, offset: u64) {
     })
     .await
     .expect("flip a bit");
+}
+
+async fn file_size(sim: &mut SimWorld, path: String) -> u64 {
+    run(sim, move |provider| async move {
+        let file = provider.open(&path, OpenOptions::read_only()).await?;
+        file.size().await
+    })
+    .await
+    .expect("a file size")
 }
 
 /// Zero `len` bytes of `path` at `offset`: a write that never landed.
@@ -1971,6 +1981,7 @@ async fn scrub_pass(sim: &mut SimWorld, mut journal: J, budget: u64) -> (J, Scru
         total.reserve_repaired |= found.reserve_repaired;
         total.stale += found.stale;
         total.padding_repaired += found.padding_repaired;
+        total.grown_repaired |= found.grown_repaired;
         if found.pass_done {
             total.pass_done = true;
             return (journal, total);
@@ -2623,6 +2634,54 @@ fn a_scrub_rewrites_a_damaged_reserve() {
         assert!(found.reserve_repaired, "{found:?}");
         let (_, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
         assert!(!found.reserve_repaired, "{found:?}");
+    });
+}
+
+/// The zeros that the active files grow ahead hold nothing, and an idle journal
+/// writes nothing there. Damage in them goes with a scrub, wrong bytes and
+/// a sector that does not read alike.
+#[test]
+fn a_scrub_cuts_damage_past_the_last_batch() {
+    runtime().block_on(async {
+        for (in_hint, unreadable, budget) in [
+            (true, false, 0),
+            (true, true, 1 << 20),
+            (false, false, 1 << 20),
+            (false, true, 0),
+        ] {
+            let case = format!("hint {in_hint}, unreadable {unreadable}, budget {budget}");
+            let mut sim = sim(50);
+            let journal = five(&mut sim).await;
+            let kind = if in_hint { "hint" } else { "data" };
+            let path = format!("{DIR}/{:020}.{kind}", journal.pairs()[0]);
+            let at = file_size(&mut sim, path.clone()).await - 100;
+            if unreadable {
+                let sector = at / 512;
+                sim.fail_process_file_with_eio(ip(), &path, sector..sector + 1, EioTarget::Read)
+                    .expect("a file");
+            } else {
+                flip(&mut sim, path.clone(), at).await;
+            }
+            let (journal, found) = scrub_pass(&mut sim, journal, budget).await;
+            assert!(found.grown_repaired, "{case}: {found:?}");
+            assert_eq!((found.batches, found.stale), (5, 0), "{case}: {found:?}");
+            if unreadable {
+                sim.clear_process_file_eio(ip(), &path, EioTarget::Read)
+                    .expect("a file");
+            }
+            let size = file_size(&mut sim, path).await;
+            assert!(size < at, "{case}: the damage stays");
+            let (journal, again) = scrub_pass(&mut sim, journal, budget).await;
+            assert!(!again.grown_repaired, "{case}: {again:?}");
+            let journal = put(&mut sim, journal, &[(6, 1, 100)]).await;
+            drop(journal);
+            let (mut journal, _) = reopen(&mut sim).await.expect("reopen");
+            for position in 1..=6 {
+                let (back, bytes) = read(&mut sim, journal, position).await;
+                journal = back;
+                assert_eq!(bytes.expect("live"), payload(position, 1, 100), "{case}");
+            }
+        }
     });
 }
 
@@ -4018,6 +4077,45 @@ fn a_machine_has_its_copy_back_once_a_merge_removed_the_damage() {
     });
 }
 
+/// The fault engine counts damage past the last batch as the loss of the copy,
+/// and nothing but a scrub ends it while the journal is idle.
+#[test]
+fn a_machine_has_its_copy_back_once_a_scrub_cut_the_damage() {
+    runtime().block_on(async {
+        for kind in ["hint", "data"] {
+            let mut sim = sim(77);
+            let shards = sim.install_shard_book(&[ip()]);
+            moonpool_buggify::shard!(
+                "s",
+                keep = moonpool_buggify::shard::Keep::AtLeast(0),
+                members = [ip()]
+            );
+            let mut journal = run(&mut sim, |provider| async move {
+                let named = JournalConfig {
+                    shard: Some("s".to_string()),
+                    ..JournalConfig::small()
+                };
+                Journal::<_>::create(provider, DIR, JOURNAL, named, b"born").await
+            })
+            .await
+            .expect("create");
+            for position in 1..=5 {
+                journal = put(&mut sim, journal, &[(position, 1, 100)]).await;
+            }
+            assert!(shards.lost("s").is_empty(), "no fault yet");
+            let path = format!("{DIR}/{:020}.{kind}", journal.pairs()[0]);
+            let at = file_size(&mut sim, path.clone()).await - 100;
+            sim.corrupt_process_file_bytes(ip(), &path, at..at + 1)
+                .expect("corrupt");
+            assert_eq!(shards.lost("s"), BTreeSet::from([ip()]), "{kind}");
+            let (journal, _) = scrub_pass(&mut sim, journal, 0).await;
+            assert!(shards.lost("s").is_empty(), "{kind}: the copy stays lost");
+            drop(journal);
+            moonpool_buggify::shard::clear_sink();
+        }
+    });
+}
+
 /// The zeros between two entries of one batch, which align the second, are
 /// no part of either checksum. Rot there is damage that only a merge removes.
 #[test]
@@ -4078,6 +4176,47 @@ fn a_crash_during_a_scrub_keeps_an_entry_whose_padding_rotted() {
                     payload(2, 1, 39),
                     "seed {seed}, crash after {budget} steps"
                 );
+            }
+        }
+    });
+}
+
+/// A power loss at any point of a scrub that cuts damage past the last batch
+/// loses no entry, and the open after it refuses nothing.
+#[test]
+fn a_crash_during_the_cut_of_a_scrub_keeps_every_entry() {
+    runtime().block_on(async {
+        for seed in 0..20 {
+            for budget in 0..60 {
+                let mut sim = sim(seed);
+                let journal = create(&mut sim).await;
+                let mut journal = put(&mut sim, journal, &[(1, 1, 100), (2, 1, 39)]).await;
+                let layout = layout(&mut sim, &mut journal, 1).await;
+                let path = if seed % 2 == 0 {
+                    layout.entry.path
+                } else {
+                    layout.record.path
+                };
+                let size = file_size(&mut sim, path.clone()).await;
+                flip(&mut sim, path, size - 100).await;
+                let mut harsh = StorageConfiguration::fast_local();
+                harsh.clean_crash_probability = 0.0;
+                harsh.crash_lost_probability = 0.3;
+                sim.set_storage_config(harsh);
+                let scrub = tokio::spawn(async move { journal.scrub(1 << 20).await.map(drop) });
+                cut_after(&mut sim, scrub, budget).await;
+                sim.simulate_crash_for_process(ip(), true);
+                sim.set_storage_config(StorageConfiguration::fast_local());
+                let (mut journal, _) = reopen(&mut sim).await.expect("reopen");
+                for (position, len) in [(1, 100), (2, 39)] {
+                    let bytes;
+                    (journal, bytes) = read(&mut sim, journal, position).await;
+                    assert_eq!(
+                        bytes.expect("intact"),
+                        payload(position, 1, len),
+                        "seed {seed}, crash after {budget} steps"
+                    );
+                }
             }
         }
     });

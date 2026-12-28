@@ -632,6 +632,7 @@ impl Store {
             reserve_repaired: scrub.reserve_repaired,
             stale: scrub.stale,
             padding_repaired: scrub.padding_repaired,
+            grown_repaired: scrub.grown_repaired,
         }))
     }
 }
