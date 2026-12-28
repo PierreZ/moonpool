@@ -1421,8 +1421,8 @@ impl Engine {
     }
 
     /// The shards with a set below its rule, as refusals of no fault:
-    /// `(shard, set, keeps, of, needs)`. Only a recorded fault can put a
-    /// shard here.
+    /// `(shard, set, keeps, of, needs)`. A recorded fault puts a shard here,
+    /// or a declaration that asks for more copies than the faults left.
     #[must_use]
     pub fn below_rule(&self) -> Vec<(String, usize, usize, usize, usize)> {
         let mut out = Vec::new();

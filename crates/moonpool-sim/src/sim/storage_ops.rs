@@ -7,7 +7,7 @@ use std::{
 
 use tracing::instrument;
 
-use crate::runner::shard::Shows;
+use crate::runner::shard::{BelowRule, Shows};
 use crate::storage::{
     StorageConfiguration, StorageError,
     sim::{
@@ -405,14 +405,13 @@ impl SimWorld {
         if book.read_due(now) {
             inner.storage.refresh_shard_names(None);
         }
-        for (shard, index, keeps, of, needs) in book.tick(now) {
-            let set = crate::engine::set_label(index);
+        for breach in book.tick(now).into_iter().map(BelowRule::of_engine) {
             crate::assert_always!(
                 false,
                 "fault engine: no shard goes below its rule",
                 {
                     "breach" => format!(
-                        "shard `{shard}` keeps {keeps} clean copies of {of}{set} and needs {needs}, and no fault the engine admitted or the code caused explains it"
+                        "{breach}, and no fault the engine admitted or the code caused explains it"
                     )
                 }
             );
@@ -438,16 +437,11 @@ impl SimWorld {
             return;
         };
         inner.storage.refresh_shard_names(None);
-        for (shard, index, keeps, of, needs) in book.below_rule() {
-            let set = crate::engine::set_label(index);
+        for below in book.below_rule().into_iter().map(BelowRule::of_engine) {
             crate::assert_always!(
                 false,
                 "fault engine: every shard is back within its rule after the faults stop",
-                {
-                    "unsettled" => format!(
-                        "shard `{shard}` keeps {keeps} clean copies of {of}{set} and needs {needs}"
-                    )
-                }
+                { "unsettled" => below.to_string() }
             );
         }
     }
