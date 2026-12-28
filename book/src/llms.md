@@ -235,7 +235,7 @@ impl FaultInjector for Partitioner {
 |-------|---------|
 | Reboots | `reboot(ip, kind)`, `reboot_with_delays(..)`, `crash(ip)`, `crash_for(ip, down)`, `restart(ip)`, `reboot_random(kind)`, `reboot_tagged(..)`, `reboot_machine(..)`, `reboot_domain(..)`, `dead_count()`, `is_dead(ip)`. A kill with no grace lands one scheduler tick after its decision; a change to the disk that the process submits in that tick parks and never lands. |
 | Network | `partition(a, b)`, `heal_partition(a, b)`, `is_partitioned(a, b)` |
-| Storage | `durable_bytes(ip, path)`, `corrupt_bytes(..)`, `corrupt_reads(ip, path, bytes, boots)` (wrong until `boots` restarts or a write, then right again), `reads_wrong(ip, path, &bytes)` (a read of these bytes surely shows damage now: what a judge asks before it excuses a loss), `fail_file_with_eio(..)`, `clear_file_eio(..)`, `set_disk_capacity(ip, Option<DiskCapacity>)`, `disk_space(ip)` |
+| Storage | `durable_bytes(ip, path)`, `corrupt_bytes(..)`, `corrupt_reads(ip, path, bytes, boots)` (wrong until `boots` restarts or a write, then right again), `reads_wrong(ip, path, &bytes)` (a read of these bytes surely shows damage now, also where a lost or misdirected write left another value: what a judge asks before it excuses a loss), `fail_file_with_eio(..)`, `clear_file_eio(..)`, `set_disk_capacity(ip, Option<DiskCapacity>)`, `disk_space(ip)` |
 | Slowness | `set_slowness(ip, Slowness)`, `slowness(ip)`, `cpu_model()` |
 | Topology | `process_ips()`, `group_registry()`, `ips_in_group(name)`, `machine_registry()` (live, owned copies), `membership()`, `membership_version()` |
 | Misc | `state()`, `random()`, `time()`, `sleep(d)`, `chaos_shutdown()` |

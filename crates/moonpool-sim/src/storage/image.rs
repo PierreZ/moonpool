@@ -1453,6 +1453,56 @@ impl FileImage {
         }
     }
 
+    /// The disk never put `data` at `offset`: mark the bytes there that are
+    /// now wrong ([`missed_by`](Self::missed_by)). The disk may hold some of
+    /// them right by chance.
+    pub(crate) fn mark_missed(&mut self, offset: u64, data: &[u8]) {
+        for bytes in self.missed_by(offset, data) {
+            self.mark_damaged_bytes(bytes);
+        }
+        self.compare(offset, data.iter().copied().map(Some));
+    }
+
+    /// The disk puts `data` at `landed_at`, and the store meant it for
+    /// another place: the bytes that it takes there are damaged.
+    pub(crate) fn write_astray(&mut self, landed_at: u64, data: &[u8]) {
+        let bytes = landed_at..landed_at + data.len() as u64;
+        // What the store wrote on a byte that is wrong already is not known.
+        let meant: Vec<Option<u8>> = bytes
+            .clone()
+            .map(|at| {
+                let index = as_index(at);
+                let known = !self.damaged.wrong_in(&(at..at + 1));
+                let held = self.visible.get(index..index + 1).filter(|_| known)?;
+                held.first().copied()
+            })
+            .collect();
+        self.write(landed_at, data);
+        self.mark_damaged_bytes(bytes);
+        self.compare(landed_at, meant);
+    }
+
+    /// The store wrote `meant` from `offset` on, as far as that is known: a
+    /// byte that holds another value is surely wrong, and one that holds this
+    /// value is not.
+    fn compare(&mut self, offset: u64, meant: impl IntoIterator<Item = Option<u8>>) {
+        for (at, meant) in (offset..).zip(meant) {
+            let Some(meant) = meant else { continue };
+            let (sector, byte) = (at / SECTOR_SIZE as u64, at..at + 1);
+            let held = self.visible.get(as_index(at)..as_index(at) + 1);
+            let right = held == Some(&[meant]);
+            let synced = !self.dirty.is_set(as_index(sector));
+            let durable = synced.then_some(&mut self.durable_damaged);
+            for marks in [Some(&mut self.damaged), durable].into_iter().flatten() {
+                if right {
+                    marks.forget_wrong(sector, &byte);
+                } else {
+                    marks.mark_wrong(sector, byte.clone());
+                }
+            }
+        }
+    }
+
     /// Mark `bytes` as read wrong by the program, on a disk that holds them
     /// right: they count as damaged until a write covers them, the program
     /// reads them right ([`read_again`](Self::read_again)), or the boot ends
@@ -1600,11 +1650,13 @@ impl FileImage {
     }
 
     /// Whether a read of `bytes` surely shows damage, with no new fault: a
-    /// sector of them does not read, or a fault flipped one of them and
-    /// nothing wrote it since. [`damage_overlaps`](Self::damage_overlaps)
-    /// also counts bytes that can be right (the rest of a sector marked
-    /// whole, and what a misdirected read asked for), and those that a crash
-    /// or a lost write left.
+    /// sector of them does not read, or one of them is not what the store
+    /// wrote (a fault flipped it, or a write that the disk lost or put
+    /// elsewhere left another value) and nothing wrote it since.
+    /// [`damage_overlaps`](Self::damage_overlaps) also counts bytes that can
+    /// be right (the rest of a sector marked whole, what a misdirected read
+    /// asked for, and what a lost write left right by chance), and those that a
+    /// crash left.
     #[must_use]
     pub fn reads_wrong(&self, bytes: &Range<u64>) -> bool {
         if bytes.is_empty() {
@@ -1613,7 +1665,7 @@ impl FileImage {
         let size = SECTOR_SIZE as u64;
         let flips = &mut (self.faults).within(as_index(bytes.start)..as_index(bytes.end));
         self.unreadable_in(bytes.start / size..bytes.end.div_ceil(size))
-            || self.damaged.flipped_in(bytes)
+            || self.damaged.wrong_in(bytes)
             || flips.next().is_some()
     }
 
@@ -1729,13 +1781,13 @@ impl FileImage {
             let mask = flip_mask(offset);
             let at = as_index(offset);
             let byte = offset..offset + 1;
-            if !self.durable_damaged.flipped_in(&byte) {
+            if !self.durable_damaged.wrong_in(&byte) {
                 self.committed[at] ^= mask;
             }
             let sector = offset / SECTOR_SIZE as u64;
             if at < self.visible.len()
                 && !self.unsynced_part(sector).contains(&offset)
-                && !self.damaged.flipped_in(&byte)
+                && !self.damaged.wrong_in(&byte)
             {
                 self.visible[at] ^= mask;
             }
@@ -1752,8 +1804,8 @@ impl FileImage {
                 .start
                 .min(self.visible.len() as u64);
             let read = within.start..within.end.min(read_end);
-            self.damaged.mark_flipped(sector, read);
-            self.durable_damaged.mark_flipped(sector, within);
+            self.damaged.mark_wrong(sector, read);
+            self.durable_damaged.mark_wrong(sector, within);
             self.restamp(sector);
         }
         true
@@ -1782,7 +1834,7 @@ impl FileImage {
         for offset in bytes {
             let at = as_index(offset);
             let byte = offset..offset + 1;
-            if self.durable_damaged.flipped_in(&byte) {
+            if self.durable_damaged.wrong_in(&byte) {
                 if self.durable_damaged.passing_in(&byte)
                     && let Some(wrong) = self.wrong_reads.get_mut(&offset)
                 {
@@ -1795,7 +1847,7 @@ impl FileImage {
             self.durable_damaged.mark_passing(offset);
             if at < self.visible.len()
                 && !self.unsynced_part(sector).contains(&offset)
-                && !self.damaged.flipped_in(&byte)
+                && !self.damaged.wrong_in(&byte)
             {
                 self.visible[at] ^= flip_mask(offset);
                 self.damaged.mark_passing(offset);
@@ -2529,7 +2581,7 @@ impl FileImage {
     fn mark_bytes_durably(&mut self, sector: u64, range: &Range<usize>) {
         let bytes = range.start as u64..range.end as u64;
         for marks in [&mut self.damaged, &mut self.durable_damaged] {
-            marks.forget_flips(sector, &bytes);
+            marks.forget_wrong(sector, &bytes);
             marks.mark_bytes(sector, bytes.clone());
         }
     }
@@ -3719,13 +3771,16 @@ mod tests {
     }
 
     /// What [`FileImage::reads_wrong`] says of a byte is true: over random
-    /// orders of writes, syncs, rot, latent faults and dropped caches, each
-    /// byte it names reads another value than the store wrote last (or than
-    /// the disk kept of it), and it names every byte that rot or a latent
-    /// fault changed.
+    /// orders of writes, syncs, lost writes, rot, latent faults and dropped
+    /// caches, each byte it names reads another value than the store wrote last
+    /// (or than the disk kept of it), and it names every byte that rot, a lost
+    /// write or a latent fault left wrong.
     #[test]
     fn a_byte_that_reads_wrong_is_not_what_the_store_wrote() {
         const LEN: usize = 2 * SECTOR_SIZE;
+        // Few, so a lost write often finds its own value there. Two bits apart,
+        // so the one bit that a latent fault flips never makes another one.
+        const VALUES: [u8; 3] = [0, 3, 5];
         let config = StorageConfiguration::fast_local();
         let (mut wrong, mut right_but_marked) = (0, 0);
         for seed in 0..40 {
@@ -3739,9 +3794,16 @@ mod tests {
             for step in 1..=30u8 {
                 let at = sim_random_range(0..LEN - 1);
                 let end = sim_random_range(at + 1..LEN.min(at + 700) + 1);
-                match sim_random_range(0..6) {
+                match sim_random_range(0..7) {
+                    6 => {
+                        // The disk loses a write, on sectors that are synced.
+                        sync_now(&mut image, &config);
+                        wrote[at..end].fill(VALUES[usize::from(step % 3)]);
+                        image.mark_missed(at as u64, &wrote[at..end]);
+                        synced = wrote;
+                    }
                     0 | 1 => {
-                        wrote[at..end].fill(step);
+                        wrote[at..end].fill(VALUES[usize::from(step % 3)]);
                         image.write(at as u64, &wrote[at..end]);
                     }
                     2 => {
@@ -3773,6 +3835,33 @@ mod tests {
             }
         }
         assert!(wrong > 0 && right_but_marked > 0, "both kinds happen");
+    }
+
+    /// The disk puts a write in a wrong place: the bytes that it took and the
+    /// ones that it missed read wrong, but not one that holds the right value
+    /// by chance. A write of the store ends it.
+    #[test]
+    fn a_misdirected_write_reads_wrong_in_both_places() {
+        seeded(1);
+        let config = StorageConfiguration::fast_local();
+        let mut image = image(0);
+        let size = SECTOR_SIZE as u64;
+        image.write(0, &[1; 2 * SECTOR_SIZE]);
+        sync_now(&mut image, &config);
+        let mut data = [2; 100];
+        data[50] = 1;
+        image.write_astray(size, &data);
+        image.mark_missed(0, &data);
+        for synced in [false, true] {
+            for place in [0, size] {
+                let wrong = |at: u64| image.reads_wrong(&(place + at..place + at + 1));
+                assert!(wrong(0) && wrong(49) && wrong(51) && wrong(99), "{synced}");
+                assert!(!wrong(50) && !wrong(100), "right by chance, and beside");
+            }
+            sync_now(&mut image, &config);
+        }
+        image.write(0, &[1; 2 * SECTOR_SIZE]);
+        assert!(!image.reads_wrong(&(0..2 * size)), "the store wrote it");
     }
 
     /// Rot strikes bytes that rotted before, in part or whole: none of them
@@ -4090,7 +4179,7 @@ mod tests {
                 let odd = byte % 2 == 1;
                 let latent = faults.0.contains_key(&at) && !torn.contains(&at);
                 let marked = marks.overlaps(&here);
-                let right = odd == marks.flipped_in(&here)
+                let right = odd == marks.wrong_in(&here)
                     && (marked || !(odd || latent))
                     && (tears || marked == (odd || latent));
                 assert!(right, "{name}, byte {at}, {why}");
@@ -4153,7 +4242,7 @@ mod tests {
                         // Often over bytes that rotted before.
                         let end = (at + len).min(image.durable_size());
                         rotted_again +=
-                            u64::from(at < end && image.durable_damaged.flipped_in(&(at..end)));
+                            u64::from(at < end && image.durable_damaged.wrong_in(&(at..end)));
                         image.corrupt_bytes(at..end.max(at));
                     }
                     6 => {
