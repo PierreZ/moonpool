@@ -18,7 +18,8 @@ use crate::format::{BLOCK_U64, Ident};
 use crate::io::blocks_held;
 use crate::key::Key;
 use crate::recover::{Files, Place};
-use crate::stretch::{Expanded, Named, Piece, expand};
+use crate::runs::{RUN_BYTES, RUN_GAP};
+use crate::stretch::{Expanded, Named, expand};
 use crate::{CommitError, OpenError, ReadError};
 
 /// How many expanded stretches the journal keeps. With stretches of 32 KiB
@@ -78,12 +79,12 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         }
     }
 
-    /// The writes of `piece` of pair `number`, whose data file holds `data_len`
-    /// bytes.
-    pub(super) async fn expand_piece(
+    /// The writes of `stretches` of pair `number`, each from its start to its end,
+    /// whose data file holds `data_len` bytes.
+    pub(super) async fn expand_stretches(
         &self,
         number: u64,
-        piece: &Piece,
+        stretches: &[(Place, Place)],
         data_len: u64,
     ) -> std::io::Result<Expanded> {
         let pair = &self.pairs[&number];
@@ -92,7 +93,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             data_len,
             hint: &pair.hint,
         };
-        expand(files, piece, self.tag).await
+        expand(files, stretches, self.tag).await
     }
 
     /// Keep the entries of `stretch`, and let the oldest ones go.
@@ -102,19 +103,19 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         self.expanded.push_front((stretch, entries));
     }
 
-    /// Read the entries of the closed stretch `stretch` and of the `ahead`
-    /// ones after it in its pair, with one read of the hint file, and
-    /// [keep](Self::keep) them: `stretch` comes first.
-    async fn read_stretches(&mut self, stretch: StretchId, ahead: usize) -> std::io::Result<()> {
-        let (number, at) = stretch;
+    /// Read the entries of the closed stretches `run` (not empty, in order, all
+    /// of one pair): the ones of each, in the order of `run`.
+    async fn read_stretches(
+        &self,
+        run: &[StretchId],
+    ) -> std::io::Result<Vec<(StretchId, Entries<K>)>> {
+        let number = run[0].0;
         let pair = &self.pairs[&number];
-        let hint_at = |at| pair.stretches.start(at).hint_at;
-        // One byte of the last one is enough: a piece has whole stretches.
-        let len = hint_at(at + ahead) - hint_at(at) + 1;
-        let piece = pair.stretches.piece(at, len, self.end_of(number));
-        let piece = piece.expect("the keydir names stretches that are there");
+        let end = self.end_of(number);
+        let bounds = run.iter().map(|(_, at)| pair.stretches.bounds(*at, end));
+        let bounds: Vec<_> = bounds.collect();
         let data_len = blocks_held(&pair.data).await? * BLOCK_U64;
-        let Expanded { writes, .. } = self.expand_piece(number, &piece, data_len).await?;
+        let Expanded { writes, .. } = self.expand_stretches(number, &bounds, data_len).await?;
         let mut puts: BTreeMap<StretchId, Vec<(K, &Named)>> = BTreeMap::new();
         for named in &writes {
             if let Some(key) = key_of(named) {
@@ -122,35 +123,47 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 puts.entry(of).or_default().push((key, named));
             }
         }
-        for at in (at..=at + ahead).rev() {
-            let stretch = (number, at);
-            let puts = puts.remove(&stretch).unwrap_or_default();
-            self.keep(stretch, entries_of(number, puts));
+        let mut read = Vec::with_capacity(run.len());
+        for stretch in run {
+            let entries = entries_of(number, puts.remove(stretch).unwrap_or_default());
+            read.push((*stretch, entries));
         }
-        Ok(())
+        Ok(read)
     }
 
-    /// How many of the stretches just after `stretch` in its pair to read
-    /// with it, when `wanted` are the ones asked for next, in order: the ones
-    /// that memory does not keep, and no more than it can.
-    fn ahead_of(&self, stretch: StretchId, wanted: impl Iterator<Item = StretchId>) -> usize {
-        let (number, at) = stretch;
-        let kept = |stretch| self.expanded.iter().any(|(known, _)| *known == stretch);
-        (at + 1..at + KEPT)
-            .zip(wanted)
-            .take_while(|&(next, wanted)| wanted == (number, next) && !kept(wanted))
-            .count()
+    /// How many of `wanted` (not empty, in order) to read with one call, from the
+    /// first on: the ones that lie close behind each other in its pair and that
+    /// memory does not keep. A stretch that nobody asks for can lie between two
+    /// of them.
+    fn run_of(&self, wanted: &[StretchId]) -> usize {
+        let number = wanted[0].0;
+        let stretches = &self.pairs[&number].stretches;
+        let end = self.end_of(number);
+        let (first, mut last) = stretches.bounds(wanted[0].1, end);
+        let next = wanted[1..].iter().take_while(|&&stretch| {
+            if stretch.0 != number || self.is_kept(stretch) {
+                return false;
+            }
+            let (from, to) = stretches.bounds(stretch.1, end);
+            let close =
+                from.hint_at <= last.hint_at + RUN_GAP && to.hint_at - first.hint_at <= RUN_BYTES;
+            last = to;
+            close
+        });
+        1 + next.count()
+    }
+
+    /// Whether memory keeps the entries of `stretch`.
+    fn is_kept(&self, stretch: StretchId) -> bool {
+        self.expanded.iter().any(|(known, _)| *known == stretch)
     }
 
     /// The entries of the closed stretch `stretch`, with one for each of
-    /// `wanted` that did not lose both its hint record and its entry. `next`
-    /// are the stretches that the caller asks for after it, in order: where
-    /// they follow it in the file, one read takes them all.
+    /// `wanted` that did not lose both its hint record and its entry.
     async fn entries(
         &mut self,
         stretch: StretchId,
-        wanted: impl Iterator<Item = K>,
-        next: impl Iterator<Item = StretchId>,
+        mut wanted: impl Iterator<Item = K>,
     ) -> std::io::Result<&Entries<K>> {
         // Memory may keep less: damage on the disk then shows at once.
         if moonpool_buggify::buggify!() {
@@ -160,19 +173,19 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             .expanded
             .iter()
             .position(|(known, _)| *known == stretch);
+        // A key that was not there before gets one more try: bytes can read
+        // wrong once and then right.
+        let mut whole = false;
         if let Some(at) = known {
             reachable!("journal: a stretch that memory keeps answered again");
             let kept = self.expanded.remove(at).expect("found just now");
+            whole = wanted.all(|key| kept.1.contains_key(&key));
             self.expanded.push_front(kept);
-            let mut wanted = wanted;
-            // A key that was not there before gets one more try: bytes can
-            // read wrong once and then right.
-            if !wanted.all(|key| self.expanded[0].1.contains_key(&key)) {
-                self.read_stretches(stretch, 0).await?;
+        }
+        if !whole {
+            for (stretch, entries) in self.read_stretches(&[stretch]).await? {
+                self.keep(stretch, entries);
             }
-        } else {
-            let ahead = self.ahead_of(stretch, next);
-            self.read_stretches(stretch, ahead).await?;
         }
         let entries = &self.expanded[0].1;
         self.keydir.weigh(stretch, entries);
@@ -200,7 +213,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             Spot::Exact(at) => Ok(Some(at)),
             Spot::In(stretch) => {
                 let wanted = std::iter::once(key.clone());
-                let entries = self.entries(stretch, wanted, std::iter::empty()).await?;
+                let entries = self.entries(stretch, wanted).await?;
                 Ok(entries.get(key).copied())
             }
         }
@@ -249,7 +262,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     }
 
     /// Where each key of `spots` lies. It expands each stretch once, whatever
-    /// the order of the keys in the files, and stretches that follow each
+    /// the order of the keys in the files, and stretches that lie close to each
     /// other together: a read of old keys that were written one by one goes
     /// through many of them.
     async fn locate_all(&mut self, spots: Vec<(K, Spot)>) -> std::io::Result<Places<K>> {
@@ -265,15 +278,32 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             };
             places.push((key, at));
         }
-        for (stretch, wanted) in &by_stretch {
-            let keys = wanted.iter().map(|index| places[*index].0.clone());
-            let after = (Bound::Excluded(*stretch), Bound::Unbounded);
-            let next = by_stretch.range(after).map(|(next, _)| *next);
-            let entries = self.entries(*stretch, keys, next).await?;
-            for index in wanted {
+        let stretches: Vec<StretchId> = by_stretch.keys().copied().collect();
+        let answer = |places: &mut Places<K>, stretch: StretchId, entries: &Entries<K>| {
+            for index in &by_stretch[&stretch] {
                 let (key, at) = &mut places[*index];
                 *at = entries.get(key).copied();
             }
+        };
+        let mut left = &stretches[..];
+        while let Some(&stretch) = left.first() {
+            let mut run = 1;
+            if self.is_kept(stretch) {
+                let wanted = by_stretch[&stretch].iter();
+                let keys: Vec<K> = wanted.map(|index| places[*index].0.clone()).collect();
+                let entries = self.entries(stretch, keys.into_iter()).await?;
+                answer(&mut places, stretch, entries);
+            } else {
+                // One read answers for all that it holds, also for the
+                // stretches that memory has no room to keep.
+                run = self.run_of(left);
+                for (stretch, entries) in self.read_stretches(&left[..run]).await? {
+                    answer(&mut places, stretch, &entries);
+                    self.keydir.weigh(stretch, &entries);
+                    self.keep(stretch, entries);
+                }
+            }
+            left = &left[run..];
         }
         Ok(places)
     }
@@ -284,9 +314,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         let (mut sizes, mut lost) = (Sizes::new(), Vec::new());
         for (first, extent) in self.keydir.cut_by(ranges) {
             let keys = || Extents::keys_of(&first, &extent);
-            let entries = self
-                .entries(extent.stretch, keys(), std::iter::empty())
-                .await?;
+            let entries = self.entries(extent.stretch, keys()).await?;
             for key in keys() {
                 match entries.get(&key) {
                     Some(at) => drop(sizes.insert(key, at.bytes())),
@@ -359,8 +387,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// lost: it names the first write of its stretch.
     pub(super) async fn weigh(&mut self) -> Result<(), OpenError> {
         for stretch in self.keydir.guessed() {
-            self.entries(stretch, std::iter::empty(), std::iter::empty())
-                .await?;
+            self.entries(stretch, std::iter::empty()).await?;
         }
         let Some((pair, at)) = self.keydir.guessed().first().copied() else {
             return Ok(());

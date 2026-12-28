@@ -443,7 +443,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 break;
             }
             let expanded = match self.data_len_of(number, &mut pass.data_len).await {
-                Ok(len) => self.expand_piece(number, &piece, len).await,
+                Ok(len) => self.expand_stretches(number, &piece.stretches(), len).await,
                 Err(error) => Err(error),
             };
             let Expanded { writes, hint_bytes } = match expanded {

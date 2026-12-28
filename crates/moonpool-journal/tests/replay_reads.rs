@@ -1,8 +1,9 @@
 //! What a replay reads when keys that follow each other lie far apart in the
 //! files, as when many writers interleave: each stretch once. What it reads when
-//! each key was written alone: some stretches with each read. And what a
-//! commit reads that takes whole extents away: no stretch at all. And what
-//! one step of a scrub reads: no more in a journal of many files.
+//! each key was written alone, also beside another family of keys: many stretches
+//! with each read. And what a commit reads that takes whole extents away: no
+//! stretch at all. And what one step of a scrub reads: no more in a journal of
+//! many files.
 
 #[path = "support/device.rs"]
 #[expect(dead_code, reason = "this test makes no wrong write")]
@@ -136,12 +137,64 @@ fn a_replay_of_keys_written_one_by_one_reads_many_stretches_at_once() {
             .join(format!("journal-one-by-one-{}", std::process::id()));
         std::fs::create_dir_all(&root).expect("dir");
         let [before, clean] = reads_of_one_by_one(&root, u64::MAX).await;
-        // 32 stretches, eight with each read, and the entries in one run.
-        assert!(clean <= 5, "{clean} reads of {ONE_BY_ONE} keys");
+        // The hint records of 32 stretches in one run, and the entries in one.
+        assert!(clean <= 3, "{clean} reads of {ONE_BY_ONE} keys");
         for target in before..before + clean {
             let [_, made] = reads_of_one_by_one(&root, target).await;
             let at = target - before;
             assert_eq!(made, clean + 1, "read {at} of {clean} came back wrong");
+        }
+        std::fs::remove_dir_all(&root).expect("remove");
+    });
+}
+
+/// A log that writes two families of keys in turn puts the hint records of one
+/// a block apart. A replay of one family reads through the blocks of the other
+/// one: a disk that does one hundred operations each second gives no call for
+/// each block in time.
+#[test]
+fn a_replay_of_one_of_two_families_reads_many_stretches_at_once() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("journal-two-families-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("dir");
+        let (reads, provider) = counted();
+        // Each batch takes one block of each file, and is a stretch.
+        let config = JournalConfig {
+            stretch: 4096,
+            ..JournalConfig::default()
+        };
+        let dir = root.join("journal");
+        let dir = dir.to_str().expect("UTF-8");
+        let mut journal = Journal::<_, u64>::create(provider, dir, JournalId(13), config, b"")
+            .await
+            .expect("create");
+        let other = 1 << 32;
+        for at in 0..ONE_BY_ONE {
+            for key in [at, other + at] {
+                let mut batch = Batch::new();
+                batch.put(key, 0, [0; ID_SIZE], key.to_le_bytes().to_vec());
+                journal.commit(batch).await.expect("commit");
+            }
+        }
+        for family in [0, other] {
+            let before = reads.count.get();
+            let keys = family..family + ONE_BY_ONE;
+            let all = journal
+                .replay(keys.clone(), u64::MAX)
+                .await
+                .expect("replay");
+            let made = reads.count.get() - before;
+            let values = all
+                .entries
+                .into_iter()
+                .map(|(key, entry)| (key, entry.expect("intact").payload));
+            assert!(values.eq(keys.map(|key| (key, key.to_le_bytes().to_vec()))));
+            // The hint records in two runs, and the entries in three.
+            assert!(made <= 5, "{made} reads of {ONE_BY_ONE} keys");
         }
         std::fs::remove_dir_all(&root).expect("remove");
     });

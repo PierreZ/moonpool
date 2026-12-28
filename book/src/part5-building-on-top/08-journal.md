@@ -280,8 +280,9 @@ block the medium fails to read is zero-filled, so only the entries that
 touch it are damaged. A read can also come back wrong once over a disk that
 is whole, so what does not check is read once more, with one call. The hint
 records and the long keys beside them go the same way: the journal reads them
-again before it takes one for damaged and goes to its entry. A `replay` reads the hint records of up to eight
-stretches at once, when its keys follow each other there. So the count of the
+again before it takes one for damaged and goes to its entry. A `replay` reads the hint
+records of all the stretches that it needs in the same runs, also when each
+second block holds the records of other keys. So the count of the
 disk calls does not follow the count of the keys, which matters on a disk of a
 hundred operations each second, because the owner of the journal waits for
 each of them. Bitcask folds a file the same way, in chunks
