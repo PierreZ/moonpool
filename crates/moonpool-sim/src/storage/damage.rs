@@ -27,8 +27,10 @@
 //!
 //! A mark says that the store may act as if the bytes are wrong, not that a
 //! read shows it: a misdirected read marks bytes that are right, and a mark
-//! on a whole sector covers right bytes too. So the bytes that a fault
-//! flipped are also kept apart ([`DamageMarks::flipped_in`]).
+//! on a whole sector covers right bytes too. So the bytes that are surely not
+//! what the store wrote are also kept apart ([`DamageMarks::wrong_in`]): the
+//! ones that a fault flipped, and the ones where a write that the disk lost or
+//! put elsewhere left another value.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -142,9 +144,10 @@ pub(super) struct DamageMarks {
     /// The bytes that the program read wrong when that cost it its copy.
     refused: Spans,
     /// Among [`spans`](Self::spans) and [`passing`](Self::passing), the bytes
-    /// that a fault flipped in place and that nothing wrote since: they are
-    /// not what the store wrote.
-    flipped: Spans,
+    /// that are surely not what the store wrote: a fault flipped them in place,
+    /// or a write that the disk lost or put elsewhere left another value, and
+    /// nothing wrote them since.
+    wrong: Spans,
 }
 
 impl DamageMarks {
@@ -156,7 +159,7 @@ impl DamageMarks {
             spans: Spans::default(),
             passing: Spans::default(),
             refused: Spans::default(),
-            flipped: Spans::default(),
+            wrong: Spans::default(),
         }
     }
 
@@ -168,7 +171,7 @@ impl DamageMarks {
         self.spans.resize(len, sectors);
         self.passing.resize(len, sectors);
         self.refused.resize(len, sectors);
-        self.flipped.resize(len, sectors);
+        self.wrong.resize(len, sectors);
     }
 
     pub(super) fn is_marked(&self, sector: u64) -> bool {
@@ -244,9 +247,9 @@ impl DamageMarks {
                 || self.refused.overlaps(bytes))
     }
 
-    /// Whether `bytes` hold a byte that a fault flipped in place.
-    pub(super) fn flipped_in(&self, bytes: &Range<u64>) -> bool {
-        self.flipped.overlaps(bytes)
+    /// Whether `bytes` hold a byte that is surely not what the store wrote.
+    pub(super) fn wrong_in(&self, bytes: &Range<u64>) -> bool {
+        self.wrong.overlaps(bytes)
     }
 
     pub(super) fn mark_whole(&mut self, sector: u64) {
@@ -269,13 +272,13 @@ impl DamageMarks {
         self.spans.add(sector, bytes);
     }
 
-    /// Mark `bytes`, all inside `sector`, that a fault flipped in place until
-    /// a write: also those that read wrong only for some boots so far.
-    pub(super) fn mark_flipped(&mut self, sector: u64, bytes: Range<u64>) {
+    /// Mark `bytes`, all inside `sector`, as surely not what the store wrote,
+    /// until a write: also those that read wrong only for some boots so far.
+    pub(super) fn mark_wrong(&mut self, sector: u64, bytes: Range<u64>) {
         if bytes.is_empty() || as_index(sector) >= self.whole.len() {
             return;
         }
-        self.flipped.add(sector, bytes.clone());
+        self.wrong.add(sector, bytes.clone());
         self.passing.remove(sector, &bytes);
         self.mark_bytes(sector, bytes);
     }
@@ -284,7 +287,7 @@ impl DamageMarks {
     pub(super) fn mark_passing(&mut self, at: u64) {
         let sector = at / SECTOR;
         if as_index(sector) < self.whole.len() {
-            self.flipped.add(sector, at..at + 1);
+            self.wrong.add(sector, at..at + 1);
             self.passing.add(sector, at..at + 1);
         }
     }
@@ -301,7 +304,7 @@ impl DamageMarks {
         let passed = self.passing.overlaps(&byte);
         if passed {
             self.passing.remove(at / SECTOR, &byte);
-            self.flipped.remove(at / SECTOR, &byte);
+            self.wrong.remove(at / SECTOR, &byte);
         }
         passed
     }
@@ -330,10 +333,10 @@ impl DamageMarks {
         self.refused.remove(at / SECTOR, &(at..at + 1));
     }
 
-    /// `bytes`, all inside `sector`, hold something else now: no flip of
-    /// theirs is left, and their marks stay.
-    pub(super) fn forget_flips(&mut self, sector: u64, bytes: &Range<u64>) {
-        self.flipped.remove(sector, bytes);
+    /// `bytes`, all inside `sector`, hold something else now: none is
+    /// surely wrong any more, and their marks stay.
+    pub(super) fn forget_wrong(&mut self, sector: u64, bytes: &Range<u64>) {
+        self.wrong.remove(sector, bytes);
         self.passing.remove(sector, bytes);
     }
 
@@ -356,7 +359,7 @@ impl DamageMarks {
         self.spans.0.remove(&sector);
         self.passing.0.remove(&sector);
         self.refused.0.remove(&sector);
-        self.flipped.0.remove(&sector);
+        self.wrong.0.remove(&sector);
     }
 
     /// The store wrote `bytes` of the file, in `sector` and maybe others:
@@ -368,7 +371,7 @@ impl DamageMarks {
         self.spans.remove(sector, bytes);
         self.passing.remove(sector, bytes);
         self.refused.remove(sector, bytes);
-        self.flipped.remove(sector, bytes);
+        self.wrong.remove(sector, bytes);
         marked
     }
 
@@ -381,7 +384,7 @@ impl DamageMarks {
             .collect();
         let flipped: Vec<Range<u64>> = kept
             .iter()
-            .flat_map(|bytes| self.flipped.within(sector, bytes))
+            .flat_map(|bytes| self.wrong.within(sector, bytes))
             .collect();
         let passing: Vec<Range<u64>> = kept
             .iter()
@@ -398,7 +401,7 @@ impl DamageMarks {
         self.copy_sector(from, sector);
         self.latent.extend(latent);
         for bytes in kept {
-            self.flipped.remove(sector, bytes);
+            self.wrong.remove(sector, bytes);
             self.passing.remove(sector, bytes);
             self.refused.remove(sector, bytes);
         }
@@ -412,7 +415,7 @@ impl DamageMarks {
             self.mark_bytes(sector, bytes);
         }
         for bytes in flipped {
-            self.flipped.add(sector, bytes);
+            self.wrong.add(sector, bytes);
         }
     }
 
@@ -429,7 +432,7 @@ impl DamageMarks {
             self.spans.copy_sector(&from.spans, sector);
             self.passing.copy_sector(&from.passing, sector);
             self.refused.copy_sector(&from.refused, sector);
-            self.flipped.copy_sector(&from.flipped, sector);
+            self.wrong.copy_sector(&from.wrong, sector);
         }
     }
 
