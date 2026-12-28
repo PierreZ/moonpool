@@ -33,8 +33,9 @@ pub struct RecordDamage {
     /// locations is damaged or did not land.
     pub damaged: BTreeSet<(String, u64)>,
     /// Among [`damaged`](Self::damaged), the records that a read of their
-    /// bytes surely shows damaged: a sector does not read, or a fault
-    /// flipped a byte that nothing wrote since. The others are records that
+    /// bytes surely shows damaged: a sector does not read, a fault
+    /// flipped a byte, or a write that the disk lost or put elsewhere left
+    /// another value on one, and nothing wrote it since. The others are records that
     /// the program *may* find damaged. Their bytes can be right: a
     /// misdirected read gave the program other bytes once, or the fault
     /// struck another record of the sector. So a report of damage is judged

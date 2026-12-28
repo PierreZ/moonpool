@@ -490,17 +490,17 @@ impl StorageEngine {
         // program was told about): the new bytes read as the fill,
         // damaged like the rest, so the loss stays visible.
         let end = offset.saturating_add(data.len() as u64);
-        if let Some(file) = self.state.files.get_mut(&file_id)
-            && file.image.size() < end
-        {
-            file.image.set_len(end);
+        if let Some(file) = self.state.files.get_mut(&file_id) {
+            if file.image.size() < end {
+                file.image.set_len(end);
+            }
+            file.image.mark_missed(offset, data);
         }
         self.record(
             path,
             StorageFaultKind::PhantomWrite,
             Some(sector_range(offset, data.len())),
         );
-        self.mark_missed(file_id, offset, data);
     }
 
     /// Decide what the disk does with one write: refuse it, swallow it, or
@@ -1105,11 +1105,13 @@ impl StorageEngine {
         let Some(file) = self.state.files.get_mut(&file_id) else {
             return Err(StorageError::InvalidFileHandle { handle_id });
         };
-        file.image.write(landed_at, data);
         if landed_at == offset {
+            file.image.write(landed_at, data);
             self.state.note_landed(file_id, (offset, data.len()), rest);
             return Ok(());
         }
+        // Both the bytes it clobbered and the ones it missed.
+        file.image.write_astray(landed_at, data);
         // A write past the end still moves the end, as a phantom write
         // does (the length is metadata the program was told about): the
         // bytes it missed read as the fill, damaged like the rest. Else
@@ -1119,23 +1121,8 @@ impl StorageEngine {
         if file.image.size() < end {
             file.image.set_len(end);
         }
-        // Both the bytes it clobbered and the ones it missed.
-        let landed_end = landed_at.saturating_add(data.len() as u64);
-        self.mark_damaged_bytes(file_id, landed_at..landed_end);
-        self.mark_missed(file_id, offset, data);
+        file.image.mark_missed(offset, data);
         Ok(())
-    }
-
-    /// The disk never put `data` at `offset`: mark the bytes there that are
-    /// now wrong ([`FileImage::missed_by`]).
-    ///
-    /// [`FileImage::missed_by`]: crate::storage::image::FileImage::missed_by
-    fn mark_missed(&mut self, file_id: FileId, offset: u64, data: &[u8]) {
-        if let Some(file) = self.state.files.get_mut(&file_id) {
-            for bytes in file.image.missed_by(offset, data) {
-                file.image.mark_damaged_bytes(bytes);
-            }
-        }
     }
 }
 

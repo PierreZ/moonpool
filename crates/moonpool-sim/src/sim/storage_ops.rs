@@ -856,8 +856,9 @@ impl SimWorld {
     }
 
     /// Whether a read of `bytes` of `ip`'s file at `path` surely shows
-    /// damage: a sector does not read, or a fault flipped one of the bytes
-    /// and nothing wrote it since. `false` when there is no such file. For a
+    /// damage: a sector does not read, or one of the bytes is not what the
+    /// program wrote (a fault flipped it, or a write that the disk lost or put
+    /// elsewhere left another value) and nothing wrote it since. `false` when there is no such file. For a
     /// test that knows which bytes of a record its program needs. Takes no
     /// simulated time and draws no randomness.
     ///
