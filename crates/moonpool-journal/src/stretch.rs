@@ -240,10 +240,11 @@ pub(crate) async fn expand<F: LocalStorageFile>(
     stretches: &[(Place, Place)],
     tag: u32,
 ) -> std::io::Result<Expanded> {
-    let ranges = hint_reads(hint_ranges(stretches));
+    let needed = hint_ranges(stretches);
+    let ranges = hint_reads(needed.clone());
     let bytes: u64 = ranges.iter().map(|range| range.end - range.start).sum();
     let mut first = read_bytes_of(files, &ranges).await?;
-    wrong_once(&mut first);
+    wrong_once(&mut first, &needed);
     let mut reads = vec![windows_of(first, tag)];
     let mut out = Expanded {
         writes: Vec::new(),
@@ -321,26 +322,26 @@ fn windows_of(read: Vec<HintBytes>, tag: u32) -> Vec<Hints> {
 
 /// In a simulation, now and then: one block of the first read comes back
 /// wrong or not at all, as from a bus that fails once. The disk is right, and
-/// so is the second read, so no answer of the journal may change.
-fn wrong_once(read: &mut [HintBytes]) {
-    let blocks: usize = read.iter().map(|(_, bytes, _)| bytes.len() / BLOCK).sum();
-    let Some(at) = moonpool_buggify::buggify_pick!(0.05, blocks * 2) else {
+/// so is the second read, so no answer of the journal may change. The block is
+/// one of the ranges `needed`: nobody looks at the other ones.
+fn wrong_once(read: &mut [HintBytes], needed: &[Range<u64>]) {
+    let mut blocks = needed.iter().flat_map(|range| range.clone().step_by(BLOCK));
+    let count = blocks.clone().count();
+    let Some(at) = moonpool_buggify::buggify_pick!(0.05, count * 2) else {
         return;
     };
-    let (mut block, fails) = (at / 2, at % 2 == 0);
-    for (_, bytes, unreadable) in read {
-        let held = bytes.len() / BLOCK;
-        if block < held {
-            let range = block * BLOCK..(block + 1) * BLOCK;
-            if fails {
-                bytes[range.clone()].fill(0);
-                unreadable.push(range);
-            } else {
-                bytes[range].iter_mut().for_each(|byte| *byte ^= 0x5A);
-            }
-            return;
-        }
-        block -= held;
+    let block = blocks.nth(at / 2).expect("the pick is one of the blocks");
+    let of = |(start, bytes, _): &&mut HintBytes| {
+        (*start..*start + u64_of(bytes.len())).contains(&block)
+    };
+    let (start, bytes, unreadable) = read.iter_mut().find(of).expect("a read takes each range");
+    let from = usize_of(block - *start);
+    let range = from..bytes.len().min(from + BLOCK);
+    if at % 2 == 0 {
+        bytes[range.clone()].fill(0);
+        unreadable.push(range);
+    } else {
+        bytes[range].iter_mut().for_each(|byte| *byte ^= 0x5A);
     }
 }
 

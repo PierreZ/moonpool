@@ -277,12 +277,13 @@ input of a merge, a scrub), it reads them **in runs**: entries that sit at
 most one block apart are read with one call, up to 1 MiB, and each one is
 then checked in memory, with the same checks as a read of it alone. A
 block the medium fails to read is zero-filled, so only the entries that
-touch it are damaged. A read can also come back wrong once over a disk that
+touch it are damaged. The journal finds that block by reading the run again in
+halves, so one bad block in a run of 256 costs about 16 calls more. A read can also come back wrong once over a disk that
 is whole, so what does not check is read once more, with one call. The hint
 records and the long keys beside them go the same way: the journal reads them
 again before it takes one for damaged and goes to its entry. A `replay` reads the hint
-records of all the stretches that it needs in the same runs, also when each
-second block holds the records of other keys. So the count of the
+records of all the stretches that it needs in runs too, also when every second
+block holds the records of other keys. So the count of the
 disk calls does not follow the count of the keys, which matters on a disk of a
 hundred operations each second, because the owner of the journal waits for
 each of them. Bitcask folds a file the same way, in chunks
