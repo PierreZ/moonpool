@@ -234,6 +234,7 @@ The run keeps every declaration and every verdict in one shard book. `ctx.shards
 | `counts()` | `ShardCounts`: `declarations`, `moves_started`, `moves_done`, `no_rule`, `unresolved` (a member that names no address: not an IP, and a host the name table does not know; it also fails the run), `allowed` and `refused` per `Kind`, and `recorded`. |
 | `slack(name)` | The copies the shard can still lose now, read fresh off the disks. |
 | `lost(name)` | The machines whose copy of the shard is lost now (down for good, wiped and not refilled, or damaged), read fresh off the disks: a workload gives the code only replicas it can heal from. |
+| `below_rule()` | The sets that keep fewer clean copies than their rule needs now, read fresh off the disks. The run asserts at its end that there is none. A `shard!` call that asks for more copies can put a shard here with no new fault, so a workload that waits for a healthy system waits until it is empty. |
 | `reports()` | Each shard's `ShardReport` so far: `room` (time with room for 0, 1, 2+ losses), `admitted` and `waited` faults by kind, `declared_by` (the processes that declared it, by IP) and `runs_declared_by_several` (the printed report names the declarers when it is above zero). |
 | `resolve_names(table)` | Resolve replicas named `host:port` through a `ScriptedResolver`. |
 

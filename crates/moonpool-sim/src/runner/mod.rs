@@ -93,8 +93,8 @@ pub use report::{SimulationMetrics, SimulationReport};
 pub use seed_plan::SeedPlan;
 pub use seed_reach::SeedReach;
 pub use shard::{
-    GroupConfig, GroupFaults, SHARD_BOOK_KEY, ShardBook, ShardCounts, ShardEvent, ShardReport,
-    ShardState, Shards, replica_ip,
+    BelowRule, GroupConfig, GroupFaults, SHARD_BOOK_KEY, ShardBook, ShardCounts, ShardEvent,
+    ShardReport, ShardState, Shards, replica_ip,
 };
 pub use tags::{ProcessTags, TagRegistry};
 pub use topology::WorkloadTopology;

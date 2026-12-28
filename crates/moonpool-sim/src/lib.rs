@@ -412,14 +412,14 @@ pub use locality::{DomainLevel, LinkClass, LocalityInfo};
 // Runner module re-exports
 pub use engine::Keep;
 pub use runner::{
-    Attrition, AttritionScope, Boot, BootEnd, Chaos, ChaosMode, DEFAULT_BUGGIFY_ACTIVATION,
-    DEFAULT_MAX_SPAWNS, Deployment, DeploymentChanges, DomainSpec, FailedSeedReport, FaultContext,
-    FaultHistory, FaultInjector, FaultTally, FirstViolation, GrayFailure, GrayKinds, GrayVictims,
-    GroupConfig, GroupFaults, GroupRegistry, INSTANCE_LABEL, IterationControl, LiveClock,
-    LiveSimulation, LiveStatus, LocalityConfig, MachineRegistry, Membership, MetricsHandle,
-    OUTAGE_STATE_KEY, Outage, OutageLanded, Pause, Process, ProcessTags, ProviderBundle,
-    ProviderEnv, ProviderFactory, RebootKind, SHARD_BOOK_KEY, SeedPlan, SeedReach, SelfCrash,
-    ShardBook, ShardCounts, ShardEvent, ShardReport, ShardState, Shards, SimContext,
+    Attrition, AttritionScope, BelowRule, Boot, BootEnd, Chaos, ChaosMode,
+    DEFAULT_BUGGIFY_ACTIVATION, DEFAULT_MAX_SPAWNS, Deployment, DeploymentChanges, DomainSpec,
+    FailedSeedReport, FaultContext, FaultHistory, FaultInjector, FaultTally, FirstViolation,
+    GrayFailure, GrayKinds, GrayVictims, GroupConfig, GroupFaults, GroupRegistry, INSTANCE_LABEL,
+    IterationControl, LiveClock, LiveSimulation, LiveStatus, LocalityConfig, MachineRegistry,
+    Membership, MetricsHandle, OUTAGE_STATE_KEY, Outage, OutageLanded, Pause, Process, ProcessTags,
+    ProviderBundle, ProviderEnv, ProviderFactory, RebootKind, SHARD_BOOK_KEY, SeedPlan, SeedReach,
+    SelfCrash, ShardBook, ShardCounts, ShardEvent, ShardReport, ShardState, Shards, SimContext,
     SimulationBuilder, SimulationMetrics, SimulationReport, TagRegistry, Workload, WorkloadCount,
     WorkloadTopology, campaign,
 };

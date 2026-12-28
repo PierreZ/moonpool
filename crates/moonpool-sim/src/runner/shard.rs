@@ -36,7 +36,7 @@ use std::time::Duration;
 use moonpool_buggify::shard::{Declaration, Keep, Replica, Sink};
 
 use crate::chaos::state_handle::StateHandle;
-use crate::engine::{Aim, CopyRead, Engine, Fault, Kind, Live, Quorum, Refusal, Span};
+use crate::engine::{Aim, CopyRead, Engine, Fault, Kind, Live, Quorum, Refusal, Span, set_label};
 use crate::providers::ScriptedResolver;
 use crate::sim::WeakSimWorld;
 
@@ -218,6 +218,51 @@ impl ShardState {
     pub fn replicas(&self) -> Vec<Replica> {
         let all: BTreeSet<Replica> = self.sets.iter().flatten().cloned().collect();
         all.into_iter().collect()
+    }
+}
+
+/// A set of a shard that keeps fewer clean copies than its rule needs
+/// ([`Shards::below_rule`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BelowRule {
+    /// The shard's name.
+    pub shard: String,
+    /// The index of the set in [`ShardState::sets`]: 0 for the members.
+    pub set: usize,
+    /// The clean copies that the set keeps.
+    pub keeps: usize,
+    /// The machines of the set.
+    pub of: usize,
+    /// The clean copies that the rule needs.
+    pub needs: usize,
+}
+
+impl From<(String, usize, usize, usize, usize)> for BelowRule {
+    fn from((shard, set, keeps, of, needs): (String, usize, usize, usize, usize)) -> Self {
+        Self {
+            shard,
+            set,
+            keeps,
+            of,
+            needs,
+        }
+    }
+}
+
+impl std::fmt::Display for BelowRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            shard,
+            set,
+            keeps,
+            of,
+            needs,
+        } = self;
+        let set = set_label(*set);
+        write!(
+            f,
+            "shard `{shard}` keeps {keeps} clean copies of {of}{set} and needs {needs}"
+        )
     }
 }
 
@@ -1106,7 +1151,7 @@ impl Shards {
     /// the engine last judged a fault count.
     #[must_use]
     pub fn slack(&self, name: &str) -> Option<usize> {
-        self.refresh(name);
+        self.refresh(Some(&[name.to_string()]));
         self.book.slack(name)
     }
 
@@ -1119,12 +1164,30 @@ impl Shards {
     /// holds no damage it cannot know of.
     #[must_use]
     pub fn lost(&self, name: &str) -> BTreeSet<IpAddr> {
-        self.refresh(name);
+        self.refresh(Some(&[name.to_string()]));
         self.book.lost(name)
     }
 
-    /// Reads the copies of `name` off the disks.
-    fn refresh(&self, name: &str) {
+    /// The sets that keep fewer clean copies than their rule needs now,
+    /// whatever the cause. The copies are read off the disks first.
+    ///
+    /// The run asserts at its end that there is none ("fault engine: every
+    /// shard is back within its rule after the faults stop"). The code can put
+    /// a shard here with no new fault: a call that asks for more copies counts
+    /// the damage that the old rule had room for. So a workload that waits for
+    /// a healthy system waits until this is empty.
+    #[must_use]
+    pub fn below_rule(&self) -> Vec<BelowRule> {
+        self.refresh(None);
+        self.book
+            .below_rule()
+            .into_iter()
+            .map(BelowRule::from)
+            .collect()
+    }
+
+    /// Reads the copies of `names` off the disks (every shard for `None`).
+    fn refresh(&self, names: Option<&[String]>) {
         let world = self
             .book
             .lock()
@@ -1132,7 +1195,7 @@ impl Shards {
             .as_ref()
             .and_then(|world| world.upgrade().ok());
         if let Some(world) = world {
-            world.refresh_shard_copies(Some(&[name.to_string()]));
+            world.refresh_shard_copies(names);
         }
     }
 

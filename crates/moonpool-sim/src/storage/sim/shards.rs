@@ -3627,6 +3627,37 @@ mod tests {
         moonpool_buggify::shard::clear_sink();
     }
 
+    /// The rule has room for damage on B and C. Then the code asks for one
+    /// copy more: no new fault lands, and the shard is short of a copy until
+    /// the code writes one of the two again. No read of the disks comes from
+    /// the test: the view reads them itself.
+    #[test]
+    fn a_call_that_asks_for_more_copies_shows_the_shard_below_its_rule() {
+        let (mut sim, book) = world();
+        sink_of(&sim, &book);
+        book.set_world(sim.downgrade());
+        let shards = crate::runner::shard::Shards::new(book);
+        let call = |keep| moonpool_buggify::shard!("s", keep = keep, members = [A, B, C]);
+        call(Keep::AtLeast(1));
+        for at in [A, B, C] {
+            write_record(&mut sim, at, "d/f", Some(1), true);
+        }
+        for at in [B, C] {
+            let placed = sim.corrupt_process_file_bytes_gated(ip(at), "d/f", 0..512);
+            assert!(placed.expect("file"), "the rule has room for {at}");
+        }
+        assert_eq!(shards.below_rule(), Vec::new(), "A holds the one copy");
+        call(Keep::Majority);
+        let below = shards.below_rule();
+        assert_eq!(
+            below.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["shard `s` keeps 1 clean copies of 3 and needs 2"]
+        );
+        write_record(&mut sim, B, "d/f", Some(1), true);
+        assert_eq!(shards.below_rule(), Vec::new(), "the code wrote B again");
+        moonpool_buggify::shard::clear_sink();
+    }
+
     /// One read shows a fault on C, and a record that the code of A holds
     /// with a part that never landed. The fault came first, whatever the
     /// order of the machines.
