@@ -25,7 +25,6 @@ This page is a map of the book. Each entry links to one chapter and says what it
 | How do I ship this to production? | [Using Providers in Production](./part4-integration/05-production.md) |
 | How do processes call each other? | [Typed RPC with moonpool-rpc](./part4-networking/02-rpc.md) |
 | I need a durable log | [A Crash-Aware Journal](./part5-building-on-top/08-journal.md) |
-| I need reads at any recent version | [A Versioned Store](./part5-building-on-top/11-versioned.md) |
 | How does multiverse exploration work? | [Multiverse Exploration](./part5-building-on-top/01-exploration.md) |
 | Which knobs exist and what are their defaults? | [Configuration Reference](./appendix/03-configuration.md) and [Fault Reference](./appendix/04-fault-reference.md) |
 
@@ -120,7 +119,6 @@ This page is a map of the book. Each entry links to one chapter and says what it
 - [Multi-Seed Exploration](./part5-building-on-top/06-multi-seed.md): exploration across many seeds.
 - [Exploring a Consensus Protocol](./part5-building-on-top/07-exploring-consensus.md): a worked procedure.
 - [A Crash-Aware Journal](./part5-building-on-top/08-journal.md): moonpool-journal, its commit hints, and its tests under `Chaos::Storage`.
-- [A Versioned Store](./part5-building-on-top/11-versioned.md): moonpool-versioned, a multiversion B-tree that reads any version of a recent window, and its simulation on two disks.
 
 ## Appendix
 

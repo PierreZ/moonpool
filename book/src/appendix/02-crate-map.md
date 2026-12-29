@@ -21,12 +21,11 @@ moonpool (facade)
       `- moonpool-rpc-derive (feature rpc-derive)
 
 moonpool-journal   -> moonpool-core, moonpool-assertions, moonpool-buggify   (not in the facade)
-moonpool-versioned -> moonpool-core, moonpool-assertions, moonpool-buggify   (unpublished prototype)
 moonpool-machine   -> no moonpool crate   (zero dependencies; not in the facade)
 moonpool-walk      -> moonpool-machine, moonpool-assertions, moonpool-buggify   (not in the facade)
 moonpool-quint     -> moonpool-machine   (unpublished; tests only)
 moonpool-rpc-sim   -> moonpool-rpc, moonpool-sim, moonpool-core (unpublished campaigns)
-moonpool-sim-examples -> moonpool-sim, moonpool-prometheus, moonpool-journal, moonpool-versioned
+moonpool-sim-examples -> moonpool-sim, moonpool-prometheus, moonpool-journal
 moonpool-wasm-demo -> moonpool-sim (no default features)
 xtask              -> no moonpool crate
 ```
@@ -48,7 +47,6 @@ Production builds keep the simulation out: `moonpool = { default-features = fals
 | `moonpool-rpc-derive` | Proc macro behind `moonpool-rpc/derive`. | `service` attribute | none |
 | `moonpool-prometheus` | Prometheus registry adapter: one `PrometheusSource` per node, scraped into the report. | `PrometheusSource`, `SimCounter`, `SimCounterVec`, `SimGauge`, `SimGaugeVec`, `SimHistogram`, `SimHistogramVec`, `SimTimer` | none |
 | `moonpool-journal` | CLSTORE write-ahead journal over `StorageProvider`, laid out like bitcask (data and hint file pairs, a keydir). Positions in any order, a batch whole or absent, crash told apart from corruption, identified damage, two durable writes (`pwritev2(RWF_DSYNC)`) per commit, three `hint!` moments. | `Journal`, `Batch`, `JournalConfig`, `JournalId`, `Id`, `ID_SIZE`, `State`, `Recovery`, `Layout`, `Entry`, `CommitError`, `OpenError`, `ReadError`, `Durable`, `BLOCK`, `RECORD_SIZE`, `META_MAX`, `MAX_BATCH_RECORDS` | `compio-providers` (tests and an example only) |
-| `moonpool-versioned` | Unpublished prototype. A multiversion B-tree on a copy-on-write pager over `BlockFile`: reads at any version from the horizon to the last one applied, checksums in the page map, two headers, damage reported and never repaired. See [A Versioned Store](../part5-building-on-top/11-versioned.md). | `VersionedStore`, `Batch`, `Config`, `StoreId`, `Version`, `Page`, `Recovery`, `Damage`, `ReadError`, `ApplyError`, `CommitError`, `OpenError`, `HorizonError`, `ConfigError`, `CheckError` | none |
 | `moonpool-machine` | The shape of a role with no I/O, for production and for tests. Pure std, zero dependencies, wasm-able. See [Write a Role as a State Machine](../part5-building-on-top/10-machines.md). | `Machine`, `Step`, `Durable`, `WriteOf`, `Driver`, `Host`, `Stopped`, `Networked`, `NodeId`, `Modeled`, `Done`, `Follow`, `State`, `Label`, `View`, `Place`, `Value`, `label!`, `view!`, `record!` | none |
 | `moonpool-walk` | Seeded random walk over sans-I/O state machines: no executor, no network, no clock. wasm-able. See [A Random Walk over Pure State Machines](../part5-building-on-top/09-walk.md). | `System`, `World`, `Stage`, `Weight`, `Nodes`, `SimDisk`, `CrashPoint`, `Happened`, `Envelope`, `Model`, `Cx`, `Walk`, `Harness`, `Run`, `Logged`, `Entry`, `Stats`, `Phase`, `Report`, `WalkError`, `SeedFailure`, `Site`, `Rng`, `Mailbox`, re-exports of `sometimes!`, `reachable!`, `buggify!`, `buggify_with_prob!` | none |
 | `moonpool-quint` | A Quint model that follows a test step by step in the same process. Unpublished, because the evaluator of Quint is not on crates.io. Runs the program `quint` to compile the model. See [A Quint Model Beside the Code](../part3-building/37-quint-follower.md). | `Follower`, `Refusal`, `LoadError`, `ItfTrace`, `ItfState`, and the labels and views of `moonpool-machine` | none |
@@ -57,7 +55,7 @@ Production builds keep the simulation out: `moonpool = { default-features = fals
 
 | Crate | Role | Binaries |
 |-------|------|----------|
-| `moonpool-sim-examples` | Runnable simulation workloads that xtask discovers. | `sim-maze-explore`, `sim-dungeon-explore`, `sim-axum-web`, `sim-metrics-service`, `sim-topology`, `sim-operator`, `sim-journal`, `sim-helix`, `sim-shards`, `sim-versioned` |
+| `moonpool-sim-examples` | Runnable simulation workloads that xtask discovers. | `sim-maze-explore`, `sim-dungeon-explore`, `sim-axum-web`, `sim-metrics-service`, `sim-topology`, `sim-operator`, `sim-journal`, `sim-helix`, `sim-shards` |
 | `moonpool-explorer` | Also ships the explorer's own ladder scenario. | `sim-frontier-explore` |
 | `moonpool-rpc-sim` | Simulation harness, oracles and campaigns for `moonpool-rpc`. Unpublished. | `sim-rpc-foundations`, `sim-rpc-delivery`, `sim-rpc-interfaces`, `sim-rpc-streams`, `sim-rpc-security`, `sim-rpc-tls`, `sim-rpc-qualification` |
 | `moonpool-wasm-demo` | The run engine of the website: a transfer of money, run natively or in the browser. `run(config)`, `run_json(config)`, `RunConfig`, `Run`. | wasm library, bins `sim-transfer` and `site-run` |

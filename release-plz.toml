@@ -113,12 +113,6 @@ name = "moonpool-quint"
 release = false
 publish = false
 
-# A prototype: publishing it is Pierre's decision.
-[[package]]
-name = "moonpool-versioned"
-release = false
-publish = false
-
 [[package]]
 name = "moonpool-sim-examples"
 release = false

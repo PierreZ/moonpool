@@ -366,14 +366,6 @@ and under the simulator in its own `#[test]`.
   second fault. Measured numbers (syncs and bytes per commit, merge write
   amplification, open time, keydir bytes per key) are in
   `docs/benchmarks/journal-numbers.md`.
-- `moonpool-versioned` (a prototype, not published): a durable ordered
-  key-value store that answers `get` and `scan` at any version from the
-  horizon to the last one applied, a multiversion B-tree on a copy-on-write
-  pager. Every write names its version; a read below the horizon or past the
-  last version is refused with a typed error. The caller keeps its batches
-  in a log from `replay_from()` and replays them after an open; on damage it
-  rebuilds with `create_at` from a healthy scan. `sim-versioned` runs it with
-  a journal on an honest and a faulty disk.
 
 ### Metrics (`moonpool-prometheus`)
 
@@ -408,7 +400,7 @@ Most code depends only on `moonpool`, the facade.
 | `moonpool-buggify` | `buggify!`, `hint!`, `shard!`, `cpu_charge`; zero dependencies | yes |
 | `moonpool-assertions` | Assertion accounting; zero dependencies, wasm-clean | yes |
 | `moonpool-explorer` | Frontier exploration with forked workers (Linux, macOS) | yes |
-| `moonpool-sim-examples` | Example simulations (maze, dungeon, axum, journal, versioned) | no |
+| `moonpool-sim-examples` | Example simulations (maze, dungeon, axum, journal) | no |
 | `moonpool-wasm-demo` | Website run engine (wasm) | no |
 | `xtask` | Simulation binary runner | no |
 
@@ -427,7 +419,6 @@ specification.
 | `moonpool-rpc-derive` | `#[service]` interface generation | yes |
 | `moonpool-rpc-sim` | RPC simulation campaigns and oracles | no |
 | `moonpool-journal` | CLSTORE journal and key-value store: crash vs. corruption | yes |
-| `moonpool-versioned` | Prototype: key-value store that reads any recent version | no |
 | `moonpool-machine` | The shape of a role with no I/O: writes before messages, one driver loop for production and tests; zero dependencies | yes |
 | `moonpool-walk` | Seeded random walk over sans-I/O state machines; no simulator | yes |
 | `moonpool-quint` | A Quint model that follows a test step by step in the same process | no |
