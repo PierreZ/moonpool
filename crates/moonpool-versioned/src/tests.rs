@@ -358,3 +358,137 @@ fn versions_and_sizes_are_checked() {
         })
     );
 }
+
+/// Overwrite a fixed set of keys for a long time with the horizon a fixed
+/// window behind: once the window is full, the pages in use stop growing.
+#[test]
+fn space_stops_growing_once_the_window_is_full() {
+    let config = small_config();
+    let mut engine = engine(&config);
+    let mut rng = Rng::new(7);
+    let keys: u64 = 400;
+    let window: u64 = 50;
+    let key_of = |k: u64| k.to_be_bytes()[5..].to_vec();
+    // Load every key once.
+    let mut batch = Batch::new();
+    for k in 0..keys {
+        batch.put(key_of(k), vec![1; 8]);
+    }
+    block_on(engine.apply(1, &batch)).expect("load");
+    let mut peaks = Vec::new();
+    let mut peak = 0;
+    for version in 2..=1_200 {
+        let mut batch = Batch::new();
+        for _ in 0..20 {
+            let value = vec![
+                u8::try_from(version % 251).expect("a byte");
+                rng.below_usize(config.max_value + 1)
+            ];
+            batch.put(key_of(rng.below(keys)), value);
+        }
+        block_on(engine.apply(version, &batch)).expect("apply");
+        engine
+            .set_horizon(version.saturating_sub(window).max(1))
+            .expect("horizon");
+        peak = peak.max(engine.tree.pages.in_use());
+        if version % 200 == 0 {
+            peaks.push(peak);
+            peak = 0;
+        }
+    }
+    block_on(engine.check_invariants()).expect("invariants");
+    // Each window of 200 versions: the peak of the last ones is no higher
+    // than the peak of the first full one, give or take a few pages.
+    println!("peaks of pages in use, by 200 versions: {peaks:?}");
+    let first = peaks[1];
+    for (at, later) in peaks.iter().enumerate().skip(2) {
+        assert!(
+            *later <= first + first / 20,
+            "peaks {peaks:?}: window {at} grew"
+        );
+    }
+    // The dead queue holds only what the window still reads, and a little
+    // debt: it does not grow either.
+    let waiting = engine.tree.state.dead.len();
+    assert!(
+        waiting < first,
+        "{waiting} dead nodes wait, {first} pages in use"
+    );
+}
+
+/// A horizon that jumps far frees a backlog of dead nodes: each batch frees
+/// more than it allocates until the backlog is paid, with no background task.
+#[test]
+fn a_backlog_of_dead_nodes_shrinks_with_every_batch() {
+    let config = small_config();
+    let mut engine = engine(&config);
+    let mut rng = Rng::new(11);
+    for version in 1..=300 {
+        let mut batch = Batch::new();
+        for _ in 0..10 {
+            batch.put(
+                key(&mut rng, config.max_key),
+                value(&mut rng, config.max_value),
+            );
+        }
+        block_on(engine.apply(version, &batch)).expect("apply");
+    }
+    let applied = engine.applied();
+    engine.set_horizon(applied).expect("horizon");
+    let eligible = |engine: &Engine<MemPages>| {
+        let horizon = engine.horizon();
+        engine
+            .tree
+            .state
+            .dead
+            .iter()
+            .filter(|(death, _)| *death <= horizon)
+            .count()
+    };
+    let mut before = eligible(&engine);
+    assert!(before > 100, "a backlog to pay: {before}");
+    let mut version = applied;
+    while before > 0 {
+        version += 1;
+        let mut batch = Batch::new();
+        for _ in 0..10 {
+            batch.put(
+                key(&mut rng, config.max_key),
+                value(&mut rng, config.max_value),
+            );
+        }
+        block_on(engine.apply(version, &batch)).expect("apply");
+        let after = eligible(&engine);
+        assert!(after < before, "the backlog went from {before} to {after}");
+        before = after;
+    }
+    block_on(engine.check_invariants()).expect("invariants");
+}
+
+/// A node that fills with entries the horizon passed drops them before it
+/// splits: with the horizon right behind, overwrites of one key never split
+/// its leaf.
+#[test]
+fn a_full_node_drops_what_the_horizon_passed_before_it_splits() {
+    let config = small_config();
+    let mut engine = engine(&config);
+    let mut batch = Batch::new();
+    for k in 0..100_u8 {
+        batch.put(vec![k], vec![0; 8]);
+    }
+    block_on(engine.apply(1, &batch)).expect("load");
+    let before = engine.tree.stats;
+    for version in 2..200 {
+        let mut batch = Batch::new();
+        batch.put(vec![50], vec![1; 8]);
+        block_on(engine.apply(version, &batch)).expect("apply");
+        engine.set_horizon(version).expect("horizon");
+    }
+    let after = engine.tree.stats;
+    assert_eq!(
+        after.version_splits, before.version_splits,
+        "a split the purge should have avoided"
+    );
+    assert!(after.purged > before.purged);
+    block_on(engine.check_invariants()).expect("invariants");
+}

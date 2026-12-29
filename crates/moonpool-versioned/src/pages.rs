@@ -47,6 +47,13 @@ pub(crate) struct MemPages {
     pub(crate) written: BTreeSet<PageId>,
 }
 
+impl MemPages {
+    /// The pages in use.
+    pub(crate) fn in_use(&self) -> usize {
+        self.nodes.len()
+    }
+}
+
 impl Pages for MemPages {
     fn read(&mut self, id: PageId) -> impl Future<Output = Result<Node, PageFault>> {
         self.reads += 1;
