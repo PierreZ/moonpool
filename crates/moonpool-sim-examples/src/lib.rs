@@ -63,6 +63,7 @@
 //! | [`maze`] | `sim-maze-explore` | Four locks behind nested probability gates: found only with frontier exploration |
 //! | [`dungeon`] | `sim-dungeon-explore` | A 10-floor roguelike: exploration climbs floor by floor from each discovery |
 //! | [`journal`], [`journal_chain`], [`journal_space`] | `sim-journal` | A `moonpool-journal` node under crash attrition and storage chaos, with a ledger of acknowledged writes, then a hash chain that a lost, repeated or moved block breaks; the disk fills up now and then |
+//! | [`versioned`] | `sim-versioned` | A `moonpool-versioned` store with a `moonpool-journal` as its log, under crash attrition and storage chaos; every read at a random version of the window is judged against a ledger of every version, on a faulty and an honest disk |
 //! | [`axum_web`] | `sim-axum-web` | An axum router served over simulated TCP through hyper. hyper is not deterministic: this is an example only |
 //! | [`metrics_service`] | `sim-metrics-service` | A key/value service instrumented with `prometheus`, reported through `moonpool-prometheus` |
 //! | [`topology`] | `sim-topology` | A 3 datacenter, 3 zone, 3 machine cluster under machine-scoped attrition |
@@ -98,3 +99,4 @@ pub mod operator;
 pub mod shards;
 pub mod support;
 pub mod topology;
+pub mod versioned;

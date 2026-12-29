@@ -395,6 +395,8 @@ jobs:
             binaries: journal
           - name: helix
             binaries: helix
+          - name: versioned
+            binaries: versioned
           - name: transfer
             binaries: transfer
     steps:
