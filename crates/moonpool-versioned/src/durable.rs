@@ -664,3 +664,48 @@ fn a_failed_commit_is_never_read_back_from_the_page_cache() {
         }
     });
 }
+
+/// A crash inside `create`, a restart that keeps the page cache, an open,
+/// then a power loss that drops every name not synced: the store that open
+/// returned is still there. The open must sync the store's name: a crash
+/// after the rename and before its sync leaves a name only the cache holds,
+/// and a caller that wrote batches into that store would lose them all.
+#[test]
+fn a_store_an_open_returned_survives_the_next_power_loss() {
+    runtime().block_on(async {
+        let mut opened = 0;
+        for seed in 1..=4 {
+            for budget in 0.. {
+                let mut sim = sim(seed);
+                let mut config = StorageConfiguration::fast_local();
+                config.unsynced_dir_entry_loss_probability = 1.0;
+                sim.set_storage_config(config);
+                let finished = cut_after(&mut sim, budget, |provider| async move {
+                    let _ = Store::create(provider, DIR, ID, small_config()).await;
+                })
+                .await;
+                let found = run(&mut sim, |provider| async move {
+                    Store::open(provider, DIR, ID, small_config()).await
+                })
+                .await;
+                if let Ok(Some((store, _))) = found {
+                    opened += 1;
+                    drop(store);
+                    sim.simulate_crash_for_process(ip(), true);
+                    let again = run(&mut sim, |provider| async move {
+                        Store::open(provider, DIR, ID, small_config()).await
+                    })
+                    .await;
+                    assert!(
+                        matches!(again, Ok(Some(_))),
+                        "seed {seed}, budget {budget}: the store an open returned is gone"
+                    );
+                }
+                if finished {
+                    break;
+                }
+            }
+        }
+        assert!(opened > 4, "the cut must leave stores to open: {opened}");
+    });
+}

@@ -5,7 +5,7 @@ its horizon and the last version applied. It is a multiversion B-tree on a
 copy-on-write pager. This note is the record of the design: keep it true in
 every phase.
 
-State: phase 4 (pager and recovery) done; the simulation comes next.
+State: phase 5 (simulation) done; the real disk, the benchmark and the docs come next.
 
 ## Sources, and what each gave
 
@@ -301,6 +301,11 @@ limits a store to what one header lists (about 330 record pages at 4 KiB).
    so the pager takes pages until the encoding fits.
 4. Sync (`sync_all`: data and length).
 5. The header goes to slot `seq % 2`. Sync.
+6. Drop the cache and read the header back from the device; if it does not
+   read back as written (twice), the commit fails and poisons the store. A
+   write that the device put elsewhere or changed would otherwise leave the
+   older header in force behind an acknowledged commit. The journal reads its
+   metainfo back for the same reason. The simulation found this (bug 3 below).
 
 `hint!` marks the three moments between these steps where a power loss
 matters. A failed write or sync poisons the store, and a sync is never
@@ -323,8 +328,13 @@ freed and given to a new node changes only the next commit's map.
 
 ### The open
 
-1. Sync the file, then drop its cache: read what the device holds (fsyncgate).
-2. Read both slots. A slot holds a header when its checksum, magic, format
+1. Sync the names of the store's directory and of each ancestor (as the
+   journal does at open): a store found after a crash inside `create` may
+   have a name that is not durable yet, and the next crash would lose it.
+   Then sync the file, then drop its cache: read what the device holds
+   (fsyncgate).
+2. Read both slots, each twice if it does not decode (a read can return
+   rotted bytes once). A slot holds a header when its checksum, magic, format
    and slot match. None: `OpenError::Damaged`, never "no store here".
 3. Refuse another store id, page size or entry limits (`OpenError::Mismatch`).
 4. Take the newest header; read its record and its map and check every
@@ -377,3 +387,61 @@ before the header; no read from the device at open; a chunk the map grew into
 not written. The last one was a real bug that the crash test found (seed 5):
 a chunk whose pages were all freed before the commit was listed in the record
 but never written.
+
+`create` and `create_at` build the store in `versioned.tmp`, commit twice,
+rename it to `versioned` and sync the names of the directory and its
+ancestors, so that an open never finds a half-built store.
+
+## Simulation (phase 5)
+
+`crates/moonpool-sim-examples/src/versioned.rs`, binary `sim-versioned`. One
+node, `VersionedNode`, owns a `moonpool-journal` and the store on its
+simulated disk. Each step writes a batch to the journal keyed by its version,
+truncates the journal up to `replay_from()`, applies the batch, moves the
+horizon now and then, commits with probability 0.15, and reads. A ledger in
+the `StateHandle` holds every version of every key in the window and outlives
+the reboots; it is the oracle, and on the faulty disk it is also the healthy
+peer.
+
+- Reads: gets and scans at random versions of the whole window, scans in
+  several pages while the horizon moves between two pages, reads just above
+  and just below the horizon, and past the last version, during normal work
+  and right after each open. Each answer equals the ledger, or is the typed
+  refusal that the ledger predicts, or (faulty disk only) reports damage.
+- Open: the durable version is at least the one the last commit
+  acknowledged, the journal holds every batch after it, and the replay is
+  checked against the ledger. On the faulty disk the newest header may be
+  lost to rot after its commit read it back; the open then takes the older
+  one and the journal replays (this is the one place where the faulty disk's
+  judge accepts more than the honest one, and only what a fault explains).
+- Damage on the faulty disk: the node deletes the store and rebuilds it with
+  `create_at` from the ledger at the last version, then goes on.
+- Faults: crashes and graceful reboots (attrition), `Chaos::Storage` with the
+  honest mask (no corruption, wrong reads, read errors, misdirection, phantom
+  writes or disk failure) or the full mask, and on the faulty disk
+  `StoreStrike`: one rotted byte anywhere in the store's durable file (now
+  and then both headers), often followed by a crash. Without the strike the
+  random families rarely hit a page the store reads again, and a store that
+  skipped its page checksum passed 100 of 100 seeds.
+- The run ends when the chaos time is over and the node has applied 20 more
+  batches: the workload waits for the state, never for a longer time.
+
+Bugs the simulation found in the crate, each fixed in the crate:
+
+1. The directory entry of the store was lost after a crash: `create` did
+   not sync the parent directory. Fixed: sync the names after the rename.
+2. One transient rotted read of a header made the open take the older
+   header. Fixed: read a slot twice before calling it bad.
+3. A header write that the device changed or misdirected stood behind an
+   acknowledged commit. Fixed: read the header back from the device.
+4. An open found a store whose name was not durable (a crash inside
+   `create`), and the next crash lost it, so the node reused versions.
+   Fixed: sync the names at open too. The simulation hits this window
+   rarely (300 honest seeds stayed green without the fix), so
+   `a_store_an_open_returned_survives_the_next_power_loss` cuts `create` at
+   every step and goes red without it.
+
+Broken on purpose, each seen red in the simulation: no refusal below the
+horizon (honest disk: the reads reach freed pages and report damage); no
+page checksum on a read (faulty disk, with `StoreStrike`: a scan answers
+wrong pairs, 1 seed of 100).

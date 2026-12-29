@@ -154,7 +154,7 @@ impl<P: LocalStorageProvider> VersionedStore<P> {
         }
         drop(engine);
         provider.rename(&temporary, &path).await?;
-        provider.sync_dir(dir).await?;
+        sync_names(&provider, dir).await?;
         match Self::open(provider, dir, id, config).await? {
             Some((store, _)) => Ok(store),
             None => Err(OpenError::Damaged(
@@ -185,6 +185,10 @@ impl<P: LocalStorageProvider> VersionedStore<P> {
         if !provider.exists(&path).await? {
             return Ok(None);
         }
+        // A crash inside `create` can leave the store named but its name not
+        // durable: make it durable now, or a store this open returns could
+        // be gone after the next crash, with the caller's batches in it.
+        sync_names(&provider, dir).await?;
         let file = provider.open(&path, OpenOptions::read_write()).await?;
         let file = BlockFile::new(file, limits.page_size)?;
         let [a, b] = Pager::headers(&file).await?;
@@ -235,6 +239,7 @@ impl<P: LocalStorageProvider> VersionedStore<P> {
                 map,
             );
             if fell_back {
+                moonpool_assertions::reachable!("versioned: an open fell back to the older header");
                 // The newer header reaches pages this state counts as free:
                 // erase it before a commit reuses them.
                 pager.erase_header(newest % 2).await?;
@@ -386,4 +391,31 @@ fn check_header(header: &Header, id: StoreId, limits: &Limits) -> Result<(), Ope
         )));
     }
     Ok(())
+}
+
+/// Every directory whose entries name a component of `dir`, from the root
+/// down: `.`, `a`, `a/b` for `a/b/c`; `/`, `/a` for `/a/b`. A name created by
+/// `create_dir_all` is lost in a crash unless its parent is synced. The
+/// journal's `ancestors_of` (`moonpool-journal/src/journal.rs`).
+fn ancestors_of(dir: &str) -> Vec<String> {
+    let mut current = if dir.starts_with('/') { "/" } else { "." }.to_string();
+    let mut parents = Vec::new();
+    for component in dir.split('/').filter(|c| !c.is_empty() && *c != ".") {
+        parents.push(current.clone());
+        current = match current.as_str() {
+            "." => component.to_string(),
+            "/" => format!("/{component}"),
+            _ => format!("{current}/{component}"),
+        };
+    }
+    parents
+}
+
+/// Make every name on the way to `dir`, and the names inside it, durable:
+/// the store exists once this returns.
+async fn sync_names<P: LocalStorageProvider>(provider: &P, dir: &str) -> std::io::Result<()> {
+    for parent in ancestors_of(dir) {
+        provider.sync_dir(&parent).await?;
+    }
+    provider.sync_dir(dir).await
 }

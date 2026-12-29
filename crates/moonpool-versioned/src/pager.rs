@@ -354,8 +354,16 @@ impl<F: LocalStorageFile> Pager<F> {
         let mut found = [None, None];
         for (at, slot) in found.iter_mut().enumerate() {
             let at = at as u64;
-            if let Some(bytes) = read_page(file, at).await? {
-                *slot = Header::decode(&bytes).filter(|header| header.seq % 2 == at);
+            // A slot that does not decode is read once more: a read can come
+            // back wrong over a disk that is whole, and taking the older
+            // header for it would roll the store back.
+            for _ in 0..2 {
+                if let Some(bytes) = read_page(file, at).await? {
+                    *slot = Header::decode(&bytes).filter(|header| header.seq % 2 == at);
+                }
+                if slot.is_some() {
+                    break;
+                }
             }
         }
         Ok(found)
@@ -559,6 +567,7 @@ impl<F: LocalStorageFile> Pager<F> {
         self.file.write_blocks_aligned(seq % 2, buf).await?;
         moonpool_buggify::hint!("versioned: header written, not synced", HINT_PROB).await;
         self.file.sync().await?;
+        self.read_back(&header).await?;
         self.older_durable = (self.header.seq > 0).then_some(older);
         self.header = header;
         // Commit `seq` is durable: what commit `seq - 1` freed is reached by
@@ -571,6 +580,22 @@ impl<F: LocalStorageFile> Pager<F> {
         }
         self.evict();
         Ok(())
+    }
+
+    /// Read `header` back from the device before its commit counts: a write
+    /// that the device put elsewhere or changed would otherwise leave the
+    /// older header in force behind an acknowledged commit. The journal reads
+    /// its metainfo back for the same reason (`moonpool-journal/src/meta.rs`).
+    async fn read_back(&self, header: &Header) -> io::Result<()> {
+        self.file.get_ref().drop_cache().await?;
+        for _ in 0..2 {
+            if let Some(bytes) = read_page(&self.file, header.seq % 2).await?
+                && Header::decode(&bytes).as_ref() == Some(header)
+            {
+                return Ok(());
+            }
+        }
+        Err(io::Error::other("the header did not read back as written"))
     }
 
     /// The record of a commit of `state`, with the pager's lists as they
@@ -592,6 +617,7 @@ impl<F: LocalStorageFile> Pager<F> {
     /// A physical page that no valid header reaches.
     fn alloc_page(&mut self) -> u64 {
         if let Some(page) = self.usable.pop_first() {
+            moonpool_assertions::reachable!("versioned: a physical page was reused");
             return page;
         }
         let page = self.next_page;
@@ -739,6 +765,7 @@ impl<F: LocalStorageFile> Pages for Pager<F> {
 
     fn alloc(&mut self) -> PageId {
         if let Some(id) = self.logical_free.pop_first() {
+            moonpool_assertions::reachable!("versioned: a freed node's page was reused");
             return id;
         }
         let id = self.next_logical;
