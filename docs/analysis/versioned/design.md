@@ -5,7 +5,7 @@ its horizon and the last version applied. It is a multiversion B-tree on a
 copy-on-write pager. This note is the record of the design: keep it true in
 every phase.
 
-State: phase 5 (simulation) done; the real disk, the benchmark and the docs come next.
+State: every phase is done. The final report is in the last PR.
 
 ## Sources, and what each gave
 
@@ -445,3 +445,31 @@ Broken on purpose, each seen red in the simulation: no refusal below the
 horizon (honest disk: the reads reach freed pages and report damage); no
 page checksum on a read (faulty disk, with `StoreStrike`: a scan answers
 wrong pairs, 1 seed of 100).
+
+One red seed came from the simulation itself, not the store: the node took
+the batch in flight out of the ledger before it read the journal to settle
+it, so a kill during that read made the ledger forget a batch that the
+journal held. The next batch then reused the version. The ledger now keeps
+the batch pending until the read settles it. 2 of 10,000 honest seeds were
+red before the fix.
+
+## Real disk (phase 6)
+
+`examples/history.rs` runs the store on the real filesystem through
+`TokioStorageProvider` and checks every answer against a model; CI runs it.
+`examples/bench.rs` measures sustained overwrites. One run in the cloud
+container of the build (overlay filesystem, not a dedicated disk; the
+numbers show the shape, not a device's speed), release mode, default
+`Config` (4 KiB pages, 8 MiB cache): 20,000 versions of 20 puts each on
+20,000 keys, values of 100 bytes, a window of 2,000 versions, a commit every
+10 versions, a scan of 100 pairs every 10 versions at a version in the
+oldest tenth of the window.
+
+| Operation | p50 | p99 | max |
+|---|---|---|---|
+| `apply` (20 puts) | 334 us | 611 us | 1.7 ms |
+| `commit` (10 versions) | 10.1 ms | 12.0 ms | 16.9 ms |
+| old scan (100 pairs) | 795 us | 1.6 ms | 3.3 ms |
+
+The file grows to 19 MiB at version 2,000 (the window is full), 25 MiB at
+8,000, and then stays at 25.4 MiB up to 20,000: space stops growing.

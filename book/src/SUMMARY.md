@@ -108,6 +108,7 @@
   - [Multi-Seed Exploration](./part5-building-on-top/06-multi-seed.md)
   - [Exploring a Consensus Protocol](./part5-building-on-top/07-exploring-consensus.md)
 - [A Crash-Aware Journal](./part5-building-on-top/08-journal.md)
+- [A Versioned Store](./part5-building-on-top/11-versioned.md)
 - [A Random Walk over Pure State Machines](./part5-building-on-top/09-walk.md)
 - [Write a Role as a State Machine](./part5-building-on-top/10-machines.md)
 
