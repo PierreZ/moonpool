@@ -491,9 +491,25 @@ async fn open_log(ctx: &SimContext, ledger: &Ledger, disk: Disk) -> Result<Log, 
                 ledger.with(|state| state.ack(version, bytes));
             }
             Err(JournalReadError::Io(error)) => return Err(io(error)),
-            Err(_) => {
+            Err(JournalReadError::Empty { .. }) => {
                 ledger.with(|state| state.pending = None);
                 assert_reachable!("a batch in flight at the crash was lost");
+            }
+            Err(error) => {
+                // Damaged is not absent: the batch was written, so its version
+                // is taken. The ledger holds the peer's copy: the node takes
+                // it and writes the journal again from the ledger.
+                assert_always!(
+                    disk.faulty(),
+                    "the journal finds no batch damaged on an honest disk",
+                    { "error" => error.to_string() }
+                );
+                assert_reachable!("a batch in flight at the crash was found damaged");
+                ledger.with(|state| {
+                    state.ack(version, bytes);
+                    state.rebuild_log = true;
+                });
+                return rebuild_log(ctx, ledger).await;
             }
         }
     }
