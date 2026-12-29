@@ -54,7 +54,7 @@ pub(crate) struct Model {
 }
 
 impl Model {
-    fn apply(&mut self, version: Version, batch: &Batch) {
+    pub(crate) fn apply(&mut self, version: Version, batch: &Batch) {
         for op in &batch.ops {
             match op {
                 crate::batch::Op::Put(key, value) => {
@@ -90,7 +90,7 @@ impl Model {
         history.get(at.checked_sub(1)?)?.1.clone()
     }
 
-    fn state(&self, version: Version) -> Vec<(Vec<u8>, Vec<u8>)> {
+    pub(crate) fn state(&self, version: Version) -> Vec<(Vec<u8>, Vec<u8>)> {
         self.keys
             .keys()
             .filter_map(|key| Some((key.clone(), self.get(key, version)?)))
@@ -147,7 +147,7 @@ fn value(rng: &mut Rng, max: usize) -> Vec<u8> {
         .collect()
 }
 
-fn batch(rng: &mut Rng, config: &Config) -> Batch {
+pub(crate) fn batch(rng: &mut Rng, config: &Config) -> Batch {
     let mut batch = Batch::new();
     let ops = match rng.below(10) {
         0 => 0,

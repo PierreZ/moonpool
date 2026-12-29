@@ -5,7 +5,7 @@ its horizon and the last version applied. It is a multiversion B-tree on a
 copy-on-write pager. This note is the record of the design: keep it true in
 every phase.
 
-State: phase 3 (the gate) passed; the pager comes next.
+State: phase 4 (pager and recovery) done; the simulation comes next.
 
 ## Sources, and what each gave
 
@@ -254,6 +254,126 @@ it reads at least `D` full of entries live at that version.
 The gate's own oracle was seen red: a baseline purge one version too early
 fails the comparison at the horizon.
 
-## Pager (phase 4, to be written)
+## Pager (phase 4)
 
-To come: physical layout, map, commit order, open, fall back.
+Code: `src/pager.rs` (the pager), `src/store.rs` (the public store).
+Sources: Redwood `DWALPager::commit_impl` (`redwood-now.cpp` 3730) for the
+order of writes and syncs, `PagerCommitHeader` (3998) for what a header
+holds, `DelayedFreePage` (2129) for the delay before a page is reused; the
+journal's `meta.rs` and `io.rs` for two copies of the state, the read from
+the device at open, and `EIO` read as damage.
+
+### The file
+
+One file, `<dir>/versioned`, in blocks of one page. Blocks 0 and 1 are the
+header slots; commit `n` writes its header to slot `n % 2`, the older one. An
+open refuses a header found in the wrong slot, so a header write that the
+device put in the other slot is caught. Every other block is a physical
+page: a node, a chunk of the map, or a page of the commit's record.
+
+- **The map**: logical page to `(physical page, crc32c)`. The checksum is in
+  the map, not in the page, so a lost or misdirected write is caught: the
+  page then holds other bytes than the map expects. The map is cut in
+  chunks of `page_size / 12` entries; a commit rewrites only the chunks that
+  changed.
+- **The record**: the root list, the dead queue, the next logical page and
+  the free logical pages, the end of the file, the usable and pending
+  physical pages, and the list of chunks with their checksums. It is written
+  as ordinary pages, and the header lists them with their checksums.
+- **The header**: magic, format, page size, key and value limits, store id,
+  sequence number, durable version, horizon, record length, and the record
+  pages; a crc32c over the whole page in its last 4 bytes.
+
+The prompt asked for the roots of the map, the free list, the dead queue and
+the root list in the header. They are in the record instead, which the header
+reaches with checksums: one list of pages is simpler than four roots, and the
+header still checks all of it. The record is written whole at each commit; it
+is small (16 bytes per dead node, 8 per free page, 12 per chunk), but it
+limits a store to what one header lists (about 330 record pages at 4 KiB).
+
+### The commit
+
+1. Each node written since the last commit goes to a new physical page; its
+   old page is released.
+2. Each chunk of the map that changed, and each chunk that the map grew into,
+   goes to a new physical page; the old one is released.
+3. The record goes to new pages. Its own pages come from the lists it holds,
+   so the pager takes pages until the encoding fits.
+4. Sync (`sync_all`: data and length).
+5. The header goes to slot `seq % 2`. Sync.
+
+`hint!` marks the three moments between these steps where a power loss
+matters. A failed write or sync poisons the store, and a sync is never
+retried.
+
+### When a physical page is reused
+
+Two headers are valid at a time, and an open may fall back to the older
+one. A page that commit `n` releases is reached by header `n - 1`. During
+commit `n + 1` the valid headers are `n` and `n - 1`, so the page is still
+reached; once commit `n + 1` is durable, the valid headers are `n + 1` and
+`n`, and neither reaches it. So a page released by commit `n` is pending
+with tag `n`, and becomes usable when commit `n + 1` is durable. At open from
+header `s`, pending pages with a tag below `s` are usable. Breaking this by
+one commit (reuse after `n` is durable) makes `a_crash_at_each_step_of_a_commit`
+fail: a fall back after a cut commit finds the older state damaged.
+
+Logical pages need no delay: each header has its own map, so a logical page
+freed and given to a new node changes only the next commit's map.
+
+### The open
+
+1. Sync the file, then drop its cache: read what the device holds (fsyncgate).
+2. Read both slots. A slot holds a header when its checksum, magic, format
+   and slot match. None: `OpenError::Damaged`, never "no store here".
+3. Refuse another store id, page size or entry limits (`OpenError::Mismatch`).
+4. Take the newest header; read its record and its map and check every
+   checksum. If one is damaged, take the older header, but only if it is the
+   one just before (`seq + 1 == newest`): any other was left by a lost
+   header write, and pages it reaches may be in use again. The open then
+   erases the newer slot, so that no later open meets it once its pages are
+   reused, and says `Recovery::fell_back`.
+5. A torn newest header is not damage: its commit never finished. The open
+   takes the older one and does not say `fell_back`.
+
+`replay_from()` is the durable version of the older valid header, plus one:
+an open can fall back to it, and the caller replays from there.
+
+### The page cache
+
+Decoded nodes, bounded in bytes (`Config::cache_bytes`, each node counted as a
+page). A node written since the last commit stays until the commit makes it
+durable; the others leave in order of last use. So the cache can pass its
+bound between two commits by the nodes written since the last one: the
+caller bounds that by committing.
+
+### Rebuild
+
+`create_at(version, entries)` applies the entries as one batch at `version`
+(all nodes are new at that version, so they split as in a plain B-tree), sets
+the horizon to `version`, and commits twice. The whole image stays in memory
+until then: a bulk load is later work.
+
+### Tests (`src/durable.rs`, on the simulator's disk)
+
+- `a_crash_at_any_step_keeps_every_durable_version`: 12 seeds of 30 rounds of
+  batches, horizon moves and commits, each cut at a random step and followed
+  by a power loss or a bare restart. The open must find a durable version no
+  older than the last one acknowledged, the log (kept from `replay_from()`)
+  must hold every batch after it, and the store must equal a model of every
+  version.
+- `a_crash_at_each_step_of_a_commit`: one commit cut after 0, 1, 2, ... steps
+  until it finishes, with and without damage to the newest header's record.
+- `a_torn_newest_header_falls_to_the_older_one`,
+  `both_headers_bad_is_damage_not_an_empty_store`,
+  `a_damaged_record_falls_back_then_the_log_replays`,
+  `a_failed_sync_poisons_and_the_open_replays`,
+  `a_failed_commit_is_never_read_back_from_the_page_cache`,
+  `a_rebuild_from_a_scan_reads_as_the_source`,
+  `a_chunk_whose_pages_were_all_freed_is_still_written`.
+
+Broken on purpose, each seen red: a page reused one commit early; no sync
+before the header; no read from the device at open; a chunk the map grew into
+not written. The last one was a real bug that the crash test found (seed 5):
+a chunk whose pages were all freed before the commit was listed in the record
+but never written.

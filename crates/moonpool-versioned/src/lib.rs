@@ -16,71 +16,19 @@
 //! the same. See `docs/analysis/versioned/design.md` for the rules, their
 //! sources and where they differ from cMVBT.
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "phase 1 of the prototype: the durable store that uses the tree comes in phase 4"
-    )
-)]
 mod batch;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "phase 1 of the prototype: the durable store that uses the tree comes in phase 4"
-    )
-)]
 mod check;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "phase 1 of the prototype: the durable store that uses the tree comes in phase 4"
-    )
-)]
 mod config;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "phase 1 of the prototype: the durable store that uses the tree comes in phase 4"
-    )
-)]
 mod engine;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "phase 1 of the prototype: the durable store that uses the tree comes in phase 4"
-    )
-)]
 mod error;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "phase 1 of the prototype: the durable store that uses the tree comes in phase 4"
-    )
-)]
 mod node;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "phase 1 of the prototype: the durable store that uses the tree comes in phase 4"
-    )
-)]
+mod pager;
 mod pages;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "phase 1 of the prototype: the durable store that uses the tree comes in phase 4"
-    )
-)]
+mod store;
 mod tree;
 
+#[cfg(test)]
+mod durable;
 #[cfg(test)]
 mod gate;
 #[cfg(test)]
@@ -89,7 +37,8 @@ mod tests;
 pub use batch::Batch;
 pub use check::CheckError;
 pub use config::Config;
-pub use error::{ApplyError, ConfigError, Damage, HorizonError, ReadError};
+pub use error::{ApplyError, CommitError, ConfigError, Damage, HorizonError, OpenError, ReadError};
+pub use store::{Recovery, StoreId, VersionedStore};
 pub use tree::Page;
 
 /// A version: the caller's, strictly increasing from batch to batch.

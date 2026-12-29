@@ -140,6 +140,18 @@ impl<P: Pages> Tree<P> {
         }
     }
 
+    /// A tree at `state`, over pages that already hold it: an open.
+    pub(crate) fn from_state(pages: P, limits: Limits, state: TreeState) -> Self {
+        Self {
+            pages,
+            limits,
+            now: state.applied,
+            state,
+            allocated: 0,
+            stats: Stats::default(),
+        }
+    }
+
     // ----- reading -----
 
     /// The root of version `v`: the last entry of the root list with
@@ -164,6 +176,7 @@ impl<P: Pages> Tree<P> {
         match self.pages.read(id).await {
             Ok(node) => Ok(node),
             Err(PageFault::Damaged) => Err(Fault::Damaged(seen.damage(id))),
+            Err(PageFault::Io(error)) => Err(Fault::Io(error)),
         }
     }
 
