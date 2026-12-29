@@ -411,14 +411,23 @@ pub(crate) fn newest_copies(ctx: &SimContext, shard: &str) -> BTreeMap<u64, Reco
 /// bytes. One is its hint record, and its key in the key area when it has one
 /// there. The other is the header and the key of its entry. Where they are
 /// comes from what the journal declared when it wrote them.
+///
+/// A place is damaged when a read of it surely shows damage, or when the
+/// disk does not hold the record there: a crash kept the write of it from
+/// the disk (a hint record that an open writes back after its fence), and
+/// the bytes there are whatever was before, with no key of the record.
 pub(crate) fn identity_lost(
     ctx: &SimContext,
     (shard, record): (&str, u64),
     key_len: usize,
 ) -> bool {
+    let disk = ctx.storage();
+    let holds = |path: &str, at: u64| {
+        let found = disk.record_at(path, at).ok().flatten();
+        found.is_some_and(|(of, id)| of == shard && id == record)
+    };
     let bad = |path: &str, bytes: Range<u64>| {
-        let wrong = ctx.storage().reads_wrong(path, &bytes);
-        wrong.unwrap_or(false)
+        disk.reads_wrong(path, &bytes).unwrap_or(false) || !bytes.clone().all(|at| holds(path, at))
     };
     let newest = newest_copies(ctx, shard);
     let places = newest.get(&record).map(|copy| copy.locations.as_slice());
