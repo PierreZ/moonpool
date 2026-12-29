@@ -1,9 +1,10 @@
 //! Binary target for dungeon exploration simulation.
 //!
 //! Runs the dungeon workload under the frontier explorer, producing coverage
-//! data visible to sancov instrumentation. Process usage stays bounded at
-//! 1 controller + `workers` short-lived worker processes, however deep the
-//! dungeon exploration goes.
+//! data visible to sancov instrumentation. The explorer runs in process
+//! (`workers: 0`), so the result is a function of the base seed: with forked
+//! workers the faster of two timelines wins each novelty latch, and the same
+//! base seed then explored differently on CI and on a laptop (#708).
 
 use std::process::ExitCode;
 
@@ -47,7 +48,7 @@ fn main() -> ExitCode {
         SimulationBuilder::new()
             .workload_factory(|| Box::new(DungeonWorkload::default()))
             .enable_exploration(ExplorationConfig {
-                workers: 4,
+                workers: 0,
                 max_runs_per_seed: 24_000,
                 branching_factor: 4,
                 max_frontier: 1024,

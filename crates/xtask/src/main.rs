@@ -54,7 +54,15 @@ const WORKSPACE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 const SIM_BINARIES: &[SimBinary] = &[
     SimBinary::example("sim-maze-explore"),
-    SimBinary::example("sim-dungeon-explore").optimized(),
+    // The dungeon's code lives in the site's crate (the page explores it in a
+    // browser), so instrument that crate too: without it the explorer sees no
+    // edge of the dungeon and has no coverage guidance.
+    SimBinary::new(
+        "sim-dungeon-explore",
+        SIM_EXAMPLES_PACKAGE,
+        "moonpool_sim_examples,moonpool_wasm_demo",
+    )
+    .optimized(),
     SimBinary::new(
         "sim-frontier-explore",
         "moonpool-explorer",
