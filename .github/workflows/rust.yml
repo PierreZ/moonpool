@@ -199,7 +199,6 @@ jobs:
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-assertions
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-tla
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-journal
-          nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-versioned
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-machine
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-walk
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-sim --no-default-features
@@ -224,10 +223,6 @@ jobs:
       # restart, rot an entry on disk, repair, merge, scrub. Self-checking.
       - name: moonpool-journal real-filesystem example
         run: nix develop --command cargo run -p moonpool-journal --example accept_log
-      # The versioned store on the real filesystem: history at every
-      # version, restart and replay, horizon, rot, rebuild. Self-checking.
-      - name: moonpool-versioned real-filesystem example
-        run: nix develop --command cargo run -p moonpool-versioned --example history
       # Smoke runs of the journal benchmarks: they build and run. Shared
       # runners give noisy I/O, so the numbers are printed, never checked
       # (numbers still checks that a merge empties the old pairs and that
@@ -399,8 +394,6 @@ jobs:
             binaries: journal
           - name: helix
             binaries: helix
-          - name: versioned
-            binaries: versioned
           - name: transfer
             binaries: transfer
     steps:
