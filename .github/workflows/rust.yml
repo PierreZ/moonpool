@@ -199,6 +199,7 @@ jobs:
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-assertions
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-tla
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-journal
+          nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-versioned
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-machine
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-walk
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-sim --no-default-features
