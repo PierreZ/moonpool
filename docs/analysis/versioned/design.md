@@ -5,7 +5,7 @@ its horizon and the last version applied. It is a multiversion B-tree on a
 copy-on-write pager. This note is the record of the design: keep it true in
 every phase.
 
-State: phase 2 (horizon and dead nodes) done in memory.
+State: phase 3 (the gate) passed; the pager comes next.
 
 ## Sources, and what each gave
 
@@ -208,6 +208,51 @@ reaches it:
 | closed key fences with `dec_key` | half-open key ranges | a byte key has no predecessor |
 | graveyard reused at once when no query is older (`mv_gc`) | dead queue freed by the horizon, a bounded number per batch | decision 8; no reader pins a page |
 | proactive splits on the way down (safe nodes, §3.3) | reorganize after the operation, bottom up | one writer: no latch coupling to save |
+
+## The gate (phase 3)
+
+`src/gate.rs` compares the tree with a plain B+-tree whose keys are
+`(key, version)`. Both use the same pages in memory (4 KiB) and the same node
+encoding: a baseline leaf entry is a composite key (8-byte key, then the
+big-endian version), the value, and two versions, of which it uses one and
+marks a removal in the other. The baseline splits by bytes and has no merge.
+When a leaf overflows, it first drops the entries that a later entry of the
+same key in the same leaf, at or below the horizon, replaced: the same chance
+to stay small that the tree gets from its purge.
+
+The workload: 2,000 keys loaded at version 1, then batches of 50 updates (one
+in twenty a removal) with values of 8 to 24 bytes. The horizon stays `W`
+batches behind, where `W = per_key * 2000 / 50`, so each key has `per_key`
+versions in the window on average. "Skewed" sends four updates in five to a
+fifth of the keys. The run is `2W + 200` batches; the writes are counted over
+the last `W`. Every 97 batches, and at the end at three versions, both trees
+must return the same pairs. Run it with
+`cargo test -p moonpool-versioned --release --lib gate -- --ignored --nocapture`.
+
+| workload | versions per key | full scan pages, oldest / middle / latest (tree; baseline) | pages in use (tree; baseline) | pages written per batch (tree; baseline) |
+|---|---|---|---|---|
+| uniform | 1 | 47, 47, 47; 111, 111, 111 | 68; 111 | 31.3; 40.5 |
+| uniform | 10 | 47, 47, 47; 482, 482, 482 | 471; 482 | 31.3; 47.5 |
+| uniform | 100 | 47, 47, 47; 9725, 9725, 9725 | 4244; 9725 | 31.6; 52.0 |
+| skewed | 1 | 47, 47, 47; 93, 93, 93 | 80; 93 | 18.2; 35.2 |
+| skewed | 10 | 47, 47, 47; 524, 524, 524 | 440; 524 | 18.1; 47.7 |
+| skewed | 100 | 47, 47, 47; 9428, 9428, 9428 | 3938; 9428 | 18.0; 50.1 |
+
+Pierre's bar, at 100 versions per key: an old scan reads at most a fifth of the
+baseline's pages (47 against 9,725 and 9,428: about 1/200), and the tree takes
+at most three times its space (4,244 against 9,725: less than the baseline).
+
+The baseline's pages are only about a quarter full, because it has no merge
+and drops entries only when a leaf overflows. So the space comparison also
+holds against a perfect baseline: 2,000 keys with 100 versions of about 44
+bytes each is 8.8 MB, or 2,150 full pages, and 3 x 2,150 = 6,450 > 4,244.
+A full scan of the baseline reads every page, which a perfect baseline does
+too. The tree reads the same 47 pages at every version because each version
+has the same 2,000 live keys, and the weak version condition keeps each node
+it reads at least `D` full of entries live at that version.
+
+The gate's own oracle was seen red: a baseline purge one version too early
+fails the comparison at the horizon.
 
 ## Pager (phase 4, to be written)
 

@@ -82,6 +82,8 @@ mod pages;
 mod tree;
 
 #[cfg(test)]
+mod gate;
+#[cfg(test)]
 mod tests;
 
 pub use batch::Batch;
