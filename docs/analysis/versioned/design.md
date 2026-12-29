@@ -5,7 +5,7 @@ its horizon and the last version applied. It is a multiversion B-tree on a
 copy-on-write pager. This note is the record of the design: keep it true in
 every phase.
 
-State: phase 1 (model and tree in memory).
+State: phase 2 (horizon and dead nodes) done in memory.
 
 ## Sources, and what each gave
 
