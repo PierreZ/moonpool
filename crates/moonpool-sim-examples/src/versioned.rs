@@ -471,7 +471,9 @@ async fn open_log(ctx: &SimContext, ledger: &Ledger, disk: Disk) -> Result<Log, 
         }
         Err(error) => return Err(io(error)),
     };
-    if let Some((version, bytes)) = ledger.with(|state| state.pending.take()) {
+    // The batch stays pending until it is settled: a kill during the read
+    // below must not make the ledger forget a batch the journal may hold.
+    if let Some((version, bytes)) = ledger.with(|state| state.pending.clone()) {
         match log.read(version).await {
             Ok(entry) => {
                 assert_always!(
@@ -488,11 +490,11 @@ async fn open_log(ctx: &SimContext, ledger: &Ledger, disk: Disk) -> Result<Log, 
                 assert_reachable!("a batch in flight at the crash was durable");
                 ledger.with(|state| state.ack(version, bytes));
             }
-            Err(JournalReadError::Io(error)) => {
-                ledger.with(|state| state.pending = Some((version, bytes)));
-                return Err(io(error));
+            Err(JournalReadError::Io(error)) => return Err(io(error)),
+            Err(_) => {
+                ledger.with(|state| state.pending = None);
+                assert_reachable!("a batch in flight at the crash was lost");
             }
-            Err(_) => assert_reachable!("a batch in flight at the crash was lost"),
         }
     }
     Ok(log)
