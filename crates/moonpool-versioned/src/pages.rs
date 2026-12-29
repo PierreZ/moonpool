@@ -5,6 +5,7 @@
 //! logical page, writes it, and frees it. Under the tree, the pager of a
 //! durable store copies on write; the store in memory keeps the node.
 
+#[cfg(test)]
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
@@ -15,6 +16,8 @@ use crate::node::{Node, PageId};
 pub(crate) enum PageFault {
     /// The page failed its checksum or did not decode.
     Damaged,
+    /// The storage failed: nothing is known of the page's bytes.
+    Io(std::io::Error),
 }
 
 /// Where the tree keeps its nodes.
@@ -36,6 +39,7 @@ pub(crate) trait Pages {
 }
 
 /// Pages in memory, with counters for the gate.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct MemPages {
     nodes: BTreeMap<PageId, Node>,
@@ -47,6 +51,7 @@ pub(crate) struct MemPages {
     pub(crate) written: BTreeSet<PageId>,
 }
 
+#[cfg(test)]
 impl MemPages {
     /// The pages in use.
     pub(crate) fn in_use(&self) -> usize {
@@ -54,6 +59,7 @@ impl MemPages {
     }
 }
 
+#[cfg(test)]
 impl Pages for MemPages {
     fn read(&mut self, id: PageId) -> impl Future<Output = Result<Node, PageFault>> {
         self.reads += 1;

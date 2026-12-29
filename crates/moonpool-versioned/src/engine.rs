@@ -27,6 +27,15 @@ impl<P: Pages> Engine<P> {
         }
     }
 
+    /// Stop the store: memory no longer says what the disk holds.
+    pub(crate) fn poison(&mut self) {
+        self.poisoned = true;
+    }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     pub(crate) fn limits(&self) -> &Limits {
         &self.tree.limits
     }
@@ -148,6 +157,7 @@ impl From<Fault> for CheckError {
     fn from(fault: Fault) -> Self {
         match fault {
             Fault::Damaged(damage) => Self::Unreadable(damage.to_string()),
+            Fault::Io(error) => Self::Unreadable(error.to_string()),
         }
     }
 }

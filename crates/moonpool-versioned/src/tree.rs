@@ -140,6 +140,18 @@ impl<P: Pages> Tree<P> {
         }
     }
 
+    /// A tree at `state`, over pages that already hold it: an open.
+    pub(crate) fn from_state(pages: P, limits: Limits, state: TreeState) -> Self {
+        Self {
+            pages,
+            limits,
+            now: state.applied,
+            state,
+            allocated: 0,
+            stats: Stats::default(),
+        }
+    }
+
     // ----- reading -----
 
     /// The root of version `v`: the last entry of the root list with
@@ -164,6 +176,7 @@ impl<P: Pages> Tree<P> {
         match self.pages.read(id).await {
             Ok(node) => Ok(node),
             Err(PageFault::Damaged) => Err(Fault::Damaged(seen.damage(id))),
+            Err(PageFault::Io(error)) => Err(Fault::Io(error)),
         }
     }
 
@@ -286,6 +299,7 @@ impl<P: Pages> Tree<P> {
                     self.state.dead.pop_front();
                     self.pages.free(page);
                     self.stats.collected += 1;
+                    moonpool_assertions::reachable!("versioned: a dead node was freed");
                     budget -= 1;
                 }
                 _ => break,
@@ -446,6 +460,7 @@ impl<P: Pages> Tree<P> {
                 self.retire(id, &node);
                 self.set_root(child, node.level - 1);
                 self.stats.root_shrinks += 1;
+                moonpool_assertions::reachable!("versioned: the root shrank");
                 return;
             }
         }
@@ -492,6 +507,7 @@ impl<P: Pages> Tree<P> {
         );
         self.set_root(root, level + 1);
         self.stats.root_grows += 1;
+        moonpool_assertions::reachable!("versioned: the root grew");
     }
 
     /// Make `page` the root from the version being applied on. A root list
@@ -517,6 +533,9 @@ impl<P: Pages> Tree<P> {
         if node.birth == self.now {
             self.pages.free(id);
             self.stats.freed_at_once += 1;
+            moonpool_assertions::reachable!(
+                "versioned: a node born in its batch was freed at once"
+            );
         } else {
             self.state.dead.push_back((self.now, id));
         }
@@ -534,6 +553,9 @@ impl<P: Pages> Tree<P> {
         }
         if node.entries_size() < before {
             self.stats.purged += 1;
+            moonpool_assertions::reachable!(
+                "versioned: a full node dropped what the horizon passed"
+            );
         }
     }
 
@@ -549,6 +571,7 @@ impl<P: Pages> Tree<P> {
         }
         self.state.dead.push_back((now, id));
         self.stats.version_splits += 1;
+        moonpool_assertions::reachable!("versioned: a version split");
         let body = match &node.body {
             Body::Leaf(entries) => {
                 Body::Leaf(entries.iter().filter(|e| e.end == LIVE).cloned().collect())
@@ -616,6 +639,7 @@ impl<P: Pages> Tree<P> {
         };
         let right_id = self.alloc();
         self.stats.key_splits += 1;
+        moonpool_assertions::reachable!("versioned: a key split");
         vec![
             (
                 id,
@@ -677,9 +701,19 @@ impl<P: Pages> Tree<P> {
             merge_into(&mut base, &mut sibling_live);
             ended.push(sibling_slot);
             self.stats.merges += 1;
+            moonpool_assertions::reachable!("versioned: a merge");
         }
         let pieces =
             if base.live_size() > fill.strong_max || base.entries_size() > self.limits.capacity {
+                if ended.len() > 1 {
+                    moonpool_assertions::reachable!("versioned: a merge then a key split");
+                } else if fresh {
+                    moonpool_assertions::reachable!(
+                        "versioned: a node born in its batch split as in a plain B-tree"
+                    );
+                } else {
+                    moonpool_assertions::reachable!("versioned: a version split then a key split");
+                }
                 self.key_split(base_id, base)
             } else {
                 vec![(base_id, base)]
@@ -708,6 +742,9 @@ impl<P: Pages> Tree<P> {
         if node.birth == now {
             self.pages.free(id);
             self.stats.freed_at_once += 1;
+            moonpool_assertions::reachable!(
+                "versioned: a node born in its batch was freed at once"
+            );
             return node.clone();
         }
         self.state.dead.push_back((now, id));

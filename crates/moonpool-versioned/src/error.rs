@@ -134,16 +134,56 @@ pub enum HorizonError {
     Poisoned,
 }
 
+/// Why a commit failed.
+#[derive(Debug, thiserror::Error)]
+pub enum CommitError {
+    /// The storage failed. The store is poisoned: reopen it. Every version
+    /// up to [`durable_version`](crate::VersionedStore::durable_version) is
+    /// durable; the versions after it may be, or not.
+    #[error("commit failed: {0}")]
+    Io(#[from] io::Error),
+    /// An earlier write failed: memory no longer matches the disk. Reopen.
+    #[error("the store is poisoned by an earlier failure; reopen it")]
+    Poisoned,
+}
+
+/// Why a store could not be created or opened.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    /// The storage failed. Opening again is how a caller retries.
+    #[error("store I/O failed: {0}")]
+    Io(#[from] io::Error),
+    /// The configuration cannot describe a store.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// `create` found a store already there.
+    #[error("a store already exists in this directory")]
+    AlreadyExists,
+    /// The store on disk was made by another id, page size or entry limit
+    /// than the ones given.
+    #[error("the store on disk does not match: {0}")]
+    Mismatch(&'static str),
+    /// Both headers are damaged, or neither one's record and map read back
+    /// whole. The store reports it and does not guess: rebuild it.
+    #[error("the store is damaged: {0}")]
+    Damaged(String),
+    /// An entry given to `create_at` was refused.
+    #[error(transparent)]
+    Entry(#[from] ApplyError),
+}
+
 /// A failure of the page store: damage, or the storage itself.
 #[derive(Debug)]
 pub(crate) enum Fault {
     Damaged(Damage),
+    Io(io::Error),
 }
 
 impl From<Fault> for ReadError {
     fn from(fault: Fault) -> Self {
         match fault {
             Fault::Damaged(damage) => Self::Damaged(damage),
+            Fault::Io(error) => Self::Io(error),
         }
     }
 }
@@ -152,6 +192,7 @@ impl From<Fault> for ApplyError {
     fn from(fault: Fault) -> Self {
         match fault {
             Fault::Damaged(damage) => Self::Damaged(damage),
+            Fault::Io(error) => Self::Io(error),
         }
     }
 }
