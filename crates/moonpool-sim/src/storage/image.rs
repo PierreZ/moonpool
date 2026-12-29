@@ -1485,13 +1485,22 @@ impl FileImage {
     /// The store wrote `meant` from `offset` on, as far as that is known: a
     /// byte that holds another value is surely wrong, and one that holds this
     /// value is not.
+    ///
+    /// A byte that reads wrong only for some boots and now counts as wrong for
+    /// good changes what the durable sector holds, as rot does
+    /// ([`corrupt_bytes`](Self::corrupt_bytes)): the sector is stamped again,
+    /// or the next crash takes the change for a lost synced write.
     fn compare(&mut self, offset: u64, meant: impl IntoIterator<Item = Option<u8>>) {
+        let mut touched = BTreeSet::new();
         for (at, meant) in (offset..).zip(meant) {
             let Some(meant) = meant else { continue };
             let (sector, byte) = (at / SECTOR_SIZE as u64, at..at + 1);
             let held = self.visible.get(as_index(at)..as_index(at) + 1);
             let right = held == Some(&[meant]);
             let synced = !self.dirty.is_set(as_index(sector));
+            if synced {
+                touched.insert(sector);
+            }
             let durable = synced.then_some(&mut self.durable_damaged);
             for marks in [Some(&mut self.damaged), durable].into_iter().flatten() {
                 if right {
@@ -1500,6 +1509,9 @@ impl FileImage {
                     marks.mark_wrong(sector, byte.clone());
                 }
             }
+        }
+        for sector in touched {
+            self.restamp(sector);
         }
     }
 
@@ -3930,6 +3942,33 @@ mod tests {
         assert!(!image.corrupt_reads(0..1, 0), "no boot");
         assert!(!image.has_damage());
         // The oracle finds no lost synced write.
+        image.crash(
+            "f",
+            &StorageConfiguration::fast_local(),
+            false,
+            &always_eligible,
+        );
+    }
+
+    /// A write the disk never put (a phantom write) over a synced sector whose
+    /// bytes read wrong for some boots makes those bytes wrong for good: what
+    /// the durable sector holds changed, so its stamp follows, and the next
+    /// crash finds no lost synced write. Before the fix the crash panicked
+    /// (seed 11168034603498703870 of `sim-shards`).
+    #[test]
+    fn a_missed_write_over_wrong_reads_keeps_the_oracle_quiet() {
+        let mut image = wrong_for_two_boots();
+        image.mark_missed(0, &[2; SECTOR_SIZE]);
+        assert!(image.damage_overlaps(40..60), "the bytes are wrong");
+        image.crash(
+            "f",
+            &StorageConfiguration::fast_local(),
+            false,
+            &always_eligible,
+        );
+        // The end of the boots changes nothing more: they are wrong for good.
+        image.end_boot();
+        image.end_boot();
         image.crash(
             "f",
             &StorageConfiguration::fast_local(),

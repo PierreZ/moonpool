@@ -249,6 +249,22 @@ impl Drop for StopOnPanic<'_> {
     }
 }
 
+/// Names the seed of a run that panics, before the panic leaves the run: a
+/// panic in the simulator itself stops the campaign before its report, and
+/// without this line nothing says which seed to replay.
+struct SeedOnPanic(u64);
+
+impl Drop for SeedOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "seed {} panicked: replay it with --seed {} (or .set_debug_seeds(vec![{}]))",
+                self.0, self.0, self.0
+            );
+        }
+    }
+}
+
 /// Resets every piece of per-run thread-local state on every exit path of a
 /// run (normal, early return, panic): the select! offset override (or later
 /// selects on this thread keep drawing from a stale sim stream instead of the
@@ -1611,6 +1627,7 @@ impl<P: ProviderBundle> SimulationBuilder<P> {
             seed,
         } = iteration;
 
+        let _named = SeedOnPanic(seed);
         moonpool_assertions::reach::start_run();
         self.prepare_iteration(obs_handle, seed, iteration_count);
 
