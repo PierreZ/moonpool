@@ -224,6 +224,10 @@ jobs:
       # restart, rot an entry on disk, repair, merge, scrub. Self-checking.
       - name: moonpool-journal real-filesystem example
         run: nix develop --command cargo run -p moonpool-journal --example accept_log
+      # The versioned store on the real filesystem: history at every
+      # version, restart and replay, horizon, rot, rebuild. Self-checking.
+      - name: moonpool-versioned real-filesystem example
+        run: nix develop --command cargo run -p moonpool-versioned --example history
       # Smoke runs of the journal benchmarks: they build and run. Shared
       # runners give noisy I/O, so the numbers are printed, never checked
       # (numbers still checks that a merge empties the old pairs and that

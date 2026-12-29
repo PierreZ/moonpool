@@ -471,7 +471,9 @@ async fn open_log(ctx: &SimContext, ledger: &Ledger, disk: Disk) -> Result<Log, 
         }
         Err(error) => return Err(io(error)),
     };
-    if let Some((version, bytes)) = ledger.with(|state| state.pending.take()) {
+    // The batch stays pending until it is settled: a kill during the read
+    // below must not make the ledger forget a batch the journal may hold.
+    if let Some((version, bytes)) = ledger.with(|state| state.pending.clone()) {
         match log.read(version).await {
             Ok(entry) => {
                 assert_always!(
@@ -488,11 +490,27 @@ async fn open_log(ctx: &SimContext, ledger: &Ledger, disk: Disk) -> Result<Log, 
                 assert_reachable!("a batch in flight at the crash was durable");
                 ledger.with(|state| state.ack(version, bytes));
             }
-            Err(JournalReadError::Io(error)) => {
-                ledger.with(|state| state.pending = Some((version, bytes)));
-                return Err(io(error));
+            Err(JournalReadError::Io(error)) => return Err(io(error)),
+            Err(JournalReadError::Empty { .. }) => {
+                ledger.with(|state| state.pending = None);
+                assert_reachable!("a batch in flight at the crash was lost");
             }
-            Err(_) => assert_reachable!("a batch in flight at the crash was lost"),
+            Err(error) => {
+                // Damaged is not absent: the batch was written, so its version
+                // is taken. The ledger holds the peer's copy: the node takes
+                // it and writes the journal again from the ledger.
+                assert_always!(
+                    disk.faulty(),
+                    "the journal finds no batch damaged on an honest disk",
+                    { "error" => error.to_string() }
+                );
+                assert_reachable!("a batch in flight at the crash was found damaged");
+                ledger.with(|state| {
+                    state.ack(version, bytes);
+                    state.rebuild_log = true;
+                });
+                return rebuild_log(ctx, ledger).await;
+            }
         }
     }
     Ok(log)
