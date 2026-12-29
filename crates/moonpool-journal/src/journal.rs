@@ -1068,6 +1068,12 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// it. From the fence on, every open holds each record of the batch, also
     /// when a crash keeps its hint record from the disk, so all of them are
     /// declared before the fence.
+    ///
+    /// Every batch is declared before the first hint write, also when no
+    /// entry is damaged. The hint block of a batch can hold the old hint
+    /// record of a key that a later batch put again: its write takes that
+    /// record off the disk, and the later batch must already name the new
+    /// copy, or for a moment the disk holds the key with no declared copy.
     async fn seal_tail(
         &mut self,
         rewrite: Option<Rewrite>,
@@ -1077,17 +1083,14 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         let damaged = batches
             .iter()
             .any(|(_, _, writes, _)| writes.iter().any(|write| write.damaged));
+        for (at, _, writes, _) in &batches {
+            self.declare_rewrite(number, writes, *at, &Rewritten::All);
+        }
         if damaged {
-            for (at, _, writes, _) in &batches {
-                self.declare_rewrite(number, writes, *at, &Rewritten::All);
-            }
             self.start_pair(fence).await?;
         }
         let mut rewritten = false;
         for (at, bytes, writes, rebuilt) in batches {
-            if !damaged {
-                self.declare_rewrite(number, &writes, at, &Rewritten::All);
-            }
             self.declare_hints_again(number, &writes, at..at + u64_of(bytes.len()));
             let mut buf = block_buf(bytes.len());
             buf.as_mut_slice().copy_from_slice(&bytes);
