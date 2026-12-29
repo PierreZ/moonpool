@@ -49,7 +49,7 @@ root run:  wanders level 1, discovers "on key tile" floor 1 @ call 812
                   +- ... level 10, "treasure found": a bug recipe
 ```
 
-The binary `sim-dungeon-explore` runs it with `workers: 4` and `max_runs_per_seed: 24_000` over 3 seeds. At most five processes are live at any time. The run passes when the treasure is found or when the `"dungeon level reached"` watermark reaches at least level 5. A stall at level 4 or below is a regression in the explorer's guidance, not seed variance.
+The binary `sim-dungeon-explore` runs it in process (`workers: 0`, so that a base seed gives one result on every machine) with `max_runs_per_seed: 24_000` over 3 seeds. It instruments the dungeon's crate, `moonpool-wasm-demo`, for coverage guidance. The run passes when the treasure is found or when the `"dungeon level reached"` watermark reaches at least level 5. A stall at level 4 or below is a regression in the explorer's guidance, not seed variance.
 
 The workload contributes structure the explorer relies on but never sees:
 

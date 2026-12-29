@@ -78,11 +78,11 @@ ExplorationConfig {
 }
 ```
 
-These are the `ExplorationConfig::default()` values. `enable_exploration` panics on a zero bound; `workers: 0` is valid. The dungeon binary uses `max_runs_per_seed: 24_000` with 4 workers, the maze binary 2400 with none.
+These are the `ExplorationConfig::default()` values. `enable_exploration` panics on a zero bound; `workers: 0` is valid. The dungeon binary uses `max_runs_per_seed: 24_000`, the maze binary 2400, both with no worker.
 
 ## Who Decides Novelty
 
-Novelty detection lives in the shared assertion region of `moonpool-assertions`. First passes, new buckets, watermark improvements, frontier advances and partial truth combinations are guarded by atomic compare-and-swap latches. The timeline that wins the latch journals the discovery. Every other timeline, in any process, sees "already known". There is no check-then-merge race.
+Novelty detection lives in the shared assertion region of `moonpool-assertions`. First passes, new buckets, watermark improvements, frontier advances and partial truth combinations are guarded by atomic compare-and-swap latches. The timeline that wins the latch journals the discovery. Every other timeline, in any process, sees "already known". There is no check-then-merge race. With forked workers, the winner of a latch is the timeline that gets there first in wall time, and the controller takes results in the order the workers exit. So the same base seed can explore differently on two machines. A binary whose verdict judges what the exploration reached runs with `workers: 0`.
 
 The controller is the single owner of everything built on top: frontier, exemplars, statistics and bug recipes. The runner installs one hook so the journal can stamp each discovery: `set_rng_count_hook(rng_call_count)`.
 
