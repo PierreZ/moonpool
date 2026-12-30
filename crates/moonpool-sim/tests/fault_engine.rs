@@ -292,16 +292,16 @@ impl World {
                         return false;
                     }
                 }
-                // A damaged copy can heal, a wiped one cannot, and a second
-                // fault on a damaged copy can leave it nothing to heal from.
-                // A wipe of a copy that can heal, damage on a damaged copy,
-                // and a crash of a damaged copy with unsynced writes keep
-                // the copies that can heal at what the rule needs.
+                // A damaged copy can heal, a wiped or stopped one cannot
+                // (nobody knows when a stop ends), and a second fault on a
+                // damaged copy can leave it nothing to heal from. A wipe or a
+                // stop of a copy that can heal, damage on a damaged copy, and
+                // a crash of a damaged copy with unsynced writes keep the
+                // copies that can heal at what the rule needs.
                 let strikes = match fault {
-                    OFault::Wipe(_) => true,
+                    OFault::Wipe(_) | OFault::Stop(_) => true,
                     OFault::Damage(_, target) => target == s && shard.damaged[m],
                     OFault::Reboot(_) => shard.damaged[m] && shard.unsynced[m],
-                    OFault::Stop(_) => false,
                 };
                 if strikes && self.can_heal(m, s) {
                     let others = set
