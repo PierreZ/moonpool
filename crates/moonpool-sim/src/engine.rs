@@ -1698,7 +1698,7 @@ impl Engine {
     /// disk shows it damaged with nothing to rebuild it from, and the code
     /// may refuse it for good (a journal refuses to open on a hint and its
     /// entry both damaged). So these faults count a copy that can heal as a
-    /// copy: a wipe, on every shard of the machine; damage, on its shard,
+    /// copy: a wipe or a stop, on every shard of the machine; damage, on its shard,
     /// when the copy there is damaged already; and a reboot, on each shard
     /// whose copy there is damaged and holds writes a crash may tear. Such
     /// a fault is refused when a set of the shard would keep fewer copies
@@ -1716,14 +1716,15 @@ impl Engine {
         };
         let copy = |shard: &Shard| shard.copies.get(&ip).copied().unwrap_or_default();
         let strikes = |name: &str, shard: &Shard| match fault {
-            Fault::Wipe(_) => true,
+            // Nobody knows when a stop ends, and a stopped copy cannot heal,
+            // so a stop takes each copy there that can heal, as a wipe does.
+            Fault::Wipe(_) | Fault::Stop(_) => true,
             // On a shard that repairs nothing, damage on a copy that can
             // heal loses it for good, as a wipe does.
             Fault::Damage(_, target) | Fault::Record(_, target, _) => {
                 target == name && (copy(shard).damaged || !shard.repairs)
             }
             Fault::Reboot(_) => copy(shard).damaged && copy(shard).dirty,
-            Fault::Stop(_) => false,
         };
         for (name, shard) in &self.shards {
             if !shard.holds(ip) || !can_heal(shard, ip) || !strikes(name, shard) {
@@ -3627,6 +3628,31 @@ mod tests {
     }
 
     #[test]
+    fn no_stop_takes_a_damaged_copy_the_rule_still_needs() {
+        let mut e = engine(3);
+        e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
+            .expect("rule given");
+        // Two copies are damaged: the set is below its rule, and both can
+        // still heal.
+        e.damaged(ip(1), "s");
+        e.damaged(ip(2), "s");
+        assert_eq!(e.slack("s"), Some(0));
+        assert!(
+            e.check(&Fault::Stop(ip(1))).is_ok(),
+            "2 and 3 can heal, and the rule needs 2"
+        );
+        e.apply(&Fault::Stop(ip(1))).expect("checked");
+        assert!(
+            e.check(&Fault::Stop(ip(2))).is_err(),
+            "a stop of the damaged copy of 2 leaves one copy that can heal, and the rule needs 2"
+        );
+        assert!(
+            e.check(&Fault::Reboot(ip(2))).is_ok(),
+            "a reboot is a pause"
+        );
+    }
+
+    #[test]
     fn a_ruined_copy_does_not_count_as_one_that_heals() {
         let mut e = engine(3);
         e.declare("s", Some(Keep::Majority), [ip(1), ip(2), ip(3)], None)
@@ -3684,7 +3710,10 @@ mod tests {
             e.check(&Fault::Reboot(ip(1))).is_err(),
             "a crash could tear the twin"
         );
-        assert!(e.check(&Fault::Stop(ip(1))).is_ok(), "a stop tears nothing");
+        assert!(
+            e.check(&Fault::Stop(ip(1))).is_err(),
+            "a stop tears nothing, but holds down the copy that can heal"
+        );
         // Machine 1 heals: its copy is whole, and damage is judged as on
         // any whole copy, which 3 alone cannot spare.
         e.repaired(ip(1), "s");
