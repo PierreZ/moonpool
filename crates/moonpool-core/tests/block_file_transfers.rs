@@ -516,27 +516,33 @@ async fn a_short_owned_read_is_completed() {
 /// sees aligned requests.
 #[tokio::test]
 async fn a_misaligned_owned_buffer_is_realigned() {
-    let (recorder, blocks) = awkward_blocks(0);
+    // A small block, because an allocator can put every large buffer on a
+    // 512-byte boundary: the one of macOS does.
+    let block = MEMORY_ALIGNMENT;
+    let recorder = AwkwardFile::with_constraints(0, IoConstraints::uniform(block));
+    let blocks = BlockFile::new(recorder.clone(), block).expect("a block is one alignment");
 
-    // A byte-aligned allocation lands on a 512-byte boundary only by luck;
-    // look for one that does not.
-    let mut misaligned = AlignedBuf::zeroed(BLOCK, 1);
-    let mut tries = 0;
-    while misaligned.is_aligned_to(MEMORY_ALIGNMENT) {
-        tries += 1;
-        assert!(tries < 64, "every byte-aligned allocation was 512-aligned");
-        misaligned = AlignedBuf::zeroed(BLOCK + tries, 1);
-        misaligned.truncate(BLOCK);
-    }
-    misaligned.as_mut_slice().copy_from_slice(&pattern(BLOCK));
+    // Buffers of a little more than a block that live side by side do not all
+    // start on a boundary of its size.
+    let mut held = Vec::new();
+    let mut misaligned = loop {
+        let mut buf = AlignedBuf::zeroed(block + 16, 1);
+        if !buf.is_aligned_to(MEMORY_ALIGNMENT) {
+            buf.truncate(block);
+            break buf;
+        }
+        held.push(buf);
+        assert!(held.len() < 64, "every small allocation was 512-aligned");
+    };
+    misaligned.as_mut_slice().copy_from_slice(&pattern(block));
     let returned = blocks
         .write_blocks_aligned(0, misaligned)
         .await
         .expect("a misaligned owned buffer is realigned, not refused");
 
     assert!(returned.is_aligned_to(MEMORY_ALIGNMENT));
-    assert_eq!(returned.as_slice(), pattern(BLOCK));
+    assert_eq!(returned.as_slice(), pattern(block));
     let state = recorder.state();
     assert_every_request_aligned(&state);
-    assert_eq!(state.bytes, pattern(BLOCK), "the copy is what landed");
+    assert_eq!(state.bytes, pattern(block), "the copy is what landed");
 }

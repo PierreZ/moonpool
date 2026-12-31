@@ -35,7 +35,7 @@ mod contract_task;
 mod contract_time;
 #[path = "conformance/contract_unix.rs"]
 mod contract_unix;
-#[cfg(all(feature = "compio-providers", target_os = "linux"))]
+#[cfg(feature = "compio-providers")]
 #[path = "conformance/run_compio.rs"]
 mod run_compio;
 #[path = "conformance/run_sim.rs"]
