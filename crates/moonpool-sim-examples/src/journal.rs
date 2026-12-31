@@ -38,7 +38,9 @@
 //! The journal must never return other bytes, an older id as the current
 //! one, or nothing. For a write that was not acknowledged, absent, old and
 //! new are all correct; a mixed payload is not, and neither is part of a
-//! batch: a batch is whole or absent. One case is allowed to forget, on the
+//! batch: a batch is whole or absent. A put of it that answers `DoubleFault`
+//! is reported, not missing, but only when the disk shows both copies of the
+//! write there damaged. One case is allowed to forget, on the
 //! faulty disk only: the last batch, when nothing else proves it durable
 //! (no metainfo change in its commit and no open since) and a strike rotted
 //! its hint records. A crash in the middle of its commit leaves the same
@@ -1526,7 +1528,7 @@ async fn reconcile(
         );
     }
     check_known_damage(journal);
-    check_whole_or_absent(journal, &pending, &replay, (&acked, &meta, floor));
+    check_whole_or_absent(ctx, journal, &pending, &replay, (&acked, &meta, floor));
     if writer == Writer::Chain {
         crate::journal_chain::check(&replay, journal.floor());
     }
@@ -1653,13 +1655,30 @@ fn check_floor_and_meta(journal: &Store, pending: &Pending, (meta, floor): (&[u8
 /// clears reads as its value (or, on the faulty disk, is reported damaged
 /// under its id), or none does. Its metainfo or floor on disk proves it
 /// landed, since they are written after it.
+///
+/// A put whose position answers `DoubleFault` is reported lost, not missing,
+/// when the disk shows both copies of the write there damaged
+/// ([`identity_lost`]). It landed when nothing acknowledged was at that
+/// position. Else the answer does not say which of the two writes was lost,
+/// and the put proves nothing. A `DoubleFault` that the disk does not explain
+/// is a put that did not land.
 fn check_whole_or_absent(
+    ctx: &SimContext,
     journal: &Store,
     pending: &Pending,
     replay: &[(u64, Result<moonpool_journal::Entry, ReadError>)],
     (acked, acked_meta, acked_floor): (&BTreeMap<u64, Value>, &[u8], u64),
 ) {
     let floor = journal.floor();
+    let lost: BTreeSet<u64> = replay
+        .iter()
+        .filter(|(_, read)| matches!(read, Err(ReadError::DoubleFault { .. })))
+        .map(|(position, _)| *position)
+        .filter(|position| {
+            let record = Keys::shared(ctx).record_id(*position);
+            identity_lost(ctx, (SHARD, record), journal.key_len(*position))
+        })
+        .collect();
     // A put of the value already acknowledged there (a repair writing an
     // entry again) reads the same landed or not: it proves nothing.
     let survivors: Vec<&(u64, Value)> = pending
@@ -1673,6 +1692,7 @@ fn check_whole_or_absent(
                 && *p >= floor
                 && !pending.clears.iter().any(|r| r.contains(p))
                 && acked.get(p) != Some(v)
+                && !(lost.contains(p) && acked.contains_key(p))
         })
         .map(|(_, put)| put)
         .collect();
@@ -1682,6 +1702,7 @@ fn check_whole_or_absent(
                 && match read {
                     Ok(entry) => entry.id == *id && entry.payload == *payload,
                     Err(ReadError::Damaged { id: damaged, .. }) => damaged == id,
+                    Err(ReadError::DoubleFault { .. }) => lost.contains(position),
                     Err(_) => false,
                 }
         })
