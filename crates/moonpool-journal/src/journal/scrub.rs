@@ -26,8 +26,7 @@ use std::collections::BTreeSet;
 use super::keydir::Located;
 use super::{Journal, Rewritten};
 use crate::format::{
-    BLOCK, BLOCK_U64, FileHeader, Id, Meta, RECORDS_PER_BLOCK, align_up, key_area_len, slot_blocks,
-    usize_of,
+    BLOCK, BLOCK_U64, FileHeader, Id, Meta, align_up, key_area_len, slot_blocks, usize_of,
 };
 use crate::io::{
     block_buf, blocks_held, is_all, is_full, read_bytes, read_decoded, read_from_device,
@@ -36,7 +35,8 @@ use crate::io::{
 use crate::key::Key;
 use crate::pair::{self, DATA_COPY, HINT_COPY};
 use crate::recover::{
-    Context, Files, Hints, Resolved, Slots, batch_size, encode_hints, hint_at, resolve,
+    Context, Files, Hints, Resolved, Slots, bad_slots, batch_size, encode_hints, may_rewrite,
+    named_in, resolve,
 };
 use crate::reserve;
 use crate::runs::{Want, plan, read_run};
@@ -175,8 +175,8 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// - a damaged live entry is marked corrupt and reported
     ///   ([`Scrub::damaged`]);
     /// - a damaged hint record is rebuilt from its entry, and its block of
-    ///   the hint file is rewritten when every entry the block names is
-    ///   intact ([`Scrub::hints_repaired`]), so a torn rewrite loses
+    ///   the hint file is rewritten when it holds no good hint record of a
+    ///   damaged entry ([`Scrub::hints_repaired`]), so a torn rewrite loses
     ///   nothing an open cannot rebuild. The metainfo names the last batch
     ///   first when nothing else witnesses it.
     ///
@@ -522,10 +522,10 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     }
 
     /// Rewrite each block of a batch's hint region (`region` bytes from
-    /// `hint_off`) that holds a damaged record or a damaged key, when every
-    /// entry the block names is intact, so a torn rewrite loses nothing an
-    /// open cannot rebuild. A hint block names the writes of its records; a
-    /// key area block names the writes whose keys touch it.
+    /// `hint_off`) that holds a damaged record or a damaged key, when a torn
+    /// rewrite loses nothing an open cannot rebuild ([`may_rewrite`]). A hint
+    /// block names the writes of its records; a key area block names the
+    /// writes whose keys touch it.
     ///
     /// A block whose padding (the zeros after its last record, or after the
     /// last long key) does not read as zeros is written again too: nothing
@@ -550,24 +550,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             let span = first..first + BLOCK_U64;
             // The writes this block names, and whether each is damaged here.
             let in_slots = first < slots_end;
-            let named: Vec<(usize, bool)> = if in_slots {
-                let per_block = usize_of(RECORDS_PER_BLOCK);
-                let start = usize_of(block) * per_block;
-                (start..writes.len().min(start + per_block))
-                    .map(|index| (index, slot_bad[index]))
-                    .collect()
-            } else {
-                writes
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, write)| {
-                        write
-                            .key_area()
-                            .is_some_and(|area| area.start < span.end && span.start < area.end)
-                    })
-                    .map(|(index, write)| (index, write.key_rebuilt))
-                    .collect()
-            };
+            let named = named_in(writes, hint_off, slot_bad, &span);
             let from = usize_of(first - hint_off);
             // Only the padding can differ here once no record and no key is
             // damaged. The keys fill every block of the key area but the
@@ -587,7 +570,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             if !damaged && !padding_bad {
                 continue;
             }
-            if !named.iter().all(|(index, _)| entry_intact[*index]) {
+            if !may_rewrite(&named, |index| entry_intact[index]) {
                 // A damaged entry the block names that is still live is
                 // corrupt, and the caller writes it again; once none is,
                 // the block waits for a merge.
@@ -617,7 +600,12 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
                 out.padding_repaired += 1;
             }
             self.witness(batch).await?;
-            self.declare_rewrite(number, writes, hint_off, &Rewritten::Block(span.clone()));
+            self.declare_rewrite(
+                number,
+                writes,
+                hint_off,
+                &Rewritten::Parts(std::slice::from_ref(&span)),
+            );
             let mut buf = block_buf(BLOCK);
             buf.as_mut_slice().copy_from_slice(block_bytes);
             self.poisoned = true;
@@ -709,24 +697,4 @@ fn evidence(error: crate::OpenError) -> ScrubError {
         crate::OpenError::DoubleFault { batch, index } => ScrubError::DoubleFault { batch, index },
         other => ScrubError::Io(std::io::Error::other(other.to_string())),
     }
-}
-
-/// Whether each hint record of a batch of `count` writes fails to read
-/// back as the record of its write.
-fn bad_slots(hints: &Hints, writes: &[Resolved], batch: u64, count: u16) -> Vec<bool> {
-    writes
-        .iter()
-        .enumerate()
-        .map(|(index, write)| {
-            let index = u16::try_from(index).expect("bounded by count");
-            hint_at(
-                hints.slot(write.hint_at),
-                batch,
-                index,
-                Some(count),
-                Some(write.offset),
-            )
-            .is_none()
-        })
-        .collect()
 }

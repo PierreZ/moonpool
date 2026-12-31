@@ -190,6 +190,10 @@ pub(crate) fn crash_loop(seed: u64, model: CrashModel, tally: &mut Tally) {
                 tally.crashed_opens += 1;
             }
             let journal = recover(&mut sim, &ledger, &at, tally).await;
+            // Or while it runs: a scrub finds this one, if it comes first.
+            if rots.below(4) == 0 {
+                tally.hints_rotted += u32::from(rot_a_hint(&mut sim, &mut rots).await);
+            }
             tally.most_pairs = tally.most_pairs.max(journal.pairs().len());
             let ops = 1 + rng.below(10);
             let mut plan = Vec::new();

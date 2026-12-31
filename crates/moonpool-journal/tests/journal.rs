@@ -443,8 +443,9 @@ fn an_open_finds_the_same_with_any_hint_window() {
         drop(journal);
         // This open seals the pair.
         drop(reopen(&mut sim).await.expect("reopen"));
-        flip(&mut sim, hint, at).await;
         for hint_window in [4096, 8192, 1 << 20] {
+            // The open before wrote the record back.
+            flip(&mut sim, hint.clone(), at).await;
             let config = JournalConfig {
                 hint_window,
                 ..config()
@@ -1079,6 +1080,82 @@ fn what_an_open_reports_after_a_cut_batch(config: &JournalConfig) {
 #[test]
 fn what_an_open_reports_after_a_cut_batch_is_damaged_for_the_simulator() {
     what_an_open_reports_after_a_cut_batch(&config());
+}
+
+/// An open declares a torn batch again, and a crash cuts it. Then an entry of
+/// the batch is damaged, and the next open drops the batch: it fences the pair
+/// before the batch, and cuts the files there. A crash can come between the
+/// two. From the fence on no open reads the batch, so the simulator must know
+/// the version before of a position that the batch put again. A batch lies
+/// between the two versions, because an open declares the records of the last
+/// batch that it keeps again. (#986)
+#[test]
+fn a_dropped_batch_that_an_open_kept_never_hides_the_older_copy() {
+    let mut met = 0;
+    let older = |sim: &SimWorld| {
+        let mut copies = sim.record_copies(ip()).into_iter();
+        copies.any(|copy| copy.id == 1 && copy.locations.iter().all(|(_, at)| at.end <= 8192))
+    };
+    for (kept, dropped) in (16..26).flat_map(|kept| (10..50).map(move |dropped| (kept, dropped))) {
+        let mut sim = sim(98);
+        // A crash loses what no sync covered, and leaves zeros there: the
+        // hints of the commit, then those of the open that it cuts.
+        sim.set_storage_config(StorageConfiguration {
+            clean_crash_probability: 0.0,
+            crash_lost_probability: 1.0,
+            garbage_fill_probability: 0.0,
+            ..StorageConfiguration::fast_local()
+        });
+        let provider = sim.storage_provider(ip());
+        let journal = run_as_process(&mut sim, u64::MAX, async move {
+            let mut journal = Journal::<_>::create(provider, DIR, JOURNAL, config(), b"born")
+                .await
+                .expect("create");
+            for position in [1, 3] {
+                let (id, bytes) = (id(position, 1), payload(position, 1, 100));
+                let mut batch = Batch::new();
+                batch.put(position, stamp(position, 1), id, bytes);
+                journal.commit(batch).await.expect("commit");
+            }
+            journal
+        })
+        .expect("no step runs out");
+        run_as_process(&mut sim, 3, async move {
+            let mut journal = journal;
+            let mut batch = Batch::new();
+            batch.put(1, stamp(1, 2), id(1, 2), payload(1, 2, 100));
+            batch.put(2, stamp(2, 1), id(2, 1), payload(2, 1, 100));
+            let _ = journal.commit(batch).await;
+        });
+        sim.simulate_crash_for_process(ip(), true);
+        open_as_process(&mut sim, config(), kept);
+        sim.simulate_crash_for_process(ip(), true);
+        if older(&sim) {
+            // The open did not come to its declarations.
+            continue;
+        }
+        // The payload of the second entry of the batch.
+        let data = format!("{DIR}/{:020}.data", 1);
+        let at = 3 * 4096 + 260;
+        sim.corrupt_process_file_bytes(ip(), &data, at..at + 1)
+            .expect("damage the batch");
+        open_as_process(&mut sim, config(), dropped);
+        sim.simulate_crash_for_process(ip(), true);
+        let known = older(&sim);
+        let Some(Ok((_journal, recovery))) = open_as_process(&mut sim, config(), u64::MAX) else {
+            continue;
+        };
+        if recovery.last_batch != 2 || recovery.torn {
+            // The batch is not dropped, or was not fenced off yet.
+            continue;
+        }
+        assert!(
+            known,
+            "cuts {kept} and {dropped}: the dropped batch hides the version before"
+        );
+        met += 1;
+    }
+    assert!(met > 0, "no crash ever came after the fence");
 }
 
 /// The same for a journal that names no shard and claims a copy of one. The
@@ -3447,6 +3524,103 @@ fn an_open_writes_the_lost_hint_of_a_damaged_entry_again() {
         let (journal, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
         assert_eq!(found.damaged, vec![(2, id_of(2))]);
         drop(journal);
+    });
+}
+
+/// The same in a sealed batch, where a crash between the fence and the write
+/// of the hints can leave them missing, or damage: the open writes them again
+/// too, with batches after it or none. (#1015)
+#[test]
+fn an_open_writes_the_lost_hint_of_a_sealed_batch_again() {
+    for later in [false, true] {
+        runtime().block_on(async {
+            let mut sim = sim(79);
+            let journal = create(&mut sim).await;
+            let puts = [(1, 1, 100), (2, 1, 100), (3, 1, 100)];
+            let mut journal = put(&mut sim, journal, &puts).await;
+            let ((hint, hint_at), (entry, payload_at)) = spots(&mut sim, &mut journal, 2).await;
+            let (_, header_at) = header_spot(&mut sim, &mut journal, 2).await;
+            drop(journal);
+            // This open seals the batch.
+            let (mut journal, _) = reopen(&mut sim).await.expect("reopen");
+            if later {
+                journal = put(&mut sim, journal, &[(4, 1, 100)]).await;
+            }
+            drop(journal);
+            flip(&mut sim, hint, hint_at).await;
+            flip(&mut sim, entry.clone(), payload_at).await;
+            let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+            assert_eq!(recovery.rebuilt, 1, "{recovery:?}");
+            assert!(recovery.hints_rewritten, "{recovery:?}");
+            assert_eq!(recovery.corrupt, vec![(2, id_of(2))]);
+            drop(journal);
+            flip(&mut sim, entry, header_at).await;
+            let (mut journal, recovery) = reopen(&mut sim).await.expect("the hint names it");
+            assert_eq!(recovery.rebuilt, 0, "{recovery:?}");
+            for position in [1, 3] {
+                journal = assert_written(&mut sim, journal, position, 1).await;
+            }
+            let (_, bytes) = read(&mut sim, journal, 2).await;
+            assert!(
+                matches!(bytes, Err(ReadError::Damaged { key: 2, .. })),
+                "{bytes:?}"
+            );
+        });
+    }
+}
+
+/// A crash can tear the write of a hint block. So an open leaves a block of
+/// a sealed batch as it is when it holds the good hint of a damaged entry,
+/// which may be the last copy of what the entry was. The other blocks of the
+/// batch are written again.
+#[test]
+fn an_open_leaves_a_sealed_hint_block_with_the_good_hint_of_a_damaged_entry() {
+    runtime().block_on(async {
+        let mut sim = sim(80);
+        let journal = create(&mut sim).await;
+        let puts: Vec<(u64, u64, usize)> = (10..80).map(|position| (position, 1, 20)).collect();
+        let mut journal = put(&mut sim, journal, &puts).await;
+        let ((hint, kept_at), _) = spots(&mut sim, &mut journal, 10).await;
+        let (entry, entry_at) = header_spot(&mut sim, &mut journal, 11).await;
+        let ((_, other_at), _) = spots(&mut sim, &mut journal, 60).await;
+        drop(journal);
+        drop(reopen(&mut sim).await.expect("this open seals the batch"));
+        // In the first hint block a damaged record beside the good one of a
+        // damaged entry, and in the second one a damaged record alone.
+        flip(&mut sim, hint.clone(), kept_at).await;
+        flip(&mut sim, hint.clone(), other_at).await;
+        flip(&mut sim, entry, entry_at).await;
+        let left = byte_at(&mut sim, hint.clone(), kept_at).await;
+        for (rebuilt, written) in [(2, true), (1, false)] {
+            let (journal, recovery) = reopen(&mut sim).await.expect("reopen");
+            assert_eq!(recovery.rebuilt, rebuilt, "{recovery:?}");
+            assert_eq!(recovery.hints_rewritten, written, "{recovery:?}");
+            assert_eq!(recovery.corrupt, vec![(11, id_of(11))]);
+            drop(journal);
+            let now = byte_at(&mut sim, hint.clone(), kept_at).await;
+            assert_eq!(now, left, "the open wrote the block again");
+        }
+    });
+}
+
+/// A scrub follows the same rule as an open: the hint block of a damaged
+/// entry whose hint is lost too has nothing left to lose.
+#[test]
+fn a_scrub_writes_the_lost_hint_of_a_damaged_entry_again() {
+    runtime().block_on(async {
+        let mut sim = sim(81);
+        let mut journal = five(&mut sim).await;
+        let ((hint, hint_at), (entry, payload_at)) = spots(&mut sim, &mut journal, 2).await;
+        let (_, header_at) = header_spot(&mut sim, &mut journal, 2).await;
+        flip(&mut sim, hint, hint_at).await;
+        flip(&mut sim, entry.clone(), payload_at).await;
+        let (journal, found) = scrub_pass(&mut sim, journal, 1 << 20).await;
+        assert_eq!(found.damaged, vec![(2, id_of(2))], "{found:?}");
+        assert_eq!((found.hints_repaired, found.hints_unrepaired), (1, 0));
+        drop(journal);
+        flip(&mut sim, entry, header_at).await;
+        let (_, recovery) = reopen(&mut sim).await.expect("the hint names the entry");
+        assert_eq!(recovery.rebuilt, 0, "{recovery:?}");
     });
 }
 

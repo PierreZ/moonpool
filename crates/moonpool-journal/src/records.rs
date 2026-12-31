@@ -16,7 +16,7 @@
 //! last data block) belongs to the last write when that write is a put,
 //! and the padding of its key area to the last write with a long key, when
 //! that write is a put.
-//! A rewrite of hint blocks (the open's rebuilt tail, a scrub repair)
+//! A rewrite of hint blocks (by an open or a scrub)
 //! declares each record again, hint record and entry: the simulator
 //! gives the new declaration the bytes that the commit's declaration
 //! keys in its entry (with its padding), so the record reads whole in

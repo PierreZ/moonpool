@@ -256,7 +256,7 @@
 //! next pair's header says what the pair holds, and the last pair's whole,
 //! to see what follows a damaged batch. A file that a crash left ending inside a block (an unsynced
 //! growth the file system kept up to a sector) is read to its end, then as
-//! zeros: the records before that end were written. It reads an entry only where its hint is damaged, and every entry
+//! zeros: the records before that end were written. It reads an entry only in a batch with a damaged hint, and every entry
 //! of the last pair's last batch (a batch an earlier open already fenced was
 //! checked then).
 //!
@@ -270,7 +270,7 @@
 //! | Entry | Hint record | Verdict |
 //! |---|---|---|
 //! | intact | valid | live |
-//! | intact | damaged | live; the hint is rebuilt from the entry (and written back when it is the last batch and all its entries are intact) |
+//! | intact | damaged | live; the hint is rebuilt from the entry, and written back unless its block holds the good hint of a damaged entry |
 //! | payload damaged, header intact | valid, or the batch witnessed | [`State::Corrupt`]: reported, never dropped |
 //! | damaged | damaged, batch witnessed | [`OpenError::DoubleFault`]: refuse to open |
 //! | any part damaged | damaged, last batch not witnessed | torn by a crash: the batch is dropped whole |

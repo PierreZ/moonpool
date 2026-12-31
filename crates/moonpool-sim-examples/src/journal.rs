@@ -1335,7 +1335,7 @@ pub(crate) async fn note_recovery(ctx: &SimContext, recovery: &Recovery) {
         assert_reachable!("recovery rebuilt a hint record from its entry");
     }
     if recovery.hints_rewritten {
-        assert_reachable!("recovery wrote back the hints of the last batch");
+        assert_reachable!("recovery wrote rebuilt hint records back");
     }
     if !recovery.corrupt.is_empty() {
         assert_reachable!("recovery found a corrupt entry");

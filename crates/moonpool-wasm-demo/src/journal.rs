@@ -15,8 +15,8 @@
 //! 4. **Rot and twins.** One bit of an old entry flips: a read names the
 //!    damaged position and its id, and a scrub reports it. Then one bit of
 //!    a hint record and one of the first metainfo copy flip: the open
-//!    rebuilds the hint from its entry and the metainfo from its twin, and a
-//!    scrub writes the hint back.
+//!    rebuilds the hint from its entry and writes it back, and the metainfo
+//!    from its twin.
 //!
 //! The scenario only drives the journal through its public API and flips
 //! bits on the simulated disk, as a test of the crate does. Each number in
@@ -190,15 +190,11 @@ pub struct TwinsAct {
     pub meta_byte: u64,
     /// Hint records the open rebuilt from their entries ([`Recovery::rebuilt`]).
     pub rebuilt: u32,
-    /// The open wrote the rebuilt hint records back: the rotted record was
-    /// in the last batch ([`Recovery::hints_rewritten`]).
+    /// The open wrote the rebuilt hint records back
+    /// ([`Recovery::hints_rewritten`]).
     pub hints_rewritten: bool,
     /// The open rewrote a metainfo copy from its twin.
     pub meta_repaired: bool,
-    /// Hint records a scrub pass wrote back.
-    pub scrub_hints_repaired: u32,
-    /// Damaged hint records a scrub pass left for the next open to rebuild.
-    pub scrub_hints_unrepaired: u32,
     /// Every live position reads back its last version.
     pub all_read: bool,
 }
@@ -748,15 +744,12 @@ impl Scenario {
             meta_byte,
             ..TwinsAct::default()
         };
-        let Ok((journal, recovery)) = self.world.open() else {
+        let Ok((mut journal, recovery)) = self.world.open() else {
             return act;
         };
         act.rebuilt = recovery.rebuilt;
         act.meta_repaired = recovery.meta_repaired;
         act.hints_rewritten = recovery.hints_rewritten;
-        let (mut journal, calls) = scrub_pass(&mut self.world, journal);
-        act.scrub_hints_repaired = calls.iter().map(|c| c.hints_repaired).sum();
-        act.scrub_hints_unrepaired = calls.iter().map(|c| c.hints_unrepaired).sum();
         let live: Vec<(u64, u64)> = keydir(&mut self.world, &mut journal)
             .iter()
             .filter(|w| journal.state(w.position) == State::Live)
