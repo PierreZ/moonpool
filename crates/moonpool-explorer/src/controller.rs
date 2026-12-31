@@ -1,7 +1,7 @@
 //! The exploration controller.
 //!
 //! One [`Explorer`] owns everything that decides *what to explore next*: the
-//! FIFO frontier of pending jobs, the bounded per-state exemplar store, the
+//! FIFO frontier of pending jobs, the exemplar of each known state, the
 //! novelty bookkeeping, and the worker pool. Timeline execution stays in the
 //! simulation runner — the controller only hands it jobs (recipes to replay)
 //! and consumes the resulting discovery journals.
@@ -36,7 +36,7 @@
 //! 3. A run whose journal is non-empty (it made globally-new discoveries) is
 //!    expanded **exactly once**: `branching_factor` children are enqueued,
 //!    anchored at its highest-priority discovery (latest breaks ties). Every
-//!    discovery also registers a bounded exemplar for its semantic state.
+//!    discovery also becomes the exemplar of its semantic state.
 //! 4. A run with an empty journal produced nothing new; its branch dies.
 //! 5. When the frontier drains and budget remains, the controller schedules
 //!    continuations from the least-visited known state (ties prefer
@@ -66,13 +66,6 @@ use crate::worker::WorkerExit;
 
 /// Maximum distinct semantic states tracked for continuation scheduling.
 const MAX_TRACKED_STATES: usize = 512;
-
-/// Maximum retained exemplars per semantic state.
-///
-/// Two executions can hit the same semantic bucket with very different future
-/// potential (floor 4 at full health vs floor 4 about to die), so one
-/// exemplar is not enough — but this stays small and bounded by design.
-const MAX_EXEMPLARS_PER_STATE: usize = 3;
 
 /// Maximum bug recipes retained per seed. Failing runs cluster around the
 /// same frontier state, so a handful of reproducers is enough.
@@ -224,14 +217,11 @@ struct StateEntry {
     /// True when any discovery here was monotonic progress (watermark,
     /// frontier, or quality improvement) rather than plain coverage.
     progress: bool,
-    /// Expansions scheduled from this state: from a run that reached it, or
-    /// from one of its exemplars.
+    /// Expansions scheduled from this state since its exemplar was last
+    /// replaced: from the run that reached it, or from the exemplar.
     visits: u64,
-    /// Rotating cursor over `exemplars`, moved by each continuation.
-    next_continuation: usize,
-    exemplars: Vec<Exemplar>,
-    /// Rotating eviction cursor once `exemplars` is full.
-    next_exemplar: usize,
+    /// The best way known to reach this state.
+    exemplar: Exemplar,
 }
 
 /// The exploration controller. See the [module docs](self).
@@ -366,7 +356,7 @@ impl Explorer {
         self.stats = ExplorationStats::default();
         self.bug_recipes.clear();
         self.timelines.clear();
-        begin_run();
+        begin_run(&[]);
     }
 
     /// Consume the root run's journal and seed the frontier from it.
@@ -501,7 +491,7 @@ impl Explorer {
         job: &ExploreJob,
         run_one: &mut impl FnMut(&ExploreJob) -> bool,
     ) {
-        begin_run();
+        begin_run(&job.recipe);
         let failed = run_one(job);
         self.finish_in_process_run(job, failed, true);
     }
@@ -543,7 +533,7 @@ impl Explorer {
             }
             0 => {
                 worker::enter_worker();
-                begin_run();
+                begin_run(&job.recipe);
                 crate::sancov::redirect_transfer_to_pool_slot(slot);
                 // A panic must not unwind out of the child: it would run the
                 // caller's code (the rest of `explore`, a test harness) in a
@@ -732,40 +722,37 @@ impl Explorer {
         }
     }
 
-    /// Record a bounded exemplar for the event's semantic state.
+    /// Keep this run as the exemplar of the event's semantic state.
+    ///
+    /// A known state is discovered again only through an improvement (a
+    /// watermark, the quality of a bucket: floor 4 at full health after floor
+    /// 4 about to die, or a shorter timeline to the same quality), so the new
+    /// way to reach it replaces the old one.
+    /// The visits so far were spent on the worse way and say nothing about
+    /// this one, so their count starts again. Go-Explore updates a cell of its
+    /// archive in the same way (arXiv 1901.10995, section 2.1.5).
     fn register_state(&mut self, recipe: &Recipe, event: &DiscoveryEvent) {
-        let idx = if let Some(&idx) = self.state_index.get(&event.state_id) {
-            idx
-        } else if self.states.len() < MAX_TRACKED_STATES {
-            let idx = self.states.len();
-            self.states.push(StateEntry {
-                state_id: event.state_id,
-                progress: false,
-                visits: 0,
-                next_continuation: 0,
-                exemplars: Vec::new(),
-                next_exemplar: 0,
-            });
-            self.state_index.insert(event.state_id, idx);
-            idx
-        } else {
+        if recipe.len() >= self.config.max_recipe_len {
+            // Nothing can continue from here: keep the way that can.
             return;
-        };
-        let state = &mut self.states[idx];
-        state.progress |= event.is_progress();
+        }
         let exemplar = Exemplar {
             recipe: recipe.clone(),
             anchor: event.call_count,
         };
-        if state.exemplars.len() < MAX_EXEMPLARS_PER_STATE {
-            state.exemplars.push(exemplar);
-        } else {
-            // Evict the oldest exemplar. Re-discoveries of a known state only
-            // arrive through watermark/quality improvements, so recency
-            // correlates with better starting points (e.g. "floor 4 at full
-            // health" replaces "floor 4 about to die").
-            state.exemplars[state.next_exemplar % MAX_EXEMPLARS_PER_STATE] = exemplar;
-            state.next_exemplar = state.next_exemplar.wrapping_add(1);
+        if let Some(&idx) = self.state_index.get(&event.state_id) {
+            let state = &mut self.states[idx];
+            state.progress |= event.is_progress();
+            state.visits = 0;
+            state.exemplar = exemplar;
+        } else if self.states.len() < MAX_TRACKED_STATES {
+            self.state_index.insert(event.state_id, self.states.len());
+            self.states.push(StateEntry {
+                state_id: event.state_id,
+                progress: event.is_progress(),
+                visits: 0,
+                exemplar,
+            });
         }
     }
 
@@ -813,54 +800,27 @@ impl Explorer {
     /// batch from the most promising known state. Returns `false` when there
     /// is nothing left to try.
     fn schedule_continuations(&mut self) -> bool {
-        let max_len = self.config.max_recipe_len;
-        let pick = self
-            .states
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.exemplars.iter().any(|e| e.recipe.len() < max_len))
-            .min_by_key(|(idx, s)| {
-                let deepest = s
-                    .exemplars
-                    .iter()
-                    .map(|e| e.recipe.len())
-                    .max()
-                    .unwrap_or(0);
-                // Depth-weighted visit count: a state whose exemplars sit N
-                // replay segments deep gets ~N+1 times the continuation
-                // budget of a shallow one, so effort concentrates on the
-                // frontier instead of spreading uniformly. Ties prefer
-                // progress states, then deeper recipes, then registration
-                // order (deterministic).
-                let depth = u64::try_from(deepest).unwrap_or(u64::MAX);
-                (
-                    s.visits / (depth + 1),
-                    u8::from(!s.progress),
-                    usize::MAX - deepest,
-                    *idx,
-                )
-            })
-            .map(|(idx, _)| idx);
-        let Some(idx) = pick else {
+        let pick = self.states.iter_mut().enumerate().min_by_key(|(idx, s)| {
+            // Depth-weighted visit count: a state whose exemplar sits N
+            // replay segments deep gets ~N+1 times the continuation budget
+            // of a shallow one, so effort concentrates on the frontier
+            // instead of spreading uniformly. Ties prefer progress states,
+            // then deeper recipes, then registration order (deterministic).
+            let depth = s.exemplar.recipe.len();
+            (
+                s.visits / (depth as u64 + 1),
+                u8::from(!s.progress),
+                usize::MAX - depth,
+                *idx,
+            )
+        });
+        let Some((_, state)) = pick else {
             return false;
         };
+        state.visits += 1;
+        let (state_id, exemplar) = (state.state_id, state.exemplar.clone());
 
         self.continuation_round += 1;
-        let (state_id, exemplar) = {
-            let state = &mut self.states[idx];
-            state.visits += 1;
-            let eligible: Vec<&Exemplar> = state
-                .exemplars
-                .iter()
-                .filter(|e| e.recipe.len() < max_len)
-                .collect();
-            // Rotate through this state's exemplars. The cursor is the
-            // state's own: a count that other states or expansions also move
-            // can step over the same exemplar every time.
-            let chosen = state.next_continuation % eligible.len().max(1);
-            state.next_continuation = state.next_continuation.wrapping_add(1);
-            (state.state_id, (*eligible[chosen]).clone())
-        };
         self.expand_from(
             &exemplar.recipe,
             exemplar.anchor,
@@ -872,8 +832,8 @@ impl Explorer {
 }
 
 /// Start a timeline with an empty journal and zeroed sancov counters.
-fn begin_run() {
-    journal::clear();
+fn begin_run(recipe: &[(u64, u64)]) {
+    journal::start(recipe);
     crate::sancov::reset_bss_counters();
 }
 
@@ -1106,33 +1066,51 @@ mod tests {
         crate::cleanup_assertions();
     }
 
-    /// Continuations go through every exemplar of a state, also when several
-    /// states take turns.
+    /// A better way to a known state replaces the old one, and the visits
+    /// spent on the old one do not count against it (#1025).
     #[test]
-    fn continuations_use_every_exemplar_of_a_state() {
+    fn a_better_way_to_a_state_is_the_only_one_to_continue() {
         let mut explorer = Explorer::new(ExplorationConfig::default()).expect("explorer init");
         explorer.begin_seed(7);
-        for state_id in 1..=3 {
-            for exemplar in 1..=3 {
-                let event = DiscoveryEvent {
-                    call_count: state_id * 100 + exemplar,
-                    kind: moonpool_assertions::DiscoveryKind::SometimesPass,
+        let reach = |explorer: &mut Explorer, recipe: Recipe, state_id, call_count| {
+            explorer.register_state(
+                &recipe,
+                &DiscoveryEvent {
+                    call_count,
+                    kind: moonpool_assertions::DiscoveryKind::BucketQuality,
                     state_id,
-                };
-                explorer.register_state(&Vec::new(), &event);
-            }
-        }
-        let mut anchors = std::collections::BTreeSet::new();
-        for _ in 0..30 {
+                },
+            );
+        };
+        let next_anchor = |explorer: &mut Explorer| {
             explorer.frontier.clear();
             assert!(explorer.schedule_continuations(), "a state is eligible");
             let child = explorer.frontier.front().expect("a child");
-            anchors.insert(child.recipe[0].0);
+            child.recipe.last().expect("a segment").0
+        };
+        for state_id in 1..=3 {
+            reach(&mut explorer, Vec::new(), state_id, state_id * 100);
         }
-        assert_eq!(
-            anchors.into_iter().collect::<Vec<_>>(),
-            [101, 102, 103, 201, 202, 203, 301, 302, 303]
-        );
+        for _ in 0..30 {
+            next_anchor(&mut explorer);
+        }
+
+        reach(&mut explorer, Vec::new(), 2, 201);
+        // The improved state gets every turn until it has caught up.
+        for _ in 0..10 {
+            assert_eq!(next_anchor(&mut explorer), 201);
+        }
+        let later: std::collections::BTreeSet<u64> =
+            (0..30).map(|_| next_anchor(&mut explorer)).collect();
+        assert_eq!(later.into_iter().collect::<Vec<_>>(), [100, 201, 300]);
+
+        // Nothing can extend a full recipe, so it does not replace one that
+        // has room.
+        let full = vec![(1, 1); explorer.config.max_recipe_len];
+        reach(&mut explorer, full, 2, 202);
+        let later: std::collections::BTreeSet<u64> =
+            (0..30).map(|_| next_anchor(&mut explorer)).collect();
+        assert_eq!(later.into_iter().collect::<Vec<_>>(), [100, 201, 300]);
         drop(explorer);
         crate::cleanup_assertions();
     }

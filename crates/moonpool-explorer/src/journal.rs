@@ -82,6 +82,9 @@ thread_local! {
 
     /// Hook returning the simulation RNG call count (set by the runner).
     static RNG_COUNT_HOOK: Cell<fn() -> u64> = const { Cell::new(|| 0) };
+
+    /// Draws that the current timeline makes before its last replay segment.
+    static DRAWS_BEFORE: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Register the function that reports the simulation's RNG call count.
@@ -107,7 +110,10 @@ pub(crate) fn install_hooks() {
             state_id,
         });
     }
-    moonpool_assertions::set_discovery_hooks(moonpool_assertions::DiscoveryHooks { on_discovery });
+    moonpool_assertions::set_discovery_hooks(moonpool_assertions::DiscoveryHooks {
+        on_discovery,
+        timeline_length: || DRAWS_BEFORE.with(Cell::get) + rng_count(),
+    });
 }
 
 /// Coalesce or retain one discovery according to semantic priority.
@@ -140,8 +146,9 @@ fn record(event: DiscoveryEvent) {
     });
 }
 
-/// Clear the journal before a run.
-pub(crate) fn clear() {
+/// Clear the journal before a run of `recipe`.
+pub(crate) fn start(recipe: &[(u64, u64)]) {
+    DRAWS_BEFORE.with(|c| c.set(recipe.iter().map(|(draws, _)| draws).sum()));
     JOURNAL.with(|j| j.borrow_mut().clear());
 }
 
@@ -158,7 +165,7 @@ mod tests {
     fn journal_records_and_clears() {
         install_hooks();
         set_rng_count_hook(|| 7);
-        clear();
+        start(&[]);
 
         // Simulate the accounting layer signalling a discovery.
         let hooks_event = DiscoveryEvent {
@@ -172,6 +179,22 @@ mod tests {
         assert_eq!(events, vec![hooks_event]);
         assert!(take().is_empty(), "take() drains the journal");
 
+        moonpool_assertions::clear_discovery_hooks();
+    }
+
+    #[test]
+    fn timeline_length_counts_the_draws_of_every_segment() {
+        moonpool_assertions::init();
+        install_hooks();
+        set_rng_count_hook(|| 7);
+        let discovered = |recipe: &[(u64, u64)]| {
+            start(recipe);
+            moonpool_assertions::assertion_sometimes_each("timeline length", &[("n", 1)], &[]);
+            !take().is_empty()
+        };
+        assert!(discovered(&[(100, 1), (50, 2)]), "157 draws, the first way");
+        assert!(!discovered(&[(140, 3)]), "147 draws, not clearly shorter");
+        assert!(discovered(&[(20, 4), (30, 5)]), "57 draws");
         moonpool_assertions::clear_discovery_hooks();
     }
 
@@ -200,7 +223,7 @@ mod tests {
 
     #[test]
     fn journal_coalesces_a_state_to_its_best_latest_anchor() {
-        clear();
+        start(&[]);
         record(DiscoveryEvent {
             call_count: 10,
             kind: DiscoveryKind::BucketFirst,
@@ -229,7 +252,7 @@ mod tests {
 
     #[test]
     fn full_journal_retains_late_progress_over_coverage_noise() {
-        clear();
+        start(&[]);
         for state_id in 0..u64::try_from(MAX_JOURNAL_ENTRIES).expect("journal bound fits in u64") {
             record(DiscoveryEvent {
                 call_count: state_id,

@@ -315,7 +315,7 @@ and under the simulator in its own `#[test]`.
   discovers something new, the explorer keeps a replayable recipe and
   schedules bounded continuations from it.
 - A fixed pool of forked workers (`workers: 0` runs in process), a frontier
-  queue, exemplars per semantic state, and `BugRecipe` replay.
+  queue, the best known way to each semantic state, and `BugRecipe` replay.
 - Optional code-coverage guidance through sancov instrumentation, enabled
   by `cargo xtask`.
 

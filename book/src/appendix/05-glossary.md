@@ -32,7 +32,7 @@ Terms are listed alphabetically. Cross-references are in **bold**. Type and macr
 
 **Discovery** -- A globally new interesting state seen by the assertion accounting: a first pass, a new bucket, a watermark, frontier or quality improvement. Latched by compare-and-swap, so it is journaled once across every **timeline** and **seed**. The explorer anchors continuations at discoveries.
 
-**Exemplar** -- A retained **recipe** plus the RNG call count of the discovery it reaches. The explorer keeps up to 3 per semantic state and rotates them.
+**Exemplar** -- A retained **recipe** plus the RNG call count of the discovery it reaches. The explorer keeps one per semantic state, the best way known to reach it.
 
 **Explorer** -- The frontier controller in `moonpool-explorer`. Owns the **frontier**, exemplars, statistics and the bounded **worker** pool. Talks to the simulation only through the assertion discovery hook and an RNG call-count function.
 

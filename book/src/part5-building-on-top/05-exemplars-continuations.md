@@ -14,13 +14,17 @@ assert_sometimes_each!("descended",
     [("health", hp_bucket)]);    // quality: a watermark per state
 ```
 
-The controller tracks up to 512 distinct states per seed (`MAX_TRACKED_STATES`). For each state it records whether any discovery there was **progress** (a watermark, frontier or quality improvement) rather than plain coverage, and how many continuation batches it has received.
+The controller tracks up to 512 distinct states per seed (`MAX_TRACKED_STATES`). For each state it records whether any discovery there was **progress** (a watermark, frontier, quality or length improvement) rather than plain coverage, and how many batches it has received since its last improvement.
 
-## A Few Exemplars Per State
+## One Exemplar Per State
 
-For each state the controller keeps up to three **exemplars** (`MAX_EXEMPLARS_PER_STATE`): recipes that reach it, anchored at the discovery's RNG count. Three, not one, because of the doomed-state trap. "Floor 4 at full health" and "floor 4 about to die" hit the same bucket with very different futures. If the only retained exemplar is doomed, every continuation from that state is wasted.
+For each state the controller keeps one **exemplar**: a recipe that reaches it, anchored at the discovery's RNG count. It is the best way known, because a known state is discovered again only through an **improvement**: a better quality, a higher watermark, or the same quality of an `assert_sometimes_each!` bucket on a clearly shorter timeline. The new way replaces the old one.
 
-When a state's list is full, a new exemplar evicts the oldest through a rotating cursor. A known state is rediscovered only through a quality or watermark **improvement**, so recency correlates with a better starting point. The dying exemplar rotates out when a healthier path to the same floor appears. This is the Metroid lesson (prefer better-resourced paths to the same place) as a three-slot ring buffer instead of an optimization framework.
+This is what protects a run from the doomed-state trap. "Floor 4 at full health" and "floor 4 about to die" are the same state with very different futures, and a continuation from the dying character is wasted. This is the Metroid lesson: prefer better-resourced paths to the same place. It needs a quality in the assertion (`[("health", hp_bucket)]` above). A plain `assert_sometimes!` fires once, so its exemplar never changes.
+
+The length matters because a run is finite. A character who wandered 9,000 of the dungeon's 10,000 steps to reach floor 3 is healthy, but has no steps left to go deeper. A timeline's length is its number of random draws from the root, and a way counts as shorter when it saves more than an eighth of them. Each improvement makes the explorer start again from the new way, so a gain of a few draws is not worth one.
+
+An improvement also starts the state's visit count again. The visits so far were spent on the worse way and say nothing about the new one. Without this, a healthy path to floor 2 that is found late waits behind hundreds of visits that dying characters used up. Go-Explore has the same rules for a cell of its archive: a higher score wins, then a shorter trajectory, and the counts start again ([Ecoffet et al.](https://arxiv.org/abs/1901.10995), section 2.1.5).
 
 ## Continuations From the Under-Explored Frontier
 
@@ -29,13 +33,13 @@ When the frontier drains and run budget remains, the controller schedules a fres
 ```text
 pick the state that minimizes:  visits / (depth + 1)
     ties: progress states first, then deeper recipes, then registration order
-rotate through that state's eligible exemplars
+replay that state's exemplar
 enqueue branching_factor children with fresh derived seeds
 ```
 
-The depth weighting is the whole scoring system. A state whose exemplars sit N replay segments deep gets about N+1 times the continuation budget of a shallow one, so effort concentrates on the frontier instead of spreading uniformly. The visit counter still guarantees that every state gets revisited. An exemplar whose recipe already has `max_recipe_len` segments is not eligible. No energy, no reinforcement learning, no corpus manager.
+The depth weighting is the whole scoring system. A state whose exemplar sits N replay segments deep gets about N+1 times the continuation budget of a shallow one, so effort concentrates on the frontier instead of spreading uniformly. The visit counter still guarantees that every state gets revisited. A recipe that already has `max_recipe_len` segments never becomes an exemplar, because nothing can extend it. No energy, no reinforcement learning, no corpus manager.
 
-The loop ends when the per-seed budget is spent or when no state has an eligible exemplar left.
+The loop ends when the per-seed budget is spent or when there is no state to continue from.
 
 ## The Dungeon Walkthrough
 

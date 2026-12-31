@@ -44,7 +44,7 @@ The accounting layer fires `on_discovery(kind, state_id)` at most once per disti
 |------|-------------|-------------------|
 | `WatermarkImprovement` | a `NumericSometimes` watermark moves | progress (2) |
 | `FrontierAdvance` | more `assert_sometimes_all!` facts true at once than before | progress (2) |
-| `BucketQuality` | an `assert_sometimes_each!` bucket's quality value improves | progress (2) |
+| `BucketQuality` | an `assert_sometimes_each!` bucket's quality value improves, or a timeline shorter by more than an eighth reaches the same quality | progress (2) |
 | `BucketFirst` | a new `assert_sometimes_each!` identity bucket | structured novelty (1) |
 | `BooleanCombination` | a new partial truth combination in `assert_sometimes_all!` | structured novelty (1) |
 | `SometimesPass` | first pass of `assert_sometimes!` or `assert_reachable!` | coverage (0) |

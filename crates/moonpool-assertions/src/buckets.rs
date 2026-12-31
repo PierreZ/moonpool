@@ -1,8 +1,9 @@
 //! Per-value bucketed accounting for `assert_sometimes_each!`.
 //!
 //! Each unique combination of identity key values creates one bucket. On first
-//! discovery — and on every quality-watermark improvement — the accounting
-//! calls `on_discovery` (in the `hooks` module). With no hook installed the call is a
+//! discovery, on every quality-watermark improvement, and when a clearly
+//! shorter timeline reaches the best quality, the accounting calls
+//! `on_discovery` (in the `hooks` module). With no hook installed the call is a
 //! no-op (pure accounting); the exploration backend records it into a per-run
 //! discovery journal.
 //!
@@ -21,7 +22,7 @@
 
 use std::sync::atomic::Ordering;
 
-use crate::hooks::{DiscoveryKind, on_discovery};
+use crate::hooks::{DiscoveryKind, on_discovery, timeline_length};
 use crate::slots::{fnv1a_64, msg_hash};
 use crate::table::{self, Claim, Entry, atomic};
 
@@ -34,13 +35,19 @@ pub const MAX_EACH_KEYS: usize = 6;
 /// Maximum length of the assertion message stored in a bucket.
 const EACH_MSG_LEN: usize = 32;
 
+/// A timeline is a better way to a bucket of the same quality when it is
+/// shorter by more than one part in `MIN_GAIN`. Each better way makes the
+/// explorer start again from it, so a gain of a few draws is not worth one.
+const MIN_GAIN: u64 = 8;
+
 /// Total memory size for the `EachBucket` region.
 pub const EACH_BUCKET_MEM_SIZE: usize = 8 + MAX_EACH_BUCKETS * std::mem::size_of::<EachBucket>();
 
 /// One bucket's state for per-value bucketed assertions.
 ///
 /// Each unique combination of identity key values creates one bucket.
-/// Optional quality watermark (`has_quality != 0`): re-signals when `best_score` improves.
+/// Re-signals when `best_score` improves, or when a clearly shorter timeline
+/// reaches the same score.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct EachBucket {
@@ -61,6 +68,10 @@ pub struct EachBucket {
     /// Best packed quality watermark (see [`unpack_quality`]), compared as an
     /// unsigned integer so the packing's lexicographic order is preserved.
     pub best_score: u64,
+    /// Length of the shortest timeline that reached the bucket with
+    /// `best_score`, in draws from the root (see
+    /// [`DiscoveryHooks::timeline_length`](crate::DiscoveryHooks::timeline_length)).
+    pub shortest: u64,
     /// Identity key values for display/debugging.
     pub key_values: [i64; MAX_EACH_KEYS],
     /// Assertion message string (null-terminated C-style).
@@ -174,6 +185,7 @@ fn find_or_alloc_each_bucket(
             (*bucket).has_quality = has_quality;
             (*bucket).pass_count = 0;
             (*bucket).best_score = 0;
+            (*bucket).shortest = u64::MAX;
             (*bucket).key_values = key_values;
             (*bucket).msg = table::msg_buf(msg);
             (*bucket).conflicted = 0;
@@ -263,9 +275,19 @@ pub fn assertion_sometimes_each(msg: &str, keys: &[(&str, i64)], quality: &[(&st
         // Advance the quality watermark before publishing discovery. Using a
         // monotonic RMW here prevents a first-discovery worker from overwriting
         // a better score recorded concurrently by another worker.
-        let quality_advanced = has_quality > 0 && {
-            let score = pack_quality(quality);
-            score > atomic(&raw const (*bucket).best_score).fetch_max(score, Ordering::Relaxed)
+        let score = pack_quality(quality);
+        let best = atomic(&raw const (*bucket).best_score).fetch_max(score, Ordering::Relaxed);
+        let length = timeline_length();
+        let shortest = atomic(&raw const (*bucket).shortest);
+        let better_way = if score > best {
+            shortest.store(length, Ordering::Relaxed);
+            true
+        } else {
+            score == best && {
+                let old = shortest.load(Ordering::Relaxed);
+                length < old - old / MIN_GAIN
+                    && shortest.fetch_min(length, Ordering::Relaxed) > length
+            }
         };
 
         // Signal discovery on first hit: CAS discovered from 0 → 1.
@@ -275,7 +297,7 @@ pub fn assertion_sometimes_each(msg: &str, keys: &[(&str, i64)], quality: &[(&st
 
         if first_discovery {
             on_discovery(DiscoveryKind::BucketFirst, bucket_hash);
-        } else if quality_advanced {
+        } else if better_way {
             on_discovery(DiscoveryKind::BucketQuality, bucket_hash);
         }
     }
@@ -321,6 +343,7 @@ pub fn each_bucket_read_all() -> Vec<EachBucket> {
                 published: table::READY,
                 pass_count: atomic(&raw const (*bucket).pass_count).load(Ordering::Relaxed),
                 best_score: atomic(&raw const (*bucket).best_score).load(Ordering::Relaxed),
+                shortest: atomic(&raw const (*bucket).shortest).load(Ordering::Relaxed),
                 key_values: (*bucket).key_values,
                 msg: (*bucket).msg,
                 conflicted: atomic(&raw const (*bucket).conflicted).load(Ordering::Relaxed),
@@ -361,9 +384,42 @@ mod tests {
     fn test_each_bucket_size_stable() {
         // EachBucket must have a stable size for shared memory layout.
         // site_hash(8) + bucket_hash(8) + 1+1+1+1 + pass_count(4) +
-        // best_score(8) + key_values(6*8) + msg(32) + conflicted(1) + pad(7)
-        // = 120 bytes
-        assert_eq!(std::mem::size_of::<EachBucket>(), 120);
+        // best_score(8) + shortest(8) + key_values(6*8) + msg(32) +
+        // conflicted(1) + pad(7) = 128 bytes
+        assert_eq!(std::mem::size_of::<EachBucket>(), 128);
+    }
+
+    #[test]
+    fn a_shorter_timeline_with_the_same_quality_is_a_discovery() {
+        use std::cell::Cell;
+        thread_local! {
+            static LENGTH: Cell<u64> = const { Cell::new(0) };
+            static SIGNALS: Cell<u32> = const { Cell::new(0) };
+        }
+        crate::region::init();
+        crate::region::reset();
+        crate::hooks::set_discovery_hooks(crate::hooks::DiscoveryHooks {
+            on_discovery: |_, _| SIGNALS.set(SIGNALS.get() + 1),
+            timeline_length: || LENGTH.get(),
+        });
+        let signals = |length, health| {
+            LENGTH.set(length);
+            SIGNALS.set(0);
+            assertion_sometimes_each("floor", &[("level", 4)], &[("health", health)]);
+            SIGNALS.get()
+        };
+
+        assert_eq!(signals(800, 50), 1, "the first way");
+        assert_eq!(signals(900, 50), 0, "a longer way");
+        assert_eq!(signals(700, 50), 0, "a gain of one eighth is too small");
+        assert_eq!(signals(699, 50), 1, "a clearly shorter way");
+        assert_eq!(signals(699, 50), 0, "the same way again");
+        assert_eq!(signals(100, 40), 0, "shorter, but in worse health");
+        assert_eq!(signals(2000, 60), 1, "longer, but in better health");
+        assert_eq!(signals(1000, 60), 1, "shorter than the healthiest way");
+
+        crate::hooks::clear_discovery_hooks();
+        crate::region::clear();
     }
 
     #[test]

@@ -65,7 +65,7 @@ Three families guide:
 
 - The four `assert_sometimes_*` numeric comparisons track a **watermark**. A better comparison distance (`left - right`) is a `WatermarkImprovement` discovery.
 - `assert_sometimes_all!` tracks a **frontier**: the most propositions true at the same time. A higher count is a `FrontierAdvance`; a new partial combination at the same count is a `BooleanCombination`.
-- `assert_sometimes_each!` tracks **buckets**: one per distinct identity-key tuple. A new bucket is a `BucketFirst`; a better quality score in a known bucket is a `BucketQuality`.
+- `assert_sometimes_each!` tracks **buckets**: one per distinct identity-key tuple. A new bucket is a `BucketFirst`; a better quality score in a known bucket, or the same score on a clearly shorter timeline, is a `BucketQuality`.
 
 Each discovery is latched with an atomic compare-and-swap in the shared table, so across any number of forked workers it fires exactly once. The explorer ranks them: watermark and frontier improvements are **progress**, first passes and new buckets are **coverage**. That ratchet drives the search toward boundaries, which is where bugs sit.
 
