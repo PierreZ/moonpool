@@ -675,6 +675,13 @@ assert_always!(kept, "an acknowledged entry is returned or reported damaged, nev
 assert_always!(count == 0 || count == survivors.len(), "a batch is whole or absent after a crash");
 ```
 
+In the last line, a put of the batch in flight that answers `DoubleFault` is
+reported lost, not missing. The check accepts that report only when the
+simulated disk shows both copies of the write at that position damaged;
+otherwise the put did not land, and the batch is torn. When the position also
+held an acknowledged value, the answer does not say which of the two writes
+was lost, so the put is left out of the count.
+
 The node then plays a replication layer from the ledger, as a peer would: it
 writes a damaged acknowledged entry again, clears a damaged entry nothing
 acknowledged, and rebuilds the whole journal when an open refuses. The repair
