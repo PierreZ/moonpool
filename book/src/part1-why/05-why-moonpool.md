@@ -62,6 +62,8 @@ Every feature below has a chapter. This is the map.
 
 **Metrics.** `moonpool-prometheus` scrapes the counters, gauges and histograms your code already keeps into the report, per node and across seeds. See [Application Metrics](../part3-building/25-metrics.md).
 
+**Health.** With `moonpool-health`, each part of a system says if it is settled, working or stuck, and one report serves an operator and a test. See [Health: Is the System Settled?](../part3-building/38-health.md).
+
 **Debugging.** A failing seed is a number. `set_debug_seeds` with `set_iterations(1)` replays it, and the event trace reads backwards from the first violation. See [Debugging a Failing Seed](../part3-building/20-debugging.md).
 
 **Typed RPC.** `moonpool-rpc` is FoundationDB's `fdbrpc` without its wire format: interfaces as data, delivery modes, streams, per-endpoint `EndpointQueue` admission, buggify sites inside the runtime, and `derive` and `tls` features. `moonpool-rpc-sim` runs seven campaigns in CI. See [Typed RPC with moonpool-rpc](../part4-networking/02-rpc.md) and [Admission, Security and Derive](../part4-networking/04-rpc-operations.md).

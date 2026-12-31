@@ -13,8 +13,9 @@
 //! assertion and exploration ideas from [Antithesis](https://antithesis.com/).
 //!
 //! This crate is the facade. It re-exports [`moonpool_core`] at the root and,
-//! with the `sim` feature, [`moonpool_sim`] too. Optional integrations live in
-//! namespaced modules: `prometheus` and `rpc`.
+//! with the `sim` feature, [`moonpool_sim`] too. The [`health`] module is always
+//! present. Optional integrations live in namespaced modules: `prometheus` and
+//! `rpc`.
 //!
 //! ## Same code in production and simulation
 //!
@@ -133,6 +134,7 @@
 //! | Simulation runtime | `moonpool-sim` |
 //! | `buggify!`, `hint!` and `cpu_charge` in shipped code, zero dependencies | `moonpool-buggify` |
 //! | Assertion accounting only, zero dependencies | `moonpool-assertions` |
+//! | A shared object where each part says if it is settled, zero dependencies | `moonpool` (module [`health`]), or `moonpool-health` |
 //! | Prometheus metrics in the simulation report | `moonpool` with feature `prometheus`, or `moonpool-prometheus` |
 //! | Typed RPC between processes (FDB-style endpoints) | `moonpool` with feature `rpc`, or `moonpool-rpc` |
 //! | A journal that tells a crash from corruption | `moonpool-journal` |
@@ -152,6 +154,19 @@
 pub use moonpool_core::*;
 #[cfg(feature = "sim")]
 pub use moonpool_sim::*;
+
+/// Where each part of a system says if it is settled, from [`moonpool_health`].
+///
+/// ```rust
+/// use moonpool::health::{Health, State};
+///
+/// let machine = Health::new("machine-3");
+/// machine.settled();
+/// assert_eq!(machine.report().state, State::Settled);
+/// ```
+pub mod health {
+    pub use moonpool_health::*;
+}
 
 /// Prometheus metrics in the simulation report, from
 /// [`moonpool_prometheus`]. Requires the `prometheus` feature.

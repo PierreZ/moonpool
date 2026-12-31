@@ -167,6 +167,6 @@ forking, not correctness: the in-process assertion table still tracks every
 To keep this path from rotting, a `portability` job in CI runs on every
 change. It lints and tests `moonpool-sim` with `--no-default-features`, then
 runs `cargo check --target wasm32-unknown-unknown` for `moonpool-assertions`,
-`moonpool-journal`, `moonpool-sim`, `moonpool-wasm-demo` and `moonpool-rpc`.
+`moonpool-health`, `moonpool-journal`, `moonpool-sim`, `moonpool-wasm-demo` and `moonpool-rpc`.
 A separate job builds the demo and the book together, so a broken embed fails
 the pull request. The browser is not a one-time stunt. It is a gate.

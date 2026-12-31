@@ -136,6 +136,9 @@ and under the simulator in its own `#[test]`.
   machine. The simulator keeps deterministic disk counters per process.
 - `select!`: tokio's macro in production, and a seeded branch offset in
   simulation (`moonpool_sim::select!`).
+- `Health` (`moonpool-health`, `moonpool::health`): a shared tree where each part of a system says if it is `Settled`,
+  `Working` or `Stuck`. One report gives the worst state and each open item, for
+  an operator or for a test that waits. The runner does not read it yet.
 
 ### Simulation runner (`moonpool-sim`)
 
@@ -421,6 +424,7 @@ specification.
 | `moonpool-rpc-derive` | `#[service]` interface generation | yes |
 | `moonpool-rpc-sim` | RPC simulation campaigns and oracles | no |
 | `moonpool-journal` | CLSTORE journal and key-value store: crash vs. corruption | yes |
+| `moonpool-health` | `Health`: each part of a system says if it is settled, working or stuck, for an operator and for a test; zero dependencies | yes |
 | `moonpool-machine` | The shape of a role with no I/O: writes before messages, one driver loop for production and tests; zero dependencies | yes |
 | `moonpool-walk` | Seeded random walk over sans-I/O state machines; no simulator | yes |
 | `moonpool-quint` | A Quint model that follows a test step by step in the same process | no |
@@ -462,6 +466,7 @@ nix develop --command cargo xtask sim run-all
   [`moonpool-sim`](https://docs.rs/moonpool-sim),
   [`moonpool-buggify`](https://docs.rs/moonpool-buggify),
   [`moonpool-assertions`](https://docs.rs/moonpool-assertions),
+  [`moonpool-health`](https://docs.rs/moonpool-health),
   [`moonpool-machine`](https://docs.rs/moonpool-machine),
   [`moonpool-walk`](https://docs.rs/moonpool-walk).
 - [Repository](https://github.com/PierreZ/moonpool)

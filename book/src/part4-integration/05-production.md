@@ -79,8 +79,8 @@ full framework, which is what tests use. Production opts out:
 moonpool = { version = "0.9", default-features = false, features = ["tokio"] }
 ```
 
-That stanza gives you the provider traits, `TokioProviders` and
-`moonpool::select!` (tokio's macro, verbatim, since no sim is linked). Nothing
+That stanza gives you the provider traits, `TokioProviders`,
+`moonpool::health` and `moonpool::select!` (tokio's macro, verbatim, since no sim is linked). Nothing
 else. `cargo tree -e no-dev` on such a build shows no `moonpool-sim`, no
 `moonpool-explorer`, no `moonpool-assertions`, no `hyper`, no `prometheus`. A
 CI job runs that `cargo tree` on every change and fails the build if any of

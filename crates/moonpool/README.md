@@ -4,7 +4,8 @@ Deterministic simulation testing for distributed systems in Rust.
 
 `moonpool` is the facade crate. It re-exports `moonpool-core` (provider
 traits, `TokioProviders`) and, with the `sim` feature, `moonpool-sim` (the
-simulator, chaos, assertions and exploration). Optional integrations live in
+simulator, chaos, assertions and exploration). The module `moonpool::health`
+is where each part of a system says if it is settled. Optional integrations live in
 the `moonpool::prometheus` and `moonpool::rpc` modules.
 
 Moonpool follows [FoundationDB's simulation testing](https://apple.github.io/foundationdb/testing.html).

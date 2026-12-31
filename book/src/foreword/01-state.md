@@ -6,7 +6,7 @@ Moonpool is under active development. It is used to find real bugs in distribute
 
 ## The crates
 
-The workspace holds eighteen crates. Thirteen are published to crates.io. Five are tools and examples that stay in the repository. The [Crate Map](../appendix/02-crate-map.md) has the dependency graph.
+The workspace holds nineteen crates. Fourteen are published to crates.io. Five are tools and examples that stay in the repository. The [Crate Map](../appendix/02-crate-map.md) has the dependency graph.
 
 | Crate | What it is | Status |
 |---|---|---|
@@ -20,6 +20,7 @@ The workspace holds eighteen crates. Thirteen are published to crates.io. Five a
 | `moonpool-rpc-derive` | The `#[moonpool_rpc::service]` attribute. | New |
 | `moonpool-prometheus` | `PrometheusSource`: the metrics your code already keeps, reported per node and across seeds. | Stable |
 | `moonpool-journal` | A CLSTORE journal: positions in any order, crash told apart from corruption, damage identified for repair from peers. | New. Rewritten this cycle. |
+| `moonpool-health` | `Health`: each part of a system says if it is settled, working or stuck. One report for an operator and for a test. No dependency. | New |
 | `moonpool-machine` | The shape of a role with no I/O: `boot` from the disk, one `step` for each input, writes before messages, and a label and a view for a model. One driver loop for production and for the walk. No dependency. | New |
 | `moonpool-walk` | A seeded random walk over sans-I/O state machines: deliver, drop, duplicate, reorder, crash and restart with no executor, no network and no clock. `System` runs roles of `moonpool-machine` with a disk for each and crashes inside a step. | New |
 | `moonpool-quint` | A Quint model that follows a test in the same process: each step of the code must be a step of the model, with the same state after it. Not published. | New |
@@ -52,6 +53,7 @@ These landed in the last cycle. Each has a chapter.
 - **Aimed storage faults**: `storage_fault_mask`, owner-scoped and byte-range targeted injection, `FaultFocus` and `FaultContext::durable_bytes`, all judged by the fault engine. See [Shards and the Fault Engine](../part3-building/33-aimed-faults.md).
 - **`moonpool-journal` v2**: a position-keyed CLSTORE journal with `Batch::fits` and `fits_another`, `Journal::peek_meta`, an `Ambiguous` tail and hints inside a commit. See [A Crash-Aware Journal](../part5-building-on-top/08-journal.md).
 - **`moonpool-rpc`**: admission queues per endpoint, the `derive` and `tls` features, and the `moonpool-rpc-sim` campaigns. See [Typed RPC with moonpool-rpc](../part4-networking/02-rpc.md).
+- **`moonpool-health`**: with `Health`, each part of a system says if it is settled, working or stuck, in production too. The runner does not read it yet. See [Health: Is the System Settled?](../part3-building/38-health.md).
 
 ## What is missing
 

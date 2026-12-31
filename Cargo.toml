@@ -6,6 +6,7 @@ members = [
     "crates/moonpool-buggify",
     "crates/moonpool-core",
     "crates/moonpool-explorer",
+    "crates/moonpool-health",
     "crates/moonpool-journal",
     "crates/moonpool-machine",
     "crates/moonpool-prometheus",
