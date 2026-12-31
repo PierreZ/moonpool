@@ -2,7 +2,7 @@
 //! provider contracts.
 
 use crate::contract_datagram::datagram_contract;
-use crate::contract_network::network_contract;
+use crate::contract_network::{network_contract, readiness_contract, unix_readiness_contract};
 use crate::contract_unix::unix_contract;
 use crate::fixtures::SimFixtures;
 use moonpool_sim::{SimProviders, SimWorld};
@@ -45,4 +45,16 @@ fn sim_unix_contract() {
         let providers = SimProviders::new(sim.downgrade(), ip);
         sim.block_on(seed, unix_contract(&providers, &SimFixtures::new()));
     }
+}
+
+#[test]
+fn sim_readiness_contract() {
+    let mut sim = SimWorld::new_with_seed(SEED);
+    let ip: IpAddr = "10.0.1.1".parse().expect("valid simulation IP");
+    let providers = SimProviders::new(sim.downgrade(), ip);
+    drive(
+        &mut sim,
+        readiness_contract(&providers, &SimFixtures::new()),
+    );
+    drive(&mut sim, unix_readiness_contract(&providers));
 }

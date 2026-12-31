@@ -5,9 +5,14 @@
 //! `tokio::io`. This mirrors exactly what migrating code must import.
 
 use crate::fixtures::Fixtures;
-use futures::io::{AsyncReadExt, AsyncWriteExt};
-use moonpool_core::{NetworkProvider, Providers, TcpListenerTrait};
+use futures::future::poll_fn;
+use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use moonpool_core::{
+    NetworkProvider, Providers, StreamReadiness, TcpListenerTrait, UnixSocketProvider,
+};
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::Poll;
 
 /// Assert the [`NetworkProvider`] binds usable ephemeral listeners, connects,
 /// echoes bytes, reports EOF, and refuses an unbound target.
@@ -96,4 +101,78 @@ pub(crate) async fn network_contract<P: Providers, F: Fixtures>(p: &P, fixtures:
             "connect to an unbound address must fail"
         );
     }
+}
+
+/// Assert that a TCP stream says when a read or a write is worth a try, and
+/// takes no byte to say it.
+pub(crate) async fn readiness_contract<P: Providers, F: Fixtures>(p: &P, fixtures: &F)
+where
+    <P::Network as NetworkProvider>::TcpStream: StreamReadiness,
+{
+    let net = p.network();
+    let listener = net.bind(&fixtures.bind_addr()).await.expect("bind failed");
+    let local = listener.local_addr().expect("local_addr failed");
+    let client = net
+        .connect(&fixtures.connect_addr(&local))
+        .await
+        .expect("connect failed");
+    let (server, _peer) = listener.accept().await.expect("accept failed");
+    streams_say_when_they_are_ready(client, server).await;
+}
+
+/// The same of a Unix stream.
+pub(crate) async fn unix_readiness_contract<P: Providers>(p: &P)
+where
+    P::Network: UnixSocketProvider<UnixStream: StreamReadiness>,
+{
+    let (left, right) = p.network().pair_unix().expect("pair_unix failed");
+    streams_say_when_they_are_ready(left, right).await;
+}
+
+/// `client` and `server` are the two ends of a new connection.
+async fn streams_say_when_they_are_ready<S>(mut client: S, mut server: S)
+where
+    S: AsyncRead + AsyncWrite + StreamReadiness + Unpin,
+{
+    let write_ready = poll_fn(|cx| client.poll_write_ready(cx)).await;
+    assert!(write_ready.is_ok(), "a new connection has room");
+    // Nothing was sent, but a new stream may claim to be ready until a read.
+    let mut received = [0u8; 8];
+    let waits = poll_fn(|cx| {
+        let read = Pin::new(&mut server).poll_read(cx, &mut received);
+        Poll::Ready(read.is_pending() && server.poll_read_ready(cx).is_pending())
+    });
+    assert!(waits.await, "a read that waits says that it is not");
+
+    client.write_all(b"ping").await.expect("write failed");
+    for _ in 0..2 {
+        let read_ready = poll_fn(|cx| server.poll_read_ready(cx)).await;
+        assert!(read_ready.is_ok(), "the bytes that arrive make it ready");
+    }
+    let n = server.read(&mut received).await.expect("read failed");
+    assert_eq!(&received[..n], b"ping", "asking twice took none of them");
+    let drained = poll_fn(|cx| Poll::Ready(server.poll_read_ready(cx).is_pending())).await;
+    assert!(drained, "a read that came back short emptied the stream");
+
+    // Fill the connection: chunks this large take few polls, so Tokio's budget
+    // of operations per poll is not what makes a write wait.
+    let chunk = vec![0x5a; 1 << 20];
+    let mut sent = 0;
+    let waits = poll_fn(|cx| {
+        while let Poll::Ready(written) = Pin::new(&mut client).poll_write(cx, &chunk) {
+            sent += written.expect("write failed");
+        }
+        Poll::Ready(client.poll_write_ready(cx).is_pending())
+    });
+    assert!(waits.await, "a write that waits says that it is not");
+    let mut received = vec![0; sent];
+    server.read_exact(&mut received).await.expect("read failed");
+    let write_ready = poll_fn(|cx| client.poll_write_ready(cx)).await;
+    assert!(write_ready.is_ok(), "the peer that reads makes room");
+
+    client.close().await.expect("close failed");
+    let read_ready = poll_fn(|cx| server.poll_read_ready(cx)).await;
+    assert!(read_ready.is_ok(), "the end of the stream makes it ready");
+    let n = server.read(&mut received).await.expect("read failed");
+    assert_eq!(n, 0, "and the read is what reports it");
 }

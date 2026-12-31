@@ -31,6 +31,8 @@ mod latency;
 mod partition;
 #[path = "network/partition_strategy.rs"]
 mod partition_strategy;
+#[path = "network/readiness.rs"]
+mod readiness;
 // Exercises TokioNetworkProvider — only available with the tokio-providers feature.
 #[cfg(feature = "tokio-providers")]
 #[path = "network/traits.rs"]

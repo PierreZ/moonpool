@@ -23,6 +23,7 @@
 
 use futures::io::{AsyncRead, AsyncWrite};
 use std::io;
+use std::task::{Context, Poll};
 #[cfg(feature = "tokio-providers")]
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 
@@ -157,6 +158,61 @@ impl<L: TcpListenerTrait> LocalTcpListener for L {
     }
 }
 
+/// Whether a stream is ready, asked without moving a byte.
+///
+/// Code that runs its own loop over many sockets, the way a reactor runs over
+/// `epoll`, first learns which of them can make progress and moves the bytes
+/// later, once it has room for them. `poll_read` cannot tell it: it takes the
+/// bytes, or answers at once when the buffer is empty. Reading ahead into a
+/// buffer of its own would hide from the network that the application has not
+/// read yet: the window of the peer opens too early, and a stream dropped with
+/// unread bytes no longer resets its connection.
+///
+/// `Ready(Ok(()))` says that the next read or write is worth a try, not that it
+/// moves a byte: it may still answer `Pending`, and it is the one that reports
+/// an end of stream or a reset. A stream stays ready until a read or a write
+/// waits or comes back short, so one read to its last byte may still claim to be
+/// ready, and a new one may do so before anything arrived.
+///
+/// As for `poll_read` and `poll_write`, only the waker of the last poll of each
+/// direction is woken: poll one direction of a stream from one task.
+///
+/// ```
+/// use moonpool_core::StreamReadiness;
+/// use std::{future::poll_fn, task::Poll};
+///
+/// /// Wait until a read of one of `streams` is worth a try. Which one?
+/// async fn first_readable<S: StreamReadiness>(streams: &[S]) -> usize {
+///     poll_fn(|cx| {
+///         let ready = |stream: &S| stream.poll_read_ready(cx).is_ready();
+///         streams.iter().position(ready).map_or(Poll::Pending, Poll::Ready)
+///     })
+///     .await
+/// }
+/// ```
+///
+/// The Tokio and the simulated streams implement it, over TCP and over Unix
+/// sockets, so generic code asks for it with `where N::TcpStream:
+/// StreamReadiness`, or the same of a `UnixStream`. compio, which completes
+/// operations, has no readiness to report and does not implement it.
+pub trait StreamReadiness {
+    /// Ready when a read has something to say: bytes, the end of the stream or
+    /// an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`io::Error`] when the runtime that drives the stream is gone.
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+
+    /// Ready when a write has something to say: room for bytes, or an error. A
+    /// kernel may wait for more room than one byte before it says so.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`io::Error`] when the runtime that drives the stream is gone.
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+}
+
 /// Real Tokio networking implementation.
 ///
 /// Wraps `tokio::net::TcpStream` with `tokio_util::compat::Compat` so it
@@ -212,6 +268,17 @@ impl NetworkProvider for TokioNetworkProvider {
 fn disable_nagle(stream: &tokio::net::TcpStream) {
     if let Err(error) = stream.set_nodelay(true) {
         tracing::debug!(%error, "TCP_NODELAY not set; the connection is used as it is");
+    }
+}
+
+#[cfg(feature = "tokio-providers")]
+impl StreamReadiness for Compat<tokio::net::TcpStream> {
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_ref().poll_read_ready(cx)
+    }
+
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_ref().poll_write_ready(cx)
     }
 }
 
@@ -284,9 +351,9 @@ fn compio_stream(stream: compio::net::TcpStream) -> CompioTcpStream {
 impl AsyncRead for CompioTcpStream {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
+        cx: &mut Context<'_>,
         buf: &mut [u8],
-    ) -> std::task::Poll<io::Result<usize>> {
+    ) -> Poll<io::Result<usize>> {
         self.0.as_mut().poll_read(cx, buf)
     }
 }
@@ -295,23 +362,23 @@ impl AsyncRead for CompioTcpStream {
 impl AsyncWrite for CompioTcpStream {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
-    ) -> std::task::Poll<io::Result<usize>> {
+    ) -> Poll<io::Result<usize>> {
         self.0.as_mut().poll_write(cx, buf)
     }
 
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
         self.0.as_mut().poll_flush(cx)
     }
 
     fn poll_close(
         mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
         self.0.as_mut().poll_close(cx)
     }
 }

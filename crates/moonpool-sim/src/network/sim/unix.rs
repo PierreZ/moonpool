@@ -372,6 +372,35 @@ impl NetworkSimulation {
         Poll::Ready(Ok(sent))
     }
 
+    /// Whether a read at `id` has something to say: what `poll_read_unix`
+    /// answers at once.
+    pub(crate) fn poll_unix_read_ready(&mut self, id: UnixStreamId, waker: &Waker) -> Poll<()> {
+        let waits = self.unix.ends.get(&id).is_some_and(|end| {
+            let ended = end.inbox.is_empty() && !matches!(end.behind, Behind::Open);
+            end.landed == 0 && !ended
+        });
+        if !waits {
+            return Poll::Ready(());
+        }
+        self.unix.readers.register(id, waker);
+        Poll::Pending
+    }
+
+    /// Whether a write at `id` is worth a try. It is not after one that found
+    /// too little room, until the buffer is a quarter full.
+    pub(crate) fn poll_unix_write_ready(&mut self, id: UnixStreamId, waker: &Waker) -> Poll<()> {
+        let waits = self
+            .unix
+            .ends
+            .get(&id)
+            .is_some_and(|end| end.full && end.peer.is_some() && !end.shut_down);
+        if !waits {
+            return Poll::Ready(());
+        }
+        self.unix.writers.register(id, waker);
+        Poll::Pending
+    }
+
     /// The oldest piece on its way to `id` lands.
     pub(super) fn handle_unix_delivery(&mut self, id: UnixStreamId, wakes: &mut WakeBatch) {
         // It has nowhere to land once `id` is closed.
@@ -381,11 +410,13 @@ impl NetworkSimulation {
         }
     }
 
-    /// `shutdown(SHUT_WR)`: the peer reads what is on its way, then the end.
+    /// `shutdown(SHUT_WR)`: the peer reads what is on its way, then the end. A
+    /// writer that waits for room learns that it has nothing to wait for.
     pub(crate) fn shut_down_unix(&mut self, id: UnixStreamId) -> WakeBatch {
         let mut wakes = WakeBatch::default();
         if let Some(end) = self.unix.ends.get_mut(&id) {
             end.shut_down = true;
+            wakes.push(self.unix.writers.take(&id));
             if let Some(peer) = end.peer {
                 self.unix.end_inbox(peer, Behind::End, &mut wakes);
             }

@@ -30,9 +30,13 @@
 //! }
 //! ```
 
+#[cfg(all(feature = "tokio-providers", unix))]
+use crate::StreamReadiness;
 use futures::io::{AsyncRead, AsyncWrite};
 use std::future::Future;
 use std::io;
+#[cfg(all(feature = "tokio-providers", unix))]
+use std::task::{Context, Poll};
 #[cfg(all(feature = "tokio-providers", unix))]
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 
@@ -221,6 +225,17 @@ impl UnixSocketProvider for crate::TokioNetworkProvider {
     fn pair_unix(&self) -> io::Result<(Self::UnixStream, Self::UnixStream)> {
         let (left, right) = tokio::net::UnixStream::pair()?;
         Ok((left.compat(), right.compat()))
+    }
+}
+
+#[cfg(all(feature = "tokio-providers", unix))]
+impl StreamReadiness for Compat<tokio::net::UnixStream> {
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_ref().poll_read_ready(cx)
+    }
+
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_ref().poll_write_ready(cx)
     }
 }
 

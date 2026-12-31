@@ -329,6 +329,8 @@ and under the simulator in its own `#[test]`.
 - Unix sockets over `UnixSocketProvider`, for a program that takes its orders
   on its own host. The file of a socket is on the simulated disk and outlives
   its process, so a server that forgets to delete it stays down there too.
+- `StreamReadiness`: a loop over many sockets asks which one can make
+  progress before it moves a byte, as a reactor does over `epoll`.
 - `moonpool-rpc`: typed dynamic endpoints, delivery modes, reply streams,
   per-endpoint admission queues, buggify points inside the runtime,
   `#[service]` derive and TLS (mutual TLS included, simulated by

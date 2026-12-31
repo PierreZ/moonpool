@@ -1315,6 +1315,12 @@ impl NetworkSimulation {
         self.connection(id).map_or(0, |c| c.window.available())
     }
 
+    /// Whether a writer parked on `id`'s window would wake now
+    /// ([`SendWindow::wakes_writer`]).
+    pub(crate) fn has_send_room(&self, id: ConnectionId) -> bool {
+        self.connection(id).is_some_and(|c| c.window.wakes_writer())
+    }
+
     pub(crate) fn queued_send_bytes(&self, id: ConnectionId) -> usize {
         self.connection(id).map_or(0, ConnectionState::queued_bytes)
     }
@@ -1492,8 +1498,10 @@ impl NetworkSimulation {
                 c.flags.set_graceful_close_pending(true);
             }
         }
-        // A writer parked on the window must wake to the shut send side.
+        // A writer parked on the window or on a clog must wake to the shut
+        // send side.
         Self::take_waiter(&mut self.waiters.send_buffers, id, &mut wakes);
+        Self::take_waiter(&mut self.waiters.write_clogs, id, &mut wakes);
         if !send_in_progress && queue_empty {
             self.put_fin_in_flight(id, now, &mut actions);
         }
