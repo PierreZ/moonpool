@@ -139,8 +139,8 @@ impl fmt::Display for Report {
 /// The handle of one part of a system, in a tree of parts.
 ///
 /// All clones are the same part. When the last clone drops, the part closes: it
-/// leaves the tree with all its children. See the [crate](crate) documentation
-/// for the rules of use.
+/// leaves the tree with all its children. See the [crate] documentation for
+/// the rules of use.
 #[derive(Clone)]
 pub struct Health {
     part: Arc<Handle>,
@@ -252,6 +252,14 @@ impl Health {
             part.detail = detail;
             ((), tree.changed(self.part.id))
         });
+    }
+}
+
+/// Shows the path of the part, so that a type that holds a handle can derive `Debug`.
+impl fmt::Debug for Health {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let path = self.part.lock().part(self.part.id).path.clone();
+        f.debug_tuple("Health").field(&path).finish()
     }
 }
 
@@ -440,8 +448,8 @@ mod tests {
 
     use super::*;
 
-    /// A waker that counts, and that reads the tree when it is woken: it hangs when
-    /// a change wakes it under the lock.
+    /// A waker that counts, and that reads the tree when it is woken and when it is
+    /// dropped: it hangs when one of the two happens under the lock.
     struct Reader {
         health: Health,
         wakes: AtomicUsize,
@@ -464,6 +472,12 @@ mod tests {
         fn wake(self: Arc<Self>) {
             let _ = self.health.report();
             self.wakes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for Reader {
+        fn drop(&mut self) {
+            let _ = self.health.report();
         }
     }
 
@@ -550,6 +564,12 @@ mod tests {
             top.report().to_string(),
             "stuck\n  m/a: stuck: no quorum (1 of 3)\n  m/b: working: copy"
         );
+    }
+
+    #[test]
+    fn a_handle_shows_its_path() {
+        let part = Health::new("m").child("a");
+        assert_eq!(format!("{part:?}"), r#"Health("m/a")"#);
     }
 
     #[test]
@@ -651,13 +671,18 @@ mod tests {
         moved("a part closes below", true);
 
         let before = part.report().version;
-        let _other = top.child("other");
+        let other = top.child("other");
         moved("a part opens beside", true);
         assert_eq!(
             part.report().version,
             before,
             "a part sees only what is below"
         );
+
+        other.settled();
+        moved("settled beside", true);
+        let _again = top.child("other");
+        moved("a part takes the place of another", true);
     }
 
     #[test]
@@ -710,16 +735,48 @@ mod tests {
     }
 
     #[test]
+    fn a_change_wakes_all_that_wait() {
+        let top = settled("m");
+        let readers = [Reader::new(&top), Reader::new(&top)];
+        let version = top.report().version;
+        let mut first = std::pin::pin!(top.changed(version));
+        let mut second = std::pin::pin!(top.changed(version));
+        assert_eq!(poll(first.as_mut(), &readers[0]), Poll::Pending);
+        assert_eq!(poll(second.as_mut(), &readers[1]), Poll::Pending);
+
+        top.working("copy", "");
+        assert_eq!(readers.map(|reader| reader.wakes()), [1, 1]);
+    }
+
+    #[test]
+    fn a_wait_that_moves_wakes_only_its_last_task() {
+        let top = settled("m");
+        let (old, new) = (Reader::new(&top), Reader::new(&top));
+        let mut future = std::pin::pin!(top.changed(top.report().version));
+        assert_eq!(poll(future.as_mut(), &old), Poll::Pending);
+        // The tree holds the last reference to the old waker: the next poll drops it.
+        let gone = Arc::downgrade(&old);
+        drop(old);
+        assert_eq!(poll(future.as_mut(), &new), Poll::Pending);
+        assert!(gone.upgrade().is_none());
+
+        top.working("copy", "");
+        assert_eq!(new.wakes(), 1);
+    }
+
+    #[test]
     fn a_dropped_wait_leaves_no_waker() {
         let top = settled("m");
         let reader = Reader::new(&top);
+        let gone = Arc::downgrade(&reader);
         {
             let mut future = std::pin::pin!(top.changed(top.report().version));
             assert_eq!(poll(future.as_mut(), &reader), Poll::Pending);
+            // The tree holds the last reference: the drop of the future drops it.
+            drop(reader);
+            assert!(gone.upgrade().is_some());
         }
-        assert_eq!(Arc::strong_count(&reader), 1);
-        top.working("copy", "");
-        assert_eq!(reader.wakes(), 0);
+        assert!(gone.upgrade().is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
