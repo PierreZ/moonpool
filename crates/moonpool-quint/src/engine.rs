@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
-use num_bigint::BigInt;
 use quint_evaluator::Verbosity;
 use quint_evaluator::evaluator::{CompiledExpr, Env, Interpreter};
 use quint_evaluator::ir::{
@@ -274,7 +273,7 @@ pub(crate) fn entry(value: &Raw, key: &Value) -> Option<Raw> {
 pub(crate) fn raw(value: &Value) -> Raw {
     match value {
         Value::Bool(v) => Raw::bool(*v),
-        Value::Int(v) => Raw::bigint(BigInt::from(*v)),
+        Value::Int(v) => Raw::bigint((*v).into()),
         Value::Str(v) => Raw::str(Str::from(v.clone())),
         Value::Tuple(items) => Raw::tuple(items.iter().map(raw).collect()),
         Value::List(items) => Raw::list(items.iter().map(raw).collect()),
