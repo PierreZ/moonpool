@@ -68,6 +68,7 @@
   - [Checking Runs Against a TLA+ Spec](./part3-building/35-trace-checking.md)
   - [A Quint Model Beside the Code](./part3-building/37-quint-follower.md)
 - [Application Metrics](./part3-building/25-metrics.md)
+- [Health: Is the System Settled?](./part3-building/38-health.md)
 - [Designing Workloads That Find Bugs](./part3-building/19-designing-workloads.md)
 - [Debugging a Failing Seed](./part3-building/20-debugging.md)
   - [Reproducing with FixedCount](./part3-building/21-reproducing.md)

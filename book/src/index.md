@@ -20,6 +20,7 @@ This page is a map of the book. Each entry links to one chapter and says what it
 | How do I simulate slow machines, gray failures and process pauses? | [CPU Time and Gray Failures](./part3-building/26-cpu-and-gray-failure.md) |
 | How do I take down a whole rack? | [Correlated Outages and Self-Crashes](./part3-building/30-outages.md) |
 | How do I use assertions? | [Assertions: Finding Bugs](./part3-building/12-assertions.md) |
+| How does my system say that it has nothing left to do? | [Health: Is the System Settled?](./part3-building/38-health.md) |
 | A seed failed. What now? | [Debugging a Failing Seed](./part3-building/20-debugging.md) |
 | How do I test an existing app (for example axum)? | [Using moonpool-sim Standalone](./part4-integration/01-standalone-sim.md) |
 | How do I ship this to production? | [Using Providers in Production](./part4-integration/05-production.md) |
@@ -85,6 +86,7 @@ This page is a map of the book. Each entry links to one chapter and says what it
 - [Checking Runs Against a TLA+ Spec](./part3-building/35-trace-checking.md): a run as a trace, TLC as the judge, a long run checked live.
 - [A Quint Model Beside the Code](./part3-building/37-quint-follower.md): the model takes each step of the code in the same process, on every seed.
 - [Application Metrics](./part3-building/25-metrics.md): per-node Prometheus metrics in the report.
+- [Health: Is the System Settled?](./part3-building/38-health.md): each part says if it has open work; one report for an operator and for a test.
 - [Designing Workloads That Find Bugs](./part3-building/19-designing-workloads.md): operation alphabets, swarm, invariant patterns.
 - [Debugging a Failing Seed](./part3-building/20-debugging.md): the workflow.
 - [Reproducing with FixedCount](./part3-building/21-reproducing.md): pin the seed, turn up the logs.

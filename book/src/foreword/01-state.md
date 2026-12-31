@@ -52,6 +52,7 @@ These landed in the last cycle. Each has a chapter.
 - **Aimed storage faults**: `storage_fault_mask`, owner-scoped and byte-range targeted injection, `FaultFocus` and `FaultContext::durable_bytes`, all judged by the fault engine. See [Shards and the Fault Engine](../part3-building/33-aimed-faults.md).
 - **`moonpool-journal` v2**: a position-keyed CLSTORE journal with `Batch::fits` and `fits_another`, `Journal::peek_meta`, an `Ambiguous` tail and hints inside a commit. See [A Crash-Aware Journal](../part5-building-on-top/08-journal.md).
 - **`moonpool-rpc`**: admission queues per endpoint, the `derive` and `tls` features, and the `moonpool-rpc-sim` campaigns. See [Typed RPC with moonpool-rpc](../part4-networking/02-rpc.md).
+- **`Health`**: each part of a system says if it is settled, working or stuck, in production too. The runner does not read it yet. See [Health: Is the System Settled?](../part3-building/38-health.md).
 
 ## What is missing
 

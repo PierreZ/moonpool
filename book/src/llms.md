@@ -22,7 +22,7 @@ Every crate needs Rust 1.98 or later (`rust-version`).
 | Crate | Depend on it for | Features |
 |-------|------------------|----------|
 | `moonpool` | The facade. `moonpool_core::*`, `moonpool_sim::*` under `sim`, modules `prometheus`, `rpc`. | `default = ["sim", "tokio"]`, `prometheus`, `rpc`, `rpc-derive`, `rpc-tls`, `rpc-tls-pki` |
-| `moonpool-core` | Provider traits and core types. | `default = ["tokio-providers", "select"]`, `compio-providers`, `deterministic-select` |
+| `moonpool-core` | Provider traits and core types, with the shared `Health` object. | `default = ["tokio-providers", "select"]`, `compio-providers`, `deterministic-select` |
 | `moonpool-sim` | The runtime, builder, chaos, assertions, observability. | `default = ["tokio-providers", "exploration"]` |
 | `moonpool-assertions`, `moonpool-buggify` | Probes and fault sites for libraries. Zero dependencies. | none |
 | `moonpool-tla` | Check a run's trace against a TLA+ spec with TLC (`Trace`, `TraceCheck`, `Verdict`); `TraceCheck::live` checks a long run in chunks while it runs (`Live`); `Trace::to_ndjson` / `NdjsonFormat` write the trace as an NDJSON file, one line per event. Zero dependencies. `moonpool_sim::observability::tla::trace_from_timeline` builds the trace from the timeline. | none |
@@ -52,6 +52,19 @@ Production: `moonpool = { default-features = false, features = ["tokio"] }`. Sim
 | `Local*` (non-`Send`) | `LocalStorageProvider`, `LocalStorageFile`, `LocalNetworkProvider`, `LocalTcpListener`, `LocalDatagramProvider`, `LocalDatagramSocket`, `LocalUnixSocketProvider`, `LocalUnixListener` (`CompioNetworkProvider` has TCP, UDP and Unix sockets), `LocalTimeProvider`, `LocalProviders` (no task slot): blanket impls from every `Send` trait. `LocalTaskProvider::spawn_local_task(name, fut)`: no blanket impl; `CompioTaskProvider`, `SimTaskProvider`. Compio backend (feature `compio-providers`): `CompioTaskProvider`, `CompioTimeProvider`, `CompioNetworkProvider`, `CompioStorageProvider` (direct I/O on Linux, same open policy as Tokio; a write of a direct file is a `pwrite` on the blocking pool, so a killed process keeps its locks until the write ends), `CompioSystemProvider`, bundle `CompioProviders: LocalProviders`, `CompioResolver`. `ThreadProviders: LocalProviders` adds a local task slot (`local_task()`): `CompioProviders`, `SimProviders` | the same sim types |
 
 `OpenOptions::direct_io(DirectIo::{Disabled, Optional, Required})`, `BlockFile<F>` for block arithmetic over one open file (owned `*_blocks_aligned` forms for zero copy), `FileCursor<F>` for sequential `read` / `read_exact` / `read_to_end` / `write` / `write_all` / `seek` over one open file (a file has no stream traits and `OpenOptions` has no `append`), `AlignedBuf` (`zeroed`, `for_constraints`, `truncate`, `is_aligned_to`). `moonpool_sim::select!` replaces `tokio::select!` with the same grammar. `moonpool_sim::executor::spawn(name, fut)` is the sim-only raw spawn.
+
+## Health
+
+`moonpool_core::Health` is where each part of a system says if it is settled. Plain memory: no I/O, clock, random or runtime, and no feature. See [the chapter](./part3-building/38-health.md).
+
+| Call | Behaviour |
+|------|-----------|
+| `Health::new(name)`, `child(name)` | The top of a tree, a part below. A new part is `Working` with the item "did not report yet". `child` with a name already open here takes the place of the old part. |
+| `settled()`, `working(what, detail)`, `stuck(what, detail)` | The part's own state. `State::Settled < Working < Stuck`. `what: &'static str` does not change while the work advances. |
+| `report() -> Report { state, open: Vec<Open { path, state, what, detail }>, version }` | This part and all below it: the worst state, one item for each part that is not `Settled`, sorted by path. `Display` is for a person. |
+| `changed(seen).await` | Returns when the report's version is not `seen`. The version goes up at each change of the part or below it, and is never 0. |
+
+A part closes when the last clone of its handle drops, and all its children leave the tree with it. A child does not keep its parent open: the owner holds the handle. A handle whose part left the tree is the top of its own small tree. Rules: a part reports its own facts only; planned work is `Working`; periodic work is not open work; `Stuck` needs help; the owner of a list answers for what is missing in it; no new timer. The runner does not read `Health`: it does not end a run, and a `Stuck` does not fail a seed by itself.
 
 ## Process, Workload, Context
 

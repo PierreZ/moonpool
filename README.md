@@ -136,6 +136,9 @@ and under the simulator in its own `#[test]`.
   machine. The simulator keeps deterministic disk counters per process.
 - `select!`: tokio's macro in production, and a seeded branch offset in
   simulation (`moonpool_sim::select!`).
+- `Health`: a shared tree where each part of a system says if it is `Settled`,
+  `Working` or `Stuck`. One report gives the worst state and each open item, for
+  an operator or for a test that waits. The runner does not read it yet.
 
 ### Simulation runner (`moonpool-sim`)
 
@@ -397,7 +400,7 @@ Most code depends only on `moonpool`, the facade.
 | Crate | Purpose | Published |
 |-------|---------|-----------|
 | `moonpool` | Facade: features `sim`, `tokio`, `prometheus`, `rpc`, `rpc-derive`, `rpc-tls`, `rpc-tls-pki` | yes |
-| `moonpool-core` | Provider traits, `TokioProviders`, storage and metrics types | yes |
+| `moonpool-core` | Provider traits, `TokioProviders`, storage and metrics types, `Health` | yes |
 | `moonpool-sim` | Simulator, runner, chaos, assertion macros | yes |
 | `moonpool-buggify` | `buggify!`, `hint!`, `shard!`, `cpu_charge`; zero dependencies | yes |
 | `moonpool-assertions` | Assertion accounting; zero dependencies, wasm-clean | yes |

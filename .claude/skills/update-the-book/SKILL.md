@@ -24,6 +24,7 @@ change to the chapter that must move.
 | assertion macros, budgets | `part3-building/12..16-*.md`, `appendix/01-assertion-reference.md` |
 | tracing capture, `Invariant`, `TraceQuery` | `part3-building/17-events-and-invariants.md` |
 | metrics | `part3-building/25-metrics.md` |
+| `Health` | `part3-building/38-health.md` |
 | debugging, seeds, canary | `part3-building/20..23-*.md`, `part2-foundations/03-seeds.md` |
 | the axum example (hyper, not deterministic) | `part4-integration/01-standalone-sim.md`, `03-wiring-a-web-service.md` |
 | exploration, frontier, recipes | `part5-building-on-top/*.md` |
