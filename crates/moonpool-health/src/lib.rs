@@ -1,3 +1,5 @@
+//! # moonpool-health
+//!
 //! A shared health object: each part of a system says if it is settled.
 //!
 //! A system that heals itself knows if it still has something to do. [`Health`]
@@ -7,10 +9,11 @@
 //! production and a test that waits for a healthy system.
 //!
 //! The object is plain memory. It does no I/O, reads no clock, draws no random
-//! number and needs no runtime.
+//! number and needs no runtime. The crate has no dependency, so the pure core of a
+//! production system can hold a [`Health`].
 //!
 //! ```
-//! use moonpool_core::{Health, State};
+//! use moonpool_health::{Health, State};
 //!
 //! let machine = Health::new("machine-3");
 //! machine.settled();
@@ -54,6 +57,9 @@
 //! its name. A handle that is still held then works on alone: it is the top of its
 //! own small tree, with the parts below it and with the path that it had. Nothing
 //! that it does reaches the tree that it left.
+
+#![deny(missing_docs)]
+#![deny(clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -133,8 +139,8 @@ impl fmt::Display for Report {
 /// The handle of one part of a system, in a tree of parts.
 ///
 /// All clones are the same part. When the last clone drops, the part closes: it
-/// leaves the tree with all its children. See the [module](crate::health) for the
-/// rules of use.
+/// leaves the tree with all its children. See the [crate](crate) documentation
+/// for the rules of use.
 #[derive(Clone)]
 pub struct Health {
     part: Arc<Handle>,
@@ -217,7 +223,7 @@ impl Health {
     /// lost between a [`report`](Self::report) and this call:
     ///
     /// ```
-    /// # use moonpool_core::{Health, State};
+    /// # use moonpool_health::{Health, State};
     /// async fn wait_until_settled(health: &Health) {
     ///     let mut report = health.report();
     ///     while report.state != State::Settled {

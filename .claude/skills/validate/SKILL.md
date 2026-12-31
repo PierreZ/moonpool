@@ -30,13 +30,14 @@ nix develop --command env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-
 
 Portability, whenever a change touches crate structure, features, a
 `Cargo.toml`, or anything under `moonpool-core`, `moonpool-sim`,
-`moonpool-assertions` or `moonpool-buggify`:
+`moonpool-assertions`, `moonpool-health` or `moonpool-buggify`:
 
 ```bash
 nix develop --command cargo clippy -p moonpool-sim --no-default-features --all-targets -- --deny warnings
 nix develop --command cargo nextest run -p moonpool-sim --no-default-features
 nix develop --command cargo nextest run -p moonpool-core --features select
 nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-assertions
+nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-health
 nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-sim --no-default-features
 nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-wasm-demo
 ```

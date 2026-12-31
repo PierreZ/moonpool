@@ -76,6 +76,12 @@ name = "moonpool-tla"
 changelog_path = "crates/moonpool-tla/CHANGELOG.md"
 version_group = "moonpool"
 
+# The shared health object (zero dependencies); the facade depends on it.
+[[package]]
+name = "moonpool-health"
+changelog_path = "crates/moonpool-health/CHANGELOG.md"
+version_group = "moonpool"
+
 # The shape of a role with no I/O (zero dependencies); moonpool-walk depends
 # on it.
 [[package]]

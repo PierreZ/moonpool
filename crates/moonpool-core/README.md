@@ -57,8 +57,6 @@ from `moonpool-sim` or `moonpool`, not `tokio::select!`.
 - **System**: `SystemSample`, `MachineMemory` and `DiskCounters`, with the `/proc` parsers.
 - **Metrics**: `MetricsSource`, the registry-agnostic seam the simulation
   report scrapes, and `SeriesKey`, the identity of a recorded series.
-- **Health**: `Health`, where each part of a system says if it is `Settled`,
-  `Working` or `Stuck`, and the `Report` that an operator or a test reads.
 - **Errors**: `SimulationError`, `TimeError` and `JoinError`.
 
 ## Features

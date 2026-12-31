@@ -21,12 +21,13 @@ Every crate needs Rust 1.98 or later (`rust-version`).
 
 | Crate | Depend on it for | Features |
 |-------|------------------|----------|
-| `moonpool` | The facade. `moonpool_core::*`, `moonpool_sim::*` under `sim`, modules `prometheus`, `rpc`. | `default = ["sim", "tokio"]`, `prometheus`, `rpc`, `rpc-derive`, `rpc-tls`, `rpc-tls-pki` |
-| `moonpool-core` | Provider traits and core types, with the shared `Health` object. | `default = ["tokio-providers", "select"]`, `compio-providers`, `deterministic-select` |
+| `moonpool` | The facade. `moonpool_core::*`, `moonpool_sim::*` under `sim`, module `health`, modules `prometheus`, `rpc`. | `default = ["sim", "tokio"]`, `prometheus`, `rpc`, `rpc-derive`, `rpc-tls`, `rpc-tls-pki` |
+| `moonpool-core` | Provider traits and core types. | `default = ["tokio-providers", "select"]`, `compio-providers`, `deterministic-select` |
 | `moonpool-sim` | The runtime, builder, chaos, assertions, observability. | `default = ["tokio-providers", "exploration"]` |
 | `moonpool-assertions`, `moonpool-buggify` | Probes and fault sites for libraries. Zero dependencies. | none |
 | `moonpool-tla` | Check a run's trace against a TLA+ spec with TLC (`Trace`, `TraceCheck`, `Verdict`); `TraceCheck::live` checks a long run in chunks while it runs (`Live`); `Trace::to_ndjson` / `NdjsonFormat` write the trace as an NDJSON file, one line per event. Zero dependencies. `moonpool_sim::observability::tla::trace_from_timeline` builds the trace from the timeline. | none |
 | `moonpool-quint` | A Quint model that follows a test in the same process (`Follower`, `label!`, `view!`, `Refusal`, `ItfTrace`): `load(path)?`, `start(&label)?` for each seed, `follow(&label!("Promise", a = 1, b = 7))?` for each step of the code, `compare(&view! { prom[1] = 7 })?`, `holds("val")?`. Each choice of an action is a parameter: `nondet` and `any` are refused. Needs the program `quint`. Not on crates.io: a git dev-dependency. See [the chapter](./part3-building/37-quint-follower.md). | none |
+| `moonpool-health` | Where each part of a system says if it is settled, for production too: `Health`, `State`, `Report`, `Open`. See [Health](#health). Zero dependencies. | none |
 | `moonpool-machine` | The shape of a role with no I/O, for production too. `Machine`: `boot(&config, &disk)`, `step(input) -> Step` (`Step::new().persist(write).send(output)`), `more()` for a core with batches. `Durable`: `apply(&write)`, `relaxed(&write)`. `Driver::boot(..)` and `driver.step(input, &mut host).await` persist, then send, over your `Host { persist, send }`; the outputs of a `Step` are private until `persisted()`. `Networked`: `receive`, `send`. `Modeled`: `labels(&done)`, `view()`, `crash(..)`. Zero dependencies. See [the chapter](./part5-building-on-top/10-machines.md). | none |
 | `moonpool-walk` | A seeded random walk over sans-I/O state machines (`Model`, `Walk`, `Harness`), with coverage-driven exploration (`Walk::explore`, `Timeline`). No simulator. For roles of `moonpool-machine`, `System::<Msg, Ledger>::new().machines::<M>(ids, config).on(name, Weight, move).observe::<M>(..).always(name, judge).eventually(name, judge).model(follower, start).must_reach(names).walk()` owns the mailbox, a disk for each node and the crashes inside a step; `.replay(&states)` runs a trace of a model checker on the code, `.steer(&states)` starts each seed at its end, `.harness(seed)` is a script (`World::input`, `crash_at`, `crash_losing`). Several walks share one compiled model through `Rc<RefCell<Follower>>`. See [the chapter](./part5-building-on-top/09-walk.md). | none |
 | `moonpool-explorer` | Multiverse exploration (`fork`, `mmap`). | none |
@@ -55,7 +56,7 @@ Production: `moonpool = { default-features = false, features = ["tokio"] }`. Sim
 
 ## Health
 
-`moonpool_core::Health` is where each part of a system says if it is settled. Plain memory: no I/O, clock, random or runtime, and no feature. See [the chapter](./part3-building/38-health.md).
+`moonpool_health::Health` (`moonpool::health::Health` in the facade) is where each part of a system says if it is settled. Plain memory: no I/O, clock, random or runtime. The crate has no dependency, so a pure core can hold a `Health`. See [the chapter](./part3-building/38-health.md).
 
 | Call | Behaviour |
 |------|-----------|

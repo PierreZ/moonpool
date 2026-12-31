@@ -52,7 +52,7 @@ Terms are listed alphabetically. Cross-references are in **bold**. Type and macr
 
 **GroupFaults** -- Set per process group with `.faults(..)`: who gives the group's rule to the **fault engine**. `Random` (default): nothing to protect. `Static(keep)`: the harness, once, as one shard named `group <name>`. `Dynamic`: the code, with `shard!`.
 
-**Health** -- The shared object of `moonpool-core` where each part of a system says `Settled`, `Working` or `Stuck` (`Health`, `Report`). The runner does not read it. See [Health: Is the System Settled?](../part3-building/38-health.md).
+**Health** -- The shared object of `moonpool-health` where each part of a system says `Settled`, `Working` or `Stuck` (`Health`, `Report`). The runner does not read it. See [Health: Is the System Settled?](../part3-building/38-health.md).
 
 **Hint** -- `hint!("label")`: library code names a moment where a crash is interesting (entries written, not synced). A no-op in production. In simulation the runner may reboot the process there under the seed's **attrition** regime, as the **fault engine** allows.
 

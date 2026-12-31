@@ -1,0 +1,24 @@
+[package]
+name = "moonpool-health"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "A shared object where each part of a system says if it is settled, working or stuck"
+documentation = "https://docs.rs/moonpool-health"
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+
+# The pure core of a production system depends on this crate, so it has no
+# dependency, and it compiles on wasm32-unknown-unknown.
+[dependencies]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

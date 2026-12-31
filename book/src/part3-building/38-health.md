@@ -6,7 +6,7 @@ A machine dies at 3 in the morning. Your system starts to heal: it picks a new r
 
 Most systems cannot answer. So each test reads the inside of the system, guesses, and then sleeps for some seconds. FoundationDB took another way: its tests ask the roles of the database for the work that is left. The system answers for itself.
 
-`Health` in `moonpool-core` gives your system the place for that answer. The answer that we want is precise: **nothing to repair, nothing in flight, nothing planned**.
+`Health` in `moonpool-health` gives your system the place for that answer. The crate has no dependency, so the pure core of your protocol can use it. The facade has it as `moonpool::health`. The answer that we want is precise: **nothing to repair, nothing in flight, nothing planned**.
 
 ## Three States
 
@@ -21,7 +21,7 @@ Each part of the system holds one handle and says one of three states:
 The parts form a tree. A machine is the top, its roles are children, and each role can have children too.
 
 ```rust,ignore
-use moonpool_core::{Health, State};
+use moonpool_health::{Health, State};
 
 let machine = Health::new("machine-3");
 machine.settled();

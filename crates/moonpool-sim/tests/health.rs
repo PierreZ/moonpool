@@ -1,6 +1,6 @@
-//! `moonpool_core::Health` under the deterministic executor.
+//! `moonpool_health::Health` under the deterministic executor.
 
-use moonpool_core::{Health, State};
+use moonpool_health::{Health, State};
 use moonpool_sim::executor::{Executor, spawn, until_stalled};
 
 /// A reader task sleeps until the tree changes. A task that is aborted drops its

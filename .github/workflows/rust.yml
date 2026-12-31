@@ -198,6 +198,7 @@ jobs:
         run: |
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-assertions
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-tla
+          nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-health
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-journal
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-machine
           nix develop --command cargo check --target wasm32-unknown-unknown -p moonpool-walk
@@ -252,6 +253,7 @@ jobs:
             -p moonpool-buggify \
             -p moonpool-core \
             -p moonpool-explorer \
+            -p moonpool-health \
             -p moonpool-journal \
             -p moonpool-prometheus \
             -p moonpool-rpc \

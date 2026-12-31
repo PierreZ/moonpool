@@ -87,8 +87,6 @@
 //!   [`parse_proc_stat`] and [`parse_diskstats`] parsers.
 //! - Metrics: [`MetricsSource`], the registry-agnostic seam the simulation
 //!   report scrapes, and [`metrics::SeriesKey`], the series identity.
-//! - Health: [`Health`], where each part of a system says if it is settled, and the
-//!   [`Report`] that an operator or a test reads.
 //! - Errors: [`SimulationError`], [`TimeError`] and [`JoinError`].
 //!
 //! ## Cargo features
@@ -109,7 +107,6 @@
 mod block;
 mod datagram;
 mod error;
-pub mod health;
 pub mod metrics;
 mod network;
 mod providers;
@@ -152,9 +149,6 @@ pub use datagram::{DatagramProvider, DatagramSocket, LocalDatagramProvider, Loca
 
 // Error exports
 pub use error::{SimulationError, SimulationResult};
-
-// What each part of a system says about its open work.
-pub use health::{Health, Open, Report, State};
 
 // Application metrics seam (registry-agnostic; adapters live in their own crates).
 pub use metrics::{HistogramValue, MetricSample, MetricValue, MetricsSource};
