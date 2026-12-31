@@ -347,6 +347,15 @@ jobs:
       # socket stack: the platform half of the RPC qualification (#219).
       - name: Run moonpool-rpc real-network tests
         run: scripts/ci/with-hang-traces.sh nix develop --command cargo nextest run -p moonpool-rpc
+      # compio has no io_uring here, so this is its polling driver on kqueue:
+      # what parosd runs on a Mac. The `portability` job runs the same tests on
+      # Linux. One command, so that the crates build once.
+      - name: Run the compio tests
+        run: |
+          scripts/ci/with-hang-traces.sh nix develop --command cargo nextest run \
+            -p moonpool-core -p moonpool-sim -p moonpool-journal -p moonpool-rpc \
+            --features compio-providers \
+            -E 'package(moonpool-core) | (package(moonpool-sim) & test(compio)) | binary(compio_filesystem) | (package(moonpool-rpc) & binary(compio))'
       - name: moonpool-rpc real-network soak (smoke)
         timeout-minutes: 20
         run: nix develop --command cargo run -p moonpool-rpc-sim --example rpc_soak -- --smoke

@@ -289,7 +289,7 @@ Every `Send` backend implements the local traits through the blanket impls, so t
 
 `LocalProviders` leaves the task slot out so that it can be a blanket impl over `Providers`: every existing bundle is a `LocalProviders`. Code that spawns local tasks takes a `LocalTaskProvider` beside the bundle, or a `ThreadProviders` bundle: a `LocalProviders` with a local task slot (`local_task()`). `SimProviders` is one (through a blanket impl over every `Providers` whose task provider is also local) and `CompioProviders` is one. `TokioProviders` is not. Random and system keep their `Send` traits: their methods are synchronous, so a thread-per-core runtime backs them with the same types Tokio uses.
 
-**The compio backend.** The `compio-providers` feature (off by default) adds a production backend on [compio](https://github.com/compio-rs/compio), a completion-based, thread-per-core runtime: io_uring on Linux (polling where the kernel refuses io_uring), IOCP on Windows. It implements only the local traits:
+**The compio backend.** The `compio-providers` feature (off by default) adds a production backend on [compio](https://github.com/compio-rs/compio), a completion-based, thread-per-core runtime: io_uring on Linux (polling where the kernel refuses io_uring), polling on macOS, IOCP on Windows. CI runs its tests on Linux and on macOS. It implements only the local traits:
 
 | Type | Notes |
 |------|-------|
