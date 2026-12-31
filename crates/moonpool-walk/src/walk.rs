@@ -1312,6 +1312,7 @@ impl Installed {
         if hooks {
             moonpool_assertions::set_discovery_hooks(moonpool_assertions::DiscoveryHooks {
                 on_discovery: count_discovery,
+                timeline_length: || 0,
             });
         }
         Self {

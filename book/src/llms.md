@@ -156,7 +156,7 @@ No builder method accepts a `NetworkConfiguration` or `StorageConfiguration`. Wi
 | `assert_always_{greater_than, greater_than_or_equal_to, less_than, less_than_or_equal_to}!(val, thresh, "msg")` | Bound. Watermark for reporting only. |
 | `assert_sometimes_{..}!(val, thresh, "msg")` | Depth. Watermark improvements guide the explorer. |
 | `assert_sometimes_all!("msg", [("a", a), ("b", b)])` | Facts that must coincide. Frontier advances guide. |
-| `assert_sometimes_each!("msg", [("phase", p)], [("quality", q)])` | Per-identity coverage. At most 6 keys, 256 buckets. No contract. |
+| `assert_sometimes_each!("msg", [("phase", p)], [("quality", q)])` | Per-identity coverage. The explorer continues from the way with the best quality, then the shortest timeline. At most 6 keys, 256 buckets. No contract. |
 | `reachable!("msg")`, `sometimes!(cond, "msg")` | Probes from `moonpool-assertions` for libraries. |
 
 Limits: 8192 sites, 256 buckets. Only sometimes-style assertions create discoveries. Full table: [Assertion Reference](./appendix/01-assertion-reference.md).

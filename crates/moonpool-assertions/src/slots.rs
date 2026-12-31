@@ -876,6 +876,7 @@ mod tests {
         crate::region::init();
         crate::hooks::set_discovery_hooks(crate::hooks::DiscoveryHooks {
             on_discovery: record_discovery,
+            timeline_length: || 0,
         });
         let _ = take_discoveries();
 
@@ -925,6 +926,7 @@ mod tests {
         crate::region::init();
         crate::hooks::set_discovery_hooks(crate::hooks::DiscoveryHooks {
             on_discovery: record_discovery,
+            timeline_length: || 0,
         });
         let _ = take_discoveries();
 

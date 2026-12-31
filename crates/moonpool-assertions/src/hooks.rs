@@ -36,7 +36,8 @@ pub enum DiscoveryKind {
     FrontierAdvance = 2,
     /// An `assert_sometimes_each!` bucket was hit for the first time.
     BucketFirst = 3,
-    /// An `assert_sometimes_each!` bucket's quality score improved.
+    /// An `assert_sometimes_each!` bucket was reached in a better way: with a
+    /// better quality score, or with the same score on a shorter timeline.
     BucketQuality = 4,
     /// A new partial truth combination was observed at a `sometimes_all` site.
     BooleanCombination = 5,
@@ -76,6 +77,10 @@ pub struct DiscoveryHooks {
     /// Watermark and quality improvements reuse their site's id: the id names
     /// the *place* in the semantic state space, the kind says how it advanced.
     pub on_discovery: fn(kind: DiscoveryKind, state_id: u64),
+    /// How long the current timeline is by now, in draws from its root. The
+    /// accounting compares two ways to one bucket of the same quality with it.
+    /// Without a backend there is one length, 0, and no way is shorter.
+    pub timeline_length: fn() -> u64,
 }
 
 fn noop_discovery(_: DiscoveryKind, _: u64) {}
@@ -84,6 +89,7 @@ impl DiscoveryHooks {
     /// Hooks that do nothing — pure accounting, no exploration.
     pub const NOOP: Self = Self {
         on_discovery: noop_discovery,
+        timeline_length: || 0,
     };
 }
 
@@ -110,4 +116,8 @@ pub fn clear_discovery_hooks() {
 
 pub(crate) fn on_discovery(kind: DiscoveryKind, state_id: u64) {
     HOOKS.with(|h| (h.get().on_discovery)(kind, state_id));
+}
+
+pub(crate) fn timeline_length() -> u64 {
+    HOOKS.with(|h| (h.get().timeline_length)())
 }

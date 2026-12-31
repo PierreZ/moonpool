@@ -21,11 +21,12 @@ assertion accounting must keep working without it (the heap table).
   draw on the same stream (`sim/rng.rs`, `set_rng_breakpoints`).
 - **Discovery**: the first pass of an `assert_sometimes!`/`assert_reachable!`,
   a new `assert_sometimes_each!` bucket, a partial `sometimes_all` truth
-  combination, or a numeric/frontier/quality watermark improvement; guarded by
+  combination, a numeric/frontier/quality watermark improvement, or a clearly
+  shorter timeline to the same bucket quality; guarded by
   atomic state in the shared assertion region so each transition is observed
   once across all timelines and seeds. **Journal**: one run's discoveries
   with their draw counts. **Frontier**: the FIFO of recipes to explore.
-  **Exemplar**: a retained recipe and anchor per semantic state.
+  **Exemplar**: the best recipe and anchor known for a semantic state.
 
 ## Map
 

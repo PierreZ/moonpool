@@ -52,7 +52,7 @@ The six `DiscoveryKind` values fall into three classes:
 
 | Class | Kinds | Example |
 |-------|-------|---------|
-| Progress | `WatermarkImprovement`, `FrontierAdvance`, `BucketQuality` | a numeric watermark moves, more `assert_sometimes_all!` facts true at once, a bucket's quality improves |
+| Progress | `WatermarkImprovement`, `FrontierAdvance`, `BucketQuality` | a numeric watermark moves, more `assert_sometimes_all!` facts true at once, a bucket's quality improves or a clearly shorter timeline reaches it |
 | Structured novelty | `BucketFirst`, `BooleanCombination` | a new `assert_sometimes_each!` bucket, a new partial truth combination |
 | Coverage | `SometimesPass` | the first pass of `assert_sometimes!` or `assert_reachable!` |
 

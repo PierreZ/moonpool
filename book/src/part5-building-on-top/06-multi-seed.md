@@ -92,7 +92,7 @@ Put the pieces of this part together:
 1. A root seed runs. Its discoveries, stamped with RNG call counts, fill a journal.
 2. The controller expands the run once, with `branching_factor` children anchored at the best discovery.
 3. Workers replay each child recipe and continue with fresh randomness. Live processes stay at `1 + workers`.
-4. Every semantic state keeps three exemplars. When the frontier drains, continuations restart from the least-visited, deepest state.
+4. Every semantic state keeps one exemplar, the best way known to reach it. When the frontier drains, continuations restart from the least-visited, deepest state.
 5. The seed stops at the budget ceiling or when nothing is left to continue.
 6. The next seed starts with an empty frontier and a full memory of what is already known.
 

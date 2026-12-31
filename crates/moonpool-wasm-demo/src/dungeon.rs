@@ -1,9 +1,8 @@
 //! Dungeon workload for fork-based exploration testing.
 //!
-//! The example `sim-dungeon-explore` of `moonpool-sim-examples` explores it
-//! with forked workers; the site's dungeon page explores the same code in a
-//! browser, in process ([`crate::explore`]). [`record`] keeps what each run
-//! did for that page.
+//! The example `sim-dungeon-explore` of `moonpool-sim-examples` and the site's
+//! dungeon page ([`crate::explore`]) explore the same code, both in process.
+//! [`record`] keeps what each run did for that page.
 //!
 //! 10-floor roguelike with keys, monsters, rooms, health.
 //! Each floor has a hidden key behind a P=0.02 probability gate, and enemy
