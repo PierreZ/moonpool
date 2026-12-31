@@ -110,11 +110,9 @@ export function journalHtml(run) {
       : "The journal does not hold the position as corrupt.";
   const hintFix = twins.hints_rewritten
     ? "The open rebuilt the hint record from its entry and wrote it back."
-    : twins.scrub_hints_repaired
-      ? "The open rebuilt the hint record from its entry, in memory. A scrub pass wrote it back."
-      : twins.rebuilt
-        ? "The open rebuilt the hint record from its entry, in memory. The scrub left it for the next open: a torn rewrite of its block could lose more."
-        : "The open did not rebuild the hint record.";
+    : twins.rebuilt
+      ? "The open rebuilt the hint record from its entry, in memory. It left the block on the disk as it is: a torn rewrite could lose more."
+      : "The open did not rebuild the hint record.";
   return {
     seed: String(run.seed),
     before: figure(before, filesSay(run, run.before)),

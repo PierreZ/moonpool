@@ -302,7 +302,7 @@ the last batch, before anything witnesses it. So the verdicts are:
 | Entry | Hint record | Verdict |
 |---|---|---|
 | intact | valid | live |
-| intact | damaged | live; the hint is rebuilt from the entry (and written back in the last batch) |
+| intact | damaged | live; the hint is rebuilt from the entry, and written back unless its block holds the good hint of a damaged entry |
 | payload damaged, header intact | valid, or the batch witnessed | `State::Corrupt`: reported with its identity, never dropped |
 | damaged | damaged, batch witnessed | `OpenError::DoubleFault`: the open refuses |
 | any part damaged | damaged, last batch not witnessed | torn by a crash: the batch is dropped whole |
@@ -458,7 +458,7 @@ Bitcask has no scrub; each structure here has a twin, and the scrub uses it:
   mark; a reopen forgets it (it lives in memory). `Journal::damaged` lists
   the marked keys without a walk of all of them. A
   damaged hint record is rebuilt from its entry's header, and its 4 KiB hint
-  block is rewritten when every entry the block names is intact, so a torn
+  block is rewritten when it holds no good hint of a damaged entry, so a torn
   rewrite loses nothing an open cannot rebuild (`Scrub::hints_repaired`;
   otherwise `Scrub::hints_unrepaired`). When the block is of a last batch that
   nothing else witnesses, the scrub first writes a metainfo whose high-water
@@ -503,7 +503,13 @@ poisons the journal, as a failed commit does.
 
 An open writes the hint region of each tail batch back whole, also when it
 rebuilt nothing: a crash can tear the rest of the last hint block while the
-hint records survive, and no read checks those bytes.
+hint records survive, and no read checks those bytes. In every other batch
+it writes back the blocks with a hint record or a long key that it had to
+rebuild, by the rule of the scrub: a block that holds the good hint of a
+damaged entry stays as it is, because a torn write could take the last copy of
+what that entry was. So a write that lost its hint, to damage or to a crash
+that cut an earlier open, has two copies of its identity again after the open
+(`Recovery::hints_rewritten`).
 
 ## Records: Each Key on Its Own
 
@@ -537,8 +543,7 @@ let config = JournalConfig {
 
 Three places write a record, and each declares what it writes: a commit
 (after it grows the files, so the grow's zeros do not take the keys; a
-merge's copies pass here), the open that writes back the rebuilt hints of
-its tail batches, and a scrub that repairs a hint block. The padding of a
+merge's copies pass here), the open that writes back the rebuilt hints, and a scrub that repairs a hint block. The padding of a
 batch, the rest of its last block in each file, goes to its last write
 when that write is a put, and the padding of a key area to its last long
 key. A rewrite of hint records declares each live

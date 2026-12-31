@@ -96,7 +96,7 @@ fn every_act_ends_as_the_page_says() {
 /// The story of the page: the merge deletes two pairs or more, the crash
 /// cuts a commit after two disk events or more, before it returns, and the
 /// open drops the batch, the rot
-/// has three batches after it, and the scrub writes the rebuilt hint record
+/// has three batches after it, and the open writes the rebuilt hint record
 /// back.
 fn tells_the_story(r: &JournalRun) -> bool {
     r.merge.pairs_removed >= 2
@@ -104,7 +104,7 @@ fn tells_the_story(r: &JournalRun) -> bool {
         && r.crash.verdict == "absent"
         && r.crash.events >= 2
         && r.rot.later_batches >= 3
-        && r.twins.scrub_hints_repaired == 1
+        && r.twins.hints_rewritten
 }
 
 #[test]

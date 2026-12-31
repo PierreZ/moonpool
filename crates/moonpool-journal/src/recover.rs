@@ -25,6 +25,8 @@
 //! the entry header. A damaged one is rebuilt from the other; both damaged
 //! is a double fault, as for the rest of the identity.
 
+use std::ops::Range;
+
 use moonpool_core::{BlockFile, LocalStorageFile};
 
 use crate::OpenError;
@@ -91,7 +93,7 @@ impl Resolved {
     }
 
     /// Where its key ends in the key area, for a long key.
-    pub(crate) fn key_area(&self) -> Option<std::ops::Range<u64>> {
+    pub(crate) fn key_area(&self) -> Option<Range<u64>> {
         self.key_at.map(|at| at..at + u64::from(self.ident.key_len))
     }
 }
@@ -108,11 +110,36 @@ pub(crate) struct FileScan {
     /// Hint records (and key area copies of keys) rebuilt from their
     /// entries.
     pub rebuilt: u32,
-    /// The hint blocks and key area of each tail batch whose hints were
-    /// rebuilt or whose rest was torn, whole: the open writes them back
-    /// before it fences the pair.
-    /// The last item says whether the open rebuilt a hint record of it.
-    pub rewrite: Vec<(u64, Vec<u8>, Vec<Resolved>, bool)>,
+    /// The hint region of each tail batch, whole, whose hints were rebuilt
+    /// or whose rest was torn: the open writes them back as it fences the
+    /// pair.
+    pub tail: Vec<HintRegion>,
+    /// The hint region of each other batch with rebuilt hints, and the
+    /// blocks of it that the open writes back.
+    pub repairs: Vec<HintRegion>,
+}
+
+/// The hint region of a batch (its hint blocks, then its key area), which
+/// the open writes back whole or in part.
+#[derive(Debug)]
+pub(crate) struct HintRegion {
+    /// Where it starts in the hint file.
+    pub at: u64,
+    /// All of its bytes, encoded again.
+    pub bytes: Vec<u8>,
+    /// All the writes of the batch.
+    pub writes: Vec<Resolved>,
+    /// The bytes of the hint file to write.
+    pub parts: Vec<Range<u64>>,
+    /// Whether the open rebuilt a hint record or a key in these parts.
+    pub rebuilt: bool,
+}
+
+impl HintRegion {
+    /// The bytes that go to `part` of the hint file.
+    pub(crate) fn bytes_of(&self, part: &Range<u64>) -> &[u8] {
+        &self.bytes[usize_of(part.start - self.at)..usize_of(part.end - self.at)]
+    }
 }
 
 /// The facts of the open the scan judges against.
@@ -165,7 +192,7 @@ pub(crate) struct Hints {
     later: Vec<u64>,
     tag: u32,
     /// Offsets in the hint file the medium failed to read.
-    unreadable: Vec<std::ops::Range<u64>>,
+    unreadable: Vec<Range<u64>>,
 }
 
 impl Hints {
@@ -211,7 +238,7 @@ impl Hints {
     async fn cover<F: LocalStorageFile>(
         &mut self,
         file: &BlockFile<F>,
-        range: std::ops::Range<u64>,
+        range: Range<u64>,
         (end, least): (u64, u64),
     ) -> std::io::Result<()> {
         let to = range.end.min(end);
@@ -251,7 +278,7 @@ impl Hints {
 
     /// Mark `ranges` (offsets in `bytes`) as bytes the medium failed to
     /// read: their slots are [`Slot::Unreadable`], never "never written".
-    pub(crate) fn with_unreadable(mut self, ranges: &[std::ops::Range<usize>]) -> Self {
+    pub(crate) fn with_unreadable(mut self, ranges: &[Range<usize>]) -> Self {
         self.unreadable = ranges
             .iter()
             .map(|range| self.base + u64_of(range.start)..self.base + u64_of(range.end))
@@ -274,7 +301,7 @@ impl Hints {
     }
 
     /// Whether any byte of `range` is one the medium failed to read.
-    fn unreadable_in(&self, range: std::ops::Range<u64>) -> bool {
+    fn unreadable_in(&self, range: Range<u64>) -> bool {
         self.unreadable
             .iter()
             .any(|bad| bad.start < range.end && range.start < bad.end)
@@ -282,7 +309,7 @@ impl Hints {
 
     /// The bytes read at `range` of the hint file, when the window holds
     /// them all and the medium read them.
-    pub(crate) fn bytes_at(&self, range: std::ops::Range<u64>) -> Option<&[u8]> {
+    pub(crate) fn bytes_at(&self, range: Range<u64>) -> Option<&[u8]> {
         if self.unreadable_in(range.clone()) {
             return None;
         }
@@ -298,7 +325,7 @@ impl Hints {
 
     /// The bytes of `range` of the hint file, which the window holds; what
     /// the medium failed to read is zeros.
-    pub(crate) fn span(&self, range: std::ops::Range<u64>) -> &[u8] {
+    pub(crate) fn span(&self, range: Range<u64>) -> &[u8] {
         &self.bytes[usize_of(range.start - self.base)..usize_of(range.end - self.base)]
     }
 
@@ -323,7 +350,7 @@ impl Hints {
     }
 
     /// The bytes of `range` of the hint file.
-    pub(crate) fn held(&self, range: std::ops::Range<u64>) -> Held<'_> {
+    pub(crate) fn held(&self, range: Range<u64>) -> Held<'_> {
         if range.start < self.base || range.end > self.end() {
             return Held::Outside;
         }
@@ -444,7 +471,7 @@ pub(crate) async fn batch_size<F: LocalStorageFile>(
     (batch, hint_off, data_off): (u64, u64, u64),
     context: &Context,
 ) -> Result<(Option<u16>, Option<EntryRead>), OpenError> {
-    let count_at = |indexes: std::ops::Range<u16>| {
+    let count_at = |indexes: Range<u16>| {
         indexes
             .map(|index| (index, hint_off + u64::from(index) * RECORD_U64))
             .take_while(|(_, at)| *at < hints.end())
@@ -488,7 +515,7 @@ pub(crate) struct Slots {
 async fn key_from_area<F: LocalStorageFile>(
     hint: &BlockFile<F>,
     windows: &[Hints],
-    range: std::ops::Range<u64>,
+    range: Range<u64>,
     key_crc: u32,
 ) -> std::io::Result<Option<Vec<u8>>> {
     let held = windows
@@ -847,14 +874,17 @@ pub(crate) async fn scan<F: LocalStorageFile>(
             out.torn = true;
             break;
         }
-        if tail {
-            check_tail(data, data_len, &mut writes, context).await?;
+        if tail || rebuilt > 0 {
+            check_entries(data, data_len, &mut writes, context).await?;
         }
         let region = slots_end - hint_off + key_area_len(writes.iter().map(|w| &w.ident));
-        if tail
-            && let Some(rewrite) = tail_rewrite(&writes, (hint_off, region), rebuilt, context.tag)
-        {
-            out.rewrite.push(rewrite);
+        if tail {
+            out.tail
+                .extend(tail_rewrite(&writes, hint_off, rebuilt, context.tag));
+        } else if rebuilt > 0 {
+            let slot_bad = bad_slots(&hints, &writes, batch, count);
+            out.repairs
+                .extend(hint_repair(&writes, hint_off, &slot_bad, context.tag));
         }
         out.rebuilt += rebuilt;
         take(&writes)?;
@@ -895,12 +925,14 @@ async fn hints_were_written<F: LocalStorageFile>(
     Ok(!head.unreadable().is_empty() || head.iter().any(|byte| *byte != 0))
 }
 
-/// The tail batch of the last pair: read each entry whose hint record is
-/// valid. Its hint proves it durable, so a damaged entry is corrupt.
+/// Read each entry of a batch that is durable, and mark the damaged ones
+/// corrupt: of a tail batch, which no open read yet, and of a batch with
+/// rebuilt hints, because the damaged entries say which hint blocks may be
+/// written again ([`may_rewrite`]).
 ///
 /// The entries are read in runs ([`runs`](crate::runs)): a full batch of
 /// small entries is one read, not two reads per entry.
-async fn check_tail<F: LocalStorageFile>(
+async fn check_entries<F: LocalStorageFile>(
     data: &BlockFile<F>,
     data_len: u64,
     writes: &mut [Resolved],
@@ -950,6 +982,95 @@ pub(crate) fn encode_hints(writes: &[Resolved], tag: u32) -> Vec<u8> {
     bytes
 }
 
+/// Whether each hint record of a batch of `count` writes fails to read
+/// back as the record of its write.
+pub(crate) fn bad_slots(hints: &Hints, writes: &[Resolved], batch: u64, count: u16) -> Vec<bool> {
+    writes
+        .iter()
+        .enumerate()
+        .map(|(index, write)| {
+            let index = u16::try_from(index).expect("bounded by count");
+            hint_at(
+                hints.slot(write.hint_at),
+                batch,
+                index,
+                Some(count),
+                Some(write.offset),
+            )
+            .is_none()
+        })
+        .collect()
+}
+
+/// The writes that block `span` of the hint region at `hint_off` names (a
+/// hint block those of its records, a key area block those whose keys touch
+/// it), each by its index and whether its copy in this block is damaged.
+pub(crate) fn named_in(
+    writes: &[Resolved],
+    hint_off: u64,
+    slot_bad: &[bool],
+    span: &Range<u64>,
+) -> Vec<(usize, bool)> {
+    let count = u16::try_from(writes.len()).expect("bounded by MAX_BATCH_RECORDS");
+    if span.start < hint_off + slot_blocks(count) * BLOCK_U64 {
+        let start = usize_of((span.start - hint_off) / RECORD_U64);
+        let end = writes.len().min(start + usize_of(RECORDS_PER_BLOCK));
+        return (start..end).map(|index| (index, slot_bad[index])).collect();
+    }
+    writes
+        .iter()
+        .enumerate()
+        .filter(|(_, write)| {
+            write
+                .key_area()
+                .is_some_and(|area| area.start < span.end && span.start < area.end)
+        })
+        .map(|(index, write)| (index, write.key_rebuilt))
+        .collect()
+}
+
+/// Whether a block of the hint file that names the writes `named`
+/// ([`named_in`]) may be written again: a crash can tear the write, and must
+/// take no identity with it. A copy that is damaged already has nothing to
+/// lose. A good one may be the last copy when its entry is damaged, so its
+/// block stays as it is until a merge.
+pub(crate) fn may_rewrite(named: &[(usize, bool)], entry_intact: impl Fn(usize) -> bool) -> bool {
+    named
+        .iter()
+        .all(|&(index, damaged)| damaged || entry_intact(index))
+}
+
+/// The hint region at `hint_off` of a batch that is not the tail, with the
+/// blocks that the open writes back: those with a damaged record or key that
+/// [may be written again](may_rewrite). A crash between the fence of a tail
+/// batch and the write of its hint records leaves such blocks, and so does
+/// damage. Until they are written, each of these writes has its entry alone,
+/// and one more fault there loses its identity.
+fn hint_repair(
+    writes: &[Resolved],
+    hint_off: u64,
+    slot_bad: &[bool],
+    tag: u32,
+) -> Option<HintRegion> {
+    let bytes = encode_hints(writes, tag);
+    let parts: Vec<Range<u64>> = (hint_off..hint_off + u64_of(bytes.len()))
+        .step_by(usize_of(BLOCK_U64))
+        .map(|start| start..start + BLOCK_U64)
+        .filter(|span| {
+            let named = named_in(writes, hint_off, slot_bad, span);
+            named.iter().any(|(_, damaged)| *damaged)
+                && may_rewrite(&named, |index| !writes[index].damaged)
+        })
+        .collect();
+    (!parts.is_empty()).then(|| HintRegion {
+        at: hint_off,
+        bytes,
+        writes: writes.to_vec(),
+        parts,
+        rebuilt: true,
+    })
+}
+
 /// The hint region of a tail batch at `hint_off` that the open writes back,
 /// if any. The rebuilt hints of a tail batch go back to the hint file, also
 /// when an entry of the batch is damaged: a merge walks the hint file to
@@ -963,14 +1084,16 @@ pub(crate) fn encode_hints(writes: &[Resolved], tag: u32) -> Vec<u8> {
 /// held). Next to a damaged entry it does not: a crash of this write could
 /// tear the records of the intact entries, and the next open would then drop
 /// the batch or refuse it.
-fn tail_rewrite(
-    writes: &[Resolved],
-    (hint_off, region): (u64, u64),
-    rebuilt: u32,
-    tag: u32,
-) -> Option<(u64, Vec<u8>, Vec<Resolved>, bool)> {
-    let bytes = encode_hints(writes, tag);
-    debug_assert_eq!(u64_of(bytes.len()), region, "the batch's hint region");
+fn tail_rewrite(writes: &[Resolved], hint_off: u64, rebuilt: u32, tag: u32) -> Option<HintRegion> {
     let intact = writes.iter().all(|write| !write.damaged);
-    (rebuilt > 0 || intact).then(|| (hint_off, bytes, writes.to_vec(), rebuilt > 0))
+    (rebuilt > 0 || intact).then(|| {
+        let bytes = encode_hints(writes, tag);
+        HintRegion {
+            at: hint_off,
+            parts: std::iter::once(hint_off..hint_off + u64_of(bytes.len())).collect(),
+            bytes,
+            writes: writes.to_vec(),
+            rebuilt: rebuilt > 0,
+        }
+    })
 }

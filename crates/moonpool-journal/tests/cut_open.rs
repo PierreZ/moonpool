@@ -2,7 +2,7 @@
 //! entry is damaged, and a second crash cuts the open that follows.
 //!
 //! That open seals the batch before it writes the hint records back, so the
-//! second crash can leave them missing for good. The journal still holds each
+//! second crash can leave them missing. The next open writes them back. The journal still holds each
 //! entry of the batch, and the simulator must know a copy of each: else it
 //! takes a fault on one for damage on bytes that nobody named.
 //!
@@ -19,7 +19,8 @@ use async_trait::async_trait;
 use moonpool_journal::{Batch, Id, Journal, JournalConfig, JournalId, destroy};
 use moonpool_sim::{
     Chaos, ChaosMode, Process, RebootKind, SimContext, SimStorageProvider, SimulationBuilder,
-    SimulationError, SimulationResult, StorageConfiguration, TimeProvider, Workload,
+    SimulationError, SimulationResult, StorageConfiguration, StorageProvider, TimeProvider,
+    Workload,
 };
 
 const ID: JournalId = JournalId(1);
@@ -77,7 +78,7 @@ struct Machine;
 
 impl Machine {
     /// One boot of the round with the cuts `(commit, open)`. The last boot
-    /// says whether the open met a sealed batch with no hint records.
+    /// says whether the open met a sealed batch with hint records missing.
     async fn boot(
         ctx: &SimContext,
         boot: u64,
@@ -103,6 +104,9 @@ impl Machine {
             poll_some(J::open(disk, &dir, ID, config()), open).await;
             return Ok(false);
         }
+        // The open before sealed the batch when it made the next pair.
+        let next = format!("{dir}/{:020}.hint", 2);
+        let sealed = disk.exists(&next).await.map_err(failed)?;
         let opened = J::open(disk.clone(), &dir, ID, config()).await;
         let (journal, recovery) = opened.map_err(failed)?.expect("a journal");
         let copies = disk.record_copies().map_err(failed)?;
@@ -113,9 +117,16 @@ impl Machine {
             }
         }
         drop(journal);
+        // The batch has one hint block: written back, it is whole.
+        let again = J::open(disk.clone(), &dir, ID, config()).await;
+        let (_, again) = again.map_err(failed)?.expect("a journal");
+        if recovery.hints_rewritten && again.rebuilt > 0 {
+            let wrong = format!("cuts {commit} and {open}: hints not written back, {again:?}");
+            return Err(SimulationError::InvalidState(wrong));
+        }
         // The next round starts with an empty disk.
         destroy(&disk, &dir).await.map_err(failed)?;
-        Ok(recovery.rebuilt > 0 && !recovery.hints_rewritten)
+        Ok(sealed && recovery.hints_rewritten)
     }
 }
 
@@ -182,7 +193,7 @@ impl Workload for Judge {
         match wrong {
             Some(wrong) => Err(SimulationError::InvalidState(wrong)),
             None if alone == 0 => {
-                let none = "no open met a sealed batch with no hint records";
+                let none = "no open wrote back the hint records of a sealed batch";
                 Err(SimulationError::InvalidState(none.to_string()))
             }
             None => Ok(()),

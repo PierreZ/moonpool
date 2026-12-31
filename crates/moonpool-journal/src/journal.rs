@@ -29,7 +29,7 @@ use crate::pair::{
     self, DATA_COPY, HINT_COPY, HINT_PROB, Pair, data_name, hint_name, open_file, parse_name,
 };
 use crate::records;
-use crate::recover::{Context, Fence, FileScan, Resolved, scan};
+use crate::recover::{Context, Fence, FileScan, HintRegion, Resolved, scan};
 use crate::reserve;
 use crate::runs::{Want, plan, read_run};
 use crate::stretch::Stretches;
@@ -339,8 +339,8 @@ pub struct Replay<K: std::fmt::Debug = u64> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recovery<K = u64> {
     /// Live keys whose entry is damaged while its identity survived:
-    /// in the last batch (whose entries opening reads), or found when a
-    /// damaged hint record sent opening to the entry. The rest of the log
+    /// in the last batch, or in a batch with a damaged hint record: opening
+    /// reads the entries of both. The rest of the log
     /// is checked when read.
     pub corrupt: Vec<(K, Id)>,
     /// The last batch was torn by a crash in the middle of its commit, and
@@ -348,7 +348,7 @@ pub struct Recovery<K = u64> {
     pub torn: bool,
     /// Hint records rebuilt from the headers of their entries.
     pub rebuilt: u32,
-    /// Rebuilt hint records of the tail batches were written back.
+    /// Rebuilt hint records were written back.
     pub hints_rewritten: bool,
     /// A metainfo copy was rewritten from its twin.
     pub meta_repaired: bool,
@@ -474,25 +474,35 @@ impl<P: LocalStorageProvider, K: Key> std::fmt::Debug for Journal<P, K> {
     }
 }
 
+/// What the scan of every pair found, but for the keydir.
+struct Scanned {
+    /// The scan of the last pair, with its number.
+    last: Option<(u64, FileScan)>,
+    /// The hint blocks to write back in batches that are not the tail.
+    repairs: Vec<Rewrite>,
+}
+
 /// Scan every pair in order, each fenced by the header of the next, into a
-/// keydir of the keys from `floor` on; the scan of the last pair comes back
-/// with its number. Each pair learns its stretches.
+/// keydir of the keys from `floor` on. Each pair learns its stretches.
 async fn scan_pairs<F: LocalStorageFile, K: Key>(
     pairs: &mut BTreeMap<u64, Pair<F>>,
     headers: &[FileHeader],
     (floor, config): (&K, &JournalConfig),
     context: &Context,
     recovery: &mut Recovery<K>,
-) -> Result<(Keydir<K>, Option<(u64, FileScan)>), OpenError> {
+) -> Result<(Keydir<K>, Scanned), OpenError> {
     let mut keydir = Keydir::new(config.exact_index);
-    let mut last = None;
+    let mut scanned = Scanned {
+        last: None,
+        repairs: Vec::new(),
+    };
     for (at, (number, pair)) in pairs.iter_mut().enumerate() {
         let fence = headers.get(at + 1).map(|next| Fence {
             last_batch: next.prev_last_batch,
             data_end: next.prev_data_end,
             hint_end: next.prev_hint_end,
         });
-        let found = scan(
+        let mut found = scan(
             (&pair.data, &pair.hint),
             headers[at].prev_last_batch + 1,
             fence,
@@ -519,21 +529,24 @@ async fn scan_pairs<F: LocalStorageFile, K: Key>(
         keydir.close((*number + 1, 0));
         recovery.rebuilt += found.rebuilt;
         recovery.torn |= found.torn;
-        last = Some((*number, found));
+        if !found.repairs.is_empty() {
+            let repairs = std::mem::take(&mut found.repairs);
+            scanned.repairs.push((*number, repairs));
+        }
+        scanned.last = Some((*number, found));
     }
-    Ok((keydir, last))
+    Ok((keydir, scanned))
 }
 
-/// Hint blocks to write back: the pair, and per batch the offset in its
-/// hint file, the bytes and the writes they name.
-type Rewrite = (u64, Vec<(u64, Vec<u8>, Vec<Resolved>, bool)>);
+/// Hint regions to write back, and their pair.
+type Rewrite = (u64, Vec<HintRegion>);
 
 /// Which records of a batch a rewrite of its hint region declares again.
-enum Rewritten {
+enum Rewritten<'a> {
     /// All of them.
     All,
     /// Those with a hint record or a key in these bytes of the hint file.
-    Block(Range<u64>),
+    Parts(&'a [Range<u64>]),
 }
 
 /// After the scan: the last batch, the header of the new pair that fences
@@ -554,7 +567,7 @@ fn next_pair(
                 prev_data_end: found.data_end,
                 prev_hint_end: found.hint_end,
             },
-            Some((number, found.rewrite)),
+            Some((number, found.tail)),
         ),
         None => (
             0,
@@ -946,7 +959,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             high_water: meta.high_water,
             seq_stamp: meta.seq_stamp(),
         };
-        let (keydir, last) = scan_pairs(
+        let (keydir, Scanned { last, repairs }) = scan_pairs(
             &mut pairs,
             &headers,
             (&floor, &config),
@@ -979,8 +992,6 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         recovery.corrupt = keydir.damaged();
         recovery.last_batch = last_batch;
 
-        pair::trim_sealed(&pairs, &headers).await?;
-
         let mut journal = Self {
             provider,
             dir: dir.to_string(),
@@ -1006,18 +1017,22 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             stale: None,
         };
 
-        let tail = (unused, rewrite, &fence_header);
-        journal.start_active_pair(tail, &mut recovery).await?;
+        pair::trim_sealed(&journal.pairs, &headers).await?;
+        journal
+            .start_active_pair((unused, rewrite, &fence_header), &repairs, &mut recovery)
+            .await?;
         journal.claim_copy();
         journal.weigh().await?;
         Ok(Some((journal, recovery)))
     }
 
     /// The end of an open: the pair that takes the next batch, `unused` or a
-    /// new one that seals the last one, and good header copies everywhere.
+    /// new one that seals the last one, the hint blocks of `repairs` written
+    /// back, and good header copies everywhere.
     async fn start_active_pair(
         &mut self,
         (unused, rewrite, fence_header): (Option<u64>, Option<Rewrite>, &FileHeader),
+        repairs: &[Rewrite],
         recovery: &mut Recovery<K>,
     ) -> Result<(), OpenError> {
         if let Some(number) = unused {
@@ -1029,6 +1044,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         } else {
             recovery.hints_rewritten = self.seal_tail(rewrite, fence_header).await?;
         }
+        recovery.hints_rewritten |= self.write_hints_back(repairs).await?;
         if recovery.headers_damaged > 0 {
             // The twins served. A second fault on one of them would refuse
             // the journal, so no pair waits for a scrub.
@@ -1074,6 +1090,11 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// record of a key that a later batch put again: its write takes that
     /// record off the disk, and the later batch must already name the new
     /// copy, or for a moment the disk holds the key with no declared copy.
+    ///
+    /// A torn batch past the fence is given up before the fence too. An
+    /// earlier open that a crash cut may have declared it as kept, and it
+    /// would hide the older copies of its keys, which every open reads from
+    /// the fence on.
     async fn seal_tail(
         &mut self,
         rewrite: Option<Rewrite>,
@@ -1082,20 +1103,20 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         let (number, batches) = rewrite.unwrap_or_default();
         let damaged = batches
             .iter()
-            .any(|(_, _, writes, _)| writes.iter().any(|write| write.damaged));
-        for (at, _, writes, _) in &batches {
-            self.declare_rewrite(number, writes, *at, &Rewritten::All);
+            .any(|region| region.writes.iter().any(|write| write.damaged));
+        for region in &batches {
+            self.declare_rewrite(number, &region.writes, region.at, &Rewritten::All);
         }
+        self.withdraw_past(fence.prev, (fence.prev_data_end, fence.prev_hint_end));
         if damaged {
             self.start_pair(fence).await?;
         }
         let mut rewritten = false;
-        for (at, bytes, writes, rebuilt) in batches {
-            self.declare_hints_again(number, &writes, at..at + u64_of(bytes.len()));
-            let mut buf = block_buf(bytes.len());
-            buf.as_mut_slice().copy_from_slice(&bytes);
-            write_blocks_durable(&self.pairs[&number].hint, at / BLOCK_U64, buf).await?;
-            rewritten |= rebuilt;
+        for region in batches {
+            let hints = region.at..region.at + u64_of(region.bytes.len());
+            self.declare_hints_again(number, &region.writes, hints);
+            self.write_region(number, &region).await?;
+            rewritten |= region.rebuilt;
         }
         if !damaged {
             self.start_pair(fence).await?;
@@ -1104,6 +1125,38 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             pair::trim(sealed, fence.prev_data_end, fence.prev_hint_end).await?;
         }
         Ok(rewritten)
+    }
+
+    /// Write back the rebuilt hint blocks of batches that no open judges as a
+    /// tail again: a later batch or the fence of their pair proves them
+    /// durable, so the write may tear. Returns whether there were any.
+    ///
+    /// Every batch is declared before the first write, for the reason that
+    /// [`seal_tail`](Self::seal_tail) gives.
+    async fn write_hints_back(&self, repairs: &[Rewrite]) -> std::io::Result<bool> {
+        for (number, regions) in repairs {
+            for region in regions {
+                let parts = Rewritten::Parts(&region.parts);
+                self.declare_rewrite(*number, &region.writes, region.at, &parts);
+            }
+        }
+        for (number, regions) in repairs {
+            for region in regions {
+                self.write_region(*number, region).await?;
+            }
+        }
+        Ok(!repairs.is_empty())
+    }
+
+    /// Write the parts of `region` to the hint file of pair `number`, durable.
+    async fn write_region(&self, number: u64, region: &HintRegion) -> std::io::Result<()> {
+        for part in &region.parts {
+            let bytes = region.bytes_of(part);
+            let mut buf = block_buf(bytes.len());
+            buf.as_mut_slice().copy_from_slice(bytes);
+            write_blocks_durable(&self.pairs[&number].hint, part.start / BLOCK_U64, buf).await?;
+        }
+        Ok(())
     }
 
     /// Create the pair `header` names and make it the active one. When the
@@ -1326,7 +1379,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
         file: u64,
         writes: &[Resolved],
         hint_off: u64,
-        rewritten: &Rewritten,
+        rewritten: &Rewritten<'_>,
     ) {
         if !self.declares_units() {
             return;
@@ -1338,9 +1391,12 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
             let end = slots_end + key_area_len(writes.iter().map(|w| &w.ident));
             let touches = |write: &Resolved| match rewritten {
                 Rewritten::All => true,
-                Rewritten::Block(block) => {
+                Rewritten::Parts(parts) => {
                     let slot = write.hint_at..write.hint_at + RECORD_U64;
-                    let meets = |r: &Range<u64>| r.start < block.end && block.start < r.end;
+                    let meets = |r: &Range<u64>| {
+                        let mut parts = parts.iter();
+                        parts.any(|part| r.start < part.end && part.start < r.end)
+                    };
                     meets(&slot) || write.key_area().is_some_and(|area| meets(&area))
                 }
             };
@@ -1965,15 +2021,7 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     /// it was written, and no later open finds any of it. A cut needs no
     /// space, so an error here is never an [`is_full`] one.
     async fn cut_back(&mut self, active: u64) -> std::io::Result<()> {
-        if self.declares_units() {
-            let (data, hint) = self.paths(active);
-            moonpool_buggify::record::withdraw(|| {
-                [
-                    (&data, self.data_end..u64::MAX),
-                    (&hint, self.hint_end..u64::MAX),
-                ]
-            });
-        }
+        self.withdraw_past(active, (self.data_end, self.hint_end));
         let pair = &self.pairs[&active];
         pair::trim(pair, self.data_end, self.hint_end).await?;
         self.data_grown = self.data_end;
@@ -1985,6 +2033,17 @@ impl<P: LocalStorageProvider, K: Key> Journal<P, K> {
     fn declares_units(&self) -> bool {
         (self.config.shard.is_some() || self.config.declares_unnamed())
             && moonpool_buggify::record::is_active()
+    }
+
+    /// Give up what the journal declared past the ends of the data file and
+    /// the hint file of pair `file`: a batch that it drops, and cuts off next.
+    fn withdraw_past(&self, file: u64, (data_end, hint_end): (u64, u64)) {
+        if self.declares_units() {
+            let (data, hint) = self.paths(file);
+            moonpool_buggify::record::withdraw(|| {
+                [(&data, data_end..u64::MAX), (&hint, hint_end..u64::MAX)]
+            });
+        }
     }
 
     /// The paths of the data file and the hint file of pair `file`.

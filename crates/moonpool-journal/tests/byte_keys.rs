@@ -369,7 +369,7 @@ async fn journal_merge(journal: &mut J) -> moonpool_journal::Merge<Vec<u8>> {
 }
 
 #[test]
-fn a_damaged_key_area_is_rebuilt_from_the_entry_and_repaired_by_scrub() {
+fn a_damaged_key_area_is_written_back_from_the_entry_by_an_open_and_by_a_scrub() {
     runtime().block_on(async {
         let mut sim = sim(4);
         let long = key(b'q', 300);
@@ -385,7 +385,13 @@ fn a_damaged_key_area_is_rebuilt_from_the_entry_and_repaired_by_scrub() {
         flip(&mut sim, area.path.clone(), area.bytes.start + 7).await;
         let (journal, recovery) = reopen(&mut sim).await.expect("one fault never refuses");
         assert_eq!(recovery.rebuilt, 1);
+        assert!(recovery.hints_rewritten, "{recovery:?}");
+        drop(journal);
+        let (journal, recovery) = reopen(&mut sim).await.expect("open");
+        assert_eq!(recovery.rebuilt, 0, "the open wrote the key area again");
         let journal = check(&mut sim, journal, std::slice::from_ref(&long), 1).await;
+        // The same damage while the journal runs.
+        flip(&mut sim, area.path.clone(), area.bytes.start + 7).await;
         let journal = run(&mut sim, move |_| async move {
             let mut journal = journal;
             let mut repaired = 0;
@@ -416,7 +422,6 @@ fn a_scrub_repairs_both_the_hint_and_the_key_area_of_a_long_key() {
         journal = put(&mut sim, journal, &[b"t".to_vec()], 1).await;
         let layout = layout(&mut sim, &mut journal, long.clone()).await;
         let area = layout.key.expect("long");
-        drop(journal);
         // The hint record and the key area copy: only the entry holds the
         // key now.
         flip(
@@ -426,8 +431,6 @@ fn a_scrub_repairs_both_the_hint_and_the_key_area_of_a_long_key() {
         )
         .await;
         flip(&mut sim, area.path.clone(), area.bytes.start + 7).await;
-        let (journal, recovery) = reopen(&mut sim).await.expect("the entry holds the key");
-        assert_eq!(recovery.rebuilt, 1);
         let journal = check(&mut sim, journal, std::slice::from_ref(&long), 1).await;
         let journal = run(&mut sim, move |_| async move {
             let mut journal = journal;

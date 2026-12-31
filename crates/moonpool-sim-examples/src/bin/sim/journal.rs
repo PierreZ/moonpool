@@ -149,7 +149,7 @@ const KEYED_MUST_REACH: [&str; 16] = [
     "an open on the keyed disk kept the copy past a lost record",
     "a key strike rotted two locations of a record",
     "a key strike rotted a byte of a file",
-    "recovery wrote back the hints of the last batch",
+    "recovery wrote rebuilt hint records back",
     "a scrub rewrote a hint record from its entry",
     "a scrub cut damage past the last batch",
     "both copies of a live write rotted while the store ran",
