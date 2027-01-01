@@ -222,6 +222,8 @@ and under the simulator in its own `#[test]`.
   near zero, and each machine's clock runs fast or slow, sleeps included.
   Each machine's `wall_clock()` (UNIX time) is off by its own offset and
   steps forward and back during the chaos window.
+  `SimContext::clock_error` gives a judge the largest clock error of its
+  seed, with the limits of a measured duration in world time.
 - `Chaos::BuggifyKnobs` moves network and storage knobs to extremes.
 - `SimContext::crash_self` and `SelfCrash`: a process crashes itself, as a
   power loss would.

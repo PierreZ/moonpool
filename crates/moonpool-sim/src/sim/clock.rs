@@ -40,7 +40,7 @@ use std::{collections::BTreeMap, net::IpAddr, time::Duration};
 use super::{SimWorld, WeakSimWorld, rng::mix64, sim_random, sim_random_bool};
 
 /// One million: the denominator of a rate error in parts per million.
-const PPM: u128 = 1_000_000;
+pub(super) const PPM: u128 = 1_000_000;
 
 /// The per-process clock model (see the module docs of
 /// `moonpool_sim::sim::clock`).
@@ -202,6 +202,13 @@ pub(crate) struct ClockState {
     clocks: BTreeMap<IpAddr, ProcessClock>,
     /// The sum of the wall-clock steps of each machine, in nanoseconds.
     wall_steps: BTreeMap<IpAddr, i128>,
+}
+
+impl ClockState {
+    /// The clock model, or `None` while each process reads world time.
+    pub(crate) fn model(&self) -> Option<&ClockModel> {
+        self.model.as_ref()
+    }
 }
 
 impl SimWorld {

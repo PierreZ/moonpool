@@ -277,6 +277,18 @@ impl<P: ProviderBundle> SimContext<P> {
             .map_or(crate::Slowness::HEALTHY, |world| world.slowness(ip))
     }
 
+    /// The largest error of the machine clocks of this run, as its seed drew
+    /// it: a judge turns a time that a process measured into limits of world
+    /// time, and back (see [`ClockError`](crate::ClockError)). `None` once
+    /// the simulation is gone.
+    ///
+    /// It is the same value from the setup of the workloads to the end of the
+    /// run. An invariant has no context: a workload gives it the value.
+    #[must_use]
+    pub fn clock_error(&self) -> Option<crate::ClockError> {
+        Some(self.env.world().upgrade().ok()?.clock_error())
+    }
+
     /// Show `tap` every delivery of stream bytes for the rest of this
     /// iteration (see [`NetworkTap`](crate::NetworkTap)). An oracle uses it
     /// to learn from the network, not from the code under test, what

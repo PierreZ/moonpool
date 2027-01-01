@@ -396,7 +396,7 @@ pub mod storage;
 // Sim module re-exports
 pub use network::sim::NetworkEvent;
 pub use sim::{
-    ClockModel, CpuModel, DeterminismViolation, Event, ProcessClock, ProcessKillKind,
+    ClockError, ClockModel, CpuModel, DeterminismViolation, Event, ProcessClock, ProcessKillKind,
     SYSTEM_SAMPLES_KEPT, ScheduleError, ScheduleId, Scheduled, Scheduler, SimFaultRecord, SimWorld,
     SleepFuture, Slowness, StorageOperation, WALL_EPOCH, WeakSimWorld, begin_determinism_check,
     begin_determinism_record, clear_rng_breakpoints, clear_swarm_op_mask, current_sim_seed,
