@@ -22,11 +22,35 @@ use super::{SimWorld, clock::PPM, world::SimInner};
 /// the two readings can be a `now()` or a `timer()`. The wall clock has other
 /// errors, and these limits do not cover it.
 ///
+/// Only `timer()` drifts. When both readings are a `now()`, leave the drift
+/// out for tighter limits: `ClockError { max_drift: Duration::ZERO, ..error }`.
+///
+/// # The time of a reading
+///
+/// The world time must be the time of the two readings. With the CPU model
+/// ([`Chaos::Cpu`](crate::Chaos::Cpu)) a process reads its clock after the
+/// work of its poll, so the reading is later than the time of the scheduler
+/// by the CPU time of that poll so far. That time has no upper limit: it
+/// grows with each byte that the poll sends or writes, and a gray failure
+/// multiplies it. A workload, and the time of a trace event, have the time of
+/// the scheduler. So a value that a process puts in
+/// [`SimContext::state`](crate::SimContext::state) or in a trace event can
+/// be ahead of them. Two ways are safe:
+///
+/// - The process reads the time of the world in the same poll, beside its own
+///   clock. A workload publishes a clone of its `ctx.time()`, and a process
+///   that reads this clone gets the world time of the reading.
+/// - The value comes over the network. Its bytes leave after the reading, so
+///   the time of the receiver is an upper limit for the time of the reading.
+///
+/// [`timer_ahead`](Self::timer_ahead) compares two clocks of one machine and
+/// needs no world time.
+///
 /// # Rounding
 ///
 /// A clock reading is a whole number of nanoseconds, rounded down. The
-/// limits include this rounding and nothing more: each one is the last whole
-/// nanosecond that the error model allows. So a clock with no error gives
+/// limits include this rounding: each one is the last whole nanosecond that
+/// the drift and the rates allow. So a clock with no error gives
 /// exact limits, `d..=d`. A caller that rounds its times more (to
 /// milliseconds, for example) adds its own rounding.
 ///
@@ -61,7 +85,8 @@ impl ClockError {
     /// The shortest time is the one of the fastest clock, and the longest
     /// the one of the slowest clock, each with the whole drift against it.
     /// This is about readings: a task that sleeps can wake later than its
-    /// clock says.
+    /// clock says. The world time is the one of the readings (see
+    /// [the time of a reading](Self#the-time-of-a-reading)).
     #[must_use]
     pub fn world(&self, measured: Duration) -> RangeInclusive<Duration> {
         let (slow, fast) = self.rates();
@@ -78,7 +103,9 @@ impl ClockError {
     }
 
     /// What the clock of a machine can measure while `world` passes in the
-    /// world: the other direction of [`world`](Self::world).
+    /// world between the two readings (see
+    /// [the time of a reading](Self#the-time-of-a-reading)): the other
+    /// direction of [`world`](Self::world).
     ///
     /// Two machines that measure the same `world` differ by at most the
     /// length of this range.
@@ -97,7 +124,8 @@ impl ClockError {
     /// rate of the fastest clock.
     ///
     /// It is also the most by which a duration measured with one of the two
-    /// differs from the same duration measured with the other.
+    /// differs from the same duration, between the same two moments, measured
+    /// with the other.
     #[must_use]
     pub fn timer_ahead(&self) -> Duration {
         let (_, fast) = self.rates();
@@ -113,7 +141,11 @@ impl ClockError {
 
 /// `nanos` as a duration, or the longest duration when it does not fit.
 fn duration(nanos: u128) -> Duration {
-    u64::try_from(nanos).map_or(Duration::MAX, Duration::from_nanos)
+    let second = Duration::from_secs(1).as_nanos();
+    match (u64::try_from(nanos / second), u32::try_from(nanos % second)) {
+        (Ok(seconds), Ok(rest)) => Duration::new(seconds, rest),
+        _ => Duration::MAX,
+    }
 }
 
 impl SimInner {
@@ -140,7 +172,10 @@ impl SimWorld {
     /// [`ClockError`]).
     ///
     /// Recovery mode stops the drift, but the timer stays ahead by what it
-    /// gained, so the error of the run stays the same.
+    /// gained, so the error of the run stays the same. The rate is the one of
+    /// the model now: a [`set_clock_model`](Self::set_clock_model) after the
+    /// first boot is outside its contract, and the processes that run keep
+    /// the rate of their boot.
     #[must_use]
     pub fn clock_error(&self) -> ClockError {
         let inner = self.inner.read();
@@ -205,6 +240,27 @@ mod tests {
         assert_eq!(*both.world(19_000 * MS).end(), 20_100 * MS + NS);
         assert_eq!(both.measured(20_000 * MS), 18_905 * MS..=21_105 * MS);
         assert_eq!(both.timer_ahead(), 105 * MS);
+    }
+
+    #[test]
+    fn a_clock_read_only_with_now_has_no_drift() {
+        let error = ClockError {
+            max_drift: Duration::ZERO,
+            ..error(149, 0)
+        };
+        assert_eq!(error.world(1_000 * MS), 1_000 * MS..=1_000 * MS);
+        assert_eq!(error.measured(1_000 * MS), 1_000 * MS..=1_000 * MS);
+    }
+
+    /// A caller can use a very long duration for "no deadline".
+    #[test]
+    fn a_very_long_duration_stays_inside_its_limits() {
+        for d in [Duration::from_hours(600 * 8_766), Duration::MAX] {
+            assert_eq!(error(0, 0).world(d), d..=d);
+            assert_eq!(error(0, 0).measured(d), d..=d);
+            assert!(error(100, 50_000).world(d).contains(&d));
+            assert!(error(100, 50_000).measured(d).contains(&d));
+        }
     }
 
     #[test]

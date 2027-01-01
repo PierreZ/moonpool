@@ -36,6 +36,8 @@ let world = error.world(lease);
 assert_always!(held_for <= *world.end(), "a lease ends in time");
 
 // The other direction: what can a machine measure while `elapsed` passes?
+// The process read `uptime` (`now()` less its first `now()`) and sent it over
+// the network. `elapsed` goes from before its boot to the arrival.
 let measured = error.measured(elapsed);
 assert_always!(uptime <= *measured.end(), "an uptime is never too long");
 
@@ -43,7 +45,16 @@ assert_always!(uptime <= *measured.end(), "an uptime is never too long");
 let limit = lease + error.timer_ahead();
 ```
 
-The limits hold for two readings, `now()` or `timer()`, in one boot of any machine of the run. They include the rounding of a reading to one nanosecond, and nothing more: on a seed with exact clocks, `world(d)` is `d..=d`. Recovery mode stops the drift but never rewinds the timer, so the error stays the same to the end of the run. An `Invariant` has no context. A workload reads the error in `setup()` and gives it to the invariant.
+The limits hold for two readings, `now()` or `timer()`, in one boot of any machine of the run. They include the rounding of a reading to one nanosecond: on a seed with exact clocks, `world(d)` is `d..=d`. Only `timer()` drifts, so a judge of a duration between two `now()` readings gets tighter limits from `ClockError { max_drift: Duration::ZERO, ..error }`.
+
+The world time must be the time of the two readings, and [the CPU model](../part3-building/26-cpu-and-gray-failure.md) makes this a trap. A process reads its clock after the work of its poll, so the reading is later than the scheduler's time by the CPU time of that poll so far. That time has no upper limit. A workload and the stamp of a trace event have the scheduler's time. A value that a process puts in `ctx.state()` or in a trace event can therefore look too large on a correct system. Two ways are safe:
+
+- **Read both clocks in one poll.** The workload publishes `ctx.time().clone()` in `setup()`. A process that reads this clock beside its own gets the world time of the reading, and the limits hold on both sides.
+- **Send the value over the network.** Its bytes leave after the reading, so the arrival time is an upper limit for the time of the reading. That is enough for the uptime above.
+
+`timer_ahead()` compares two clocks of one machine and needs no world time.
+
+Recovery mode stops the drift but never rewinds the timer, so the error stays the same to the end of the run. An `Invariant` has no context. A workload reads the error in `setup()` and gives it to the invariant.
 
 `wall_clock()` is the third clock: the time since the UNIX epoch, as the machine's clock shows it. It is not monotonic: NTP or an operator can step it, and two machines disagree. Use it only to stamp a record or to compare with a deadline given in UTC (a certificate's expiry, a TTL a client sent), never to measure a duration. In production it is `SystemTime::now()`. In simulation it starts at 2026-01-01T00:00:00Z (`WALL_EPOCH`) and runs at world rate, like a clock that NTP disciplines, even when the machine's `now()` runs fast or slow. Under `Chaos::Clocks` each machine adds its own offset of up to 1 s either way, and during the chaos window the runner steps one machine's wall clock every 2 s to 20 s toward a target within ±5 s of its offset (a `wall_clock_step` fault). A step moves neither `now()` nor `timer()`, and it survives a reboot, since it is the machine's clock. When the window ends, recovery steps every machine back to its offset. `moonpool_rpc::security::ProviderUtc` turns a time provider's wall clock into the `UtcClock` that certificate and credential checks read.
 

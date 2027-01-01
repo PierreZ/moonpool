@@ -166,7 +166,7 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 | Method | Limits |
 |-------|---------|
 | `world(measured)` | The shortest and the longest world time while a machine clock measures `measured`. |
-| `measured(world)` | The least and the most that a machine clock measures while `world` passes. |
+| `measured(world)` | The least and the most that a machine clock measures while `world` passes. For both methods the world time is the one of the readings, see [TimeProvider](../part2-foundations/07-provider-traits.md#timeprovider). |
 | `timer_ahead()` | The most that `timer()` runs ahead of `now()` on one machine, in the time of that machine. |
 
 ## Locality
