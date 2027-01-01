@@ -26,6 +26,25 @@ The `now()` and `timer()` split comes from FoundationDB's `sim2`. `now()` is the
 
 By default every process reads one world clock, and that clock continues through each reboot. Production does not: `now()` is the time since the process started, and two machines cannot compare it. `Chaos::Clocks(mode)` gives each process boot its own clock. `now()` starts at a random epoch below 1 s at each boot, and each machine's clock runs up to 5 % fast or slow; `sleep` and `timeout` last their duration in that process time. A `now()` value that a process persisted can be larger than its `now()` after a reboot, and a lease that one machine measures can end early on another. Workloads keep world time, so a workload can judge the processes against one clock. `sleep` returns `TimeError::Shutdown` when the simulation is gone, and also when the runner's shutdown cuts it before its full duration elapsed: a cut sleep never reports `Ok`. `timeout` returns `TimeError::Elapsed` when the duration elapsed, and `TimeError::Shutdown` when the shutdown cut it.
 
+How does a judge compare a time that a process measured with world time? The drift and the rates are drawn per seed, so a fixed tolerance is too wide on a seed with exact clocks. It can also be too small: a fast clock runs through the drift at its own rate. `SimContext::clock_error()` returns the `ClockError` of this run, and its methods do the arithmetic:
+
+```rust
+let error = ctx.clock_error().expect("the simulation runs");
+
+// Two readings on a machine are `lease` apart. How much world time passed?
+let world = error.world(lease);
+assert_always!(held_for <= *world.end(), "a lease ends in time");
+
+// The other direction: what can a machine measure while `elapsed` passes?
+let measured = error.measured(elapsed);
+assert_always!(uptime <= *measured.end(), "an uptime is never too long");
+
+// How far can timer() run ahead of now() on the same machine?
+let limit = lease + error.timer_ahead();
+```
+
+The limits hold for two readings, `now()` or `timer()`, in one boot of any machine of the run. They include the rounding of a reading to one nanosecond, and nothing more: on a seed with exact clocks, `world(d)` is `d..=d`. Recovery mode stops the drift but never rewinds the timer, so the error stays the same to the end of the run. An `Invariant` has no context. A workload reads the error in `setup()` and gives it to the invariant.
+
 `wall_clock()` is the third clock: the time since the UNIX epoch, as the machine's clock shows it. It is not monotonic: NTP or an operator can step it, and two machines disagree. Use it only to stamp a record or to compare with a deadline given in UTC (a certificate's expiry, a TTL a client sent), never to measure a duration. In production it is `SystemTime::now()`. In simulation it starts at 2026-01-01T00:00:00Z (`WALL_EPOCH`) and runs at world rate, like a clock that NTP disciplines, even when the machine's `now()` runs fast or slow. Under `Chaos::Clocks` each machine adds its own offset of up to 1 s either way, and during the chaos window the runner steps one machine's wall clock every 2 s to 20 s toward a target within ±5 s of its offset (a `wall_clock_step` fault). A step moves neither `now()` nor `timer()`, and it survives a reboot, since it is the machine's clock. When the window ends, recovery steps every machine back to its offset. `moonpool_rpc::security::ProviderUtc` turns a time provider's wall clock into the `UtcClock` that certificate and credential checks read.
 
 **Production**: `TokioTimeProvider` delegates to `tokio::time::sleep` and `tokio::time::timeout`. `now()` is the elapsed time since the provider was created.

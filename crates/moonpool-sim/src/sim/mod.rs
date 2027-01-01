@@ -13,6 +13,8 @@
 //! | [`world`] | [`SimWorld`], [`WeakSimWorld`], fault records, recovery mode |
 //! | [`events`] | [`Event`], [`Scheduler`], [`ScheduleId`] |
 //! | [`rng`] | The one counted random stream, swarm masks, breakpoints, the determinism canary |
+//! | [`clock`] | The per-process clocks: [`ClockModel`] |
+//! | [`clock_error`] | How wrong the clocks of a run can be: [`ClockError`] |
 //! | [`cpu`] | The CPU gate: [`CpuModel`] and per-machine [`Slowness`] |
 //! | [`sleep`] | [`SleepFuture`] over logical time |
 //! | [`storage_ops`] | `SimWorld` methods that reach the storage engine |
@@ -25,6 +27,7 @@
 //! ([`rng_call_count`], [`set_rng_breakpoints`], [`swarm_op_enabled`]).
 
 pub mod clock;
+pub mod clock_error;
 pub mod cpu;
 mod drive;
 pub mod events;
@@ -36,6 +39,7 @@ pub mod world;
 
 // Re-export main types at module level
 pub use clock::{ClockModel, ProcessClock, WALL_EPOCH};
+pub use clock_error::ClockError;
 pub use cpu::{CpuModel, Slowness};
 pub use events::{
     Event, ProcessKillKind, ScheduleError, ScheduleId, Scheduled, Scheduler, StorageOperation,

@@ -118,8 +118,9 @@ Every phase receives a `SimContext`. The parts a workload uses:
 | `ctx.disk_counters(ip)` | the simulator's ground-truth counters for a process's disk |
 | `ctx.system_samples(ip)` | the last samples that process was handed by its `SystemProvider` |
 | `ctx.slowness(ip)` | the process's current gray-failure factors, `Slowness::HEALTHY` when none |
+| `ctx.clock_error()` | the largest error of the machine clocks on this seed, see [TimeProvider](./07-provider-traits.md#timeprovider) |
 
-The last three let a workload compare what a process reports about itself against what the simulator knows. A process that says "my disk is 90% busy" can be checked against `ctx.disk_counters(ip)`. A workload that sees a slow answer can ask `ctx.slowness(ip)` whether the machine is in a gray failure, and assert that a healthy one answers fast. [CPU Time and Gray Failures](../part3-building/26-cpu-and-gray-failure.md) builds on this.
+`disk_counters`, `system_samples` and `slowness` let a workload compare what a process reports about itself against what the simulator knows. A process that says "my disk is 90% busy" can be checked against `ctx.disk_counters(ip)`. A workload that sees a slow answer can ask `ctx.slowness(ip)` whether the machine is in a gray failure, and assert that a healthy one answers fast. [CPU Time and Gray Failures](../part3-building/26-cpu-and-gray-failure.md) builds on this.
 
 ## The Operation Alphabet
 

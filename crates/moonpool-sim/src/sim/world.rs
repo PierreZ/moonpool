@@ -69,6 +69,9 @@ pub const SYSTEM_SAMPLES_KEPT: usize = 64;
 pub(crate) struct SimInner {
     pub(crate) scheduler: Scheduler<Event>,
     pub(crate) timer_time: Duration,
+    /// The largest clock drift of the configurations that no longer hold (see
+    /// [`SimWorld::clock_error`]).
+    pub(crate) past_drift: Duration,
     pub(crate) network: NetworkSimulation,
     pub(crate) network_schedules: BTreeMap<NetworkOperationId, ScheduleId>,
     pub(crate) storage: StorageEngine,
@@ -133,6 +136,7 @@ impl SimInner {
         Self {
             scheduler: Scheduler::new(),
             timer_time: Duration::ZERO,
+            past_drift: Duration::ZERO,
             network: NetworkSimulation::new(network_config),
             network_schedules: BTreeMap::new(),
             storage: StorageEngine::default(),
@@ -927,6 +931,7 @@ impl SimWorld {
         // A gray failure is chaos: the quiet tail runs on healthy machines.
         // So is a full disk: the storage cutoff below lifts every capacity.
         inner.clear_slowness();
+        inner.keep_clock_drift();
         inner.network.disable_fault_injection();
         inner.storage.disable_fault_injection();
         let now = inner.now();

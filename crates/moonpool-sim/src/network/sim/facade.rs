@@ -96,6 +96,7 @@ impl SimWorld {
             if inner.recovery_mode() {
                 config.disable_fault_injection();
             }
+            inner.keep_clock_drift();
             inner.network.set_config(config, now)
         });
     }

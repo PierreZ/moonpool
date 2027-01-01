@@ -161,6 +161,14 @@ At most one outage per run. Under `Swarm` the outage is dropped on half the seed
 
 `ClockModel::swarm_for_seed() -> Option<ClockModel>` draws one coin (0.5) and then the salt. The clock model draws last, after the CPU model and the gray failures. `SimWorld::set_clock_model` installs a model by hand, `SimWorld::boot_process_clock(ip)` starts a new boot clock, and `SimWorld::process_clock(ip)` returns it. `SimTimeProvider::for_ip(sim, ip)` reads that clock. `SimWorld::wall_clock(Some(ip))` is a machine's wall clock (`WALL_EPOCH` + world time + offset + steps) and `SimWorld::step_wall_clock(ip, delta_ms)` steps it. With a chaos window the runner's clock-step injector steps one live machine's wall clock every 2 s to 20 s: it draws a target within ±5 s of the machine's offset and steps to it (a step under 200 ms is skipped), so a machine's steps never sum to more than 5 s. When the window ends, recovery steps every machine back to its offset, as NTP would.
 
+`SimContext::clock_error()` and `SimWorld::clock_error()` return the `ClockError` of the seed: `max_drift` is `clock_drift_max`, or zero with `clock_drift_enabled` off, and `max_rate_error_ppm` is the one of the clock model, or zero with the model off.
+
+| Method | Limits |
+|-------|---------|
+| `world(measured)` | The shortest and the longest world time while a machine clock measures `measured`. |
+| `measured(world)` | The least and the most that a machine clock measures while `world` passes. |
+| `timer_ahead()` | The most that `timer()` runs ahead of `now()` on one machine, in the time of that machine. |
+
 ## Locality
 
 `LocalityConfig::new(datacenters, zones_per_datacenter, machines_per_zone, processes_per_machine)`. Each argument is a `usize` or a `RangeInclusive<usize>` sampled per seed. `DomainLevel` is `Datacenter`, `Zone` or `Machine`. `LinkClass` is `SameMachine`, `SameZone`, `SameDatacenter` or `CrossDatacenter`.

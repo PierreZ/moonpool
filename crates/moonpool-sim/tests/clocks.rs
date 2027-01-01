@@ -8,9 +8,10 @@ use std::{net::IpAddr, time::Duration};
 
 use async_trait::async_trait;
 use moonpool_sim::{
-    Chaos, ChaosMode, ClockModel, Event, FaultContext, FaultInjector, Process, SimContext,
-    SimFaultEvent, SimTimeProvider, SimWorld, SimulationBuilder, SimulationError, SimulationResult,
-    TimeProvider, WALL_EPOCH, Workload, assert_always,
+    Chaos, ChaosMode, ClockError, ClockModel, Event, FaultContext, FaultInjector, Process,
+    RandomProvider, SimContext, SimFaultEvent, SimTimeProvider, SimWorld, SimulationBuilder,
+    SimulationError, SimulationResult, TimeProvider, WALL_EPOCH, Workload, assert_always,
+    assert_reachable,
 };
 
 const LAST_NOW: &str = "clock:last_now";
@@ -315,4 +316,152 @@ fn the_clock_model_steps_wall_clocks_during_the_chaos_window() {
     assert!(report.reached("clocks: a wall clock stepped forward"));
     assert!(report.reached("clocks: a wall clock stepped back"));
     assert!(report.reached("a wall-clock stamp went back"));
+}
+
+/// Gives its clock to the judge, and waits for the end.
+struct ClockOwner;
+
+#[async_trait]
+impl Process for ClockOwner {
+    fn name(&self) -> &'static str {
+        "clock_owner"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        ctx.state()
+            .publish(&format!("clock:{}", ctx.my_ip()), ctx.time().clone());
+        ctx.shutdown().cancelled().await;
+        Ok(())
+    }
+}
+
+const DRIFT_WINDOW: Duration = Duration::from_secs(1);
+
+/// Reads the clock of each machine beside the time of the world, before and
+/// after the end of the chaos window, and judges each pair of readings with
+/// the limits of [`SimContext::clock_error`].
+struct ErrorJudge;
+
+impl ErrorJudge {
+    /// Why two readings of one machine, `(world, [now, timer])`, are outside
+    /// the limits of `error`.
+    fn outside(
+        error: ClockError,
+        first: (Duration, [Duration; 2]),
+        last: (Duration, [Duration; 2]),
+    ) -> Option<String> {
+        let world = last.0.saturating_sub(first.0);
+        for (from, to) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            // The clock can stand still after a timer that ran ahead.
+            let Some(measured) = last.1[to].checked_sub(first.1[from]) else {
+                continue;
+            };
+            if !error.world(measured).contains(&world) || !error.measured(world).contains(&measured)
+            {
+                return Some(format!(
+                    "{measured:?} on a machine took {world:?}, outside {error:?}"
+                ));
+            }
+        }
+        let [now, timer] = last.1;
+        (timer.saturating_sub(now) > error.timer_ahead())
+            .then(|| format!("the timer {timer:?} is too far ahead of {now:?} for {error:?}"))
+    }
+}
+
+#[async_trait]
+impl Workload for ErrorJudge {
+    fn name(&self) -> &'static str {
+        "error_judge"
+    }
+
+    async fn run(&mut self, ctx: &SimContext) -> SimulationResult<()> {
+        let red = |why: String| Err(SimulationError::InvalidState(why));
+        let error = ctx.clock_error().expect("the simulation runs");
+        match (error.max_drift.is_zero(), error.max_rate_error_ppm == 0) {
+            (true, true) => assert_reachable!("clock error: none"),
+            (false, true) => assert_reachable!("clock error: drift"),
+            (true, false) => assert_reachable!("clock error: rate"),
+            (false, false) => assert_reachable!("clock error: drift and rate"),
+        }
+        let mut samples = vec![Vec::new(); 3];
+        while ctx.time().now() < 2 * DRIFT_WINDOW {
+            let pause = ctx.random().random_range(1..100u64);
+            ctx.time()
+                .sleep(Duration::from_millis(pause))
+                .await
+                .map_err(sleep_error)?;
+            if ctx.clock_error() != Some(error) {
+                return red(format!("{error:?} became {:?}", ctx.clock_error()));
+            }
+            for (n, samples) in (1..).zip(&mut samples) {
+                let clock: SimTimeProvider = ctx
+                    .state()
+                    .get(&format!("clock:10.0.1.{n}"))
+                    .expect("the machine published its clock");
+                // Each read moves the timer on toward its largest drift.
+                let timer = (0..16).map(|_| clock.timer()).max().expect("it reads");
+                let sample = (ctx.time().now(), [clock.now(), timer]);
+                moonpool_sim::assert_sometimes!(
+                    !error.max_drift.is_zero()
+                        && timer.saturating_sub(clock.now()) > error.timer_ahead() / 10 * 9,
+                    "a timer runs ahead by almost the whole drift"
+                );
+                let outside = samples
+                    .iter()
+                    .find_map(|first| Self::outside(error, *first, sample));
+                if let Some(why) = outside {
+                    return red(why);
+                }
+                samples.push(sample);
+            }
+        }
+        for samples in &samples {
+            let (Some(first), Some(last)) = (samples.first(), samples.last()) else {
+                return red("no sample".to_owned());
+            };
+            let (world, measured) = (
+                last.0.saturating_sub(first.0),
+                last.1[0].saturating_sub(first.1[0]),
+            );
+            moonpool_sim::assert_sometimes!(
+                measured.abs_diff(world) > world / 25,
+                "a clock runs more than 4 % fast or slow"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn the_clocks_of_a_run_stay_inside_its_clock_error() {
+    let report = SimulationBuilder::new()
+        .processes(3, || Box::new(ClockOwner))
+        .workload_factory(|| Box::new(ErrorJudge))
+        .enable_chaos([
+            Chaos::Network(ChaosMode::Swarm),
+            Chaos::Clocks(ChaosMode::Swarm),
+            Chaos::Cpu(ChaosMode::Swarm),
+        ])
+        .chaos_duration(DRIFT_WINDOW)
+        .set_iterations(200)
+        .run()
+        .expect("simulation configuration is valid");
+    assert_eq!(report.failed_runs, 0, "{:?}", report.failure_causes);
+    assert!(
+        report.assertion_violations.is_empty() && report.coverage_violations.is_empty(),
+        "{:?} {:?}",
+        report.assertion_violations,
+        report.coverage_violations
+    );
+    for reached in [
+        "clock error: none",
+        "clock error: drift",
+        "clock error: rate",
+        "clock error: drift and rate",
+        "a timer runs ahead by almost the whole drift",
+        "a clock runs more than 4 % fast or slow",
+    ] {
+        assert!(report.reached(reached), "never reached: {reached}");
+    }
 }
