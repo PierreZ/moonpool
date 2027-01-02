@@ -668,8 +668,7 @@ async fn check_entries<F: LocalStorageFile>(
             if !run.padding_is_clean(want, stop) {
                 // One read can come back wrong over a disk that is whole.
                 let len = usize_of(stop.min(data_len).saturating_sub(want.end()));
-                let again = read_bytes(data, want.end(), len).await?;
-                entries.padding_clean &= again.iter().all(|byte| *byte == 0);
+                entries.padding_clean &= is_all(data, want.end(), len, 0).await?;
             }
         }
     }
