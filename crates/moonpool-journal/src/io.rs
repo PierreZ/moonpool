@@ -223,6 +223,13 @@ impl ReadBytes {
     pub(crate) fn unreadable(&self) -> &[Range<usize>] {
         &self.unreadable
     }
+
+    /// Whether `range` of the bytes asked for reads as zeros that the disk
+    /// holds: a byte that the medium failed to read is not one.
+    pub(crate) fn reads_zeros(&self, range: Range<usize>) -> bool {
+        let failed = |bad: &Range<usize>| bad.start < range.end && range.start < bad.end;
+        !self.unreadable.iter().any(failed) && self[range].iter().all(|byte| *byte == 0)
+    }
 }
 
 impl Deref for ReadBytes {

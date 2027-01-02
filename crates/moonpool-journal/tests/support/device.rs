@@ -118,12 +118,14 @@ impl Writes {
 }
 
 /// A block that the device cannot read, in the files whose name ends with
-/// `name`: each read that touches it fails.
+/// `name`: each read that touches it fails, from the read numbered `from`
+/// of [`Reads`] on (the block goes bad between two reads).
 #[derive(Clone)]
 pub struct BadBlock {
     pub name: &'static str,
     /// Its number in the file. `u64::MAX` for none.
     pub block: Rc<Cell<u64>>,
+    pub from: u64,
 }
 
 /// The faults of a device: at most one wrong read, one bad block and one wrong
@@ -178,7 +180,12 @@ impl FaultyFile {
         };
         let block = BLOCK as u64;
         let touched = offset / block..(offset + len as u64).div_ceil(block);
-        if touched.contains(&bad.block.get()) {
+        let read = self
+            .faults
+            .reads
+            .as_ref()
+            .map_or(0, |reads| reads.count.get());
+        if touched.contains(&bad.block.get()) && read >= bad.from {
             self.faults.serve(&mut []);
             return Err(io::Error::from_raw_os_error(5));
         }

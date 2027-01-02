@@ -120,11 +120,11 @@ impl Run {
 
     /// Whether the padding after the payload of `want`, up to `stop` (the
     /// next entry, or the end of the block), reads as the zeros that the
-    /// commit wrote. Bytes past the run read as zeros too.
+    /// commit wrote. Bytes past the run read as zeros too; a byte that the
+    /// medium failed to read does not.
     pub(crate) fn padding_is_clean(&self, want: &Want, stop: u64) -> bool {
         let at = |offset: u64| usize_of(offset.saturating_sub(self.start)).min(self.bytes.len());
-        let padding = &self.bytes[at(want.end())..at(stop)];
-        padding.iter().all(|byte| *byte == 0)
+        self.bytes.reads_zeros(at(want.end())..at(stop))
     }
 }
 

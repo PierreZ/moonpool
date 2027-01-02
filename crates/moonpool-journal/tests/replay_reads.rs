@@ -229,6 +229,7 @@ fn a_replay_around_a_bad_hint_block_makes_few_reads() {
         provider.faults.bad = Some(BadBlock {
             name: ".hint",
             block: Rc::clone(&bad),
+            from: 0,
         });
         let mut journal = two_families(&root.join("journal"), provider).await;
         // 64 keys from number 64 on lie in 128 blocks of the file.
