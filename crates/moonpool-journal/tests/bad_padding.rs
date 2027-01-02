@@ -1,7 +1,9 @@
-//! A block that goes bad between two reads of a scrub: the padding of an
-//! entry read wrong once, and the read that checks it again fails. The zeros
-//! that stand for the block that does not read are not the zeros that the
-//! commit wrote, so the scrub still counts the damage.
+//! A block that does not read for some reads of a scrub, with a wrong byte in
+//! the padding of an entry. The zeros that stand for the block that does not
+//! read are not the zeros that the commit wrote, so the scrub still counts the
+//! damage: when the first read of the padding fails and the entry reads again,
+//! and when the first read shows the wrong byte and the read that checks it
+//! again fails.
 
 #[path = "support/device.rs"]
 #[expect(dead_code, reason = "this test makes no wrong write")]
@@ -75,9 +77,9 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 /// Open the journal in `dir` and scrub it once, with data block `block` bad
-/// from read `from` on. Returns whether the pass found damage, and how many
+/// for the reads `bad`. Returns whether the pass found damage, and how many
 /// reads were made.
-async fn scrub_once(dir: &str, block: u64, from: u64) -> (bool, u64) {
+async fn scrub_once(dir: &str, block: u64, bad: std::ops::Range<u64>) -> (bool, u64) {
     let reads = Reads {
         count: Rc::default(),
         target: u64::MAX,
@@ -90,12 +92,13 @@ async fn scrub_once(dir: &str, block: u64, from: u64) -> (bool, u64) {
             bad: Some(BadBlock {
                 name: ".data",
                 block: Rc::new(Cell::new(block)),
-                from,
+                from: bad.start,
+                until: bad.end,
             }),
             ..Faults::default()
         },
     };
-    let case = format!("block {block} bad from read {from}");
+    let case = format!("block {block} bad for reads {bad:?}");
     let (mut journal, _) = Journal::<_, u64>::open(provider, dir, JOURNAL, JournalConfig::small())
         .await
         .unwrap_or_else(|error| panic!("{case}: refused: {error}"))
@@ -127,15 +130,19 @@ fn a_padding_that_stops_reading_stays_damaged() {
         let mut total = 1;
         let mut from = 0;
         while from <= total {
-            let dir = root.join(format!("from-{from}"));
-            copy_dir(&whole, &dir);
-            let (found, reads) = scrub_once(dir.to_str().expect("UTF-8"), block, from).await;
-            assert!(
-                found,
-                "block {block} bad from read {from}: the pass found no damage"
-            );
-            total = total.max(reads);
-            std::fs::remove_dir_all(&dir).expect("remove the copy");
+            // Bad for good, and bad for one read and its retry in halves.
+            for until in [u64::MAX, from + 2] {
+                let dir = root.join(format!("from-{from}-{until}"));
+                copy_dir(&whole, &dir);
+                let bad = from..until;
+                let (found, reads) = scrub_once(dir.to_str().expect("UTF-8"), block, bad).await;
+                assert!(
+                    found,
+                    "block {block} bad for reads {from}..{until}: no damage found"
+                );
+                total = total.max(reads);
+                std::fs::remove_dir_all(&dir).expect("remove the copy");
+            }
             from += 1;
         }
         std::fs::remove_dir_all(&root).expect("remove");
