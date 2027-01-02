@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.10.0] - 2027-01-02
+
+### 🚀 Features
+
+- **moonpool-health**: Each part of a system says if it is settled ([#1032](https://github.com/PierreZ/moonpool/pull/1032))
+
+### 📦 Other
+
+- Declare the minimum Rust version, 1.98 ([#794](https://github.com/PierreZ/moonpool/pull/794))
+
+
 ## [0.9.0] - 2026-12-08
 
 ### 🚀 Features
